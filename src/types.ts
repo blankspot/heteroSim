@@ -1,0 +1,335 @@
+export type LayerMode = 'fast' | 'cycle';
+
+export interface ModuleModes {
+  framework_graph: LayerMode;
+  kernel_isa: LayerMode;
+  microarch: LayerMode;
+  serving: LayerMode;
+}
+
+export interface ProfileEntry {
+  profile_id: string;
+  framework: string;
+  display_name: string;
+  scheduler_policy?: string;
+  chunked_prefill_size?: number;
+  max_running_requests?: number;
+  hip_graph_mode?: string;
+  kv_block_size?: number;
+  gpu_mem_utilization?: number;
+  spec_algorithm?: string;
+  provenance?: {
+    benchmark_suite?: string;
+    docker_image?: string;
+    framework?: string;
+    rocm_version?: string;
+    hardware?: string;
+    model?: string;
+    workload?: string;
+    launch_command?: string;
+  };
+  raw: Record<string, unknown>;
+}
+
+export interface ModelSpec {
+  id: string;
+  name: string;
+  attn_type: string;
+  num_layers: number;
+  total_params_b: number;
+  n_routed: number;
+  topk: number;
+}
+
+export interface GpuSpec {
+  id: string;
+  name: string;
+  gfx_arch: string;
+  hbm_gb: number;
+  cus: number;
+}
+
+export interface PresetConfig {
+  id: string;
+  label: string;
+  modes: ModuleModes;
+  description: string;
+}
+
+export interface KernelAssetSummary {
+  total_co_files: number;
+  gfx942_count: number;
+  gfx950_count: number;
+  other_count: number;
+  manifest_exists: boolean;
+  sample_files: string[];
+}
+
+export interface CatalogResponse {
+  version: string;
+  has_heterosim_cpu: boolean;
+  profiles: ProfileEntry[];
+  models: ModelSpec[];
+  gpus: GpuSpec[];
+  parallels: string[];
+  presets: PresetConfig[];
+  kernels: KernelAssetSummary;
+}
+
+export interface HbmBudget {
+  hbm_usable_gb: number;
+  weights_per_gpu_gb: number;
+  draft_weights_per_gpu_gb?: number;
+  activation_and_graph_gb?: number;
+  kv_pool_per_gpu_gb: number;
+  kv_bytes_per_tok_per_gpu?: number;
+  max_tokens_per_gpu: number;
+  total_cluster_kv_tokens: number;
+  dp_ranks?: number;
+  attn_tp_size?: number;
+  ep_size?: number;
+  moe_tp_size?: number;
+}
+
+export interface SweepPoint {
+  framework: string;
+  concurrency: number;
+  eff_concurrency: number;
+  measured_reqs: number;
+  steps: number;
+  ttft_p50_ms: number;
+  ttft_p90_ms: number;
+  ttft_p99_ms: number;
+  itl_mean_ms: number;
+  itl_p50_ms: number;
+  itl_p99_ms: number;
+  e2e_p50_s: number;
+  e2e_p99_s: number;
+  goodput_req_s: number;
+  interactivity: number;
+  out_tok_s_gpu: number;
+  tot_tok_s_gpu: number;
+  output_tok_s?: number;
+  graph_hit_pct: number;
+  piecewise_pct: number;
+  mixed_step_pct: number;
+  host_bound_pct: number;
+  preemptions: number;
+  recomputed_tokens: number;
+  peak_kv_pct: number;
+  dp_imbalance_ratio: number;
+  avg_comm_share_pct: number;
+  serving_mode: string;
+}
+
+export interface ReferencePoint {
+  concurrency: number;
+  ref_interactivity: number;
+  sim_interactivity: number;
+  inter_err_pct: number;
+  ref_tot_tok_s_gpu: number;
+  sim_tot_tok_s_gpu: number;
+  tot_err_pct: number;
+}
+
+export interface ReferenceComparison {
+  reference: string;
+  points: ReferencePoint[];
+  inter_mape_pct: number;
+  tot_mape_pct: number;
+}
+
+export interface E2EPipelineReport {
+  modes: ModuleModes;
+  config: Record<string, unknown>;
+  stage_timings_s: Record<string, number>;
+  framework_summary: {
+    mode: string;
+    framework: string;
+    model: string;
+    gpu: string;
+    gfx_arch: string;
+    parallel: string;
+    hbm_summary: HbmBudget;
+    graph_summary: {
+      dense_layers: number;
+      moe_layers: number;
+      dense_layer_op_count: number;
+      moe_layer_op_count: number;
+      bound_co_ops: number;
+      bound_co_coverage_pct: number;
+      op_type_counts: Record<string, number>;
+      dag_valid: boolean;
+      dag_issues: string[];
+    };
+    key_framework_features: Record<string, unknown>;
+  };
+  kernel_summary: {
+    mode: string;
+    microarch_mode: string;
+    oracle_sim_calls: number;
+    oracle_cache_hits: number;
+    manifest_path: string;
+  };
+  serving_report: {
+    mode: string;
+    framework: string;
+    model: string;
+    gpu: string;
+    parallel: string;
+    oracle_mode: string;
+    results: SweepPoint[];
+    hbm_budget: HbmBudget;
+    oracle_calls: number;
+    oracle_hits: number;
+    elapsed_s: number;
+    reference_comparison?: ReferenceComparison | null;
+  };
+  total_elapsed_s: number;
+}
+
+export interface SimulationRequest {
+  profile: string;
+  model: string;
+  gpu: string;
+  parallel: string;
+  modes: ModuleModes;
+  concurrencies: number[];
+  isl: number;
+  osl: number;
+  mtp_k: number;
+  mtp_alpha: number;
+  prefix_hit_rate: number;
+}
+
+export interface CompareRequest {
+  profile: string;
+  model: string;
+  gpu: string;
+  parallel: string;
+  concurrencies: number[];
+  isl: number;
+  osl: number;
+  modes_a: ModuleModes;
+  modes_b: ModuleModes;
+  label_a: string;
+  label_b: string;
+}
+
+export interface ComparisonRow {
+  concurrency: number;
+  a_interactivity: number;
+  b_interactivity: number;
+  inter_diff_pct: number;
+  a_tot_tok_s_gpu: number;
+  b_tot_tok_s_gpu: number;
+  tot_diff_pct: number;
+  a_ttft_p50_ms: number;
+  b_ttft_p50_ms: number;
+}
+
+export interface ComparisonReport {
+  label_a: string;
+  label_b: string;
+  modes_a: ModuleModes;
+  modes_b: ModuleModes;
+  elapsed_a_s: number;
+  elapsed_b_s: number;
+  speedup_b_over_a_x: number;
+  inter_mape_pct: number;
+  tot_mape_pct: number;
+  rows: ComparisonRow[];
+  markdown?: string;
+}
+
+export interface AlignmentReport {
+  mode: string;
+  elapsed_s: number;
+  oracle_sim_calls: number;
+  axis0?: {
+    axis: string;
+    all_passed: boolean;
+    accuracy_ok: boolean;
+    cases: Array<{
+      profile_id: string;
+      framework: string;
+      parsed_env_count: number;
+      parsed_override_count: number;
+      matched_profile_fields: number;
+      mismatches: string[];
+      passed: boolean;
+    }>;
+  };
+  axis1?: {
+    axis: string;
+    monotonic_scaling_ok: boolean;
+    interactivity_mape_pct: number;
+    tot_per_chip_mape_pct: number;
+    accuracy_ok: boolean;
+    cases: Array<{
+      gpu: string;
+      concurrency: number;
+      ref_interactivity: number;
+      sim_interactivity: number;
+      interactivity_err_pct: number;
+      ref_tot_per_chip: number;
+      sim_tot_per_chip: number;
+      tot_per_chip_err_pct: number;
+    }>;
+  };
+  axis2?: {
+    axis: string;
+    crossover_trend_ok: boolean;
+    sign_match_ok: boolean;
+    accuracy_ok: boolean;
+    cases: Array<{
+      workload: string;
+      ref_dp8ep8_vs_tp8_pct: number;
+      sim_dp8ep8_vs_tp8_pct: number;
+      sign_match: boolean;
+      sim_tp8_output_tok_s: number;
+      sim_dp8ep8_output_tok_s: number;
+      tp8_preemptions: number;
+      dep_preemptions: number;
+    }>;
+  };
+  axis3?: {
+    axis: string;
+    all_monotonic_ok: boolean;
+    int4_mape_pct: number;
+    int3_mape_pct: number;
+    accuracy_ok: boolean;
+    cases: Array<{
+      model: string;
+      ref_int4_speedup: number;
+      sim_int4_speedup: number;
+      int4_err_pct: number;
+      ref_int3_speedup: number;
+      sim_int3_speedup: number;
+      int3_err_pct: number;
+      monotonic_ok: boolean;
+    }>;
+  };
+  axis4?: {
+    axis: string;
+    all_in_band: boolean;
+    accuracy_ok: boolean;
+    cases: Array<{
+      concurrency: number;
+      base_output_tok_s: number;
+      mtp_output_tok_s: number;
+      sim_speedup: number;
+      ref_speedup_band: [number, number];
+      in_band: boolean;
+    }>;
+  };
+  axis5?: {
+    axis: string;
+    scaling_ok: boolean;
+    c1_err_pct: number;
+    c16_err_pct: number;
+    scale_err_pct: number;
+    accuracy_ok: boolean;
+    cases: Array<Record<string, unknown>>;
+  };
+}

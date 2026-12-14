@@ -1,0 +1,365 @@
+import React, { useState } from 'react';
+import { RefreshCw, CheckCircle2, XCircle, AlertCircle } from 'lucide-react';
+import type { AlignmentReport, LayerMode } from '../types';
+import { formatFixed, formatSignedPct } from '../utils/simFormat';
+
+interface AlignmentViewProps {
+  report: AlignmentReport | null;
+  source: string;
+  loading: boolean;
+  error: string | null;
+  onRunBenchmark: (opts: {
+    kernel_mode: LayerMode;
+    microarch_mode: LayerMode;
+    serving_mode: LayerMode;
+  }) => void;
+}
+
+export const AlignmentView: React.FC<AlignmentViewProps> = ({
+  report,
+  source,
+  loading,
+  error,
+  onRunBenchmark,
+}) => {
+  const [servingMode, setServingMode] = useState<LayerMode>('cycle');
+
+  const axesSummary = [
+    {
+      id: 'axis0',
+      title: report?.axis0?.axis ?? 'Axis 0: Launch Command Audit',
+      ok: report?.axis0?.accuracy_ok ?? false,
+      detail: `${report?.axis0?.cases.length ?? 0} profiles audited`,
+    },
+    {
+      id: 'axis1',
+      title: report?.axis1?.axis ?? 'Axis 1: InferenceX DeepSeek-R1',
+      ok: report?.axis1?.accuracy_ok ?? false,
+      detail: `Inter MAPE ${formatFixed(report?.axis1?.interactivity_mape_pct, 1)}% · Tot MAPE ${formatFixed(report?.axis1?.tot_per_chip_mape_pct, 1)}%`,
+    },
+    {
+      id: 'axis2',
+      title: report?.axis2?.axis ?? 'Axis 2: GLM-5.3 DP8+EP8 vs TP8',
+      ok: report?.axis2?.accuracy_ok ?? false,
+      detail: report?.axis2?.crossover_trend_ok ? 'Crossover sign matched' : 'Crossover mismatch',
+    },
+    {
+      id: 'axis3',
+      title: report?.axis3?.axis ?? 'Axis 3: QuickReduce Compression',
+      ok: report?.axis3?.accuracy_ok ?? false,
+      detail: `INT4 MAPE ${formatFixed(report?.axis3?.int4_mape_pct, 1)}% · INT3 MAPE ${formatFixed(report?.axis3?.int3_mape_pct, 1)}%`,
+    },
+    {
+      id: 'axis4',
+      title: report?.axis4?.axis ?? 'Axis 4: DeepSeek-V3 NEXTN MTP',
+      ok: report?.axis4?.accuracy_ok ?? false,
+      detail: report?.axis4?.all_in_band ? 'All concurrencies in target band' : 'Out of band',
+    },
+    {
+      id: 'axis5',
+      title: report?.axis5?.axis ?? 'Axis 5: Kimi-K2.5 Decode MLA',
+      ok: report?.axis5?.accuracy_ok ?? false,
+      detail: `Scale Err ${formatFixed(report?.axis5?.scale_err_pct, 1)}%`,
+    },
+  ];
+
+  const passCount = axesSummary.filter((a) => a.ok).length;
+
+  return (
+    <div className="space-y-6">
+      <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">
+            5-Axis Silicon Alignment Suite
+          </h2>
+          <p className="text-xs text-slate-500 mt-1">
+            Source: <span className="font-mono text-slate-700">{source}</span>
+            {report && (
+              <>
+                {' · '}Mode <span className="font-mono text-slate-700">{report.mode}</span>
+                {' · '}Wall time{' '}
+                <span className="font-mono tabular-nums text-slate-700">
+                  {formatFixed(report.elapsed_s, 2)}s
+                </span>
+                {' · '}
+                <span className="font-mono tabular-nums text-slate-700">
+                  {passCount}/6 axes passing
+                </span>
+              </>
+            )}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <div className="flex items-center bg-slate-100 p-0.5 rounded-md">
+            <button
+              type="button"
+              onClick={() => setServingMode('cycle')}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                servingMode === 'cycle'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              DES (cycle)
+            </button>
+            <button
+              type="button"
+              onClick={() => setServingMode('fast')}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                servingMode === 'fast'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Steady (fast)
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() =>
+              onRunBenchmark({
+                kernel_mode: 'fast',
+                microarch_mode: 'fast',
+                serving_mode: servingMode,
+              })
+            }
+            className="h-9 px-4 inline-flex items-center gap-2 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            {loading ? 'Running Suite...' : 'Re-run Benchmark'}
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 p-4 text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-lg"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {report ? (
+        <>
+          {/* Axis Status Grid */}
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {axesSummary.map((ax) => (
+              <div
+                key={ax.id}
+                className="bg-white border border-slate-200 rounded-lg p-4 flex flex-col justify-between gap-3"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-slate-900 leading-snug">{ax.title}</h3>
+                  <span
+                    className={`inline-flex items-center gap-1 text-xs font-medium shrink-0 ${
+                      ax.ok ? 'text-emerald-700' : 'text-rose-700'
+                    }`}
+                  >
+                    {ax.ok ? (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    ) : (
+                      <XCircle className="w-3.5 h-3.5" />
+                    )}
+                    {ax.ok ? 'Pass' : 'Needs Calibration'}
+                  </span>
+                </div>
+                <p className="text-xs font-mono text-slate-600 tabular-nums">{ax.detail}</p>
+              </div>
+            ))}
+          </div>
+
+          {/* Axis 1: InferenceX DeepSeek-R1 Table */}
+          {report.axis1 && (
+            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-slate-900">{report.axis1.axis}</h3>
+                <span className="text-xs font-mono text-slate-600">
+                  Monotonic: {report.axis1.monotonic_scaling_ok ? 'Yes' : 'No'}
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <th className="py-2.5 px-4 font-medium">GPU</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Conc</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Ref Inter</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Sim Inter</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Inter Err%</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Ref Tot/Chip</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Sim Tot/Chip</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Tot Err%</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                    {report.axis1.cases.map((c, idx) => (
+                      <tr key={`${c.gpu}-${c.concurrency}-${idx}`} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-4 font-semibold uppercase text-slate-900">
+                          {c.gpu}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-slate-700">C={c.concurrency}</td>
+                        <td className="py-2.5 px-3 text-right text-slate-600">
+                          {formatFixed(c.ref_interactivity, 1)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-slate-900">
+                          {formatFixed(c.sim_interactivity, 2)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-amber-700">
+                          {formatSignedPct(c.interactivity_err_pct, 1)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-slate-600">
+                          {formatFixed(c.ref_tot_per_chip, 0)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-slate-900">
+                          {formatFixed(c.sim_tot_per_chip, 1)}
+                        </td>
+                        <td className="py-2.5 px-4 text-right text-amber-700">
+                          {formatSignedPct(c.tot_per_chip_err_pct, 1)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* Axis 2 & Axis 3 Side-by-Side */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {report.axis2 && (
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200">
+                  <h3 className="text-sm font-semibold text-slate-900">{report.axis2.axis}</h3>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                        <th className="py-2.5 px-4 font-medium">Workload</th>
+                        <th className="py-2.5 px-3 font-medium text-right">Ref Delta</th>
+                        <th className="py-2.5 px-3 font-medium text-right">Sim Delta</th>
+                        <th className="py-2.5 px-4 font-medium text-right">Preempt (TP8/DEP)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                      {report.axis2.cases.map((c) => (
+                        <tr key={c.workload} className="hover:bg-slate-50/70">
+                          <td className="py-2.5 px-4 font-sans font-medium text-slate-900">
+                            {c.workload}
+                          </td>
+                          <td className="py-2.5 px-3 text-right text-slate-600">
+                            {formatSignedPct(c.ref_dp8ep8_vs_tp8_pct, 1)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right text-emerald-700 font-medium">
+                            {formatSignedPct(c.sim_dp8ep8_vs_tp8_pct, 1)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right text-slate-700">
+                            {c.tp8_preemptions} / {c.dep_preemptions}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {report.axis3 && (
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200">
+                  <h3 className="text-sm font-semibold text-slate-900">{report.axis3.axis}</h3>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                        <th className="py-2.5 px-4 font-medium">Model</th>
+                        <th className="py-2.5 px-3 font-medium text-right">INT4 (Ref / Sim)</th>
+                        <th className="py-2.5 px-4 font-medium text-right">INT3 (Ref / Sim)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                      {report.axis3.cases.map((c) => (
+                        <tr key={c.model} className="hover:bg-slate-50/70">
+                          <td className="py-2.5 px-4 font-medium text-slate-900">{c.model}</td>
+                          <td className="py-2.5 px-3 text-right text-slate-700">
+                            {formatFixed(c.ref_int4_speedup, 3)}x /{' '}
+                            <span className="text-slate-900 font-medium">
+                              {formatFixed(c.sim_int4_speedup, 3)}x
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4 text-right text-slate-700">
+                            {formatFixed(c.ref_int3_speedup, 3)}x /{' '}
+                            <span className="text-slate-900 font-medium">
+                              {formatFixed(c.sim_int3_speedup, 3)}x
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Axis 4 & Axis 0 */}
+          {report.axis4 && (
+            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200">
+                <h3 className="text-sm font-semibold text-slate-900">{report.axis4.axis}</h3>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <th className="py-2.5 px-4 font-medium">Concurrency</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Baseline (tok/s)</th>
+                      <th className="py-2.5 px-3 font-medium text-right">MTP (tok/s)</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Sim Speedup</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Target Band</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                    {report.axis4.cases.map((c) => (
+                      <tr key={c.concurrency} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-4 font-semibold text-slate-900">
+                          C={c.concurrency}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-slate-700">
+                          {formatFixed(c.base_output_tok_s, 1)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-slate-900">
+                          {formatFixed(c.mtp_output_tok_s, 1)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-semibold text-slate-900">
+                          {formatFixed(c.sim_speedup, 2)}x
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-slate-600">
+                          {c.ref_speedup_band[0]}x – {c.ref_speedup_band[1]}x
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-sans font-medium text-emerald-700">
+                          {c.in_band ? 'In Band' : 'Out of Band'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="bg-white border border-slate-200 rounded-lg p-10 text-center text-sm text-slate-500">
+          {loading ? 'Loading alignment report...' : 'No alignment report available.'}
+        </div>
+      )}
+    </div>
+  );
+};

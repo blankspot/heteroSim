@@ -1,0 +1,5 @@
+{
+  "name": "HeteroSim-GPU Workbench",
+  "description": "Interactive 4-layer AMD Instinct GPU inference simulator workbench for running, comparing, and benchmarking HeteroSim-GPU pipelines.",
+  "requestFramePermissions": []
+}
