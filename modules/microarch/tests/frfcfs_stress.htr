@@ -1,0 +1,1058 @@
+# Single-channel HBM FR-FCFS write-drain & row-hit-streak window-invariance stress trace
+HEADER waves_per_wg=8
+WG 0
+WAVE 0
+ST 0x800000 1 -1 -1 sc0 nt
+ST 0x800080 1 -1 -1 sc0 nt
+LD 0x808800 1 0 -1 -1 sc0 nt
+LD 0x808880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0x811100 1 -1 -1 sc0 nt
+ST 0x811180 1 -1 -1 sc0 nt
+LD 0x819900 1 0 -1 -1 sc0 nt
+LD 0x819980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0x822200 1 -1 -1 sc0 nt
+ST 0x822280 1 -1 -1 sc0 nt
+LD 0x82aa00 1 0 -1 -1 sc0 nt
+LD 0x82aa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0x833300 1 -1 -1 sc0 nt
+ST 0x833380 1 -1 -1 sc0 nt
+LD 0x83bb00 1 0 -1 -1 sc0 nt
+LD 0x83bb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0x844400 1 -1 -1 sc0 nt
+ST 0x844480 1 -1 -1 sc0 nt
+LD 0x84cc00 1 0 -1 -1 sc0 nt
+LD 0x84cc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0x855500 1 -1 -1 sc0 nt
+ST 0x855580 1 -1 -1 sc0 nt
+LD 0x85dd00 1 0 -1 -1 sc0 nt
+LD 0x85dd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0x866600 1 -1 -1 sc0 nt
+ST 0x866680 1 -1 -1 sc0 nt
+LD 0x86ee00 1 0 -1 -1 sc0 nt
+LD 0x86ee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0x877700 1 -1 -1 sc0 nt
+ST 0x877780 1 -1 -1 sc0 nt
+LD 0x87ff00 1 0 -1 -1 sc0 nt
+LD 0x87ff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 1
+WAVE 0
+ST 0x880000 1 -1 -1 sc0 nt
+ST 0x880080 1 -1 -1 sc0 nt
+LD 0x888800 1 0 -1 -1 sc0 nt
+LD 0x888880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0x891100 1 -1 -1 sc0 nt
+ST 0x891180 1 -1 -1 sc0 nt
+LD 0x899900 1 0 -1 -1 sc0 nt
+LD 0x899980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0x8a2200 1 -1 -1 sc0 nt
+ST 0x8a2280 1 -1 -1 sc0 nt
+LD 0x8aaa00 1 0 -1 -1 sc0 nt
+LD 0x8aaa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0x8b3300 1 -1 -1 sc0 nt
+ST 0x8b3380 1 -1 -1 sc0 nt
+LD 0x8bbb00 1 0 -1 -1 sc0 nt
+LD 0x8bbb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0x8c4400 1 -1 -1 sc0 nt
+ST 0x8c4480 1 -1 -1 sc0 nt
+LD 0x8ccc00 1 0 -1 -1 sc0 nt
+LD 0x8ccc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0x8d5500 1 -1 -1 sc0 nt
+ST 0x8d5580 1 -1 -1 sc0 nt
+LD 0x8ddd00 1 0 -1 -1 sc0 nt
+LD 0x8ddd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0x8e6600 1 -1 -1 sc0 nt
+ST 0x8e6680 1 -1 -1 sc0 nt
+LD 0x8eee00 1 0 -1 -1 sc0 nt
+LD 0x8eee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0x8f7700 1 -1 -1 sc0 nt
+ST 0x8f7780 1 -1 -1 sc0 nt
+LD 0x8fff00 1 0 -1 -1 sc0 nt
+LD 0x8fff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 2
+WAVE 0
+ST 0x900000 1 -1 -1 sc0 nt
+ST 0x900080 1 -1 -1 sc0 nt
+LD 0x908800 1 0 -1 -1 sc0 nt
+LD 0x908880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0x911100 1 -1 -1 sc0 nt
+ST 0x911180 1 -1 -1 sc0 nt
+LD 0x919900 1 0 -1 -1 sc0 nt
+LD 0x919980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0x922200 1 -1 -1 sc0 nt
+ST 0x922280 1 -1 -1 sc0 nt
+LD 0x92aa00 1 0 -1 -1 sc0 nt
+LD 0x92aa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0x933300 1 -1 -1 sc0 nt
+ST 0x933380 1 -1 -1 sc0 nt
+LD 0x93bb00 1 0 -1 -1 sc0 nt
+LD 0x93bb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0x944400 1 -1 -1 sc0 nt
+ST 0x944480 1 -1 -1 sc0 nt
+LD 0x94cc00 1 0 -1 -1 sc0 nt
+LD 0x94cc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0x955500 1 -1 -1 sc0 nt
+ST 0x955580 1 -1 -1 sc0 nt
+LD 0x95dd00 1 0 -1 -1 sc0 nt
+LD 0x95dd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0x966600 1 -1 -1 sc0 nt
+ST 0x966680 1 -1 -1 sc0 nt
+LD 0x96ee00 1 0 -1 -1 sc0 nt
+LD 0x96ee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0x977700 1 -1 -1 sc0 nt
+ST 0x977780 1 -1 -1 sc0 nt
+LD 0x97ff00 1 0 -1 -1 sc0 nt
+LD 0x97ff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 3
+WAVE 0
+ST 0x980000 1 -1 -1 sc0 nt
+ST 0x980080 1 -1 -1 sc0 nt
+LD 0x988800 1 0 -1 -1 sc0 nt
+LD 0x988880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0x991100 1 -1 -1 sc0 nt
+ST 0x991180 1 -1 -1 sc0 nt
+LD 0x999900 1 0 -1 -1 sc0 nt
+LD 0x999980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0x9a2200 1 -1 -1 sc0 nt
+ST 0x9a2280 1 -1 -1 sc0 nt
+LD 0x9aaa00 1 0 -1 -1 sc0 nt
+LD 0x9aaa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0x9b3300 1 -1 -1 sc0 nt
+ST 0x9b3380 1 -1 -1 sc0 nt
+LD 0x9bbb00 1 0 -1 -1 sc0 nt
+LD 0x9bbb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0x9c4400 1 -1 -1 sc0 nt
+ST 0x9c4480 1 -1 -1 sc0 nt
+LD 0x9ccc00 1 0 -1 -1 sc0 nt
+LD 0x9ccc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0x9d5500 1 -1 -1 sc0 nt
+ST 0x9d5580 1 -1 -1 sc0 nt
+LD 0x9ddd00 1 0 -1 -1 sc0 nt
+LD 0x9ddd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0x9e6600 1 -1 -1 sc0 nt
+ST 0x9e6680 1 -1 -1 sc0 nt
+LD 0x9eee00 1 0 -1 -1 sc0 nt
+LD 0x9eee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0x9f7700 1 -1 -1 sc0 nt
+ST 0x9f7780 1 -1 -1 sc0 nt
+LD 0x9fff00 1 0 -1 -1 sc0 nt
+LD 0x9fff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 4
+WAVE 0
+ST 0xa00000 1 -1 -1 sc0 nt
+ST 0xa00080 1 -1 -1 sc0 nt
+LD 0xa08800 1 0 -1 -1 sc0 nt
+LD 0xa08880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0xa11100 1 -1 -1 sc0 nt
+ST 0xa11180 1 -1 -1 sc0 nt
+LD 0xa19900 1 0 -1 -1 sc0 nt
+LD 0xa19980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0xa22200 1 -1 -1 sc0 nt
+ST 0xa22280 1 -1 -1 sc0 nt
+LD 0xa2aa00 1 0 -1 -1 sc0 nt
+LD 0xa2aa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0xa33300 1 -1 -1 sc0 nt
+ST 0xa33380 1 -1 -1 sc0 nt
+LD 0xa3bb00 1 0 -1 -1 sc0 nt
+LD 0xa3bb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0xa44400 1 -1 -1 sc0 nt
+ST 0xa44480 1 -1 -1 sc0 nt
+LD 0xa4cc00 1 0 -1 -1 sc0 nt
+LD 0xa4cc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0xa55500 1 -1 -1 sc0 nt
+ST 0xa55580 1 -1 -1 sc0 nt
+LD 0xa5dd00 1 0 -1 -1 sc0 nt
+LD 0xa5dd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0xa66600 1 -1 -1 sc0 nt
+ST 0xa66680 1 -1 -1 sc0 nt
+LD 0xa6ee00 1 0 -1 -1 sc0 nt
+LD 0xa6ee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0xa77700 1 -1 -1 sc0 nt
+ST 0xa77780 1 -1 -1 sc0 nt
+LD 0xa7ff00 1 0 -1 -1 sc0 nt
+LD 0xa7ff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 5
+WAVE 0
+ST 0xa80000 1 -1 -1 sc0 nt
+ST 0xa80080 1 -1 -1 sc0 nt
+LD 0xa88800 1 0 -1 -1 sc0 nt
+LD 0xa88880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0xa91100 1 -1 -1 sc0 nt
+ST 0xa91180 1 -1 -1 sc0 nt
+LD 0xa99900 1 0 -1 -1 sc0 nt
+LD 0xa99980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0xaa2200 1 -1 -1 sc0 nt
+ST 0xaa2280 1 -1 -1 sc0 nt
+LD 0xaaaa00 1 0 -1 -1 sc0 nt
+LD 0xaaaa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0xab3300 1 -1 -1 sc0 nt
+ST 0xab3380 1 -1 -1 sc0 nt
+LD 0xabbb00 1 0 -1 -1 sc0 nt
+LD 0xabbb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0xac4400 1 -1 -1 sc0 nt
+ST 0xac4480 1 -1 -1 sc0 nt
+LD 0xaccc00 1 0 -1 -1 sc0 nt
+LD 0xaccc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0xad5500 1 -1 -1 sc0 nt
+ST 0xad5580 1 -1 -1 sc0 nt
+LD 0xaddd00 1 0 -1 -1 sc0 nt
+LD 0xaddd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0xae6600 1 -1 -1 sc0 nt
+ST 0xae6680 1 -1 -1 sc0 nt
+LD 0xaeee00 1 0 -1 -1 sc0 nt
+LD 0xaeee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0xaf7700 1 -1 -1 sc0 nt
+ST 0xaf7780 1 -1 -1 sc0 nt
+LD 0xafff00 1 0 -1 -1 sc0 nt
+LD 0xafff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 6
+WAVE 0
+ST 0xb00000 1 -1 -1 sc0 nt
+ST 0xb00080 1 -1 -1 sc0 nt
+LD 0xb08800 1 0 -1 -1 sc0 nt
+LD 0xb08880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0xb11100 1 -1 -1 sc0 nt
+ST 0xb11180 1 -1 -1 sc0 nt
+LD 0xb19900 1 0 -1 -1 sc0 nt
+LD 0xb19980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0xb22200 1 -1 -1 sc0 nt
+ST 0xb22280 1 -1 -1 sc0 nt
+LD 0xb2aa00 1 0 -1 -1 sc0 nt
+LD 0xb2aa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0xb33300 1 -1 -1 sc0 nt
+ST 0xb33380 1 -1 -1 sc0 nt
+LD 0xb3bb00 1 0 -1 -1 sc0 nt
+LD 0xb3bb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0xb44400 1 -1 -1 sc0 nt
+ST 0xb44480 1 -1 -1 sc0 nt
+LD 0xb4cc00 1 0 -1 -1 sc0 nt
+LD 0xb4cc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0xb55500 1 -1 -1 sc0 nt
+ST 0xb55580 1 -1 -1 sc0 nt
+LD 0xb5dd00 1 0 -1 -1 sc0 nt
+LD 0xb5dd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0xb66600 1 -1 -1 sc0 nt
+ST 0xb66680 1 -1 -1 sc0 nt
+LD 0xb6ee00 1 0 -1 -1 sc0 nt
+LD 0xb6ee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0xb77700 1 -1 -1 sc0 nt
+ST 0xb77780 1 -1 -1 sc0 nt
+LD 0xb7ff00 1 0 -1 -1 sc0 nt
+LD 0xb7ff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 7
+WAVE 0
+ST 0xb80000 1 -1 -1 sc0 nt
+ST 0xb80080 1 -1 -1 sc0 nt
+LD 0xb88800 1 0 -1 -1 sc0 nt
+LD 0xb88880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0xb91100 1 -1 -1 sc0 nt
+ST 0xb91180 1 -1 -1 sc0 nt
+LD 0xb99900 1 0 -1 -1 sc0 nt
+LD 0xb99980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0xba2200 1 -1 -1 sc0 nt
+ST 0xba2280 1 -1 -1 sc0 nt
+LD 0xbaaa00 1 0 -1 -1 sc0 nt
+LD 0xbaaa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0xbb3300 1 -1 -1 sc0 nt
+ST 0xbb3380 1 -1 -1 sc0 nt
+LD 0xbbbb00 1 0 -1 -1 sc0 nt
+LD 0xbbbb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0xbc4400 1 -1 -1 sc0 nt
+ST 0xbc4480 1 -1 -1 sc0 nt
+LD 0xbccc00 1 0 -1 -1 sc0 nt
+LD 0xbccc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0xbd5500 1 -1 -1 sc0 nt
+ST 0xbd5580 1 -1 -1 sc0 nt
+LD 0xbddd00 1 0 -1 -1 sc0 nt
+LD 0xbddd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0xbe6600 1 -1 -1 sc0 nt
+ST 0xbe6680 1 -1 -1 sc0 nt
+LD 0xbeee00 1 0 -1 -1 sc0 nt
+LD 0xbeee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0xbf7700 1 -1 -1 sc0 nt
+ST 0xbf7780 1 -1 -1 sc0 nt
+LD 0xbfff00 1 0 -1 -1 sc0 nt
+LD 0xbfff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 8
+WAVE 0
+ST 0xc00000 1 -1 -1 sc0 nt
+ST 0xc00080 1 -1 -1 sc0 nt
+LD 0xc08800 1 0 -1 -1 sc0 nt
+LD 0xc08880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0xc11100 1 -1 -1 sc0 nt
+ST 0xc11180 1 -1 -1 sc0 nt
+LD 0xc19900 1 0 -1 -1 sc0 nt
+LD 0xc19980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0xc22200 1 -1 -1 sc0 nt
+ST 0xc22280 1 -1 -1 sc0 nt
+LD 0xc2aa00 1 0 -1 -1 sc0 nt
+LD 0xc2aa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0xc33300 1 -1 -1 sc0 nt
+ST 0xc33380 1 -1 -1 sc0 nt
+LD 0xc3bb00 1 0 -1 -1 sc0 nt
+LD 0xc3bb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0xc44400 1 -1 -1 sc0 nt
+ST 0xc44480 1 -1 -1 sc0 nt
+LD 0xc4cc00 1 0 -1 -1 sc0 nt
+LD 0xc4cc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0xc55500 1 -1 -1 sc0 nt
+ST 0xc55580 1 -1 -1 sc0 nt
+LD 0xc5dd00 1 0 -1 -1 sc0 nt
+LD 0xc5dd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0xc66600 1 -1 -1 sc0 nt
+ST 0xc66680 1 -1 -1 sc0 nt
+LD 0xc6ee00 1 0 -1 -1 sc0 nt
+LD 0xc6ee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0xc77700 1 -1 -1 sc0 nt
+ST 0xc77780 1 -1 -1 sc0 nt
+LD 0xc7ff00 1 0 -1 -1 sc0 nt
+LD 0xc7ff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 9
+WAVE 0
+ST 0xc80000 1 -1 -1 sc0 nt
+ST 0xc80080 1 -1 -1 sc0 nt
+LD 0xc88800 1 0 -1 -1 sc0 nt
+LD 0xc88880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0xc91100 1 -1 -1 sc0 nt
+ST 0xc91180 1 -1 -1 sc0 nt
+LD 0xc99900 1 0 -1 -1 sc0 nt
+LD 0xc99980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0xca2200 1 -1 -1 sc0 nt
+ST 0xca2280 1 -1 -1 sc0 nt
+LD 0xcaaa00 1 0 -1 -1 sc0 nt
+LD 0xcaaa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0xcb3300 1 -1 -1 sc0 nt
+ST 0xcb3380 1 -1 -1 sc0 nt
+LD 0xcbbb00 1 0 -1 -1 sc0 nt
+LD 0xcbbb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0xcc4400 1 -1 -1 sc0 nt
+ST 0xcc4480 1 -1 -1 sc0 nt
+LD 0xcccc00 1 0 -1 -1 sc0 nt
+LD 0xcccc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0xcd5500 1 -1 -1 sc0 nt
+ST 0xcd5580 1 -1 -1 sc0 nt
+LD 0xcddd00 1 0 -1 -1 sc0 nt
+LD 0xcddd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0xce6600 1 -1 -1 sc0 nt
+ST 0xce6680 1 -1 -1 sc0 nt
+LD 0xceee00 1 0 -1 -1 sc0 nt
+LD 0xceee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0xcf7700 1 -1 -1 sc0 nt
+ST 0xcf7780 1 -1 -1 sc0 nt
+LD 0xcfff00 1 0 -1 -1 sc0 nt
+LD 0xcfff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 10
+WAVE 0
+ST 0xd00000 1 -1 -1 sc0 nt
+ST 0xd00080 1 -1 -1 sc0 nt
+LD 0xd08800 1 0 -1 -1 sc0 nt
+LD 0xd08880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0xd11100 1 -1 -1 sc0 nt
+ST 0xd11180 1 -1 -1 sc0 nt
+LD 0xd19900 1 0 -1 -1 sc0 nt
+LD 0xd19980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0xd22200 1 -1 -1 sc0 nt
+ST 0xd22280 1 -1 -1 sc0 nt
+LD 0xd2aa00 1 0 -1 -1 sc0 nt
+LD 0xd2aa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0xd33300 1 -1 -1 sc0 nt
+ST 0xd33380 1 -1 -1 sc0 nt
+LD 0xd3bb00 1 0 -1 -1 sc0 nt
+LD 0xd3bb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0xd44400 1 -1 -1 sc0 nt
+ST 0xd44480 1 -1 -1 sc0 nt
+LD 0xd4cc00 1 0 -1 -1 sc0 nt
+LD 0xd4cc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0xd55500 1 -1 -1 sc0 nt
+ST 0xd55580 1 -1 -1 sc0 nt
+LD 0xd5dd00 1 0 -1 -1 sc0 nt
+LD 0xd5dd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0xd66600 1 -1 -1 sc0 nt
+ST 0xd66680 1 -1 -1 sc0 nt
+LD 0xd6ee00 1 0 -1 -1 sc0 nt
+LD 0xd6ee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0xd77700 1 -1 -1 sc0 nt
+ST 0xd77780 1 -1 -1 sc0 nt
+LD 0xd7ff00 1 0 -1 -1 sc0 nt
+LD 0xd7ff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 11
+WAVE 0
+ST 0xd80000 1 -1 -1 sc0 nt
+ST 0xd80080 1 -1 -1 sc0 nt
+LD 0xd88800 1 0 -1 -1 sc0 nt
+LD 0xd88880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0xd91100 1 -1 -1 sc0 nt
+ST 0xd91180 1 -1 -1 sc0 nt
+LD 0xd99900 1 0 -1 -1 sc0 nt
+LD 0xd99980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0xda2200 1 -1 -1 sc0 nt
+ST 0xda2280 1 -1 -1 sc0 nt
+LD 0xdaaa00 1 0 -1 -1 sc0 nt
+LD 0xdaaa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0xdb3300 1 -1 -1 sc0 nt
+ST 0xdb3380 1 -1 -1 sc0 nt
+LD 0xdbbb00 1 0 -1 -1 sc0 nt
+LD 0xdbbb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0xdc4400 1 -1 -1 sc0 nt
+ST 0xdc4480 1 -1 -1 sc0 nt
+LD 0xdccc00 1 0 -1 -1 sc0 nt
+LD 0xdccc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0xdd5500 1 -1 -1 sc0 nt
+ST 0xdd5580 1 -1 -1 sc0 nt
+LD 0xdddd00 1 0 -1 -1 sc0 nt
+LD 0xdddd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0xde6600 1 -1 -1 sc0 nt
+ST 0xde6680 1 -1 -1 sc0 nt
+LD 0xdeee00 1 0 -1 -1 sc0 nt
+LD 0xdeee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0xdf7700 1 -1 -1 sc0 nt
+ST 0xdf7780 1 -1 -1 sc0 nt
+LD 0xdfff00 1 0 -1 -1 sc0 nt
+LD 0xdfff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 12
+WAVE 0
+ST 0xe00000 1 -1 -1 sc0 nt
+ST 0xe00080 1 -1 -1 sc0 nt
+LD 0xe08800 1 0 -1 -1 sc0 nt
+LD 0xe08880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0xe11100 1 -1 -1 sc0 nt
+ST 0xe11180 1 -1 -1 sc0 nt
+LD 0xe19900 1 0 -1 -1 sc0 nt
+LD 0xe19980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0xe22200 1 -1 -1 sc0 nt
+ST 0xe22280 1 -1 -1 sc0 nt
+LD 0xe2aa00 1 0 -1 -1 sc0 nt
+LD 0xe2aa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0xe33300 1 -1 -1 sc0 nt
+ST 0xe33380 1 -1 -1 sc0 nt
+LD 0xe3bb00 1 0 -1 -1 sc0 nt
+LD 0xe3bb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0xe44400 1 -1 -1 sc0 nt
+ST 0xe44480 1 -1 -1 sc0 nt
+LD 0xe4cc00 1 0 -1 -1 sc0 nt
+LD 0xe4cc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0xe55500 1 -1 -1 sc0 nt
+ST 0xe55580 1 -1 -1 sc0 nt
+LD 0xe5dd00 1 0 -1 -1 sc0 nt
+LD 0xe5dd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0xe66600 1 -1 -1 sc0 nt
+ST 0xe66680 1 -1 -1 sc0 nt
+LD 0xe6ee00 1 0 -1 -1 sc0 nt
+LD 0xe6ee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0xe77700 1 -1 -1 sc0 nt
+ST 0xe77780 1 -1 -1 sc0 nt
+LD 0xe7ff00 1 0 -1 -1 sc0 nt
+LD 0xe7ff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 13
+WAVE 0
+ST 0xe80000 1 -1 -1 sc0 nt
+ST 0xe80080 1 -1 -1 sc0 nt
+LD 0xe88800 1 0 -1 -1 sc0 nt
+LD 0xe88880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0xe91100 1 -1 -1 sc0 nt
+ST 0xe91180 1 -1 -1 sc0 nt
+LD 0xe99900 1 0 -1 -1 sc0 nt
+LD 0xe99980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0xea2200 1 -1 -1 sc0 nt
+ST 0xea2280 1 -1 -1 sc0 nt
+LD 0xeaaa00 1 0 -1 -1 sc0 nt
+LD 0xeaaa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0xeb3300 1 -1 -1 sc0 nt
+ST 0xeb3380 1 -1 -1 sc0 nt
+LD 0xebbb00 1 0 -1 -1 sc0 nt
+LD 0xebbb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0xec4400 1 -1 -1 sc0 nt
+ST 0xec4480 1 -1 -1 sc0 nt
+LD 0xeccc00 1 0 -1 -1 sc0 nt
+LD 0xeccc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0xed5500 1 -1 -1 sc0 nt
+ST 0xed5580 1 -1 -1 sc0 nt
+LD 0xeddd00 1 0 -1 -1 sc0 nt
+LD 0xeddd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0xee6600 1 -1 -1 sc0 nt
+ST 0xee6680 1 -1 -1 sc0 nt
+LD 0xeeee00 1 0 -1 -1 sc0 nt
+LD 0xeeee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0xef7700 1 -1 -1 sc0 nt
+ST 0xef7780 1 -1 -1 sc0 nt
+LD 0xefff00 1 0 -1 -1 sc0 nt
+LD 0xefff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 14
+WAVE 0
+ST 0xf00000 1 -1 -1 sc0 nt
+ST 0xf00080 1 -1 -1 sc0 nt
+LD 0xf08800 1 0 -1 -1 sc0 nt
+LD 0xf08880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0xf11100 1 -1 -1 sc0 nt
+ST 0xf11180 1 -1 -1 sc0 nt
+LD 0xf19900 1 0 -1 -1 sc0 nt
+LD 0xf19980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0xf22200 1 -1 -1 sc0 nt
+ST 0xf22280 1 -1 -1 sc0 nt
+LD 0xf2aa00 1 0 -1 -1 sc0 nt
+LD 0xf2aa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0xf33300 1 -1 -1 sc0 nt
+ST 0xf33380 1 -1 -1 sc0 nt
+LD 0xf3bb00 1 0 -1 -1 sc0 nt
+LD 0xf3bb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0xf44400 1 -1 -1 sc0 nt
+ST 0xf44480 1 -1 -1 sc0 nt
+LD 0xf4cc00 1 0 -1 -1 sc0 nt
+LD 0xf4cc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0xf55500 1 -1 -1 sc0 nt
+ST 0xf55580 1 -1 -1 sc0 nt
+LD 0xf5dd00 1 0 -1 -1 sc0 nt
+LD 0xf5dd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0xf66600 1 -1 -1 sc0 nt
+ST 0xf66680 1 -1 -1 sc0 nt
+LD 0xf6ee00 1 0 -1 -1 sc0 nt
+LD 0xf6ee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0xf77700 1 -1 -1 sc0 nt
+ST 0xf77780 1 -1 -1 sc0 nt
+LD 0xf7ff00 1 0 -1 -1 sc0 nt
+LD 0xf7ff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG
+WG 15
+WAVE 0
+ST 0xf80000 1 -1 -1 sc0 nt
+ST 0xf80080 1 -1 -1 sc0 nt
+LD 0xf88800 1 0 -1 -1 sc0 nt
+LD 0xf88880 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 1
+ST 0xf91100 1 -1 -1 sc0 nt
+ST 0xf91180 1 -1 -1 sc0 nt
+LD 0xf99900 1 0 -1 -1 sc0 nt
+LD 0xf99980 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 2
+ST 0xfa2200 1 -1 -1 sc0 nt
+ST 0xfa2280 1 -1 -1 sc0 nt
+LD 0xfaaa00 1 0 -1 -1 sc0 nt
+LD 0xfaaa80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 3
+ST 0xfb3300 1 -1 -1 sc0 nt
+ST 0xfb3380 1 -1 -1 sc0 nt
+LD 0xfbbb00 1 0 -1 -1 sc0 nt
+LD 0xfbbb80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 4
+ST 0xfc4400 1 -1 -1 sc0 nt
+ST 0xfc4480 1 -1 -1 sc0 nt
+LD 0xfccc00 1 0 -1 -1 sc0 nt
+LD 0xfccc80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 5
+ST 0xfd5500 1 -1 -1 sc0 nt
+ST 0xfd5580 1 -1 -1 sc0 nt
+LD 0xfddd00 1 0 -1 -1 sc0 nt
+LD 0xfddd80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 6
+ST 0xfe6600 1 -1 -1 sc0 nt
+ST 0xfe6680 1 -1 -1 sc0 nt
+LD 0xfeee00 1 0 -1 -1 sc0 nt
+LD 0xfeee80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+WAVE 7
+ST 0xff7700 1 -1 -1 sc0 nt
+ST 0xff7780 1 -1 -1 sc0 nt
+LD 0xffff00 1 0 -1 -1 sc0 nt
+LD 0xffff80 1 1 -1 -1 sc0 nt
+WAITCNT 0 0
+EXIT
+ENDWAVE
+ENDWG

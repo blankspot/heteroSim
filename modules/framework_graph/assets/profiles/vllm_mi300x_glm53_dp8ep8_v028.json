@@ -1,0 +1,58 @@
+{
+  "profile_id": "vllm_mi300x_glm53_dp8ep8_v028",
+  "provenance": {
+    "source_title": "Long Context, One Node: Serving GLM-5.3-FP8 on MI300X with DP8+EP8 (ROCm Blogs, Oct 14, 2026)",
+    "source_url": "https://rocm.blogs.amd.com/artificial-intelligence/glm53-mi300x-vllm/README.html",
+    "docker_image": "vllm/vllm-openai-rocm:v0.28.0 (+ AITER PR#4365 & PR#5563)",
+    "framework": "vLLM v0.28.0 (V2 Model Runner)",
+    "rocm_version": "ROCm 7.2.3",
+    "hardware": "8x AMD Instinct MI300X (gfx942, 192 GB HBM3 each, 1536 GB node)",
+    "model": "zai-org/GLM-5.3 (744B MoE, ~39B active, FP8 weights + FP8 MLA/DSA KV)",
+    "workload": "vllm bench serve, synthetic random tokens, prefix caching disabled, max-concurrency=128, num-prompts=128",
+    "launch_command": "VLLM_GCN_ARCH=gfx942 VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 VLLM_ROCM_USE_AITER_MLA=1 VLLM_ROCM_USE_AITER_FP8BMM=0 VLLM_ROCM_USE_AITER_FP4BMM=0 vllm serve /mnt/models/GLM-5.3-FP8 --tensor-parallel-size 1 --data-parallel-size 8 --data-parallel-size-local 8 --enable-expert-parallel --quantization fp8 --kv-cache-dtype fp8 --max-model-len 202752 --max-num-batched-tokens 8192 --no-enable-prefix-caching --gpu-memory-utilization 0.9 --trust-remote-code"
+  },
+  "framework": "vllm",
+  "display_name": "vLLM v0.28.0 MI300X GLM-5.3-FP8 (DP8+EP8 vs TP=8)",
+  "scheduler_policy": "unified_chunked",
+  "queue_policy": "fcfs",
+  "enable_mixed_chunk": true,
+  "chunked_prefill_size": 8192,
+  "max_prefill_tokens": 8192,
+  "max_running_requests": 256,
+  "overlap_scheduler": true,
+  "hip_graph_mode": "piecewise",
+  "prefix_cache_enabled": false,
+  "kv_block_size": 16,
+  "kv_cache_dtype": "fp8",
+  "gpu_mem_utilization": 0.9,
+  "use_aiter": true,
+  "aiter_mla": true,
+  "aiter_moe": true,
+  "aiter_fp8bmm": false,
+  "fused_decode_mla": true,
+  "quick_reduce_quant": "none",
+  "mori_overlap_mode": "serial",
+  "mori_quant": "fp8-blockwise",
+  "measured_reference": {
+    "96k_32k_c128": {
+      "isl": 98304,
+      "osl": 32768,
+      "concurrency": 128,
+      "tp8_output_tok_s": 431.8,
+      "tp8_tpot_med_ms": 26.8,
+      "dp8ep8_output_tok_s": 1065.6,
+      "dp8ep8_tpot_med_ms": 62.7,
+      "dp8ep8_vs_tp8_pct": 147.0
+    },
+    "8k_1k_c128": {
+      "isl": 8192,
+      "osl": 1024,
+      "concurrency": 128,
+      "tp8_output_tok_s": 1531.9,
+      "tp8_tpot_med_ms": 66.4,
+      "dp8ep8_output_tok_s": 1125.6,
+      "dp8ep8_tpot_med_ms": 81.2,
+      "dp8ep8_vs_tp8_pct": -26.0
+    }
+  }
+}

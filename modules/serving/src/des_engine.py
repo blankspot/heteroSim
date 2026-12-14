@@ -1,0 +1,623 @@
+"""
+modules/serving/src/des_engine.py — Layer 4 `cycle` mode: Event-driven Single-Node Serving DES.
+
+Faithfully models real SGLang & vLLM V1 serving runtime mechanics:
+  - Per-DP-rank independent schedulers (`chunked_prefill_size` & `max_running_requests` per rank)
+  - vLLM V1 decode-first unified token budget vs SGLang prefill-first + dynamic `new_token_ratio`
+  - Authentic recompute preemption (preserves already-emitted `generated_tokens`, recomputes
+    `isl + generated_tokens`, no throughput double-counting, captures real ITL P99 spikes)
+  - Refcounted RadixCache / Paged APC shared prefix blocks & LRU prefix eviction
+  - True steady-state measurement window `[win_start_ms, win_end_ms]` (zero drain-tail bias).
+"""
+from __future__ import annotations
+
+import heapq
+import math
+import random
+
+from modules.framework_graph.src.adapter import (
+    compute_model_hbm_budget,
+    estimate_hip_graph_workspace_gb,
+    estimate_spec_draft_weight_gb,
+    resolve_parallel_topology,
+)
+from .kv_cache import DPClusterKVCache, Request
+
+
+def _percentile(vals, pct):
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int(math.ceil((pct / 100.0) * len(s))) - 1))
+    return s[idx]
+
+
+class SingleNodeServingDES:
+    def __init__(self, oracle, model, gpu, profile, parallel="ep8", seed=42, hbm_budget=None, topology=None):
+        self.oracle = oracle
+        self.model = model
+        self.gpu = gpu
+        self.profile = profile
+        self.topology = topology or getattr(oracle, "topology", None) or resolve_parallel_topology(
+            parallel=parallel, num_gpus=int(gpu.get("num_gpus", 8)), profile=profile, model=model
+        )
+        self.parallel = self.topology["parallel"]
+        self.rng = random.Random(seed)
+        if hbm_budget:
+            self.hbm_budget = dict(hbm_budget)
+        else:
+            eplb_extra = int(profile.get("eplb_num_redundant_experts", 0)) if profile.get("eplb_enabled", False) else 0
+            kv_scale_ov = float(profile.get("kv_scale_overhead_ratio", 0.0) or 0.0)
+            if kv_scale_ov == 0.0 and float(model.get("kv_dtype_bytes", 2.0)) <= 1.0:
+                kv_scale_ov = 0.03125
+            self.hbm_budget = compute_model_hbm_budget(
+                model,
+                gpu["name_key"],
+                parallel=self.parallel,
+                num_gpus=self.topology["world_size"],
+                gpu_mem_util=profile.get("gpu_mem_utilization", 0.90),
+                eplb_num_redundant_experts=eplb_extra,
+                activation_headroom_gb=profile.get("activation_headroom_gb", 14.0),
+                kv_scale_overhead_ratio=kv_scale_ov,
+                spec_draft_weight_gb=estimate_spec_draft_weight_gb(model, profile, topology=self.topology),
+                topology=self.topology,
+                hip_graph_workspace_gb=estimate_hip_graph_workspace_gb(profile),
+                framework=profile.get("framework", ""),
+            )
+
+    def _sample_mtp_accepted(self, use_mtp):
+        if not use_mtp or self.oracle.mtp_k <= 0:
+            return 1
+        steps = max(self.oracle.mtp_k, int(self.profile.get("spec_num_steps", self.oracle.mtp_k)))
+        topk = max(1, int(self.profile.get("spec_eagle_topk", 1)))
+        eff_alpha = min(0.97, 1.0 - math.pow(1.0 - self.oracle.mtp_alpha, math.sqrt(topk)))
+        acc = 1
+        for _ in range(steps):
+            if self.rng.random() < eff_alpha:
+                acc += 1
+            else:
+                break
+        return acc
+
+    def _sample_skew(self, is_prefill_dominant):
+        if is_prefill_dominant:
+            raw = max(1.0, self.profile.get("skew_prefill_mean", 1.15))
+        else:
+            mu = self.profile.get("skew_decode_mean", 1.25)
+            sd = self.profile.get("skew_decode_std", 0.15)
+            raw = max(1.0, min(3.5, self.rng.gauss(mu, sd)))
+        if self.profile.get("eplb_enabled", False):
+            red = float(self.profile.get("eplb_skew_reduction_factor", 0.45))
+            raw = 1.0 + (raw - 1.0) * max(0.1, min(1.0, red))
+        return raw
+
+    def _select_dp_rank(self, req, dp_ranks, running, waiting, rr_counter):
+        if dp_ranks <= 1:
+            return 0
+        lb = self.profile.get("dp_lb_policy", "round_robin")
+        if lb == "round_robin":
+            return rr_counter % dp_ranks
+
+        req_counts = [0] * dp_ranks
+        tok_loads = [0] * dp_ranks
+        for r in running:
+            req_counts[r.dp_rank] += 1
+            tok_loads[r.dp_rank] += r.current_kv_len + r.remaining_prefill
+        for r in waiting:
+            req_counts[r.dp_rank] += 1
+            tok_loads[r.dp_rank] += r.remaining_prefill
+
+        if lb == "shortest_queue":
+            return min(range(dp_ranks), key=lambda d: (req_counts[d], tok_loads[d]))
+        if lb == "minimum_tokens":
+            return min(range(dp_ranks), key=lambda d: (tok_loads[d], req_counts[d]))
+        if lb == "cache_aware":
+            aff = req.prefix_group % dp_ranks
+            min_q = min(req_counts)
+            if req.prefix_hit_tokens > 0 and req_counts[aff] <= max(min_q + 2, int(min_q * 1.5)):
+                return aff
+            return min(range(dp_ranks), key=lambda d: (req_counts[d], tok_loads[d]))
+        return rr_counter % dp_ranks
+
+    @staticmethod
+    def _preempt_request(req, kv_cluster, running, waiting):
+        """
+        Authentic SGLang / vLLM recompute preemption:
+          - Frees held KV blocks & decrements shared prefix refcount.
+          - Preserves already-streamed `generated_tokens` and `first_token_ms`.
+          - Sets `recompute_target_tokens = isl + generated_tokens` and rewinds `prefilled_tokens`
+            to cached prefix (or 0 if prefix was evicted) so the next admission faithfully pays
+            KV recompute compute without discarding or double-counting emitted output tokens.
+        """
+        kv_cluster.release_request(req)
+        kv_cluster.record_preemption(req)
+        req.preempt_count += 1
+        req.recompute_target_tokens = req.isl + req.generated_tokens
+        pool = kv_cluster.pool(req.dp_rank)
+        kept_prefix = req.prefix_hit_tokens if (req.prefix_hit_tokens > 0 and pool.has_cached_prefix(req.prefix_group)) else 0
+        req.prefilled_tokens = min(kept_prefix, req.recompute_target_tokens)
+        if req in running:
+            running.remove(req)
+        waiting.insert(0, req)
+
+    def run(self, mode="closed-loop", concurrency=16, qps=2.0, num_requests=48,
+            isl=8192, osl=1024, prefix_hit_rate=0.0, warmup_reqs=None, workload_dist="inferencex"):
+        """
+        Run single-node serving DES and return detailed framework-level metrics.
+        """
+        dp_ranks = max(1, int(self.hbm_budget["dp_ranks"]))
+        block_size = max(1, int(self.profile.get("kv_block_size", 1)))
+        prefix_cache_enabled = bool(self.profile.get("prefix_cache_enabled", True))
+        kv_cluster = DPClusterKVCache(
+            dp_ranks=dp_ranks,
+            max_tokens_per_rank=self.hbm_budget["max_tokens_per_gpu"],
+            block_size=block_size,
+            high_watermark=self.profile.get("kv_high_watermark", 0.95),
+            enable_prefix_sharing=prefix_cache_enabled,
+        )
+        chunk_budget = max(64, int(self.profile.get("chunked_prefill_size", 4096)))
+        max_prefill_tokens = int(self.profile.get("max_prefill_tokens", max(chunk_budget, 16384)))
+        long_pf_thresh = int(self.profile.get("long_prefill_token_threshold", 0) or 0)
+        max_running_per_rank = max(1, int(self.profile.get("max_running_requests", 256)))
+        policy = self.profile.get("scheduler_policy", "prefill_prioritized_chunked")
+        queue_policy = self.profile.get("queue_policy", "lpm")
+        enable_mixed_chunk = bool(self.profile.get("enable_mixed_chunk", policy == "unified_chunked"))
+        dp_sync_mode = str(self.profile.get("dp_attn_sync_mode", "mode_align") or "mode_align").lower()
+        preemption_mode = self.profile.get("preemption_mode", "recompute_lifo")
+        retract_fraction = float(self.profile.get("retract_fraction", 0.25))
+        init_new_tok_ratio = float(self.profile.get("init_new_token_ratio", 0.70 if policy != "unified_chunked" else 1.0))
+        min_new_tok_ratio = float(self.profile.get("min_new_token_ratio", 0.20))
+        cur_new_tok_ratio = init_new_tok_ratio
+        conservativeness = float(self.profile.get("schedule_conservativeness", 1.0))
+        eplb_enabled = bool(self.profile.get("eplb_enabled", False))
+        eplb_interval = max(1, int(self.profile.get("eplb_rebalance_interval", 1000)))
+        eplb_overhead_ms = float(self.profile.get("eplb_rebalance_overhead_ms", 12.0))
+
+        if warmup_reqs is None:
+            warmup_reqs = (concurrency * 2) if (mode == "closed-loop" and num_requests >= concurrency * 4) else min(concurrency, num_requests // 4)
+        drain_reqs = min(concurrency, num_requests // 4) if (mode == "closed-loop" and num_requests >= concurrency * 3 and warmup_reqs > 0) else 0
+        steady_end_completed = max(warmup_reqs + 1, num_requests - drain_reqs)
+
+        future_arrivals = []
+        next_req_id = 0
+        rr_counter = 0
+
+        def make_req(arr_ms):
+            nonlocal next_req_id
+            rid = next_req_id
+            next_req_id += 1
+            if workload_dist == "inferencex":
+                r_isl = max(64, int(isl * self.rng.uniform(0.80, 1.00)))
+                r_osl = max(1, int(round(osl * self.rng.uniform(0.80, 1.00))))
+            else:
+                r_isl = max(64, int(isl * self.rng.uniform(0.92, 1.08)))
+                r_osl = max(1, int(round(osl * self.rng.uniform(0.90, 1.10))))
+            if prefix_cache_enabled and prefix_hit_rate > 0.0:
+                raw_hit = int(r_isl * max(0.0, min(0.95, prefix_hit_rate)))
+                hit_tok = (raw_hit // block_size) * block_size
+            else:
+                hit_tok = 0
+            # Group concurrent requests into shared prefix buckets (up to 4 system prompts per rank)
+            n_prompt_groups = max(1, dp_ranks * 2)
+            return Request(
+                req_id=rid, arrival_ms=arr_ms, isl=r_isl, osl=r_osl,
+                prefix_hit_tokens=hit_tok, prefilled_tokens=hit_tok,
+                recompute_target_tokens=r_isl,
+                prefix_group=(rid % n_prompt_groups),
+            )
+
+        waiting = []
+        running = []
+        completed = []
+
+        if mode == "closed-loop":
+            for i in range(min(concurrency, num_requests)):
+                req = make_req(i * 15.0)
+                heapq.heappush(future_arrivals, (req.arrival_ms, req.req_id, req))
+            total_to_spawn = num_requests
+        else:
+            t_arr = 0.0
+            for _ in range(num_requests):
+                t_arr += self.rng.expovariate(max(1e-4, qps)) * 1000.0
+                req = make_req(t_arr)
+                heapq.heappush(future_arrivals, (req.arrival_ms, req.req_id, req))
+            total_to_spawn = num_requests
+
+        t_now = 0.0
+        steps = 0
+        graph_steps = 0
+        piecewise_steps = 0
+        mixed_steps = 0
+        host_bound_steps = 0
+        spec_disabled_steps = 0
+        tbo_active_steps = 0
+        eplb_rebalances = 0
+        dp_imbalance_sum = 0.0
+        total_step_gpu_ms = 0.0
+        total_step_comm_ms = 0.0
+        total_dp_sync_ms = 0.0
+        active_exp_sum = 0.0
+
+        # True steady-state measurement window [win_start_ms, win_end_ms]
+        win_start_ms = 0.0 if warmup_reqs <= 0 else None
+        win_end_ms = None
+        win_out_tokens = 0
+        win_in_tokens = 0
+        win_completed = []
+        steady_conc_time_sum = 0.0
+        steady_time_sum = 0.0
+        total_recomputed_tokens = 0
+
+        extra_spec_slots_base = max(1, 1 + self.oracle.mtp_k, int(self.profile.get("spec_num_draft_tokens", 1 + self.oracle.mtp_k)))
+        extra_spec_slots_base += int(self.profile.get("spec_extra_kv_slots", 0))
+
+        while len(completed) < num_requests:
+            # 1. Admit newly arrived requests up to t_now and assign DP rank via dp_lb_policy
+            while future_arrivals and future_arrivals[0][0] <= t_now:
+                _, _, req = heapq.heappop(future_arrivals)
+                req.dp_rank = self._select_dp_rank(req, dp_ranks, running, waiting, rr_counter)
+                rr_counter += 1
+                waiting.append(req)
+
+            if not waiting and not running:
+                if future_arrivals:
+                    t_now = future_arrivals[0][0]
+                    continue
+                else:
+                    break
+
+            # Open steady-state measurement window once warmup completions have settled
+            if win_start_ms is None and len(completed) >= warmup_reqs:
+                win_start_ms = t_now
+
+            # Order waiting queue (LPM vs FCFS; preempted requests keep priority at front)
+            if queue_policy == "lpm" and len(waiting) > 1:
+                waiting.sort(key=lambda r: (0 if r.preempt_count > 0 else 1, -r.prefix_hit_tokens, r.arrival_ms))
+
+            # 2. Per-DP-Rank Scheduling (authentic independent per-rank schedulers!)
+            rank_running_cnt = [0] * dp_ranks
+            rank_decode_reqs = [[] for _ in range(dp_ranks)]
+            rank_prefill_reqs = [[] for _ in range(dp_ranks)]
+            for r in running:
+                rank_running_cnt[r.dp_rank] += 1
+                if r.is_prefill_done:
+                    rank_decode_reqs[r.dp_rank].append(r)
+                else:
+                    rank_prefill_reqs[r.dp_rank].append(r)
+
+            per_rank_budget = [min(chunk_budget, max_prefill_tokens) for _ in range(dp_ranks)]
+            rank_active_decodes = [[] for _ in range(dp_ranks)]
+            rank_scheduled_prefills = [[] for _ in range(dp_ranks)]
+            any_retract_this_step = False
+
+            if policy == "unified_chunked":
+                # --- vLLM V1 Unified Chunked Scheduler: DECODE-FIRST protects ITL ---
+                for d in range(dp_ranks):
+                    for req in list(rank_decode_reqs[d]):
+                        if per_rank_budget[d] <= 0:
+                            break
+                        if kv_cluster.ensure_request_blocks(req, req.current_kv_len + extra_spec_slots_base):
+                            rank_active_decodes[d].append(req)
+                            per_rank_budget[d] = max(0, per_rank_budget[d] - 1)
+                        else:
+                            self._preempt_request(req, kv_cluster, running, waiting)
+                            rank_running_cnt[d] = max(0, rank_running_cnt[d] - 1)
+                            any_retract_this_step = True
+
+                    # Running chunked prefills get next slice of remaining budget
+                    for req in list(rank_prefill_reqs[d]):
+                        if per_rank_budget[d] <= 0:
+                            break
+                        chunk = min(req.remaining_prefill, per_rank_budget[d])
+                        if long_pf_thresh > 0 and req.remaining_prefill > long_pf_thresh:
+                            chunk = min(chunk, long_pf_thresh)
+                        if kv_cluster.ensure_request_blocks(req, req.prefilled_tokens + chunk):
+                            rank_scheduled_prefills[d].append((req, chunk))
+                            per_rank_budget[d] -= chunk
+                        else:
+                            self._preempt_request(req, kv_cluster, running, waiting)
+                            rank_running_cnt[d] = max(0, rank_running_cnt[d] - 1)
+                            any_retract_this_step = True
+
+                # Admit waiting requests per rank with leftover token budget
+                still_waiting = []
+                for req in waiting:
+                    d = req.dp_rank
+                    if rank_running_cnt[d] < max_running_per_rank and per_rank_budget[d] > 0:
+                        first_chunk = min(req.remaining_prefill, per_rank_budget[d])
+                        if long_pf_thresh > 0 and req.remaining_prefill > long_pf_thresh:
+                            first_chunk = min(first_chunk, long_pf_thresh)
+                        target_kv = req.prefilled_tokens + first_chunk
+                        if (
+                            kv_cluster.can_admit(d, req, target_kv, conservativeness, cur_new_tok_ratio)
+                            and kv_cluster.ensure_request_blocks(req, target_kv)
+                        ):
+                            running.append(req)
+                            rank_running_cnt[d] += 1
+                            rank_scheduled_prefills[d].append((req, first_chunk))
+                            per_rank_budget[d] -= first_chunk
+                            continue
+                    still_waiting.append(req)
+                waiting = still_waiting
+            else:
+                # --- SGLang Prefill-Prioritized Scheduler: PREFILL-FIRST protects TTFT ---
+                still_waiting = []
+                for req in waiting:
+                    d = req.dp_rank
+                    if rank_running_cnt[d] < max_running_per_rank and per_rank_budget[d] > 0:
+                        first_chunk = min(req.remaining_prefill, per_rank_budget[d])
+                        if long_pf_thresh > 0 and req.remaining_prefill > long_pf_thresh:
+                            first_chunk = min(first_chunk, long_pf_thresh)
+                        target_kv = req.prefilled_tokens + first_chunk
+                        if (
+                            kv_cluster.can_admit(d, req, target_kv, conservativeness, cur_new_tok_ratio)
+                            and kv_cluster.ensure_request_blocks(req, target_kv)
+                        ):
+                            running.append(req)
+                            rank_running_cnt[d] += 1
+                            rank_scheduled_prefills[d].append((req, first_chunk))
+                            per_rank_budget[d] -= first_chunk
+                            continue
+                    still_waiting.append(req)
+                waiting = still_waiting
+
+                for d in range(dp_ranks):
+                    already_ids = {r.req_id for r, _ in rank_scheduled_prefills[d]}
+                    for req in rank_prefill_reqs[d]:
+                        if req.req_id in already_ids or per_rank_budget[d] <= 0:
+                            continue
+                        chunk = min(req.remaining_prefill, per_rank_budget[d])
+                        if long_pf_thresh > 0 and req.remaining_prefill > long_pf_thresh:
+                            chunk = min(chunk, long_pf_thresh)
+                        if kv_cluster.ensure_request_blocks(req, req.prefilled_tokens + chunk):
+                            rank_scheduled_prefills[d].append((req, chunk))
+                            per_rank_budget[d] -= chunk
+
+                any_pf_cluster = any(len(rank_scheduled_prefills[d]) > 0 for d in range(dp_ranks))
+                for d in range(dp_ranks):
+                    rank_has_pf = len(rank_scheduled_prefills[d]) > 0
+                    # SGLang DP-Attention `mode_align`: if any rank runs prefill and mixed-chunk is off,
+                    # all ranks align on the prefill step so pure-decode steps remain 100% Full HIP Graph.
+                    if enable_mixed_chunk:
+                        run_dec_d = True
+                    elif dp_sync_mode == "mode_align":
+                        run_dec_d = not any_pf_cluster
+                    else:
+                        run_dec_d = not rank_has_pf
+                    if not run_dec_d:
+                        continue
+
+                    retracted_rank = False
+                    for req in list(rank_decode_reqs[d]):
+                        if retracted_rank:
+                            break
+                        if kv_cluster.ensure_request_blocks(req, req.current_kv_len + extra_spec_slots_base):
+                            rank_active_decodes[d].append(req)
+                        else:
+                            any_retract_this_step = True
+                            if preemption_mode == "retract_batch":
+                                rank_decs = [r for r in rank_decode_reqs[d] if r in running]
+                                n_retract = max(1, int(math.ceil(len(rank_decs) * retract_fraction)))
+                                victims = rank_decs[-n_retract:]
+                                for v in victims:
+                                    if v in rank_active_decodes[d]:
+                                        rank_active_decodes[d].remove(v)
+                                    self._preempt_request(v, kv_cluster, running, waiting)
+                                retracted_rank = True
+                            else:
+                                self._preempt_request(req, kv_cluster, running, waiting)
+
+            # SGLang dynamic `new_token_ratio` control: decay when healthy, snap up on retraction
+            if any_retract_this_step:
+                cur_new_tok_ratio = min(1.0, max(init_new_tok_ratio, cur_new_tok_ratio + 0.15))
+            else:
+                cur_new_tok_ratio = max(min_new_tok_ratio, cur_new_tok_ratio - 0.005)
+
+            scheduled_prefills = [item for d in range(dp_ranks) for item in rank_scheduled_prefills[d]]
+            active_decodes = [r for d in range(dp_ranks) for r in rank_active_decodes[d]]
+            pf_tokens_step = sum(ch for _, ch in scheduled_prefills)
+            dec_seqs_step = len(active_decodes)
+
+            rank_pf = [sum(ch for _, ch in rank_scheduled_prefills[d]) for d in range(dp_ranks)]
+            pf_tok_max_rank = max(rank_pf) if scheduled_prefills else 0
+            rank_dec = [len(rank_active_decodes[d]) for d in range(dp_ranks)]
+            dec_seqs_max_rank = max(rank_dec) if active_decodes else 0
+
+            if pf_tokens_step == 0 and dec_seqs_step == 0:
+                if running:
+                    victim = running.pop()
+                    self._preempt_request(victim, kv_cluster, running, waiting)
+                continue
+
+            if dp_ranks > 1:
+                rank_tot = [rank_pf[d] + rank_dec[d] for d in range(dp_ranks)]
+                avg_r = sum(rank_tot) / float(dp_ranks)
+                if avg_r > 0:
+                    dp_imbalance_sum += max(rank_tot) / avg_r
+
+            avg_dec_kv = (
+                sum(r.current_kv_len for r in active_decodes) / float(dec_seqs_step)
+                if dec_seqs_step > 0 else 0.0
+            )
+            avg_pf_kv = (
+                sum(r.prefilled_tokens + ch for r, ch in scheduled_prefills) / float(len(scheduled_prefills))
+                if scheduled_prefills else 0.0
+            )
+
+            skew = self._sample_skew(is_prefill_dominant=(pf_tokens_step > dec_seqs_step * 4))
+            step_info = self.oracle.eval_step(
+                dec_seqs=dec_seqs_step,
+                dec_seqs_max_rank=dec_seqs_max_rank,
+                pf_tokens=pf_tokens_step,
+                pf_tok_max_rank=pf_tok_max_rank,
+                avg_dec_kv=avg_dec_kv,
+                avg_pf_kv=avg_pf_kv,
+                skew_factor=skew,
+            )
+
+            dt_ms = step_info["step_ms"]
+            if eplb_enabled and steps > 0 and (steps % eplb_interval == 0):
+                dt_ms += eplb_overhead_ms
+                eplb_rebalances += 1
+
+            t_now += dt_ms
+            in_steady_window = (win_start_ms is not None and win_end_ms is None)
+            if in_steady_window:
+                steady_conc_time_sum += len(running) * dt_ms
+                steady_time_sum += dt_ms
+            steps += 1
+            total_step_gpu_ms += step_info["gpu_ms"]
+            total_step_comm_ms += step_info["comm_ms"]
+            total_dp_sync_ms += step_info.get("dp_sync_ms", 0.0)
+            active_exp_sum += step_info["active_exp_local"]
+            if step_info["graph_mode"] == "full_graph":
+                graph_steps += 1
+            elif step_info["graph_mode"] == "piecewise":
+                piecewise_steps += 1
+            if dec_seqs_step > 0 and pf_tokens_step > 0:
+                mixed_steps += 1
+            if step_info["host_bound"]:
+                host_bound_steps += 1
+            if step_info.get("spec_disabled_by_bs"):
+                spec_disabled_steps += 1
+            if step_info.get("tbo_active"):
+                tbo_active_steps += 1
+
+            # 3. Advance prefill / recompute requests
+            for req, ch in scheduled_prefills:
+                is_recompute = req.input_counted
+                req.prefilled_tokens += ch
+                if is_recompute:
+                    req.recomputed_tokens += ch
+                    total_recomputed_tokens += ch
+                if req.is_prefill_done:
+                    if not req.input_counted:
+                        # First-time prefill completion: emits token #1 & records TTFT
+                        req.input_counted = True
+                        req.generated_tokens = 1
+                        if req.first_token_ms < 0:
+                            req.first_token_ms = t_now
+                        req.last_token_ms = t_now
+                        if in_steady_window:
+                            win_in_tokens += req.isl
+                            win_out_tokens += 1
+                    else:
+                        # Recompute finished: resume decode from existing generated_tokens!
+                        # Do NOT touch last_token_ms so the next emitted token reflects the real preemption ITL spike.
+                        pass
+
+            # 4. Advance decode requests (with stochastic MTP/EAGLE acceptance)
+            finished_this_step = []
+            for req in active_decodes:
+                acc = self._sample_mtp_accepted(step_info["use_mtp"])
+                rem = req.osl - req.generated_tokens
+                emit = min(acc, rem)
+                if emit > 0 and req.last_token_ms >= 0:
+                    per_tok_itl = (t_now - req.last_token_ms) / float(emit)
+                    for _ in range(emit):
+                        req.itl_samples_ms.append(per_tok_itl)
+                req.generated_tokens += emit
+                req.last_token_ms = t_now
+                if in_steady_window:
+                    win_out_tokens += emit
+                if req.generated_tokens >= req.osl:
+                    finished_this_step.append(req)
+
+            for req, _ in scheduled_prefills:
+                if req.is_prefill_done and req.generated_tokens >= req.osl and req not in finished_this_step:
+                    finished_this_step.append(req)
+
+            # 5. Retire completed requests & spawn replacements in closed-loop mode
+            for req in finished_this_step:
+                req.finish_ms = t_now
+                kv_cluster.release_request(req)
+                if req in running:
+                    running.remove(req)
+                completed.append(req)
+                if in_steady_window:
+                    win_completed.append(req)
+                if mode == "closed-loop" and next_req_id < total_to_spawn:
+                    new_req = make_req(t_now)
+                    new_req.dp_rank = self._select_dp_rank(new_req, dp_ranks, running, waiting, rr_counter)
+                    rr_counter += 1
+                    waiting.append(new_req)
+                # Close steady-state window before drain tail begins (when warmup > 0)
+                if (
+                    win_start_ms is not None
+                    and win_end_ms is None
+                    and warmup_reqs > 0
+                    and (
+                        len(completed) >= steady_end_completed
+                        or (mode == "closed-loop" and next_req_id >= total_to_spawn and t_now > win_start_ms)
+                    )
+                ):
+                    win_end_ms = t_now
+
+        # Finalize true steady-state window metrics
+        if win_start_ms is None:
+            win_start_ms = 0.0
+        if win_end_ms is None:
+            win_end_ms = t_now
+
+        meas = win_completed if win_completed else [r for r in completed if r.req_id >= warmup_reqs]
+        if not meas:
+            meas = completed
+
+        ttfts = [r.first_token_ms - r.arrival_ms for r in meas if r.first_token_ms >= 0]
+        all_itls = [x for r in meas for x in r.itl_samples_ms]
+        e2es = [r.finish_ms - r.arrival_ms for r in meas if r.finish_ms >= 0]
+
+        mean_itl = (sum(all_itls) / len(all_itls)) if all_itls else 0.0
+        interactivity = (1000.0 / mean_itl) if mean_itl > 0 else 0.0
+
+        wall_s = max(1e-6, (win_end_ms - win_start_ms) / 1000.0)
+        eff_conc = steady_conc_time_sum / max(1e-6, steady_time_sum)
+        ngpu = max(1, int(self.topology["world_size"]))
+
+        # When warmup==0 and win_in_tokens was 0 (degenerate tiny run), fall back to completed totals
+        if win_out_tokens == 0 and meas:
+            win_out_tokens = sum(r.generated_tokens for r in meas)
+            win_in_tokens = sum(r.isl for r in meas)
+
+        out_tok_s_gpu = (win_out_tokens / wall_s) / float(ngpu)
+        tot_tok_s_gpu = ((win_in_tokens + win_out_tokens) / wall_s) / float(ngpu)
+        goodput_req_s = len(meas) / wall_s
+
+        return {
+            "framework": self.profile["framework"],
+            "concurrency": concurrency,
+            "eff_concurrency": round(eff_conc, 3),
+            "measured_reqs": len(meas),
+            "steps": steps,
+            "ttft_p50_ms": _percentile(ttfts, 50),
+            "ttft_p90_ms": _percentile(ttfts, 90),
+            "ttft_p99_ms": _percentile(ttfts, 99),
+            "itl_mean_ms": mean_itl,
+            "itl_p50_ms": _percentile(all_itls, 50),
+            "itl_p99_ms": _percentile(all_itls, 99),
+            "e2e_p50_s": _percentile(e2es, 50) / 1000.0,
+            "e2e_p99_s": _percentile(e2es, 99) / 1000.0,
+            "goodput_req_s": round(goodput_req_s, 3),
+            "interactivity": interactivity,
+            "out_tok_s_gpu": out_tok_s_gpu,
+            "tot_tok_s_gpu": tot_tok_s_gpu,
+            "graph_hit_pct": 100.0 * graph_steps / max(1, steps),
+            "piecewise_pct": 100.0 * piecewise_steps / max(1, steps),
+            "mixed_step_pct": 100.0 * mixed_steps / max(1, steps),
+            "host_bound_pct": 100.0 * host_bound_steps / max(1, steps),
+            "spec_disabled_pct": 100.0 * spec_disabled_steps / max(1, steps),
+            "tbo_active_pct": 100.0 * tbo_active_steps / max(1, steps),
+            "preemptions": kv_cluster.preemptions,
+            "recomputed_tokens": total_recomputed_tokens,
+            "kv_evictions": kv_cluster.evictions,
+            "prefix_shared_blocks_peak": kv_cluster.peak_shared_blocks,
+            "new_token_ratio_final": round(cur_new_tok_ratio, 3),
+            "peak_kv_pct": 100.0 * kv_cluster.peak_utilization,
+            "avg_peak_kv_pct": 100.0 * kv_cluster.avg_peak_utilization,
+            "dp_imbalance_ratio": (dp_imbalance_sum / max(1, steps)) if dp_ranks > 1 else 1.0,
+            "dp_sync_ms": round(total_dp_sync_ms, 3),
+            "eplb_rebalances": eplb_rebalances,
+            "avg_active_exp": active_exp_sum / max(1, steps),
+            "avg_comm_share_pct": 100.0 * total_step_comm_ms / max(1e-6, total_step_gpu_ms),
+            "hbm_budget": self.hbm_budget,
+        }

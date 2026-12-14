@@ -1,0 +1,504 @@
+{
+  "schema_version": "1.1",
+  "source": "hf_config_graph:sglang:DeepSeek-R1 671B",
+  "framework": "sglang",
+  "parallel": "ep8",
+  "gfx_arch": "gfx942",
+  "model": {
+    "name": "DeepSeek-R1 671B",
+    "attn_type": "mla",
+    "num_layers": 61,
+    "dense_layers": 3,
+    "moe_layers": 58,
+    "H": 7168,
+    "n_heads": 128,
+    "n_kv_heads": 128,
+    "head_dim": 128,
+    "q_lora": 1536,
+    "kv_lora": 512,
+    "qk_nope": 128,
+    "qk_rope": 64,
+    "v_dim": 128,
+    "kv_compressed": 576,
+    "dense_inter": 18432,
+    "moe_inter": 2048,
+    "n_routed": 256,
+    "topk": 8,
+    "n_shared": 1,
+    "vocab": 129280,
+    "weight_bytes_per_param": 1.0,
+    "kv_dtype_bytes": 1.0,
+    "total_params_b": 671.0,
+    "mtp_has_eh_proj": true,
+    "mtp_layer_type": "moe"
+  },
+  "framework_features": {
+    "kv_block_size": 1,
+    "prefix_cache_type": "radix",
+    "enable_mixed_chunk": false,
+    "hip_graph_mode": "full_decode_only",
+    "dp_lb_policy": "round_robin",
+    "eplb_enabled": false,
+    "eplb_num_redundant_experts": 0,
+    "spec_algorithm": "none",
+    "spec_num_steps": 1,
+    "spec_eagle_topk": 1,
+    "spec_num_draft_tokens": 2,
+    "moe_a2a_backend": "mori",
+    "fused_allreduce_rmsnorm": false,
+    "fused_qkv_a_proj": false,
+    "aiter_fmoe_2stage": true
+  },
+  "dense_layers": 3,
+  "moe_layers": 58,
+  "dense_layer_ops": [
+    {
+      "name": "input_rmsnorm_fp8_quant",
+      "op_type": "glue",
+      "parallel_scope": "dp_rank",
+      "co_role": "glue_rmsnorm",
+      "params": {
+        "bytes_per_tok": 14336,
+        "valu_per_line": 6,
+        "tag": "rmsnorm_qnt"
+      }
+    },
+    {
+      "name": "q_a_proj",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 1536,
+        "K": 7168
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "kv_a_proj_with_mqa",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 576,
+        "K": 7168
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "q_b_proj",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 24576,
+        "K": 1536
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "rope_and_kv_append",
+      "op_type": "glue",
+      "parallel_scope": "dp_rank",
+      "co_role": "glue_rope_kv",
+      "params": {
+        "bytes_per_tok": 4736,
+        "valu_per_line": 8,
+        "tag": "rope_kv"
+      }
+    },
+    {
+      "name": "mla_kv_b_or_absorb",
+      "op_type": "mla_absorb",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "heads_local": 128,
+        "kv_lora": 512,
+        "qk_nope": 128,
+        "v_dim": 128
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "mla_core_attention",
+      "op_type": "mla_attn",
+      "parallel_scope": "dp_rank",
+      "co_role": "mla_decode",
+      "params": {
+        "heads_local": 128,
+        "v_dim": 128
+      },
+      "bound_co": "tools/real_aiter_co/gfx942_mla_a8w8_qh16_qseqlen1_gqaratio16_ps.co"
+    },
+    {
+      "name": "o_proj",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 7168,
+        "K": 16384
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "post_attn_rmsnorm_fp8_quant",
+      "op_type": "glue",
+      "parallel_scope": "dp_rank",
+      "co_role": "glue_rmsnorm",
+      "params": {
+        "bytes_per_tok": 14336,
+        "valu_per_line": 6,
+        "tag": "rmsnorm_qnt"
+      }
+    },
+    {
+      "name": "dense_gate_up_proj",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 36864,
+        "K": 7168
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "dense_down_proj",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 7168,
+        "K": 18432
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    }
+  ],
+  "moe_layer_ops": [
+    {
+      "name": "input_rmsnorm_fp8_quant",
+      "op_type": "glue",
+      "parallel_scope": "dp_rank",
+      "co_role": "glue_rmsnorm",
+      "params": {
+        "bytes_per_tok": 14336,
+        "valu_per_line": 6,
+        "tag": "rmsnorm_qnt"
+      }
+    },
+    {
+      "name": "q_a_proj",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 1536,
+        "K": 7168
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "kv_a_proj_with_mqa",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 576,
+        "K": 7168
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "q_b_proj",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 24576,
+        "K": 1536
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "rope_and_kv_append",
+      "op_type": "glue",
+      "parallel_scope": "dp_rank",
+      "co_role": "glue_rope_kv",
+      "params": {
+        "bytes_per_tok": 4736,
+        "valu_per_line": 8,
+        "tag": "rope_kv"
+      }
+    },
+    {
+      "name": "mla_kv_b_or_absorb",
+      "op_type": "mla_absorb",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "heads_local": 128,
+        "kv_lora": 512,
+        "qk_nope": 128,
+        "v_dim": 128
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "mla_core_attention",
+      "op_type": "mla_attn",
+      "parallel_scope": "dp_rank",
+      "co_role": "mla_decode",
+      "params": {
+        "heads_local": 128,
+        "v_dim": 128
+      },
+      "bound_co": "tools/real_aiter_co/gfx942_mla_a8w8_qh16_qseqlen1_gqaratio16_ps.co"
+    },
+    {
+      "name": "o_proj",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 7168,
+        "K": 16384
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "post_attn_rmsnorm_fp8_quant",
+      "op_type": "glue",
+      "parallel_scope": "dp_rank",
+      "co_role": "glue_rmsnorm",
+      "params": {
+        "bytes_per_tok": 14336,
+        "valu_per_line": 6,
+        "tag": "rmsnorm_qnt"
+      }
+    },
+    {
+      "name": "moe_router_gemm",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 256,
+        "K": 7168
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "aiter_topk_softmax",
+      "op_type": "topk",
+      "parallel_scope": "dp_rank",
+      "co_role": "topk",
+      "params": {
+        "n_routed": 256,
+        "topk": 8
+      },
+      "bound_co": "tools/real_aiter_co/gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co"
+    },
+    {
+      "name": "moe_align_block_size",
+      "op_type": "glue",
+      "parallel_scope": "dp_rank",
+      "co_role": "glue_moe_align",
+      "params": {
+        "bytes_per_tok": 57344,
+        "valu_per_line": 3,
+        "tag": "moe_align"
+      }
+    },
+    {
+      "name": "moe_layout_copy",
+      "op_type": "glue",
+      "parallel_scope": "dp_rank",
+      "co_role": "glue_moe_align",
+      "params": {
+        "bytes_per_tok": 114688,
+        "valu_per_line": 1,
+        "tag": "aten_copy_layout"
+      }
+    },
+    {
+      "name": "mori_ep_dispatch_a2a",
+      "op_type": "comm_ep_dispatch",
+      "parallel_scope": "ep_cluster",
+      "co_role": "mori_comm",
+      "params": {
+        "topk": 8,
+        "H": 7168,
+        "ngpu": 8,
+        "backend": "mori"
+      }
+    },
+    {
+      "name": "aiter_fmoe_fp8_blockscale",
+      "op_type": "fmoe",
+      "parallel_scope": "ep_cluster",
+      "co_role": "fmoe_fp8",
+      "params": {
+        "n_routed": 256,
+        "topk": 8,
+        "experts_per_gpu": 32,
+        "moe_inter_local": 2048,
+        "H": 7168,
+        "is_2stage": true
+      },
+      "bound_co": "tools/real_aiter_co/fmoe_fp8_blockscale_g1u1_subGU_256.co"
+    },
+    {
+      "name": "aiter_fmoe_fp8_stage2",
+      "op_type": "fmoe_s2",
+      "parallel_scope": "ep_cluster",
+      "co_role": "fmoe_fp8_s2",
+      "params": {
+        "n_routed": 256,
+        "topk": 8,
+        "experts_per_gpu": 32,
+        "moe_inter_local": 2048,
+        "H": 7168
+      }
+    },
+    {
+      "name": "mori_ep_combine_a2a",
+      "op_type": "comm_ep_combine",
+      "parallel_scope": "ep_cluster",
+      "co_role": "mori_comm",
+      "params": {
+        "topk": 8,
+        "H": 7168,
+        "ngpu": 8,
+        "backend": "mori"
+      }
+    },
+    {
+      "name": "shared_expert_gate_up",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 4096,
+        "K": 7168
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "shared_expert_down",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 7168,
+        "K": 2048
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    }
+  ],
+  "tail_ops": [
+    {
+      "name": "lm_head_proj",
+      "op_type": "gemm",
+      "parallel_scope": "dp_rank",
+      "co_role": "gemm_fp8",
+      "params": {
+        "N": 129280,
+        "K": 7168
+      },
+      "bound_co": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "tile": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "name": "sampler_verify",
+      "op_type": "glue",
+      "parallel_scope": "dp_rank",
+      "co_role": "",
+      "params": {
+        "bytes_per_tok": 258560,
+        "valu_per_line": 4,
+        "tag": "sample_verify"
+      }
+    }
+  ]
+}

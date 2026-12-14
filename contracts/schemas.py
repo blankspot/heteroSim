@@ -1,0 +1,280 @@
+"""
+contracts/schemas.py — Versioned JSON-serializable data contracts across all 4 modules.
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, List, Optional
+
+SCHEMA_VERSION = "3.0"
+VALID_MODES = ("cycle", "fast")
+
+
+def validate_mode(mode: str, module_name: str = "") -> str:
+    m = str(mode).strip().lower()
+    if m not in VALID_MODES:
+        prefix = f"[{module_name}] " if module_name else ""
+        raise ValueError(f"{prefix}Invalid mode {mode!r}; expected one of {VALID_MODES}")
+    return m
+
+
+class _JsonMixin:
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def to_json(self, path: str) -> str:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        return path
+
+    @classmethod
+    def from_json(cls, path: str):
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return cls.from_dict(data)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]):
+        fields = cls.__dataclass_fields__.keys()
+        filtered = {k: v for k, v in data.items() if k in fields}
+        return cls(**filtered)
+
+
+# ---------------------------------------------------------------------------
+# Contract 1 (L2 <-> L1): TraceJob & MicroarchMetrics
+# ---------------------------------------------------------------------------
+@dataclass
+class TraceJob(_JsonMixin):
+    """Input job specification for Layer 1 (microarch)."""
+    arch: str = "mi300x-hf"
+    mode: str = "fast"  # "cycle" | "fast"
+    htr_path: str = ""
+    workload: str = ""  # built-in synthetic workload when htr_path is empty
+    backend: str = "cpu"  # "cpu" | "gpu"
+    threads: int = 4
+    cal_file: str = ""
+    no_cal: Optional[bool] = None
+    extra_args: List[str] = field(default_factory=list)
+    schema_version: str = SCHEMA_VERSION
+
+    def __post_init__(self):
+        self.mode = validate_mode(self.mode, "microarch")
+
+
+@dataclass
+class MicroarchMetrics(_JsonMixin):
+    """Output metrics produced by Layer 1 (microarch)."""
+    arch: str
+    mode: str
+    cycles: int = 0
+    wall_us: float = 0.0
+    insts: int = 0
+    ctas: int = 0
+    reqs: int = 0
+    ipc: float = 0.0
+    l1_hit: int = 0
+    l1_merge: int = 0
+    l1_miss: int = 0
+    l1_bypass: int = 0
+    l2_hit: int = 0
+    l2_merge: int = 0
+    l2_wb: int = 0
+    ic_hit: int = 0
+    hbm: int = 0
+    remote: int = 0
+    utcl1_hit_pct: float = 0.0
+    utcl2_hit_pct: float = 0.0
+    sqc_hit_pct: float = 0.0
+    sl1_hit_pct: float = 0.0
+    simt_div: int = 0
+    oc_dispatched: int = 0
+    rf_rd_bank_conflicts: int = 0
+    rf_wb_bank_conflicts: int = 0
+    dvfs_freq_ghz: float = 0.0
+    power_w: float = 0.0
+    roofline: str = ""
+    stalls: Dict[str, float] = field(default_factory=dict)
+    inst_mix: Dict[str, float] = field(default_factory=dict)
+    raw_stdout: str = ""
+    host_engine_ms: float = 0.0
+    elapsed_host_s: float = 0.0
+    schema_version: str = SCHEMA_VERSION
+
+
+# ---------------------------------------------------------------------------
+# Contract 2 (L2 -> L4 / Orchestrator): KernelCostReport
+# ---------------------------------------------------------------------------
+@dataclass
+class OperatorCostRecord(_JsonMixin):
+    """Single operator or collective communication timing record."""
+    name: str
+    op_type: str  # gemm | bmm | mla_decode | fmha_prefill | paged_attn | fmoe | glue | allreduce | alltoall
+    arch: str
+    mode: str  # "cycle" | "fast"
+    latency_us: float
+    co_name: str = ""
+    params: Dict[str, Any] = field(default_factory=dict)
+    microarch_cycles: int = 0
+    microarch_mode: str = ""
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class KernelCostReport(_JsonMixin):
+    """Serializable operator cost table produced by Layer 2 (kernel_isa)."""
+    gpu: str
+    gfx_arch: str
+    mode: str  # "cycle" | "fast"
+    microarch_mode: str = "fast"
+    records: List[Dict[str, Any]] = field(default_factory=list)
+    sim_calls: int = 0
+    cache_hits: int = 0
+    elapsed_s: float = 0.0
+    manifest_path: str = ""
+    schema_version: str = SCHEMA_VERSION
+
+
+# ---------------------------------------------------------------------------
+# Contract 3 (L3 -> L4 & L2): FrameworkBundle
+# ---------------------------------------------------------------------------
+@dataclass
+class FrameworkBundle(_JsonMixin):
+    """Canonical output of Layer 3 (framework_graph)."""
+    mode: str  # "cycle" | "fast"
+    framework: str
+    parallel: str
+    gpu: str
+    gfx_arch: str
+    model_spec: Dict[str, Any] = field(default_factory=dict)
+    framework_profile: Dict[str, Any] = field(default_factory=dict)
+    hbm_budget: Dict[str, Any] = field(default_factory=dict)
+    execution_graph: Dict[str, Any] = field(default_factory=dict)
+    provenance: Dict[str, Any] = field(default_factory=dict)
+    elapsed_s: float = 0.0
+    schema_version: str = SCHEMA_VERSION
+
+    def __post_init__(self):
+        self.mode = validate_mode(self.mode, "framework_graph")
+
+
+# ---------------------------------------------------------------------------
+# Contract 4 (Orchestrator -> L4 -> Orchestrator): WorkloadSpec & ServingMetricsReport
+# ---------------------------------------------------------------------------
+@dataclass
+class WorkloadSpec(_JsonMixin):
+    """Serving workload specification consumed by Layer 4 (serving)."""
+    workload_mode: str = "closed-loop"  # "closed-loop" | "open-loop"
+    concurrencies: List[int] = field(default_factory=lambda: [16])
+    qps: float = 2.0
+    isl: int = 8192
+    osl: int = 1024
+    num_requests: int = 0  # 0 => auto (e.g. 2*C or inferencex rule)
+    warmup_reqs: int = 0
+    workload_dist: str = "fixed"  # "fixed" | "inferencex" | "gamma"
+    prefix_hit_rate: float = 0.0
+    mtp_k: int = 0
+    mtp_alpha: float = 0.80
+    seed: int = 42
+    schema_version: str = SCHEMA_VERSION
+
+
+@dataclass
+class ServingMetricsReport(_JsonMixin):
+    """End-to-end serving metrics produced by Layer 4 (serving)."""
+    mode: str  # "cycle" | "fast"
+    framework: str
+    model: str
+    gpu: str
+    parallel: str
+    oracle_mode: str = "fast"
+    results: List[Dict[str, Any]] = field(default_factory=list)
+    hbm_budget: Dict[str, Any] = field(default_factory=dict)
+    oracle_calls: int = 0
+    oracle_hits: int = 0
+    elapsed_s: float = 0.0
+    reference_comparison: Dict[str, Any] = field(default_factory=dict)
+    schema_version: str = SCHEMA_VERSION
+
+    def __post_init__(self):
+        self.mode = validate_mode(self.mode, "serving")
+
+
+# ---------------------------------------------------------------------------
+# Contract 5 (Top-Level Orchestrator): ModuleModes, PipelineConfig, E2EPipelineReport
+# ---------------------------------------------------------------------------
+@dataclass
+class ModuleModes(_JsonMixin):
+    """Per-module simulation mode configuration."""
+    microarch: str = "fast"
+    kernel_isa: str = "fast"
+    framework_graph: str = "fast"
+    serving: str = "cycle"
+
+    def __post_init__(self):
+        self.microarch = validate_mode(self.microarch, "microarch")
+        self.kernel_isa = validate_mode(self.kernel_isa, "kernel_isa")
+        self.framework_graph = validate_mode(self.framework_graph, "framework_graph")
+        self.serving = validate_mode(self.serving, "serving")
+
+    def summary_str(self) -> str:
+        return (
+            f"framework_graph={self.framework_graph},"
+            f"kernel_isa={self.kernel_isa},"
+            f"microarch={self.microarch},"
+            f"serving={self.serving}"
+        )
+
+
+@dataclass
+class PipelineConfig(_JsonMixin):
+    """Top-level orchestrator configuration connecting all 4 modules."""
+    modes: ModuleModes = field(default_factory=ModuleModes)
+    profile: str = "inferencex_dsr1_mi300x_sglang_v0519"
+    model: str = "deepseek-r1-671b"
+    gpu: str = "mi300x"
+    parallel: str = "ep8"
+    precision: Optional[str] = None
+    kv_dtype: Optional[str] = None
+    launch_cmd: str = ""
+    from_docker: str = ""
+    from_rootfs: str = ""
+    rocprofv3_csv: str = ""
+    manifest_path: str = ""
+    cal_file: str = ""
+    no_cal: bool = False
+    backend: str = "cpu"
+    threads: int = 4
+    cache_json: str = ""
+    workload: WorkloadSpec = field(default_factory=WorkloadSpec)
+    out_dir: str = ""
+    schema_version: str = SCHEMA_VERSION
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]):
+        d = dict(data)
+        if isinstance(d.get("modes"), dict):
+            d["modes"] = ModuleModes.from_dict(d["modes"])
+        if isinstance(d.get("workload"), dict):
+            d["workload"] = WorkloadSpec.from_dict(d["workload"])
+        fields = cls.__dataclass_fields__.keys()
+        return cls(**{k: v for k, v in d.items() if k in fields})
+
+
+@dataclass
+class E2EPipelineReport(_JsonMixin):
+    """Unified output report from the top-level orchestrator."""
+    modes: Dict[str, str]
+    config: Dict[str, Any]
+    artifacts: Dict[str, str] = field(default_factory=dict)
+    stage_timings_s: Dict[str, float] = field(default_factory=dict)
+    framework_summary: Dict[str, Any] = field(default_factory=dict)
+    kernel_summary: Dict[str, Any] = field(default_factory=dict)
+    serving_report: Dict[str, Any] = field(default_factory=dict)
+    total_elapsed_s: float = 0.0
+    schema_version: str = SCHEMA_VERSION

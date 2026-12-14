@@ -1,0 +1,179 @@
+"""
+modules/kernel_isa/src/operator_engine.py — Dual-mode OperatorOracle factory & standalone suite evaluator.
+"""
+from __future__ import annotations
+
+import math
+import os
+import time
+from typing import Any, Dict, List, Optional
+
+from contracts import KernelCostReport, OperatorCostRecord, validate_mode
+from .cycle_oracle import KernelSimCache
+from .fast_oracle import CalibratedAnalyticCache
+from .gpu_registry import apply_manifest_to_gpu, default_manifest_path, get_gpu_config
+
+
+def create_operator_oracle(
+    mode: str = "fast",
+    microarch_mode: str = "fast",
+    bin_path: str = "",
+    backend: str = "cpu",
+    threads: int = 4,
+    cache_json: str = "",
+    cal_file: str = "",
+    no_cal: bool = False,
+    fast_cal_params: Optional[Dict[str, Any]] = None,
+):
+    """Instantiate Layer 2 OperatorOracle in either `cycle` or `fast` mode."""
+    m = validate_mode(mode, "kernel_isa")
+    ma_mode = validate_mode(microarch_mode, "microarch")
+    if m == "fast":
+        return CalibratedAnalyticCache(cal_params=fast_cal_params, cal_file=cal_file)
+    return KernelSimCache(
+        bin_path=bin_path,
+        backend=backend,
+        threads=threads,
+        fidelity=ma_mode,
+        cache_json=cache_json,
+        cal_file=cal_file,
+        no_cal=no_cal,
+    )
+
+
+def default_operator_benchmark_spec(gpu: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Representative LLM operator + collective communication suite for standalone Layer 2 evaluation."""
+    return [
+        {"name": "gemm_q_proj_decode", "op_type": "gemm", "M": 32, "N": 1536, "K": 7168},
+        {"name": "gemm_o_proj_prefill", "op_type": "gemm", "M": 512, "N": 7168, "K": 16384},
+        {"name": "mla_decode_kv8k", "op_type": "mla_decode", "seqs": 16, "q_len": 1, "kv_len": 8192, "n_heads": 128},
+        {"name": "fmoe_stage1_ep8", "op_type": "fmoe", "active_exp": 24, "m_tiles": 2, "n_local": 2048, "K": 7168},
+        {"name": "glue_rmsnorm_fp8", "op_type": "glue", "nbytes": 32 * 7168 * 2, "valu_per_line": 6},
+        {"name": "xgmi_allreduce_2mb", "op_type": "allreduce", "nbytes": 2 * 1024 * 1024},
+        {"name": "xgmi_alltoall_4mb", "op_type": "alltoall", "nbytes": 4 * 1024 * 1024},
+    ]
+
+
+def evaluate_operator_suite(
+    gpu_key: str = "mi300x",
+    mode: str = "fast",
+    microarch_mode: str = "fast",
+    ops: Optional[List[Dict[str, Any]]] = None,
+    manifest_path: str = "",
+    oracle=None,
+    **oracle_kwargs,
+) -> KernelCostReport:
+    """Evaluate a suite of operators and emit a canonical KernelCostReport contract."""
+    m = validate_mode(mode, "kernel_isa")
+    ma_mode = validate_mode(microarch_mode, "microarch")
+    gpu = get_gpu_config(gpu_key)
+    mpath = manifest_path or default_manifest_path()
+    if mpath and mpath != "none":
+        if manifest_path:
+            apply_manifest_to_gpu(gpu, mpath, verbose=False)
+        elif os.path.exists(mpath):
+            apply_manifest_to_gpu(gpu, mpath, verbose=False)
+
+    if oracle is None:
+        oracle = create_operator_oracle(mode=m, microarch_mode=ma_mode, **oracle_kwargs)
+
+    op_list = ops if ops is not None else default_operator_benchmark_spec(gpu)
+    records: List[Dict[str, Any]] = []
+    t0 = time.perf_counter()
+
+    arch = gpu["single_arch"]
+    multi_arch = gpu["multi_arch"]
+    cus = int(gpu["cus"])
+    BM, BN, BK = gpu["gemm_tile"]
+
+    for spec in op_list:
+        op_type = spec["op_type"]
+        name = spec["name"]
+        co_name = ""
+        cycles = 0
+
+        if op_type == "gemm":
+            M, N, K = int(spec["M"]), int(spec["N"]), int(spec["K"])
+            m_tiles = max(1, math.ceil(M / BM))
+            n_tiles = max(1, math.ceil(N / BN))
+            ctas = m_tiles * n_tiles
+            k_iters = max(1, math.ceil(K / BK))
+            co_name = gpu["gemm_fp8"]
+            res = oracle.run_real_co(
+                arch, co_name, ctas, 4, k_iters, scale_ctas_cap=cus,
+                sharing_mode="gemm-2d", grid_dim=(m_tiles, n_tiles, 1),
+            )
+            us = float(res["us"])
+            cycles = int(res.get("cycles", 0))
+        elif op_type == "mla_decode":
+            seqs = int(spec.get("seqs", 16))
+            q_len = max(1, int(spec.get("q_len", 1)))
+            kv_len = int(spec.get("kv_len", 4096))
+            n_heads = int(spec.get("n_heads", 128))
+            use_mtp = (q_len > 1 and gpu.get("mla_decode_mtp", gpu["mla_decode"]) != gpu["mla_decode"])
+            co_name = gpu["mla_decode_mtp"] if use_mtp else gpu["mla_decode"]
+            qh = 16 if use_mtp else int(gpu.get("mla_qh", 16))
+            base_kv = int(gpu.get("mla_base_kv", 64))
+            q_tile_mult = max(1, math.ceil(q_len / 4.0))
+            head_grps = max(1, math.ceil(n_heads / float(qh)))
+            splits = max(1, min(8, cus // max(1, seqs * q_tile_mult * head_grps)))
+            ctas = seqs * q_tile_mult * head_grps * splits
+            kv_iters = max(1, math.ceil(kv_len / float(base_kv * splits)))
+            reduce_bytes = seqs * q_len * n_heads * 512 * 2 * splits
+            us = float(oracle.run_mla_stage1_stage2_persistent(
+                arch, co_name, ctas, 4, kv_iters, reduce_bytes, cus=cus,
+                grid_dim=(seqs * q_tile_mult, head_grps, splits),
+            ))
+        elif op_type == "fmoe":
+            active_exp = int(spec.get("active_exp", 16))
+            m_tiles = int(spec.get("m_tiles", 2))
+            n_local = int(spec.get("n_local", 2048))
+            K = int(spec.get("K", 7168))
+            _, fbn, fbk = gpu["fmoe_tile"]
+            n_tiles = max(1, math.ceil(n_local / float(fbn)))
+            ctas = max(1, active_exp * m_tiles * n_tiles)
+            k_iters = max(1, math.ceil(K / float(fbk)))
+            co_name = gpu["fmoe_fp8"]
+            res = oracle.run_real_co(
+                arch, co_name, ctas, 4, k_iters, scale_ctas_cap=cus,
+                sharing_mode="moe-decode", grid_dim=(m_tiles, active_exp, 1),
+            )
+            us = float(res["us"])
+            cycles = int(res.get("cycles", 0))
+        elif op_type == "glue":
+            nbytes = int(spec.get("nbytes", 65536))
+            vpl = int(spec.get("valu_per_line", 4))
+            us = float(oracle.run_glue_stream(arch, nbytes, valu_per_line=vpl, cus=cus, tag=name))
+        elif op_type in ("allreduce", "alltoall"):
+            nbytes = int(spec.get("nbytes", 1048576))
+            us = float(oracle.run_xgmi_comm(multi_arch, nbytes, mode=op_type))
+        else:
+            raise ValueError(f"Unsupported op_type {op_type!r} in operator suite")
+
+        rec = OperatorCostRecord(
+            name=name,
+            op_type=op_type,
+            arch=multi_arch if op_type in ("allreduce", "alltoall") else arch,
+            mode=m,
+            latency_us=round(us, 3),
+            co_name=co_name,
+            params={k: v for k, v in spec.items() if k not in ("name", "op_type")},
+            microarch_cycles=cycles,
+            microarch_mode=ma_mode if m == "cycle" else "none",
+        )
+        records.append(rec.to_dict())
+
+    if hasattr(oracle, "save_cache"):
+        oracle.save_cache()
+    elapsed = time.perf_counter() - t0
+    return KernelCostReport(
+        gpu=gpu_key,
+        gfx_arch=gpu["gfx_arch"],
+        mode=m,
+        microarch_mode=ma_mode if m == "cycle" else "none",
+        records=records,
+        sim_calls=getattr(oracle, "sim_calls", 0),
+        cache_hits=getattr(oracle, "cache_hits", 0),
+        elapsed_s=round(elapsed, 4),
+        manifest_path=mpath,
+    )

@@ -1,0 +1,519 @@
+// hsim_trace.h — Wave/Workgroup trace loader (.htr) and dynamic rocprofv3 address stream injector.
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include "hsim_core.h"
+
+namespace hsim {
+
+inline uint64_t parse_u64(const std::string& s) { return std::strtoull(s.c_str(), nullptr, 0); }
+inline int parse_i32(const std::string& s) { return (int)std::strtol(s.c_str(), nullptr, 0); }
+
+inline LdsWidth parse_lds_width(const std::string& s) {
+  if (s == "b64") return LDS_B64;
+  if (s == "r128") return LDS_R128;
+  if (s == "w128") return LDS_W128;
+  return LDS_B32;
+}
+
+inline bool apply_cycle_attr(Inst& ins, const std::string& s) {
+  if (s.rfind("src2=", 0) == 0) { ins.src2 = (int16_t)parse_i32(s.substr(5)); return true; }
+  if (s.rfind("src3=", 0) == 0) { ins.src3 = (int16_t)parse_i32(s.substr(5)); return true; }
+  if (s.rfind("dst1=", 0) == 0) { ins.dst1 = (int16_t)parse_i32(s.substr(5)); return true; }
+  if (s.rfind("dw=", 0) == 0)   { ins.dst_w = (uint8_t)std::max(1, std::min(32, parse_i32(s.substr(3)))); return true; }
+  if (s.rfind("s0w=", 0) == 0)  { ins.src0_w = (uint8_t)std::max(1, std::min(32, parse_i32(s.substr(4)))); return true; }
+  if (s.rfind("s1w=", 0) == 0)  { ins.src1_w = (uint8_t)std::max(1, std::min(32, parse_i32(s.substr(4)))); return true; }
+  if (s.rfind("s2w=", 0) == 0)  { ins.src2_w = (uint8_t)std::max(1, std::min(32, parse_i32(s.substr(4)))); return true; }
+  if (s.rfind("s3w=", 0) == 0)  { ins.src3_w = (uint8_t)std::max(1, std::min(32, parse_i32(s.substr(4)))); return true; }
+  if (s.rfind("bytes=", 0) == 0){ ins.inst_bytes = (uint8_t)std::max(4, std::min(16, parse_i32(s.substr(6)))); return true; }
+  if (s.rfind("pc=", 0) == 0)   { ins.byte_pc = (uint32_t)parse_u64(s.substr(3)); return true; }
+  if (s.rfind("div=", 0) == 0)  { if (parse_i32(s.substr(4))) ins.exec_flags |= 1u; return true; }
+  return false;
+}
+
+inline bool is_mem_modifier(const std::string& s) {
+  return s == "nt" || s == "sc0" || s == "sc1" || s.rfind("stride=", 0) == 0;
+}
+
+inline void apply_mem_modifier(const std::string& s, uint32_t& stride, uint8_t& flags) {
+  if (s == "nt") flags |= MEM_NT;
+  else if (s == "sc0") flags |= MEM_SC0;
+  else if (s == "sc1") flags |= MEM_SC1;
+  else if (s.rfind("stride=", 0) == 0) stride = (uint32_t)parse_i32(s.substr(7));
+}
+
+inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid) {
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) {
+    std::fprintf(stderr, "failed to open trace: %s\n", path.c_str());
+    return false;
+  }
+  grid.clear();
+
+  struct PendingFixup { size_t inst_idx = 0; std::string label; BranchMode mode = BR_PROB; };
+  bool in_wg = false, in_wave = false;
+  Workgroup cur_wg;
+  std::vector<Inst> cur_wave;
+  std::vector<uint64_t> cur_wave_addrs;
+  std::unordered_map<std::string, size_t> labels;
+  std::vector<PendingFixup> fixups;
+
+  auto emit = [&](const Inst& inst) {
+    cur_wave.push_back(inst);
+  };
+
+  std::string line;
+  int lineno = 0;
+  while (std::getline(ifs, line)) {
+    ++lineno;
+    auto hash = line.find('#');
+    if (hash != std::string::npos) line.resize(hash);
+    std::istringstream iss(line);
+    std::string tok;
+    if (!(iss >> tok)) continue;
+
+    if (tok == "HEADER") {
+      // Optional trace-level metadata line (e.g. `HEADER waves_per_wg=8`)
+      continue;
+    } else if (tok == "WG") {
+      if (in_wg) {
+        std::fprintf(stderr, "WARN: %s:%d: nested/unclosed WG before new WG\n", path.c_str(), lineno);
+        if (!cur_wg.waves.empty()) grid.push_back(std::move(cur_wg));
+      }
+      in_wg = true; cur_wg = Workgroup();
+      std::string kv;
+      while (iss >> kv) {
+        if (kv.rfind("gpu=", 0) == 0) cur_wg.target_gpu = parse_i32(kv.substr(4));
+        else if (kv.rfind("xcd=", 0) == 0) cur_wg.target_xcd = parse_i32(kv.substr(4));
+        else if (kv.rfind("vgprs=", 0) == 0) cur_wg.vgprs_per_wave = parse_i32(kv.substr(6));
+        else if (kv.rfind("sgprs=", 0) == 0) cur_wg.sgprs_per_wave = parse_i32(kv.substr(6));
+        else if (kv.rfind("lds=", 0) == 0) cur_wg.lds_bytes = parse_i32(kv.substr(4));
+      }
+    } else if (tok == "ENDWG") {
+      if (in_wg && !cur_wg.waves.empty()) grid.push_back(std::move(cur_wg));
+      in_wg = false;
+    } else if (tok == "WAVE") {
+      in_wave = true; cur_wave.clear(); cur_wave_addrs.clear();
+      labels.clear(); fixups.clear();
+    } else if (tok == "ENDWAVE") {
+      if (in_wave) {
+        if (cur_wave.empty() || cur_wave.back().op != OP_EXIT) {
+          Inst ex; ex.op = OP_EXIT; cur_wave.push_back(ex);
+        }
+        // Resolve symbolic CFG branch labels to exact instruction PCs
+        for (const auto& fx : fixups) {
+          auto it = labels.find(fx.label);
+          if (it == labels.end()) {
+            std::fprintf(stderr, "%s:%d: undefined CFG label '%s'\n", path.c_str(), lineno, fx.label.c_str());
+            return false;
+          }
+          cur_wave[fx.inst_idx].aux = branch_aux((uint32_t)it->second, fx.mode);
+        }
+        if (in_wg) {
+          cur_wg.waves.push_back(std::move(cur_wave));
+          cur_wg.wave_addrs.push_back(std::move(cur_wave_addrs));
+        }
+      }
+      in_wave = false;
+    } else if (tok == "LOOP") {
+      Inst lb; lb.op = OP_LOOP_BEGIN; lb.aux = 1; lb.addr = 0;
+      std::string sc, ss;
+      if (iss >> sc) lb.aux = (uint32_t)std::max(0, parse_i32(sc));
+      if (iss >> ss) lb.addr = parse_u64(ss);
+      cur_wave.push_back(lb);
+    } else if (tok == "ENDLOOP") {
+      Inst le; le.op = OP_LOOP_END;
+      cur_wave.push_back(le);
+    } else if (in_wave) {
+      Inst ins;
+      std::string a1, a2, a3, a4, a5;
+      if (tok == "LABEL") {
+        if (iss >> a1) {
+          if (!a1.empty() && a1.back() == ':') a1.pop_back();
+          labels[a1] = cur_wave.size();
+        }
+      } else if (tok == "BR") {
+        if (!(iss >> a1)) { std::fprintf(stderr, "%s:%d: BR missing target label\n", path.c_str(), lineno); return false; }
+        ins.op = OP_BRANCH; ins.aux = branch_aux(0, BR_PROB);
+        std::string extra;
+        while (iss >> extra) apply_cycle_attr(ins, extra);
+        fixups.push_back(PendingFixup{cur_wave.size(), a1, BR_PROB});
+        emit(ins);
+      } else if (tok == "CBR") {
+        if (!(iss >> a1)) {
+          std::fprintf(stderr, "%s:%d: CBR missing target label\n", path.c_str(), lineno);
+          return false;
+        }
+        ins.op = OP_CBRANCH;
+        BranchMode mode = BR_PROB;
+        ins.nlines = 5000;  // default 50%
+        ins.addr = 0;
+        std::string extra;
+        while (iss >> extra) {
+          if (extra.rfind("prob=", 0) == 0) {
+            mode = BR_PROB;
+            double p = std::atof(extra.substr(5).c_str());
+            if (p < 0.0) p = 0.0;
+            uint32_t bps = (p <= 1.0) ? (uint32_t)(p * 10000.0 + 0.5) : (uint32_t)p;
+            if (bps > 10000u) bps = 10000u;
+            ins.nlines = (uint16_t)bps;
+          } else if (extra.rfind("loop=", 0) == 0) {
+            mode = BR_LOOP;
+            int trip = std::max(0, parse_i32(extra.substr(5)));
+            if (trip > 65535) trip = 65535;
+            ins.nlines = (uint16_t)trip;
+          } else if (extra.rfind("stride=", 0) == 0) {
+            ins.addr = parse_u64(extra.substr(7));
+          } else if (extra.rfind("mask=", 0) == 0) {
+            mode = BR_MASK;
+            ins.addr = parse_u64(extra.substr(5));
+          } else if (extra.rfind("src0=", 0) == 0) {
+            ins.src0 = (int16_t)parse_i32(extra.substr(5));
+          } else {
+            apply_cycle_attr(ins, extra);
+          }
+        }
+        ins.aux = branch_aux(0, mode);
+        fixups.push_back(PendingFixup{cur_wave.size(), a1, mode});
+        emit(ins);
+      } else if (tok == "ADDRSTREAM") {
+        std::string a_tok;
+        while (iss >> a_tok) cur_wave_addrs.push_back(parse_u64(a_tok));
+      } else if (tok == "ALU" || tok == "SALU" || tok == "SFU" || tok == "SMEM") {
+        ins.op = (tok == "ALU") ? OP_ALU : (tok == "SALU") ? OP_SALU : (tok == "SFU") ? OP_SFU : OP_SMEM;
+        int reg_idx = 0;
+        std::string extra;
+        while (iss >> extra) {
+          if (apply_cycle_attr(ins, extra)) continue;
+          if (tok == "ALU" && extra == "half") { ins.aux = ALU_HALF; continue; }
+          if (tok == "ALU" && extra == "quarter") { ins.aux = ALU_QUARTER; continue; }
+          if (tok == "ALU" && extra == "pk_f32") { ins.aux = ALU_PK_F32; ins.dst_w = 2; ins.src0_w = 2; ins.src1_w = 2; continue; }
+          if (reg_idx == 0) { ins.dst = (int16_t)parse_i32(extra); ++reg_idx; }
+          else if (reg_idx == 1) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
+          else if (reg_idx == 2) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
+        }
+        emit(ins);
+      } else if (tok == "MFMA") {
+        ins.op = OP_MMA;
+        if (iss >> a1) ins.aux = (uint32_t)parse_i32(a1);
+        int reg_idx = 0;
+        std::string extra;
+        while (iss >> extra) {
+          if (apply_cycle_attr(ins, extra)) continue;
+          if (reg_idx == 0) { ins.dst = (int16_t)parse_i32(extra); ++reg_idx; }
+          else if (reg_idx == 1) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
+          else if (reg_idx == 2) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
+          else if (reg_idx == 3) { ins.src2 = (int16_t)parse_i32(extra); ++reg_idx; }
+        }
+        if (ins.src2 < 0 && ins.dst >= 0) ins.src2 = ins.dst;  // MFMA accumulator default
+        if (ins.dst_w == 1) {
+          const uint8_t dw = mfma_dst_regs((int)ins.aux);
+          const uint8_t sw = mfma_src_regs((int)ins.aux);
+          ins.dst_w = dw;
+          if (ins.src0_w == 1) ins.src0_w = sw;
+          if (ins.src1_w == 1) ins.src1_w = sw;
+          if (ins.src2_w == 1) ins.src2_w = dw;
+        }
+        emit(ins);
+      } else if (tok == "LD" || tok == "ATOMIC") {
+        ins.op = (tok == "LD") ? OP_LD : OP_ATOMIC;
+        uint32_t stride = 1; uint8_t flags = MEM_NONE;
+        if (iss >> a1) ins.addr = parse_u64(a1);
+        if (iss >> a2) ins.nlines = (uint16_t)parse_i32(a2);
+        int reg_idx = 0;
+        std::string extra;
+        while (iss >> extra) {
+          if (apply_cycle_attr(ins, extra)) continue;
+          else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
+          else if (reg_idx == 0) { ins.dst = (int16_t)parse_i32(extra); ++reg_idx; }
+          else if (reg_idx == 1) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
+          else if (reg_idx == 2) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
+        }
+        ins.aux = mem_aux(stride, flags);
+        emit(ins);
+      } else if (tok == "ST") {
+        ins.op = OP_ST;
+        uint32_t stride = 1; uint8_t flags = MEM_NONE;
+        if (iss >> a1) ins.addr = parse_u64(a1);
+        if (iss >> a2) ins.nlines = (uint16_t)parse_i32(a2);
+        int reg_idx = 0;
+        std::string extra;
+        while (iss >> extra) {
+          if (apply_cycle_attr(ins, extra)) continue;
+          else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
+          else if (reg_idx == 0) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
+          else if (reg_idx == 1) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
+        }
+        ins.aux = mem_aux(stride, flags);
+        emit(ins);
+      } else if (tok == "ASYNC") {
+        ins.op = OP_CP_ASYNC;
+        uint32_t stride = 1; uint8_t flags = MEM_NONE;
+        if (iss >> a1) ins.addr = parse_u64(a1);
+        if (iss >> a2) ins.nlines = (uint16_t)parse_i32(a2);
+        std::string extra;
+        while (iss >> extra) {
+          if (apply_cycle_attr(ins, extra)) continue;
+          else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
+        }
+        ins.aux = mem_aux(stride, flags);
+        emit(ins);
+      } else if (tok == "LDS" || tok == "LDS_ATOMIC") {
+        ins.op = (tok == "LDS_ATOMIC") ? OP_LDS_ATOMIC : OP_LDS;
+        uint32_t stride = 1;
+        LdsWidth lw = LDS_B32;
+        if (iss >> a1) stride = (uint32_t)parse_i32(a1);
+        int reg_idx = 0;
+        std::string extra;
+        while (iss >> extra) {
+          if (apply_cycle_attr(ins, extra)) continue;
+          if (extra == "b32" || extra == "b64" || extra == "r128" || extra == "w128") { lw = parse_lds_width(extra); continue; }
+          if (reg_idx == 0) { ins.dst = (int16_t)parse_i32(extra); ++reg_idx; }
+          else if (reg_idx == 1) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
+          else if (reg_idx == 2) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
+        }
+        ins.aux = lds_aux(stride, lw);
+        emit(ins);
+      } else if (tok == "WAITCNT") {
+        ins.op = OP_WAITCNT;
+        int vm = -1, lg = -1, vs = -1, pos = 0;
+        std::string extra;
+        while (iss >> extra) {
+          if (apply_cycle_attr(ins, extra)) continue;
+          if (pos == 0) vm = parse_i32(extra);
+          else if (pos == 1) lg = parse_i32(extra);
+          else if (pos == 2) vs = parse_i32(extra);
+          ++pos;
+        }
+        ins.aux = waitcnt_aux(vm < 0 ? WAIT_NONE : (uint32_t)vm,
+                              lg < 0 ? WAIT_NONE : (uint32_t)lg,
+                              vs < 0 ? WAIT_NONE : (uint32_t)vs);
+        emit(ins);
+      } else if (tok == "DEPCTR") {
+        ins.op = OP_WAITCNT;
+        int dep = 0; bool got_dep = false;
+        std::string extra;
+        while (iss >> extra) {
+          if (apply_cycle_attr(ins, extra)) continue;
+          if (!got_dep) { dep = parse_i32(extra); got_dep = true; }
+        }
+        ins.aux = waitcnt_aux(WAIT_NONE, WAIT_NONE, WAIT_NONE, dep < 0 ? WAIT_NONE : (uint32_t)dep);
+        emit(ins);
+      } else if (tok == "CPWAIT") {
+        ins.op = OP_CP_WAIT;
+        bool got_arg = false;
+        std::string extra;
+        while (iss >> extra) {
+          if (apply_cycle_attr(ins, extra)) continue;
+          if (!got_arg) { ins.aux = (uint32_t)parse_i32(extra); got_arg = true; }
+        }
+        emit(ins);
+      } else if (tok == "SETPRIO") {
+        ins.op = OP_SETPRIO;
+        bool got_arg = false;
+        std::string extra;
+        while (iss >> extra) {
+          if (apply_cycle_attr(ins, extra)) continue;
+          if (!got_arg) { ins.aux = (uint32_t)(parse_i32(extra) & 3); got_arg = true; }
+        }
+        emit(ins);
+      } else if (tok == "BARRIER") {
+        ins.op = OP_BARRIER;
+        std::string extra;
+        while (iss >> extra) apply_cycle_attr(ins, extra);
+        emit(ins);
+      } else if (tok == "NOP") {
+        ins.op = OP_NOP; ins.aux = 1u;
+        bool got_arg = false;
+        std::string extra;
+        while (iss >> extra) {
+          if (apply_cycle_attr(ins, extra)) continue;
+          if (!got_arg) { ins.aux = (uint32_t)std::max(1, parse_i32(extra)); got_arg = true; }
+        }
+        emit(ins);
+      } else if (tok == "EXIT") {
+        ins.op = OP_EXIT;
+        std::string extra;
+        while (iss >> extra) apply_cycle_attr(ins, extra);
+        emit(ins);
+      } else {
+        std::fprintf(stderr, "%s:%d: unknown op '%s'\n", path.c_str(), lineno, tok.c_str());
+        return false;
+      }
+    } else {
+      std::fprintf(stderr, "WARN: %s:%d: ignoring stray token '%s' outside WG/WAVE\n", path.c_str(), lineno, tok.c_str());
+    }
+  }
+  if (in_wave) {
+    std::fprintf(stderr, "WARN: %s: unclosed WAVE at EOF\n", path.c_str());
+  }
+  if (in_wg) {
+    std::fprintf(stderr, "WARN: %s: unclosed WG at EOF\n", path.c_str());
+    if (!cur_wg.waves.empty()) grid.push_back(std::move(cur_wg));
+  }
+  return !grid.empty();
+}
+
+// Load external dynamic address trace (--addr-trace <csv>) into Workgroup::wave_addrs.
+// Supports:
+//   (1) Per-access dynamic VA trace CSV: header with `addr`/`address`/`vaddr` (optional `cta`/`block`, `wave`/`warp`)
+//   (2) Native AMD rocprofv3 `memory_allocation_trace.csv` (Kind,Operation,Agent_Id,Allocation_Size,Address,...)
+inline bool load_dynamic_addr_trace(const std::string& path, std::vector<Workgroup>& grid, int gpu_shift = 40) {
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) {
+    std::fprintf(stderr, "failed to open dynamic address trace: %s\n", path.c_str());
+    return false;
+  }
+  if (grid.empty()) return false;
+  for (auto& wg : grid) {
+    if (wg.wave_addrs.size() < wg.waves.size()) wg.wave_addrs.resize(wg.waves.size());
+  }
+
+  auto split_csv = [](const std::string& s) {
+    std::vector<std::string> cols;
+    std::string cur;
+    bool in_q = false;
+    for (char ch : s) {
+      if (ch == '"') { in_q = !in_q; continue; }
+      if (ch == ',' && !in_q) { cols.push_back(cur); cur.clear(); }
+      else if (ch != '\r' && ch != '\n') cur.push_back(ch);
+    }
+    cols.push_back(cur);
+    return cols;
+  };
+  auto trim = [](std::string s) {
+    size_t a = s.find_first_not_of(" \t\"'");
+    size_t b = s.find_last_not_of(" \t\"'\r\n");
+    return (a == std::string::npos) ? std::string() : s.substr(a, b - a + 1);
+  };
+  auto lower = [](std::string s) {
+    for (char& ch : s) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+    return s;
+  };
+
+  std::string line;
+  bool found_header = false;
+  while (std::getline(ifs, line)) {
+    std::string t = trim(line);
+    if (!t.empty() && t[0] != '#') { found_header = true; break; }
+  }
+  if (!found_header) return false;
+
+  auto hdr = split_csv(line);
+  int col_addr = -1, col_cta = -1, col_wave = -1, col_op = -1, col_size = -1, col_agent = -1;
+  bool has_header = false;
+  for (int i = 0; i < (int)hdr.size(); ++i) {
+    std::string h = lower(trim(hdr[i]));
+    if (h == "addr" || h == "address" || h == "vaddr") { col_addr = i; has_header = true; }
+    else if (h == "cta" || h == "wg" || h == "block" || h == "block_id") { col_cta = i; has_header = true; }
+    else if (h == "wave" || h == "wave_id" || h == "warp") { col_wave = i; has_header = true; }
+    else if (h == "operation" || h == "op") { col_op = i; has_header = true; }
+    else if (h == "allocation_size" || h == "size") { col_size = i; has_header = true; }
+    else if (h == "agent_id" || h == "gpu") { col_agent = i; has_header = true; }
+  }
+
+  // Case A: Native rocprofv3 memory_allocation_trace.csv -> rebase VMEM SRD addresses onto real GPU allocations
+  if (has_header && col_addr >= 0 && col_size >= 0 && col_op >= 0) {
+    struct AllocRegion { uint64_t base; uint64_t size; int gpu; };
+    std::vector<AllocRegion> allocs;
+    // Remap distinct ROCm Agent_Id values (e.g. Agent 4..11 when Agents 0..3 are CPU NUMA nodes)
+    // to dense 0-based GPU indices {0, 1, ...} so GPU 0 allocations remain local.
+    std::unordered_map<int, int> agent_to_gpu;
+    while (std::getline(ifs, line)) {
+      std::string t = trim(line);
+      if (t.empty() || t[0] == '#') continue;
+      auto cols = split_csv(line);
+      if ((int)cols.size() <= std::max({col_addr, col_size, col_op})) continue;
+      std::string op_s = lower(trim(cols[col_op]));
+      if (op_s.find("free") != std::string::npos || op_s.find("release") != std::string::npos) continue;
+      uint64_t base = parse_u64(trim(cols[col_addr]));
+      uint64_t sz = parse_u64(trim(cols[col_size]));
+      if (base == 0 || sz == 0) continue;
+      int raw_agent = 0;
+      if (col_agent >= 0 && col_agent < (int)cols.size()) {
+        std::string ag = trim(cols[col_agent]);
+        size_t pos = ag.find_last_of(' ');
+        if (pos != std::string::npos) raw_agent = parse_i32(ag.substr(pos + 1));
+        else raw_agent = parse_i32(ag);
+      }
+      auto it = agent_to_gpu.find(raw_agent);
+      int gpu = (it != agent_to_gpu.end()) ? it->second : (agent_to_gpu[raw_agent] = (int)agent_to_gpu.size());
+      allocs.push_back(AllocRegion{base, sz, gpu});
+    }
+    if (allocs.empty()) return false;
+    const uint64_t va_mask = (1ull << gpu_shift) - 1ull;
+    size_t rebased = 0, wrapped_collisions = 0;
+    for (size_t c = 0; c < grid.size(); ++c) {
+      for (size_t w = 0; w < grid[c].waves.size(); ++w) {
+        for (auto& ins : grid[c].waves[w]) {
+          if (ins.op == OP_LD || ins.op == OP_ST || ins.op == OP_CP_ASYNC || ins.op == OP_ATOMIC) {
+            uint64_t local_va = ins.addr & va_mask;
+            size_t srd_idx = (size_t)((local_va >> 26) & 0xFu) % allocs.size();
+            const AllocRegion& reg = allocs[srd_idx];
+            uint64_t raw_off = (local_va & 0x03FFFFFFull);
+            uint64_t bound = std::max<uint64_t>(reg.size, 128ull);
+            if (raw_off >= bound) ++wrapped_collisions;
+            uint64_t off = raw_off % bound;
+            uint64_t gpu_bits = (ins.addr >> gpu_shift) ? (ins.addr & ~va_mask)
+                                                        : (((uint64_t)(reg.gpu & 7)) << gpu_shift);
+            ins.addr = gpu_bits | ((reg.base + off) & va_mask);
+            ++rebased;
+          }
+        }
+      }
+    }
+    std::fprintf(stderr,
+                 "[WARN] rocprofv3 memory_allocation_trace rebasing uses heuristic SRD-slot mapping "
+                 "((va>>26)&0xF %% %zu regions; distribution-level approximation, wrapped_offsets=%zu/%zu)\n",
+                 allocs.size(), wrapped_collisions, rebased);
+    std::printf("Injected rocprofv3 memory_allocation_trace (%zu regions -> %zu VMEM ops rebased, heuristic SRD map, wrapped=%zu)\n",
+                allocs.size(), rebased, wrapped_collisions);
+    return true;
+  }
+
+  // Case B: Per-access dynamic VA trace stream (cta, wave, addr[, ...])
+  if (col_cta < 0 || col_wave < 0) {
+    std::fprintf(stderr,
+                 "[WARN] Dynamic address trace %s is missing %s column(s); "
+                 "assigning addresses round-robin across grid (distribution-level approximation)\n",
+                 path.c_str(),
+                 (col_cta < 0 && col_wave < 0) ? "cta/wave" : (col_cta < 0 ? "cta" : "wave"));
+  }
+  size_t total_loaded = 0;
+  auto process_row = [&](const std::vector<std::string>& cols) {
+    if (cols.empty()) return;
+    int ai = (col_addr >= 0) ? col_addr : 0;
+    if (ai >= (int)cols.size()) return;
+    std::string as = trim(cols[ai]);
+    if (as.empty()) return;
+    uint64_t addr = parse_u64(as);
+    size_t cta = (col_cta >= 0 && col_cta < (int)cols.size())
+                     ? ((size_t)std::max(0, parse_i32(trim(cols[col_cta]))) % grid.size())
+                     : (total_loaded % grid.size());
+    size_t nw = std::max<size_t>(1, grid[cta].waves.size());
+    size_t wave = (col_wave >= 0 && col_wave < (int)cols.size())
+                      ? ((size_t)std::max(0, parse_i32(trim(cols[col_wave]))) % nw)
+                      : ((total_loaded / grid.size()) % nw);
+    grid[cta].wave_addrs[wave].push_back(addr);
+    ++total_loaded;
+  };
+
+  if (!has_header) process_row(hdr);
+  while (std::getline(ifs, line)) {
+    std::string t = trim(line);
+    if (t.empty() || t[0] == '#') continue;
+    process_row(split_csv(line));
+  }
+  std::printf("Loaded %zu dynamic VMEM addresses from %s\n", total_loaded, path.c_str());
+  return total_loaded > 0;
+}
+
+}  // namespace hsim

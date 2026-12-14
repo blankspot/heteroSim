@@ -1,0 +1,64 @@
+{
+  "rocprofiler-sdk-tool": [
+    {
+      "metadata": {
+        "pid": 2026,
+        "init_time": 1551401620000000
+      },
+      "buffer_records": {
+        "kernel_dispatch": [
+          {
+            "dispatch_info": {
+              "kernel_name": "_ZN5aiter39mla_a16w16_qh16_m64x1_n16x1_coex0_mask1E",
+              "grid_size": {
+                "x": 4096,
+                "y": 1,
+                "z": 1
+              },
+              "workgroup_size": {
+                "x": 256,
+                "y": 1,
+                "z": 1
+              },
+              "vgpr_count": 128,
+              "accum_vgpr_count": 64,
+              "group_segment_size": 32768
+            },
+            "start_timestamp": 1551401624448706,
+            "end_timestamp": 1551401624491546
+          }
+        ],
+        "memory_allocation": [
+          {
+            "operation": "MEMORY_ALLOCATION_ALLOCATE",
+            "agent_id": "Agent 0",
+            "allocation_size": 67108864,
+            "address": "0x00007f0010000000"
+          },
+          {
+            "operation": "MEMORY_ALLOCATION_ALLOCATE",
+            "agent_id": "Agent 0",
+            "allocation_size": 134217728,
+            "address": "0x00007f0020000000"
+          },
+          {
+            "operation": "MEMORY_ALLOCATION_ALLOCATE",
+            "agent_id": "Agent 0",
+            "allocation_size": 33554432,
+            "address": "0x00007f0030000000"
+          }
+        ],
+        "memory_copy": [
+          {
+            "operation": "MEMORY_COPY_DEVICE_TO_DEVICE",
+            "src_agent_id": "Agent 0",
+            "dst_agent_id": "Agent 1",
+            "bytes": 4194304,
+            "src_address": "0x00007f0010000000",
+            "dst_address": "0x00007f0020000000"
+          }
+        ]
+      }
+    }
+  ]
+}

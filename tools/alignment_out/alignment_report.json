@@ -1,0 +1,330 @@
+{
+  "mode": "analytic",
+  "axis0": {
+    "axis": "Axis 0: Launch Command Extraction Audit",
+    "all_passed": true,
+    "accuracy_ok": true,
+    "cases": [
+      {
+        "profile_id": "inferencex_dsr1_mi300x_sglang_v0519",
+        "framework": "sglang",
+        "parsed_env_count": 1,
+        "parsed_override_count": 15,
+        "matched_profile_fields": 7,
+        "mismatches": [],
+        "key_overrides": {
+          "aiter_mla": true,
+          "aiter_moe": true,
+          "chunked_prefill_size": 8192,
+          "deepep_mode": "normal",
+          "dp_size": 8,
+          "ep_size": 8,
+          "gpu_mem_utilization": 0.85,
+          "max_running_requests": 1280
+        },
+        "passed": true
+      },
+      {
+        "profile_id": "sglang_mi300x_dsv3_mtp_v050",
+        "framework": "sglang",
+        "parsed_env_count": 0,
+        "parsed_override_count": 8,
+        "matched_profile_fields": 6,
+        "mismatches": [],
+        "key_overrides": {
+          "attention_backend": "aiter",
+          "chunked_prefill_size": 131072,
+          "gpu_mem_utilization": 0.85,
+          "spec_algorithm": "nextn",
+          "spec_eagle_topk": 1,
+          "spec_num_draft_tokens": 3,
+          "spec_num_steps": 2,
+          "tp_size": 8
+        },
+        "passed": true
+      },
+      {
+        "profile_id": "sglang_mi350x_kimi_k25_v059",
+        "framework": "sglang",
+        "parsed_env_count": 2,
+        "parsed_override_count": 6,
+        "matched_profile_fields": 5,
+        "mismatches": [],
+        "key_overrides": {
+          "aiter_mla": true,
+          "aiter_moe": true,
+          "fused_decode_mla": false,
+          "gpu_mem_utilization": 0.8,
+          "tp_size": 4,
+          "use_aiter": true
+        },
+        "passed": true
+      },
+      {
+        "profile_id": "vllm_mi300x_glm53_dp8ep8_v028",
+        "framework": "vllm",
+        "parsed_env_count": 7,
+        "parsed_override_count": 13,
+        "matched_profile_fields": 8,
+        "mismatches": [],
+        "key_overrides": {
+          "aiter_fp8bmm": false,
+          "aiter_mla": true,
+          "aiter_moe": true,
+          "chunked_prefill_size": 8192,
+          "dp_size": 8,
+          "enable_expert_parallel": true,
+          "gpu_mem_utilization": 0.9,
+          "kv_cache_dtype": "fp8"
+        },
+        "passed": true
+      },
+      {
+        "profile_id": "vllm_mi355x_dsr1_fp8_v0101",
+        "framework": "vllm",
+        "parsed_env_count": 5,
+        "parsed_override_count": 14,
+        "matched_profile_fields": 11,
+        "mismatches": [],
+        "key_overrides": {
+          "chunked_prefill_size": 131072,
+          "enable_mixed_chunk": true,
+          "fused_allreduce_rmsnorm": true,
+          "gpu_mem_utilization": 0.95,
+          "kv_block_size": 1,
+          "kv_cache_dtype": "auto",
+          "max_num_batched_tokens": 131072,
+          "max_running_requests": 4096
+        },
+        "passed": true
+      },
+      {
+        "profile_id": "vllm_mi355x_quickreduce_v0202",
+        "framework": "vllm",
+        "parsed_env_count": 1,
+        "parsed_override_count": 4,
+        "matched_profile_fields": 2,
+        "mismatches": [],
+        "key_overrides": {
+          "prefix_cache_enabled": false,
+          "prefix_cache_type": "none",
+          "quick_reduce_quant": "int3",
+          "tp_size": 2
+        },
+        "passed": true
+      },
+      {
+        "profile_id": "vllm_mi355x_qwen3_235b_v0101",
+        "framework": "vllm",
+        "parsed_env_count": 4,
+        "parsed_override_count": 12,
+        "matched_profile_fields": 6,
+        "mismatches": [],
+        "key_overrides": {
+          "chunked_prefill_size": 8192,
+          "compilation_custom_ops": [
+            "-rms_norm",
+            "-quant_fp8"
+          ],
+          "custom_quant_fp8": false,
+          "fused_allreduce_rmsnorm": false,
+          "hip_graph_mode": "full_and_piecewise",
+          "max_num_batched_tokens": 8192,
+          "max_running_requests": 256,
+          "prefix_cache_enabled": false
+        },
+        "passed": true
+      }
+    ]
+  },
+  "axis1": {
+    "axis": "Axis 1: InferenceX DeepSeek-R1 (MI300X/MI355X)",
+    "monotonic_scaling_ok": true,
+    "interactivity_mape_pct": 119.48,
+    "tot_per_chip_mape_pct": 64.97,
+    "accuracy_ok": false,
+    "cases": [
+      {
+        "gpu": "mi300x",
+        "concurrency": 9,
+        "ref_interactivity": 44.0,
+        "sim_interactivity": 98.38,
+        "interactivity_err_pct": 123.59,
+        "ref_tot_per_chip": 407,
+        "sim_tot_per_chip": 752.7,
+        "tot_per_chip_err_pct": 84.94
+      },
+      {
+        "gpu": "mi300x",
+        "concurrency": 17,
+        "ref_interactivity": 33.0,
+        "sim_interactivity": 80.23,
+        "interactivity_err_pct": 143.12,
+        "ref_tot_per_chip": 592,
+        "sim_tot_per_chip": 1044.4,
+        "tot_per_chip_err_pct": 76.42
+      },
+      {
+        "gpu": "mi300x",
+        "concurrency": 28,
+        "ref_interactivity": 23.0,
+        "sim_interactivity": 62.26,
+        "interactivity_err_pct": 170.7,
+        "ref_tot_per_chip": 706,
+        "sim_tot_per_chip": 1244.1,
+        "tot_per_chip_err_pct": 76.22
+      },
+      {
+        "gpu": "mi355x",
+        "concurrency": 44,
+        "ref_interactivity": 44.0,
+        "sim_interactivity": 61.83,
+        "interactivity_err_pct": 40.52,
+        "ref_tot_per_chip": 2319,
+        "sim_tot_per_chip": 1801.7,
+        "tot_per_chip_err_pct": -22.31
+      }
+    ]
+  },
+  "axis2": {
+    "axis": "Axis 2: GLM-5.3-FP8 DP8+EP8 vs TP=8 Crossover (MI300X)",
+    "crossover_trend_ok": true,
+    "sign_match_ok": true,
+    "accuracy_ok": true,
+    "cases": [
+      {
+        "workload": "96K/32K (Long Context)",
+        "ref_dp8ep8_vs_tp8_pct": 147.0,
+        "sim_dp8ep8_vs_tp8_pct": 19.9,
+        "sign_match": true,
+        "sim_tp8_output_tok_s": 315.2,
+        "sim_dp8ep8_output_tok_s": 377.8,
+        "hbm_tp8_cluster_kv_toks": 1384845,
+        "hbm_dep_cluster_kv_toks": 9327792,
+        "tp8_preemptions": 57,
+        "dep_preemptions": 0
+      },
+      {
+        "workload": "8K/1K (Short Context)",
+        "ref_dp8ep8_vs_tp8_pct": -26.0,
+        "sim_dp8ep8_vs_tp8_pct": -4.0,
+        "sign_match": true,
+        "sim_tp8_output_tok_s": 1213.4,
+        "sim_dp8ep8_output_tok_s": 1164.3,
+        "hbm_tp8_cluster_kv_toks": 1384845,
+        "hbm_dep_cluster_kv_toks": 9327792,
+        "tp8_preemptions": 0,
+        "dep_preemptions": 0
+      }
+    ]
+  },
+  "axis3": {
+    "axis": "Axis 3: QuickReduce Comm Compression (2x MI355X, TP=2)",
+    "all_monotonic_ok": true,
+    "int4_mape_pct": 7.65,
+    "int3_mape_pct": 9.24,
+    "accuracy_ok": true,
+    "cases": [
+      {
+        "model": "qwen3-235b-a22b",
+        "ref_int4_speedup": 1.264,
+        "sim_int4_speedup": 1.244,
+        "int4_err_pct": -1.58,
+        "ref_int3_speedup": 1.307,
+        "sim_int3_speedup": 1.282,
+        "int3_err_pct": -1.91,
+        "monotonic_ok": true
+      },
+      {
+        "model": "qwen2.5-72b",
+        "ref_int4_speedup": 1.38,
+        "sim_int4_speedup": 1.185,
+        "int4_err_pct": -14.13,
+        "ref_int3_speedup": 1.451,
+        "sim_int3_speedup": 1.212,
+        "int3_err_pct": -16.47,
+        "monotonic_ok": true
+      },
+      {
+        "model": "qwen3-32b",
+        "ref_int4_speedup": 1.287,
+        "sim_int4_speedup": 1.194,
+        "int4_err_pct": -7.23,
+        "ref_int3_speedup": 1.349,
+        "sim_int3_speedup": 1.223,
+        "int3_err_pct": -9.34,
+        "monotonic_ok": true
+      }
+    ]
+  },
+  "axis4": {
+    "axis": "Axis 4: DeepSeek-V3 NEXTN MTP Speculative Ablation (8x MI300X)",
+    "all_in_band": true,
+    "accuracy_ok": true,
+    "cases": [
+      {
+        "concurrency": 1,
+        "base_output_tok_s": 117.6,
+        "mtp_output_tok_s": 227.7,
+        "sim_speedup": 1.94,
+        "ref_speedup_band": [
+          1.2,
+          2.1
+        ],
+        "in_band": true
+      },
+      {
+        "concurrency": 8,
+        "base_output_tok_s": 571.6,
+        "mtp_output_tok_s": 801.3,
+        "sim_speedup": 1.4,
+        "ref_speedup_band": [
+          1.2,
+          2.1
+        ],
+        "in_band": true
+      },
+      {
+        "concurrency": 32,
+        "base_output_tok_s": 1430.9,
+        "mtp_output_tok_s": 2083.8,
+        "sim_speedup": 1.46,
+        "ref_speedup_band": [
+          1.2,
+          2.1
+        ],
+        "in_band": true
+      }
+    ]
+  },
+  "axis5": {
+    "axis": "Axis 5: Kimi-K2.5 Unfused Decode MLA & Scaling (4x MI350X, TP=4)",
+    "scaling_ok": true,
+    "c1_err_pct": 487.75,
+    "c16_err_pct": 1444.55,
+    "scale_err_pct": 162.94,
+    "accuracy_ok": false,
+    "cases": [
+      {
+        "metric": "C=1 -> C=16 Output Throughput Scaling",
+        "ref_ratio": 2.86,
+        "sim_ratio": 7.52,
+        "scale_err_pct": 162.94,
+        "sim_c1_out": 159.22,
+        "sim_c16_out": 1196.72,
+        "ref_c1_out": 27.09,
+        "ref_c16_out": 77.48,
+        "c1_err_pct": 487.75,
+        "c16_err_pct": 1444.55
+      },
+      {
+        "metric": "SGLANG_ROCM_FUSED_DECODE_MLA=0 vs 1 Sensitivity (C=1)",
+        "sim_unfused_out": 159.22,
+        "sim_fused_out": 162.96,
+        "fused_gain_pct": 2.3
+      }
+    ]
+  },
+  "elapsed_s": 2.38,
+  "oracle_sim_calls": 54353
+}

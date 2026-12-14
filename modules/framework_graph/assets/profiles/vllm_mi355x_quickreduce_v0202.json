@@ -1,0 +1,127 @@
+{
+  "profile_id": "vllm_mi355x_quickreduce_v0202",
+  "provenance": {
+    "source_title": "QuickReduce INT3 Quantization and Benchmarking on MI355 (ROCm Blogs, July 13, 2026)",
+    "source_url": "https://rocm.blogs.amd.com/artificial-intelligence/quick-reduce-3/README.html",
+    "docker_image": "vLLM 0.20.2rc1.dev713+ge380238bd.d20260609 / ROCm 7.2.3 / AITER 0.1.13 / PyTorch 2.10.0 / Triton 3.6.0",
+    "framework": "vLLM 0.20.2rc1",
+    "rocm_version": "ROCm 7.2.3",
+    "hardware": "2x AMD Instinct MI355X (gfx950, 256 CUs, ~288 GiB HBM each)",
+    "model": "Qwen3-235B-A22B, DeepSeek-V4-Flash, MiniMax-M2.5, Qwen2.5-72B-Instruct, Qwen3-32B",
+    "workload": "vllm bench serve, random 4096-in / 10-out, num-prompts=500, ignore-eos, request-rate=inf, max-concurrency=128",
+    "launch_command": "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT3 vllm serve <model_path> --no-enable-prefix-caching --trust-remote-code -tp 2 --dtype auto --port 12340"
+  },
+  "framework": "vllm",
+  "display_name": "vLLM 0.20.2rc1 MI355X QuickReduce (TP=2, NONE/INT4/INT3)",
+  "scheduler_policy": "unified_chunked",
+  "queue_policy": "fcfs",
+  "enable_mixed_chunk": true,
+  "chunked_prefill_size": 8192,
+  "max_prefill_tokens": 8192,
+  "max_running_requests": 256,
+  "overlap_scheduler": true,
+  "hip_graph_mode": "piecewise",
+  "prefix_cache_enabled": false,
+  "kv_block_size": 16,
+  "gpu_mem_utilization": 0.9,
+  "use_aiter": true,
+  "quick_reduce_quant": "int3",
+  "quick_reduce_threshold_bytes": 1048576,
+  "measured_reference": {
+    "qwen3-235b-a22b": {
+      "NONE": {
+        "ttft_ms": 33496.04,
+        "tpot_ms": 673.56,
+        "output_tok_s": 28.88
+      },
+      "INT4": {
+        "ttft_ms": 26412.86,
+        "tpot_ms": 531.0,
+        "output_tok_s": 36.5,
+        "speedup": 1.264
+      },
+      "INT3": {
+        "ttft_ms": 25501.79,
+        "tpot_ms": 512.93,
+        "output_tok_s": 37.75,
+        "speedup": 1.307
+      }
+    },
+    "qwen2.5-72b": {
+      "NONE": {
+        "ttft_ms": 48670.3,
+        "tpot_ms": 971.36,
+        "output_tok_s": 20.06
+      },
+      "INT4": {
+        "ttft_ms": 35127.15,
+        "tpot_ms": 698.54,
+        "output_tok_s": 27.69,
+        "speedup": 1.38
+      },
+      "INT3": {
+        "ttft_ms": 33363.36,
+        "tpot_ms": 664.74,
+        "output_tok_s": 29.11,
+        "speedup": 1.451
+      }
+    },
+    "qwen3-32b": {
+      "NONE": {
+        "ttft_ms": 25671.79,
+        "tpot_ms": 513.31,
+        "output_tok_s": 37.94
+      },
+      "INT4": {
+        "ttft_ms": 19903.11,
+        "tpot_ms": 395.44,
+        "output_tok_s": 48.83,
+        "speedup": 1.287
+      },
+      "INT3": {
+        "ttft_ms": 18962.92,
+        "tpot_ms": 377.71,
+        "output_tok_s": 51.2,
+        "speedup": 1.349
+      }
+    },
+    "deepseek-v4-flash": {
+      "NONE": {
+        "ttft_ms": 26226.98,
+        "tpot_ms": 519.49,
+        "output_tok_s": 37.5
+      },
+      "INT4": {
+        "ttft_ms": 24329.79,
+        "tpot_ms": 479.63,
+        "output_tok_s": 40.55,
+        "speedup": 1.081
+      },
+      "INT3": {
+        "ttft_ms": 23794.17,
+        "tpot_ms": 465.7,
+        "output_tok_s": 41.48,
+        "speedup": 1.106
+      }
+    },
+    "minimax-m2.5": {
+      "NONE": {
+        "ttft_ms": 18668.83,
+        "tpot_ms": 372.06,
+        "output_tok_s": 52.06
+      },
+      "INT4": {
+        "ttft_ms": 15575.94,
+        "tpot_ms": 304.56,
+        "output_tok_s": 62.67,
+        "speedup": 1.204
+      },
+      "INT3": {
+        "ttft_ms": 15121.72,
+        "tpot_ms": 295.86,
+        "output_tok_s": 64.54,
+        "speedup": 1.24
+      }
+    }
+  }
+}

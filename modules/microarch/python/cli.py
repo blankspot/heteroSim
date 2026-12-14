@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""
+modules/microarch/python/cli.py — Standalone CLI for Layer 1 (microarch).
+
+Allows running, analyzing, and comparing cycle vs fast microarchitecture simulations
+independently from upper layers.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+from contracts import TraceJob
+from .analyzer import analyze_microarch_metrics, compare_microarch_modes, format_markdown_report
+from .runner import MicroarchRunner
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Layer 1 (microarch) standalone runner & analyzer")
+    ap.add_argument("--mode", default="fast", choices=["cycle", "fast"], help="Simulation mode")
+    ap.add_argument("--arch", default="mi300x-hf", help="Architecture preset")
+    ap.add_argument("--workload", default="moe-decode", help="Synthetic workload (when --trace omitted)")
+    ap.add_argument("--trace", default="", help="Path to .htr trace file")
+    ap.add_argument("--backend", default="cpu", choices=["cpu", "gpu"])
+    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--bin", default="", help="Explicit path to heterosim_cpu/heterosim_gpu binary")
+    ap.add_argument("--cal-file", default="", help="Path to calibration.json")
+    ap.add_argument("--no-cal", action="store_true", help="Disable empirical calibration")
+    ap.add_argument("--extra", nargs=argparse.REMAINDER, default=[], help="Extra flags forwarded to C++ binary")
+    ap.add_argument("--out", default="", help="Write MicroarchMetrics JSON to this path")
+    ap.add_argument("--analyze", action="store_true", help="Run bottleneck analyzer and print/save summary")
+    ap.add_argument("--compare-modes", action="store_true", help="Run both cycle and fast modes and compare")
+    ap.add_argument("--report-md", default="", help="Optional Markdown report output path")
+    args, unknown = ap.parse_known_args(argv)
+
+    extra_args = list(args.extra) + list(unknown)
+    if extra_args and extra_args[0] == "--":
+        extra_args = extra_args[1:]
+
+    runner = MicroarchRunner(
+        bin_path=args.bin,
+        backend=args.backend,
+        threads=args.threads,
+        cal_file=args.cal_file,
+        no_cal=args.no_cal,
+    )
+
+    base_job = TraceJob(
+        arch=args.arch,
+        mode=args.mode,
+        htr_path=args.trace,
+        workload="" if args.trace else args.workload,
+        backend=args.backend,
+        threads=args.threads,
+        cal_file=args.cal_file,
+        no_cal=True if args.no_cal else None,
+        extra_args=extra_args,
+    )
+
+    metrics = runner.run(base_job)
+    if args.out:
+        metrics.to_json(args.out)
+
+    comparison = None
+    if args.compare_modes:
+        other_mode = "fast" if args.mode == "cycle" else "cycle"
+        other_job = TraceJob(**{**base_job.to_dict(), "mode": other_mode})
+        other_metrics = runner.run(other_job)
+        cycle_m = metrics if args.mode == "cycle" else other_metrics
+        fast_m = other_metrics if args.mode == "cycle" else metrics
+        comparison = compare_microarch_modes(cycle_m, fast_m)
+
+    if args.analyze or args.compare_modes:
+        analysis = analyze_microarch_metrics(metrics)
+        payload = {"metrics": metrics.to_dict(), "analysis": analysis}
+        if comparison:
+            payload["mode_comparison"] = comparison
+        md = format_markdown_report(analysis, comparison)
+        if args.report_md:
+            parent = os.path.dirname(os.path.abspath(args.report_md))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(args.report_md, "w", encoding="utf-8") as f:
+                f.write(md)
+        print(md)
+        if args.out:
+            analysis_path = os.path.splitext(args.out)[0] + "_analysis.json"
+            with open(analysis_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+                f.write("\n")
+    else:
+        print(json.dumps(metrics.to_dict(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

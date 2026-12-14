@@ -1,0 +1,112 @@
+"""
+orchestrator/config.py — Per-module mode presets, CLI mode-string parser, and config loader.
+"""
+from __future__ import annotations
+
+from typing import Dict, Optional
+
+from contracts import ModuleModes, PipelineConfig, validate_mode
+
+MODE_PRESETS: Dict[str, Dict[str, str]] = {
+    "full-fast": {
+        "framework_graph": "fast",
+        "kernel_isa": "fast",
+        "microarch": "fast",
+        "serving": "fast",
+    },
+    "fast-des": {
+        "framework_graph": "fast",
+        "kernel_isa": "fast",
+        "microarch": "fast",
+        "serving": "cycle",
+    },
+    "hybrid-co": {
+        "framework_graph": "fast",
+        "kernel_isa": "cycle",
+        "microarch": "fast",
+        "serving": "cycle",
+    },
+    "hybrid-co-fast-serving": {
+        "framework_graph": "fast",
+        "kernel_isa": "cycle",
+        "microarch": "fast",
+        "serving": "fast",
+    },
+    "full-cycle": {
+        "framework_graph": "cycle",
+        "kernel_isa": "cycle",
+        "microarch": "cycle",
+        "serving": "cycle",
+    },
+}
+
+_ALIASES = {
+    "fg": "framework_graph",
+    "framework": "framework_graph",
+    "framework_graph": "framework_graph",
+    "ki": "kernel_isa",
+    "kernel": "kernel_isa",
+    "kernel_isa": "kernel_isa",
+    "ma": "microarch",
+    "microarch": "microarch",
+    "sv": "serving",
+    "serving": "serving",
+}
+
+
+def parse_modes_string(spec: str, base: Optional[ModuleModes] = None) -> ModuleModes:
+    """Parse e.g. 'framework_graph=fast,kernel_isa=cycle,microarch=fast,serving=cycle'."""
+    cur = base.to_dict() if base is not None else ModuleModes().to_dict()
+    if not spec:
+        return ModuleModes(**cur)
+    for token in spec.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if "=" not in token:
+            raise ValueError(f"Invalid mode override {token!r}; expected module=cycle|fast")
+        k, v = token.split("=", 1)
+        canon = _ALIASES.get(k.strip().lower())
+        if not canon:
+            raise ValueError(f"Unknown module {k!r}; expected one of framework_graph, kernel_isa, microarch, serving")
+        cur[canon] = validate_mode(v, canon)
+    return ModuleModes(**cur)
+
+
+def resolve_pipeline_config(
+    config_path: str = "",
+    preset: str = "",
+    modes_str: str = "",
+    framework_mode: Optional[str] = None,
+    kernel_mode: Optional[str] = None,
+    microarch_mode: Optional[str] = None,
+    serving_mode: Optional[str] = None,
+    overrides: Optional[dict] = None,
+) -> PipelineConfig:
+    if config_path:
+        cfg = PipelineConfig.from_json(config_path)
+    else:
+        cfg = PipelineConfig()
+
+    if preset:
+        if preset not in MODE_PRESETS:
+            raise ValueError(f"Unknown preset {preset!r}; choose from {sorted(MODE_PRESETS.keys())}")
+        cfg.modes = ModuleModes(**MODE_PRESETS[preset])
+
+    if modes_str:
+        cfg.modes = parse_modes_string(modes_str, base=cfg.modes)
+
+    if framework_mode:
+        cfg.modes.framework_graph = validate_mode(framework_mode, "framework_graph")
+    if kernel_mode:
+        cfg.modes.kernel_isa = validate_mode(kernel_mode, "kernel_isa")
+    if microarch_mode:
+        cfg.modes.microarch = validate_mode(microarch_mode, "microarch")
+    if serving_mode:
+        cfg.modes.serving = validate_mode(serving_mode, "serving")
+
+    if overrides:
+        for k, v in overrides.items():
+            if v is not None and hasattr(cfg, k):
+                setattr(cfg, k, v)
+    return cfg

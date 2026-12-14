@@ -1,0 +1,2822 @@
+// hsim_core.h — Host CPU control plane: SPI dispatcher, wave scheduler, L1/LDS/SQC/sL1/OC pipelines, and lookahead driver.
+#pragma once
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#include "hsim_backend.h"
+#include "hsim_model.h"
+
+namespace hsim {
+
+enum class SchedPolicy { LRR, GTO };
+
+struct Workgroup {
+  std::vector<std::vector<Inst>> waves;
+  std::vector<std::vector<uint64_t>> wave_addrs;  // Optional per-wave dynamic VA trace (rocprofv3)
+  int target_gpu = -1;
+  int target_xcd = -1;
+  int vgprs_per_wave = 0;
+  int sgprs_per_wave = 0;
+  int lds_bytes = 0;
+};
+
+struct Stats {
+  uint64_t cycles = 0, windows = 0, batches = 0, reqs = 0, insts = 0;
+  uint64_t l1_hit = 0, l1_merge = 0, l1_miss = 0, l1_bypass = 0;
+  uint64_t l2_hit = 0, ic_hit = 0, hbm = 0, remote = 0;
+  uint64_t l2_merge = 0, l2_wb = 0;
+  uint64_t tlb_hit = 0, tlb_miss = 0;
+  uint64_t utcl1_hit = 0, utcl1_miss = 0;
+  uint64_t nt_reqs = 0, iod_local = 0, iod_remote = 0;
+  uint64_t smem_conflict_cycles = 0;
+  uint64_t valu_insts = 0, sfu_insts = 0, mfma_insts = 0;
+  uint64_t salu_insts = 0, smem_insts = 0, lds_insts = 0, lds_atomic_insts = 0, vmem_insts = 0, atomic_insts = 0, barrier_insts = 0;
+  uint64_t total_flops = 0;
+  uint64_t mfma_busy_cycles = 0;
+  uint64_t mfma_fp16_cyc = 0, mfma_bf16_cyc = 0, mfma_fp8_cyc = 0, mfma_fp4_cyc = 0;
+  uint64_t stall_vmcnt = 0, stall_vscnt = 0, stall_lgkm = 0, stall_barrier = 0;
+  uint64_t stall_dep = 0, stall_waw = 0, stall_pipe = 0, stall_mshr = 0, stall_vmemq = 0;
+  uint64_t stall_rf_bank = 0, stall_oc_full = 0, stall_ifetch = 0;
+  uint64_t rf_bank_conflicts = 0, wb_bank_conflicts = 0, oc_dispatched = 0;
+  uint64_t sqc_hit = 0, sqc_miss = 0, sqc_pf = 0, sl1_hit = 0, sl1_miss = 0, simt_div_branches = 0;
+  uint64_t branches_taken = 0, branches_not_taken = 0, dyn_addr_replayed = 0;
+  uint64_t dyn_addr_wraps = 0, dyn_addr_unique = 0;
+  uint64_t ctas_completed = 0;
+  double dyn_time_ns = 0.0;
+  std::vector<uint32_t> wave_finish;
+  std::vector<uint32_t> gpu_finish;
+
+  std::vector<std::string> diff(const Stats& o) const {
+    std::vector<std::string> m;
+    auto chk_u = [&](const char* name, uint64_t a, uint64_t b) {
+      if (a != b) m.push_back(std::string(name) + ": " + std::to_string(a) + " != " + std::to_string(b));
+    };
+    chk_u("cycles", cycles, o.cycles);
+    chk_u("windows", windows, o.windows);
+    chk_u("batches", batches, o.batches);
+    chk_u("reqs", reqs, o.reqs);
+    chk_u("insts", insts, o.insts);
+    chk_u("l1_hit", l1_hit, o.l1_hit);
+    chk_u("l1_merge", l1_merge, o.l1_merge);
+    chk_u("l1_miss", l1_miss, o.l1_miss);
+    chk_u("l1_bypass", l1_bypass, o.l1_bypass);
+    chk_u("l2_hit", l2_hit, o.l2_hit);
+    chk_u("ic_hit", ic_hit, o.ic_hit);
+    chk_u("hbm", hbm, o.hbm);
+    chk_u("remote", remote, o.remote);
+    chk_u("l2_merge", l2_merge, o.l2_merge);
+    chk_u("l2_wb", l2_wb, o.l2_wb);
+    chk_u("tlb_hit", tlb_hit, o.tlb_hit);
+    chk_u("tlb_miss", tlb_miss, o.tlb_miss);
+    chk_u("utcl1_hit", utcl1_hit, o.utcl1_hit);
+    chk_u("utcl1_miss", utcl1_miss, o.utcl1_miss);
+    chk_u("nt_reqs", nt_reqs, o.nt_reqs);
+    chk_u("iod_local", iod_local, o.iod_local);
+    chk_u("iod_remote", iod_remote, o.iod_remote);
+    chk_u("smem_conflict_cycles", smem_conflict_cycles, o.smem_conflict_cycles);
+    chk_u("valu_insts", valu_insts, o.valu_insts);
+    chk_u("sfu_insts", sfu_insts, o.sfu_insts);
+    chk_u("mfma_insts", mfma_insts, o.mfma_insts);
+    chk_u("salu_insts", salu_insts, o.salu_insts);
+    chk_u("smem_insts", smem_insts, o.smem_insts);
+    chk_u("lds_insts", lds_insts, o.lds_insts);
+    chk_u("lds_atomic_insts", lds_atomic_insts, o.lds_atomic_insts);
+    chk_u("vmem_insts", vmem_insts, o.vmem_insts);
+    chk_u("atomic_insts", atomic_insts, o.atomic_insts);
+    chk_u("barrier_insts", barrier_insts, o.barrier_insts);
+    chk_u("total_flops", total_flops, o.total_flops);
+    chk_u("mfma_busy_cycles", mfma_busy_cycles, o.mfma_busy_cycles);
+    chk_u("mfma_fp16_cyc", mfma_fp16_cyc, o.mfma_fp16_cyc);
+    chk_u("mfma_bf16_cyc", mfma_bf16_cyc, o.mfma_bf16_cyc);
+    chk_u("mfma_fp8_cyc", mfma_fp8_cyc, o.mfma_fp8_cyc);
+    chk_u("mfma_fp4_cyc", mfma_fp4_cyc, o.mfma_fp4_cyc);
+    chk_u("stall_vmcnt", stall_vmcnt, o.stall_vmcnt);
+    chk_u("stall_vscnt", stall_vscnt, o.stall_vscnt);
+    chk_u("stall_lgkm", stall_lgkm, o.stall_lgkm);
+    chk_u("stall_barrier", stall_barrier, o.stall_barrier);
+    chk_u("stall_dep", stall_dep, o.stall_dep);
+    chk_u("stall_waw", stall_waw, o.stall_waw);
+    chk_u("stall_pipe", stall_pipe, o.stall_pipe);
+    chk_u("stall_mshr", stall_mshr, o.stall_mshr);
+    chk_u("stall_vmemq", stall_vmemq, o.stall_vmemq);
+    chk_u("stall_rf_bank", stall_rf_bank, o.stall_rf_bank);
+    chk_u("stall_oc_full", stall_oc_full, o.stall_oc_full);
+    chk_u("stall_ifetch", stall_ifetch, o.stall_ifetch);
+    chk_u("rf_bank_conflicts", rf_bank_conflicts, o.rf_bank_conflicts);
+    chk_u("wb_bank_conflicts", wb_bank_conflicts, o.wb_bank_conflicts);
+    chk_u("oc_dispatched", oc_dispatched, o.oc_dispatched);
+    chk_u("sqc_hit", sqc_hit, o.sqc_hit);
+    chk_u("sqc_miss", sqc_miss, o.sqc_miss);
+    chk_u("sqc_pf", sqc_pf, o.sqc_pf);
+    chk_u("sl1_hit", sl1_hit, o.sl1_hit);
+    chk_u("sl1_miss", sl1_miss, o.sl1_miss);
+    chk_u("simt_div_branches", simt_div_branches, o.simt_div_branches);
+    chk_u("branches_taken", branches_taken, o.branches_taken);
+    chk_u("branches_not_taken", branches_not_taken, o.branches_not_taken);
+    chk_u("dyn_addr_replayed", dyn_addr_replayed, o.dyn_addr_replayed);
+    chk_u("dyn_addr_wraps", dyn_addr_wraps, o.dyn_addr_wraps);
+    chk_u("dyn_addr_unique", dyn_addr_unique, o.dyn_addr_unique);
+    chk_u("ctas_completed", ctas_completed, o.ctas_completed);
+    const double dtol = 1e-6 * std::max(1.0, std::max(std::fabs(dyn_time_ns), std::fabs(o.dyn_time_ns)));
+    if (std::fabs(dyn_time_ns - o.dyn_time_ns) > dtol)
+      m.push_back("dyn_time_ns: " + std::to_string(dyn_time_ns) + " != " + std::to_string(o.dyn_time_ns));
+    if (wave_finish != o.wave_finish)
+      m.push_back("wave_finish mismatch (size " + std::to_string(wave_finish.size()) + " vs " + std::to_string(o.wave_finish.size()) + ")");
+    if (gpu_finish != o.gpu_finish)
+      m.push_back("gpu_finish mismatch (size " + std::to_string(gpu_finish.size()) + " vs " + std::to_string(o.gpu_finish.size()) + ")");
+    return m;
+  }
+
+  bool same(const Stats& o) const { return diff(o).empty(); }
+};
+
+
+// First-principles precision-aware CMOS TDP power-envelope DVFS clock model (no per-kernel fitting).
+// Mantissa multiplier switching power scales physically with bit-width:
+//   FP16 (11x11 array: 1.18x) > BF16 (8x8 array: 1.00x) > FP8 (4x4 array: 0.88x) > FP4 (2x2 array: 0.80x).
+inline double dvfs_window_freq_ghz(const Config& c, uint64_t d_cyc,
+                                     uint64_t d_fp16, uint64_t d_bf16, uint64_t d_fp8, uint64_t d_fp4,
+                                     uint64_t d_mfma_busy, uint64_t d_valu, uint64_t d_hbm, uint64_t d_insts) {
+  const PowerCal& p = c.cal.pwr;
+  if (!p.enabled || c.tdp_watts <= 0.0 || d_cyc == 0) return c.freq_ghz;
+  const double simds = (double)c.n_cu() * (double)(c.isa ? c.simd_per_cu : 1);
+  const double denom = (double)d_cyc * simds;
+  const double u_fp16 = std::min(1.0, (double)d_fp16 / denom);
+  const double u_bf16 = std::min(1.0, (double)d_bf16 / denom);
+  const double u_fp8  = std::min(1.0, (double)d_fp8  / denom);
+  const double u_fp4  = std::min(1.0, (double)d_fp4  / denom);
+  const uint64_t known_mfma = d_fp16 + d_bf16 + d_fp8 + d_fp4;
+  const double u_other = (d_mfma_busy > known_mfma)
+                         ? std::min(1.0, (double)(d_mfma_busy - known_mfma) / denom) : 0.0;
+  const double u_mfma_w = p.w_fp16 * u_fp16 + p.w_bf16 * u_bf16 + p.w_fp8 * u_fp8 + p.w_fp4 * u_fp4 + 1.00 * u_other;
+  const double u_valu = std::min(1.0, (double)(d_valu * 4ull) / denom);
+  const double t_boost_s = (double)d_cyc / (c.freq_ghz * 1e9);
+  const double hbm_gbs_boost = ((double)d_hbm * c.line_bytes / 1e9) / (t_boost_s > 0.0 ? t_boost_s : 1e-12);
+  const double peak_hbm = ((double)c.hbm_channels * (double)c.line_bytes * c.freq_ghz) /
+                          (double)std::max(1, c.hbm_burst);
+  const double u_hbm = std::min(1.0, hbm_gbs_boost / (peak_hbm * (double)c.sim_gpus()));
+  const double u_cu = std::max(p.u_cu_floor, std::min(1.0, (double)d_insts / ((double)d_cyc * (double)c.n_cu() * p.u_cu_ipc_ref)));
+  const double cu_scale = (double)c.cus_per_gpu() / p.ref_cus;
+  const double f_scale = (c.freq_ghz / p.ref_freq_ghz) * (c.freq_ghz / p.ref_freq_ghz);
+  const double p_static = (c.cdna_gen >= 4) ? p.p_static_c4 : p.p_static_c3;
+  const double p_dyn_boost = (p.p_cu * u_cu + p.p_mfma * u_mfma_w + p.p_valu * u_valu) * cu_scale * f_scale
+                           + p.p_hbm * u_hbm;
+  const double avail = std::max(50.0, c.tdp_watts - p_static);
+  if (p_dyn_boost <= avail) return c.freq_ghz;
+  return c.freq_ghz * std::pow(avail / p_dyn_boost, p.dvfs_exp);
+}
+
+inline double effective_freq_ghz(const Config& c, const Stats& s) {
+  if (!c.cal.pwr.enabled || c.tdp_watts <= 0.0 || s.cycles == 0) return c.freq_ghz;
+  if (s.dyn_time_ns > 0.0) return (double)s.cycles / s.dyn_time_ns;
+  return dvfs_window_freq_ghz(c, s.cycles, s.mfma_fp16_cyc, s.mfma_bf16_cyc, s.mfma_fp8_cyc,
+                              s.mfma_fp4_cyc, s.mfma_busy_cycles, s.valu_insts, s.hbm, s.insts);
+}
+
+inline double estimated_power_watts(const Config& c, const Stats& s) {
+  const PowerCal& p = c.cal.pwr;
+  if (!p.enabled || c.tdp_watts <= 0.0 || s.cycles == 0) return 0.0;
+  const uint64_t launch_add = (c.launch_cyc > 0 && s.ctas_completed > 0) ? (uint64_t)c.launch_cyc : 0ull;
+  const uint64_t d_cyc = (s.cycles > launch_add) ? (s.cycles - launch_add) : s.cycles;
+  if (d_cyc == 0) return 0.0;
+  const double simds = (double)c.n_cu() * (double)(c.isa ? c.simd_per_cu : 1);
+  const double denom = (double)d_cyc * simds;
+  const double u_fp16 = std::min(1.0, (double)s.mfma_fp16_cyc / denom);
+  const double u_bf16 = std::min(1.0, (double)s.mfma_bf16_cyc / denom);
+  const double u_fp8  = std::min(1.0, (double)s.mfma_fp8_cyc  / denom);
+  const double u_fp4  = std::min(1.0, (double)s.mfma_fp4_cyc  / denom);
+  const uint64_t known_mfma = s.mfma_fp16_cyc + s.mfma_bf16_cyc + s.mfma_fp8_cyc + s.mfma_fp4_cyc;
+  const double u_other = (s.mfma_busy_cycles > known_mfma)
+                           ? std::min(1.0, (double)(s.mfma_busy_cycles - known_mfma) / denom)
+                           : 0.0;
+  const double u_mfma_w = p.w_fp16 * u_fp16 + p.w_bf16 * u_bf16 + p.w_fp8 * u_fp8 + p.w_fp4 * u_fp4 + 1.00 * u_other;
+  const double u_valu = std::min(1.0, (double)(s.valu_insts * 4ull) / denom);
+  const double t_boost_s = (double)d_cyc / (c.freq_ghz * 1e9);
+  const double hbm_gbs_boost = ((double)s.hbm * c.line_bytes / 1e9) / (t_boost_s > 0.0 ? t_boost_s : 1e-12);
+  const double peak_hbm = ((double)c.hbm_channels * (double)c.line_bytes * c.freq_ghz) / (double)std::max(1, c.hbm_burst);
+  const double u_hbm = std::min(1.0, hbm_gbs_boost / (peak_hbm * (double)c.sim_gpus()));
+  const double u_cu = std::max(p.u_cu_floor, std::min(1.0, (double)s.insts / ((double)d_cyc * (double)c.n_cu() * p.u_cu_ipc_ref)));
+  const double cu_scale = (double)c.cus_per_gpu() / p.ref_cus;
+  const double f_scale = (c.freq_ghz / p.ref_freq_ghz) * (c.freq_ghz / p.ref_freq_ghz);
+  const double p_static = (c.cdna_gen >= 4) ? p.p_static_c4 : p.p_static_c3;
+  const double p_dyn_boost = (p.p_cu * u_cu + p.p_mfma * u_mfma_w + p.p_valu * u_valu) * cu_scale * f_scale + p.p_hbm * u_hbm;
+  return std::min(c.tdp_watts, p_static + p_dyn_boost);
+}
+
+
+class Sim {
+ public:
+  Sim(const Config& c, IMemBackend* mem, SchedPolicy pol = SchedPolicy::GTO)
+      : c_(c), mem_(mem), pol_(pol) {}
+
+  void load(const std::vector<std::vector<Inst>>& traces, int wg_size = 0) {
+    grid_mode_ = false;
+    nw_ = c_.n_waves();
+    if ((int)traces.size() < nw_) { std::fprintf(stderr, "need %d traces\n", nw_); std::exit(1); }
+    for (int i = 0; i < nw_; ++i) {
+      if (traces[i].empty() || traces[i].back().op != OP_EXIT) {
+        std::fprintf(stderr, "ERROR: trace[%d] does not end with OP_EXIT (would deadlock)\n", i);
+        std::exit(1);
+      }
+    }
+    init_hw_state();
+    wg_size_ = (wg_size > 0 && wg_size <= c_.waves_per_cu) ? wg_size : c_.waves_per_cu;
+    const int wgs_per_cu = (c_.waves_per_cu + wg_size_ - 1) / wg_size_;
+    wgs_.assign((size_t)c_.n_cu() * wgs_per_cu, WgState{});
+    for (int cu = 0; cu < c_.n_cu(); ++cu) {
+      cu_alive_[cu] = c_.waves_per_cu;
+      for (int g = 0; g < wgs_per_cu; ++g) {
+        int b = g * wg_size_;
+        int e = std::min(b + wg_size_, c_.waves_per_cu);
+        WgState& wg = wgs_[(size_t)cu * wgs_per_cu + g];
+        wg.size = e - b; wg.alive = e - b; wg.arrived = 0;
+        wg.base_w = cu * c_.waves_per_cu + b;
+      }
+    }
+    for (int i = 0; i < nw_; ++i) {
+      int cu = i / c_.waves_per_cu;
+      int lw = i % c_.waves_per_cu;
+      waves_[i].reset(&traces[i], cu * wgs_per_cu + (lw / wg_size_), (uint32_t)i, nullptr);
+    }
+  }
+
+  void load_grid(const std::vector<Workgroup>& grid) {
+    grid_mode_ = true;
+    nw_ = c_.n_waves();
+    for (size_t gi = 0; gi < grid.size(); ++gi) {
+      for (size_t wi = 0; wi < grid[gi].waves.size(); ++wi) {
+        const auto& tr = grid[gi].waves[wi];
+        if (tr.empty() || tr.back().op != OP_EXIT) {
+          std::fprintf(stderr, "ERROR: grid[%zu].wave[%zu] does not end with OP_EXIT (would deadlock)\n", gi, wi);
+          std::exit(1);
+        }
+      }
+    }
+    init_hw_state();
+    int max_wg_waves = 0;
+    for (size_t gi = 0; gi < grid.size(); ++gi) {
+      if (grid[gi].waves.empty()) {
+        std::fprintf(stderr, "ERROR: grid[%zu] has 0 waves\n", gi);
+        std::exit(1);
+      }
+      if ((int)grid[gi].waves.size() > max_wg_waves) max_wg_waves = (int)grid[gi].waves.size();
+    }
+    wg_size_ = (max_wg_waves > 0) ? max_wg_waves : c_.waves_per_cu;
+    if (wg_size_ > c_.waves_per_cu) {
+      std::fprintf(stderr, "workgroup waves (%d) > waves_per_cu (%d)\n", wg_size_, c_.waves_per_cu);
+      std::exit(1);
+    }
+    int wgs_per_cu = c_.waves_per_cu / wg_size_;
+    if (c_.occ_en && !grid.empty()) {
+      // CDNA3/4 hardware occupancy limits:
+      //   - CDNA3 (gfx942): 4-VGPR alloc granule; CDNA4 (gfx950, ISA §3.6.4): 8-VGPR alloc granule
+      //   - SGPR: 16-SGPR alloc granule, ~800 SGPRs/SIMD (MI355X occupancy math)
+      //   - LDS: 256B alloc granule, max 16 WGs/CU
+      int max_vgpr = 0, max_sgpr = 0, max_lds = 0;
+      for (const auto& wg : grid) {
+        if (wg.vgprs_per_wave > max_vgpr) max_vgpr = wg.vgprs_per_wave;
+        if (wg.sgprs_per_wave > max_sgpr) max_sgpr = wg.sgprs_per_wave;
+        if (wg.lds_bytes > max_lds) max_lds = wg.lds_bytes;
+      }
+      if (max_vgpr > c_.vgprs_per_simd) {
+        std::fprintf(stderr, "WARN: workgroup vgprs_per_wave (%d) exceeds hardware vgprs_per_simd (%d); clamping occupancy to 1\n",
+                     max_vgpr, c_.vgprs_per_simd);
+      }
+      if (max_lds > c_.lds_size_bytes) {
+        std::fprintf(stderr, "WARN: workgroup lds_bytes (%d) exceeds hardware lds_size_bytes (%d); clamping occupancy to 1 WG/CU\n",
+                     max_lds, c_.lds_size_bytes);
+      }
+      int max_w_simd = c_.waves_per_cu / std::max(1, c_.simd_per_cu);
+      if (max_vgpr > 0) {
+        const int v_gran = (c_.cdna_gen >= 4) ? 8 : 4;
+        const int v_alloc = ((max_vgpr + v_gran - 1) / v_gran) * v_gran;
+        max_w_simd = std::min(max_w_simd, c_.vgprs_per_simd / v_alloc);
+      }
+      if (max_sgpr > 0 && c_.sgprs_per_simd > 0) {
+        const int s_alloc = ((max_sgpr + 15) / 16) * 16;
+        max_w_simd = std::min(max_w_simd, c_.sgprs_per_simd / s_alloc);
+      }
+      if (max_vgpr > 0 || max_sgpr > 0) {
+        const int max_w = c_.simd_per_cu * std::max(1, max_w_simd);
+        wgs_per_cu = std::min(wgs_per_cu, std::max(1, max_w / wg_size_));
+      }
+      if (max_lds > 0) {
+        const int lds_alloc = ((max_lds + 255) / 256) * 256;
+        const int max_wg = c_.lds_size_bytes / lds_alloc;
+        wgs_per_cu = std::min(wgs_per_cu, std::max(1, max_wg));
+      }
+      bool uses_barrier = false;
+      for (const auto& wg : grid) {
+        for (const auto& wv : wg.waves) {
+          for (const auto& ins : wv) {
+            if (ins.op == OP_BARRIER) { uses_barrier = true; break; }
+          }
+          if (uses_barrier) break;
+        }
+        if (uses_barrier) break;
+      }
+      int wg_cap = 16;
+      if (uses_barrier && c_.barrier_slots_per_cu > 0)
+        wg_cap = std::min(wg_cap, c_.barrier_slots_per_cu);
+      wgs_per_cu = std::max(1, std::min(wgs_per_cu, wg_cap));
+    }
+    wgs_per_cu_ = wgs_per_cu;
+    wgs_.assign((size_t)c_.n_cu() * wgs_per_cu_, WgState{});
+    grid_storage_ = grid;
+
+    const int nx = c_.n_xcd();
+    xcd_queues_.assign(nx, std::vector<int>());
+    int rr = 0;
+    std::vector<int> gpu_rr(c_.sim_gpus(), 0);
+    for (int i = 0; i < (int)grid_storage_.size(); ++i) {
+      const Workgroup& wg = grid_storage_[i];
+      int x = 0;
+      if (wg.target_gpu >= 0) {
+        int g = wg.target_gpu % c_.sim_gpus();
+        int lx = (wg.target_xcd >= 0) ? (wg.target_xcd % c_.xcd_per_gpu)
+                                      : (gpu_rr[g]++ % c_.xcd_per_gpu);
+        x = g * c_.xcd_per_gpu + lx;
+      } else {
+        x = rr++ % nx;
+      }
+      xcd_queues_[x].push_back(i);
+    }
+
+    for (int i = 0; i < nw_; ++i) waves_[i].done = true;
+    for (int cu = 0; cu < c_.n_cu(); ++cu) {
+      cu_alive_[cu] = 0;
+      for (int g = 0; g < wgs_per_cu; ++g) {
+        WgState& wg = wgs_[(size_t)cu * wgs_per_cu + g];
+        wg.size = 0; wg.alive = 0; wg.arrived = 0;
+        wg.base_w = cu * c_.waves_per_cu + g * wg_size_;
+      }
+    }
+  }
+
+  Stats run() {
+    const uint32_t W = (uint32_t)c_.eff_window();
+    const int nx = c_.n_xcd();
+    ctx_.assign(nx, XCtx());
+    for (int x = 0; x < nx; ++x) {
+      if (c_.tlb_en)
+        ctx_[x].tlb.assign((size_t)c_.tlb_sets * c_.tlb_ways, CacheLine{NO_TAG, 0, 0});
+    }
+    if (grid_mode_) {
+      for (int x = 0; x < nx; ++x) {
+        ctx_[x].cta_queue = xcd_queues_[x];
+        ctx_[x].cta_next = 0;
+        ctx_[x].alive = 0;
+        dispatch_xcd_ctas(x, 0);
+      }
+    } else {
+      for (auto& x : ctx_) x.alive = c_.cu_per_xcd * c_.waves_per_cu;
+    }
+
+    Stats tot;
+    std::vector<MemReq> nr;
+    std::vector<Done> done;
+    uint32_t cycle = 0;
+    inflight_cnt_ = 0;
+    // Window-invariant DVFS evaluation computed after all windows & drain complete
+
+    auto count_alive = [&]() {
+      int a = 0;
+      for (int x = 0; x < nx; ++x) {
+        a += ctx_[x].alive;
+        if (grid_mode_ && ctx_[x].cta_next < ctx_[x].cta_queue.size()) a += 1;
+      }
+      return a;
+    };
+
+    int alive = count_alive();
+    const bool prof_en = (std::getenv("HSIM_PROFILE") != nullptr && std::getenv("HSIM_PROFILE")[0] == '1');
+    double t_ctrl_ms = 0.0, t_sort_ms = 0.0, t_adv_ms = 0.0, t_done_ms = 0.0;
+    size_t peak_pool = 0;
+    using ProfClk = std::chrono::steady_clock;
+    auto ms_since = [](ProfClk::time_point a) {
+      return std::chrono::duration<double, std::milli>(ProfClk::now() - a).count();
+    };
+    while (alive > 0) {
+      const uint32_t end = cycle + W;
+      ProfClk::time_point tp0;
+      if (prof_en) tp0 = ProfClk::now();
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+      for (int x = 0; x < nx; ++x) run_window(x, cycle, end);
+      if (prof_en) { t_ctrl_ms += ms_since(tp0); tp0 = ProfClk::now(); }
+
+      nr.clear();
+      for (int x = 0; x < nx; ++x) {
+        XCtx& X = ctx_[x];
+        for (size_t i = 0; i < X.out.size(); ++i) {
+          if (X.out[i].ctx_id != NO_CTX) ++inflight_cnt_;
+          nr.push_back(X.out[i]);
+        }
+        X.out.clear();
+      }
+      std::sort(nr.begin(), nr.end(), [](const MemReq& a, const MemReq& b) { return a.gseq < b.gseq; });
+      if (prof_en) { t_sort_ms += ms_since(tp0); tp0 = ProfClk::now(); }
+#ifdef HSIM_CHECK_ORDER
+      for (size_t i = 1; i < nr.size(); ++i) {
+        if (nr[i].gseq == nr[i - 1].gseq) {
+          std::fprintf(stderr, "GSEQ COLLISION: gseq=0x%llx cu=%u t=%u\n",
+                       (unsigned long long)nr[i].gseq, nr[i].cu, nr[i].t);
+          std::exit(5);
+        }
+      }
+#endif
+
+      if (!nr.empty() || inflight_cnt_ > 0) {
+        mem_->advance(nr, end, done);
+        if (prof_en) {
+          t_adv_ms += ms_since(tp0);
+          if (mem_->pending() + done.size() > peak_pool) peak_pool = mem_->pending() + done.size();
+          tp0 = ProfClk::now();
+        }
+        ++tot.batches; tot.reqs += nr.size();
+        for (const Done& d : done) apply_done(d, tot);
+        if (prof_en) t_done_ms += ms_since(tp0);
+        if (inflight_cnt_ == 0) {
+          for (int x = 0; x < nx; ++x) {
+            XCtx& X = ctx_[x];
+            if (X.pends.size() > 4096 && X.freelist.size() == X.pends.size()) {
+              X.pends.clear(); X.pends.shrink_to_fit();
+              X.freelist.clear(); X.freelist.shrink_to_fit();
+            }
+          }
+        }
+      }
+      ++tot.windows;
+      cycle = end;
+      alive = count_alive();
+      if (cycle > 2000000000u) { std::fprintf(stderr, "deadlock?\n"); std::exit(2); }
+    }
+    double t_drain_ms = 0.0;
+    {
+      ProfClk::time_point td0;
+      if (prof_en) td0 = ProfClk::now();
+      for (int drain_it = 0; drain_it < 8; ++drain_it) {
+        mem_->advance(std::vector<MemReq>(), INF32, done);
+        for (const Done& d : done) count_done(d, tot);
+        if (mem_->pending() == 0) break;
+      }
+      if (prof_en) t_drain_ms = ms_since(td0);
+    }
+    if (prof_en) {
+      std::fprintf(stderr, "[HSIM_PROFILE %s] ctrl=%.1fms | collect+sort=%.1fms | data_plane_adv=%.1fms | apply_done=%.1fms | drain=%.1fms | peak_pool=%zu\n",
+                   mem_->name(), t_ctrl_ms, t_sort_ms, t_adv_ms, t_done_ms, t_drain_ms, peak_pool);
+    }
+    if (mem_->pending() != 0) { std::fprintf(stderr, "data plane not drained (%zu left)\n", mem_->pending()); std::exit(3); }
+
+    for (auto& x : ctx_) {
+      tot.insts += x.S.insts; tot.l1_hit += x.S.l1_hit; tot.l1_merge += x.S.l1_merge;
+      tot.l1_miss += x.S.l1_miss; tot.l1_bypass += x.S.l1_bypass;
+      tot.nt_reqs += x.S.nt_reqs; tot.smem_conflict_cycles += x.S.smem_conflict_cycles;
+      tot.tlb_hit += x.S.tlb_hit; tot.tlb_miss += x.S.tlb_miss;
+      tot.utcl1_hit += x.S.utcl1_hit; tot.utcl1_miss += x.S.utcl1_miss;
+      tot.valu_insts += x.S.valu_insts; tot.sfu_insts += x.S.sfu_insts;
+      tot.mfma_insts += x.S.mfma_insts; tot.salu_insts += x.S.salu_insts;
+      tot.smem_insts += x.S.smem_insts; tot.lds_insts += x.S.lds_insts;
+      tot.lds_atomic_insts += x.S.lds_atomic_insts;
+      tot.vmem_insts += x.S.vmem_insts; tot.atomic_insts += x.S.atomic_insts;
+      tot.barrier_insts += x.S.barrier_insts;
+      tot.total_flops += x.S.total_flops; tot.mfma_busy_cycles += x.S.mfma_busy_cycles;
+      tot.mfma_fp16_cyc += x.S.mfma_fp16_cyc; tot.mfma_bf16_cyc += x.S.mfma_bf16_cyc;
+      tot.mfma_fp8_cyc += x.S.mfma_fp8_cyc; tot.mfma_fp4_cyc += x.S.mfma_fp4_cyc;
+      tot.stall_vmcnt += x.S.stall_vmcnt; tot.stall_vscnt += x.S.stall_vscnt;
+      tot.stall_lgkm += x.S.stall_lgkm; tot.stall_barrier += x.S.stall_barrier;
+      tot.stall_dep += x.S.stall_dep; tot.stall_waw += x.S.stall_waw;
+      tot.stall_pipe += x.S.stall_pipe; tot.stall_mshr += x.S.stall_mshr;
+      tot.stall_vmemq += x.S.stall_vmemq; tot.stall_rf_bank += x.S.stall_rf_bank;
+      tot.stall_oc_full += x.S.stall_oc_full; tot.stall_ifetch += x.S.stall_ifetch;
+      tot.rf_bank_conflicts += x.S.rf_bank_conflicts;
+      tot.wb_bank_conflicts += x.S.wb_bank_conflicts;
+      tot.oc_dispatched += x.S.oc_dispatched;
+      tot.sqc_hit += x.S.sqc_hit; tot.sqc_miss += x.S.sqc_miss; tot.sqc_pf += x.S.sqc_pf;
+      tot.sl1_hit += x.S.sl1_hit; tot.sl1_miss += x.S.sl1_miss;
+      tot.simt_div_branches += x.S.simt_div_branches;
+      tot.branches_taken += x.S.branches_taken; tot.branches_not_taken += x.S.branches_not_taken;
+      tot.dyn_addr_replayed += x.S.dyn_addr_replayed;
+      tot.dyn_addr_wraps += x.S.dyn_addr_wraps;
+      tot.dyn_addr_unique += x.S.dyn_addr_unique;
+      tot.ctas_completed += x.S.ctas_completed;
+    }
+    tot.wave_finish = finish_;
+    tot.gpu_finish.assign((size_t)c_.sim_gpus(), 0u);
+    uint32_t mx = 0;
+    for (int i = 0; i < (int)finish_.size(); ++i) {
+      uint32_t f = finish_[i];
+      if (f > mx) mx = f;
+      int g = (i / c_.waves_per_cu) / c_.cus_per_gpu();
+      if (g < (int)tot.gpu_finish.size() && f > tot.gpu_finish[g]) tot.gpu_finish[g] = f;
+    }
+    const uint64_t launch_add = (c_.launch_cyc > 0 && tot.ctas_completed > 0) ? (uint64_t)c_.launch_cyc : 0ull;
+    tot.cycles = (uint64_t)mx + launch_add;
+    if (c_.cal.pwr.enabled && c_.tdp_watts > 0.0 && tot.cycles > 0) {
+      // Evaluate DVFS over active kernel execution cycles (mx) so idle launch_cyc does not dilute MFMA utilization
+      const double f_ghz = (mx > 0)
+          ? dvfs_window_freq_ghz(
+                c_, (uint64_t)mx,
+                tot.mfma_fp16_cyc, tot.mfma_bf16_cyc, tot.mfma_fp8_cyc, tot.mfma_fp4_cyc,
+                tot.mfma_busy_cycles, tot.valu_insts, tot.hbm, tot.insts)
+          : c_.freq_ghz;
+      tot.dyn_time_ns = ((double)mx / f_ghz) + ((double)launch_add / c_.freq_ghz);
+    }
+    return tot;
+  }
+
+ private:
+  static constexpr int kRegs = 640;  // Native CDNA3/CDNA4: 256 VGPR (0..255) + 256 AGPR (256..511) + 128 SGPR (512..639)
+  static constexpr int kRegWords = (kRegs + 63) / 64;
+  static constexpr int kMaxLoops = 8;
+  static constexpr int kMaxCfgBranches = 256;
+  static constexpr uint32_t kMaxDynBranches = 1000000u;
+  struct LoopExec { size_t body_pc = 0; int iter = 0; int count = 0; uint64_t stride = 0; };
+  struct CfgBranchState { uint32_t pc = 0xFFFFFFFFu; uint32_t execs = 0; uint32_t iters = 0; };
+  struct Group { int remaining = 0; uint32_t done = 0; int vmemq_cu = -1; bool is_store = false; };
+  static inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+  }
+  struct Wave {
+    const std::vector<Inst>* tr = nullptr;
+    const std::vector<uint64_t>* dyn_addrs = nullptr;
+    size_t dyn_addr_idx = 0;
+    uint32_t wave_seed = 0;
+    size_t pc = 0;
+    bool done = false;
+    bool at_barrier = false;
+    uint8_t prio = 0;
+    uint32_t barrier_ready = 0;
+    uint32_t nop_until = 0;
+    uint32_t finish = 0;
+    int wg_idx = 0;
+    static constexpr int kMaxIBuf = 16;
+    struct IBufSlot { uint32_t pc = 0; uint64_t loop_addr_off = 0; bool valid = false; };
+    IBufSlot ibuf[kMaxIBuf];
+    int ibuf_head = 0, ibuf_cnt = 0;
+    size_t fetch_pc = 0;
+    uint32_t fetch_ready_t = 0;
+    bool fetch_done = false;
+    uint64_t last_sqc_line = NO_TAG;
+    int oc_inflight = 0;
+    int pending_wb = 0;
+    int pending_vec_wb = 0;  // VGPR/AGPR (0..511) pending writes for CDNA va_vdst DEPCTR
+    uint64_t exec_mask = ~0ull;
+    struct SimtFrame { uint32_t next_pc = 0; uint32_t reconv_pc = 0; uint64_t next_mask = 0; uint64_t saved_mask = 0; bool second_path = false; };
+    SimtFrame simt_stk[8];
+    int simt_sp = 0;
+    uint32_t reg_ready[kRegs];
+    uint8_t reg_pending_wr[kRegs];
+    uint8_t reg_wr_op[kRegs];
+    uint64_t reg_mfma_mask[kRegWords];
+    LoopExec loop_stk[kMaxLoops];
+    int loop_depth = 0;
+    uint64_t loop_addr_off = 0;
+    CfgBranchState br_state[kMaxCfgBranches];
+    int br_state_cnt = 0;
+    uint32_t total_branches = 0;
+    std::vector<Group> groups;
+    size_t grp_head = 0;
+    std::vector<uint32_t> lgkm;
+    size_t lgkm_head = 0;
+
+    CfgBranchState* get_br_state(uint32_t br_pc) {
+      for (int i = 0; i < br_state_cnt; ++i)
+        if (br_state[i].pc == br_pc) return &br_state[i];
+      if (br_state_cnt < kMaxCfgBranches) {
+        CfgBranchState& s = br_state[br_state_cnt++];
+        s.pc = br_pc; s.execs = 0; s.iters = 0;
+        return &s;
+      }
+      static bool warned_br_overflow = false;
+      if (!warned_br_overflow) {
+        warned_br_overflow = true;
+        std::fprintf(stderr, "WARN: Wave exceeded kMaxCfgBranches (%d); branch state aliasing may occur\n",
+                     kMaxCfgBranches);
+      }
+      return &br_state[br_pc % kMaxCfgBranches];
+    }
+    bool is_mfma_reg(int16_t r) const {
+      if (r < 0 || r >= kRegs) return false;
+      return (reg_mfma_mask[r >> 6] & (1ull << (uint32_t)(r & 63))) != 0;
+    }
+    void set_mfma_reg(int16_t r) {
+      if (r >= 0 && r < kRegs) reg_mfma_mask[r >> 6] |= (1ull << (uint32_t)(r & 63));
+    }
+    void clear_mfma_reg(int16_t r) {
+      if (r >= 0 && r < kRegs) reg_mfma_mask[r >> 6] &= ~(1ull << (uint32_t)(r & 63));
+    }
+    void reset(const std::vector<Inst>* trace, int wg, uint32_t seed = 0,
+               const std::vector<uint64_t>* addrs = nullptr) {
+      tr = trace; dyn_addrs = addrs; dyn_addr_idx = 0; wave_seed = seed;
+      pc = 0; done = false; at_barrier = false; prio = 0; barrier_ready = 0; nop_until = 0;
+      finish = 0; wg_idx = wg; loop_depth = 0; loop_addr_off = 0;
+      br_state_cnt = 0; total_branches = 0;
+      ibuf_head = 0; ibuf_cnt = 0;
+      for (int i = 0; i < kMaxIBuf; ++i) ibuf[i] = IBufSlot{};
+      fetch_pc = 0; fetch_ready_t = 0; fetch_done = (trace == nullptr || trace->empty());
+      last_sqc_line = NO_TAG;
+      oc_inflight = 0; pending_wb = 0; pending_vec_wb = 0; exec_mask = ~0ull; simt_sp = 0;
+      for (int i = 0; i < kRegWords; ++i) reg_mfma_mask[i] = 0;
+      for (int r = 0; r < kRegs; ++r) { reg_ready[r] = 0; reg_pending_wr[r] = 0; reg_wr_op[r] = 0xFFu; }
+      groups.clear(); grp_head = 0;
+      lgkm.clear(); lgkm_head = 0;
+    }
+  };
+  struct WgState { int size = 0, alive = 0, arrived = 0, base_w = 0; };
+  struct Waiter { int wave; int16_t dst; int grp; uint8_t dst_w = 1; bool is_store = false; bool is_lgkm = false; uint32_t req_t = 0; bool is_l1_sec = false; };
+  struct CollectorUnit {
+    bool active = false;
+    int wave = -1;
+    int simd = 0;
+    uint32_t pc = 0;
+    uint32_t issue_t = 0;
+    uint32_t issue_seq = 0;
+    uint8_t min_lead = 1;
+    uint64_t loop_addr_off = 0;
+    Inst inst;
+    int16_t regs[4] = {-1, -1, -1, -1};
+    uint8_t rem_words[4] = {0, 0, 0, 0};
+    uint8_t cur_off[4] = {0, 0, 0, 0};
+    bool all_ready() const {
+      return rem_words[0] == 0 && rem_words[1] == 0 && rem_words[2] == 0 && rem_words[3] == 0;
+    }
+  };
+  struct InflightWb {
+    uint32_t ready_t = 0;
+    uint32_t seq = 0;
+    int wave = -1;
+    int simd = 0;
+    int16_t dst = -1;
+    uint8_t dst_w = 1;
+    uint8_t written = 0;
+    bool is_mfma = false;
+  };
+  struct CuPipeState {
+    std::vector<CollectorUnit> oc;
+    std::vector<InflightWb> wb_q;
+    uint32_t wb_seq = 0;
+    uint32_t oc_seq = 0;
+    int oc_active = 0;
+    uint32_t salu_free = 0;
+    uint32_t smem_pipe_free = 0;
+    uint32_t simd_issue_free[4] = {0, 0, 0, 0};
+    int fetch_rr = 0;
+  };
+  struct Pend { std::vector<Waiter> w; int l1_idx = -1; uint64_t tag = 0; int mshr_cu = -1; uint8_t cache_kind = 0; };
+  struct XCtx {
+    std::vector<Pend> pends;
+    std::vector<int> freelist;
+    std::vector<MemReq> out;
+    std::vector<CacheLine> tlb;
+    std::vector<int> cta_queue;
+    size_t cta_next = 0;
+    Stats S;
+    int alive = 0;
+  };
+
+  int sqc_per_xcd() const { return std::max(1, (c_.cu_per_xcd + 1) / 2); }
+  int sqc_of_cu(int cu) const {
+    return (cu / c_.cu_per_xcd) * sqc_per_xcd() + ((cu % c_.cu_per_xcd) / 2);
+  }
+  // Place synthetic SQC (region=0) and sL1 (region=1) virtual addresses in the top reserved
+  // 1/16th of each GPU's VA window so they never collide with normal HBM tensor data ranges.
+  uint64_t synthetic_va(int cu, uint32_t region, uint64_t off) const {
+    const uint64_t gpu_hi = (uint64_t)gpu_of_cu(c_, (uint32_t)cu) << c_.gpu_shift;
+    const uint64_t va_mask = (1ull << c_.gpu_shift) - 1ull;
+    const uint64_t slice = (c_.gpu_shift >= 8) ? (1ull << (c_.gpu_shift - 5)) : 64ull;
+    const uint64_t base = (va_mask + 1ull) - (uint64_t)(region + 1u) * slice;
+    return gpu_hi | ((base + (off & (slice - 1ull))) & va_mask);
+  }
+
+  void init_hw_state() {
+    waves_.assign(nw_, Wave());
+    const int ncu = c_.n_cu();
+    l1_.assign((size_t)ncu * c_.l1_sets * c_.l1_ways, L1Line{NO_TAG, 0, 0, -1});
+    if (c_.tlb_en && c_.utcl1_entries > 0)
+      utcl1_.assign((size_t)ncu * c_.utcl1_entries, CacheLine{NO_TAG, 0, 0});
+    vgpr_wb_free_.assign(ncu, 0);
+    const int S = c_.isa ? c_.simd_per_cu : 1;
+    mma_free_.assign((size_t)ncu * S, 0);
+    sfu_free_.assign((size_t)ncu * S, 0);
+    valu_port_free_.assign((size_t)ncu * S, 0);
+    smem_free_.assign(ncu, 0);
+    vmem_free_.assign(ncu, 0);
+    mshr_busy_.assign(ncu, 0);
+    mshr_rel_.assign(ncu, std::vector<uint32_t>());
+    vmem_q_rel_.assign(ncu, std::vector<uint32_t>());
+    last_.assign((size_t)ncu * S, 0);
+    cu_alive_.assign(ncu, 0);
+    finish_.assign(nw_, 0);
+    cu_pipe_.assign(ncu, CuPipeState{});
+    const int n_sqc = std::max(1, c_.n_xcd() * sqc_per_xcd());
+    if (c_.sqc_en) sqc_.assign((size_t)n_sqc * (size_t)c_.sqc_sets * (size_t)c_.sqc_ways, L1Line{NO_TAG, 0, 0, -1});
+    if (c_.sl1_en) sl1_.assign((size_t)n_sqc * 64 * 4, L1Line{NO_TAG, 0, 0, -1});
+    if (c_.cycle_mode) {
+      const int ocu = std::max(4, c_.oc_units);
+      for (int cu = 0; cu < ncu; ++cu) {
+        cu_pipe_[cu].oc.assign((size_t)ocu, CollectorUnit{});
+        cu_pipe_[cu].wb_q.reserve(64);
+      }
+    }
+  }
+
+  void dispatch_xcd_ctas(int x, uint32_t t) {
+    XCtx& X = ctx_[x];
+    if (X.cta_next >= X.cta_queue.size()) return;
+    const int wgs_per_cu = wgs_per_cu_;
+    const int cu0 = x * c_.cu_per_xcd, cu1 = cu0 + c_.cu_per_xcd;
+    auto try_slot = [&](int cu, int g) {
+      int wg_idx = cu * wgs_per_cu + g;
+      WgState& wg = wgs_[wg_idx];
+      if (wg.alive == 0) {
+        const int cta_id = X.cta_queue[X.cta_next++];
+        const Workgroup& src = grid_storage_[cta_id];
+        const int n = (int)src.waves.size();
+        wg.size = n; wg.alive = n; wg.arrived = 0;
+        for (int k = 0; k < n; ++k) {
+          Wave& W = waves_[wg.base_w + k];
+          const std::vector<uint64_t>* addrs =
+              (k < (int)src.wave_addrs.size() && !src.wave_addrs[k].empty()) ? &src.wave_addrs[k] : nullptr;
+          W.reset(&src.waves[k], wg_idx, (uint32_t)(cta_id * 64 + k), addrs);
+          W.barrier_ready = t;
+        }
+        cu_alive_[cu] += n;
+        X.alive += n;
+      }
+    };
+    if (c_.occ_en) {
+      for (int g = 0; g < wgs_per_cu && X.cta_next < X.cta_queue.size(); ++g)
+        for (int cu = cu0; cu < cu1 && X.cta_next < X.cta_queue.size(); ++cu)
+          try_slot(cu, g);
+    } else {
+      for (int cu = cu0; cu < cu1 && X.cta_next < X.cta_queue.size(); ++cu)
+        for (int g = 0; g < wgs_per_cu && X.cta_next < X.cta_queue.size(); ++g)
+          try_slot(cu, g);
+    }
+  }
+
+  uint32_t tlb_lookup(XCtx& X, uint64_t addr, uint32_t t) {
+    if (!c_.tlb_en) return 0u;
+    const uint64_t vpn = addr >> c_.page_shift;
+    const size_t set_idx = (size_t)(vpn % (uint64_t)c_.tlb_sets);
+    CacheLine* set = X.tlb.data() + set_idx * c_.tlb_ways;
+    CacheLine* vic = nullptr;
+    CacheLine* h = cache_lookup(set, c_.tlb_ways, vpn, &vic);
+    if (h) {
+      h->last_use = t & USE_MASK;
+      ++X.S.tlb_hit;
+      return 0u;
+    }
+    vic->tag = vpn;
+    vic->last_use = t & USE_MASK;
+    ++X.S.tlb_miss;
+    return (uint32_t)c_.tlb_miss_lat;
+  }
+
+  // Per-CU TCP UTCL1 (fully-associative L1 TLB) cascading to XCD-shared UTCL2 on miss
+  uint32_t utcl1_lookup(XCtx& X, int cu, uint64_t addr, uint32_t t) {
+    if (!c_.tlb_en || c_.utcl1_entries <= 0) return 0u;
+    const uint64_t vpn = addr >> c_.page_shift;
+    CacheLine* ways = utcl1_.data() + (size_t)cu * c_.utcl1_entries;
+    CacheLine* vic = nullptr;
+    CacheLine* h = cache_lookup(ways, c_.utcl1_entries, vpn, &vic);
+    if (h) {
+      h->last_use = t & USE_MASK;
+      ++X.S.utcl1_hit;
+      return 0u;
+    }
+    vic->tag = vpn;
+    vic->last_use = t & USE_MASK;
+    ++X.S.utcl1_miss;
+    return (uint32_t)c_.utcl1_miss_lat + tlb_lookup(X, addr, t);
+  }
+
+  void l1_invalidate(int cu, uint64_t addr) {
+    if (!c_.l1_wt_inval) return;
+    const uint64_t line = line_of(c_, addr);
+    const size_t set = (size_t)cu * c_.l1_sets + swizzle_set(line, c_.l1_sets, 8);
+    L1Line* ways = &l1_[set * c_.l1_ways];
+    for (int w = 0; w < c_.l1_ways; ++w) {
+      if (ways[w].tag == line) {
+        if (ways[w].pend < 0) ways[w].tag = NO_TAG;
+        break;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------- scheduler
+  enum StallReason : uint8_t {
+    STALL_NONE = 0, STALL_DONE, STALL_BARRIER, STALL_DEP, STALL_WAW,
+    STALL_PIPE, STALL_MSHR, STALL_VMEMQ, STALL_VMCNT, STALL_VSCNT, STALL_LGKM,
+    STALL_RF_BANK, STALL_OC_FULL, STALL_IFETCH
+  };
+
+  static void advance_loop_ctrl(Wave& W) {
+    while (!W.done && W.pc < W.tr->size()) {
+      const Inst& in = (*W.tr)[W.pc];
+      if (in.op == OP_LOOP_BEGIN) {
+        const int cnt = (int)in.aux;
+        if (cnt <= 0) {
+          int depth = 1;
+          ++W.pc;
+          while (W.pc < W.tr->size() && depth > 0) {
+            if ((*W.tr)[W.pc].op == OP_LOOP_BEGIN) ++depth;
+            else if ((*W.tr)[W.pc].op == OP_LOOP_END) --depth;
+            ++W.pc;
+          }
+          continue;
+        }
+        if (W.loop_depth < kMaxLoops) {
+          W.loop_stk[W.loop_depth++] = LoopExec{W.pc + 1, 0, cnt, in.addr};
+        }
+        ++W.pc;
+      } else if (in.op == OP_LOOP_END) {
+        if (W.loop_depth > 0) {
+          LoopExec& lf = W.loop_stk[W.loop_depth - 1];
+          ++lf.iter;
+          if (lf.iter < lf.count) {
+            W.loop_addr_off += lf.stride;
+            W.pc = lf.body_pc;
+            continue;
+          } else {
+            W.loop_addr_off -= (uint64_t)(lf.count - 1) * lf.stride;
+            --W.loop_depth;
+          }
+        }
+        ++W.pc;
+      } else {
+        break;
+      }
+    }
+  }
+
+  bool reg_blocked(const Wave& W, int16_t r, uint8_t consumer_op, uint32_t t) const {
+    if (r < 0 || r >= kRegs) return false;
+    uint32_t req_t = W.reg_ready[r];
+    if (req_t == INF32) return true;
+    if (c_.mfma_coexec && consumer_op != OP_MMA && W.is_mfma_reg(r)) {
+      int extra = c_.mfma_valu_extra - c_.mfma_fwd_extra;
+      if (extra > 0) req_t += (uint32_t)extra;
+    }
+    return req_t > t;
+  }
+
+  StallReason check_ready(int cu, int w, uint32_t t) const {
+    const Wave& W = waves_[w];
+    if (W.done || W.pc >= W.tr->size()) return STALL_DONE;
+    if (W.at_barrier || t < W.barrier_ready) return STALL_BARRIER;
+    if (t < W.nop_until) return STALL_PIPE;
+    const Inst& in = (*W.tr)[W.pc];
+    if (reg_blocked(W, in.src0, in.op, t) || reg_blocked(W, in.src1, in.op, t) ||
+        reg_blocked(W, in.src2, in.op, t) || reg_blocked(W, in.src3, in.op, t)) return STALL_DEP;
+    switch (in.op) {
+      case OP_LD: case OP_ST: case OP_CP_ASYNC: case OP_ATOMIC: {
+        if (t < vmem_free_[cu]) return STALL_PIPE;
+        if (in.op == OP_LD && c_.l1_vgpr_cpl > 0 && in.dst >= 0 && t < vgpr_wb_free_[cu]) return STALL_PIPE;
+        if (c_.vmem_q_cap > 0 && vmem_q_free(cu, t) < 1) return STALL_VMEMQ;
+        if (c_.l1_mshr > 0 && in.op != OP_ST) {
+          int need = (int)in.nlines;
+          if (need < 1) need = 1;
+          if (need > c_.l1_mshr) need = c_.l1_mshr;
+          if (mshr_free(cu, t) < need) return STALL_MSHR;
+        }
+        return STALL_NONE;
+      }
+      case OP_ALU:
+        if (c_.mfma_coexec && t < valu_port_free_[mma_slot(cu, w)]) return STALL_PIPE;
+        return STALL_NONE;
+      case OP_MMA:
+        if (t < mma_free_[mma_slot(cu, w)]) return STALL_PIPE;
+        if (c_.mfma_coexec && t < valu_port_free_[mma_slot(cu, w)]) return STALL_PIPE;
+        return STALL_NONE;
+      case OP_SFU:
+        if (t < sfu_free_[mma_slot(cu, w)]) return STALL_PIPE;
+        if (c_.mfma_coexec && t < valu_port_free_[mma_slot(cu, w)]) return STALL_PIPE;
+        return STALL_NONE;
+      case OP_LDS: case OP_LDS_ATOMIC: return t >= smem_free_[cu] ? STALL_NONE : STALL_PIPE;
+      case OP_CP_WAIT: return vm_ok(W, in.aux, t) ? STALL_NONE : STALL_VMCNT;
+      case OP_WAITCNT: {
+        const uint32_t vm = in.aux & 0xFFu, lg = (in.aux >> 8) & 0xFFu,
+                       vs = (in.aux >> 16) & 0xFFu, dep = (in.aux >> 24) & 0xFFu;
+        if (vm != WAIT_NONE && !vm_ok(W, vm, t)) return STALL_VMCNT;
+        if (vs != WAIT_NONE && !vscnt_ok(W, vs, t)) return STALL_VSCNT;
+        if (dep != WAIT_NONE) {
+          uint32_t inflight_v = 0;
+          for (int r = 0; r < 512; ++r)
+            if (W.reg_ready[r] > t && W.reg_ready[r] != INF32) ++inflight_v;
+          if (inflight_v > dep) return STALL_DEP;
+        }
+        if (lg != WAIT_NONE) {
+          long need = (long)W.lgkm.size() - (long)lg;
+          for (long i = (long)W.lgkm_head; i < need; ++i)
+            if (W.lgkm[i] > t) return STALL_LGKM;
+        }
+        return STALL_NONE;
+      }
+      case OP_EXIT:
+  if (grid_mode_) {
+    if (!vm_ok(W, 0, t)) return STALL_VMCNT;
+    for (size_t i = W.lgkm_head; i < W.lgkm.size(); ++i)
+      if (W.lgkm[i] > t) return STALL_LGKM;
+    if (!c_.isa) {
+      for (int r = 0; r < kRegs; ++r)
+        if (W.reg_ready[r] == INF32) return STALL_VMCNT;
+    }
+  }
+  return STALL_NONE;
+default: return STALL_NONE;
+    }
+  }
+
+  bool ready(int cu, int w, uint32_t t) const { return check_ready(cu, w, t) == STALL_NONE; }
+
+  int mshr_free(int cu, uint32_t t) const {
+    int used = mshr_busy_[cu];
+    for (uint32_t r : mshr_rel_[cu]) used += r > t;
+    return c_.l1_mshr - used;
+  }
+  void mshr_alloc(XCtx& X, int cu, int pid, uint32_t t) {
+    if (c_.l1_mshr <= 0) return;
+    auto& rel = mshr_rel_[cu];
+    size_t k = 0;
+    for (uint32_t r : rel) if (r > t) rel[k++] = r;
+    rel.resize(k);
+    ++mshr_busy_[cu];
+    X.pends[pid].mshr_cu = cu;
+  }
+
+  // Per-CU TCP 12-entry VMEM instruction queue (window-invariant deferred release)
+  int vmem_q_free(int cu, uint32_t t) const {
+    int used = 0;
+    for (uint32_t r : vmem_q_rel_[cu]) used += r > t;
+    return c_.vmem_q_cap - used;
+  }
+  void vmem_q_attach(int cu, Group& g, uint32_t t) {
+    (void)g;
+    if (c_.vmem_q_cap <= 0) return;
+    auto& rel = vmem_q_rel_[cu];
+    size_t k = 0;
+    for (uint32_t r : rel) if (r > t) rel[k++] = r;
+    rel.resize(k);
+    // TCP 12-entry VMEM queue holds an instruction through the L1/TA frontend pipeline (l1_lat);
+    // once forwarded to L2/IC/HBM, l1_mshr & VMCNT track the long-latency off-CU miss.
+    rel.push_back(t + (uint32_t)c_.l1_lat);
+  }
+
+  static bool vm_ok(const Wave& W, uint32_t n, uint32_t t) {
+    long need = (long)W.groups.size() - (long)n;
+    for (long i = (long)W.grp_head; i < need; ++i)
+      if (W.groups[i].remaining > 0 || W.groups[i].done > t) return false;
+    return true;
+  }
+  static bool vscnt_ok(const Wave& W, uint32_t n, uint32_t t) {
+    uint32_t pending_st = 0;
+    for (size_t i = W.grp_head; i < W.groups.size(); ++i) {
+      if (W.groups[i].is_store && (W.groups[i].remaining > 0 || W.groups[i].done > t))
+        ++pending_st;
+    }
+    return pending_st <= n;
+  }
+  int simd_of(int cu, int w) const { return c_.isa ? (w - cu * c_.waves_per_cu) % c_.simd_per_cu : 0; }
+  size_t mma_slot(int cu, int w) const {
+    return c_.isa ? (size_t)cu * c_.simd_per_cu + simd_of(cu, w) : (size_t)cu;
+  }
+  static int category(uint8_t op) {
+    switch (op) {
+      case OP_ALU: case OP_SFU: return 0;
+      case OP_MMA: return 1;
+      case OP_LD: case OP_ST: case OP_CP_ASYNC: case OP_ATOMIC: return 2;
+      case OP_LDS: case OP_LDS_ATOMIC: case OP_SMEM: return 3;
+      case OP_SALU: case OP_BRANCH: case OP_CBRANCH: return 5;
+      default: return 4;
+    }
+  }
+
+  void record_stall(XCtx& X, StallReason sr) {
+    switch (sr) {
+      case STALL_VMCNT:   ++X.S.stall_vmcnt; break;
+      case STALL_LGKM:    ++X.S.stall_lgkm; break;
+      case STALL_BARRIER: ++X.S.stall_barrier; break;
+      case STALL_DEP:     ++X.S.stall_dep; break;
+      case STALL_PIPE:    ++X.S.stall_pipe; break;
+      case STALL_MSHR:    ++X.S.stall_mshr; break;
+      case STALL_VMEMQ:   ++X.S.stall_vmemq; break;
+      case STALL_WAW:     ++X.S.stall_waw; break;
+      case STALL_VSCNT:   ++X.S.stall_vscnt; break;
+      case STALL_RF_BANK: ++X.S.stall_rf_bank; break;
+      case STALL_OC_FULL: ++X.S.stall_oc_full; break;
+      case STALL_IFETCH:  ++X.S.stall_ifetch; break;
+      default: break;
+    }
+  }
+
+  int pick(int cu, uint32_t t) {
+    const int n = c_.waves_per_cu, base = cu * n;
+    int& last = last_[cu];
+    if (pol_ == SchedPolicy::GTO) {
+      if (ready(cu, base + last, t)) return base + last;
+      for (int k = 0; k < n; ++k)
+        if (k != last && ready(cu, base + k, t)) { last = k; return base + k; }
+    } else {
+      for (int k = 1; k <= n; ++k) {
+        int w = (last + k) % n;
+        if (ready(cu, base + w, t)) { last = w; return base + w; }
+      }
+    }
+    return -1;
+  }
+
+  void on_wave_done(XCtx& X, int cu, int w, uint32_t t) {
+    --X.alive;
+    --cu_alive_[cu];
+    if (waves_[w].finish > finish_[w]) finish_[w] = waves_[w].finish;
+    WgState& wg = wgs_[waves_[w].wg_idx];
+    if (--wg.alive == 0) {
+      ++X.S.ctas_completed;
+      if (grid_mode_ && X.cta_next < X.cta_queue.size()) {
+        const int cta_id = X.cta_queue[X.cta_next++];
+        const Workgroup& src = grid_storage_[cta_id];
+        const int n = (int)src.waves.size();
+        wg.size = n; wg.alive = n; wg.arrived = 0;
+        for (int k = 0; k < n; ++k) {
+          Wave& W = waves_[wg.base_w + k];
+          const std::vector<uint64_t>* addrs =
+              (k < (int)src.wave_addrs.size() && !src.wave_addrs[k].empty()) ? &src.wave_addrs[k] : nullptr;
+          W.reset(&src.waves[k], waves_[w].wg_idx, (uint32_t)(cta_id * 64 + k), addrs);
+          W.barrier_ready = t + 1;
+        }
+        cu_alive_[cu] += n;
+        X.alive += n;
+      }
+    } else if (wg.arrived >= wg.alive) {
+      // Release peer waves waiting at s_barrier if a divergent wave took an early OP_EXIT
+      for (int k = 0; k < wg.size; ++k) {
+        Wave& peer = waves_[wg.base_w + k];
+        if (!peer.done) { peer.at_barrier = false; peer.barrier_ready = t + 1; }
+      }
+      wg.arrived = 0;
+    }
+  }
+
+  void run_window(int x, uint32_t s0, uint32_t s1) {
+    if (c_.cycle_mode) { run_window_cycle(x, s0, s1); return; }
+    if (c_.isa) { run_window_cdna(x, s0, s1); return; }
+    XCtx& X = ctx_[x];
+    const int cu0 = x * c_.cu_per_xcd, cu1 = cu0 + c_.cu_per_xcd;
+    for (uint32_t t = s0; t < s1; ++t) {
+      if (X.alive == 0) break;
+      for (int cu = cu0; cu < cu1; ++cu) {
+        if (cu_alive_[cu] == 0) continue;
+        int w = pick(cu, t);
+        if (w < 0) continue;
+        issue(X, x, cu, w, t);
+        if (waves_[w].done) on_wave_done(X, cu, w, t);
+      }
+    }
+  }
+
+  // =========================================================================
+  // HeteroSim-Cycle: 6-Stage Cycle-Accurate CU Pipeline
+  //   Stage 6: Writeback Crossbar + 4-Bank VGPR/AGPR Write Arbiter
+  //   Stage 5: Execute Dispatch (II vs Latency Shift-Register separation)
+  //   Stage 4: Full Operand Collector (GPGPU-Sim opndcoll_rfu_t Bank Arbiter)
+  //   Stage 3: Scoreboard (4-src + Reg-Range RAW & WAW + Wait-State Matrix) + Issue
+  //   Stage 1-2: Fetch & Decode into per-Wave IBuffer (with branch redirect flush)
+  // =========================================================================
+  static uint8_t eff_dst_width(const Inst& in) {
+    if (in.dst < 0 || in.op == OP_ST || in.op == OP_CP_ASYNC) return 0;
+    uint8_t w = in.dst_w > 0 ? in.dst_w : 1;
+    if (in.op == OP_ALU && in.aux == ALU_PK_F32 && w < 2) w = 2;
+    return w;
+  }
+
+  static bool supports_dst1(uint8_t op) {
+    return op == OP_ALU || op == OP_SALU || op == OP_SFU;
+  }
+
+  static bool is_vmem_op(uint8_t op) {
+    return op == OP_LD || op == OP_ST || op == OP_CP_ASYNC || op == OP_ATOMIC;
+  }
+
+  static bool is_lgkm_op(uint8_t op) {
+    return op == OP_LDS || op == OP_LDS_ATOMIC || op == OP_SMEM;
+  }
+
+  static uint8_t eff_src_width(const Inst& in, int idx) {
+    int16_t r = (idx == 0) ? in.src0 : (idx == 1) ? in.src1 : (idx == 2) ? in.src2 : in.src3;
+    if (r < 0) return 0;
+    uint8_t w = (idx == 0) ? in.src0_w : (idx == 1) ? in.src1_w : (idx == 2) ? in.src2_w : in.src3_w;
+    return w > 0 ? w : 1;
+  }
+
+  static uint8_t oc_src_words(const Wave& W, const Inst& in, int k) {
+    const int16_t r = (k == 0) ? in.src0 : (k == 1) ? in.src1 : (k == 2) ? in.src2 : in.src3;
+    if (r < 0 || r >= 512) return 0;
+    // CDNA3/4 XDL internal MFMA accumulator forwarding bypasses RF read banks
+    if (in.op == OP_MMA && k == 2 && (W.is_mfma_reg(r) || r == in.dst)) return 0;
+    return std::min<uint8_t>(eff_src_width(in, k), 16);
+  }
+
+  static uint8_t oc_min_lead(const Wave& W, const Inst& in) {
+    uint8_t mx = 0;
+    for (int k = 0; k < 4; ++k) {
+      const uint8_t w = oc_src_words(W, in, k);
+      if (w > mx) mx = w;
+    }
+    return (uint8_t)(1u + mx);
+  }
+
+  int rf_bank_of(int cu, int w, int reg, int rfb) const {
+    const int S = c_.isa ? c_.simd_per_cu : 1;
+    const int w_slot = (w - cu * c_.waves_per_cu) / std::max(1, S);
+    return ((reg & 255) + w_slot) % rfb;
+  }
+
+  static int popcnt64(uint64_t m) {
+    int c = 0;
+    while (m) { m &= (m - 1); ++c; }
+    return c;
+  }
+
+  // Exact CDNA3/CDNA4 Producer -> Consumer extra wait-state cycles
+  int wait_state_extra(const Wave& W, int16_t r, uint8_t consumer_op, int src_idx) const {
+    if (r < 0 || r >= kRegs || !c_.mfma_coexec) return 0;
+    if (W.is_mfma_reg(r)) {
+      if (consumer_op == OP_MMA)
+        return (src_idx == 2) ? c_.mfma_fwd_extra : (c_.cal.enabled ? c_.cal.mfma_nonacc_extra : 0);
+      if (consumer_op == OP_LD || consumer_op == OP_ST || consumer_op == OP_LDS)
+        return c_.cal.enabled ? c_.cal.mfma_mem_extra : 0;
+      return c_.mfma_valu_extra;
+    }
+    return 0;
+  }
+
+  bool range_raw_blocked(const Wave& W, int16_t base, uint8_t width,
+                         uint8_t consumer_op, int src_idx, uint32_t t) const {
+    if (base < 0 || width == 0) return false;
+    const int end = std::min((int)kRegs, (int)base + (int)width);
+    for (int r = base; r < end; ++r) {
+      if (W.reg_pending_wr[r] > 0) return true;
+      uint32_t req_t = W.reg_ready[r];
+      if (req_t == INF32) return true;
+      int extra = wait_state_extra(W, (int16_t)r, consumer_op, src_idx);
+      if (extra > 0) req_t += (uint32_t)extra;
+      if (req_t > t) return true;
+    }
+    return false;
+  }
+
+  // Strict in-order scoreboard WAW protection: serialize whenever any prior write to r is pending
+  // (variable-rate ALU/MFMA/LDS latencies and OC bank stalls prevent safe OOO WAW overlap).
+  bool range_waw_blocked(const Wave& W, int16_t base, uint8_t width, uint8_t /*new_op*/) const {
+    if (base < 0 || width == 0) return false;
+    const int end = std::min((int)kRegs, (int)base + (int)width);
+    for (int r = base; r < end; ++r) {
+      if (W.reg_pending_wr[r] > 0) return true;
+    }
+    return false;
+  }
+
+  static void advance_loop_ctrl_fetch(Wave& W) {
+    while (!W.fetch_done && W.fetch_pc < W.tr->size()) {
+      const Inst& in = (*W.tr)[W.fetch_pc];
+      if (in.op == OP_LOOP_BEGIN) {
+        const int cnt = (int)in.aux;
+        if (cnt <= 0) {
+          int depth = 1;
+          ++W.fetch_pc;
+          while (W.fetch_pc < W.tr->size() && depth > 0) {
+            if ((*W.tr)[W.fetch_pc].op == OP_LOOP_BEGIN) ++depth;
+            else if ((*W.tr)[W.fetch_pc].op == OP_LOOP_END) --depth;
+            ++W.fetch_pc;
+          }
+          continue;
+        }
+        if (W.loop_depth < kMaxLoops)
+          W.loop_stk[W.loop_depth++] = LoopExec{W.fetch_pc + 1, 0, cnt, in.addr};
+        ++W.fetch_pc;
+      } else if (in.op == OP_LOOP_END) {
+        if (W.loop_depth > 0) {
+          LoopExec& lf = W.loop_stk[W.loop_depth - 1];
+          ++lf.iter;
+          if (lf.iter < lf.count) {
+            W.loop_addr_off += lf.stride;
+            W.fetch_pc = lf.body_pc;
+            continue;
+          } else {
+            W.loop_addr_off -= (uint64_t)(lf.count - 1) * lf.stride;
+            --W.loop_depth;
+          }
+        }
+        ++W.fetch_pc;
+      } else {
+        break;
+      }
+    }
+    if (W.fetch_pc >= W.tr->size()) W.fetch_done = true;
+  }
+
+  static bool is_ctrl_or_sync_op(uint8_t op) {
+    return op == OP_WAITCNT || op == OP_CP_WAIT || op == OP_BARRIER ||
+           op == OP_SETPRIO || op == OP_NOP || op == OP_BRANCH || op == OP_CBRANCH || op == OP_EXIT;
+  }
+
+  static bool is_vector_issue_op(uint8_t op) {
+    return op == OP_ALU || op == OP_MMA || op == OP_SFU;
+  }
+
+  StallReason check_ready_cycle(int cu, int w, const Inst& in, uint32_t t) const {
+    const Wave& W = waves_[w];
+    if (W.done) return STALL_DONE;
+    if (W.at_barrier || t < W.barrier_ready) return STALL_BARRIER;
+    if (t < W.nop_until) return STALL_PIPE;
+    if (is_ctrl_or_sync_op(in.op)) {
+      if (W.oc_inflight > 0) return STALL_PIPE;
+      if (in.op == OP_EXIT) {
+        if (W.pending_wb > 0) return STALL_PIPE;
+        if (W.fetch_ready_t == INF32) return STALL_IFETCH;
+        // Drain all in-flight VMEM (including ST/CP_ASYNC/dst<0) and LGKM (SMEM/LDS) ops
+        // before retiring the wave & allowing CTA slot reuse
+        if (!vm_ok(W, 0, t)) return STALL_VMCNT;
+        for (size_t i = W.lgkm_head; i < W.lgkm.size(); ++i)
+          if (W.lgkm[i] > t) return STALL_LGKM;
+      }
+    }
+    // Full 4-source register-range RAW check
+    if (range_raw_blocked(W, in.src0, eff_src_width(in, 0), in.op, 0, t) ||
+        range_raw_blocked(W, in.src1, eff_src_width(in, 1), in.op, 1, t) ||
+        range_raw_blocked(W, in.src2, eff_src_width(in, 2), in.op, 2, t) ||
+        range_raw_blocked(W, in.src3, eff_src_width(in, 3), in.op, 3, t)) {
+      return STALL_DEP;
+    }
+    // Full destination register-range WAW check (OOO / cross-pipeline hazards only)
+    const uint8_t dw = eff_dst_width(in);
+    const bool has_d1 = supports_dst1(in.op) && in.dst1 >= 0 && in.dst1 < kRegs;
+    if (range_waw_blocked(W, in.dst, dw, in.op) ||
+        (has_d1 && range_waw_blocked(W, in.dst1, 1, in.op))) {
+      return STALL_WAW;
+    }
+    // Per-wave WAR hazard check against unread source operands still in Operand Collector
+    if (((in.dst >= 0 && dw > 0) || has_d1) && W.oc_inflight > 0) {
+      const int d0 = (int)in.dst, d1 = d0 + (int)dw;
+      const auto& ocv = cu_pipe_[cu].oc;
+      for (size_t i = 0; i < ocv.size(); ++i) {
+        const CollectorUnit& u = ocv[i];
+        if (!u.active || u.wave != w) continue;
+        for (int k = 0; k < 4; ++k) {
+          if (u.rem_words[k] == 0 || u.regs[k] < 0) continue;
+          const int s0 = (int)u.regs[k] + (int)u.cur_off[k];
+          const int s1 = s0 + (int)u.rem_words[k];
+          if (in.dst >= 0 && dw > 0 && d0 < s1 && s0 < d1) return STALL_DEP;
+          if (has_d1 && (int)in.dst1 >= s0 && (int)in.dst1 < s1) return STALL_DEP;
+        }
+      }
+    }
+    // Waitcnt & sync checks (CDNA3/4 unified vmcnt covers loads + stores)
+    if (in.op == OP_CP_WAIT) return vm_ok(W, in.aux, t) ? STALL_NONE : STALL_VMCNT;
+    if (in.op == OP_WAITCNT) {
+      const uint32_t vm = in.aux & 0xFFu, lg = (in.aux >> 8) & 0xFFu,
+                     vs = (in.aux >> 16) & 0xFFu, dep = (in.aux >> 24) & 0xFFu;
+      if (vm != WAIT_NONE) {
+        long need = (long)W.groups.size() - (long)vm;
+        for (long i = (long)W.grp_head; i < need; ++i) {
+          if (W.groups[i].remaining > 0 || W.groups[i].done > t)
+            return W.groups[i].is_store ? STALL_VSCNT : STALL_VMCNT;
+        }
+      }
+      if (vs != WAIT_NONE && !vscnt_ok(W, vs, t)) return STALL_VSCNT;
+      if (dep != WAIT_NONE && W.pending_vec_wb > (int)dep) return STALL_DEP;
+      if (lg != WAIT_NONE) {
+        long need = (long)W.lgkm.size() - (long)lg;
+        for (long i = (long)W.lgkm_head; i < need; ++i)
+          if (W.lgkm[i] > t) return STALL_LGKM;
+      }
+      return STALL_NONE;
+    }
+    // Per-SIMD 4-cycle vector issue port & EU readiness lookahead matched to actual OC read lead
+    const uint32_t lead = (uint32_t)oc_min_lead(W, in);
+    const int simd = simd_of(cu, w);
+    const size_t sl = (size_t)cu * (size_t)(c_.isa ? c_.simd_per_cu : 1) + (size_t)simd;
+    if (is_vector_issue_op(in.op)) {
+      if (t < cu_pipe_[cu].simd_issue_free[simd]) return STALL_PIPE;
+      if (in.op == OP_MMA && t + lead < mma_free_[sl]) return STALL_PIPE;
+      if (in.op == OP_SFU && t + lead < sfu_free_[sl]) return STALL_PIPE;
+      if (c_.mfma_coexec && t + lead < valu_port_free_[sl]) return STALL_PIPE;
+    } else if (in.op == OP_LDS || in.op == OP_LDS_ATOMIC) {
+      if (t + lead < smem_free_[cu]) return STALL_PIPE;
+    } else if (is_vmem_op(in.op)) {
+      if (t + lead < vmem_free_[cu]) return STALL_PIPE;
+    }
+    // VMEM queue & MSHR backpressure checked before allocating OC slot
+    if (is_vmem_op(in.op)) {
+      if (c_.vmem_q_cap > 0 && vmem_q_free(cu, t) < 1) return STALL_VMEMQ;
+      if (c_.l1_mshr > 0 && in.op != OP_ST) {
+        int need = std::max(1, std::min(c_.l1_mshr, (int)in.nlines));
+        if (mshr_free(cu, t) < need) return STALL_MSHR;
+      }
+    }
+    return STALL_NONE;
+  }
+
+  bool exec_unit_ready_cycle(int cu, const CollectorUnit& u, uint32_t t) const {
+    const size_t sl = (size_t)cu * (size_t)(c_.isa ? c_.simd_per_cu : 1) + (size_t)u.simd;
+    switch (u.inst.op) {
+      case OP_ALU:
+        return !(c_.mfma_coexec && t < valu_port_free_[sl]);
+      case OP_MMA:
+        if (t < mma_free_[sl]) return false;
+        if (c_.mfma_coexec && t < valu_port_free_[sl]) return false;
+        return true;
+      case OP_SFU:
+        if (t < sfu_free_[sl]) return false;
+        if (c_.mfma_coexec && t < valu_port_free_[sl]) return false;
+        return true;
+      case OP_SALU:
+        return t >= cu_pipe_[cu].salu_free;
+      case OP_SMEM:
+        return t >= cu_pipe_[cu].smem_pipe_free;
+      case OP_LDS:
+      case OP_LDS_ATOMIC:
+        return t >= smem_free_[cu];
+      case OP_LD:
+        if (t < vmem_free_[cu]) return false;
+        if (c_.l1_vgpr_cpl > 0 && u.inst.dst >= 0 && t < vgpr_wb_free_[cu]) return false;
+        if (c_.vmem_q_cap > 0 && vmem_q_free(cu, t) < 1) return false;
+        if (c_.l1_mshr > 0 && mshr_free(cu, t) < std::max(1, std::min(c_.l1_mshr, (int)u.inst.nlines))) return false;
+        return true;
+      case OP_ST:
+        if (t < vmem_free_[cu]) return false;
+        if (c_.vmem_q_cap > 0 && vmem_q_free(cu, t) < 1) return false;
+        return true;
+      case OP_CP_ASYNC:
+      case OP_ATOMIC:
+        if (t < vmem_free_[cu]) return false;
+        if (c_.vmem_q_cap > 0 && vmem_q_free(cu, t) < 1) return false;
+        if (c_.l1_mshr > 0 && mshr_free(cu, t) < std::max(1, std::min(c_.l1_mshr, (int)u.inst.nlines))) return false;
+        return true;
+      default:
+        return true;
+    }
+  }
+
+  void queue_wb(int cu, int w, int simd, int16_t dst, uint8_t dst_w, uint32_t ready_t, bool is_mfma) {
+    if (dst < 0 || dst >= kRegs || dst_w == 0) return;
+    CuPipeState& cp = cu_pipe_[cu];
+    cp.wb_q.push_back(InflightWb{ready_t, cp.wb_seq++, w, simd, dst, dst_w, 0, is_mfma});
+  }
+
+  // Resolve VMEM cache lines: when dynamic per-access VA trace is attached, consume static_nl
+  // addresses from the stream, normalize to line_bytes, and coalesce duplicate lines.
+  int resolve_vmem_lines(Wave& W, XCtx& X, uint64_t static_eff_addr, int static_nl,
+                         uint32_t lstep, uint64_t* out_addrs, int max_out) const {
+    const int req_n = std::max(1, std::min(static_nl, max_out));
+    if (W.dyn_addrs && !W.dyn_addrs->empty()) {
+      const size_t sz = W.dyn_addrs->size();
+      const uint64_t line_mask = ~((uint64_t)c_.line_bytes - 1ull);
+      int uniq = 0;
+      for (int i = 0; i < req_n; ++i) {
+        if (W.dyn_addr_idx >= sz) ++X.S.dyn_addr_wraps;
+        else ++X.S.dyn_addr_unique;
+        uint64_t a = (*W.dyn_addrs)[W.dyn_addr_idx % sz];
+        ++W.dyn_addr_idx;
+        ++X.S.dyn_addr_replayed;
+        uint64_t aligned = a & line_mask;
+        bool dup = false;
+        for (int j = 0; j < uniq; ++j) {
+          if (out_addrs[j] == aligned) { dup = true; break; }
+        }
+        if (!dup && uniq < max_out) out_addrs[uniq++] = aligned;
+      }
+      return std::max(1, uniq);
+    }
+    for (int i = 0; i < req_n; ++i) {
+      out_addrs[i] = static_eff_addr + (uint64_t)i * lstep * c_.line_bytes;
+    }
+    return req_n;
+  }
+
+  void exec_from_oc(XCtx& X, int x, int cu, const CollectorUnit& u, uint32_t t) {
+    Wave& W = waves_[u.wave];
+    const Inst& in = u.inst;
+    const size_t sl = (size_t)cu * (size_t)(c_.isa ? c_.simd_per_cu : 1) + (size_t)u.simd;
+    const uint8_t dw = eff_dst_width(in);
+    const uint32_t lead = (uint32_t)u.min_lead;
+    ++X.S.insts;
+    ++X.S.oc_dispatched;
+
+    uint64_t eff_addr = in.addr + u.loop_addr_off;
+
+    switch (in.op) {
+      case OP_ALU: {
+        ++X.S.valu_insts;
+        const bool is_pk_f32 = (in.aux == ALU_PK_F32);
+        const uint32_t rate_mult = (in.aux == ALU_QUARTER) ? 4u : ((in.aux == ALU_HALF) ? 2u : 1u);
+        if (c_.mfma_coexec)
+          valu_port_free_[sl] = umax(valu_port_free_[sl], t + (uint32_t)c_.mfma_port_cyc * (is_pk_f32 ? 2u : rate_mult));
+        const uint32_t full_lat = is_pk_f32 ? (uint32_t)(c_.alu_lat * 2) : ((uint32_t)c_.alu_lat * rate_mult);
+        const uint32_t exec_lat = (full_lat > lead) ? (full_lat - lead) : 1u;
+        queue_wb(cu, u.wave, u.simd, in.dst, dw, t + exec_lat, false);
+        if (in.dst1 >= 0 && in.dst1 < kRegs) queue_wb(cu, u.wave, u.simd, in.dst1, 1, t + exec_lat, false);
+        break;
+      }
+      case OP_SALU: {
+        ++X.S.salu_insts;
+        cu_pipe_[cu].salu_free = t + 1u;
+        const uint32_t exec_lat = ((uint32_t)c_.salu_lat > lead) ? ((uint32_t)c_.salu_lat - lead) : 0u;
+        queue_wb(cu, u.wave, u.simd, in.dst, dw, t + exec_lat, false);
+        if (in.dst1 >= 0 && in.dst1 < kRegs) queue_wb(cu, u.wave, u.simd, in.dst1, 1, t + exec_lat, false);
+        break;
+      }
+      case OP_SFU: {
+        ++X.S.sfu_insts;
+        sfu_free_[sl] = t + (uint32_t)c_.sfu_interval;
+        if (c_.mfma_coexec) valu_port_free_[sl] = umax(valu_port_free_[sl], t + (uint32_t)c_.sfu_interval);
+        const uint32_t exec_lat = ((uint32_t)c_.sfu_lat > lead) ? ((uint32_t)c_.sfu_lat - lead) : 1u;
+        queue_wb(cu, u.wave, u.simd, in.dst, dw, t + exec_lat, false);
+        if (in.dst1 >= 0 && in.dst1 < kRegs) queue_wb(cu, u.wave, u.simd, in.dst1, 1, t + exec_lat, false);
+        break;
+      }
+      case OP_SMEM: {
+        ++X.S.smem_insts;
+        cu_pipe_[cu].smem_pipe_free = t + 1u;
+        const uint32_t sl1_eff = ((uint32_t)c_.sl1_lat > lead) ? ((uint32_t)c_.sl1_lat - lead) : 1u;
+        if (c_.sl1_en && !sl1_.empty()) {
+          const uint64_t saddr = (eff_addr != 0) ? eff_addr
+              : synthetic_va(cu, 1u, (uint64_t)u.pc * 64ull);
+          const uint64_t sline = saddr >> 6;  // 64B sL1 line
+          const int sqc_id = sqc_of_cu(cu);
+          const size_t set = (size_t)sqc_id * 64 + (size_t)(sline % 64ull);
+          L1Line* ways = &sl1_[set * 4];
+          L1Line* vic = nullptr;
+          L1Line* h = cache_lookup_l1(ways, 4, sline, &vic);
+          if (h) {
+            h->last_use = t;
+            ++X.S.sl1_hit;
+            if (h->pend >= 0) {
+              int lidx = -1;
+              if (c_.isa) { lidx = (int)W.lgkm.size(); W.lgkm.push_back(INF32); }
+              X.pends[h->pend].w.push_back(Waiter{u.wave, in.dst, lidx, dw, false, true});
+            } else {
+              uint32_t r = umax(t + sl1_eff, h->ready);
+              queue_wb(cu, u.wave, u.simd, in.dst, dw, r, false);
+              if (c_.isa) W.lgkm.push_back(r);
+            }
+          } else {
+            ++X.S.sl1_miss;
+            int lidx = -1;
+            if (c_.isa) { lidx = (int)W.lgkm.size(); W.lgkm.push_back(INF32); }
+            int pid = new_pend(X, (int)(vic - sl1_.data()), sline);
+            X.pends[pid].cache_kind = 2;  // sL1
+            X.pends[pid].w.push_back(Waiter{u.wave, in.dst, lidx, dw, false, true});
+            vic->tag = sline; vic->last_use = t; vic->ready = INF32; vic->pend = pid;
+            push(X, x, cu, saddr, t, REQ_LD, pid, 0u, t, MEM_NONE, 0u, false, true, 1u);
+          }
+        } else {
+          const uint32_t r = t + sl1_eff;
+          queue_wb(cu, u.wave, u.simd, in.dst, dw, r, false);
+          if (c_.isa) W.lgkm.push_back(r);
+        }
+        break;
+      }
+      case OP_MMA: {
+        ++X.S.mfma_insts;
+        const int occ = c_.isa ? mfma_cycles((int)in.aux, c_.cdna_gen) : c_.mma_interval;
+        mma_free_[sl] = t + (uint32_t)occ;
+        if (c_.mfma_coexec) valu_port_free_[sl] = umax(valu_port_free_[sl], t + (uint32_t)c_.mfma_port_cyc);
+        X.S.mfma_busy_cycles += (uint64_t)occ;
+        const int mk = mfma_norm_idx((int)in.aux);
+        if (mk == 0 || mk == 1) X.S.mfma_fp16_cyc += (uint64_t)occ;
+        else if (mk == 2 || mk == 3 || mk == 13 || mk == 14) X.S.mfma_bf16_cyc += (uint64_t)occ;
+        else if (mk == 4 || mk == 5 || mk == 11 || mk == 12) X.S.mfma_fp8_cyc += (uint64_t)occ;
+        else if (mk == 9 || mk == 10) X.S.mfma_fp4_cyc += (uint64_t)occ;
+        X.S.total_flops += mfma_flops((int)in.aux);
+        const uint32_t lat = c_.isa ? (uint32_t)(occ + (c_.mfma_coexec ? c_.mfma_fwd_extra : c_.mfma_dep_extra))
+                                    : (uint32_t)c_.mma_lat;
+        // Account for Stage 3->4->5 OC lead and multi-beat streaming WB of wide MFMA accumulators
+        const int rfb = std::max(1, std::min(16, c_.rf_banks));
+        const uint32_t wb_extra = (in.dst >= 0 && in.dst < 512 && (int)dw > rfb)
+                                      ? ((uint32_t)((dw + rfb - 1) / rfb) - 1u) : 0u;
+        const uint32_t sub_lat = lead + wb_extra;
+        const uint32_t exec_lat = (lat > sub_lat) ? (lat - sub_lat) : 1u;
+        queue_wb(cu, u.wave, u.simd, in.dst, dw, t + exec_lat, true);
+        break;
+      }
+      case OP_LDS: {
+        ++X.S.lds_insts;
+        const uint32_t stride = in.aux & 0xFFFFu;
+        const LdsWidth lw = (LdsWidth)((in.aux >> 16) & 3u);
+        uint32_t a[256];
+        const int lanes = c_.wave_size < 256 ? c_.wave_size : 256;
+        for (int l = 0; l < lanes; ++l) a[l] = (uint32_t)l * stride * 4u;
+        int ideal = 2;
+        const int cyc = c_.isa ? lds_cycles_cdna3(a, lanes, c_.lds_banks, lw, &ideal, W.exec_mask)
+                               : smem_conflict_degree(a);
+        smem_free_[cu] = t + (uint32_t)cyc;
+        const int base_c = c_.isa ? ideal : 1;
+        if (cyc > base_c) X.S.smem_conflict_cycles += (uint64_t)(cyc - base_c);
+        const uint32_t smem_eff = ((uint32_t)c_.smem_lat > lead) ? ((uint32_t)c_.smem_lat - lead) : 1u;
+        const uint32_t r = t + smem_eff + (uint32_t)cyc - 1u;
+        queue_wb(cu, u.wave, u.simd, in.dst, dw, r, false);
+        if (c_.isa) W.lgkm.push_back(r);
+        break;
+      }
+      case OP_LDS_ATOMIC: {
+        ++X.S.lds_insts;
+        ++X.S.lds_atomic_insts;
+        const uint32_t stride = in.aux & 0xFFFFu;
+        const LdsWidth lw = (LdsWidth)((in.aux >> 16) & 3u);
+        uint32_t a[256];
+        const int lanes = c_.wave_size < 256 ? c_.wave_size : 256;
+        for (int l = 0; l < lanes; ++l) a[l] = (uint32_t)l * stride * 4u;
+        int ideal = 2;
+        const int cyc = lds_cycles_cdna3(a, lanes, c_.lds_banks, lw, &ideal, W.exec_mask);
+        const int occ = cyc * 2;
+        smem_free_[cu] = t + (uint32_t)occ;
+        if (cyc > ideal) X.S.smem_conflict_cycles += (uint64_t)(cyc - ideal);
+        const uint32_t smem_eff = ((uint32_t)c_.smem_lat > lead) ? ((uint32_t)c_.smem_lat - lead) : 1u;
+        const uint32_t r = t + smem_eff + (uint32_t)c_.smem_atomic_extra + (uint32_t)occ - 1u;
+        queue_wb(cu, u.wave, u.simd, in.dst, dw, r, false);
+        if (c_.isa) W.lgkm.push_back(r);
+        break;
+      }
+      case OP_LD: {
+        ++X.S.vmem_insts;
+        int nl = in.nlines > 0 ? (int)in.nlines : 1;
+        if (W.exec_mask != ~0ull) {
+          int act = popcnt64(W.exec_mask);
+          nl = std::max(1, (nl * act + 63) / 64);
+        }
+        const uint32_t lstep = mem_stride(in.aux);
+        uint64_t line_addrs[64];
+        nl = resolve_vmem_lines(W, X, eff_addr, nl, lstep, line_addrs, 64);
+        const uint8_t flags = mem_flags(in.aux);
+        const bool bypass_l1 = (flags & (MEM_SC0 | MEM_SC1 | MEM_NT)) != 0;
+        const int ta_cpl = (c_.l1_cpl > 0) ? c_.l1_cpl : 1;
+        const int rcpl = (c_.l1_vgpr_cpl > 0 && in.dst >= 0) ? c_.l1_vgpr_cpl : ta_cpl;
+        vmem_free_[cu] = t + (uint32_t)(nl * ta_cpl);
+        if (c_.l1_vgpr_cpl > 0 && in.dst >= 0)
+          vgpr_wb_free_[cu] = umax(vgpr_wb_free_[cu], t) + (uint32_t)(nl * c_.l1_vgpr_cpl);
+        int g = (int)W.groups.size();
+        W.groups.push_back(Group{nl, 0, -1});
+        for (int i = 0; i < nl; ++i) {
+          const uint64_t a_i = line_addrs[i];
+          const uint32_t tl1 = t + (uint32_t)(i * rcpl);
+          if (bypass_l1) {
+            ++X.S.l1_bypass;
+            int pid = new_pend(X, -1, 0);
+            X.pends[pid].w.push_back(Waiter{u.wave, in.dst, g, dw, false});
+            mshr_alloc(X, cu, pid, t);
+            push(X, x, cu, a_i, t, REQ_LD, pid, (uint32_t)i, tl1, flags);
+          } else {
+            load_line_cycle(X, x, cu, u.wave, u.simd, a_i, in.dst, dw, g, t, (uint32_t)i, tl1, flags);
+          }
+        }
+        vmem_q_attach(cu, W.groups[g], t);
+        break;
+      }
+      case OP_ST: {
+        ++X.S.vmem_insts;
+        int nl = in.nlines > 0 ? (int)in.nlines : 1;
+        if (W.exec_mask != ~0ull) {
+          int act = popcnt64(W.exec_mask);
+          nl = std::max(1, (nl * act + 63) / 64);
+        }
+        const uint32_t lstep = mem_stride(in.aux);
+        uint64_t line_addrs[64];
+        nl = resolve_vmem_lines(W, X, eff_addr, nl, lstep, line_addrs, 64);
+        uint8_t flags = mem_flags(in.aux);
+        if (lstep > 1u || W.exec_mask != ~0ull) flags |= MEM_PARTIAL;
+        const int wcpl = c_.l1_wr_cpl > 0 ? c_.l1_wr_cpl : std::max(1, c_.l1_cpl);
+        vmem_free_[cu] = t + (uint32_t)(nl * wcpl);
+        int g = (int)W.groups.size();
+        W.groups.push_back(Group{nl, 0, -1, true});
+        for (int i = 0; i < nl; ++i) {
+          const uint64_t a_i = line_addrs[i];
+          l1_invalidate(cu, a_i);
+          int pid = new_pend(X, -1, 0);
+          X.pends[pid].w.push_back(Waiter{u.wave, -1, g, 0, false});
+          push(X, x, cu, a_i, t, REQ_ST, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags);
+        }
+        vmem_q_attach(cu, W.groups[g], t);
+        break;
+      }
+      case OP_ATOMIC: {
+        ++X.S.vmem_insts;
+        ++X.S.atomic_insts;
+        int nl = in.nlines > 0 ? (int)in.nlines : 1;
+        if (W.exec_mask != ~0ull) {
+          int act = popcnt64(W.exec_mask);
+          nl = std::max(1, (nl * act + 63) / 64);
+        }
+        const uint32_t lstep = mem_stride(in.aux);
+        uint64_t line_addrs[64];
+        nl = resolve_vmem_lines(W, X, eff_addr, nl, lstep, line_addrs, 64);
+        const uint8_t flags = mem_flags(in.aux);
+        const int wcpl = c_.l1_wr_cpl > 0 ? c_.l1_wr_cpl : std::max(1, c_.l1_cpl);
+        vmem_free_[cu] = t + (uint32_t)(nl * wcpl);
+        int g = (int)W.groups.size();
+        W.groups.push_back(Group{nl, 0, -1});
+        for (int i = 0; i < nl; ++i) {
+          const uint64_t a_i = line_addrs[i];
+          l1_invalidate(cu, a_i);
+          ++X.S.l1_bypass;
+          int pid = new_pend(X, -1, 0);
+          X.pends[pid].w.push_back(Waiter{u.wave, in.dst, g, dw, false});
+          mshr_alloc(X, cu, pid, t);
+          push(X, x, cu, a_i, t, REQ_ATOMIC, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags);
+        }
+        vmem_q_attach(cu, W.groups[g], t);
+        break;
+      }
+      case OP_CP_ASYNC: {
+        ++X.S.vmem_insts;
+        int nl = in.nlines > 0 ? (int)in.nlines : 1;
+        if (W.exec_mask != ~0ull) {
+          int act = popcnt64(W.exec_mask);
+          nl = std::max(1, (nl * act + 63) / 64);
+        }
+        const uint32_t lstep = mem_stride(in.aux);
+        uint64_t line_addrs[64];
+        nl = resolve_vmem_lines(W, X, eff_addr, nl, lstep, line_addrs, 64);
+        const uint8_t flags = mem_flags(in.aux);
+        const bool bypass_l1 = !c_.cp_async_l1 || ((flags & (MEM_SC0 | MEM_SC1 | MEM_NT)) != 0);
+        const int rcpl = (c_.l1_cpl > 0) ? c_.l1_cpl : 1;
+        int g = (int)W.groups.size();
+        W.groups.push_back(Group{nl, 0, -1});
+        for (int i = 0; i < nl; ++i) {
+          const uint64_t a_i = line_addrs[i];
+          const uint32_t tl1 = t + (uint32_t)(i * rcpl);
+          if (!bypass_l1) {
+            load_line_cycle(X, x, cu, u.wave, u.simd, a_i, -1, 0, g, t, (uint32_t)i, tl1, flags);
+          } else {
+            if (c_.cp_async_l1) ++X.S.l1_bypass;
+            int pid = new_pend(X, -1, 0);
+            X.pends[pid].w.push_back(Waiter{u.wave, -1, g, 0, false});
+            mshr_alloc(X, cu, pid, t);
+            push(X, x, cu, a_i, t, REQ_ASYNC, pid, (uint32_t)i, tl1, flags);
+          }
+        }
+        vmem_free_[cu] = t + (uint32_t)(nl * rcpl);
+        vmem_q_attach(cu, W.groups[g], t);
+        break;
+      }
+      default: break;
+    }
+  }
+
+  void load_line_cycle(XCtx& X, int x, int cu, int w, int simd, uint64_t addr, int16_t dst,
+                       uint8_t dst_w, int g, uint32_t t, uint32_t sub, uint32_t tl1, uint8_t flags) {
+    Wave& W = waves_[w];
+    const uint32_t t_eff = tl1 > t ? tl1 : t;
+    const uint32_t u1_pen = (c_.utcl1_entries > 0) ? utcl1_lookup(X, cu, addr, t_eff) : 0u;
+    uint64_t line = line_of(c_, addr);
+    size_t set = (size_t)cu * c_.l1_sets + swizzle_set(line, c_.l1_sets, 8);
+    L1Line* ways = &l1_[set * c_.l1_ways];
+    L1Line* vic = nullptr;
+    L1Line* h = cache_lookup_l1(ways, c_.l1_ways, line, &vic);
+    if (h) {
+      h->last_use = t;
+      if (h->pend >= 0) {
+        X.pends[h->pend].w.push_back(Waiter{w, dst, g, dst_w, false, false, t, true});
+      } else {
+        uint32_t r = t_eff + u1_pen + (uint32_t)c_.l1_lat;
+        if (h->ready > r) r = h->ready;
+        --W.groups[g].remaining;
+        if (r > W.groups[g].done) W.groups[g].done = r;
+        if (dst >= 0 && W.groups[g].remaining == 0)
+          queue_wb(cu, w, simd, dst, dst_w, W.groups[g].done, false);
+        if (h->ready > t) ++X.S.l1_merge;
+        else ++X.S.l1_hit;
+      }
+      return;
+    }
+    ++X.S.l1_miss;
+    int pid = new_pend(X, (int)(vic - l1_.data()), line);
+    X.pends[pid].w.push_back(Waiter{w, dst, g, dst_w, false});
+    mshr_alloc(X, cu, pid, t);
+    vic->tag = line; vic->last_use = t; vic->ready = INF32; vic->pend = pid;
+    push(X, x, cu, addr, t, REQ_LD, pid, sub, tl1, flags, u1_pen, c_.utcl1_entries > 0);
+  }
+
+  void exec_ctrl_or_sync(XCtx& X, int cu, int w, uint32_t cur_pc, const Inst& in, uint32_t t) {
+    Wave& W = waves_[w];
+    ++X.S.insts;
+    switch (in.op) {
+      case OP_CP_WAIT: {
+        long need = (long)W.groups.size() - (long)in.aux;
+        if (need > (long)W.grp_head) W.grp_head = (size_t)need;
+        break;
+      }
+      case OP_WAITCNT: {
+        const uint32_t vm = in.aux & 0xFFu, lg = (in.aux >> 8) & 0xFFu, vs = (in.aux >> 16) & 0xFFu;
+        if (vm != WAIT_NONE) {
+          long need = (long)W.groups.size() - (long)vm;
+          if (need > (long)W.grp_head) W.grp_head = (size_t)need;
+        }
+        if (vs != WAIT_NONE) {
+        }
+        if (lg != WAIT_NONE) {
+          long need = (long)W.lgkm.size() - (long)lg;
+          if (need > (long)W.lgkm_head) W.lgkm_head = (size_t)need;
+        }
+        break;
+      }
+      case OP_BARRIER: {
+        ++X.S.barrier_insts;
+        WgState& wg = wgs_[W.wg_idx];
+        W.at_barrier = true;
+        if (++wg.arrived >= wg.alive) {
+          for (int k = 0; k < wg.size; ++k) {
+            Wave& peer = waves_[wg.base_w + k];
+            if (!peer.done) { peer.at_barrier = false; peer.barrier_ready = t + 1; }
+          }
+          wg.arrived = 0;
+        }
+        break;
+      }
+      case OP_SETPRIO:
+        W.prio = (uint8_t)(in.aux & 3u);
+        break;
+      case OP_NOP: {
+        const uint32_t cyc = in.aux > 0 ? in.aux : 1u;
+        W.nop_until = umax(W.nop_until, t + cyc);
+        break;
+      }
+      case OP_BRANCH: {
+        ++X.S.salu_insts;
+        const uint32_t tgt = branch_target(in.aux);
+        // Detect structured if-else pivot: unconditional jump from end of 'then' to 'endif' (> else_lbl)
+        if (W.simt_sp > 0 && !W.simt_stk[W.simt_sp - 1].second_path &&
+            tgt > W.simt_stk[W.simt_sp - 1].reconv_pc && tgt < W.tr->size()) {
+          auto& fr = W.simt_stk[W.simt_sp - 1];
+          const uint32_t else_pc = fr.next_pc;
+          fr.reconv_pc = tgt;
+          fr.second_path = true;
+          W.exec_mask = fr.next_mask;
+          W.ibuf_cnt = 0; W.ibuf_head = 0;
+          W.fetch_pc = else_pc; W.fetch_done = false;
+          W.fetch_ready_t = t + (uint32_t)std::max(1, c_.branch_flush_lat);
+          ++W.total_branches;
+          ++X.S.branches_taken;
+          break;
+        }
+        if (W.total_branches < kMaxDynBranches && tgt < W.tr->size()) {
+          // Unwind any SIMT reconvergence frames bypassed by an unstructured jump
+          while (W.simt_sp > 0 && (tgt >= W.simt_stk[W.simt_sp - 1].reconv_pc || tgt <= cur_pc)) {
+            W.exec_mask = W.simt_stk[--W.simt_sp].saved_mask;
+          }
+          W.ibuf_cnt = 0; W.ibuf_head = 0;
+          W.fetch_pc = tgt; W.fetch_done = false;
+          W.fetch_ready_t = t + (uint32_t)std::max(1, c_.branch_flush_lat);
+          ++W.total_branches;
+          ++X.S.branches_taken;
+        } else {
+          ++X.S.branches_not_taken;
+        }
+        break;
+      }
+      case OP_CBRANCH: {
+        ++X.S.salu_insts;
+        const uint32_t tgt = branch_target(in.aux);
+        const BranchMode mode = branch_mode(in.aux);
+        // Check SIMT divergent forward branch BEFORE mutating loop/branch predictor state
+        if ((in.exec_flags & 1u) && popcnt64(W.exec_mask) > 1 && W.simt_sp < 8 &&
+            tgt > cur_pc && tgt < W.tr->size()) {
+          // SIMT divergent forward branch:
+          //   m_first falls through [cur_pc+1, tgt); m_second takes branch to tgt.
+          //   Flush speculative ibuf so Stage 1-2 fetch cannot skip reconv_pc = tgt.
+          //   If an if-else OP_BRANCH is encountered before tgt, OP_BRANCH switches to m_second at tgt;
+          //   otherwise (plain if), reaching reconv_pc = tgt reconverges m_first and m_second to m_orig.
+          const uint64_t m_orig = W.exec_mask;
+          const int half_n = popcnt64(m_orig) / 2;
+          uint64_t m_first = 0ull;
+          int taken_bits = 0;
+          for (uint64_t tmp = m_orig; tmp && taken_bits < half_n; tmp &= (tmp - 1ull), ++taken_bits) {
+            m_first |= (tmp & (~tmp + 1ull));
+          }
+          const uint64_t m_second = m_orig & ~m_first;
+          if (m_first && m_second) {
+            W.simt_stk[W.simt_sp++] = Wave::SimtFrame{tgt, tgt, m_second, m_orig, false};
+            W.exec_mask = m_first;
+            W.ibuf_cnt = 0; W.ibuf_head = 0;
+            W.fetch_pc = cur_pc + 1u; W.fetch_done = (W.fetch_pc >= W.tr->size());
+            W.fetch_ready_t = t + 1u;
+            ++X.S.simt_div_branches;
+            ++X.S.branches_not_taken;
+            break;
+          }
+        }
+        CfgBranchState* st = W.get_br_state(cur_pc);
+        bool taken = false;
+        if (W.total_branches < kMaxDynBranches && tgt < W.tr->size()) {
+          if (mode == BR_LOOP) {
+            const uint32_t trip = (uint32_t)in.nlines;
+            if (trip > 1u && (st->iters + 1u) < trip) {
+              taken = true; ++st->iters; W.loop_addr_off += in.addr;
+            } else {
+              W.loop_addr_off -= (uint64_t)st->iters * in.addr;
+              st->iters = 0;
+            }
+          } else if (mode == BR_MASK) {
+            taken = ((in.addr >> (st->execs & 63u)) & 1ull) != 0;
+            ++st->execs;
+          } else {
+            const uint64_t h = splitmix64(((uint64_t)W.wave_seed << 32) ^ ((uint64_t)cur_pc << 16) ^ (uint64_t)st->execs);
+            ++st->execs;
+            taken = (h % 10000ull) < (uint64_t)in.nlines;
+          }
+        }
+        if (taken) {
+          while (W.simt_sp > 0 && tgt >= W.simt_stk[W.simt_sp - 1].reconv_pc) {
+            W.exec_mask = W.simt_stk[--W.simt_sp].saved_mask;
+          }
+          W.ibuf_cnt = 0; W.ibuf_head = 0;
+          W.fetch_pc = tgt; W.fetch_done = false;
+          W.fetch_ready_t = t + (uint32_t)std::max(1, c_.branch_flush_lat);
+          ++W.total_branches;
+          ++X.S.branches_taken;
+        } else {
+          ++X.S.branches_not_taken;
+        }
+        break;
+      }
+      case OP_EXIT:
+        W.done = true; W.finish = t;
+        on_wave_done(X, cu, w, t);
+        break;
+      default: break;
+    }
+  }
+
+  void run_window_cycle(int x, uint32_t s0, uint32_t s1) {
+    XCtx& X = ctx_[x];
+    const int S = c_.isa ? c_.simd_per_cu : 1;
+    const int n = c_.waves_per_cu;
+    const int rfb = std::max(1, std::min(16, c_.rf_banks));
+    const int ibuf_cap = std::max(1, std::min((int)Wave::kMaxIBuf, c_.ibuf_entries));
+    const int cu0 = x * c_.cu_per_xcd, cu1 = cu0 + c_.cu_per_xcd;
+    int cand[256];
+    int oc_ord[256];
+
+    for (uint32_t t = s0; t < s1; ++t) {
+      if (X.alive == 0) break;
+      const int active_simd = (int)(t % (uint32_t)S);
+
+      for (int cu = cu0; cu < cu1; ++cu) {
+        if (cu_alive_[cu] == 0) continue;
+        CuPipeState& cp = cu_pipe_[cu];
+        // CDNA3/4 1R1W RF banks with independent VGPR (0..255) & AGPR (256..511) bank arrays
+        bool vgpr_wr_used[4][16] = {{false}};
+        bool agpr_wr_used[4][16] = {{false}};
+        bool vgpr_rd_used[4][16] = {{false}};
+        bool agpr_rd_used[4][16] = {{false}};
+        bool any_rf_conflict = false;
+
+        // ---------------- Stage 6: Writeback Crossbar + 1R1W Separate VGPR/AGPR Write Arbiter
+        if (!cp.wb_q.empty()) {
+          size_t keep = 0;
+          for (size_t i = 0; i < cp.wb_q.size(); ++i) {
+            InflightWb& wb = cp.wb_q[i];
+            if (wb.ready_t > t) {
+              cp.wb_q[keep++] = wb;
+              continue;
+            }
+            bool retired = true;
+            if (wb.dst >= 0 && wb.dst < 512) {
+              // Track banks claimed by THIS instruction in the current cycle so multi-beat
+              // wide writebacks (dst_w > rf_banks, e.g. 32x32 MFMA) are not miscounted as bank conflicts
+              bool self_vgpr[16] = {false};
+              bool self_agpr[16] = {false};
+              while (wb.written < wb.dst_w) {
+                const int reg = (int)wb.dst + (int)wb.written;
+                if (reg >= 512) { ++wb.written; continue; }
+                const bool is_v = (reg < 256);
+                bool* b_arr = is_v ? vgpr_wr_used[wb.simd] : agpr_wr_used[wb.simd];
+                bool* s_arr = is_v ? self_vgpr : self_agpr;
+                const int b = rf_bank_of(cu, wb.wave, reg, rfb);
+                if (!b_arr[b]) {
+                  b_arr[b] = true;
+                  s_arr[b] = true;
+                  ++wb.written;
+                } else {
+                  if (!s_arr[b]) {
+                    ++X.S.wb_bank_conflicts;
+                    any_rf_conflict = true;
+                  }
+                  retired = false;
+                  break;
+                }
+              }
+            }
+            if (!retired) {
+              cp.wb_q[keep++] = wb;
+              continue;
+            }
+            Wave& W = waves_[wb.wave];
+            if (W.pending_wb > 0) --W.pending_wb;
+            if (wb.dst >= 0 && wb.dst < 512 && W.pending_vec_wb > 0) --W.pending_vec_wb;
+            const int end = std::min((int)kRegs, (int)wb.dst + (int)wb.dst_w);
+            for (int r = wb.dst; r < end; ++r) {
+              if (W.reg_pending_wr[r] > 0) --W.reg_pending_wr[r];
+              if (W.reg_pending_wr[r] == 0) W.reg_ready[r] = t;
+              if (wb.is_mfma) W.set_mfma_reg((int16_t)r);
+              else W.clear_mfma_reg((int16_t)r);
+            }
+          }
+          cp.wb_q.resize(keep);
+        }
+
+        // Build oldest-first (ascending issue_seq) order over active Operand Collector entries
+        int oc_n = 0;
+        if (cp.oc_active > 0) {
+          const int oc_lim = std::min<int>((int)cp.oc.size(), 256);
+          for (int i = 0; i < oc_lim; ++i) {
+            if (cp.oc[i].active) oc_ord[oc_n++] = i;
+          }
+          for (int i = 1; i < oc_n; ++i) {
+            const int key = oc_ord[i];
+            const uint32_t ks = cp.oc[key].issue_seq;
+            int j = i - 1;
+            while (j >= 0 && cp.oc[oc_ord[j]].issue_seq > ks) {
+              oc_ord[j + 1] = oc_ord[j];
+              --j;
+            }
+            oc_ord[j + 1] = key;
+          }
+        }
+
+        // ---------------- Stage 5: Execute Dispatch (Oldest-First + Per-Wave In-Order VMEM/LGKM)
+        if (oc_n > 0) {
+          bool simd_alu_disp[4] = {false, false, false, false};
+          for (int oi = 0; oi < oc_n; ++oi) {
+            CollectorUnit& u = cp.oc[oc_ord[oi]];
+            if (!u.active || !u.all_ready()) continue;
+            if (u.inst.op == OP_ALU && simd_alu_disp[u.simd]) continue;
+            if (!exec_unit_ready_cycle(cu, u, t)) continue;
+            // Preserve per-wave program order for VMEM (vmcnt) and LGKM (lgkmcnt) operations
+            if (is_vmem_op(u.inst.op) || is_lgkm_op(u.inst.op)) {
+              const bool vmem_dom = is_vmem_op(u.inst.op);
+              bool blocked_by_older = false;
+              for (int oj = 0; oj < oi; ++oj) {
+                const CollectorUnit& v = cp.oc[oc_ord[oj]];
+                if (!v.active || v.wave != u.wave) continue;
+                if (vmem_dom ? is_vmem_op(v.inst.op) : is_lgkm_op(v.inst.op)) {
+                  blocked_by_older = true;
+                  break;
+                }
+              }
+              if (blocked_by_older) continue;
+            }
+            if (u.inst.op == OP_ALU) simd_alu_disp[u.simd] = true;
+            CollectorUnit copy = u;
+            u.active = false;
+            --cp.oc_active;
+            if (waves_[copy.wave].oc_inflight > 0) --waves_[copy.wave].oc_inflight;
+            exec_from_oc(X, x, cu, copy, t);
+          }
+        }
+
+        // ---------------- Stage 4: Operand Collector 1R1W 4-Bank Read Arbiter (Oldest-First, 1 word/operand/clk)
+        if (oc_n > 0)
+        for (int oi = 0; oi < oc_n; ++oi) {
+          CollectorUnit& u = cp.oc[oc_ord[oi]];
+          if (!u.active || u.all_ready()) continue;
+          for (int k = 0; k < 4; ++k) {
+            if (u.rem_words[k] == 0) continue;
+            const int16_t reg = (int16_t)(u.regs[k] + u.cur_off[k]);
+            if (reg < 0 || reg >= 512) {
+              // SGPR dedicated read port
+              u.rem_words[k] = 0;
+              continue;
+            }
+            bool* b_arr = (reg < 256) ? vgpr_rd_used[u.simd] : agpr_rd_used[u.simd];
+            const int b = rf_bank_of(cu, u.wave, (int)reg, rfb);
+            if (!b_arr[b]) {
+              b_arr[b] = true;
+              --u.rem_words[k];
+              ++u.cur_off[k];
+            } else {
+              ++X.S.rf_bank_conflicts;
+              any_rf_conflict = true;
+            }
+          }
+        }
+        if (any_rf_conflict) ++X.S.stall_rf_bank;
+
+        // ---------------- Stage 3: Scoreboard + CU-Level Issue (1 vector/SIMD/4clk + 1 co-issue)
+        auto try_issue_wave = [&](int w, bool allow_vec, bool allow_nonvec, StallReason& best_stall) -> int {
+          Wave& W = waves_[w];
+          if (W.done) return 0;
+          if (W.ibuf_cnt == 0) {
+            if (!W.fetch_done && best_stall == STALL_DONE) best_stall = STALL_IFETCH;
+            return 0;
+          }
+          const Wave::IBufSlot& slot = W.ibuf[W.ibuf_head];
+          const Inst& in = (*W.tr)[slot.pc];
+          const bool is_vec = is_vector_issue_op(in.op);
+          if (is_vec && !allow_vec) return 0;
+          if (!is_vec && !allow_nonvec) return 0;
+
+          const StallReason sr = check_ready_cycle(cu, w, in, t);
+          if (sr != STALL_NONE) {
+            if (best_stall == STALL_DONE && sr != STALL_DONE) best_stall = sr;
+            return 0;
+          }
+          if (is_ctrl_or_sync_op(in.op)) {
+            uint32_t pc = slot.pc;
+            W.ibuf_head = (W.ibuf_head + 1) % Wave::kMaxIBuf;
+            --W.ibuf_cnt;
+            exec_ctrl_or_sync(X, cu, w, pc, in, t);
+            return is_vec ? 1 : 2;
+          }
+          // Allocate Operand Collector unit
+          int oc_idx = -1;
+          for (int i = 0; i < (int)cp.oc.size(); ++i) {
+            if (!cp.oc[i].active) { oc_idx = i; break; }
+          }
+          if (oc_idx < 0) {
+            if (best_stall == STALL_DONE) best_stall = STALL_OC_FULL;
+            return 0;
+          }
+          // Pop IBuffer & populate Collector Unit
+          CollectorUnit& u = cp.oc[oc_idx];
+          u = CollectorUnit{};
+          u.active = true;
+          ++cp.oc_active;
+          u.wave = w;
+          u.simd = simd_of(cu, w);
+          u.pc = slot.pc;
+          u.issue_t = t;
+          u.issue_seq = cp.oc_seq++;
+          u.min_lead = oc_min_lead(W, in);
+          u.loop_addr_off = slot.loop_addr_off;
+          u.inst = in;
+          const int16_t sregs[4] = {in.src0, in.src1, in.src2, in.src3};
+          for (int k = 0; k < 4; ++k) {
+            u.regs[k] = sregs[k];
+            u.rem_words[k] = oc_src_words(W, in, k);
+            u.cur_off[k] = 0;
+          }
+          W.ibuf_head = (W.ibuf_head + 1) % Wave::kMaxIBuf;
+          --W.ibuf_cnt;
+          ++W.oc_inflight;
+          if (is_vec) cp.simd_issue_free[u.simd] = t + (uint32_t)S;
+
+          // Reserve destination register range in Scoreboard (RAW + WAW protection; symmetric with WB)
+          const uint8_t dw = eff_dst_width(in);
+          if (in.dst >= 0 && in.dst < kRegs && dw > 0) {
+            ++W.pending_wb;
+            if (in.dst < 512) ++W.pending_vec_wb;
+            const int end = std::min((int)kRegs, (int)in.dst + (int)dw);
+            for (int r = in.dst; r < end; ++r) {
+              ++W.reg_pending_wr[r];
+              W.reg_wr_op[r] = in.op;
+              W.reg_ready[r] = INF32;
+            }
+          }
+          if (supports_dst1(in.op) && in.dst1 >= 0 && in.dst1 < kRegs) {
+            ++W.pending_wb;
+            if (in.dst1 < 512) ++W.pending_vec_wb;
+            ++W.reg_pending_wr[in.dst1];
+            W.reg_wr_op[in.dst1] = in.op;
+            W.reg_ready[in.dst1] = INF32;
+          }
+          return is_vec ? 1 : 2;
+        };
+
+        int& last = last_[(size_t)cu * S + active_simd];
+        int nc = 0;
+        if (pol_ == SchedPolicy::GTO) {
+          if (last % S == active_simd) cand[nc++] = last;
+          for (int k = active_simd; k < n; k += S) if (k != last) cand[nc++] = k;
+        } else {
+          int m = 0; for (int k = active_simd; k < n; k += S) ++m;
+          int start = (last % S == active_simd) ? (last - active_simd) / S + 1 : 0;
+          for (int i = 0; i < m; ++i) cand[nc++] = active_simd + ((start + i) % m) * S;
+        }
+        bool any_prio = false;
+        for (int i = 0; i < nc; ++i) if (waves_[cu * n + cand[i]].prio > 0) any_prio = true;
+        if (any_prio && nc > 1) {
+          for (int i = 1; i < nc; ++i) {
+            int key = cand[i]; uint8_t kp = waves_[cu * n + key].prio; int j = i - 1;
+            while (j >= 0 && waves_[cu * n + cand[j]].prio < kp) { cand[j + 1] = cand[j]; --j; }
+            cand[j + 1] = key;
+          }
+        }
+        bool issued_vec = false, issued_nonvec = false;
+        StallReason first_stall = STALL_DONE;
+        for (int i = 0; i < nc; ++i) {
+          int res = try_issue_wave(cu * n + cand[i], !issued_vec, !issued_nonvec, first_stall);
+          if (res == 1) { issued_vec = true; last = cand[i]; }
+          else if (res == 2) { issued_nonvec = true; if (!issued_vec) last = cand[i]; }
+          if (issued_vec && issued_nonvec) break;
+        }
+        // Co-issue 1 non-vector (SALU/SMEM/VMEM/LDS/CTRL) from another SIMD if unused this cycle
+        if (!issued_nonvec && S > 1) {
+          StallReason dummy = STALL_DONE;
+          for (int k = 0; k < n; ++k) {
+            if (k % S == active_simd) continue;
+            if (try_issue_wave(cu * n + k, false, true, dummy) == 2) { issued_nonvec = true; break; }
+          }
+        }
+        if (!issued_vec && !issued_nonvec && first_stall != STALL_DONE) record_stall(X, first_stall);
+
+        // ---------------- Stage 1-2: Fetch & Decode into per-Wave IBuffer (1 wave/clk/CU + SQC I-Cache)
+        // Unique per-(cu, t) sub-sequence for SQC demand + prefetch requests prevents gseq collisions
+        uint32_t sqc_sub_seq = 0u;
+        for (int k = 0; k < n; ++k) {
+          const int lw = (cp.fetch_rr + k) % n;
+          const int fw = cu * n + lw;
+          Wave& W = waves_[fw];
+          if (W.done || W.fetch_done || W.fetch_ready_t == INF32 || t < W.fetch_ready_t || W.ibuf_cnt >= ibuf_cap) continue;
+          // Stall speculative fetch while an unresolved branch sits in ibuf (preserves loop_stk & loop_addr_off)
+          bool has_pending_br = false;
+          for (int bi = 0; bi < W.ibuf_cnt; ++bi) {
+            const uint8_t bop = (*W.tr)[W.ibuf[(W.ibuf_head + bi) % Wave::kMaxIBuf].pc].op;
+            if (bop == OP_BRANCH || bop == OP_CBRANCH) { has_pending_br = true; break; }
+          }
+          if (has_pending_br) continue;
+          advance_loop_ctrl_fetch(W);
+          if (W.fetch_done) continue;
+          // SIMT reconvergence check (drain older ibuf/OC instructions before restoring exec_mask)
+          if (W.simt_sp > 0 && W.fetch_pc >= W.simt_stk[W.simt_sp - 1].reconv_pc) {
+            if (W.ibuf_cnt > 0 || W.oc_inflight > 0) continue;
+            while (W.simt_sp > 0 && W.fetch_pc >= W.simt_stk[W.simt_sp - 1].reconv_pc) {
+              W.exec_mask = W.simt_stk[--W.simt_sp].saved_mask;
+            }
+          }
+          // Shared 64 KB 8-way (configurable) SQC I-Cache lookup (64B line, XCD-local pair)
+          if (c_.sqc_en && !sqc_.empty()) {
+            const Inst& fin = (*W.tr)[W.fetch_pc];
+            const uint64_t code_off = (fin.byte_pc != 0) ? (uint64_t)fin.byte_pc : ((uint64_t)W.fetch_pc * (uint64_t)fin.inst_bytes);
+            const uint64_t code_va = synthetic_va(cu, 0u, code_off);
+            const uint64_t iline = code_va >> 6;
+            const int sqc_id = sqc_of_cu(cu);
+            const size_t set = (size_t)sqc_id * (size_t)c_.sqc_sets + (size_t)(iline % (uint64_t)c_.sqc_sets);
+            L1Line* ways = &sqc_[set * (size_t)c_.sqc_ways];
+            L1Line* vic = nullptr;
+            L1Line* h = cache_lookup_l1(ways, c_.sqc_ways, iline, &vic);
+            if (h) {
+              h->last_use = t;
+              ++X.S.sqc_hit;
+              if (c_.sqc_prefetch > 0 && iline != W.last_sqc_line) {
+                const uint64_t pf_va = synthetic_va(cu, 0u, code_off + (uint64_t)c_.sqc_prefetch * 64ull);
+                const uint64_t pf_line = pf_va >> 6;
+                const size_t pf_set = (size_t)sqc_id * (size_t)c_.sqc_sets + (size_t)(pf_line % (uint64_t)c_.sqc_sets);
+                L1Line* pf_ways = &sqc_[pf_set * (size_t)c_.sqc_ways];
+                L1Line* pf_vic = nullptr;
+                L1Line* pf_h = cache_lookup_l1(pf_ways, c_.sqc_ways, pf_line, &pf_vic);
+                if (!pf_h && pf_vic && pf_vic->pend < 0) {
+                  int ppid = new_pend(X, (int)(pf_vic - sqc_.data()), pf_line);
+                  X.pends[ppid].cache_kind = 1;
+                  pf_vic->tag = pf_line; pf_vic->last_use = t; pf_vic->ready = INF32; pf_vic->pend = ppid;
+                  push(X, x, cu, pf_va, t, REQ_LD, ppid, sqc_sub_seq++, t, MEM_NONE, 0u, false, true, 2u);
+                  ++X.S.sqc_pf;
+                }
+              }
+              W.last_sqc_line = iline;
+              if (h->pend >= 0) {
+                W.fetch_ready_t = INF32;
+                X.pends[h->pend].w.push_back(Waiter{fw, -2, -1, 0, false, false});
+                continue;
+              } else if (h->ready > t) {
+                W.fetch_ready_t = h->ready;
+                continue;
+              }
+            } else {
+              ++X.S.sqc_miss;
+              W.last_sqc_line = iline;
+              W.fetch_ready_t = INF32;
+              int pid = new_pend(X, (int)(vic - sqc_.data()), iline);
+              X.pends[pid].cache_kind = 1;  // SQC
+              X.pends[pid].w.push_back(Waiter{fw, -2, -1, 0, false, false});
+              vic->tag = iline; vic->last_use = t; vic->ready = INF32; vic->pend = pid;
+              push(X, x, cu, code_va, t, REQ_LD, pid, sqc_sub_seq++, t, MEM_NONE, 0u, false, true, 2u);
+              // Hardware SQC next-line stream prefetcher (non-blocking)
+              for (int pf = 1; pf <= c_.sqc_prefetch; ++pf) {
+                const uint64_t pf_va = synthetic_va(cu, 0u, code_off + (uint64_t)pf * 64ull);
+                const uint64_t pf_line = pf_va >> 6;
+                const size_t pf_set = (size_t)sqc_id * (size_t)c_.sqc_sets + (size_t)(pf_line % (uint64_t)c_.sqc_sets);
+                L1Line* pf_ways = &sqc_[pf_set * (size_t)c_.sqc_ways];
+                L1Line* pf_vic = nullptr;
+                L1Line* pf_h = cache_lookup_l1(pf_ways, c_.sqc_ways, pf_line, &pf_vic);
+                if (!pf_h && pf_vic && pf_vic->pend < 0) {
+                  int ppid = new_pend(X, (int)(pf_vic - sqc_.data()), pf_line);
+                  X.pends[ppid].cache_kind = 1;
+                  pf_vic->tag = pf_line; pf_vic->last_use = t; pf_vic->ready = INF32; pf_vic->pend = ppid;
+                  push(X, x, cu, pf_va, t, REQ_LD, ppid, sqc_sub_seq++, t, MEM_NONE, 0u, false, true, 2u);
+                  ++X.S.sqc_pf;
+                }
+              }
+              cp.fetch_rr = (lw + 1) % n;
+              break;
+            }
+          }
+          // Real CDNA3/4 SQC fetches a 32-byte fetch packet (up to 4 instructions on the same 64B line) per cycle
+          int fetched_bytes = 0;
+          const uint64_t pkt_line = (c_.sqc_en && !sqc_.empty())
+              ? (synthetic_va(cu, 0u,
+                              ((*W.tr)[W.fetch_pc].byte_pc != 0)
+                                  ? (uint64_t)(*W.tr)[W.fetch_pc].byte_pc
+                                  : ((uint64_t)W.fetch_pc * (uint64_t)(*W.tr)[W.fetch_pc].inst_bytes)) >> 6)
+              : 0ull;
+          while (!W.fetch_done && W.ibuf_cnt < ibuf_cap && fetched_bytes < 32) {
+            advance_loop_ctrl_fetch(W);
+            if (W.fetch_done) break;
+            // Never fetch across a pending SIMT reconvergence point inside a 32B fetch packet
+            if (W.simt_sp > 0 && W.fetch_pc >= W.simt_stk[W.simt_sp - 1].reconv_pc) break;
+            const Inst& cur_f = (*W.tr)[W.fetch_pc];
+            if (fetched_bytes > 0 && c_.sqc_en && !sqc_.empty()) {
+              const uint64_t next_off = (cur_f.byte_pc != 0) ? (uint64_t)cur_f.byte_pc
+                                                             : ((uint64_t)W.fetch_pc * (uint64_t)cur_f.inst_bytes);
+              const uint64_t next_line = synthetic_va(cu, 0u, next_off) >> 6;
+              if (next_line != pkt_line) break;
+            }
+            const int tail = (W.ibuf_head + W.ibuf_cnt) % Wave::kMaxIBuf;
+            W.ibuf[tail] = Wave::IBufSlot{(uint32_t)W.fetch_pc, W.loop_addr_off, true};
+            ++W.ibuf_cnt;
+            ++W.fetch_pc;
+            fetched_bytes += (int)cur_f.inst_bytes;
+            if (cur_f.op == OP_EXIT) { W.fetch_done = true; break; }
+            if (cur_f.op == OP_BRANCH || cur_f.op == OP_CBRANCH) break;
+            if (W.fetch_pc >= W.tr->size()) W.fetch_done = true;
+          }
+          W.fetch_ready_t = t + 1u;
+          cp.fetch_rr = (lw + 1) % n;
+          break;
+        }
+      }
+    }
+  }
+
+  void run_window_cdna(int x, uint32_t s0, uint32_t s1) {
+    XCtx& X = ctx_[x];
+    const int S = c_.simd_per_cu, n = c_.waves_per_cu;
+    const int cu0 = x * c_.cu_per_xcd, cu1 = cu0 + c_.cu_per_xcd;
+    int cand[256];
+    for (uint32_t t = s0; t < s1; ++t) {
+      if (X.alive == 0) break;
+      const int simd = (int)(t % (uint32_t)S);
+      for (int cu = cu0; cu < cu1; ++cu) {
+        if (cu_alive_[cu] == 0) continue;
+        int& last = last_[(size_t)cu * S + simd];
+        int nc = 0;
+        if (pol_ == SchedPolicy::GTO) {
+          if (last % S == simd) cand[nc++] = last;
+          for (int k = simd; k < n; k += S) if (k != last) cand[nc++] = k;
+        } else {
+          int m = 0; for (int k = simd; k < n; k += S) ++m;
+          int start = (last % S == simd) ? (last - simd) / S + 1 : 0;
+          for (int i = 0; i < m; ++i) cand[nc++] = simd + ((start + i) % m) * S;
+        }
+        // Advance zero-overhead hardware loop frames & apply native CDNA s_setprio priority order (stable)
+        bool any_prio = false;
+        for (int i = 0; i < nc; ++i) {
+          Wave& Wc = waves_[cu * n + cand[i]];
+          if (!Wc.done) advance_loop_ctrl(Wc);
+          if (Wc.prio > 0) any_prio = true;
+        }
+        if (any_prio && nc > 1) {
+          for (int i = 1; i < nc; ++i) {
+            int key = cand[i];
+            uint8_t kp = waves_[cu * n + key].prio;
+            int j = i - 1;
+            while (j >= 0 && waves_[cu * n + cand[j]].prio < kp) {
+              cand[j + 1] = cand[j];
+              --j;
+            }
+            cand[j + 1] = key;
+          }
+        }
+        unsigned used = 0;
+        bool first = true;
+        StallReason first_stall = STALL_DONE;
+        for (int i = 0; i < nc; ++i) {
+          const int w = cu * n + cand[i];
+          const StallReason sr = check_ready(cu, w, t);
+          if (sr != STALL_NONE) {
+            if (first_stall == STALL_DONE && sr != STALL_DONE) first_stall = sr;
+            continue;
+          }
+          const unsigned bit = 1u << category((*waves_[w].tr)[waves_[w].pc].op);
+          if (used & bit) continue;
+          used |= bit;
+          if (first) { last = cand[i]; first = false; }
+          issue(X, x, cu, w, t);
+          if (waves_[w].done) on_wave_done(X, cu, w, t);
+        }
+        if (first && first_stall != STALL_DONE) record_stall(X, first_stall);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------- issue
+  void issue(XCtx& X, int x, int cu, int w, uint32_t t) {
+    Wave& W = waves_[w];
+    const uint32_t cur_pc = (uint32_t)W.pc;
+    const Inst& in = (*W.tr)[W.pc++];
+    ++X.S.insts;
+    auto clear_mfma_reg = [&](int16_t d) { W.clear_mfma_reg(d); };
+    uint64_t eff_addr = in.addr + W.loop_addr_off;
+    switch (in.op) {
+      case OP_ALU: {
+        ++X.S.valu_insts;
+        const uint32_t rate_mult = (in.aux == ALU_QUARTER) ? 4u : ((in.aux == ALU_HALF) ? 2u : 1u);
+        if (c_.mfma_coexec) {
+          const size_t sl = mma_slot(cu, w);
+          valu_port_free_[sl] = umax(valu_port_free_[sl], t + (uint32_t)c_.mfma_port_cyc * rate_mult);
+        }
+        if (in.dst >= 0) { W.reg_ready[in.dst] = t + (uint32_t)c_.alu_lat * rate_mult; clear_mfma_reg(in.dst); }
+        break;
+      }
+      case OP_SALU:
+        ++X.S.salu_insts;
+        if (in.dst >= 0) { W.reg_ready[in.dst] = t + c_.salu_lat; clear_mfma_reg(in.dst); }
+        break;
+      case OP_SFU: {
+        ++X.S.sfu_insts;
+        const size_t sl = mma_slot(cu, w);
+        sfu_free_[sl] = t + c_.sfu_interval;
+        if (c_.mfma_coexec) valu_port_free_[sl] = umax(valu_port_free_[sl], t + (uint32_t)c_.sfu_interval);
+        if (in.dst >= 0) { W.reg_ready[in.dst] = t + c_.sfu_lat; clear_mfma_reg(in.dst); }
+        break;
+      }
+      case OP_SMEM: {
+        ++X.S.smem_insts;
+        const uint32_t r = t + c_.sl1_lat;
+        if (in.dst >= 0) { W.reg_ready[in.dst] = r; clear_mfma_reg(in.dst); }
+        if (c_.isa) W.lgkm.push_back(r);
+        break;
+      }
+      case OP_MMA: {
+        ++X.S.mfma_insts;
+        if (c_.isa) {
+          const int occ = mfma_cycles((int)in.aux, c_.cdna_gen);
+          const size_t sl = mma_slot(cu, w);
+          mma_free_[sl] = t + occ;
+          if (c_.mfma_coexec) valu_port_free_[sl] = umax(valu_port_free_[sl], t + (uint32_t)c_.mfma_port_cyc);
+          X.S.mfma_busy_cycles += (uint64_t)occ;
+          const int mk = (int)in.aux % kNumMfma;
+          if (mk == 0 || mk == 1) X.S.mfma_fp16_cyc += (uint64_t)occ;
+          else if (mk == 2 || mk == 3 || mk == 13 || mk == 14) X.S.mfma_bf16_cyc += (uint64_t)occ;
+          else if (mk == 4 || mk == 5 || mk == 11 || mk == 12) X.S.mfma_fp8_cyc += (uint64_t)occ;
+          else if (mk == 9 || mk == 10) X.S.mfma_fp4_cyc += (uint64_t)occ;
+          X.S.total_flops += mfma_flops((int)in.aux);
+          if (in.dst >= 0) {
+            int dep = c_.mfma_coexec ? c_.mfma_fwd_extra : c_.mfma_dep_extra;
+            W.reg_ready[in.dst] = t + occ + dep;
+            W.set_mfma_reg(in.dst);
+          }
+          break;
+        }
+        mma_free_[cu] = t + c_.mma_interval;
+        X.S.mfma_busy_cycles += (uint64_t)c_.mma_interval;
+        if (in.dst >= 0) { W.reg_ready[in.dst] = t + c_.mma_lat; clear_mfma_reg(in.dst); }
+        break;
+      }
+      case OP_LDS: {
+        ++X.S.lds_insts;
+        const uint32_t stride = in.aux & 0xFFFFu;
+        const LdsWidth lw = (LdsWidth)((in.aux >> 16) & 3u);
+        if (c_.isa) {
+          uint32_t a[256];
+          const int lanes = c_.wave_size < 256 ? c_.wave_size : 256;
+          for (int l = 0; l < lanes; ++l) a[l] = (uint32_t)l * stride * 4u;
+          int ideal = 2;
+          const int cyc = lds_cycles_cdna3(a, lanes, c_.lds_banks, lw, &ideal);
+          smem_free_[cu] = t + cyc;
+          X.S.smem_conflict_cycles += (uint64_t)(cyc - ideal);
+          const uint32_t r = t + c_.smem_lat + cyc - 1;
+          if (in.dst >= 0) { W.reg_ready[in.dst] = r; clear_mfma_reg(in.dst); }
+          W.lgkm.push_back(r);
+          break;
+        }
+        uint32_t a[32];
+        for (int l = 0; l < 32; ++l) a[l] = (uint32_t)l * stride * 4u;
+        int deg = smem_conflict_degree(a);
+        smem_free_[cu] = t + deg;
+        X.S.smem_conflict_cycles += deg - 1;
+        if (in.dst >= 0) { W.reg_ready[in.dst] = t + c_.smem_lat + deg - 1; clear_mfma_reg(in.dst); }
+        break;
+      }
+      case OP_LDS_ATOMIC: {
+        // Native CDNA3/CDNA4 LDS atomic RMW: 64B pair-SIMD port (16 atomic ALUs/CU) + RMW extra latency
+        ++X.S.lds_insts;
+        ++X.S.lds_atomic_insts;
+        const uint32_t stride = in.aux & 0xFFFFu;
+        const LdsWidth lw = (LdsWidth)((in.aux >> 16) & 3u);
+        if (c_.isa) {
+          uint32_t a[256];
+          const int lanes = c_.wave_size < 256 ? c_.wave_size : 256;
+          for (int l = 0; l < lanes; ++l) a[l] = (uint32_t)l * stride * 4u;
+          int ideal = 2;
+          const int cyc = lds_cycles_cdna3(a, lanes, c_.lds_banks, lw, &ideal);
+          const int occ = cyc * 2;  // 16 atomic ALUs/CU vs 32 read banks/CU (ROCm 7.14 / MI300A 7.62 TOPS)
+          smem_free_[cu] = t + occ;
+          X.S.smem_conflict_cycles += (uint64_t)(cyc - ideal);
+          const uint32_t r = t + c_.smem_lat + c_.smem_atomic_extra + occ - 1;
+          if (in.dst >= 0) { W.reg_ready[in.dst] = r; clear_mfma_reg(in.dst); }
+          W.lgkm.push_back(r);
+          break;
+        }
+        smem_free_[cu] = t + 2;
+        if (in.dst >= 0) { W.reg_ready[in.dst] = t + c_.smem_lat + c_.smem_atomic_extra; clear_mfma_reg(in.dst); }
+        break;
+      }
+      case OP_LD: {
+        ++X.S.vmem_insts;
+        clear_mfma_reg(in.dst);
+        const int static_nl = in.nlines > 0 ? (int)in.nlines : 1;
+        const uint32_t lstep = mem_stride(in.aux);
+        uint64_t line_addrs[64];
+        const int nl = resolve_vmem_lines(W, X, eff_addr, static_nl, lstep, line_addrs, 64);
+        const uint8_t flags = mem_flags(in.aux);
+        const bool bypass_l1 = (flags & (MEM_SC0 | MEM_SC1 | MEM_NT)) != 0;
+        const int rcpl = (c_.l1_vgpr_cpl > 0 && in.dst >= 0) ? c_.l1_vgpr_cpl : c_.l1_cpl;
+        if (c_.l1_cpl) vmem_free_[cu] = t + (uint32_t)(nl * c_.l1_cpl);
+        if (c_.l1_vgpr_cpl > 0 && in.dst >= 0) vgpr_wb_free_[cu] = umax(vgpr_wb_free_[cu], t) + (uint32_t)(nl * c_.l1_vgpr_cpl);
+        int g = -1;
+        if (c_.isa || (nl > 1 && in.dst >= 0)) { g = (int)W.groups.size(); W.groups.push_back(Group{nl, 0, -1}); }
+        for (int i = 0; i < nl; ++i) {
+          const uint64_t a_i = line_addrs[i];
+          const uint32_t tl1 = t + (uint32_t)(i * rcpl);
+          if (bypass_l1) {
+            ++X.S.l1_bypass;
+            int pid = new_pend(X, -1, 0);
+            X.pends[pid].w.push_back(Waiter{w, in.dst, g});
+            mshr_alloc(X, cu, pid, t);
+            if (in.dst >= 0) W.reg_ready[in.dst] = INF32;
+            push(X, x, cu, a_i, t, REQ_LD, pid, (uint32_t)i, tl1, flags);
+          } else {
+            load_line(X, x, cu, w, a_i, in.dst, g, t, (uint32_t)i, tl1, flags);
+          }
+        }
+        if (g >= 0) vmem_q_attach(cu, W.groups[g], t);
+        break;
+      }
+      case OP_ST: {
+        ++X.S.vmem_insts;
+        const int static_nl = in.nlines > 0 ? (int)in.nlines : 1;
+        const uint32_t lstep = mem_stride(in.aux);
+        uint64_t line_addrs[64];
+        const int nl = resolve_vmem_lines(W, X, eff_addr, static_nl, lstep, line_addrs, 64);
+        uint8_t flags = mem_flags(in.aux);
+        if (lstep > 1u) flags |= MEM_PARTIAL;
+        const int wcpl = c_.l1_wr_cpl > 0 ? c_.l1_wr_cpl : c_.l1_cpl;
+        if (wcpl) vmem_free_[cu] = t + (uint32_t)(nl * wcpl);
+        if (c_.isa) {
+          int g = (int)W.groups.size();
+          W.groups.push_back(Group{nl, 0, -1, true});
+          for (int i = 0; i < nl; ++i) {
+            const uint64_t a_i = line_addrs[i];
+            l1_invalidate(cu, a_i);
+            int pid = new_pend(X, -1, 0);
+            X.pends[pid].w.push_back(Waiter{w, -1, g});
+            push(X, x, cu, a_i, t, REQ_ST, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags);
+          }
+          vmem_q_attach(cu, W.groups[g], t);
+          break;
+        }
+        for (int i = 0; i < nl; ++i) {
+          const uint64_t a_i = line_addrs[i];
+          l1_invalidate(cu, a_i);
+          push(X, x, cu, a_i, t, REQ_ST, -1, (uint32_t)i, t + (uint32_t)(i * wcpl), flags);
+        }
+        break;
+      }
+      case OP_ATOMIC: {
+        ++X.S.vmem_insts;
+        ++X.S.atomic_insts;
+        clear_mfma_reg(in.dst);
+        const int static_nl = in.nlines > 0 ? (int)in.nlines : 1;
+        const uint32_t lstep = mem_stride(in.aux);
+        uint64_t line_addrs[64];
+        const int nl = resolve_vmem_lines(W, X, eff_addr, static_nl, lstep, line_addrs, 64);
+        const uint8_t flags = mem_flags(in.aux);
+        const int wcpl = c_.l1_wr_cpl > 0 ? c_.l1_wr_cpl : c_.l1_cpl;
+        if (wcpl) vmem_free_[cu] = t + (uint32_t)(nl * wcpl);
+        int g = -1;
+        if (c_.isa || (nl > 1 && in.dst >= 0)) { g = (int)W.groups.size(); W.groups.push_back(Group{nl, 0, -1}); }
+        for (int i = 0; i < nl; ++i) {
+          const uint64_t a_i = line_addrs[i];
+          l1_invalidate(cu, a_i);
+          ++X.S.l1_bypass;
+          int pid = new_pend(X, -1, 0);
+          X.pends[pid].w.push_back(Waiter{w, in.dst, g});
+          mshr_alloc(X, cu, pid, t);
+          if (in.dst >= 0) W.reg_ready[in.dst] = INF32;
+          push(X, x, cu, a_i, t, REQ_ATOMIC, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags);
+        }
+        if (g >= 0) vmem_q_attach(cu, W.groups[g], t);
+        break;
+      }
+      case OP_CP_ASYNC: {
+        ++X.S.vmem_insts;
+        const int static_nl = in.nlines > 0 ? (int)in.nlines : 1;
+        const uint32_t lstep = mem_stride(in.aux);
+        uint64_t line_addrs[64];
+        const int nl = resolve_vmem_lines(W, X, eff_addr, static_nl, lstep, line_addrs, 64);
+        const uint8_t flags = mem_flags(in.aux);
+        const bool bypass_l1 = !c_.cp_async_l1 || ((flags & (MEM_SC0 | MEM_SC1 | MEM_NT)) != 0);
+        int g = (int)W.groups.size();
+        W.groups.push_back(Group{nl, 0, -1});
+        for (int i = 0; i < nl; ++i) {
+          const uint64_t a_i = line_addrs[i];
+          const uint32_t tl1 = t + (uint32_t)(i * c_.l1_cpl);
+          if (!bypass_l1) {
+            load_line(X, x, cu, w, a_i, -1, g, t, (uint32_t)i, tl1, flags);
+          } else {
+            if (c_.cp_async_l1) ++X.S.l1_bypass;
+            int pid = new_pend(X, -1, 0);
+            X.pends[pid].w.push_back(Waiter{w, -1, g});
+            mshr_alloc(X, cu, pid, t);
+            push(X, x, cu, a_i, t, REQ_ASYNC, pid, (uint32_t)i, tl1, flags);
+          }
+        }
+        if (c_.l1_cpl) vmem_free_[cu] = t + (uint32_t)(nl * c_.l1_cpl);
+        vmem_q_attach(cu, W.groups[g], t);
+        break;
+      }
+      case OP_CP_WAIT: {
+        long need = (long)W.groups.size() - (long)in.aux;
+        if (need > (long)W.grp_head) W.grp_head = (size_t)need;
+        break;
+      }
+      case OP_WAITCNT: {
+        const uint32_t vm = in.aux & 0xFFu, lg = (in.aux >> 8) & 0xFFu, vs = (in.aux >> 16) & 0xFFu;
+        if (vm != WAIT_NONE) {
+          long need = (long)W.groups.size() - (long)vm;
+          if (need > (long)W.grp_head) W.grp_head = (size_t)need;
+        }
+        if (vs != WAIT_NONE) {
+        }
+        if (lg != WAIT_NONE) {
+          long need = (long)W.lgkm.size() - (long)lg;
+          if (need > (long)W.lgkm_head) W.lgkm_head = (size_t)need;
+        }
+        break;
+      }
+      case OP_BARRIER: {
+        ++X.S.barrier_insts;
+        WgState& wg = wgs_[W.wg_idx];
+        W.at_barrier = true;
+        if (++wg.arrived >= wg.alive) {
+          for (int k = 0; k < wg.size; ++k) {
+            Wave& peer = waves_[wg.base_w + k];
+            if (!peer.done) { peer.at_barrier = false; peer.barrier_ready = t + 1; }
+          }
+          wg.arrived = 0;
+        }
+        break;
+      }
+      case OP_SETPRIO:
+        W.prio = (uint8_t)(in.aux & 3u);
+        break;
+      case OP_NOP: {
+        const uint32_t cyc = in.aux > 0 ? in.aux : 1u;
+        W.nop_until = umax(W.nop_until, t + cyc);
+        break;
+      }
+      case OP_BRANCH: {
+        ++X.S.salu_insts;
+        const uint32_t tgt = branch_target(in.aux);
+        if (W.total_branches < kMaxDynBranches && tgt < W.tr->size()) {
+          W.pc = tgt;
+          ++W.total_branches;
+          ++X.S.branches_taken;
+        } else {
+          ++X.S.branches_not_taken;
+        }
+        break;
+      }
+      case OP_CBRANCH: {
+        ++X.S.salu_insts;
+        const uint32_t tgt = branch_target(in.aux);
+        const BranchMode mode = branch_mode(in.aux);
+        CfgBranchState* st = W.get_br_state(cur_pc);
+        bool taken = false;
+        if (W.total_branches < kMaxDynBranches && tgt < W.tr->size()) {
+          if (mode == BR_LOOP) {
+            const uint32_t trip = (uint32_t)in.nlines;
+            if (trip > 1u && (st->iters + 1u) < trip) {
+              taken = true;
+              ++st->iters;
+              W.loop_addr_off += in.addr;
+            } else {
+              W.loop_addr_off -= (uint64_t)st->iters * in.addr;
+              st->iters = 0;
+            }
+          } else if (mode == BR_MASK) {
+            taken = ((in.addr >> (st->execs & 63u)) & 1ull) != 0;
+            ++st->execs;
+          } else {
+            const uint64_t h = splitmix64(((uint64_t)W.wave_seed << 32) ^ ((uint64_t)cur_pc << 16) ^ (uint64_t)st->execs);
+            ++st->execs;
+            taken = (h % 10000ull) < (uint64_t)in.nlines;
+          }
+        }
+        if (taken) {
+          W.pc = tgt;
+          ++W.total_branches;
+          ++X.S.branches_taken;
+        } else {
+          ++X.S.branches_not_taken;
+        }
+        break;
+      }
+      case OP_EXIT:
+        W.done = true; W.finish = t;
+        break;
+    }
+  }
+
+  static L1Line* cache_lookup_l1(L1Line* set, int ways, uint64_t tag, L1Line** victim) {
+    for (int w = 0; w < ways; ++w)
+      if (set[w].tag == tag) return &set[w];
+    int vi_idle = -1, vi_any = 0;
+    for (int w = 0; w < ways; ++w) {
+      if (set[w].tag == NO_TAG && set[w].pend < 0) { *victim = &set[w]; return nullptr; }
+      if (set[w].pend < 0 && (vi_idle < 0 || (set[w].last_use & USE_MASK) < (set[vi_idle].last_use & USE_MASK)))
+        vi_idle = w;
+      if ((set[w].last_use & USE_MASK) < (set[vi_any].last_use & USE_MASK))
+        vi_any = w;
+    }
+    *victim = &set[vi_idle >= 0 ? vi_idle : vi_any];
+    return nullptr;
+  }
+
+  void load_line(XCtx& X, int x, int cu, int w, uint64_t addr, int16_t dst, int g,
+                 uint32_t t, uint32_t sub, uint32_t tl1, uint8_t flags = MEM_NONE) {
+    Wave& W = waves_[w];
+    const uint32_t t_eff = tl1 > t ? tl1 : t;
+    const uint32_t u1_pen = (c_.utcl1_entries > 0) ? utcl1_lookup(X, cu, addr, t_eff) : 0u;
+    uint64_t line = line_of(c_, addr);
+    size_t set = (size_t)cu * c_.l1_sets + swizzle_set(line, c_.l1_sets, 8);
+    L1Line* ways = &l1_[set * c_.l1_ways];
+    L1Line* vic = nullptr;
+    L1Line* h = cache_lookup_l1(ways, c_.l1_ways, line, &vic);
+    if (h) {
+      h->last_use = t;
+      if (h->pend >= 0) {
+        X.pends[h->pend].w.push_back(Waiter{w, dst, g, 1, false, false, t, true});
+        if (dst >= 0) W.reg_ready[dst] = INF32;
+      } else {
+        uint32_t r = t_eff + u1_pen + c_.l1_lat;
+        if (h->ready > r) r = h->ready;
+        if (dst >= 0) {
+          if (W.reg_ready[dst] != INF32 && r > W.reg_ready[dst]) W.reg_ready[dst] = r;
+          else if (W.reg_ready[dst] == 0) W.reg_ready[dst] = r;
+        }
+        if (g >= 0) {
+          --W.groups[g].remaining;
+          if (r > W.groups[g].done) W.groups[g].done = r;
+        }
+        if (h->ready > t) ++X.S.l1_merge;
+        else ++X.S.l1_hit;
+      }
+      return;
+    }
+    ++X.S.l1_miss;
+    int pid = new_pend(X, (int)(vic - l1_.data()), line);
+    X.pends[pid].w.push_back(Waiter{w, dst, g});
+    mshr_alloc(X, cu, pid, t);
+    vic->tag = line; vic->last_use = t; vic->ready = INF32; vic->pend = pid;
+    if (dst >= 0) W.reg_ready[dst] = INF32;
+    push(X, x, cu, addr, t, REQ_LD, pid, sub, tl1, flags, u1_pen, c_.utcl1_entries > 0);
+  }
+
+  int new_pend(XCtx& X, int l1_idx, uint64_t tag) {
+    int id;
+    if (!X.freelist.empty()) { id = X.freelist.back(); X.freelist.pop_back(); }
+    else { id = (int)X.pends.size(); X.pends.emplace_back(); }
+    if (id >= (1 << 20)) {
+      std::fprintf(stderr, "ERROR: per-XCD pending request pool exceeded 20-bit ctx_id limit (1048576)\n");
+      std::exit(1);
+    }
+    X.pends[id].l1_idx = l1_idx; X.pends[id].tag = tag; X.pends[id].w.clear(); X.pends[id].mshr_cu = -1; X.pends[id].cache_kind = 0;
+    return id;
+  }
+
+  void push(XCtx& X, int x, int cu, uint64_t addr, uint32_t t, ReqKind k, int pid, uint32_t sub,
+            uint32_t tl1 = 0, uint8_t flags = MEM_NONE, uint32_t pre_tlb_pen = 0, bool tlb_done = false,
+            bool bypass_utcl1 = false, uint32_t src_tag = 0) {
+    const uint32_t t_eff = tl1 > t ? tl1 : t;
+    const uint32_t tlb_pen = tlb_done ? pre_tlb_pen
+        : ((!bypass_utcl1 && c_.utcl1_entries > 0) ? utcl1_lookup(X, cu, addr, t_eff) : tlb_lookup(X, addr, t_eff));
+    if (flags & MEM_NT) ++X.S.nt_reqs;
+    MemReq r;
+    r.addr = addr;
+    // Lower 32 bits: [31:18]=cu (14b, max 16384 CUs), [17:16]=src_tag (0=VMEM, 1=sL1, 2=SQC), [15:0]=sub
+    r.gseq = ((uint64_t)t << 32) | (((uint64_t)((uint32_t)cu & 0x3FFFu)) << 18) |
+             (((uint64_t)(src_tag & 0x3u)) << 16) | (uint64_t)(sub & 0xFFFFu);
+    r.dep = NO_TAG;
+    const uint32_t l1_pen = (src_tag == 0u) ? (uint32_t)c_.l1_lat : 0u;
+    r.t = t_eff + tlb_pen + l1_pen + (uint32_t)c_.noc_lat;
+    r.ctx_id = (pid >= 0) ? (((uint32_t)x << 20) | (uint32_t)pid) : NO_CTX;
+    r.cu = (uint16_t)cu; r.kind = (uint8_t)k; r.stage = ST_L2; r.level = 0;
+    r.wb = 0; r.flags = flags; r.iod_rem = 0;
+    X.out.push_back(r);
+  }
+
+  void count_done(const Done& d, Stats& S) {
+    if (d.level == 2) ++S.l2_hit; else if (d.level == 5) ++S.l2_merge;
+    else if (d.level == 3) ++S.ic_hit; else ++S.hbm;
+    if (d.level == 3 || d.level == 4) {
+      if (d.iod_rem) ++S.iod_remote; else ++S.iod_local;
+    }
+    if (d.remote) ++S.remote;
+    if (d.wb) ++S.l2_wb;
+  }
+  void apply_done(const Done& d, Stats& S) {
+    count_done(d, S);
+    if (d.ctx_id == NO_CTX) return;
+    --inflight_cnt_;
+    XCtx& X = ctx_[(int)(d.ctx_id >> 20)];
+    int pid = (int)(d.ctx_id & 0xFFFFFu);
+    Pend& p = X.pends[pid];
+    for (const Waiter& wt : p.w) {
+      if (wt.is_l1_sec) {
+        if (wt.req_t >= d.t) ++X.S.l1_hit;
+        else ++X.S.l1_merge;
+      }
+      Wave& W = waves_[wt.wave];
+      if (wt.dst == -2) {
+        // SQC I-Cache miss returned
+        W.fetch_ready_t = d.t;
+        continue;
+      }
+      if (wt.is_lgkm) {
+        if (wt.grp >= 0 && wt.grp < (int)W.lgkm.size()) W.lgkm[wt.grp] = d.t;
+        if (wt.dst >= 0 && wt.dst < kRegs) {
+          const int cu = wt.wave / c_.waves_per_cu;
+          const int simd = simd_of(cu, wt.wave);
+          CuPipeState& cp = cu_pipe_[cu];
+          cp.wb_q.push_back(InflightWb{d.t, cp.wb_seq++, wt.wave, simd, wt.dst, wt.dst_w, 0, false});
+        }
+        continue;
+      }
+      Group* gp = nullptr;
+      if (wt.grp >= 0 && wt.grp < (int)W.groups.size()) {
+        gp = &W.groups[wt.grp];
+        --gp->remaining;
+        if (d.t > gp->done) gp->done = d.t;
+      }
+      if (wt.dst >= 0 && wt.dst < kRegs) {
+        if (gp && gp->remaining > 0) {
+          // still waiting on sibling lines
+        } else {
+          const uint32_t rdy = gp ? gp->done : d.t;
+          if (c_.cycle_mode) {
+            const int cu = wt.wave / c_.waves_per_cu;
+            const int simd = simd_of(cu, wt.wave);
+            CuPipeState& cp = cu_pipe_[cu];
+            cp.wb_q.push_back(InflightWb{rdy, cp.wb_seq++, wt.wave, simd, wt.dst, wt.dst_w, 0, false});
+          } else {
+            W.reg_ready[wt.dst] = rdy;
+          }
+        }
+      }
+    }
+    if (p.mshr_cu >= 0) { --mshr_busy_[p.mshr_cu]; mshr_rel_[p.mshr_cu].push_back(d.t); }
+    if (p.l1_idx >= 0) {
+      auto& arr = (p.cache_kind == 1) ? sqc_ : ((p.cache_kind == 2) ? sl1_ : l1_);
+      L1Line& L = arr[p.l1_idx];
+      if (L.tag == p.tag && L.pend == pid) { L.ready = d.t; L.pend = -1; }
+    }
+    p.w.clear();
+    X.freelist.push_back(pid);
+  }
+
+  Config c_;
+  IMemBackend* mem_;
+  SchedPolicy pol_;
+  bool grid_mode_ = false;
+  int nw_ = 0;
+  int wg_size_ = 8;
+  int wgs_per_cu_ = 1;
+  uint64_t inflight_cnt_ = 0;
+  std::vector<Wave> waves_;
+  std::vector<WgState> wgs_;
+  std::vector<Workgroup> grid_storage_;
+  std::vector<std::vector<int>> xcd_queues_;
+  std::vector<L1Line> l1_, sqc_, sl1_;
+  std::vector<CacheLine> utcl1_;
+  std::vector<uint32_t> mma_free_, sfu_free_, valu_port_free_, smem_free_, vmem_free_, vgpr_wb_free_, finish_;
+  std::vector<int> mshr_busy_, cu_alive_;
+  std::vector<std::vector<uint32_t>> mshr_rel_, vmem_q_rel_;
+  std::vector<int> last_;
+  std::vector<CuPipeState> cu_pipe_;
+  std::vector<XCtx> ctx_;
+};
+
+}  // namespace hsim

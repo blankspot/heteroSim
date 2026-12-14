@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""
+modules/framework_graph/cli.py — Standalone CLI for Layer 3 (framework_graph).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+from .analyzer import (
+    analyze_framework_bundle,
+    audit_all_profiles,
+    compare_framework_modes,
+    format_markdown_report,
+)
+from .src.pipeline import build_framework_bundle
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Layer 3 (framework_graph) standalone extractor, tracer & analyzer")
+    ap.add_argument("--mode", default="fast", choices=["cycle", "fast"])
+    ap.add_argument("--profile", default="inferencex_dsr1_mi300x_sglang_v0519", help="Profile name, preset, or JSON path")
+    ap.add_argument("--model", default="deepseek-r1-671b", help="Model preset or HF config.json")
+    ap.add_argument("--gpu", default="mi300x", choices=["mi300x", "mi325x", "mi350x", "mi355x"])
+    ap.add_argument("--parallel", default="ep8")
+    ap.add_argument("--precision", default=None)
+    ap.add_argument("--kv-dtype", default=None)
+    ap.add_argument("--launch-cmd", default="")
+    ap.add_argument("--from-docker", default="")
+    ap.add_argument("--from-rootfs", default="")
+    ap.add_argument("--rocprofv3-csv", default="")
+    ap.add_argument("--enable-pytorch-dryrun", action="store_true", help="Enable PyTorch meta-tensor dry-run in cycle mode")
+    ap.add_argument("--manifest", default="")
+    ap.add_argument("--out", default="", help="Write FrameworkBundle JSON")
+    ap.add_argument("--analyze", action="store_true")
+    ap.add_argument("--compare-modes", action="store_true")
+    ap.add_argument("--audit-profiles", action="store_true", help="Run CLI/Env round-trip audit on all assets/profiles/*.json")
+    ap.add_argument("--report-md", default="")
+    args = ap.parse_args(argv)
+
+    if args.audit_profiles:
+        audit = audit_all_profiles()
+        print(json.dumps(audit, indent=2))
+        return 0 if audit["passed"] else 1
+
+    bundle = build_framework_bundle(
+        mode=args.mode,
+        profile=args.profile,
+        model=args.model,
+        gpu=args.gpu,
+        parallel=args.parallel,
+        precision=args.precision,
+        kv_dtype=args.kv_dtype,
+        launch_cmd=args.launch_cmd,
+        from_docker=args.from_docker,
+        from_rootfs=args.from_rootfs,
+        rocprofv3_csv=args.rocprofv3_csv,
+        manifest_path=args.manifest,
+        enable_pytorch_dryrun=args.enable_pytorch_dryrun,
+    )
+    if args.out:
+        bundle.to_json(args.out)
+
+    comparison = None
+    if args.compare_modes:
+        other_mode = "fast" if args.mode == "cycle" else "cycle"
+        other_b = build_framework_bundle(
+            mode=other_mode,
+            profile=args.profile,
+            model=args.model,
+            gpu=args.gpu,
+            parallel=args.parallel,
+            precision=args.precision,
+            kv_dtype=args.kv_dtype,
+            launch_cmd=args.launch_cmd,
+            from_docker=args.from_docker,
+            from_rootfs=args.from_rootfs,
+            rocprofv3_csv=args.rocprofv3_csv,
+            manifest_path=args.manifest,
+            enable_pytorch_dryrun=args.enable_pytorch_dryrun,
+        )
+        cycle_b = bundle if args.mode == "cycle" else other_b
+        fast_b = other_b if args.mode == "cycle" else bundle
+        comparison = compare_framework_modes(cycle_b, fast_b)
+
+    if args.analyze or args.compare_modes:
+        analysis = analyze_framework_bundle(bundle)
+        md = format_markdown_report(analysis, comparison)
+        if args.report_md:
+            parent = os.path.dirname(os.path.abspath(args.report_md))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(args.report_md, "w", encoding="utf-8") as f:
+                f.write(md)
+        print(md)
+        if args.out:
+            ap_path = os.path.splitext(args.out)[0] + "_analysis.json"
+            payload = {"analysis": analysis}
+            if comparison:
+                payload["mode_comparison"] = comparison
+            with open(ap_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+                f.write("\n")
+    else:
+        print(json.dumps(bundle.to_dict(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

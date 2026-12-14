@@ -1,0 +1,2 @@
+Kind,Agent_Id,Queue_Id,Stream_Id,Thread_Id,Dispatch_Id,Kernel_Id,Kernel_Name,Correlation_Id,Start_Timestamp,End_Timestamp,LDS_Block_Size,Scratch_Size,VGPR_Count,Accum_VGPR_Count,SGPR_Count,Workgroup_Size_X,Workgroup_Size_Y,Workgroup_Size_Z,Grid_Size_X,Grid_Size_Y,Grid_Size_Z
+KERNEL_DISPATCH,Agent 4,1,1,847809,1,49,_ZN5aiter39mla_a16w16_qh16_m64x1_n16x1_coex0_mask1E,101,1551401624448706,1551401624491546,32768,0,128,64,64,256,1,1,4096,1,1

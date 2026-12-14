@@ -1,0 +1,74 @@
+# Layer 1 (`microarch`) 设计文档
+
+## 1. 模块职责与技术栈边界
+
+`modules/microarch` 是 HeteroSim-GPU 最底层的**硬件微架构与多卡互联物理仿真引擎**（C++17 / OpenMP / 可选 CUDA + Python 契约封装）。
+
+- **负责**：
+  - AMD CDNA3（MI300X / MI325X，gfx942）与 CDNA4（MI350X / MI355X，gfx950）单卡及 8-GPU xGMI3 微架构仿真；
+  - Compute Unit 流水线（VALU / SFU / MFMA / LDS / VMEM / SALU / SMEM / BAR）、波前调度（GTO / LRR）、寄存器堆与 Operand Collector；
+  - 存储层次与一致性：UTCL1 / UTCL2 地址翻译、L1 (TCP) / L2 (TCC) / Infinity Cache (MALL) / HBM3(E) FR-FCFS 调度与跨 IOD Fabric；
+  - 节点内多卡 xGMI3 P2P / Atomic / System-Scope Coherency (`SC0` / `SC1`)；
+  - SMU TDP 动态频率/功耗模型（DVFS）。
+- **不负责**：
+  - AMDGPU `.co` 二进制反汇编与 CFG 抽取（属于 Layer 2 `kernel_isa`）；
+  - LLM 算子组合、框架调度、KV Cache 管理（属于 Layer 3 / Layer 4）。
+- **依赖关系**：C++ 引擎零外部依赖；Python 封装仅依赖 `contracts/`。
+
+---
+
+## 2. 内部结构
+
+```text
+modules/microarch/
+├── Makefile                    # 独立构建与不变量/黄金基线回归
+├── src/
+│   ├── hsim_model.h            # 核心数据结构、指令与数据平面状态定义
+│   ├── hsim_arch.h             # 硬件架构预设（toy / mi300x* / mi325x / mi355x*）
+│   ├── hsim_calibration.h      # 经验标定参数结构体与 JSON 加载器（与纯架构常量隔离）
+│   ├── hsim_backend.h          # CPU Data-Plane 后端（与 GPU 后端语义/结果位级一致）
+│   ├── hsim_gpu.cu             # CUDA Data-Plane 后端
+│   ├── hsim_core.h             # 窗口并行时间步进调度与流水线核心循环
+│   ├── hsim_trace.h            # .htr 指令流与 rocprofv3 动态地址流加载器
+│   └── main.cpp                # CLI 驱动、内置合成微基准与指标输出
+├── config/calibration.json     # 硬件机理级标定参数（非按算子拟合）
+├── python/
+│   ├── runner.py               # MicroarchRunner：TraceJob -> MicroarchMetrics
+│   ├── analyzer.py             # 独立瓶颈分析与 cycle vs fast 对比器
+│   └── cli.py                  # 独立 CLI 入口
+└── tests/                      # regress.sh, baseline.json, test_microarch.py 等
+```
+
+---
+
+## 3. 双模式设计（`cycle` vs `fast`）
+
+| 维度 | `cycle` 模式（严格基于工作机制） | `fast` 模式（实测校准快速仿真） |
+| :--- | :--- | :--- |
+| **底层开关** | `--fidelity cycle`（可配合 `--no-cal` 做纯白皮书架构实验） | `--fidelity fast` + `config/calibration.json` |
+| **核心物理机制** | 精细建模 VGPR 4-Bank 读写端口冲突、Operand Collector 队列阻塞、SIMT 分支发散、FR-FCFS HBM Bank 行缓冲命中/冲突与精细 Scoreboard 停顿 | 聚合级流水线与记分牌模型，叠加基于 Chips&Cheese MI300X 指针追踪与 ROCm 微基准标定的子路径延迟及 SMU DVFS 功率模型 |
+| **典型宿主机耗时** | 约 `2.5×–4×` 于 `fast` 模式 | 较快，适合被上层高频调用 |
+| **适用场景** | 微架构瓶颈归因、指令调度/Bank 冲突验证、新硬件微架构探索 | 面向真实芯片测试结果对齐、大规模算子扫参 |
+
+---
+
+## 4. 数据契约（`contracts/schemas.py`）
+
+- **输入：`TraceJob`**
+  - `arch`: 架构预设（如 `mi300x-hf`, `mi300x-8g`, `mi355x-hf`）
+  - `mode`: `"cycle" | "fast"`
+  - `htr_path` 或 `workload`: 外部 `.htr` 轨迹文件或内置微基准名
+  - `backend` (`"cpu" | "gpu"`), `threads`, `cal_file`, `no_cal`, `extra_args`
+- **输出：`MicroarchMetrics`**
+  - `cycles`, `wall_us`, `dvfs_freq_ghz`, `power_w`, `insts`, `ctas`, `reqs`, `ipc`
+  - 缓存层次计数器：`l1_hit/merge/miss/bypass`, `l2_hit/merge/wb`, `ic_hit`, `hbm`
+  - 停顿与指令构成：`stalls`, `inst_mix`, `roofline`, `elapsed_host_s`
+
+---
+
+## 5. 独立 Code Review 检查清单
+
+1. **确定性与因果不变量**：修改 `hsim_core.h` / `hsim_backend.h` 后必须通过 `make -C modules/microarch check-invariance`，保证不同 `--window`、不同 `--threads`、`--sym 0/1` 下周期与内存计数器完全一致。
+2. **架构常量与经验标定分离**：硬件白皮书规格放 `hsim_arch.h`，经验标定系数必须放 `hsim_calibration.h` + `config/calibration.json` 并保证 `--no-cal` 可一键清零。
+3. **CPU / CUDA 后端一致性**：修改数据平面逻辑时需同时检查 `hsim_backend.h` 与 `hsim_gpu.cu`。
+4. **零向上依赖**：`modules/microarch/` 禁止 import `kernel_isa`、`framework_graph`、`serving` 或 `orchestrator`。

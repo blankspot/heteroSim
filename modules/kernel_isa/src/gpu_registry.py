@@ -1,0 +1,307 @@
+"""
+modules/kernel_isa/src/gpu_registry.py — GPU hardware/kernel registry, asset path resolution,
+kernel_manifest.json application, and MoE stage-1 CTA geometry helpers.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+
+MODULE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO_ROOT = os.path.dirname(os.path.dirname(MODULE_DIR))
+
+GPU_SHIFT = 40
+LINE_BYTES = 128
+
+GPU_REGISTRY = {
+    "mi300x": {
+        "gfx_arch": "gfx942",
+        "single_arch": "mi300x-hf",
+        "multi_arch": "mi300x-8g",
+        "num_gpus": 8,
+        "cus": 304,
+        "gemm_fp8": "fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+        "gemm_tile": (128, 128, 128),
+        "mla_decode": "gfx942_mla_a8w8_qh16_qseqlen1_gqaratio16_ps.co",
+        "mla_decode_mtp": "gfx942_mla_a8w8_qh16_qseqlen4_gqaratio16_ps.co",
+        "mla_qh": 16,
+        "mla_base_kv": 64,
+        "fmha_prefill": "fwd_hd128_bf16_causal_rtna.co",
+        "fmoe_fp8": "fmoe_fp8_blockscale_g1u1_subGU_256.co",
+        "fmoe_fp8_s2": "fmoe_stage1_fp8_128x128_pf3.co",
+        "fmoe_tile": (32, 256, 128),
+        "fmoe_s2_tile": (32, 128, 128),
+        "fmoe_s1_fused_gu": True,
+        "fmoe_2stage": True,
+        "fmoe_s2_extrapolated": True,
+        "topk": "gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co",
+        "paged_attn": "pa_bf16_gqa8_mtp_msk1.co",
+        "paged_attn_precision": "bf16",
+    },
+    "mi325x": {
+        "name": "AMD Instinct MI325X",
+        "gfx_arch": "gfx942",
+        "single_arch": "mi325x-hf",
+        "multi_arch": "mi325x-8g",
+        "num_gpus": 8,
+        "cus": 304,
+        "gemm_fp8": "fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+        "gemm_tile": (128, 128, 128),
+        "mla_decode": "gfx942_mla_a8w8_qh16_qseqlen1_gqaratio16_ps.co",
+        "mla_decode_mtp": "gfx942_mla_a8w8_qh16_qseqlen4_gqaratio16_ps.co",
+        "mla_qh": 16,
+        "mla_base_kv": 64,
+        "fmha_prefill": "fwd_hd128_bf16_causal_rtna.co",
+        "fmoe_fp8": "fmoe_fp8_blockscale_g1u1_subGU_256.co",
+        "fmoe_fp8_s2": "fmoe_stage1_fp8_128x128_pf3.co",
+        "fmoe_tile": (32, 256, 128),
+        "fmoe_s2_tile": (32, 128, 128),
+        "fmoe_s1_fused_gu": True,
+        "fmoe_2stage": True,
+        "fmoe_s2_extrapolated": True,
+        "topk": "gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co",
+        "paged_attn": "pa_bf16_gqa8_mtp_msk1.co",
+        "paged_attn_precision": "bf16",
+    },
+    "mi355x": {
+        "gfx_arch": "gfx950",
+        "single_arch": "mi355x-hf",
+        "multi_arch": "mi355x-8g",
+        "num_gpus": 8,
+        "cus": 256,
+        "gemm_fp8": "gfx950_fp8gemm_blockscale_fp8gemm_bf16_blockscale_BpreShuffle_80x128.co",
+        "gemm_tile": (80, 128, 128),
+        "mla_decode": "mla_v4_a8w8_qh64_ps_gfx950.co",
+        "mla_decode_mtp": "gfx950_mla_mla_a8w8_qh16_qseqlen4_gqaratio16_lse_v3_ps.co",
+        "mla_qh": 64,
+        "mla_base_kv": 64,
+        "fmha_prefill": "gfx950_fmha_v3_fwd_fwd_hd256_fp8_causal_group.co",
+        "fmoe_fp8": "gfx950_fmoe_fp8_blockscale_g1u1_subGU_256.co",
+        "fmoe_fp8_s2": "gfx950_fmoe_2stages_tokenFp8_doweight_g1u1_96x128_pf2.co",
+        "fmoe_tile": (32, 256, 128),
+        "fmoe_s2_tile": (96, 128, 128),
+        "fmoe_s1_fused_gu": True,
+        "fmoe_2stage": True,
+        "fmoe_s2_extrapolated": False,
+        "topk": "gfx950_topksoftmax_topksoftmax_4x384x8.co",
+        "paged_attn": "gfx950_pa_pa_bf16_pertokenInt8_gqa16_1tg_4w_mtp_msk1_ps.co",
+        "paged_attn_precision": "int8",
+    },
+    "mi350x": {
+        "gfx_arch": "gfx950",
+        "single_arch": "mi350x-hf",
+        "multi_arch": "mi350x-8g",
+        "num_gpus": 8,
+        "cus": 256,
+        "gemm_fp8": "gfx950_fp8gemm_blockscale_fp8gemm_bf16_blockscale_BpreShuffle_80x128.co",
+        "gemm_tile": (80, 128, 128),
+        "mla_decode": "mla_v4_a8w8_qh64_ps_gfx950.co",
+        "mla_decode_mtp": "gfx950_mla_mla_a8w8_qh16_qseqlen4_gqaratio16_lse_v3_ps.co",
+        "mla_qh": 64,
+        "mla_base_kv": 64,
+        "fmha_prefill": "gfx950_fmha_v3_fwd_fwd_hd256_fp8_causal_group.co",
+        "fmoe_fp8": "gfx950_fmoe_fp8_blockscale_g1u1_subGU_256.co",
+        "fmoe_fp8_s2": "gfx950_fmoe_2stages_tokenFp8_doweight_g1u1_96x128_pf2.co",
+        "fmoe_tile": (32, 256, 128),
+        "fmoe_s2_tile": (96, 128, 128),
+        "fmoe_s1_fused_gu": True,
+        "fmoe_2stage": True,
+        "fmoe_s2_extrapolated": False,
+        "topk": "gfx950_topksoftmax_topksoftmax_4x384x8.co",
+        "paged_attn": "gfx950_pa_pa_bf16_pertokenInt8_gqa16_1tg_4w_mtp_msk1_ps.co",
+        "paged_attn_precision": "int8",
+    },
+}
+
+INFERENCEX_REF = {
+    "mi300x": [
+        {"interactivity": 44.0, "tok_s_chip": 407, "concurrency": 9},
+        {"interactivity": 33.0, "tok_s_chip": 592, "concurrency": 17},
+        {"interactivity": 23.0, "tok_s_chip": 706, "concurrency": 28},
+    ],
+    "mi355x": [
+        {"interactivity": 44.0, "tok_s_chip": 2319, "concurrency": 44},
+        {"interactivity": 33.0, "tok_s_chip": 2873, "concurrency": 623},
+        {"interactivity": 23.0, "tok_s_chip": 3489, "concurrency": 2048},
+    ],
+}
+
+DEFAULT_E2E_CAL = {
+    "enabled": True,
+    "skew_decode": 1.25,
+    "skew_prefill": 1.15,
+    "host_hip_graph_us": 0.35,
+    "host_eager_us": 6.0,
+    "kernels_per_layer": 14,
+    "kernels_fixed": 4,
+    "draft_kernels": 18,
+}
+
+ARCH_E2E_KERNEL_COUNTS = {
+    "kernels_per_layer": 12,
+    "kernels_fixed": 2,
+    "draft_kernels": 14,
+}
+
+
+def default_co_dir() -> str:
+    p = os.path.join(MODULE_DIR, "assets", "real_aiter_co")
+    if os.path.isdir(p):
+        return p
+    return os.path.join(REPO_ROOT, "tools", "real_aiter_co")
+
+
+def default_manifest_path() -> str:
+    p = os.path.join(MODULE_DIR, "assets", "kernel_manifest.json")
+    if os.path.exists(p):
+        return p
+    return os.path.join(REPO_ROOT, "tools", "kernel_manifest.json")
+
+
+def resolve_co_path(co_name: str, co_dir: str = "", repo_root: str = "") -> str:
+    if os.path.isabs(co_name) and os.path.exists(co_name):
+        return co_name
+    root = repo_root or REPO_ROOT
+    cdir = co_dir or default_co_dir()
+    candidates = [
+        os.path.join(cdir, co_name),
+        os.path.join(cdir, os.path.basename(co_name)),
+        os.path.join(root, co_name),
+        os.path.join(MODULE_DIR, co_name),
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return candidates[0]
+
+
+def get_gpu_config(name_key: str, eff_gpus: int | None = None) -> dict:
+    key = name_key.lower().strip()
+    if key not in GPU_REGISTRY:
+        raise KeyError(f"Unknown GPU preset {name_key!r}; available: {sorted(GPU_REGISTRY.keys())}")
+    g = copy.deepcopy(GPU_REGISTRY[key])
+    g["name_key"] = key
+    if key == "mi350x":
+        g["name"] = "AMD Instinct MI350X"
+    if eff_gpus is not None:
+        g["num_gpus"] = int(eff_gpus)
+    return g
+
+
+def load_e2e_cal(cal_file: str, no_cal: bool = False) -> dict:
+    cal = dict(DEFAULT_E2E_CAL)
+    if cal_file and os.path.exists(cal_file):
+        with open(cal_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("enabled", 1) == 0:
+            no_cal = True
+        ec = data.get("e2e", {})
+        for k in cal:
+            if k != "enabled" and k in ec:
+                cal[k] = float(ec[k])
+    if no_cal:
+        cal["enabled"] = False
+        cal["skew_decode"] = 1.0
+        cal["skew_prefill"] = 1.0
+        cal["host_hip_graph_us"] = 0.0
+        cal["host_eager_us"] = 0.0
+        cal["kernels_per_layer"] = ARCH_E2E_KERNEL_COUNTS["kernels_per_layer"]
+        cal["kernels_fixed"] = ARCH_E2E_KERNEL_COUNTS["kernels_fixed"]
+        cal["draft_kernels"] = ARCH_E2E_KERNEL_COUNTS["draft_kernels"]
+    return cal
+
+
+def compute_moe_stage1_ctas(
+    active_exp,
+    m_tiles,
+    moe_inter_local,
+    tile_n,
+    fused_gate_up_per_tile=True,
+    co_name="",
+):
+    bn = os.path.basename(co_name).lower() if co_name else ""
+    if bn:
+        if fused_gate_up_per_tile and "fmoe" in bn and ("g1u0" in bn or "g1u1" not in bn):
+            raise ValueError(
+                f"MoE stage-1 tile semantics mismatch: fused_gate_up_per_tile=True for non-g1u1 kernel {co_name}"
+            )
+    total_n = moe_inter_local if fused_gate_up_per_tile else (2 * moe_inter_local)
+    n_tiles_s1 = max(1, int(math.ceil(total_n / float(tile_n))))
+    return active_exp * m_tiles * n_tiles_s1, n_tiles_s1
+
+
+def _infer_co_precision(filename: str) -> str:
+    bn = os.path.basename(filename).lower()
+    if any(k in bn for k in ("f4", "fp4", "mxfp4")):
+        return "fp4"
+    if any(k in bn for k in ("f6", "fp6")):
+        return "fp6"
+    if any(k in bn for k in ("fp8", "f8_", "a8w8", "i8fp8")):
+        return "fp8"
+    if any(k in bn for k in ("i8", "int8", "int4")):
+        return "int8"
+    return "bf16"
+
+
+def apply_manifest_to_gpu(gpu, manifest_path, roles=None, allow_mismatch=False, verbose=True):
+    with open(manifest_path, "r", encoding="utf-8") as mf:
+        mdata = json.load(mf)
+    arch = gpu["gfx_arch"]
+    best = mdata.get("best_by_arch", {}).get(arch, {})
+    target_roles = roles or (
+        "gemm_fp8",
+        "gemm_fp8_skinny",
+        "mla_decode",
+        "mla_decode_mtp",
+        "fmha_prefill",
+        "fmoe_fp8",
+        "topk",
+        "paged_attn",
+    )
+    diffs = []
+    for role in target_roles:
+        if role not in best:
+            continue
+        cand = best[role]
+        cand_path = cand["path"]
+        cand_fn = cand.get("filename", os.path.basename(cand_path))
+        cand_prec = cand.get("precision") or _infer_co_precision(cand_fn)
+        prev_path = gpu.get(role, "")
+        prev_fn = os.path.basename(prev_path) if prev_path else "(none)"
+        prev_prec = _infer_co_precision(prev_fn) if prev_path else None
+
+        errs = []
+        if not cand.get("role_match", True):
+            errs.append("manifest role_match=False")
+        if prev_path and prev_prec and cand_prec != prev_prec and role != "fmha_prefill":
+            errs.append(f"precision mismatch ({prev_prec} -> {cand_prec})")
+        if role == "mla_decode_mtp" and cand.get("q_seqlen") is not None and cand.get("q_seqlen") <= 1:
+            errs.append(f"q_seqlen={cand.get('q_seqlen')} is not MTP (>1)")
+        if role == "fmha_prefill" and cand.get("is_sparse"):
+            errs.append("sparse variant cannot silently replace dense fmha_prefill")
+        if role == "fmoe_fp8" and cand.get("is_stage1_only"):
+            errs.append("stage1-only kernel cannot silently replace fused fmoe_fp8")
+        if errs and not allow_mismatch:
+            raise ValueError(
+                f"Manifest override rejected for {arch}/{role} ({prev_fn} -> {cand_fn}): {'; '.join(errs)}"
+            )
+
+        gpu[role] = cand_path
+        if role == "gemm_fp8" and cand.get("tile_bm") and cand.get("tile_bn"):
+            gpu["gemm_tile"] = (cand["tile_bm"], cand["tile_bn"], cand.get("tile_bk", 128))
+        elif role == "mla_decode" and cand.get("mla_qh"):
+            gpu["mla_qh"] = cand["mla_qh"]
+        elif role == "fmoe_fp8" and cand.get("tile_bm") and cand.get("tile_bn"):
+            gpu["fmoe_tile"] = (cand["tile_bm"], cand["tile_bn"], cand.get("tile_bk", 128))
+        elif role == "paged_attn":
+            gpu["paged_attn_precision"] = cand_prec
+
+        if prev_fn != cand_fn:
+            diffs.append(f"  {role:<16}: {prev_fn} ({prev_prec or '-'}) -> {cand_fn} ({cand_prec})")
+    if verbose and diffs:
+        print(f"[Manifest Override] {manifest_path} ({arch}):")
+        for d in diffs:
+            print(d)
+    return diffs

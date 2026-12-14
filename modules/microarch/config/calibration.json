@@ -1,0 +1,64 @@
+{
+  "description": "HeteroSim-GPU hardware-mechanism-level empirical calibration coefficients (no per-kernel curve fitting; separated from AMD CDNA 3/4 architectural specs in hsim_arch.h; can be disabled via --no-cal).",
+  "enabled": 1,
+  "microarch": {
+    "noc_lat_cal": 25,
+    "l2_lat_cal": 45,
+    "fabric_lat_cal": 60,
+    "hbm_ctrl_cal": 250,
+    "coh_probe_lat_cal": 175,
+    "dir_inval_pen": 35,
+    "sc1_atomic_mult": 4,
+    "launch_cyc_cal": 5250,
+    "xgmi_ack_piggy_bytes": 6,
+    "xgmi_bidi_win_cyc": 8192,
+    "xgmi_cred_turn_extra": 64,
+    "hbm_frfcfs_win": 32,
+    "hbm_wr_hi_wm": 48,
+    "hbm_wr_lo_wm": 16,
+    "mfma_nonacc_extra": 2,
+    "mfma_mem_extra": 7
+  },
+  "power_dvfs": {
+    "dvfs_enabled": 1,
+    "w_fp16": 1.18,
+    "w_bf16": 1.0,
+    "w_fp8": 0.88,
+    "w_fp4": 0.8,
+    "p_cu": 160.0,
+    "p_mfma": 1750.0,
+    "p_valu": 260.0,
+    "p_hbm": 120.0,
+    "p_static_c3": 140.0,
+    "p_static_c4": 180.0,
+    "u_cu_floor": 0.15,
+    "u_cu_ipc_ref": 0.25,
+    "ref_cus": 304.0,
+    "ref_freq_ghz": 2.1,
+    "dvfs_exp": 0.5
+  },
+  "e2e": {
+    "skew_decode": 1.25,
+    "skew_prefill": 1.15,
+    "host_hip_graph_us": 0.35,
+    "host_eager_us": 6.0,
+    "kernels_per_layer": 14,
+    "kernels_fixed": 4,
+    "draft_kernels": 18
+  },
+  "extractor": {
+    "early_exit_prob": 0.05,
+    "default_branch_prob": 0.25,
+    "loop_score_mfma_w": 10.0,
+    "loop_score_vmem_w": 2.0,
+    "loop_score_density_base": 0.25,
+    "loop_score_nest_pen": 3.0
+  },
+  "provenance": {
+    "policy": "All parameters are workload-agnostic hardware-mechanism coefficients. Disable via --no-cal for pure architectural specs.",
+    "microarch": "Calibrated against Chips&Cheese MI300X pointer-chase latency, ROCm microbenchmarks, and CDNA3/4 whitepaper UMC/xGMI3/MFMA specs.",
+    "power_dvfs": "Equivalent full-load CMOS dynamic power coefficients anchored to MI300X 750W / MI355X 1400W TDP envelopes and mantissa switching ratios.",
+    "e2e": "Consumed by Python E2E/serving scripts only (not C++ core): MoE routing skew and HIP Graph vs eager host launch overhead.",
+    "extractor": "Consumed by aiter_isa_extractor.py only: static CFG branch probability and loop-scoring heuristics."
+  }
+}

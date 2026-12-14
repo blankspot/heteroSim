@@ -1,0 +1,34 @@
+{
+  "profile_id": "vllm_mi355x_dsr1_fp8_v0101",
+  "provenance": {
+    "source_title": "Scaling AI Inference Performance with vLLM on AMD Instinct MI355X GPUs (ROCm Blogs, Dec 8, 2025)",
+    "source_url": "https://rocm.blogs.amd.com/artificial-intelligence/scaling-ai-inference/README.html",
+    "docker_image": "rocm/7.x-preview:rocm7.2_preview_ubuntu_22.04_vlm_0.10.1_instinct_20251029",
+    "framework": "vLLM 0.10.1 (ROCm 7.2 preview)",
+    "rocm_version": "Host ROCm 7.0.1 / PyTorch 2.9.0",
+    "hardware": "8x AMD Instinct MI355X",
+    "model": "deepseek-ai/DeepSeek-R1 (FP8)",
+    "workload": "ISL/OSL: 1024/1024, 1024/8192, 8192/1024; Concurrencies 4, 8, 16, 32, 64, 128",
+    "launch_command": "VLLM_ROCM_USE_AITER=1 VLLM_USE_AITER_TRITON_ROPE=1 VLLM_ROCM_USE_AITER_RMSNORM=1 VLLM_USE_AITER_TRITON_LINEAR=1 VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 vllm serve deepseek-ai/DeepSeek-R1 --port 8000 --swap-space 16 --tensor-parallel-size 8 --max-num-batched-tokens 131072 --max-seq-len-to-capture 10240 --max-model-len 32768 --async-scheduling --kv-cache-dtype auto --quantization fp8 --block-size 1 --gpu-memory-utilization 0.95 --no-enable-prefix-caching --max-num-seqs 4096 --enable-chunked-prefill"
+  },
+  "framework": "vllm",
+  "display_name": "vLLM 0.10.1 MI355X DeepSeek-R1 FP8 (TP=8 + QuickReduce INT4)",
+  "scheduler_policy": "unified_chunked",
+  "enable_mixed_chunk": true,
+  "chunked_prefill_size": 131072,
+  "max_prefill_tokens": 131072,
+  "max_running_requests": 4096,
+  "overlap_scheduler": true,
+  "hip_graph_mode": "piecewise",
+  "prefix_cache_enabled": false,
+  "kv_block_size": 1,
+  "kv_cache_dtype": "auto",
+  "gpu_mem_utilization": 0.95,
+  "use_aiter": true,
+  "fused_allreduce_rmsnorm": true,
+  "quick_reduce_quant": "int4",
+  "quick_reduce_threshold_bytes": 1048576,
+  "measured_reference": {
+    "relative_vs_b200_max_throughput_ratio": 1.4
+  }
+}

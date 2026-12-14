@@ -1,0 +1,1376 @@
+// main.cpp — HeteroSim-GPU CLI driver, synthetic workload generators, and microbenchmark suite.
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include "hsim_arch.h"
+#include "hsim_core.h"
+#include "hsim_trace.h"
+
+using namespace hsim;
+
+static Inst mk(Op op, int dst = -1, int s0 = -1, int s1 = -1, uint64_t addr = 0,
+               uint16_t nl = 1, uint32_t aux = 0) {
+  assert(dst == -1 || (dst >= 0 && dst < 640));
+  assert(s0 == -1 || (s0 >= 0 && s0 < 640));
+  assert(s1 == -1 || (s1 >= 0 && s1 < 640));
+  Inst i; i.op = op; i.dst = (int16_t)dst; i.src0 = (int16_t)s0; i.src1 = (int16_t)s1;
+  i.addr = addr; i.nlines = nl; i.aux = aux; return i;
+}
+
+// ------------------------------------------------------------------ v0.5 baseline
+static std::vector<std::vector<Inst>> gen_attention_like(const Config& c, int kv_blocks,
+                                                         int ctas_per_head, int remote_every, int mfma) {
+  const int lines_per_wave = 4;
+  std::vector<std::vector<Inst>> out(c.n_waves());
+  for (int cu = 0; cu < c.n_cu(); ++cu) {
+    const uint32_t g = gpu_of_cu(c, cu);
+    const uint32_t cu_in_gpu = (uint32_t)cu % (uint32_t)c.cus_per_gpu();
+    const uint64_t head = cu_in_gpu / (uint32_t)ctas_per_head;
+    for (int w = 0; w < c.waves_per_cu; ++w) {
+      auto& t = out[cu * c.waves_per_cu + w];
+      auto owner = [&](int j) -> uint64_t {
+        bool rem = remote_every > 0 && (j % remote_every) == remote_every - 1;
+        return (uint64_t)((g + (rem ? 1 : 0)) % (uint32_t)c.num_gpu);
+      };
+      auto gbase = [&](uint64_t gpu) { return gpu << c.gpu_shift; };
+      auto blk = [&](uint64_t region, int j) {
+        return gbase(owner(j)) + region + head * (1ull << 24) +
+               ((uint64_t)j * c.waves_per_cu + w) * lines_per_wave * c.line_bytes;
+      };
+      const uint64_t Kr = 0x10000000ull, Vr = 0x20000000ull;
+      const uint64_t wid = (uint64_t)cu_in_gpu * c.waves_per_cu + w;
+      const uint64_t Qa = gbase(g) + 0x30000000ull + wid * c.line_bytes;
+      const uint64_t Oa = gbase(g) + 0x40000000ull + wid * c.line_bytes;
+      t.push_back(mk(OP_LD, 0, -1, -1, Qa));
+      t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, blk(Kr, 0), lines_per_wave));
+      t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, blk(Vr, 0), lines_per_wave));
+      for (int j = 0; j < kv_blocks; ++j) {
+        const bool more = j + 1 < kv_blocks;
+        if (more) {
+          t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, blk(Kr, j + 1), lines_per_wave));
+          t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, blk(Vr, j + 1), lines_per_wave));
+        }
+        t.push_back(mk(OP_CP_WAIT, -1, -1, -1, 0, 1, more ? 2 : 0));
+        t.push_back(mk(OP_LDS, 1, -1, -1, 0, 1, 1));
+        t.push_back(mk(OP_LDS, 2, -1, -1, 0, 1, 32));
+        if (c.isa) t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(WAIT_NONE, 0)));
+        for (int k = 0; k < 4; ++k) t.push_back(mk(OP_MMA, 4 + k, 0, 1, 0, 1, (uint32_t)mfma));
+        t.push_back(mk(OP_ALU, 8, 4, 5));
+        for (int k = 0; k < 5; ++k) t.push_back(mk(OP_ALU, 9 + k, 8 + k, 6));
+        for (int k = 0; k < 4; ++k) t.push_back(mk(OP_MMA, 16 + k, 13, 2, 0, 1, (uint32_t)mfma));
+      }
+      t.push_back(mk(OP_ST, -1, 19, -1, Oa));
+      t.push_back(mk(OP_EXIT));
+    }
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ AITER Workloads
+static std::vector<Workgroup> gen_aiter_fmha(const Config& c, int kv_blocks,
+                                             int num_ctas, int remote_every, int mfma) {
+  const int wg_waves = std::min(4, c.waves_per_cu);
+  const int ctas_per_gpu = num_ctas > 0 ? num_ctas : (c.cus_per_gpu() * 3);
+  const int gqa_group = 4;
+  std::vector<Workgroup> grid;
+  grid.reserve((size_t)c.sim_gpus() * ctas_per_gpu);
+
+  for (int g = 0; g < c.sim_gpus(); ++g) {
+    for (int cta = 0; cta < ctas_per_gpu; ++cta) {
+      Workgroup wg;
+      wg.target_gpu = g;
+      wg.waves.resize(wg_waves);
+      const uint64_t kv_head = (uint64_t)(cta / gqa_group);
+      auto owner = [&](int j) -> uint64_t {
+        bool rem = remote_every > 0 && c.num_gpu > 1 && (j % remote_every) == remote_every - 1;
+        return (uint64_t)((g + (rem ? 1 : 0)) % c.num_gpu);
+      };
+      auto gbase = [&](uint64_t gpu) { return gpu << c.gpu_shift; };
+
+      for (int w = 0; w < wg_waves; ++w) {
+        auto& t = wg.waves[w];
+        const uint64_t Kr = 0x10000000ull, Vr = 0x20000000ull;
+        const uint64_t Qa = gbase(g) + 0x30000000ull + ((uint64_t)cta * wg_waves + w) * 4 * c.line_bytes;
+        const uint64_t Oa = gbase(g) + 0x40000000ull + ((uint64_t)cta * wg_waves + w) * 4 * c.line_bytes;
+        auto blk = [&](uint64_t region, int j) {
+          return gbase(owner(j)) + region + kv_head * (1ull << 24) +
+                 ((uint64_t)j * wg_waves + w) * 4 * c.line_bytes;
+        };
+        t.push_back(mk(OP_SMEM, 30, -1, -1));
+        t.push_back(mk(OP_SALU, 31, 30, -1));
+        t.push_back(mk(OP_LD, 0, 31, -1, Qa, 4));
+        t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, blk(Kr, 0), 4));
+        t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, blk(Vr, 0), 4));
+        t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, 0)));
+        t.push_back(mk(OP_BARRIER));
+
+        for (int j = 0; j < kv_blocks; ++j) {
+          const bool more = j + 1 < kv_blocks;
+          t.push_back(mk(OP_SALU, 32, 31, -1));
+          if (more) {
+            t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, blk(Kr, j + 1), 4));
+            t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, blk(Vr, j + 1), 4));
+          }
+          t.push_back(mk(OP_LDS, 1, -1, -1, 0, 1, lds_aux(4, LDS_R128)));
+          t.push_back(mk(OP_LDS, 2, -1, -1, 0, 1, lds_aux(4, LDS_R128)));
+          t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(WAIT_NONE, 0)));
+          for (int k = 0; k < 4; ++k) t.push_back(mk(OP_MMA, 4 + k, 0, 1, 0, 1, (uint32_t)mfma));
+          t.push_back(mk(OP_ALU, 8, 4, 5));
+          t.push_back(mk(OP_ALU, 9, 6, 7));
+          t.push_back(mk(OP_ALU, 10, 8, 9));
+          for (int k = 0; k < 4; ++k) t.push_back(mk(OP_SFU, 11 + k, 10, 4 + k));
+          t.push_back(mk(OP_ALU, 15, 11, 12));
+          t.push_back(mk(OP_ALU, 16, 13, 14));
+          t.push_back(mk(OP_SFU, 17, 15, 16));
+          for (int k = 0; k < 4; ++k) t.push_back(mk(OP_MMA, 20 + k, 17, 2, 0, 1, (uint32_t)mfma));
+          if (more) {
+            t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+            t.push_back(mk(OP_BARRIER));
+          }
+        }
+        t.push_back(mk(OP_ST, -1, 23, -1, Oa, 4));
+        t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        t.push_back(mk(OP_EXIT));
+      }
+      grid.push_back(std::move(wg));
+    }
+  }
+  return grid;
+}
+
+static std::vector<Workgroup> gen_aiter_mla(const Config& c, int kv_blocks, int num_ctas, int mfma) {
+  const int wg_waves = std::min(4, c.waves_per_cu);
+  const int ctas_per_gpu = num_ctas > 0 ? num_ctas : (c.cus_per_gpu() * 2);
+  std::vector<Workgroup> grid;
+  grid.reserve((size_t)c.sim_gpus() * ctas_per_gpu);
+
+  for (int g = 0; g < c.sim_gpus(); ++g) {
+    const uint64_t gb = (uint64_t)g << c.gpu_shift;
+    for (int cta = 0; cta < ctas_per_gpu; ++cta) {
+      Workgroup wg;
+      wg.target_gpu = g;
+      wg.waves.resize(wg_waves);
+      for (int w = 0; w < wg_waves; ++w) {
+        auto& t = wg.waves[w];
+        t.push_back(mk(OP_SMEM, 0, -1, -1));
+        t.push_back(mk(OP_LD, 1, 0, -1, gb + 0x01000000ull + (uint64_t)w * 4 * c.line_bytes, 4));
+        for (int j = 0; j < kv_blocks; ++j) {
+          uint64_t kv_addr = gb + 0x20000000ull +
+                             (((uint64_t)cta * kv_blocks + j) * wg_waves + w) * 8 * c.line_bytes;
+          t.push_back(mk(OP_SALU, 2, 0, -1));
+          t.push_back(mk(OP_LD, 4, 2, -1, kv_addr, 4));
+          t.push_back(mk(OP_LD, 5, 2, -1, kv_addr + 4 * c.line_bytes, 4));
+          t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+          t.push_back(mk(OP_MMA, 6, 1, 4, 0, 1, (uint32_t)mfma));
+          t.push_back(mk(OP_MMA, 7, 1, 5, 0, 1, (uint32_t)mfma));
+          t.push_back(mk(OP_SFU, 8, 6, 7));
+          t.push_back(mk(OP_ALU, 9, 8, 6));
+        }
+        t.push_back(mk(OP_ST, -1, 9, -1, gb + 0x50000000ull + ((uint64_t)cta * wg_waves + w) * 2 * c.line_bytes, 2));
+        t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        t.push_back(mk(OP_EXIT));
+      }
+      grid.push_back(std::move(wg));
+    }
+  }
+  return grid;
+}
+
+static std::vector<Workgroup> gen_aiter_gemm(const Config& c, int k_tiles, int num_ctas, int mfma) {
+  const int wg_waves = std::min(4, c.waves_per_cu);
+  const int ctas_per_gpu = num_ctas > 0 ? num_ctas : (c.cus_per_gpu() * 2);
+  std::vector<Workgroup> grid;
+  grid.reserve((size_t)c.sim_gpus() * ctas_per_gpu);
+
+  for (int g = 0; g < c.sim_gpus(); ++g) {
+    const uint64_t gb = (uint64_t)g << c.gpu_shift;
+    const uint64_t next_gb = (uint64_t)((g + 1) % c.num_gpu) << c.gpu_shift;
+    for (int cta = 0; cta < ctas_per_gpu; ++cta) {
+      Workgroup wg;
+      wg.target_gpu = g;
+      wg.waves.resize(wg_waves);
+      const uint64_t tile_m = (uint64_t)(cta / 16);
+      const uint64_t tile_n = (uint64_t)(cta % 16);
+      for (int w = 0; w < wg_waves; ++w) {
+        auto& t = wg.waves[w];
+        auto a_addr = [&](int k) { return gb + 0x10000000ull + (tile_m * 64 + k) * wg_waves * 2 * c.line_bytes + w * 2 * c.line_bytes; };
+        auto b_addr = [&](int k) { return gb + 0x20000000ull + (tile_n * 64 + k) * wg_waves * 2 * c.line_bytes + w * 2 * c.line_bytes; };
+        t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, a_addr(0), 2));
+        t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, b_addr(0), 2));
+        t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        t.push_back(mk(OP_BARRIER));
+        for (int k = 0; k < k_tiles; ++k) {
+          const bool more = k + 1 < k_tiles;
+          if (more) {
+            t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, a_addr(k + 1), 2));
+            t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, b_addr(k + 1), 2));
+          }
+          t.push_back(mk(OP_LDS, 1, -1, -1, 0, 1, lds_aux(4, LDS_R128)));
+          t.push_back(mk(OP_LDS, 2, -1, -1, 0, 1, lds_aux(4, LDS_R128)));
+          t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(WAIT_NONE, 0)));
+          for (int m = 0; m < 8; ++m)
+            t.push_back(mk(OP_MMA, 10 + (m & 3), 1, 2, 0, 1, (uint32_t)mfma));
+          if (more) {
+            t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+            t.push_back(mk(OP_BARRIER));
+          }
+        }
+        uint64_t off = ((uint64_t)cta * wg_waves + w) * 4 * c.line_bytes;
+        t.push_back(mk(OP_ST, -1, 10, -1, gb + 0x40000000ull + off, 4));
+        if (c.num_gpu > 1) t.push_back(mk(OP_ST, -1, 11, -1, next_gb + 0x48000000ull + off, 4));
+        t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        t.push_back(mk(OP_EXIT));
+      }
+      grid.push_back(std::move(wg));
+    }
+  }
+  return grid;
+}
+
+static std::vector<Workgroup> gen_aiter_moe(const Config& c, int k_tiles, int mfma) {
+  const int wg_waves = std::min(4, c.waves_per_cu);
+  std::vector<Workgroup> grid;
+  for (int g = 0; g < c.sim_gpus(); ++g) {
+    const int base_ctas = c.cus_per_gpu();
+    const int ctas_here = (g == 0) ? (base_ctas * 5 / 2) : (g == 1 ? (base_ctas * 3 / 2) : base_ctas);
+    const uint64_t gb = (uint64_t)g << c.gpu_shift;
+    for (int cta = 0; cta < ctas_here; ++cta) {
+      Workgroup wg;
+      wg.target_gpu = g;
+      wg.waves.resize(wg_waves);
+      const uint64_t src_gpu = (uint64_t)((g + (cta % c.num_gpu)) % c.num_gpu);
+      const uint64_t src_gb = src_gpu << c.gpu_shift;
+      for (int w = 0; w < wg_waves; ++w) {
+        auto& t = wg.waves[w];
+        t.push_back(mk(OP_LD, 1, -1, -1, src_gb + 0x10000000ull + ((uint64_t)cta * wg_waves + w) * 4 * c.line_bytes, 4));
+        for (int k = 0; k < k_tiles; ++k) {
+          uint64_t w_addr = gb + 0x20000000ull + (((uint64_t)k * wg_waves + w) * 4) * c.line_bytes;
+          t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, w_addr, 4));
+          t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+          t.push_back(mk(OP_BARRIER));
+          t.push_back(mk(OP_LDS, 2, -1, -1, 0, 1, lds_aux(4, LDS_R128)));
+          t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(WAIT_NONE, 0)));
+          for (int m = 0; m < 4; ++m) t.push_back(mk(OP_MMA, 6 + m, 1, 2, 0, 1, (uint32_t)mfma));
+        }
+        t.push_back(mk(OP_SFU, 10, 6, -1));
+        t.push_back(mk(OP_ALU, 11, 10, 7));
+        t.push_back(mk(OP_ST, -1, 11, -1, gb + 0x40000000ull + ((uint64_t)cta * wg_waves + w) * 2 * c.line_bytes, 2));
+        t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        t.push_back(mk(OP_EXIT));
+      }
+      grid.push_back(std::move(wg));
+    }
+  }
+  return grid;
+}
+
+// Realistic AITER Fused MoE LLM Inference Workload (DeepSeek-V3 / Qwen3-MoE FP8):
+//   - Models Zipfian Top-K expert routing skew (hot experts get 4x-8x more token tiles)
+//   - Phase 1: Uncoalesced strided token gather (stride = 56 lines = 7168 B hidden dim)
+//   - Phase 2: Stage-1 Gate+Up Grouped GEMM (buffer_load_to_lds with optional NT=1 + LDS_R128 + FP8 MFMA + SiLU)
+//   - Phase 3: Stage-2 Down Grouped GEMM + Weighted Combine (OP_ATOMIC scatter-add with SC1 device scope)
+//   - Supports XCD-aware expert swizzling (--xcd-swizzle 1) vs naive round-robin (--xcd-swizzle 0)
+struct MoeParams {
+  bool is_prefill = false;
+  int experts = 32;      // local experts per GPU (e.g., 256 / EP8 = 32)
+  int topk = 8;
+  int tokens = 16;       // decode default=16, prefill default=256
+  double skew = 0.8;     // Zipf exponent (0 = uniform, 0.8 = realistic hot-expert skew)
+  bool use_nt = true;    // CDNA3 __builtin_nontemporal_load on streaming expert weights
+  bool xcd_swizzle = true;
+};
+
+static std::vector<Workgroup> gen_aiter_moe_llm(const Config& c, const MoeParams& mp, int mfma) {
+  const int wg_waves = std::min(4, c.waves_per_cu);
+  const int n_exp = std::max(1, mp.experts);
+  const int tot_assign = std::max(n_exp, mp.tokens * mp.topk);
+
+  // Zipfian token distribution across local experts
+  std::vector<double> wts(n_exp, 0.0);
+  double wsum = 0.0;
+  for (int e = 0; e < n_exp; ++e) {
+    wts[e] = 1.0 / std::pow((double)(e + 1), mp.skew);
+    wsum += wts[e];
+  }
+  std::vector<int> exp_toks(n_exp, 0);
+  int assigned = 0;
+  for (int e = 0; e < n_exp; ++e) {
+    int cnt = (int)std::round((double)tot_assign * wts[e] / wsum);
+    if (cnt < 1 && mp.is_prefill) cnt = 1;
+    exp_toks[e] = cnt;
+    assigned += cnt;
+  }
+  exp_toks[0] += std::max(0, tot_assign - assigned);
+
+  // Tile parameters: decode is memory-bound (1-2 M tiles/expert, small MFMA/tile),
+  // prefill is compute-bound (many M tiles/expert, deeper K reuse)
+  const int tile_m = mp.is_prefill ? 32 : 8;
+  const int n_tiles = mp.is_prefill ? 4 : 4;  // N-dimension tiles per expert
+  const int k_steps = mp.is_prefill ? 12 : 8; // K-dimension steps (hidden 7168 / K-tile)
+  const uint32_t hidden_stride_lines = 56u;   // 7168 B / 128 B = 56 cache lines between token rows
+  const uint8_t w_flags = mp.use_nt ? MEM_NT : MEM_NONE;
+
+  std::vector<Workgroup> grid;
+  for (int g = 0; g < c.sim_gpus(); ++g) {
+    const uint64_t gb = (uint64_t)g << c.gpu_shift;
+    // Hot shared activation buffer (2 MB): benefits from NT=1 not thrashing L2!
+    const uint64_t act_base = gb + 0x01000000ull;
+    // Streaming expert weights: 16 MB per expert (32 experts = 512 MB > 256 MB MALL!)
+    const uint64_t w1_base  = gb + 0x20000000ull;
+    const uint64_t w2_base  = gb + 0x60000000ull;
+    // Output combine buffer (shared across top-k experts -> atomic scatter-add)
+    const uint64_t out_base = gb + 0x04000000ull;
+
+    for (int e = 0; e < n_exp; ++e) {
+      if (exp_toks[e] <= 0) continue;
+      const int m_tiles = (exp_toks[e] + tile_m - 1) / tile_m;
+      const int mfma_per_k = mp.is_prefill ? 6 : 2;  // higher arithmetic intensity in prefill
+
+      for (int mt = 0; mt < m_tiles; ++mt) {
+        for (int nt = 0; nt < n_tiles; ++nt) {
+          Workgroup wg;
+          wg.target_gpu = g;
+          // XCD swizzling: pin all tiles of expert e to the same XCD for 4 MB L2 weight reuse
+          wg.target_xcd = mp.xcd_swizzle ? (e % c.xcd_per_gpu) : -1;
+          wg.waves.resize(wg_waves);
+
+          for (int w = 0; w < wg_waves; ++w) {
+            auto& t = wg.waves[w];
+            // Load router metadata / scales from sL1
+            t.push_back(mk(OP_SMEM, 30, -1, -1));
+            t.push_back(mk(OP_SALU, 31, 30, -1));
+
+            // Phase 1: Uncoalesced strided token gather (stride=56 lines -> TLB + row-miss pressure)
+            const uint64_t tok_id = (uint64_t)((e * 7 + mt * tile_m + w) % std::max(1, mp.tokens));
+            const uint64_t tok_addr = act_base + tok_id * hidden_stride_lines * c.line_bytes;
+            t.push_back(mk(OP_LD, 0, 31, -1, tok_addr, 4, mem_aux(hidden_stride_lines, MEM_NONE)));
+
+            auto w1_addr = [&](int k) {
+              return w1_base + (uint64_t)e * (16ull << 20) +
+                     ((uint64_t)nt * k_steps + k) * wg_waves * 4 * c.line_bytes + w * 4 * c.line_bytes;
+            };
+            auto w2_addr = [&](int k) {
+              return w2_base + (uint64_t)e * (16ull << 20) +
+                     ((uint64_t)nt * k_steps + k) * wg_waves * 4 * c.line_bytes + w * 4 * c.line_bytes;
+            };
+
+            // Phase 2: Stage-1 Gate+Up Grouped GEMM (software pipelined buffer_load_to_lds)
+            t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, w1_addr(0), 4, mem_aux(1, w_flags)));
+            t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, 0)));
+            t.push_back(mk(OP_BARRIER));
+
+            for (int k = 0; k < k_steps; ++k) {
+              const bool more = k + 1 < k_steps;
+              if (more) t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, w1_addr(k + 1), 4, mem_aux(1, w_flags)));
+              // Reload hot activation slice (tests whether weights thrashed L2!)
+              t.push_back(mk(OP_LD, 1, -1, -1, tok_addr + (uint64_t)(k & 3) * 4 * c.line_bytes, 2));
+              t.push_back(mk(OP_LDS, 2, -1, -1, 0, 1, lds_aux(4, LDS_R128)));
+              t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(more ? 1 : 0, 0)));
+              for (int m = 0; m < mfma_per_k; ++m)
+                t.push_back(mk(OP_MMA, 8 + (m & 3), 1, 2, 0, 1, (uint32_t)mfma));
+              if (more) t.push_back(mk(OP_BARRIER));
+            }
+            // SiLU activation (SFU exp + VALU mul)
+            t.push_back(mk(OP_SFU, 12, 8, -1));
+            t.push_back(mk(OP_ALU, 13, 12, 9));
+
+            // Phase 3: Stage-2 Down Grouped GEMM (half K steps) + Weighted Combine Atomic Scatter-Add
+            const int k2 = std::max(2, k_steps / 2);
+            t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, w2_addr(0), 4, mem_aux(1, w_flags)));
+            t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+            t.push_back(mk(OP_BARRIER));
+            for (int k = 0; k < k2; ++k) {
+              const bool more = k + 1 < k2;
+              if (more) t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, w2_addr(k + 1), 4, mem_aux(1, w_flags)));
+              t.push_back(mk(OP_LDS, 3, -1, -1, 0, 1, lds_aux(4, LDS_R128)));
+              t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(more ? 1 : 0, 0)));
+              for (int m = 0; m < mfma_per_k; ++m)
+                t.push_back(mk(OP_MMA, 16 + (m & 3), 13, 3, 0, 1, (uint32_t)mfma));
+              if (more) t.push_back(mk(OP_BARRIER));
+            }
+            // Weighted combine: global_atomic_pk_add_bf16 back to shared output hidden states (SC1 device scope)
+            const uint64_t out_addr = out_base + tok_id * hidden_stride_lines * c.line_bytes +
+                                      (uint64_t)nt * 4 * c.line_bytes;
+            t.push_back(mk(OP_ATOMIC, -1, 16, -1, out_addr, 2, mem_aux(1, MEM_SC1)));
+            t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+            t.push_back(mk(OP_EXIT));
+          }
+          grid.push_back(std::move(wg));
+        }
+      }
+    }
+  }
+  return grid;
+}
+
+static Stats run_one(const Config& c, IMemBackend* be, SchedPolicy p,
+                     const std::vector<std::vector<Inst>>& tr, double* ms) {
+  Sim sim(c, be, p);
+  sim.load(tr);
+  auto t0 = std::chrono::steady_clock::now();
+  Stats s = sim.run();
+  *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return s;
+}
+
+static Stats run_grid(const Config& c, IMemBackend* be, SchedPolicy p,
+                      const std::vector<Workgroup>& grid, double* ms) {
+  Sim sim(c, be, p);
+  sim.load_grid(grid);
+  auto t0 = std::chrono::steady_clock::now();
+  Stats s = sim.run();
+  *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return s;
+}
+
+// ------------------------------------------------------------------ --bench chase
+static std::vector<std::vector<Inst>> gen_chase(const Config& c, uint64_t base, uint64_t lines,
+                                                int warm, int n, uint64_t stride_bytes = 0) {
+  std::vector<std::vector<Inst>> out(c.n_waves());
+  for (int w = 1; w < c.n_waves(); ++w) out[w].push_back(mk(OP_EXIT));
+  auto& t = out[0];
+  const uint64_t step = stride_bytes ? stride_bytes : (uint64_t)c.line_bytes;
+  std::vector<uint64_t> perm;
+  if (lines) {
+    perm.resize(lines);
+    for (uint64_t i = 0; i < lines; ++i) perm[i] = i;
+    for (uint64_t i = lines - 1; i > 0; --i) std::swap(perm[i], perm[mix64(i * 7919 + 13) % (i + 1)]);
+    for (int p = 0; p < warm; ++p)
+      for (uint64_t i = 0; i < lines; ++i) t.push_back(mk(OP_LD, 0, 0, -1, base + perm[i] * step));
+  }
+  const uint64_t span = (8ull << 30) / step;
+  for (int i = 0; i < n; ++i) {
+    uint64_t l = lines ? perm[(uint64_t)i % lines] : mix64((uint64_t)i + 777) % span;
+    t.push_back(mk(OP_LD, 0, 0, -1, base + l * step));
+  }
+  t.push_back(mk(OP_ALU, 1, 0));
+  t.push_back(mk(OP_EXIT));
+  return out;
+}
+
+static int bench_chase(Config c) {
+  c.cu_per_xcd = 1; c.waves_per_cu = 1; c.sym = true;
+  if (c.num_gpu < 2) c.num_gpu = 2;
+  const double ns = 1.0 / c.freq_ghz;
+  const uint64_t remote_base = 1ull << c.gpu_shift;
+  struct Row { const char* lvl; uint64_t base, lines; int warm; double ref_ns; };
+  const double sl1 = 218.0 / 9.09;
+  const Row rows[] = {
+    {"L1  (16 KB)", 0, (16u << 10) / 128, 1, sl1},
+    {"L2  (1 MB)", 0, (1u << 20) / 128, 1, 3.86 * sl1},
+    {"IC  (8 MB)", 0, (8u << 20) / 128, 1, 218.0},
+    {"HBM (8 GB rnd)", 0, 0, 0, 17.5 * sl1},
+    {"remote HBM", remote_base, 0, 0, 0},
+  };
+  const int n = 1000;
+  std::printf("pointer chase (model cycles @ %.1f GHz; tlb=%d, hbmfsm=%d, nps=%d; n=%d)\n",
+              c.freq_ghz, c.tlb_en, c.hbm_fsm, c.nps_mode, n);
+  std::printf("  %-15s %9s %9s %14s\n", "level", "cycles", "ns", "ref scalar ns");
+  for (const Row& r : rows) {
+    double ms;
+    auto be1 = make_cpu_backend(c);
+    Stats a = run_one(c, be1.get(), SchedPolicy::GTO, gen_chase(c, r.base, r.lines, r.warm, n), &ms);
+    auto be0 = make_cpu_backend(c);
+    Stats b = run_one(c, be0.get(), SchedPolicy::GTO, gen_chase(c, r.base, r.lines, r.warm, 0), &ms);
+    const double cyc = (double)(a.cycles - b.cycles) / n;
+    if (r.ref_ns > 0) std::printf("  %-15s %9.1f %9.1f %14.1f\n", r.lvl, cyc, cyc * ns, r.ref_ns);
+    else std::printf("  %-15s %9.1f %9.1f %14s\n", r.lvl, cyc, cyc * ns, "n/a");
+  }
+  return 0;
+}
+
+// ------------------------------------------------------------------ --bench tlb
+static int bench_tlb(Config c) {
+  c.cu_per_xcd = 1; c.waves_per_cu = 1; c.sym = true;
+  const double ns = 1.0 / c.freq_ghz;
+  const int sizes_mb[] = {16, 32, 48, 64, 96, 128, 192};
+  const int n = 4000;
+  std::printf("4KB-strided TLB pointer chase (tlb=%d, entries=%d, page=%dKB, miss=+%d clk, nps=%d @ %.1f GHz)\n",
+              c.tlb_en, c.tlb_sets * c.tlb_ways, 1 << (c.page_shift - 10), c.tlb_miss_lat, c.nps_mode, c.freq_ghz);
+  std::printf("  %-10s %10s %9s %9s %10s\n", "span(MB)", "pages", "cycles", "ns", "TLB hit%");
+  for (int mb : sizes_mb) {
+    const uint64_t pages = ((uint64_t)mb << 20) / 4096ull;
+    double ms;
+    auto be1 = make_cpu_backend(c);
+    Stats a = run_one(c, be1.get(), SchedPolicy::GTO, gen_chase(c, 0, pages, 1, n, 4096ull), &ms);
+    auto be0 = make_cpu_backend(c);
+    Stats b = run_one(c, be0.get(), SchedPolicy::GTO, gen_chase(c, 0, pages, 1, 0, 4096ull), &ms);
+    const double cyc = (double)(a.cycles - b.cycles) / n;
+    const uint64_t th = a.tlb_hit - b.tlb_hit, tm = a.tlb_miss - b.tlb_miss;
+    const double hr = (th + tm) ? (100.0 * (double)th / (double)(th + tm)) : 100.0;
+    std::printf("  %-10d %10llu %9.1f %9.1f %9.1f%%\n", mb, (unsigned long long)pages, cyc, cyc * ns, hr);
+  }
+  return 0;
+}
+
+// ------------------------------------------------------------------ --bench lds
+static int bench_lds(Config c) {
+  c.xcd_per_gpu = 1; c.cu_per_xcd = 1; c.waves_per_cu = 1; c.sym = true; c.launch_cyc = 0;
+  std::printf("CDNA3 LDS phase-group & MFMA latency microbenchmarks (@ %.1f GHz, mfmaco=%d)\n",
+              c.freq_ghz, c.mfma_coexec);
+  struct LdsCase { const char* name; uint32_t stride; LdsWidth w; };
+  const LdsCase lds_cases[] = {
+    {"ds_read_b32  stride=1 (conflict-free)", 1,  LDS_B32},
+    {"ds_read_b32  stride=2 (2-way)",         2,  LDS_B32},
+    {"ds_read_b64  stride=2 (conflict-free)", 2,  LDS_B64},
+    {"ds_read_b128 stride=4 (conflict-free)", 4,  LDS_R128},
+    {"ds_read_b128 stride=8 (2-way)",         8,  LDS_R128},
+    {"ds_read_b128 stride=32 (8-way worst)",  32, LDS_R128},
+  };
+  for (const auto& lc : lds_cases) {
+    uint32_t a[64];
+    for (int l = 0; l < 64; ++l) a[l] = (uint32_t)l * lc.stride * 4u;
+    int ideal = 0;
+    int cyc = lds_cycles_cdna3(a, 64, 32, lc.w, &ideal);
+    std::printf("  %-40s -> %2d clk (ideal %d, conflict +%d)\n", lc.name, cyc, ideal, cyc - ideal);
+  }
+  auto measure_chain = [&](Op consumer, int mfma_idx) {
+    std::vector<std::vector<Inst>> tr(1);
+    const int reps = 100;
+    for (int i = 0; i < reps; ++i) {
+      tr[0].push_back(mk(OP_MMA, 0, 0, -1, 0, 1, (uint32_t)mfma_idx));
+      if (consumer != OP_MMA) tr[0].push_back(mk(consumer, 0, 0, -1));
+    }
+    tr[0].push_back(mk(OP_EXIT));
+    double ms;
+    auto be = make_cpu_backend(c);
+    Stats s = run_one(c, be.get(), SchedPolicy::GTO, tr, &ms);
+    return (double)s.cycles / reps;
+  };
+  std::printf("  MFMA 16x16x16 -> MFMA (accum fwd)        -> %.1f clk/op (silicon ref: 16.9 clk)\n", measure_chain(OP_MMA, 3));
+  std::printf("  MFMA 32x32x8  -> MFMA (accum fwd)        -> %.1f clk/op (silicon ref: 32.4 clk)\n", measure_chain(OP_MMA, 2));
+  std::printf("  MFMA 16x16x16 -> VALU (XDL drain + ALU)  -> %.1f clk/pair\n", measure_chain(OP_ALU, 3));
+  return 0;
+}
+
+// ------------------------------------------------------------------ --bench io (v0.8)
+// Verifies CDNA3 IO microarchitecture:
+//   1. TCP 12-entry VMEM queue (clustered loads vs MFMA-interleaved)
+//   2. L2 R/W/Atomic bandwidth asymmetry (128 B/clk read vs 64 B/clk write vs atomic RMW)
+//   3. CDNA3 NT=1 streaming vs NT=0 LRU (protecting 2 MB hot activations from 8 MB streaming weights)
+//   4. MI300X NPS1 vs NPS4 on-package MALL & HBM latency
+static int bench_io(Config c) {
+  c.sym = true;
+  const double clk_hz = c.freq_ghz * 1e9;
+  const double ns = 1.0 / c.freq_ghz;
+  std::printf("=== CDNA3 IO Microarchitecture Suite (@ %.1f GHz) ===\n", c.freq_ghz);
+
+  // 1. TCP 12-entry VMEM queue: clustered loads at loop head vs spread across MFMAs (2-stage pipeline)
+  {
+    Config t = c;
+    t.xcd_per_gpu = 1; t.cu_per_xcd = 1; t.waves_per_cu = 4;
+    auto build = [&](bool spread) {
+      std::vector<std::vector<Inst>> tr(t.n_waves());
+      for (int w = 0; w < t.n_waves(); ++w) {
+        auto& v = tr[w];
+        for (int rep = 0; rep < 4; ++rep) {
+          if (!spread) {
+            // Cluster 6 loads per wave (24 loads on CU) at top -> hits 12-entry TCP VMEM queue!
+            for (int k = 0; k < 6; ++k)
+              v.push_back(mk(OP_LD, k, -1, -1, ((uint64_t)(rep * 24 + w * 6 + k)) * 128ull, 1));
+            for (int m = 0; m < 18; ++m) v.push_back(mk(OP_MMA, 10 + (m & 3), -1, -1, 0, 1, 5));
+          } else {
+            // Spread 1 load per 3 MFMAs (every 48 clk) -> stays below 12-entry TCP VMEM queue!
+            for (int k = 0; k < 6; ++k) {
+              v.push_back(mk(OP_LD, k, -1, -1, ((uint64_t)(rep * 24 + w * 6 + k)) * 128ull, 1));
+              for (int m = 0; m < 3; ++m) v.push_back(mk(OP_MMA, 10 + ((k * 3 + m) & 3), -1, -1, 0, 1, 5));
+            }
+          }
+        }
+        v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        v.push_back(mk(OP_EXIT));
+      }
+      return tr;
+    };
+    double ms;
+    auto be1 = make_cpu_backend(t); Stats s_clu = run_one(t, be1.get(), SchedPolicy::GTO, build(false), &ms);
+    auto be2 = make_cpu_backend(t); Stats s_spr = run_one(t, be2.get(), SchedPolicy::GTO, build(true), &ms);
+    std::printf("  [1] TCP %d-entry VMEM queue: clustered %llu clk (vmemq stalls %llu) vs spread %llu clk (vmemq stalls %llu)\n",
+                t.vmem_q_cap, (unsigned long long)s_clu.cycles, (unsigned long long)s_clu.stall_vmemq,
+                (unsigned long long)s_spr.cycles, (unsigned long long)s_spr.stall_vmemq);
+  }
+
+  // 2. L2 R/W/Atomic bandwidth asymmetry (1 XCD scaled x 8, barrier-synchronized warm vs measure)
+  {
+    Config t = c;
+    t.xcd_per_gpu = 1; t.cu_per_xcd = c.cu_per_xcd; t.waves_per_cu = 8;
+    const int nw = t.n_waves();
+    const int iters = 32;
+    const uint64_t wlines = 8192;  // 1 MB fits inside 4 MB L2
+    auto run_op = [&](Op op) {
+      std::vector<std::vector<Inst>> tr(nw), warm_only(nw);
+      for (int w = 0; w < nw; ++w) {
+        auto& v = tr[w];
+        auto& wv = warm_only[w];
+        for (int k = 0; k < 16; ++k) {
+          uint64_t li = ((((uint64_t)w * 16 + k) * 4ull) % wlines);
+          Inst ld = mk(OP_LD, 0, -1, -1, li * 128ull, 4, mem_aux(1, MEM_SC0));
+          v.push_back(ld); wv.push_back(ld);
+        }
+        v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        v.push_back(mk(OP_BARRIER));
+        wv.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        wv.push_back(mk(OP_BARRIER));
+        wv.push_back(mk(OP_EXIT));
+        for (int k = 0; k < iters; ++k) {
+          uint64_t li = ((((uint64_t)w * iters + k) * 4ull) % wlines);
+          if (op == OP_LD) v.push_back(mk(OP_CP_ASYNC, -1, -1, -1, li * 128ull, 4, mem_aux(1, MEM_SC0)));
+          else if (op == OP_ST) v.push_back(mk(OP_ST, -1, -1, -1, li * 128ull, 4, mem_aux(1, MEM_SC0)));
+          else v.push_back(mk(OP_ATOMIC, -1, -1, -1, li * 128ull, 4, mem_aux(1, MEM_SC0)));
+        }
+        v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        v.push_back(mk(OP_EXIT));
+      }
+      double ms;
+      auto b1 = make_cpu_backend(t); Stats a = run_one(t, b1.get(), SchedPolicy::GTO, tr, &ms);
+      auto b0 = make_cpu_backend(t); Stats b = run_one(t, b0.get(), SchedPolicy::GTO, warm_only, &ms);
+      uint64_t cyc = (a.cycles > b.cycles) ? (a.cycles - b.cycles) : a.cycles;
+      double bytes = (double)nw * iters * 4.0 * 128.0 * c.xcd_per_gpu;
+      return (bytes / 1e9) / ((double)cyc / clk_hz);
+    };
+    double bw_r = run_op(OP_LD);
+    double bw_w = run_op(OP_ST);
+    double bw_a = run_op(OP_ATOMIC);
+    std::printf("  [2] L2 8-XCD BW asymmetry: Read %.0f GB/s | Write %.0f GB/s | Atomic RMW %.0f GB/s\n",
+                bw_r, bw_w, bw_a);
+  }
+
+  // 3. CDNA3 NT=1 streaming vs NT=0 LRU cache-pollution test (MoE weight streaming vs hot activations)
+  {
+    Config t = c;
+    t.xcd_per_gpu = 1; t.cu_per_xcd = 1; t.waves_per_cu = 1;
+    auto run_nt = [&](bool use_nt) {
+      std::vector<std::vector<Inst>> tr(1);
+      auto& v = tr[0];
+      const uint32_t hot_lines = 4096;     // 512 KB hot activations (fits in 4 MB L2)
+      const uint32_t stream_lines = 49152; // 6 MB streaming MoE weights (> 4 MB L2!)
+      const uint8_t sf = use_nt ? MEM_NT : MEM_SC0;
+      // Warm hot activations in L2 (bypass L1 with SC0 to isolate L2)
+      for (uint32_t i = 0; i < hot_lines; i += 4)
+        v.push_back(mk(OP_LD, 0, -1, -1, (uint64_t)i * 128ull, 4, mem_aux(1, MEM_SC0)));
+      v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+      // Stream 6 MB of expert weights through L2
+      for (uint32_t i = 0; i < stream_lines; i += 4)
+        v.push_back(mk(OP_LD, 1, -1, -1, 0x10000000ull + (uint64_t)i * 128ull, 4, mem_aux(1, sf)));
+      v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+      // Re-read hot activations -> check L2 survival!
+      for (uint32_t i = 0; i < hot_lines; i += 4)
+        v.push_back(mk(OP_LD, 2, -1, -1, (uint64_t)i * 128ull, 4, mem_aux(1, MEM_SC0)));
+      v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+      v.push_back(mk(OP_EXIT));
+      double ms;
+      auto be = make_cpu_backend(t);
+      return run_one(t, be.get(), SchedPolicy::GTO, tr, &ms);
+    };
+    Stats s0 = run_nt(false);
+    Stats s1 = run_nt(true);
+    std::printf("  [3] CDNA3 NT streaming (512KB hot + 6MB weights): NT=0 L2_hit=%llu (%llu clk) vs NT=1 L2_hit=%llu (%llu clk)\n",
+                (unsigned long long)s0.l2_hit, (unsigned long long)s0.cycles,
+                (unsigned long long)s1.l2_hit, (unsigned long long)s1.cycles);
+  }
+
+  // 4. MI300X NPS1 vs NPS4 on-package MALL & HBM latency
+  {
+    auto chase_one = [&](int nps, uint64_t lines, int warm) {
+      Config t = c;
+      t.nps_mode = nps; t.cu_per_xcd = 1; t.waves_per_cu = 1;
+      double ms;
+      const int n = 800;
+      auto b1 = make_cpu_backend(t); Stats a = run_one(t, b1.get(), SchedPolicy::GTO, gen_chase(t, 0, lines, warm, n), &ms);
+      auto b0 = make_cpu_backend(t); Stats b = run_one(t, b0.get(), SchedPolicy::GTO, gen_chase(t, 0, lines, warm, 0), &ms);
+      return (double)(a.cycles - b.cycles) / n;
+    };
+    double mall_nps1 = chase_one(1, (8u << 20) / 128, 1);
+    double mall_nps4 = chase_one(4, (8u << 20) / 128, 1);
+    double hbm_nps1  = chase_one(1, 0, 0);
+    double hbm_nps4  = chase_one(4, 0, 0);
+    std::printf("  [4] MI300X NPS1 vs NPS4: MALL %.1f ns -> %.1f ns (%.2fx) | HBM %.1f ns -> %.1f ns (%.2fx)\n",
+                mall_nps1 * ns, mall_nps4 * ns, mall_nps1 / mall_nps4,
+                hbm_nps1 * ns, hbm_nps4 * ns, hbm_nps1 / hbm_nps4);
+  }
+  return 0;
+}
+
+// ------------------------------------------------------------------ --bench stream
+static int bench_stream(Config c) {
+  c.sym = true;
+  if (c.num_gpu < 2) c.num_gpu = 2;
+  const double clk_hz = c.freq_ghz * 1e9;
+  std::printf("streaming bandwidth calibration (@ %.1f GHz, %d XCD x %d CU x %d waves, hbmfsm=%d, tlb=%d, nps=%d)\n",
+              c.freq_ghz, c.xcd_per_gpu, c.cu_per_xcd, c.waves_per_cu, c.hbm_fsm, c.tlb_en, c.nps_mode);
+  std::printf("  %-18s %10s %10s %12s %14s\n", "level", "bytes(MB)", "cycles", "BW (GB/s)", "MI300X peak");
+
+  struct Case { const char* name; int xcds; int cus; uint64_t base; uint64_t working_lines; int iters; int warm; bool bypass_l1; const char* peak; };
+  const Case cases[] = {
+    {"vL1 (1 CU x 304)",   1, 1,             0, 64,            128, 1, false, "~40,800 GB/s"},
+    {"L2  (1 XCD x 8)",    1, c.cu_per_xcd,  0, 8192,           32, 1, true,  "~34,400 GB/s"},
+    {"IC  (full GPU)",     c.xcd_per_gpu, c.cu_per_xcd, 0, 524288, 48, 1, true, " 17,200 GB/s"},
+    {"HBM3 (full GPU)",    c.xcd_per_gpu, c.cu_per_xcd, 0, 0,       24, 0, true, "  5,300 GB/s"},
+    {"xGMI (1 link)",      1, c.cu_per_xcd,  1ull << c.gpu_shift, 0, 8, 0, true, "     64 GB/s"},
+  };
+
+  for (const Case& cs : cases) {
+    Config t = c;
+    t.xcd_per_gpu = cs.xcds;
+    t.cu_per_xcd = cs.cus;
+    const int nw = t.n_waves();
+    const int scale = (cs.xcds == 1 && cs.cus == 1) ? (c.xcd_per_gpu * c.cu_per_xcd)
+                    : (cs.xcds == 1 && std::strstr(cs.name, "L2")) ? c.xcd_per_gpu : 1;
+
+    auto emit_req = [&](std::vector<Inst>& v, int k, uint64_t addr) {
+      if (cs.bypass_l1) v.push_back(mk(OP_CP_ASYNC, -1, -1, -1, addr, 4, mem_aux(1, MEM_SC0)));
+      else v.push_back(mk(OP_LD, (k & 7), -1, -1, addr, 4));
+    };
+
+    auto build = [&](int iters) {
+      std::vector<std::vector<Inst>> tr(nw);
+      for (int w = 0; w < nw; ++w) {
+        auto& v = tr[w];
+        auto emit_pass = [&](int pass_id, bool cold) {
+          for (int k = 0; k < iters; ++k) {
+            uint64_t line_idx = cold
+                ? ((uint64_t)pass_id * nw * iters + (uint64_t)w * iters + k) * 4ull
+                : ((((uint64_t)w * iters + k) * 4ull) % cs.working_lines);
+            emit_req(v, k, cs.base + line_idx * (uint64_t)t.line_bytes);
+          }
+        };
+        if (cs.warm) {
+          emit_pass(0, false);
+          v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        }
+        emit_pass(1, cs.working_lines == 0);
+        v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        v.push_back(mk(OP_EXIT));
+      }
+      return tr;
+    };
+
+    double ms;
+    auto be1 = make_cpu_backend(t);
+    Stats a = run_one(t, be1.get(), SchedPolicy::GTO, build(cs.iters), &ms);
+    uint64_t meas_cyc = a.cycles;
+    if (cs.warm) {
+      auto be0 = make_cpu_backend(t);
+      std::vector<std::vector<Inst>> tr0(nw);
+      for (int w = 0; w < nw; ++w) {
+        auto& v = tr0[w];
+        for (int k = 0; k < cs.iters; ++k) {
+          uint64_t line_idx = ((((uint64_t)w * cs.iters + k) * 4ull) % cs.working_lines);
+          emit_req(v, k, cs.base + line_idx * (uint64_t)t.line_bytes);
+        }
+        v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        v.push_back(mk(OP_EXIT));
+      }
+      Stats b = run_one(t, be0.get(), SchedPolicy::GTO, tr0, &ms);
+      if (a.cycles > b.cycles) meas_cyc = a.cycles - b.cycles;
+    }
+    const double bytes = (double)nw * cs.iters * 4.0 * t.line_bytes * scale;
+    const double secs = (double)meas_cyc / clk_hz;
+    const double gbps = (bytes / 1e9) / secs;
+    std::printf("  %-18s %10.2f %10llu %12.1f %14s\n",
+                cs.name, bytes / (1024.0 * 1024.0), (unsigned long long)meas_cyc, gbps, cs.peak);
+  }
+  return 0;
+}
+
+// ------------------------------------------------------------------ --bench xgmi (v1.0)
+// Verifies 8-GPU MI300X xGMI3 Infinity Fabric from first principles:
+//   1. Unidirectional P2P latency (MALL hit & HBM) + sustained 1-pair BW (ref: ~48 GB/s uni)
+//   2. Full 8-GPU TransferBench All-to-All (56 simultaneous P2P pushes, ref: 46.55 GB/s/link, ~2607 GB/s agg)
+static int bench_xgmi(Config c) {
+  const double clk_hz = c.freq_ghz * 1e9;
+  const double ns = 1.0 / c.freq_ghz;
+  std::printf("=== MI300X 8-GPU xGMI3 Interconnect Suite (@ %.1f GHz, raw=%.1f GB/s, wire=%dB/%dB+%dB, credits=%d, iod_map=%d) ===\n",
+              c.freq_ghz, c.xgmi_raw_gbs, c.xgmi_data_wire_bytes, c.xgmi_ctrl_wire_bytes,
+              c.xgmi_ack_piggy_bytes, c.xgmi_credits, c.xgmi_iod_map);
+
+  // [1] 1-pair P2P round-trip latency (GPU 0 -> GPU 1 remote load)
+  {
+    Config t = c;
+    t.num_gpu = 2; t.sym = false; t.xcd_per_gpu = 1; t.cu_per_xcd = 1; t.waves_per_cu = 1;
+    t.launch_cyc = 0; t.tdp_watts = 0.0;
+    auto run_lat = [&](bool warm_mall) {
+      std::vector<Workgroup> grid;
+      Workgroup wg; wg.target_gpu = 0; wg.target_xcd = 0;
+      std::vector<Inst> v;
+      const uint64_t rbase = 1ull << t.gpu_shift;
+      const int n = 64;
+      if (warm_mall) {
+        for (int i = 0; i < n; ++i)
+          v.push_back(mk(OP_LD, 0, -1, -1, rbase + (uint64_t)i * 4096ull, 1, mem_aux(1, MEM_SC0)));
+        v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+      }
+      for (int i = 0; i < n; ++i) {
+        uint64_t a = rbase + (warm_mall ? (uint64_t)i * 4096ull : (0x10000000ull + (uint64_t)i * 4096ull));
+        v.push_back(mk(OP_LD, 1, 1, -1, a, 1, mem_aux(1, MEM_SC0)));
+        v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+      }
+      v.push_back(mk(OP_EXIT));
+      wg.waves.push_back(v);
+      grid.push_back(wg);
+      double ms;
+      auto be = make_cpu_backend(t);
+      Stats s = run_grid(t, be.get(), SchedPolicy::GTO, grid, &ms);
+      // subtract warmup pass if warm_mall
+      if (warm_mall) {
+        std::vector<Workgroup> g0;
+        Workgroup w0; w0.target_gpu = 0; w0.target_xcd = 0;
+        std::vector<Inst> v0;
+        for (int i = 0; i < n; ++i)
+          v0.push_back(mk(OP_LD, 0, -1, -1, rbase + (uint64_t)i * 4096ull, 1, mem_aux(1, MEM_SC0)));
+        v0.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        v0.push_back(mk(OP_EXIT));
+        w0.waves.push_back(v0); g0.push_back(w0);
+        auto b0 = make_cpu_backend(t);
+        Stats s0 = run_grid(t, b0.get(), SchedPolicy::GTO, g0, &ms);
+        return (double)(s.cycles - s0.cycles) / n;
+      }
+      return (double)s.cycles / n;
+    };
+    double c_mall = run_lat(true);
+    double c_hbm  = run_lat(false);
+    std::printf("  [1] xGMI P2P RTT Latency: Remote MALL %.1f clk (%.0f ns) | Remote HBM %.1f clk (%.0f ns)\n",
+                c_mall, c_mall * ns, c_hbm, c_hbm * ns);
+  }
+
+  // [2] Unidirectional 1-pair P2P Push BW (GPU 0 -> GPU 1, 8 CUs x 4 waves, 2 MB push)
+  {
+    Config t = c;
+    t.num_gpu = 2; t.sym = false; t.xcd_per_gpu = 2; t.cu_per_xcd = 4; t.waves_per_cu = 4;
+    t.launch_cyc = 0; t.tdp_watts = 0.0;
+    const int n_wg = 8, w_per_wg = 4, iters = 128; // 8 * 4 * 128 * 4 * 128B = 2.097 MB
+    std::vector<Workgroup> grid;
+    const uint64_t rbase = 1ull << t.gpu_shift;
+    for (int g = 0; g < n_wg; ++g) {
+      Workgroup wg; wg.target_gpu = 0; wg.target_xcd = g % t.xcd_per_gpu;
+      for (int w = 0; w < w_per_wg; ++w) {
+        std::vector<Inst> v;
+        for (int k = 0; k < iters; ++k) {
+          uint64_t off = ((uint64_t)((g * w_per_wg + w) * iters + k)) * 4ull * 128ull;
+          v.push_back(mk(OP_ST, -1, -1, -1, rbase + off, 4, mem_aux(1, MEM_SC0)));
+          if ((k & 7) == 7) v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(4, WAIT_NONE)));
+        }
+        v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+        v.push_back(mk(OP_EXIT));
+        wg.waves.push_back(std::move(v));
+      }
+      grid.push_back(std::move(wg));
+    }
+    double ms;
+    auto be = make_cpu_backend(t);
+    Stats s = run_grid(t, be.get(), SchedPolicy::GTO, grid, &ms);
+    double bytes = (double)n_wg * w_per_wg * iters * 4.0 * 128.0;
+    double gbs = (bytes / 1e9) / ((double)s.cycles / clk_hz);
+    std::printf("  [2] Unidirectional 1-Pair P2P Push (2 MB): %.2f GB/s (%llu clk, ref: ~48.0 GB/s)\n",
+                gbs, (unsigned long long)s.cycles);
+  }
+
+  // [3] Full 8-GPU TransferBench All-to-All (56 simultaneous P2P pushes across all 8 GPUs)
+  {
+    Config t = c;
+    t.num_gpu = 8; t.sym = false; t.xcd_per_gpu = 8; t.cu_per_xcd = 8; t.waves_per_cu = 4;
+    t.launch_cyc = 0; t.tdp_watts = 0.0;
+    // Match TransferBench `a2a 64M 8`: 8 CUs (8 WGs x 4 waves) per peer transfer = 56 CUs/GPU
+    const int wgs_per_peer = 8, w_per_wg = 4, iters = 64; // 1.0 MB/link x 56 links = 56.0 MB total
+    std::vector<Workgroup> grid;
+    for (int src = 0; src < 8; ++src) {
+      int pcnt = 0;
+      for (int dst = 0; dst < 8; ++dst) {
+        if (dst == src) continue;
+        const uint64_t rbase = ((uint64_t)dst << t.gpu_shift) + ((uint64_t)src << 24);
+        for (int u = 0; u < wgs_per_peer; ++u) {
+          Workgroup wg;
+          wg.target_gpu = src;
+          wg.target_xcd = u % t.xcd_per_gpu;
+          for (int w = 0; w < w_per_wg; ++w) {
+            std::vector<Inst> v;
+            for (int k = 0; k < iters; ++k) {
+              uint64_t off = ((uint64_t)((u * w_per_wg + w) * iters + k)) * 4ull * 128ull;
+              v.push_back(mk(OP_ST, -1, -1, -1, rbase + off, 4, mem_aux(1, MEM_SC0)));
+              if ((k & 7) == 7) v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(4, WAIT_NONE)));
+            }
+            v.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(0, WAIT_NONE)));
+            v.push_back(mk(OP_EXIT));
+            wg.waves.push_back(std::move(v));
+          }
+          grid.push_back(std::move(wg));
+        }
+        ++pcnt;
+      }
+    }
+    double ms;
+    auto be = make_cpu_backend(t);
+    Stats s = run_grid(t, be.get(), SchedPolicy::GTO, grid, &ms);
+    const double link_bytes = (double)wgs_per_peer * w_per_wg * iters * 4.0 * 128.0;
+    const double total_bytes = link_bytes * 56.0;
+    const double sec = (double)s.cycles / clk_hz;
+    const double agg_gbs = (total_bytes / 1e9) / sec;
+    const double gpu_gbs = agg_gbs / 8.0;
+    const double avg_link_gbs = agg_gbs / 56.0;
+    std::printf("  [3] 8-GPU TransferBench All-to-All (56 links, %.1f MB): avg %.2f GB/s/link | %.1f GB/s/GPU | %.1f GB/s agg (host %.1f ms)\n",
+                total_bytes / (1024.0 * 1024.0), avg_link_gbs, gpu_gbs, agg_gbs, ms);
+    std::printf("      MI300X Silicon Ref (AMD ROCm Blog): avg 46.55 GB/s/link | 315.7-319.3 GB/s/GPU | 2606.9 GB/s agg\n");
+  }
+  return 0;
+}
+
+static void print(const char* name, const Config& c, const Stats& s, double ms) {
+  const double f_eff = effective_freq_ghz(c, s);
+  const double sec = (double)s.cycles / (f_eff * 1e9);
+  const double us = sec * 1e6;
+  std::printf("[%s]\n  sim cycles %llu (%.2f us @ %.3f GHz) | windows %llu | batches %llu | host %.1f ms\n",
+              name, (unsigned long long)s.cycles, us, f_eff,
+              (unsigned long long)s.windows, (unsigned long long)s.batches, ms);
+  std::printf("  insts %llu | CTAs %llu | reqs->data plane %llu (remote %llu, NT %llu)\n",
+              (unsigned long long)s.insts, (unsigned long long)s.ctas_completed,
+              (unsigned long long)s.reqs, (unsigned long long)s.remote, (unsigned long long)s.nt_reqs);
+  std::printf("  L1 hit %llu merge %llu miss %llu bypass %llu | L2 hit %llu merge %llu wb %llu | IC hit %llu | HBM %llu | LDS conflict cyc %llu\n",
+              (unsigned long long)s.l1_hit, (unsigned long long)s.l1_merge,
+              (unsigned long long)s.l1_miss, (unsigned long long)s.l1_bypass,
+              (unsigned long long)s.l2_hit, (unsigned long long)s.l2_merge,
+              (unsigned long long)s.l2_wb, (unsigned long long)s.ic_hit, (unsigned long long)s.hbm,
+              (unsigned long long)s.smem_conflict_cycles);
+  if (c.tlb_en && (s.utcl1_hit + s.utcl1_miss + s.tlb_hit + s.tlb_miss) > 0) {
+    if (s.utcl1_hit + s.utcl1_miss > 0) {
+      std::printf("  UTCL1: hit %llu / miss %llu (%.2f%%) | ",
+                  (unsigned long long)s.utcl1_hit, (unsigned long long)s.utcl1_miss,
+                  100.0 * (double)s.utcl1_hit / (double)(s.utcl1_hit + s.utcl1_miss));
+    } else {
+      std::printf("  ");
+    }
+    if (s.tlb_hit + s.tlb_miss > 0) {
+      std::printf("UTCL2: hit %llu / miss %llu (%.2f%%)",
+                  (unsigned long long)s.tlb_hit, (unsigned long long)s.tlb_miss,
+                  100.0 * (double)s.tlb_hit / (double)(s.tlb_hit + s.tlb_miss));
+    } else {
+      std::printf("UTCL2: 0 lookups");
+    }
+    if (s.iod_local + s.iod_remote > 0) {
+      std::printf(" | IOD fabric: local %llu / cross-IOD %llu (%.1f%% local)",
+                  (unsigned long long)s.iod_local, (unsigned long long)s.iod_remote,
+                  100.0 * (double)s.iod_local / (double)(s.iod_local + s.iod_remote));
+    }
+    std::printf("\n");
+  }
+  if (c.isa && s.cycles > 0) {
+    const double scale = c.sym ? (double)c.num_gpu : 1.0;
+    const double tflops = (double)s.total_flops * scale / (sec * 1e12);
+    const double hbm_gbps = (double)s.hbm * c.line_bytes * scale / (sec * 1e9);
+    const double ic_gbps  = (double)(s.ic_hit + s.hbm) * c.line_bytes * scale / (sec * 1e9);
+    const double xgm_gbps = (double)s.remote * c.line_bytes * scale / (sec * 1e9);
+    const double mfma_util = 100.0 * (double)s.mfma_busy_cycles /
+                             ((double)s.cycles * c.n_cu() * c.simd_per_cu);
+    const uint64_t tot_stalls = s.stall_vmcnt + s.stall_vscnt + s.stall_lgkm + s.stall_barrier +
+                                s.stall_dep + s.stall_waw + s.stall_pipe + s.stall_mshr +
+                                s.stall_vmemq + s.stall_rf_bank + s.stall_oc_full + s.stall_ifetch;
+    std::printf("  [Roofline %d-GPU] %.1f TFLOPS (MFMA util %.1f%%) | HBM %.0f GB/s | IC %.0f GB/s | xGMI %.0f GB/s\n",
+                c.num_gpu, tflops, mfma_util, hbm_gbps, ic_gbps, xgm_gbps);
+    const double valu_per_mfma = (s.mfma_insts > 0) ? ((double)s.valu_insts / (double)s.mfma_insts) : 0.0;
+    std::printf("  [Inst Mix] MFMA %llu | VALU %llu (VALU/MFMA %.2f) | SFU %llu | LDS %llu | VMEM %llu (ATOMIC %llu) | SALU %llu | SMEM %llu | BAR %llu\n",
+                (unsigned long long)s.mfma_insts, (unsigned long long)s.valu_insts, valu_per_mfma,
+                (unsigned long long)s.sfu_insts, (unsigned long long)s.lds_insts,
+                (unsigned long long)s.vmem_insts, (unsigned long long)s.atomic_insts,
+                (unsigned long long)s.salu_insts, (unsigned long long)s.smem_insts,
+                (unsigned long long)s.barrier_insts);
+    if (tot_stalls > 0) {
+      if (c.cycle_mode) {
+        std::printf("  [Stalls-Cycle] ifetch %.1f%% | raw %.1f%% | waw %.1f%% | rf_bank %.1f%% | oc_full %.1f%% | pipe %.1f%% | vmcnt %.1f%% | vscnt %.1f%% | lgkm %.1f%% | mshr %.1f%% | vmemq %.1f%% | bar %.1f%%\n",
+                    100.0 * s.stall_ifetch / tot_stalls, 100.0 * s.stall_dep / tot_stalls,
+                    100.0 * s.stall_waw / tot_stalls, 100.0 * s.stall_rf_bank / tot_stalls,
+                    100.0 * s.stall_oc_full / tot_stalls, 100.0 * s.stall_pipe / tot_stalls,
+                    100.0 * s.stall_vmcnt / tot_stalls, 100.0 * s.stall_vscnt / tot_stalls,
+                    100.0 * s.stall_lgkm / tot_stalls, 100.0 * s.stall_mshr / tot_stalls,
+                    100.0 * s.stall_vmemq / tot_stalls, 100.0 * s.stall_barrier / tot_stalls);
+        std::printf("  [OperandCollector] dispatched %llu | rf_rd_bank_conflicts %llu | rf_wb_bank_conflicts %llu\n",
+                    (unsigned long long)s.oc_dispatched, (unsigned long long)s.rf_bank_conflicts,
+                    (unsigned long long)s.wb_bank_conflicts);
+        if (s.sqc_hit + s.sqc_miss + s.sl1_hit + s.sl1_miss > 0 || s.simt_div_branches > 0) {
+          double sqc_r = (s.sqc_hit + s.sqc_miss) > 0 ? 100.0 * (double)s.sqc_hit / (double)(s.sqc_hit + s.sqc_miss) : 0.0;
+          double sl1_r = (s.sl1_hit + s.sl1_miss) > 0 ? 100.0 * (double)s.sl1_hit / (double)(s.sl1_hit + s.sl1_miss) : 0.0;
+          std::printf("  [SQC/sL1/SIMT] SQC hit %llu / miss %llu (%.2f%%, pf %llu) | sL1 hit %llu / miss %llu (%.2f%%) | SIMT div %llu\n",
+                      (unsigned long long)s.sqc_hit, (unsigned long long)s.sqc_miss, sqc_r, (unsigned long long)s.sqc_pf,
+                      (unsigned long long)s.sl1_hit, (unsigned long long)s.sl1_miss, sl1_r,
+                      (unsigned long long)s.simt_div_branches);
+        }
+      } else {
+        std::printf("  [Stalls] vmcnt %.1f%% | lgkm %.1f%% | barrier %.1f%% | dep %.1f%% | pipe %.1f%% | mshr %.1f%% | vmemq %.1f%%\n",
+                    100.0 * s.stall_vmcnt / tot_stalls, 100.0 * s.stall_lgkm / tot_stalls,
+                    100.0 * s.stall_barrier / tot_stalls, 100.0 * s.stall_dep / tot_stalls,
+                    100.0 * s.stall_pipe / tot_stalls, 100.0 * s.stall_mshr / tot_stalls,
+                    100.0 * s.stall_vmemq / tot_stalls);
+      }
+    }
+    if (s.branches_taken + s.branches_not_taken > 0 || s.dyn_addr_replayed > 0) {
+      const uint64_t btot = s.branches_taken + s.branches_not_taken;
+      const double bpct = btot > 0 ? (100.0 * (double)s.branches_taken / (double)btot) : 0.0;
+      const double cov_pct = (s.dyn_addr_replayed > 0)
+                                 ? (100.0 * (double)s.dyn_addr_unique / (double)s.dyn_addr_replayed)
+                                 : 100.0;
+      std::printf("  [CFG/Trace] branches taken %llu / not-taken %llu (%.1f%% taken) | dyn addrs replayed %llu (unique %.1f%%, wraps %llu)\n",
+                  (unsigned long long)s.branches_taken, (unsigned long long)s.branches_not_taken,
+                  bpct, (unsigned long long)s.dyn_addr_replayed, cov_pct,
+                  (unsigned long long)s.dyn_addr_wraps);
+      if (s.dyn_addr_wraps > 0) {
+        std::fprintf(stderr,
+                     "[WARN] Dynamic address trace exhausted: %llu/%llu accesses wrapped modulo stream length (%.1f%% unique coverage)\n",
+                     (unsigned long long)s.dyn_addr_wraps, (unsigned long long)s.dyn_addr_replayed, cov_pct);
+      }
+    }
+  }
+  if (s.remote > 0 && sec > 0.0) {
+    const double xgmi_gbs = ((double)s.remote * c.line_bytes / 1e9) / sec;
+    std::printf("  [xGMI3] remote lines %llu (%.2f MB) | agg xGMI BW %.1f GB/s (%.1f GB/s/GPU)\n",
+                (unsigned long long)s.remote, (double)s.remote * c.line_bytes / (1024.0 * 1024.0),
+                xgmi_gbs, xgmi_gbs / (double)c.sim_gpus());
+  }
+  if (c.cal.pwr.enabled && c.tdp_watts > 0.0) {
+    std::printf("  [Calibration] enabled=%d | noc=%d l2=%d fabric=%d hbm_ctrl=%d coh_probe=%d launch=%d | dvfs=%d (%.1f W est)\n",
+                c.cal.enabled, c.noc_lat, c.l2_lat, c.fabric_lat, c.hbm_ctrl, c.coh_probe_lat, c.launch_cyc, c.cal.pwr.enabled,
+                estimated_power_watts(c, s));
+  } else {
+    std::printf("  [Calibration] enabled=%d | noc=%d l2=%d fabric=%d hbm_ctrl=%d coh_probe=%d launch=%d | dvfs=%d\n",
+                c.cal.enabled, c.noc_lat, c.l2_lat, c.fabric_lat, c.hbm_ctrl, c.coh_probe_lat, c.launch_cyc, c.cal.pwr.enabled);
+  }
+  if (c.sim_gpus() > 1 && !s.gpu_finish.empty()) {
+    std::printf("  [Per-GPU cyc (excl. launch=%d)]", c.launch_cyc);
+    for (int g = 0; g < (int)s.gpu_finish.size(); ++g)
+      std::printf(" G%d=%u", g, s.gpu_finish[g]);
+    std::printf("\n");
+  }
+}
+
+int main(int argc, char** argv) {
+  Config c;
+  int kv = 16, remote = 4, threads = 0, mfma = -1, ctas = 0;
+  std::string backend = "both", bench, workload = "attn", trace_path, addr_trace_path, cal_file;
+  bool est_4060 = false, no_cal = false;
+  SchedPolicy pol = SchedPolicy::GTO;
+  MoeParams mp;
+  bool tokens_set = false;
+
+  auto is_bool_flag = [](const char* a) {
+    return !std::strcmp(a, "--estimate-4060") || !std::strcmp(a, "--no-cal") ||
+           !std::strcmp(a, "--help") || !std::strcmp(a, "-h");
+  };
+  auto print_help = [&]() {
+    std::printf(
+      "HeteroSim-GPU v%s — CDNA3/CDNA4 Hetero GPU Architectural Simulator\n"
+      "Usage: %s [options]\n"
+      "Core options:\n"
+      "  -h, --help                Show this help and exit\n"
+      "  --arch <preset>           toy|mi300x[-hf|-8g]|mi325x[-hf|-8g]|mi350x[-hf|-8g]|mi355x[-hf|-8g]\n"
+      "  --backend <cpu|gpu|both>  Execution backend (default: both)\n"
+      "  --fidelity <fast|cycle>   Execution fidelity mode (default: fast)\n"
+      "  --policy <gto|lrr>        Wavefront scheduling policy (default: gto)\n"
+      "  --workload <name>         attn|fmha|mla|gemm|moe|moe-decode|moe-prefill (default: attn)\n"
+      "  --trace <file.htr>        Load static/ISA trace file (comma-separated for multi-kernel)\n"
+      "  --addr-trace <file.csv>   Load dynamic rocprofv3 address trace\n"
+      "  --bench <name>            chase|stream|tlb|lds|io|xgmi\n"
+      "  --cal-file <file.json>    Load empirical calibration JSON\n"
+      "  --no-cal                  Disable empirical calibration (pure arch specs)\n"
+      "  --estimate-4060           Print VRAM & Host RAM resource budget\n"
+      "Scale & Workload: --gpus, --sym, --xcds, --cus, --waves, --window, --threads, --isa, --mfma, --ctas,\n"
+      "                  --kv, --remote, --experts, --topk, --tokens, --skew, --nt, --xcd-swizzle\n"
+      "Memory & Cache:   --l1cpl, --l1mshr, --l2ch, --l2mshr, --l2wb, --l2wballoc, --l2wbic, --icport,\n"
+      "                  --icxiod, --hbmt, --twtr, --hbmfsm, --linkwr, --tlb, --page-kb, --vmemq, --nps\n"
+      "xGMI & Power:     --xgmi, --xgmi-gbs, --xgmi-lat, --xgmi-credits, --xgmi-iod, --tdp, --launch-cyc\n"
+      "Cycle Mode & OCC: --occ, --mfmaco, --sqc, --sqc-pf, --sl1, --noc-flit, --hbm-frfcfs,\n"
+      "                  --rf-banks, --oc-units, --ibuf, --branch-flush\n",
+      HSIM_VERSION, argv[0]);
+  };
+
+  for (int i = 1; i < argc; ++i) {
+    if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h")) { print_help(); return 0; }
+    if (!std::strcmp(argv[i], "--estimate-4060")) { est_4060 = true; continue; }
+    if (!std::strcmp(argv[i], "--no-cal")) { no_cal = true; continue; }
+    if (i + 1 < argc && !std::strcmp(argv[i], "--cal-file")) { cal_file = argv[++i]; continue; }
+    if (i + 1 < argc && !std::strcmp(argv[i], "--arch")) {
+      if (!apply_arch(c, argv[i + 1])) {
+        std::fprintf(stderr, "unknown arch %s (toy|mi300x[-hf|-8g]|mi325x[-hf|-8g]|mi350x[-hf|-8g]|mi355x[-hf|-8g])\n", argv[i + 1]); return 1;
+      }
+      ++i;
+      continue;
+    }
+    if (!is_bool_flag(argv[i]) && i + 1 < argc) ++i;  // skip flag value so values cannot collide with pass-1 flags
+  }
+  const bool explicit_cal = !cal_file.empty();
+  if (!no_cal && !explicit_cal && c.tdp_watts > 0.0) {
+    // Auto-load calibration.json for calibrated arch presets so JSON is the single source of truth
+    std::string auto_cal = "calibration.json";
+    if (FILE* fchk = std::fopen(auto_cal.c_str(), "r")) {
+      std::fclose(fchk);
+      cal_file = auto_cal;
+    } else if (argc > 0 && argv[0]) {
+      std::string exe_path(argv[0]);
+      size_t sl = exe_path.find_last_of("/\\");
+      if (sl != std::string::npos) {
+        std::string exe_dir = exe_path.substr(0, sl + 1);
+        const char* cands[] = {
+          "calibration.json",
+          "config/calibration.json",
+          "../config/calibration.json"
+        };
+        for (const char* rel : cands) {
+          std::string beside = exe_dir + rel;
+          if (FILE* fchk2 = std::fopen(beside.c_str(), "r")) {
+            std::fclose(fchk2);
+            cal_file = beside;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (!cal_file.empty()) {
+    if (!load_calibration_json(cal_file, c.cal)) return 1;
+    apply_calibration(c);
+  }
+  if (no_cal) {
+    disable_calibration(c.cal);
+    apply_calibration(c);
+  }
+  for (int i = 1; i < argc; ++i) {
+    std::string k = argv[i];
+    if (k == "--estimate-4060" || k == "--no-cal" || k == "--help" || k == "-h") continue;
+    if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", k.c_str()); return 1; }
+    std::string vs = argv[++i];
+    int v = std::atoi(vs.c_str());
+    if (k == "--gpus") c.num_gpu = v;
+    else if (k == "--sym") c.sym = v != 0;
+    else if (k == "--xcds") c.xcd_per_gpu = v;
+    else if (k == "--cus") c.cu_per_xcd = v;
+    else if (k == "--waves") c.waves_per_cu = v;
+    else if (k == "--kv") kv = v;
+    else if (k == "--remote") remote = v;
+    else if (k == "--window") c.window = v;
+    else if (k == "--threads") threads = v;
+    else if (k == "--isa") c.isa = v;
+    else if (k == "--mfma") mfma = v;
+    else if (k == "--ctas") ctas = v;
+    else if (k == "--workload") workload = vs;
+    else if (k == "--trace") trace_path = vs;
+    else if (k == "--addr-trace") addr_trace_path = vs;
+    else if (k == "--policy") {
+      if (vs == "lrr") pol = SchedPolicy::LRR;
+      else if (vs == "gto") pol = SchedPolicy::GTO;
+      else { std::fprintf(stderr, "unknown policy '%s' (expected: gto|lrr)\n", vs.c_str()); return 1; }
+    }
+    else if (k == "--backend") {
+      if (vs != "cpu" && vs != "gpu" && vs != "both") {
+        std::fprintf(stderr, "unknown backend '%s' (expected: cpu|gpu|both)\n", vs.c_str()); return 1;
+      }
+      backend = vs;
+    }
+    else if (k == "--arch" || k == "--cal-file") {}
+    else if (k == "--l1cpl") c.l1_cpl = v;
+    else if (k == "--l1mshr") c.l1_mshr = v;
+    else if (k == "--l2ch") c.l2_channels = v;
+    else if (k == "--l2mshr") c.l2_mshr = v;
+    else if (k == "--icport") c.ic_ch_cycles = v;
+    else if (k == "--hbmt") c.hbm_timing = v;
+    else if (k == "--twtr") c.tWTR = v;
+    else if (k == "--linkwr") c.link_wr = v;
+    else if (k == "--tlb") c.tlb_en = v;
+    else if (k == "--page-kb") c.page_shift = (v >= 2048) ? 21 : 12;
+    else if (k == "--hbmfsm") c.hbm_fsm = v;
+    else if (k == "--l2wb") c.l2_wb = v;
+    else if (k == "--mfmaco") c.mfma_coexec = v;
+    else if (k == "--nps") c.nps_mode = v;
+    else if (k == "--vmemq") c.vmem_q_cap = v;
+    else if (k == "--nt") mp.use_nt = (v != 0);
+    else if (k == "--xcd-swizzle") mp.xcd_swizzle = (v != 0);
+    else if (k == "--experts") mp.experts = v;
+    else if (k == "--topk") mp.topk = v;
+    else if (k == "--tokens") { mp.tokens = v; tokens_set = true; }
+    else if (k == "--skew") mp.skew = std::atof(vs.c_str());
+    else if (k == "--occ") c.occ_en = v;
+    else if (k == "--l2wballoc") c.l2_wb_alloc = v;
+    else if (k == "--l2wbic") c.l2_wb_ic = v;
+    else if (k == "--icxiod") c.ic_xiod_cycles = v;
+    else if (k == "--tdp") c.tdp_watts = std::atof(vs.c_str());
+    else if (k == "--launch-cyc") c.launch_cyc = v;
+    else if (k == "--xgmi") c.xgmi_en = v;
+    else if (k == "--xgmi-gbs") c.xgmi_raw_gbs = std::atof(vs.c_str());
+    else if (k == "--xgmi-lat") c.xgmi_prop_lat = v;
+    else if (k == "--xgmi-credits") c.xgmi_credits = v;
+    else if (k == "--xgmi-iod") c.xgmi_iod_map = v;
+    else if (k == "--fidelity") {
+      if (vs != "cycle" && vs != "fast") {
+        std::fprintf(stderr, "unknown fidelity '%s' (expected: fast|cycle)\n", vs.c_str()); return 1;
+      }
+      int on = (vs == "cycle") ? 1 : 0;
+      c.cycle_mode = on; c.sqc_en = on; c.sqc_prefetch = on ? 2 : 0; c.sl1_en = on;
+      c.noc_flit_en = on; c.hbm_frfcfs_en = on;
+    }
+    else if (k == "--sqc") c.sqc_en = v;
+    else if (k == "--sqc-pf") c.sqc_prefetch = v;
+    else if (k == "--sl1") c.sl1_en = v;
+    else if (k == "--noc-flit") c.noc_flit_en = v;
+    else if (k == "--hbm-frfcfs") c.hbm_frfcfs_en = v;
+    else if (k == "--rf-banks") c.rf_banks = v;
+    else if (k == "--oc-units") c.oc_units = v;
+    else if (k == "--ibuf") c.ibuf_entries = v;
+    else if (k == "--branch-flush") c.branch_flush_lat = v;
+    else if (k == "--bench") bench = vs;
+    else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); return 1; }
+  }
+#ifdef _OPENMP
+  if (threads > 0) omp_set_num_threads(threads);
+#endif
+  if (!c.validate()) return 1;
+  if (c.nps_mode > c.n_iod() && c.n_iod() > 1) {
+    std::fprintf(stderr, "warning: --nps %d exceeds arch IOD count (%d); applying per-IOD NPS%d locality\n",
+                 c.nps_mode, c.n_iod(), c.n_iod());
+  }
+  if (est_4060) print_4060_budget(c);
+  if (bench == "chase") return bench_chase(c);
+  if (bench == "stream") return bench_stream(c);
+  if (bench == "tlb") return bench_tlb(c);
+  if (bench == "lds") return bench_lds(c);
+  if (bench == "io") return bench_io(c);
+  if (bench == "xgmi") return bench_xgmi(c);
+
+  const bool is_moe_llm = (workload == "moe-decode" || workload == "moe-prefill");
+  if (mfma < 0) mfma = is_moe_llm ? 5 : 0;  // default FP8 16x16x32 for MoE LLM, FP16 32x32x8 for others
+
+  std::printf("HeteroSim-GPU v" HSIM_VERSION " (%s) | isa %s | cal=%s | workload %s | target %d GPU | simulated %d GPU x %d XCD x %d CU x %d waves"
+              " | lookahead %d | window %d | sym=%d | hf(tlb=%d fsm=%d wb=%d co=%d vq=%d nps=%d xgmi=%d)\n",
+              c.cycle_mode ? "cycle" : "fast", c.isa ? "cdna" : "legacy", c.cal.enabled ? "on" : "off",
+              trace_path.empty() ? workload.c_str() : trace_path.c_str(),
+              c.num_gpu, c.sim_gpus(), c.xcd_per_gpu, c.cu_per_xcd, c.waves_per_cu,
+              c.lookahead(), c.eff_window(), (int)c.sym,
+              c.tlb_en, c.hbm_fsm, c.l2_wb, c.mfma_coexec, c.vmem_q_cap, c.nps_mode, c.xgmi_en);
+  if (c.isa) std::printf("MFMA: %s (%d cycles)\n", kMfma[mfma_norm_idx(mfma)].name, mfma_cycles(mfma, c.cdna_gen));
+
+  bool use_grid = false;
+  std::vector<std::vector<Inst>> static_tr;
+  std::vector<Workgroup> grid_tr;
+
+  std::vector<std::string> trace_paths;
+  std::vector<std::vector<Workgroup>> multi_grids;
+  if (!trace_path.empty()) {
+    size_t pos = 0;
+    while (pos <= trace_path.size()) {
+      size_t comma = trace_path.find(',', pos);
+      std::string part = (comma == std::string::npos) ? trace_path.substr(pos) : trace_path.substr(pos, comma - pos);
+      if (!part.empty()) trace_paths.push_back(part);
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+    use_grid = true;
+    for (const auto& tp : trace_paths) {
+      std::vector<Workgroup> g;
+      if (!load_htr_trace(tp, g)) return 1;
+      std::printf("Loaded %zu workgroups from %s\n", g.size(), tp.c_str());
+      multi_grids.push_back(std::move(g));
+    }
+    if (multi_grids.size() == 1) grid_tr = std::move(multi_grids[0]);
+  } else if (workload == "attn") {
+    static_tr = gen_attention_like(c, kv, 2, remote, mfma);
+  } else if (workload == "fmha") {
+    use_grid = true;
+    grid_tr = gen_aiter_fmha(c, kv, ctas, remote, mfma);
+  } else if (workload == "mla") {
+    use_grid = true;
+    grid_tr = gen_aiter_mla(c, kv, ctas, mfma);
+  } else if (workload == "gemm") {
+    use_grid = true;
+    grid_tr = gen_aiter_gemm(c, kv, ctas, mfma);
+  } else if (workload == "moe") {
+    use_grid = true;
+    grid_tr = gen_aiter_moe(c, kv, mfma);
+  } else if (is_moe_llm) {
+    use_grid = true;
+    mp.is_prefill = (workload == "moe-prefill");
+    if (!tokens_set) mp.tokens = mp.is_prefill ? 256 : 16;
+    grid_tr = gen_aiter_moe_llm(c, mp, mfma);
+    std::printf("MoE LLM (%s): experts=%d topk=%d tokens=%d skew=%.2f nt=%d xcd_swizzle=%d -> %zu CTAs\n",
+                mp.is_prefill ? "prefill" : "decode", mp.experts, mp.topk, mp.tokens,
+                mp.skew, (int)mp.use_nt, (int)mp.xcd_swizzle, grid_tr.size());
+  } else {
+    std::fprintf(stderr, "unknown workload %s (attn|fmha|mla|gemm|moe|moe-decode|moe-prefill)\n", workload.c_str());
+    return 1;
+  }
+
+  if (!addr_trace_path.empty()) {
+    if (!use_grid) {
+      std::fprintf(stderr, "ERROR: --addr-trace requires a grid workload or --trace <.htr>\n");
+      return 1;
+    }
+    if (multi_grids.size() > 1) {
+      for (auto& mg : multi_grids) {
+        if (!load_dynamic_addr_trace(addr_trace_path, mg, c.gpu_shift)) return 1;
+      }
+    } else {
+      if (!load_dynamic_addr_trace(addr_trace_path, grid_tr, c.gpu_shift)) return 1;
+    }
+  }
+
+  auto run_backend = [&](IMemBackend* be) -> Stats {
+    Stats last_s;
+    if (multi_grids.size() > 1) {
+      uint64_t tot_cyc = 0, tot_l2_hit = 0, tot_l2_miss = 0, tot_ic_hit = 0, tot_hbm = 0;
+      double tot_ms = 0.0, tot_ns = 0.0;
+      for (size_t ki = 0; ki < multi_grids.size(); ++ki) {
+        if (ki > 0) be->reset_clocks_preserve_tags();
+        double kms = 0.0;
+        // Persistent backend preserves L2, MALL (IC), and HBM row-buffer tags across kernels while resetting clocks
+        Stats ks = run_grid(c, be, pol, multi_grids[ki], &kms);
+        std::printf("\n--- Kernel %zu/%zu: %s (persistent L2/MALL) ---\n", ki + 1, multi_grids.size(), trace_paths[ki].c_str());
+        print(be->name(), c, ks, kms);
+        const double k_f = effective_freq_ghz(c, ks);
+        tot_ns += (ks.cycles > 0 && k_f > 0.0) ? ((double)ks.cycles / k_f) : 0.0;
+        tot_cyc += ks.cycles;
+        tot_l2_hit += ks.l2_hit;
+        tot_l2_miss += (ks.ic_hit + ks.hbm);
+        tot_ic_hit += ks.ic_hit;
+        tot_hbm += ks.hbm;
+        tot_ms += kms;
+        last_s = ks;
+      }
+      const double tot_us = tot_ns * 1e-3;
+      const double eff_f = (tot_ns > 0.0) ? ((double)tot_cyc / tot_ns) : c.freq_ghz;
+      std::printf("\n[Multi-Kernel Persistent L2/MALL Total] kernels=%zu | total_cycles=%llu (%.2f us @ %.3f GHz) | L2_hit=%llu | IC_hit=%llu | HBM=%llu | host=%.1f ms\n",
+                  multi_grids.size(), (unsigned long long)tot_cyc, tot_us, eff_f, (unsigned long long)tot_l2_hit, (unsigned long long)tot_ic_hit, (unsigned long long)tot_hbm, tot_ms);
+    } else {
+      double kms = 0.0;
+      last_s = use_grid ? run_grid(c, be, pol, grid_tr, &kms)
+                        : run_one(c, be, pol, static_tr, &kms);
+      print(be->name(), c, last_s, kms);
+    }
+    return last_s;
+  };
+
+  Stats cpu_s, gpu_s;
+  bool have_cpu = false, have_gpu = false;
+  if (backend == "cpu" || backend == "both") {
+    auto be = make_cpu_backend(c);
+    cpu_s = run_backend(be.get());
+    have_cpu = true;
+  }
+#ifdef HSIM_WITH_CUDA
+  if (backend == "gpu" || backend == "both") {
+    auto be = make_gpu_backend(c);
+    gpu_s = run_backend(be.get());
+    have_gpu = true;
+  }
+#else
+  if (backend == "gpu") { std::fprintf(stderr, "ERROR: --backend gpu requires CUDA build (run `make gpu` with nvcc -arch=sm_89).\n"); return 2; }
+  if (backend != "cpu") std::printf("(CPU-only build: GPU backend skipped; run `make gpu` for RTX 4060 acceleration)\n");
+#endif
+  if (have_cpu && have_gpu) {
+    auto diffs = cpu_s.diff(gpu_s);
+    std::printf("\nCPU vs GPU bit-exact check: %s\n", diffs.empty() ? "PASS" : "FAIL");
+    for (const auto& d : diffs) std::fprintf(stderr, "  DIFF: %s\n", d.c_str());
+    return diffs.empty() ? 0 : 3;
+  }
+  return 0;
+}

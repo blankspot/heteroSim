@@ -1,0 +1,54 @@
+{
+  "profile_id": "sglang_mi350x_kimi_k25_v059",
+  "provenance": {
+    "source_title": "Kimi-K2.5 - SGLang Documentation (AMD MI350X Speed Benchmark)",
+    "source_url": "https://lmsysorg.mintlify.app/cookbook/autoregressive/Moonshotai/Kimi-K2.5",
+    "docker_image": "lmsysorg/sglang:v0.5.9-rocm700-mi35x",
+    "framework": "SGLang v0.5.9",
+    "rocm_version": "ROCm 7.0",
+    "hardware": "4x AMD Instinct MI350X (TP=4 required by AITER MLA heads_per_gpu % 16 == 0)",
+    "model": "moonshotai/Kimi-K2.5",
+    "workload": "sglang.benchmark.serving, random 1000-in / 1000-out, request-rate=inf, C=1 (10 prompts) & C=16 (80 prompts)",
+    "launch_command": "SGLANG_USE_AITER=1 SGLANG_ROCM_FUSED_DECODE_MLA=0 sglang serve --model-path moonshotai/Kimi-K2.5 --tp 4 --mem-fraction-static 0.8 --trust-remote-code --reasoning-parser kimi_k2 --host 0.0.0.0 --port 30000"
+  },
+  "framework": "sglang",
+  "display_name": "SGLang v0.5.9 MI350X Kimi-K2.5 (TP=4, Unfused Decode MLA)",
+  "scheduler_policy": "prefill_prioritized_chunked",
+  "queue_policy": "lpm",
+  "enable_mixed_chunk": false,
+  "chunked_prefill_size": 8192,
+  "max_running_requests": 256,
+  "overlap_scheduler": true,
+  "hip_graph_mode": "full_decode_only",
+  "prefix_cache_enabled": true,
+  "kv_block_size": 1,
+  "gpu_mem_utilization": 0.8,
+  "use_aiter": true,
+  "aiter_mla": true,
+  "aiter_moe": true,
+  "fused_decode_mla": false,
+  "measured_reference": {
+    "1k_1k_c1": {
+      "isl": 1000,
+      "osl": 1000,
+      "concurrency": 1,
+      "num_prompts": 10,
+      "output_tok_s": 27.09,
+      "total_tok_s": 66.24,
+      "mean_ttft_ms": 563.5,
+      "mean_tpot_ms": 35.61,
+      "mean_itl_ms": 35.66
+    },
+    "1k_1k_c16": {
+      "isl": 1000,
+      "osl": 1000,
+      "concurrency": 16,
+      "num_prompts": 80,
+      "output_tok_s": 77.48,
+      "total_tok_s": 152.8,
+      "mean_ttft_ms": 989.08,
+      "mean_tpot_ms": 191.04,
+      "mean_itl_ms": 186.68
+    }
+  }
+}

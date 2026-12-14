@@ -1,0 +1,35 @@
+{
+  "profile_id": "vllm_mi355x_qwen3_235b_v0101",
+  "provenance": {
+    "source_title": "Scaling AI Inference Performance with vLLM on AMD Instinct MI355X GPUs (ROCm Blogs, Dec 8, 2025)",
+    "source_url": "https://rocm.blogs.amd.com/artificial-intelligence/scaling-ai-inference/README.html",
+    "docker_image": "amdsiloai/vllm:20251208-qwen3-1999bf5",
+    "framework": "vLLM V1 (AMD Silo AI Qwen3 build)",
+    "rocm_version": "Host ROCm 7.0.1 / PyTorch 2.9.0",
+    "hardware": "8x AMD Instinct MI355X",
+    "model": "Qwen/Qwen3-235B-A22B-Instruct-2507 (BF16)",
+    "workload": "ISL/OSL: 1024/1024, 1024/8192, 8192/1024; Concurrencies 4..128",
+    "launch_command": "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 VLLM_V1_USE_PREFILL_DECODE_ATTENTION=1 VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MHA=1 vllm serve Qwen/Qwen3-235B-A22B-Instruct-2507 --tensor-parallel-size 8 --max-num-seqs 256 --max-num-batched-tokens 8192 --compilation-config '{\"custom_ops\": [\"-rms_norm\", \"-quant_fp8\"], \"cudagraph_mode\": \"FULL_AND_PIECEWISE\"}' --no-enable-prefix-caching"
+  },
+  "framework": "vllm",
+  "display_name": "vLLM MI355X Qwen3-235B-A22B (TP=8, FULL_AND_PIECEWISE)",
+  "scheduler_policy": "unified_chunked",
+  "enable_mixed_chunk": true,
+  "chunked_prefill_size": 8192,
+  "max_prefill_tokens": 8192,
+  "max_running_requests": 256,
+  "overlap_scheduler": true,
+  "hip_graph_mode": "full_and_piecewise",
+  "prefix_cache_enabled": false,
+  "kv_block_size": 16,
+  "gpu_mem_utilization": 0.9,
+  "use_aiter": true,
+  "quick_reduce_quant": "int4",
+  "disabled_custom_ops": [
+    "-rms_norm",
+    "-quant_fp8"
+  ],
+  "measured_reference": {
+    "relative_vs_b200_geomean_ratio": 1.03
+  }
+}

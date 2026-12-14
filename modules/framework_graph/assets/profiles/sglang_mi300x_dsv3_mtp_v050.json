@@ -1,0 +1,40 @@
+{
+  "profile_id": "sglang_mi300x_dsv3_mtp_v050",
+  "provenance": {
+    "source_title": "Accelerating DeepSeek-V3 inference using multi-token prediction in SGLang (AMD AI Developer Hub)",
+    "source_url": "https://rocm.docs.amd.com/projects/ai-developer-hub/en/latest/notebooks/inference/mtp.html",
+    "docker_image": "lmsysorg/sglang:v0.5.0rc0-rocm630-mi30x",
+    "framework": "SGLang v0.5.0rc0",
+    "rocm_version": "ROCm 6.3+",
+    "hardware": "8x AMD Instinct MI300X",
+    "model": "deepseek-ai/DeepSeek-V3 + lmsys/DeepSeek-V3-NextN",
+    "workload": "sglang.bench_serving, random 3200-in / 800-out, C=1..64",
+    "launch_command": "python3 -m sglang.launch_server --model-path deepseek-ai/DeepSeek-V3 --attention-backend aiter --host 0.0.0.0 --trust-remote-code --tp-size 8 --enable-metrics --mem-fraction-static 0.85 --chunked-prefill-size 131072 --speculative-algorithm NEXTN --speculative-draft-model-path lmsys/DeepSeek-V3-NextN --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 --speculative-accept-threshold-single=0.001"
+  },
+  "framework": "sglang",
+  "display_name": "SGLang v0.5.0rc0 MI300X DeepSeek-V3 (NEXTN MTP steps=2)",
+  "scheduler_policy": "prefill_prioritized_chunked",
+  "queue_policy": "lpm",
+  "enable_mixed_chunk": false,
+  "chunked_prefill_size": 131072,
+  "max_running_requests": 256,
+  "overlap_scheduler": true,
+  "hip_graph_mode": "full_decode_only",
+  "prefix_cache_enabled": true,
+  "kv_block_size": 1,
+  "gpu_mem_utilization": 0.85,
+  "use_aiter": true,
+  "aiter_mla": true,
+  "aiter_moe": true,
+  "spec_algorithm": "nextn",
+  "spec_num_steps": 2,
+  "spec_eagle_topk": 1,
+  "spec_num_draft_tokens": 3,
+  "measured_reference": {
+    "3200_800_mtp_speedup_range": [
+      1.2,
+      2.1
+    ]
+  },
+  "max_prefill_tokens": 131072
+}

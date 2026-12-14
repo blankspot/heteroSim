@@ -1,0 +1,228 @@
+"""
+modules/microarch/python/runner.py — Python runner for Layer 1 (microarch C++/CUDA engine).
+
+Supports dual execution modes:
+  - cycle : strict microarchitectural mechanism simulation (`--fidelity cycle`),
+            modeling VGPR 4-bank conflicts, SIMT divergence, FR-FCFS HBM row-buffer conflicts,
+            and fine-grained operand collector / scoreboard stalls.
+  - fast  : empirical-calibrated fast microarchitectural simulation (`--fidelity fast` +
+            `calibration.json`), anchored to Chips&Cheese MI300X & ROCm microbenchmarks.
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import time
+from typing import Dict, Optional
+
+from contracts import MicroarchMetrics, TraceJob, validate_mode
+
+MODULE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO_ROOT = os.path.dirname(os.path.dirname(MODULE_DIR))
+
+
+def find_binary(backend: str = "cpu", explicit_bin: str = "") -> str:
+    if explicit_bin and os.path.exists(explicit_bin):
+        return explicit_bin
+    name = "heterosim_gpu" if backend == "gpu" else "heterosim_cpu"
+    candidates = [
+        os.path.join(MODULE_DIR, name),
+        os.path.join(REPO_ROOT, name),
+    ]
+    for p in candidates:
+        if os.path.exists(p) and os.access(p, os.X_OK):
+            return p
+    return candidates[0]
+
+
+def find_default_cal_file() -> str:
+    candidates = [
+        os.path.join(MODULE_DIR, "config", "calibration.json"),
+        os.path.join(REPO_ROOT, "calibration.json"),
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return ""
+
+
+def parse_microarch_output(stdout: str, arch: str, mode: str, elapsed_host_s: float = 0.0) -> MicroarchMetrics:
+    def grab_int(pat: str, default: int = 0) -> int:
+        m = re.search(pat, stdout)
+        return int(m.group(1)) if m else default
+
+    def grab_float(pat: str, default: float = 0.0) -> float:
+        m = re.search(pat, stdout)
+        return float(m.group(1)) if m else default
+
+    cycles = grab_int(r"sim cycles (\d+)")
+    wall_us = grab_float(r"\(([0-9.]+)\s+us\s+@")
+    dvfs_freq = grab_float(r"@\s+([0-9.]+)\s+GHz\)")
+    host_engine_ms = grab_float(r"\|\s+host\s+([0-9.]+)\s+ms")
+    power_w = grab_float(r"([0-9.]+)\s+W\s+est")
+
+    m_ins = re.search(r"insts (\d+) \| CTAs (\d+) \| reqs->data plane (\d+)", stdout)
+    insts = int(m_ins.group(1)) if m_ins else 0
+    ctas = int(m_ins.group(2)) if m_ins else 0
+    reqs = int(m_ins.group(3)) if m_ins else 0
+    remote = grab_int(r"\(remote (\d+),")
+
+    m_mem = re.search(
+        r"L1 hit (\d+) merge (\d+) miss (\d+) bypass (\d+) \| "
+        r"L2 hit (\d+) merge (\d+) wb (\d+) \| IC hit (\d+) \| HBM (\d+)",
+        stdout,
+    )
+    l1_hit = int(m_mem.group(1)) if m_mem else 0
+    l1_merge = int(m_mem.group(2)) if m_mem else 0
+    l1_miss = int(m_mem.group(3)) if m_mem else 0
+    l1_bypass = int(m_mem.group(4)) if m_mem else 0
+    l2_hit = int(m_mem.group(5)) if m_mem else 0
+    l2_merge = int(m_mem.group(6)) if m_mem else 0
+    l2_wb = int(m_mem.group(7)) if m_mem else 0
+    ic_hit = int(m_mem.group(8)) if m_mem else 0
+    hbm = int(m_mem.group(9)) if m_mem else 0
+
+    utcl1_hit_pct = grab_float(r"UTCL1:\s+hit\s+\d+\s*/\s*miss\s+\d+\s*\(([0-9.]+)%\)")
+    utcl2_hit_pct = grab_float(r"UTCL2:\s+hit\s+\d+\s*/\s*miss\s+\d+\s*\(([0-9.]+)%\)")
+    sqc_hit_pct = grab_float(r"SQC hit \d+ / miss \d+ \(([0-9.]+)%")
+    sl1_hit_pct = grab_float(r"sL1 hit \d+ / miss \d+ \(([0-9.]+)%\)")
+    simt_div = grab_int(r"SIMT div (\d+)")
+
+    m_oc = re.search(
+        r"\[OperandCollector\]\s+dispatched\s+(\d+)\s+\|\s+rf_rd_bank_conflicts\s+(\d+)\s+\|\s+rf_wb_bank_conflicts\s+(\d+)",
+        stdout,
+    )
+    oc_dispatched = int(m_oc.group(1)) if m_oc else 0
+    rf_rd_bank_conflicts = int(m_oc.group(2)) if m_oc else 0
+    rf_wb_bank_conflicts = int(m_oc.group(3)) if m_oc else 0
+
+    roofline_m = re.search(r"\[Roofline[^\]]*\]\s*(.+)", stdout)
+    roofline = roofline_m.group(1).strip() if roofline_m else ""
+
+    stalls: Dict[str, float] = {}
+    stalls_m = re.search(r"\[Stalls[^\]]*\]\s*(.+)", stdout)
+    if stalls_m:
+        for k, v in re.findall(r"([a-zA-Z0-9_]+)\s+([0-9.]+)%", stalls_m.group(1)):
+            stalls[k] = float(v)
+
+    inst_mix: Dict[str, float] = {}
+    mix_m = re.search(r"\[Inst Mix\]\s*(.+)", stdout)
+    if mix_m:
+        for k, v in re.findall(r"\b(MFMA|VALU|SFU|LDS|VMEM|SALU|SMEM|BAR)\s+(\d+)", mix_m.group(1)):
+            inst_mix[k] = float(v)
+
+    ipc = round(insts / float(cycles), 4) if cycles > 0 else 0.0
+
+    return MicroarchMetrics(
+        arch=arch,
+        mode=mode,
+        cycles=cycles,
+        wall_us=wall_us,
+        insts=insts,
+        ctas=ctas,
+        reqs=reqs,
+        ipc=ipc,
+        l1_hit=l1_hit,
+        l1_merge=l1_merge,
+        l1_miss=l1_miss,
+        l1_bypass=l1_bypass,
+        l2_hit=l2_hit,
+        l2_merge=l2_merge,
+        l2_wb=l2_wb,
+        ic_hit=ic_hit,
+        hbm=hbm,
+        remote=remote,
+        utcl1_hit_pct=utcl1_hit_pct,
+        utcl2_hit_pct=utcl2_hit_pct,
+        sqc_hit_pct=sqc_hit_pct,
+        sl1_hit_pct=sl1_hit_pct,
+        simt_div=simt_div,
+        oc_dispatched=oc_dispatched,
+        rf_rd_bank_conflicts=rf_rd_bank_conflicts,
+        rf_wb_bank_conflicts=rf_wb_bank_conflicts,
+        dvfs_freq_ghz=dvfs_freq,
+        power_w=power_w,
+        roofline=roofline,
+        stalls=stalls,
+        inst_mix=inst_mix,
+        raw_stdout=stdout,
+        host_engine_ms=host_engine_ms,
+        elapsed_host_s=round(elapsed_host_s, 4),
+    )
+
+
+class MicroarchRunner:
+    """Executes TraceJob requests against the C++/CUDA HeteroSim-GPU microarchitecture binary."""
+
+    def __init__(
+        self,
+        bin_path: str = "",
+        backend: str = "cpu",
+        threads: int = 4,
+        cal_file: str = "",
+        no_cal: bool = False,
+    ):
+        self.backend = backend
+        self.bin_path = find_binary(backend=backend, explicit_bin=bin_path)
+        self.threads = int(threads)
+        self.cal_file = cal_file or find_default_cal_file()
+        self.no_cal = bool(no_cal)
+
+    def build_command(self, job: TraceJob) -> list:
+        mode = validate_mode(job.mode, "microarch")
+        backend = job.backend or self.backend
+        threads = job.threads or self.threads
+        bin_path = find_binary(backend=backend, explicit_bin=self.bin_path)
+        if not os.path.exists(bin_path):
+            raise FileNotFoundError(
+                f"Microarch binary not found at {bin_path}. Build it with: make -C modules/microarch heterosim_cpu"
+            )
+
+        cmd = [
+            bin_path,
+            "--backend", backend,
+            "--arch", job.arch,
+            "--threads", str(threads),
+            "--fidelity", mode,
+        ]
+        if job.htr_path:
+            cmd += ["--trace", job.htr_path]
+        elif job.workload:
+            cmd += ["--workload", job.workload]
+
+        use_no_cal = self.no_cal if job.no_cal is None else bool(job.no_cal)
+        cal_file = job.cal_file or self.cal_file
+        if use_no_cal:
+            cmd.append("--no-cal")
+        elif cal_file and os.path.exists(cal_file):
+            cmd += ["--cal-file", cal_file]
+
+        if job.extra_args:
+            # Strip any --fidelity flag from passthrough args so TraceJob.mode stays authoritative
+            i = 0
+            while i < len(job.extra_args):
+                tok = job.extra_args[i]
+                if tok == "--fidelity":
+                    i += 2
+                    continue
+                if tok.startswith("--fidelity="):
+                    i += 1
+                    continue
+                cmd.append(tok)
+                i += 1
+        return cmd
+
+    def run(self, job: TraceJob, include_raw_stdout: bool = False) -> MicroarchMetrics:
+        cmd = self.build_command(job)
+        t0 = time.perf_counter()
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+        elapsed = time.perf_counter() - t0
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Microarch simulation failed (rc={proc.returncode}): {' '.join(cmd)}\n{proc.stdout}"
+            )
+        metrics = parse_microarch_output(proc.stdout, arch=job.arch, mode=job.mode, elapsed_host_s=elapsed)
+        if not include_raw_stdout:
+            metrics.raw_stdout = ""
+        return metrics

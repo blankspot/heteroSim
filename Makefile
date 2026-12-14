@@ -1,0 +1,74 @@
+# Root Makefile — delegates C++/CUDA microarchitecture builds to modules/microarch/Makefile
+# and provides unified per-module & end-to-end test targets.
+
+MICROARCH_DIR = modules/microarch
+
+.PHONY: all cpu gpu heterosim_cpu heterosim_cpu_chk heterosim_gpu heterosim_gpu_chk \
+        check check-invariance check-golden check-order check-order-gpu \
+        asan ubsan sensitivity test-microarch test-kernel test-framework test-serving \
+        test-orchestrator test-all clean
+
+all: heterosim_cpu
+cpu: heterosim_cpu
+gpu: heterosim_gpu
+
+heterosim_cpu:
+	$(MAKE) -C $(MICROARCH_DIR) heterosim_cpu
+	cp -f $(MICROARCH_DIR)/heterosim_cpu ./heterosim_cpu
+
+heterosim_cpu_chk:
+	$(MAKE) -C $(MICROARCH_DIR) heterosim_cpu_chk
+	cp -f $(MICROARCH_DIR)/heterosim_cpu_chk ./heterosim_cpu_chk
+
+heterosim_gpu:
+	$(MAKE) -C $(MICROARCH_DIR) heterosim_gpu
+	cp -f $(MICROARCH_DIR)/heterosim_gpu ./heterosim_gpu
+
+heterosim_gpu_chk:
+	$(MAKE) -C $(MICROARCH_DIR) heterosim_gpu_chk
+	cp -f $(MICROARCH_DIR)/heterosim_gpu_chk ./heterosim_gpu_chk
+
+check: check-invariance check-golden
+
+check-golden: heterosim_cpu
+	$(MAKE) -C $(MICROARCH_DIR) check-golden
+
+check-invariance: heterosim_cpu
+	$(MAKE) -C $(MICROARCH_DIR) check-invariance
+
+check-order: heterosim_cpu_chk
+	$(MAKE) -C $(MICROARCH_DIR) check-order
+
+check-order-gpu: heterosim_gpu_chk
+	$(MAKE) -C $(MICROARCH_DIR) check-order-gpu
+
+asan:
+	$(MAKE) -C $(MICROARCH_DIR) asan
+
+ubsan:
+	$(MAKE) -C $(MICROARCH_DIR) ubsan
+
+sensitivity: heterosim_cpu
+	$(MAKE) -C $(MICROARCH_DIR) sensitivity
+
+# Modular standalone & orchestrator test targets
+test-microarch: heterosim_cpu
+	python3 modules/microarch/tests/test_microarch.py
+
+test-kernel: heterosim_cpu
+	python3 modules/kernel_isa/tests/test_kernel_isa.py
+
+test-framework:
+	python3 modules/framework_graph/tests/test_framework_graph.py
+
+test-serving:
+	python3 modules/serving/tests/test_serving.py
+
+test-orchestrator: heterosim_cpu
+	python3 orchestrator/tests/test_orchestrator.py
+
+test-all: check-invariance test-microarch test-kernel test-framework test-serving test-orchestrator
+
+clean:
+	$(MAKE) -C $(MICROARCH_DIR) clean
+	rm -f heterosim_cpu heterosim_cpu_chk heterosim_gpu heterosim_gpu_chk heterosim_cpu_asan heterosim_cpu_ubsan

@@ -1,0 +1,80 @@
+# Layer 1 (`microarch`) 使用文档
+
+## 1. 构建 C++/CUDA 引擎
+
+```bash
+# 构建 CPU 版本（默认 OpenMP 多线程）
+make -C modules/microarch -j$(nproc) heterosim_cpu
+
+# 可选：构建带因果顺序检查的版本或 CUDA 版本
+make -C modules/microarch heterosim_cpu_chk
+make -C modules/microarch heterosim_gpu ARCH=sm_89
+```
+
+---
+
+## 2. 独立运行与结果分析（Python CLI）
+
+通过 `modules.microarch.python.cli` 可独立运行内置微基准或任意 `.htr` 轨迹，并自动输出瓶颈分析报告：
+
+```bash
+# 1. 以 cycle 模式运行 MoE Decode 微基准并输出瓶颈分析
+python3 -m modules.microarch.python.cli \
+  --mode cycle \
+  --arch mi300x-hf \
+  --workload moe-decode \
+  --out runs/ma_cycle.json \
+  --analyze \
+  -- --xcds 2 --cus 4 --experts 8 --tokens 8 --topk 2
+
+# 2. 同时运行 cycle 与 fast 两种模式并生成对比报告
+python3 -m modules.microarch.python.cli \
+  --mode cycle \
+  --arch mi300x-hf \
+  --workload moe-decode \
+  --compare-modes \
+  --analyze \
+  --report-md runs/ma_compare.md \
+  -- --xcds 2 --cus 4 --experts 8 --tokens 8 --topk 2
+
+# 3. 运行外部 .htr 轨迹并关闭经验标定（纯架构参数模式）
+python3 -m modules.microarch.python.cli \
+  --mode cycle \
+  --arch mi300x-hf \
+  --trace modules/microarch/tests/frfcfs_stress.htr \
+  --no-cal \
+  --analyze \
+  -- --xcds 1 --cus 16 --waves 8
+```
+
+### 主要 CLI 参数
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--mode` | `fast` | 仿真模式：`cycle`（严格微架构机理）或 `fast`（实测校准快速模式） |
+| `--arch` | `mi300x-hf` | 架构预设（`toy`, `mi300x`, `mi300x-hf`, `mi300x-8g`, `mi325x`, `mi355x-hf`, `mi355x-8g`） |
+| `--workload` | `moe-decode` | 内置合成工作负载（`attn`, `fmha`, `mla`, `gemm`, `moe`, `moe-decode`, `moe-prefill`） |
+| `--trace` | 空 | 外部 `.htr` 指令轨迹文件路径（设置后覆盖 `--workload`） |
+| `--cal-file` | 自动定位 `config/calibration.json` | 经验标定 JSON 路径 |
+| `--no-cal` | `False` | 关闭经验标定，使用纯硬件架构规格 |
+| `--out` | 空 | 落盘 `MicroarchMetrics` JSON（若带 `--analyze` 同步生成 `*_analysis.json`） |
+| `--analyze` | `False` | 运行 `analyzer.py` 输出缓存命中率、主导 Stall 与瓶颈类型诊断 |
+| `--compare-modes` | `False` | 同时跑 `cycle` 与 `fast` 模式并输出偏差与宿主机加速比 |
+
+---
+
+## 3. 独立测试与回归验证
+
+```bash
+# 1. 窗口/线程/对称性不变量回归（8 组场景）
+make -C modules/microarch check-invariance
+
+# 2. 独立 Python 契约与双模式测试
+python3 modules/microarch/tests/test_microarch.py
+
+# 3. 校准参数 ±10% 灵敏度分析
+make -C modules/microarch sensitivity
+
+# 4. ASan / UBSan 内存安全检查
+make -C modules/microarch asan ubsan
+```

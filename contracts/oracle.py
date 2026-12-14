@@ -1,0 +1,65 @@
+"""
+contracts/oracle.py — Abstract OperatorOracle protocol shared between Layer 2 (kernel_isa)
+and Layer 4 (serving).
+
+Any Layer 2 oracle (cycle-mode KernelSimCache, fast-mode CalibratedAnalyticCache,
+or an offline replay table) implements this minimal surface so Layer 4 can run
+completely decoupled from C++/ISA internals.
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, Protocol, Tuple, runtime_checkable
+
+
+@runtime_checkable
+class OperatorOracle(Protocol):
+    sim_calls: int
+    cache_hits: int
+
+    def run_real_co(
+        self,
+        arch: str,
+        co_name: str,
+        ctas: int,
+        waves: int,
+        loop_iters: int,
+        scale_ctas_cap: int = 304,
+        sharing_mode: str = "private",
+        grid_dim: Optional[Tuple[int, int, int]] = None,
+    ) -> Dict[str, Any]:
+        """Return dict containing at least {'us': float} for executing an AMDGPU .co operator."""
+        ...
+
+    def run_mla_stage1_stage2_persistent(
+        self,
+        arch: str,
+        co_name: str,
+        mla_ctas: int,
+        waves: int,
+        kv_iters: int,
+        reduce_bytes: int,
+        cus: int = 304,
+        grid_dim: Optional[Tuple[int, int, int]] = None,
+    ) -> float:
+        """Return latency in microseconds for persistent 2-stage MLA decode."""
+        ...
+
+    def run_glue_stream(
+        self,
+        arch: str,
+        total_bytes: int,
+        valu_per_line: int = 4,
+        cus: int = 304,
+        tag: str = "glue",
+    ) -> float:
+        """Return latency in microseconds for a memory-bound glue kernel (RMSNorm/RoPE/Quant)."""
+        ...
+
+    def run_xgmi_comm(
+        self,
+        multi_arch: str,
+        msg_bytes: int,
+        mode: str = "allreduce",
+    ) -> float:
+        """Return latency in microseconds for multi-GPU xGMI3 collective communication."""
+        ...

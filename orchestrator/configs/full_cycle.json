@@ -1,0 +1,23 @@
+{
+  "modes": {
+    "framework_graph": "cycle",
+    "kernel_isa": "cycle",
+    "microarch": "cycle",
+    "serving": "cycle"
+  },
+  "profile": "inferencex_dsr1_mi300x_sglang_v0519",
+  "model": "deepseek-r1-671b",
+  "gpu": "mi300x",
+  "parallel": "ep8",
+  "threads": 4,
+  "workload": {
+    "workload_mode": "closed-loop",
+    "concurrencies": [9],
+    "isl": 8192,
+    "osl": 1024,
+    "num_requests": 18,
+    "mtp_k": 1,
+    "mtp_alpha": 0.80,
+    "seed": 42
+  }
+}
