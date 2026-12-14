@@ -176,7 +176,7 @@ class KernelSimCache:
         grid_dim=None,
     ):
         gdim_str = ",".join(str(x) for x in grid_dim) if grid_dim else ""
-        key = ("co_exact", arch, co_name, sim_ctas, waves, sim_loops, sharing_mode, gdim_str, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
+        key = ("co_exact_v3", arch, co_name, sim_ctas, waves, sim_loops, sharing_mode, gdim_str, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
         if key in self.cache:
             self.cache_hits += 1
             return self.cache[key]
@@ -231,54 +231,140 @@ class KernelSimCache:
         self.unrolled_provenance[bn] = (val, f"heuristic:mfma_static({mfma_static})/32")
         return val
 
+    def _resolve_effective_loop_iters(self, co_name, waves, loop_iters, op_meta=None):
+        """Derive exact compiled primary-loop trip count for GEMM/FMoE `.co` binaries via FLOP conservation.
+
+        Real AITER GEMM/FMoE `.co` binaries unroll their inner K-loop by 2x..8x (e.g. `K_per_iter = 768`
+        in `fp8gemm_128x128.co`, `1024` in `gfx950_f4gemm_128x128.co`, `384` in `bf16gemm_64x64.co`).
+        Passing logical `K // 128` directly as loop iterations overcounts MFMA work by the unroll factor.
+        We compute `K_per_iter` directly from the binary's decoded primary-loop MFMA instructions.
+        """
+        meta = op_meta or {}
+        op_type = str(meta.get("op_type", "")).lower()
+        bn = os.path.basename(str(co_name or "")).lower()
+        is_gemm_or_fmoe = (
+            op_type in ("gemm", "fmoe", "fmoe_s1", "fmoe_s2")
+            or any(tag in bn for tag in ("gemm", "fmoe", "f8_block_scale"))
+        )
+        if not is_gemm_or_fmoe:
+            return float(loop_iters)
+        co_path = resolve_co_path(co_name, co_dir=self.co_dir, repo_root=self.repo_root)
+        if not os.path.exists(co_path):
+            return float(loop_iters)
+        try:
+            from modules.kernel_isa.src.isa_extractor import inspect_co_primary_loop
+            geom = inspect_co_primary_loop(co_path)
+        except Exception:
+            return float(loop_iters)
+        if geom.get("cfg_loops", 0) <= 0 or geom.get("prim_mfma_flops_per_wave", 0) <= 0:
+            return float(loop_iters)
+
+        # Infer kernel native output tile (BM, BN) from filename first (ground truth of the compiled .co),
+        # falling back to op_meta tile hints.
+        tile_bm = 0
+        tile_bn = 0
+        m_tile = re.search(r"(?:^|_)(\d+)x(\d+)(?:_|\.|$)", bn)
+        if m_tile:
+            tile_bm, tile_bn = int(m_tile.group(1)), int(m_tile.group(2))
+        elif "subgu_256" in bn:
+            tile_bm, tile_bn = 32, 256
+        elif "mi350_x128" in bn:
+            tile_bm, tile_bn = 128, 128
+        if tile_bm <= 0 or tile_bn <= 0:
+            tile_bm = int(meta.get("tile_bm") or 0)
+            tile_bn = int(meta.get("tile_bn") or 0)
+
+        is_fused_gu = ("g1u1" in bn or "subgu" in bn) and int(meta.get("stage", 1)) != 2
+        wg_flops_per_iter = float(max(1, int(waves))) * float(geom["prim_mfma_flops_per_wave"])
+        k_per_iter = 0.0
+        if tile_bm > 0 and tile_bn > 0:
+            eff_bn = (2.0 * tile_bn) if is_fused_gu else float(tile_bn)
+            k_per_iter = wg_flops_per_iter / (2.0 * float(tile_bm) * eff_bn)
+        elif geom.get("prim_unique_dsts", 0) >= 4 and geom.get("prim_k_per_dst", 0.0) > 0.0:
+            k_per_iter = float(geom["prim_k_per_dst"])
+
+        if k_per_iter <= 0.0:
+            return float(loop_iters)
+
+        # Exact K reduction dimension from op_meta when available, else logical loop_iters * tile_bk
+        tile_bk = float(meta.get("tile_bk") or 128.0)
+        k_dim = 0.0
+        if op_type == "gemm" and meta.get("K"):
+            k_dim = float(meta["K"])
+        elif op_type in ("fmoe", "fmoe_s1", "fmoe_s2"):
+            stage = int(meta.get("stage", 2 if op_type == "fmoe_s2" else 1))
+            if stage == 2 and meta.get("moe_inter_local"):
+                k_dim = float(meta["moe_inter_local"])
+            elif meta.get("H"):
+                k_dim = float(meta["H"])
+        if k_dim > 0.0:
+            return max(0.25, k_dim / k_per_iter)
+        return max(0.25, float(loop_iters) * (tile_bk / k_per_iter))
+
     def _run_co_wave(self, arch, co_name, sim_ctas, waves, loop_iters, sharing_mode="private", grid_dim=None):
+        eff_iters = max(0.25, float(loop_iters))
         if co_name in self._zero_loop_cos:
             r0 = self._run_co_exact(arch, co_name, sim_ctas, waves, 1, sharing_mode=sharing_mode, grid_dim=grid_dim)
             baked = self._infer_unrolled_iters(co_name, r0.get("mfma_static", 64))
-            scale = float(loop_iters) / baked
+            scale = eff_iters / baked
             return r0["us"] * scale, r0["freq_ghz"], int(r0.get("cycles", 0) * scale)
-        if loop_iters <= 4:
+        is_exact_small_int = (eff_iters <= 4.0 and abs(eff_iters - round(eff_iters)) < 1e-3 and round(eff_iters) >= 1)
+        if is_exact_small_int:
+            n_int = int(round(eff_iters))
             r = self._run_co_exact(
-                arch, co_name, sim_ctas, waves, loop_iters,
+                arch, co_name, sim_ctas, waves, n_int,
                 sharing_mode=sharing_mode, grid_dim=grid_dim,
             )
             if r.get("cfg_loops", 1) == 0:
                 self._zero_loop_cos.add(co_name)
                 baked = self._infer_unrolled_iters(co_name, r.get("mfma_static", 64))
-                scale = float(loop_iters) / baked
+                scale = eff_iters / baked
                 return r["us"] * scale, r["freq_ghz"], int(r.get("cycles", 0) * scale)
             return r["us"], r["freq_ghz"], r.get("cycles", 0)
+        l1, l2 = 2, 4
         r1 = self._run_co_exact(
-            arch, co_name, sim_ctas, waves, 2,
+            arch, co_name, sim_ctas, waves, l1,
             sharing_mode=sharing_mode, grid_dim=grid_dim,
         )
         if r1.get("cfg_loops", 1) == 0:
             self._zero_loop_cos.add(co_name)
             baked = self._infer_unrolled_iters(co_name, r1.get("mfma_static", 64))
-            return r1["us"] * (float(loop_iters) / baked), r1["freq_ghz"], int(r1.get("cycles", 0) * float(loop_iters) / baked)
+            return r1["us"] * (eff_iters / baked), r1["freq_ghz"], int(r1.get("cycles", 0) * eff_iters / baked)
         r2 = self._run_co_exact(
-            arch, co_name, sim_ctas, waves, 4,
+            arch, co_name, sim_ctas, waves, l2,
             sharing_mode=sharing_mode, grid_dim=grid_dim,
         )
         if r2["us"] < r1["us"]:
+            # Retry with warmer steady-state pair (3, 6) to eliminate cold-cache/DVFS window transient
+            l1, l2 = 3, 6
+            r1 = self._run_co_exact(
+                arch, co_name, sim_ctas, waves, l1,
+                sharing_mode=sharing_mode, grid_dim=grid_dim,
+            )
+            r2 = self._run_co_exact(
+                arch, co_name, sim_ctas, waves, l2,
+                sharing_mode=sharing_mode, grid_dim=grid_dim,
+            )
+        if r2["us"] < r1["us"]:
             msg = (
                 f"Non-monotonic 2-pt finite-diff on {os.path.basename(co_name)} "
-                f"(arch={arch}, ctas={sim_ctas}): T(4)={r2['us']:.3f}us < T(2)={r1['us']:.3f}us"
+                f"(arch={arch}, ctas={sim_ctas}): T({l2})={r2['us']:.3f}us < T({l1})={r1['us']:.3f}us"
             )
             if self.strict_monotonic:
                 raise ValueError(msg)
             self.non_monotonic_warnings.append(msg)
-            print(f"[WARN] {msg}; falling back to conservative linear upper bound T(2)/2 per iter", file=sys.stderr)
-            dt_iter = r1["us"] / 2.0
+            print(f"[WARN] {msg}; falling back to conservative linear upper bound T({l1})/{l1} per iter", file=sys.stderr)
+            dt_iter = r1["us"] / float(l1)
             t_fixed = 0.0
-            dc_iter = r1.get("cycles", 0) / 2.0
+            dc_iter = r1.get("cycles", 0) / float(l1)
             c_fixed = 0.0
         else:
-            dt_iter = (r2["us"] - r1["us"]) / 2.0
-            t_fixed = max(0.0, r1["us"] - 2.0 * dt_iter)
-            dc_iter = max(0.0, (r2.get("cycles", 0) - r1.get("cycles", 0)) / 2.0)
-            c_fixed = max(0.0, r1.get("cycles", 0) - 2.0 * dc_iter)
-        return t_fixed + loop_iters * dt_iter, r2["freq_ghz"], int(c_fixed + loop_iters * dc_iter)
+            span = float(l2 - l1)
+            dt_iter = (r2["us"] - r1["us"]) / span
+            t_fixed = max(0.0, r1["us"] - float(l1) * dt_iter)
+            dc_iter = max(0.0, (r2.get("cycles", 0) - r1.get("cycles", 0)) / span)
+            c_fixed = max(0.0, r1.get("cycles", 0) - float(l1) * dc_iter)
+        return t_fixed + eff_iters * dt_iter, r2["freq_ghz"], int(c_fixed + eff_iters * dc_iter)
 
     def run_real_co(
         self,
@@ -290,9 +376,10 @@ class KernelSimCache:
         scale_ctas_cap=304,
         sharing_mode="private",
         grid_dim=None,
+        op_meta=None,
     ):
         ctas = max(1, int(ctas))
-        loop_iters = max(1, int(loop_iters))
+        eff_iters = self._resolve_effective_loop_iters(co_name, waves, max(1, int(loop_iters)), op_meta=op_meta)
         cap = max(1, int(scale_ctas_cap))
         full_waves = ctas // cap
         tail_ctas = ctas % cap
@@ -301,14 +388,14 @@ class KernelSimCache:
         freq_ghz = 2.1
         if full_waves > 0:
             fw_us, freq_ghz, fw_cyc = self._run_co_wave(
-                arch, co_name, cap, waves, loop_iters,
+                arch, co_name, cap, waves, eff_iters,
                 sharing_mode=sharing_mode, grid_dim=grid_dim,
             )
             total_us += full_waves * fw_us
             total_cycles += full_waves * fw_cyc
         if tail_ctas > 0:
             tw_us, freq_ghz, tw_cyc = self._run_co_wave(
-                arch, co_name, tail_ctas, waves, loop_iters,
+                arch, co_name, tail_ctas, waves, eff_iters,
                 sharing_mode=sharing_mode, grid_dim=grid_dim,
             )
             total_us += tw_us
@@ -325,6 +412,7 @@ class KernelSimCache:
         reduce_bytes,
         cus=304,
         grid_dim=None,
+        op_meta=None,
     ):
         sim_ctas = min(max(1, int(mla_ctas)), max(1, int(cus)))
         sim_loops = min(max(1, int(kv_iters)), 4)
@@ -449,15 +537,67 @@ class KernelSimCache:
 
         return base["us"] * iter_scale
 
-    def run_xgmi_comm(self, multi_arch, msg_bytes, mode="allreduce"):
+    def run_xgmi_comm(
+        self,
+        multi_arch,
+        msg_bytes,
+        mode="allreduce",
+        num_gpus=8,
+        gpus_per_node=8,
+        rdma_bw_gbps=None,
+        rdma_lat_us=None,
+        topk=8,
+    ):
         msg_bytes = max(4096, int(msg_bytes))
+        gpn = max(1, int(gpus_per_node or 8))
+        n_total = max(2, int(num_gpus))
+        if mode == "p2p" or n_total > gpn:
+            # Multi-node (> gpus_per_node) or inter-node P2P: combine Layer-1 cycle-accurate
+            # intra-node xGMI3 simulation with first-principles rail-optimized RDMA/RoCEv2 fabric.
+            from .fast_oracle import CalibratedAnalyticCache
+            net = CalibratedAnalyticCache()
+            if mode in ("p2p", "xgpu_barrier"):
+                return net.run_xgmi_comm(
+                    multi_arch, msg_bytes, mode=mode, num_gpus=n_total,
+                    gpus_per_node=gpn, rdma_bw_gbps=rdma_bw_gbps, rdma_lat_us=rdma_lat_us, topk=topk,
+                )
+            num_nodes = max(2, int(math.ceil(n_total / float(gpn))))
+            intra_g = min(n_total, gpn)
+            hw = net._hw(multi_arch)
+            rdma_bw, one_way_rdma_us = net._eval_rdma_fabric(hw, num_nodes, rdma_bw_gbps, rdma_lat_us)
+            hbm_bw = float(hw["hbm_peak_gbps"]) * float(hw["hbm_stream_eff"])
+            log_nodes = max(1.0, math.ceil(math.log2(float(num_nodes))))
+            if mode == "allreduce":
+                t_intra = self.run_xgmi_comm(multi_arch, msg_bytes, mode="allreduce", num_gpus=intra_g, gpus_per_node=gpn)
+                rail_shard = float(msg_bytes) / float(intra_g)
+                inter_factor = 2.0 * float(num_nodes - 1) / float(num_nodes)
+                t_inter = (
+                    2.0 * log_nodes * one_way_rdma_us
+                    + (inter_factor * rail_shard / (rdma_bw * 1e3))
+                    + (2.0 * rail_shard / (hbm_bw * 1e3))
+                )
+                return round(t_intra + t_inter, 3)
+            # Multi-node hierarchical All-to-All (DeepEP / MoRI-EP):
+            f_intra = float(intra_g - 1) / float(n_total - 1)
+            f_inter = float(n_total - intra_g) / float(n_total - 1)
+            k_tok = max(1, int(topk))
+            p_hit_node = 1.0 - math.pow(1.0 - 1.0 / float(num_nodes), float(k_tok))
+            gamma = min(1.0, max(1.0 / float(k_tok), p_hit_node / (float(k_tok) / float(num_nodes))))
+            s_intra = max(4096, int(round(msg_bytes * (f_intra + f_inter * (float(intra_g - 1) / float(intra_g))))))
+            t_intra = self.run_xgmi_comm(multi_arch, s_intra, mode="alltoall", num_gpus=intra_g, gpus_per_node=gpn)
+            s_rdma = float(msg_bytes) * f_inter * gamma
+            t_rdma = (2.0 * one_way_rdma_us + 0.35 * log_nodes) + (s_rdma / (rdma_bw * 1e3)) + (2.0 * s_rdma / (hbm_bw * 1e3))
+            return round(max(t_intra, t_rdma) + 0.25 * min(t_intra, t_rdma), 3)
+
+        n_gpu = max(2, min(8, n_total))
+        peers = n_gpu - 1
         bucket = max(4096, ((msg_bytes + 65535) // 65536) * 65536) if msg_bytes > 65536 else msg_bytes
-        key = ("comm", multi_arch, mode, bucket, self.fidelity, self.no_cal, self._cal_sig)
+        key = ("comm", multi_arch, mode, n_gpu, bucket, self.fidelity, self.no_cal, self._cal_sig)
         if key in self.cache:
             self.cache_hits += 1
             return self.cache[key]["us"]
 
-        htr_path = os.path.join(self.tmp_dir, f"comm_{mode}_{bucket}.htr")
+        htr_path = os.path.join(self.tmp_dir, f"comm_{mode}_g{n_gpu}_{bucket}.htr")
         waves_per_wg = 4
         lines_per_op = 4
         bytes_per_op = lines_per_op * LINE_BYTES
@@ -467,22 +607,22 @@ class KernelSimCache:
             total_ops = max(1, (bucket + bytes_per_op - 1) // bytes_per_op)
             ops_per_wave = max(1, (total_ops + cus_per_gpu * waves_per_wg - 1) // (cus_per_gpu * waves_per_wg))
             with open(htr_path, "w", encoding="utf-8") as f:
-                f.write(f"# Custom OneShot P2P AllReduce ({bucket} B)\n")
-                for src in range(8):
+                f.write(f"# Custom OneShot P2P AllReduce ({n_gpu} GPUs, {bucket} B)\n")
+                for src in range(n_gpu):
                     lbase = (src << GPU_SHIFT) + 0x10000000
                     for u in range(cus_per_gpu):
                         f.write(f"WG gpu={src} xcd={u % 8} vgprs=48 lds=0\n")
                         for w in range(waves_per_wg):
                             f.write("WAVE\n")
                             w_off = (u * waves_per_wg + w) * ops_per_wave * bytes_per_op
-                            if w == 0 and u < 7:
-                                peer = (src + 1 + u) % 8
+                            if w == 0 and u < peers:
+                                peer = (src + 1 + u) % n_gpu
                                 f.write(f"ATOMIC 0x{(peer << GPU_SHIFT) + 0x10000 + src * 128:x} 1 sc1\n")
                                 f.write("WAITCNT 0 -1\n")
                             f.write(f"LOOP {ops_per_wave} {bytes_per_op}\n")
                             f.write(f"LD 0x{lbase + w_off:x} {lines_per_op} sc0\n")
-                            for p in range(1, 8):
-                                peer = (src + p) % 8
+                            for p in range(1, n_gpu):
+                                peer = (src + p) % n_gpu
                                 f.write(f"LD 0x{(peer << GPU_SHIFT) + 0x10000000 + w_off:x} {lines_per_op} sc0\n")
                             f.write("WAITCNT 4 -1\nALU\nALU\n")
                             f.write(f"ST 0x{lbase + 0x08000000 + w_off:x} {lines_per_op}\n")
@@ -491,8 +631,8 @@ class KernelSimCache:
         elif mode == "xgpu_barrier":
             wgs_per_gpu = 32
             with open(htr_path, "w", encoding="utf-8") as f:
-                f.write("# 8-GPU xGMI3 grid_sync + XGpuSync Epoch Barrier (barrier.cuh)\n")
-                for src in range(8):
+                f.write(f"# {n_gpu}-GPU xGMI3 grid_sync + XGpuSync Epoch Barrier (barrier.cuh)\n")
+                for src in range(n_gpu):
                     lbar = (src << GPU_SHIFT) + 0x00020000
                     for u in range(wgs_per_gpu):
                         f.write(f"WG gpu={src} xcd={u % 8} vgprs=48 lds=0\n")
@@ -502,24 +642,24 @@ class KernelSimCache:
                                 f.write(f"ATOMIC 0x{lbar:x} 1 sc1\nWAITCNT 0 -1\n")
                                 f.write(f"LD 0x{lbar:x} 1 sc1\nWAITCNT 0 -1\n")
                                 if u == 0:
-                                    for p in range(1, 8):
-                                        peer = (src + p) % 8
+                                    for p in range(1, n_gpu):
+                                        peer = (src + p) % n_gpu
                                         f.write(f"ST 0x{(peer << GPU_SHIFT) + 0x00030000 + src * 128:x} 1 sc1\n")
                                     f.write("WAITCNT 0 -1\n")
-                                peer = (src + 1 + (u % 7)) % 8
+                                peer = (src + 1 + (u % peers)) % n_gpu
                                 f.write(f"LD 0x{(peer << GPU_SHIFT) + 0x00030000 + peer * 128:x} 1 sc1\nWAITCNT 0 -1\n")
                             f.write("EXIT\nENDWAVE\n")
                         f.write("ENDWG\n")
         elif mode in ("petit_direct_push", "petit_combine_sync"):
-            per_peer_bytes = max(bytes_per_op, bucket // 7)
+            per_peer_bytes = max(bytes_per_op, bucket // peers)
             cus_per_peer = 4 if per_peer_bytes <= 1024 * 1024 else 8
             ops_peer = max(1, (per_peer_bytes + bytes_per_op - 1) // bytes_per_op)
             ops_per_wave = max(1, (ops_peer + cus_per_peer * waves_per_wg - 1) // (cus_per_peer * waves_per_wg))
             with open(htr_path, "w", encoding="utf-8") as f:
-                f.write(f"# 8-GPU xGMI3 {mode} ({bucket} B, {per_peer_bytes} B/peer)\n")
-                for src in range(8):
+                f.write(f"# {n_gpu}-GPU xGMI3 {mode} ({bucket} B, {per_peer_bytes} B/peer)\n")
+                for src in range(n_gpu):
                     lbar = (src << GPU_SHIFT) + 0x00020000
-                    for dst in range(8):
+                    for dst in range(n_gpu):
                         if dst == src:
                             continue
                         rbase = (dst << GPU_SHIFT) + (src << 26)
@@ -544,18 +684,18 @@ class KernelSimCache:
                             f.write("ENDWG\n")
         else:
             if mode == "allreduce":
-                per_peer_bytes = max(bytes_per_op, (bucket * 2) // 8)
+                per_peer_bytes = max(bytes_per_op, (bucket * 2) // n_gpu)
             else:
-                # msg_bytes is already the (N-1)/N remote all-to-all volume distributed across 7 peers
-                per_peer_bytes = max(bytes_per_op, bucket // 7)
+                # msg_bytes is already the (N-1)/N remote all-to-all volume distributed across (N-1) peers
+                per_peer_bytes = max(bytes_per_op, bucket // peers)
             cus_per_peer = 4 if per_peer_bytes <= 1024 * 1024 else 8
             ops_peer = max(1, (per_peer_bytes + bytes_per_op - 1) // bytes_per_op)
             ops_per_wave = max(1, (ops_peer + cus_per_peer * waves_per_wg - 1) // (cus_per_peer * waves_per_wg))
             with open(htr_path, "w", encoding="utf-8") as f:
-                f.write(f"# 8-GPU xGMI3 {mode} ({bucket} B, {per_peer_bytes} B/peer)\n")
-                for src in range(8):
+                f.write(f"# {n_gpu}-GPU xGMI3 {mode} ({bucket} B, {per_peer_bytes} B/peer)\n")
+                for src in range(n_gpu):
                     lbar = (src << GPU_SHIFT) + 0x00020000
-                    for dst in range(8):
+                    for dst in range(n_gpu):
                         if dst == src:
                             continue
                         rbase = (dst << GPU_SHIFT) + (src << 26)

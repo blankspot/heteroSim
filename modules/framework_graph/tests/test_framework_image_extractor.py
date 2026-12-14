@@ -32,13 +32,13 @@ class FastAnalyticCache:
         self.cache_hits = 0
 
     def run_real_co(self, arch, co_name, ctas, waves, loop_iters, scale_ctas_cap=304,
-                    sharing_mode="private", grid_dim=None):
+                    sharing_mode="private", grid_dim=None, op_meta=None):
         self.sim_calls += 1
         waves_eff = max(1.0, ctas / float(max(1, scale_ctas_cap)))
         return {"us": round(12.0 + waves_eff * max(1, loop_iters) * 1.8, 3)}
 
     def run_mla_stage1_stage2_persistent(self, arch, co_name, ctas, waves, kv_iters,
-                                         reduce_bytes, cus=304, grid_dim=None):
+                                         reduce_bytes, cus=304, grid_dim=None, op_meta=None):
         self.sim_calls += 1
         waves_eff = max(1.0, ctas / float(max(1, cus)))
         return round(18.0 + waves_eff * max(1, kv_iters) * 2.1 + reduce_bytes / 1e7, 3)
@@ -47,7 +47,7 @@ class FastAnalyticCache:
         self.sim_calls += 1
         return round(4.0 + (nbytes / 3.5e6) * (1.0 + 0.05 * valu_per_line), 3)
 
-    def run_xgmi_comm(self, multi_arch, nbytes, mode="alltoall"):
+    def run_xgmi_comm(self, multi_arch, nbytes, mode="alltoall", num_gpus=8, **kwargs):
         self.sim_calls += 1
         return round(8.0 + nbytes / 4.0e5, 3)
 
@@ -252,7 +252,7 @@ def main():
 
         sg_oracle = HeteroSimStepOracle(cache, model, gpu, sg_prof, parallel="ep8", mtp_k=1, exec_graph=graph)
         sg_des = SingleNodeServingDES(sg_oracle, model, gpu, sg_prof, parallel="ep8", seed=42)
-        sg_res = sg_des.run(concurrency=16, num_requests=32, isl=4096, osl=256, prefix_hit_rate=0.25)
+        sg_res = sg_des.run(concurrency=16, num_requests=48, isl=4096, osl=256, prefix_hit_rate=0.25)
 
         vl_oracle = HeteroSimStepOracle(cache, model, gpu, vl_prof, parallel="ep8", mtp_k=1)
         vl_des = SingleNodeServingDES(vl_oracle, model, gpu, vl_prof, parallel="ep8", seed=42)

@@ -26,6 +26,7 @@ class OperatorOracle(Protocol):
         scale_ctas_cap: int = 304,
         sharing_mode: str = "private",
         grid_dim: Optional[Tuple[int, int, int]] = None,
+        op_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Return dict containing at least {'us': float} for executing an AMDGPU .co operator."""
         ...
@@ -40,6 +41,7 @@ class OperatorOracle(Protocol):
         reduce_bytes: int,
         cus: int = 304,
         grid_dim: Optional[Tuple[int, int, int]] = None,
+        op_meta: Optional[Dict[str, Any]] = None,
     ) -> float:
         """Return latency in microseconds for persistent 2-stage MLA decode."""
         ...
@@ -60,6 +62,11 @@ class OperatorOracle(Protocol):
         multi_arch: str,
         msg_bytes: int,
         mode: str = "allreduce",
+        num_gpus: int = 8,
+        gpus_per_node: int = 8,
+        rdma_bw_gbps: Optional[float] = None,
+        rdma_lat_us: Optional[float] = None,
+        topk: int = 8,
     ) -> float:
-        """Return latency in microseconds for multi-GPU xGMI3 collective communication."""
+        """Return latency in microseconds for single-node xGMI3 or multi-node xGMI3+RDMA collectives."""
         ...

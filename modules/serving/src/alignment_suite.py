@@ -31,9 +31,18 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from modules.kernel_isa import CalibratedAnalyticCache, GPU_REGISTRY, INFERENCEX_REF, KernelSimCache
-from modules.framework_graph import default_profiles_dir, load_framework_profile, load_model_spec, parse_launch_command
+from modules.kernel_isa.src.gpu_registry import default_manifest_path
+from modules.framework_graph import (
+    build_graph_from_model_spec,
+    default_profiles_dir,
+    load_framework_profile,
+    load_model_spec,
+    parse_launch_command,
+)
+from modules.framework_graph.src.adapter import resolve_parallel_topology
 from modules.serving.src.des_engine import SingleNodeServingDES
 from modules.serving.src.fast_engine import SteadyStateServingModel
+from modules.serving.src.pd_disagg import DisaggregatedPDServingModel
 from modules.serving.src.step_oracle import HeteroSimStepOracle
 
 PROFILES_DIR = default_profiles_dir()
@@ -54,11 +63,31 @@ def _run_des(cache, model_key, gpu_key, profile, parallel, concurrency, isl, osl
     model = load_model_spec(model_key, precision=precision, kv_dtype=kv_dtype)
     eff_gpus = int(parallel[2:]) if (parallel.startswith("tp") and parallel[2:].isdigit()) else 8
     gpu = _gpu_cfg(gpu_key, eff_gpus=eff_gpus)
-    oracle = HeteroSimStepOracle(cache, model, gpu, profile, parallel=parallel, mtp_k=mtp_k, mtp_alpha=mtp_alpha)
+    topo = resolve_parallel_topology(parallel=parallel, num_gpus=eff_gpus, profile=profile, model=model)
+    exec_graph = build_graph_from_model_spec(
+        model,
+        framework=profile.get("framework", "sglang"),
+        parallel=parallel,
+        tp_size=topo["attn_tp_size"],
+        dp_size=topo["dp_size"],
+        ep_size=topo["ep_size"],
+        gfx_arch=gpu["gfx_arch"],
+        manifest_path=default_manifest_path(),
+        profile=profile,
+        topology=topo,
+    )
+    oracle = HeteroSimStepOracle(
+        cache, model, gpu, profile, parallel=parallel, mtp_k=mtp_k, mtp_alpha=mtp_alpha,
+        exec_graph=exec_graph, topology=topo,
+    )
     engine_cls = SingleNodeServingDES if _ACTIVE_SERVING_MODE == "cycle" else SteadyStateServingModel
-    des = engine_cls(oracle, model, gpu, profile, parallel=parallel, seed=42)
-    n_req = num_reqs if num_reqs is not None else max(concurrency, min(concurrency * 2, 64))
-    res = des.run(mode="closed-loop", concurrency=concurrency, num_requests=n_req, isl=isl, osl=osl, warmup_reqs=0)
+    des = engine_cls(oracle, model, gpu, profile, parallel=parallel, seed=42, topology=topo)
+    # Run enough requests (>= 4*concurrency, 5*concurrency for C<=48) so DES completes a full
+    # 2*C warmup phase before opening the stationary steady-state measurement window.
+    base_reqs = num_reqs if num_reqs is not None else max(concurrency * 4, 24)
+    mult = 5 if concurrency <= 48 else 4
+    n_req = max(base_reqs, concurrency * mult)
+    res = des.run(mode="closed-loop", concurrency=concurrency, num_requests=n_req, isl=isl, osl=osl, warmup_reqs=None)
     res["output_tok_s"] = res["out_tok_s_gpu"] * eff_gpus
     res["interactivity_tok_s"] = res["interactivity"]
     res["total_tok_s_per_gpu"] = res["tot_tok_s_gpu"]
@@ -268,9 +297,9 @@ def run_axis5_kimi_mi350x(cache):
     prof_fused["fused_decode_mla"] = True
     ref = prof_unfused["measured_reference"]
 
-    r_c1, _ = _run_des(cache, "kimi-k2.5", "mi350x", prof_unfused, "tp4", concurrency=1, isl=1000, osl=256, num_reqs=4)
-    r_c16, _ = _run_des(cache, "kimi-k2.5", "mi350x", prof_unfused, "tp4", concurrency=16, isl=1000, osl=256, num_reqs=16)
-    r_c1_fused, _ = _run_des(cache, "kimi-k2.5", "mi350x", prof_fused, "tp4", concurrency=1, isl=1000, osl=256, num_reqs=4)
+    r_c1, _ = _run_des(cache, "kimi-k2.5", "mi350x", prof_unfused, "tp4", concurrency=1, isl=1000, osl=1000, num_reqs=5)
+    r_c16, _ = _run_des(cache, "kimi-k2.5", "mi350x", prof_unfused, "tp4", concurrency=16, isl=1000, osl=1000, num_reqs=64)
+    r_c1_fused, _ = _run_des(cache, "kimi-k2.5", "mi350x", prof_fused, "tp4", concurrency=1, isl=1000, osl=1000, num_reqs=5)
 
     ref_scale = round(ref["1k_1k_c16"]["output_tok_s"] / ref["1k_1k_c1"]["output_tok_s"], 2)
     sim_scale = round(r_c16["output_tok_s"] / max(1e-6, r_c1["output_tok_s"]), 2)
@@ -311,6 +340,188 @@ def run_axis5_kimi_mi350x(cache):
     }
 
 
+def _interp_pareto_at_interactivity(points, target_inter):
+    """
+    Linearly interpolate (interactivity -> tot_tok_s_gpu) along a monotonically decreasing
+    (interactivity, throughput) Pareto sweep without any fitting parameters.
+    """
+    pts = sorted(points, key=lambda x: x[0], reverse=True)  # high interactivity -> low
+    if target_inter >= pts[0][0]:
+        return pts[0][1]
+    if target_inter <= pts[-1][0]:
+        return pts[-1][1]
+    for i in range(len(pts) - 1):
+        i_hi, t_hi = pts[i]
+        i_lo, t_lo = pts[i + 1]
+        if i_hi >= target_inter >= i_lo:
+            frac = (i_hi - target_inter) / max(1e-6, i_hi - i_lo)
+            return t_hi + frac * (t_lo - t_hi)
+    return pts[-1][1]
+
+
+def _sweep_fast_pareto(cache, model_key, gpu_key, profile, parallel, concs, isl=8192, osl=1024,
+                       mtp_k=0, precision=None, kv_dtype="fp8"):
+    model = load_model_spec(model_key, precision=precision, kv_dtype=kv_dtype)
+    eff_gpus = int(parallel[2:]) if (parallel.startswith("tp") and parallel[2:].isdigit()) else 8
+    gpu = _gpu_cfg(gpu_key, eff_gpus=eff_gpus)
+    topo = resolve_parallel_topology(parallel=parallel, num_gpus=eff_gpus, profile=profile, model=model)
+    exec_graph = build_graph_from_model_spec(
+        model,
+        framework=profile.get("framework", "vllm"),
+        parallel=parallel,
+        tp_size=topo["attn_tp_size"],
+        dp_size=topo["dp_size"],
+        ep_size=topo["ep_size"],
+        gfx_arch=gpu["gfx_arch"],
+        manifest_path=default_manifest_path(),
+        profile=profile,
+        topology=topo,
+    )
+    oracle = HeteroSimStepOracle(
+        cache, model, gpu, profile, parallel=parallel, mtp_k=mtp_k, mtp_alpha=0.80,
+        exec_graph=exec_graph, topology=topo,
+    )
+    eng = SteadyStateServingModel(oracle, model, gpu, profile, parallel=parallel, topology=topo)
+    pts = []
+    for c in concs:
+        r = eng.run(concurrency=c, isl=isl, osl=osl)
+        pts.append((float(r["interactivity"]), float(r["tot_tok_s_gpu"])))
+    return pts
+
+
+def run_axis6_llama33_blind(cache):
+    """
+    Axis 6 (Blind Validation): SemiAnalysis InferenceX Llama-3.3-70B on MI300X & MI355X
+    (vLLM, 8K/1K, FP8 & FP4) — unseen dense model with zero calibration fitting.
+    Published Ground Truth (SemiAnalysis InferenceX):
+      - MI300X FP8 @ ~50 tok/s/user: 1,482 tok/s/chip
+      - MI355X FP8 @ ~50 tok/s/user: 2,613 tok/s/chip
+      - MI355X FP4 @ ~50 tok/s/user: 2,878 tok/s/chip
+      - MI355X FP4 @ ~30 tok/s/user: 5,337 tok/s/chip
+    """
+    prof = load_framework_profile("vllm")
+    prof["kv_cache_dtype"] = "fp8"
+    prof["hip_graph_mode"] = "full_and_piecewise"
+    prof["chunked_prefill_size"] = 16384
+    prof["max_prefill_tokens"] = 16384
+
+    pts_300_fp8 = _sweep_fast_pareto(cache, "llama-3.3-70b", "mi300x", prof, "tp4", [8, 16, 24, 32, 48, 64], precision="fp8")
+    pts_355_fp8 = _sweep_fast_pareto(cache, "llama-3.3-70b", "mi355x", prof, "tp4", [8, 16, 24, 32, 48, 64], precision="fp8")
+    pts_355_fp4 = _sweep_fast_pareto(cache, "llama-3.3-70b", "mi355x", prof, "tp4", [8, 16, 32, 48, 64, 96], precision="fp4")
+
+    specs = [
+        ("MI300X FP8 (TP=4) @ 50u", pts_300_fp8, 50.0, 1482.0),
+        ("MI355X FP8 (TP=4) @ 50u", pts_355_fp8, 50.0, 2613.0),
+        ("MI355X FP4 (TP=4) @ 50u", pts_355_fp4, 50.0, 2878.0),
+        ("MI355X FP4 (TP=4) @ 30u", pts_355_fp4, 30.0, 5337.0),
+    ]
+    cases = []
+    for label, pts, tgt_u, ref_tok in specs:
+        sim_tok = round(_interp_pareto_at_interactivity(pts, tgt_u), 1)
+        cases.append({
+            "case": label,
+            "target_interactivity": tgt_u,
+            "ref_tot_per_chip": ref_tok,
+            "sim_tot_per_chip": sim_tok,
+            "err_pct": _pct_err(sim_tok, ref_tok),
+        })
+    mape = round(sum(abs(c["err_pct"]) for c in cases) / len(cases), 2)
+    trend_ok = (
+        cases[1]["sim_tot_per_chip"] > cases[0]["sim_tot_per_chip"]  # MI355X FP8 > MI300X FP8
+        and cases[2]["sim_tot_per_chip"] > cases[1]["sim_tot_per_chip"]  # MI355X FP4 > MI355X FP8
+        and cases[3]["sim_tot_per_chip"] > cases[2]["sim_tot_per_chip"]  # 30u > 50u throughput
+    )
+    return {
+        "axis": "Axis 6: Blind Validation — InferenceX Llama-3.3-70B (MI300X/MI355X FP8/FP4)",
+        "trend_ok": trend_ok,
+        "mape_pct": mape,
+        "accuracy_ok": trend_ok and mape <= 20.0,
+        "cases": cases,
+    }
+
+
+def run_axis7_mi355x_fp4_pd_flydsl(cache):
+    """
+    Axis 7 (Blind Validation): SemiAnalysis InferenceX MI355X DeepSeek-R1 FP4 vs FP8,
+    Multi-Node PD Disaggregation (4P+5D, 72 GPUs), & AMD ROCm FlyDSL W4A16 on Kimi-K2.5.
+    Published Ground Truth:
+      - InferenceX MI355X DeepSeek-R1 @ 66 tok/s/user: FP8=807 vs FP4=1,848 tok/s/chip (+129%)
+      - InferenceX MI355X DeepSeek-R1 Disaggregated FP8 @ 44-50 tok/s/user: ~2,306-2,873 tok/s/chip
+      - AMD ROCm Blog Kimi-K2.5 FlyDSL vs Triton W4A16: -69% TPOT, -65% TTFT
+    """
+    sg_prof = load_framework_profile(os.path.join(PROFILES_DIR, "inferencex_dsr1_mi300x_sglang_v0519.json"))
+    pts_fp8 = _sweep_fast_pareto(cache, "deepseek-r1-671b", "mi355x", sg_prof, "ep8", [4, 8, 16, 32, 64], mtp_k=1, precision="fp8")
+    pts_fp4 = _sweep_fast_pareto(cache, "deepseek-r1-671b", "mi355x", sg_prof, "ep8", [4, 8, 16, 32, 64], mtp_k=1, precision="fp4")
+    sim_fp8_66 = round(_interp_pareto_at_interactivity(pts_fp8, 66.0), 1)
+    sim_fp4_66 = round(_interp_pareto_at_interactivity(pts_fp4, 66.0), 1)
+    fp4_gain_pct = round(((sim_fp4_66 - sim_fp8_66) / max(1e-6, sim_fp8_66)) * 100.0, 1)
+
+    # Multi-Node Disaggregated PD (4P+5D = 72x MI355X) at ~50 tok/s/user vs Colocated 8x MI355X
+    m_dsr1 = load_model_spec("deepseek-r1-671b", precision="fp8", kv_dtype="fp8")
+    g355 = _gpu_cfg("mi355x", eff_gpus=8)
+    pd_sim = DisaggregatedPDServingModel(
+        cache, m_dsr1, g355, sg_prof,
+        num_prefill_instances=4, num_decode_instances=5,
+        prefill_parallel="ep8", decode_parallel="ep8", mtp_k=1, mtp_alpha=0.80,
+    )
+    pd_res = pd_sim.run(decode_concurrency_per_inst=96, isl=8192, osl=1024)
+    coloc_at_50 = round(_interp_pareto_at_interactivity(pts_fp8, 50.0), 1)
+
+    # AMD ROCm Blog Kimi-K2.5 FlyDSL vs Triton W4A16 ablation (4x MI350X TP=4, C=1)
+    kimi_triton = load_framework_profile(os.path.join(PROFILES_DIR, "sglang_mi350x_kimi_k25_v059.json"))
+    kimi_flydsl = copy.deepcopy(kimi_triton)
+    kimi_flydsl["moe_kernel_backend"] = "flydsl"
+    m_kimi = load_model_spec("kimi-k2.5")
+    g350 = _gpu_cfg("mi350x", eff_gpus=4)
+    t_k = resolve_parallel_topology("tp4", 4, kimi_triton, m_kimi)
+    o_trit = HeteroSimStepOracle(cache, m_kimi, g350, kimi_triton, parallel="tp4", mtp_k=0, topology=t_k)
+    o_fly = HeteroSimStepOracle(cache, m_kimi, g350, kimi_flydsl, parallel="tp4", mtp_k=0, topology=t_k)
+    tpot_trit = o_trit.eval_step(1, 1, 0, 0, 1500, 0)["step_ms"]
+    tpot_fly = o_fly.eval_step(1, 1, 0, 0, 1500, 0)["step_ms"]
+    ttft_trit = o_trit.eval_step(0, 0, 1000, 1000, 0, 500)["step_ms"]
+    ttft_fly = o_fly.eval_step(0, 0, 1000, 1000, 0, 500)["step_ms"]
+    tpot_red_pct = round((1.0 - tpot_fly / max(1e-6, tpot_trit)) * 100.0, 1)
+    ttft_red_pct = round((1.0 - ttft_fly / max(1e-6, ttft_trit)) * 100.0, 1)
+
+    fp8_err = _pct_err(sim_fp8_66, 807.0)
+    fp4_err = _pct_err(sim_fp4_66, 1848.0)
+    pd_err = _pct_err(pd_res["tot_tok_s_gpu"], 2306.0)
+    fp_mape = round((abs(fp8_err) + abs(fp4_err)) / 2.0, 2)
+    trend_ok = (
+        sim_fp4_66 > sim_fp8_66 * 1.5
+        and pd_res["tot_tok_s_gpu"] > coloc_at_50 * 1.5
+        and tpot_red_pct >= 45.0
+        and ttft_red_pct >= 45.0
+    )
+    return {
+        "axis": "Axis 7: Blind Validation — MI355X FP4/FP8, PD Disagg (72g) & FlyDSL W4A16",
+        "trend_ok": trend_ok,
+        "fp4_fp8_mape_pct": fp_mape,
+        "accuracy_ok": trend_ok and fp_mape <= 20.0 and abs(pd_err) <= 35.0,
+        "cases": [
+            {
+                "metric": "MI355X DeepSeek-R1 FP8 @ 66u (tok/s/chip)",
+                "ref": 807.0, "sim": sim_fp8_66, "err_pct": fp8_err,
+            },
+            {
+                "metric": "MI355X DeepSeek-R1 FP4 @ 66u (tok/s/chip)",
+                "ref": 1848.0, "sim": sim_fp4_66, "err_pct": fp4_err,
+                "fp4_vs_fp8_gain_pct": fp4_gain_pct, "ref_gain_pct": 129.0,
+            },
+            {
+                "metric": "MI355X DeepSeek-R1 4P+5D Disagg (72g) vs Coloc @ ~50u",
+                "ref": 2306.0, "sim": pd_res["tot_tok_s_gpu"], "err_pct": pd_err,
+                "pd_interactivity": pd_res["interactivity"], "coloc_at_50u": coloc_at_50,
+            },
+            {
+                "metric": "Kimi-K2.5 FlyDSL vs Triton W4A16 Latency Reduction (4x MI350X)",
+                "sim_tpot_reduction_pct": tpot_red_pct, "ref_tpot_reduction_pct": 69.0,
+                "sim_ttft_reduction_pct": ttft_red_pct, "ref_ttft_reduction_pct": 65.0,
+            },
+        ],
+    }
+
+
 def write_markdown_report(report, out_md):
     lines = [
         "# HeteroSim-GPU v2.9 全维度对齐回归报告",
@@ -329,6 +540,8 @@ def write_markdown_report(report, out_md):
         f"| Axis 3: QuickReduce 通信压缩 | INT3 > INT4 > NONE & 误差<=20% (INT4 MAPE={report['axis3']['int4_mape_pct']}%, INT3 MAPE={report['axis3']['int3_mape_pct']}%) | {'PASS' if report['axis3']['all_monotonic_ok'] else 'WARN'} | {'PASS' if report['axis3']['accuracy_ok'] else 'FAIL'} |",
         f"| Axis 4: NEXTN MTP 投机解码 | 3200/800 加速比落入实测 1.2x-2.1x 区间 | {'PASS' if report['axis4']['all_in_band'] else 'WARN'} | {'PASS' if report['axis4']['accuracy_ok'] else 'FAIL'} |",
         f"| Axis 5: Kimi-K2.5 MI350X TP=4 | C=1->C=16 扩展性 & 精度门控 (C1 err={report['axis5']['c1_err_pct']:+.1f}%, scale err={report['axis5']['scale_err_pct']:+.1f}%) | {'PASS' if report['axis5']['scaling_ok'] else 'WARN'} | {'PASS' if report['axis5']['accuracy_ok'] else 'FAIL'} |",
+        f"| Axis 6: 盲测 Llama-3.3-70B (InferenceX) | MI300X/MI355X FP8/FP4 8K/1K 帕累托盲测 (MAPE={report.get('axis6', {}).get('mape_pct', 0.0)}%) | {'PASS' if report.get('axis6', {}).get('trend_ok', True) else 'WARN'} | {'PASS' if report.get('axis6', {}).get('accuracy_ok', True) else 'FAIL'} |",
+        f"| Axis 7: 盲测 MI355X FP4/PD分离/FlyDSL | DeepSeek-R1 FP4/FP8 (MAPE={report.get('axis7', {}).get('fp4_fp8_mape_pct', 0.0)}%), 72卡 PD分离 & FlyDSL 加速 | {'PASS' if report.get('axis7', {}).get('trend_ok', True) else 'WARN'} | {'PASS' if report.get('axis7', {}).get('accuracy_ok', True) else 'FAIL'} |",
         "",
         "## 详细数值对比",
         "",
@@ -385,6 +598,36 @@ def write_markdown_report(report, out_md):
         f"（Unfused `{c1['sim_unfused_out']}` vs Fused `{c1['sim_fused_out']}` tok/s）"
     )
 
+    if report.get("axis6", {}).get("cases"):
+        lines += [
+            "",
+            "### Axis 6: 盲测 — SemiAnalysis InferenceX Llama-3.3-70B (vLLM, 8K/1K)",
+            "| 配置与目标交互速度 | 实测 Tot/Chip | 仿真 Tot/Chip | 误差% |",
+            "| :--- | ---: | ---: | ---: |",
+        ]
+        for c in report["axis6"]["cases"]:
+            lines.append(f"| {c['case']} | {c['ref_tot_per_chip']:.0f} | {c['sim_tot_per_chip']:.1f} | {c['err_pct']:+.1f}% |")
+
+    if report.get("axis7", {}).get("cases"):
+        lines += [
+            "",
+            "### Axis 7: 盲测 — MI355X DeepSeek-R1 FP4 vs FP8, 72卡 PD分离 & FlyDSL W4A16",
+        ]
+        for c in report["axis7"]["cases"]:
+            if "sim_tpot_reduction_pct" in c:
+                lines.append(
+                    f"- {c['metric']}: 仿真 TPOT 降低 `{c['sim_tpot_reduction_pct']}%` (AMD实测 `{c['ref_tpot_reduction_pct']}%`), "
+                    f"TTFT 降低 `{c['sim_ttft_reduction_pct']}%` (AMD实测 `{c['ref_ttft_reduction_pct']}%`)"
+                )
+            elif "pd_interactivity" in c:
+                lines.append(
+                    f"- {c['metric']}: 仿真 PD分离 `{c['sim']:.1f}` tok/s/chip @ `{c['pd_interactivity']:.1f}` tok/s/user "
+                    f"(vs 混布 `{c['coloc_at_50u']:.1f}`, InferenceX实测 `{c['ref']:.0f}`, 误差 `{c['err_pct']:+.1f}%`)"
+                )
+            else:
+                extra = f" (FP4增益 `{c['fp4_vs_fp8_gain_pct']:+.1f}%` vs 实测 `+{c['ref_gain_pct']:.0f}%`)" if "fp4_vs_fp8_gain_pct" in c else ""
+                lines.append(f"- {c['metric']}: 实测 `{c['ref']:.0f}` vs 仿真 `{c['sim']:.1f}` (误差 `{c['err_pct']:+.1f}%`){extra}")
+
     with open(out_md, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
@@ -407,7 +650,7 @@ def main():
     ap.add_argument("--serving-mode", default="cycle", choices=["cycle", "fast"], help="Layer 4 serving mode (cycle=DES, fast=steady-state)")
     ap.add_argument("--no-cal", action="store_true")
     ap.add_argument("--cache-json", default="", help="Optional persistent kernel simulation cache JSON")
-    ap.add_argument("--axes", default="0,1,2,3,4,5", help="Comma-separated axes to run (default: 0,1,2,3,4,5)")
+    ap.add_argument("--axes", default="0,1,2,3,4,5,6,7", help="Comma-separated axes to run (default: 0,1,2,3,4,5,6,7)")
     ap.add_argument("--out-dir", default=os.path.join(REPO_ROOT, "tools", "alignment_out"))
     args = ap.parse_args()
     global _ACTIVE_SERVING_MODE
@@ -446,6 +689,8 @@ def main():
             "axis3": run_axis3_quickreduce(cache) if 3 in selected else {"all_monotonic_ok": True, "int4_mape_pct": 0.0, "int3_mape_pct": 0.0, "accuracy_ok": True, "cases": []},
             "axis4": run_axis4_mtp_speculative(cache) if 4 in selected else {"all_in_band": True, "accuracy_ok": True, "cases": []},
             "axis5": run_axis5_kimi_mi350x(cache) if 5 in selected else {"scaling_ok": True, "c1_err_pct": 0.0, "c16_err_pct": 0.0, "scale_err_pct": 0.0, "accuracy_ok": True, "cases": [{"ref_ratio": 0, "sim_ratio": 0, "scale_err_pct": 0, "sim_c1_out": 0, "sim_c16_out": 0, "ref_c1_out": 0, "ref_c16_out": 0, "c1_err_pct": 0, "c16_err_pct": 0}, {"sim_unfused_out": 0, "sim_fused_out": 0, "fused_gain_pct": 0}]},
+            "axis6": run_axis6_llama33_blind(cache) if 6 in selected else {"trend_ok": True, "mape_pct": 0.0, "accuracy_ok": True, "cases": []},
+            "axis7": run_axis7_mi355x_fp4_pd_flydsl(cache) if 7 in selected else {"trend_ok": True, "fp4_fp8_mape_pct": 0.0, "accuracy_ok": True, "cases": []},
             "elapsed_s": round(time.time() - t0, 2),
             "oracle_sim_calls": getattr(cache, "sim_calls", 0),
         }

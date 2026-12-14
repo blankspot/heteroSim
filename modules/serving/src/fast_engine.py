@@ -89,7 +89,10 @@ class SteadyStateServingModel:
                 framework=profile.get("framework", ""),
             )
 
-    def _effective_skew(self, is_prefill: bool) -> float:
+    def _effective_skew(self, is_prefill: bool) -> Optional[float]:
+        # Default first-principles Zipf + EPLB + Multinomial order-statistics routing inside step_oracle
+        if str(self.profile.get("moe_routing_model", "zipf_eplb")).lower() != "fixed_skew":
+            return None
         raw = float(
             self.profile.get("skew_prefill_mean", 1.15)
             if is_prefill
@@ -110,7 +113,15 @@ class SteadyStateServingModel:
             return float(steps + 1)
         return (1.0 - math.pow(eff_alpha, steps + 1)) / (1.0 - eff_alpha)
 
-    def _eval_cohort(self, target_conc: int, isl: int, osl: int, prefix_hit_rate: float, num_requests: int) -> Dict[str, Any]:
+    def _eval_cohort(
+        self,
+        target_conc: int,
+        isl: int,
+        osl: int,
+        prefix_hit_rate: float,
+        num_requests: int,
+        workload_dist: str = "inferencex",
+    ) -> Dict[str, Any]:
         p = self.profile
         dp_ranks = max(1, int(self.hbm_budget["dp_ranks"]))
         ngpu = max(1, int(self.topology["world_size"]))
@@ -122,20 +133,27 @@ class SteadyStateServingModel:
             p.get("enable_mixed_chunk", p.get("scheduler_policy", "") == "unified_chunked")
         )
 
+        # Exact mathematical expectation of DES request length distribution:
+        #   inferencex: Uniform(0.80, 1.00) -> E[X] = 0.90
+        #   default:    Uniform(0.92, 1.08) / Uniform(0.90, 1.10) -> E[X] = 1.00
+        len_scale = 0.90 if str(workload_dist).lower() == "inferencex" else 1.0
+        mean_isl = max(64, int(round(isl * len_scale)))
+        mean_osl = max(1, int(round(osl * len_scale)))
+
         # Prefix cache reduces both prefill compute AND per-request private KV memory (shared prefix!)
         prefix_hit_tokens = (
-            int((int(isl * prefix_hit_rate) // block_size) * block_size)
+            int((int(mean_isl * prefix_hit_rate) // block_size) * block_size)
             if p.get("prefix_cache_enabled", True) and prefix_hit_rate > 0
             else 0
         )
-        eff_isl = max(1, isl - prefix_hit_tokens)
-        avg_dec_kv = max(1, int(isl + 0.5 * osl))
+        eff_isl = max(1, mean_isl - prefix_hit_tokens)
+        avg_dec_kv = max(1, int(mean_isl + 0.5 * mean_osl))
 
         # Account for shared prefix deduplication (up to 2 shared prompts per DP rank)
         n_shared_prompts_per_rank = 2 if prefix_hit_tokens > 0 else 0
         shared_prefix_tok_per_rank = n_shared_prompts_per_rank * prefix_hit_tokens
-        priv_avg_kv = max(1, int(math.ceil((eff_isl + 0.5 * osl) / float(block_size)) * block_size))
-        priv_peak_kv = max(1, int(math.ceil((eff_isl + osl) / float(block_size)) * block_size))
+        priv_avg_kv = max(1, int(math.ceil((eff_isl + 0.5 * mean_osl) / float(block_size)) * block_size))
+        priv_peak_kv = max(1, int(math.ceil((eff_isl + mean_osl) / float(block_size)) * block_size))
 
         usable_kv_tok_rank = max(1, int(self.hbm_budget["max_tokens_per_gpu"] * high_wm) - shared_prefix_tok_per_rank)
         max_seqs_rank_kv = max(1, usable_kv_tok_rank // max(1, priv_avg_kv))
@@ -143,21 +161,24 @@ class SteadyStateServingModel:
 
         eff_conc = max(1, min(target_conc, max_running_cluster, max_seqs_cluster_kv))
 
+        pp_size = max(1, int(self.topology.get("pp_size", 1)))
+        pp_mb = min(pp_size, max(1, eff_conc)) if pp_size > 1 else 1
+        dec_conc_mb = max(1, int(math.ceil(eff_conc / float(pp_mb)))) if pp_size > 1 else eff_conc
         if dp_ranks > 1:
-            mean_per_rank = eff_conc / float(dp_ranks)
+            mean_per_rank = dec_conc_mb / float(dp_ranks)
             imbalance = 1.0 + self.cal["dp_straggler_extra"] * (1.0 / math.sqrt(max(1.0, mean_per_rank)))
-            dec_seqs_max_rank = max(1, min(eff_conc, int(math.ceil(mean_per_rank * imbalance))))
+            dec_seqs_max_rank = max(1, min(dec_conc_mb, int(math.ceil(mean_per_rank * imbalance))))
             dp_imbalance_ratio = dec_seqs_max_rank / max(1e-6, mean_per_rank)
         else:
-            dec_seqs_max_rank = eff_conc
+            dec_seqs_max_rank = dec_conc_mb
             dp_imbalance_ratio = 1.0
 
         skew_dec = self._effective_skew(is_prefill=False)
         skew_pf = self._effective_skew(is_prefill=True)
 
-        # 1. Representative pure Decode step
+        # 1. Representative pure Decode step (per PP microbatch)
         dec_eval = self.oracle.eval_step(
-            dec_seqs=eff_conc,
+            dec_seqs=dec_conc_mb,
             dec_seqs_max_rank=dec_seqs_max_rank,
             pf_tokens=0,
             pf_tok_max_rank=0,
@@ -172,15 +193,17 @@ class SteadyStateServingModel:
         pf_chunk = min(eff_isl, chunk_budget)
         num_pf_chunks = max(1, int(math.ceil(eff_isl / float(pf_chunk))))
         dec_step_ms = float(dec_eval["step_ms"])
-        decode_steps_per_req = max(1.0, osl / exp_accepted)
+        # Token #1 is emitted at the end of prefill; remaining (mean_osl - 1) tokens are emitted during decode
+        decode_tokens_per_req = max(0.0, float(mean_osl - 1))
+        decode_steps_per_req = (decode_tokens_per_req / exp_accepted) if decode_tokens_per_req > 0.0 else 0.0
 
         # Probe single-rank prefill step to estimate duty cycle & concurrent DP prefill overlap
         probe_pf = self.oracle.eval_step(
-            dec_seqs=(max(1, eff_conc - 1) if (enable_mixed and eff_conc > 1) else 0),
-            dec_seqs_max_rank=(max(1, dec_seqs_max_rank) if (enable_mixed and eff_conc > 1) else 0),
+            dec_seqs=(max(1, dec_conc_mb - 1) if (enable_mixed and dec_conc_mb > 1) else 0),
+            dec_seqs_max_rank=(max(1, dec_seqs_max_rank) if (enable_mixed and dec_conc_mb > 1) else 0),
             pf_tokens=pf_chunk,
             pf_tok_max_rank=pf_chunk,
-            avg_dec_kv=(avg_dec_kv if (enable_mixed and eff_conc > 1) else 0),
+            avg_dec_kv=(avg_dec_kv if (enable_mixed and dec_conc_mb > 1) else 0),
             avg_pf_kv=max(1, int(prefix_hit_tokens + 0.5 * eff_isl)),
             skew_factor=skew_pf,
         )
@@ -194,7 +217,7 @@ class SteadyStateServingModel:
         pf_tokens_step = max(pf_chunk, int(round(pf_chunk * avg_par_pf_ranks)))
         if avg_par_pf_ranks > 1.15:
             pf_eval = self.oracle.eval_step(
-                dec_seqs=(max(0, eff_conc - int(round(avg_par_pf_ranks))) if enable_mixed else 0),
+                dec_seqs=(max(0, dec_conc_mb - int(round(avg_par_pf_ranks))) if enable_mixed else 0),
                 dec_seqs_max_rank=(max(0, dec_seqs_max_rank - 1) if enable_mixed else 0),
                 pf_tokens=pf_tokens_step,
                 pf_tok_max_rank=pf_chunk,
@@ -206,21 +229,26 @@ class SteadyStateServingModel:
             pf_eval = probe_pf
 
         pf_step_ms = float(pf_eval["step_ms"])
-        cohort_pf_steps = (eff_conc * num_pf_chunks) / max(1.0, avg_par_pf_ranks)
+        raw_cohort_pf_steps = (eff_conc * num_pf_chunks) / max(1.0, avg_par_pf_ranks)
+        # Under PP > 1, prefill chunks pipeline across pp_size stages with exact (pp_size - 1) stage bubble
+        cohort_pf_steps = (
+            ((raw_cohort_pf_steps + float(pp_size - 1)) / float(pp_size))
+            if pp_size > 1
+            else raw_cohort_pf_steps
+        )
         total_pf_ms = cohort_pf_steps * pf_step_ms
 
         if enable_mixed and eff_conc > 1:
-            mixed_steps_count = min(decode_steps_per_req, cohort_pf_steps)
-            pure_dec_steps = max(0.0, decode_steps_per_req - mixed_steps_count)
-            rem_pf_steps = max(0.0, cohort_pf_steps - mixed_steps_count)
-            cohort_wall_ms = (
-                mixed_steps_count * pf_step_ms
-                + pure_dec_steps * dec_step_ms
-                + rem_pf_steps * pf_step_ms
-            )
-            mixed_step_pct = 100.0 * mixed_steps_count / max(1.0, mixed_steps_count + pure_dec_steps + rem_pf_steps)
+            # Exact decode token-step conservation under unified mixed chunking:
+            # each mixed step serves `eff_conc - avg_par_pf_ranks` decoding requests concurrently with prefill.
+            dec_frac_per_mixed = max(0.0, 1.0 - (avg_par_pf_ranks / float(eff_conc)))
+            dec_steps_covered_by_mixed = cohort_pf_steps * dec_frac_per_mixed
+            pure_dec_steps = max(0.0, decode_steps_per_req - dec_steps_covered_by_mixed)
+            cohort_wall_ms = cohort_pf_steps * pf_step_ms + pure_dec_steps * dec_step_ms
+            mixed_step_pct = 100.0 * cohort_pf_steps / max(1.0, cohort_pf_steps + pure_dec_steps)
         else:
-            cohort_wall_ms = total_pf_ms + decode_steps_per_req * dec_step_ms
+            pure_dec_steps = decode_steps_per_req
+            cohort_wall_ms = total_pf_ms + pure_dec_steps * dec_step_ms
             mixed_step_pct = 0.0
 
         kv_peak_util = min(
@@ -233,28 +261,35 @@ class SteadyStateServingModel:
         if target_conc > max_seqs_cluster_kv:
             overload = (target_conc - max_seqs_cluster_kv) / float(max(1, max_seqs_cluster_kv))
             est_preemptions = max(1, int(round(overload * max(1, num_requests or target_conc) * 0.25)))
-            est_recomputed = int(est_preemptions * (eff_isl + 0.5 * osl))
+            est_recomputed = int(est_preemptions * (eff_isl + 0.5 * mean_osl))
             cohort_wall_ms *= 1.0 + min(0.40, 0.12 * overload)
 
         cohort_wall_s = max(1e-6, cohort_wall_ms / 1000.0)
-        out_tok_s_gpu = ((eff_conc * osl) / cohort_wall_s) / float(ngpu) * self.cal["throughput_scale"]
-        tot_tok_s_gpu = ((eff_conc * (isl + osl)) / cohort_wall_s) / float(ngpu) * self.cal["throughput_scale"]
+        out_tok_s_gpu = ((eff_conc * mean_osl) / cohort_wall_s) / float(ngpu) * self.cal["throughput_scale"]
+        tot_tok_s_gpu = ((eff_conc * (mean_isl + mean_osl)) / cohort_wall_s) / float(ngpu) * self.cal["throughput_scale"]
 
+        # Little's Law steady-state E2E decomposition: E[E2E] = E[TTFT_own] + (mean_osl - 1) * E[ITL]
+        # Subtract own prefill duration before dividing by (mean_osl - 1) decode intervals.
+        own_pf_ms = num_pf_chunks * pf_step_ms
         base_itl_ms = dec_step_ms / exp_accepted
-        mean_itl_ms = (cohort_wall_ms / max(1.0, float(osl))) * self.cal["itl_scale"]
+        if decode_tokens_per_req > 0.0:
+            decode_window_ms = max(decode_steps_per_req * dec_step_ms, cohort_wall_ms - own_pf_ms)
+            mean_itl_ms = (decode_window_ms / decode_tokens_per_req) * self.cal["itl_scale"]
+        else:
+            mean_itl_ms = base_itl_ms * self.cal["itl_scale"]
         interactivity = (1000.0 / mean_itl_ms) if mean_itl_ms > 0 else 0.0
 
         queue_wait_ms = 0.0
         if target_conc > eff_conc:
             queue_wait_ms = ((target_conc - eff_conc) / float(eff_conc)) * (cohort_wall_ms * 0.5)
-        ttft_p50_ms = (num_pf_chunks * pf_step_ms + queue_wait_ms) * self.cal["ttft_scale"]
-        e2e_p50_s = (ttft_p50_ms + osl * mean_itl_ms) / 1000.0
+        ttft_p50_ms = (own_pf_ms + queue_wait_ms) * self.cal["ttft_scale"]
+        e2e_p50_s = (ttft_p50_ms + decode_tokens_per_req * mean_itl_ms) / 1000.0
         goodput_req_s = eff_conc / cohort_wall_s
 
-        tot_gpu_ms = decode_steps_per_req * dec_eval["gpu_ms"] + cohort_pf_steps * pf_eval["gpu_ms"]
-        tot_comm_ms = decode_steps_per_req * dec_eval["comm_ms"] + cohort_pf_steps * pf_eval["comm_ms"]
-        tot_dp_sync_ms = decode_steps_per_req * dec_eval.get("dp_sync_ms", 0.0) + cohort_pf_steps * pf_eval.get("dp_sync_ms", 0.0)
-        dec_frac = decode_steps_per_req / max(1.0, decode_steps_per_req + cohort_pf_steps)
+        tot_gpu_ms = pure_dec_steps * dec_eval["gpu_ms"] + cohort_pf_steps * pf_eval["gpu_ms"]
+        tot_comm_ms = pure_dec_steps * dec_eval["comm_ms"] + cohort_pf_steps * pf_eval["comm_ms"]
+        tot_dp_sync_ms = pure_dec_steps * dec_eval.get("dp_sync_ms", 0.0) + cohort_pf_steps * pf_eval.get("dp_sync_ms", 0.0)
+        dec_frac = pure_dec_steps / max(1.0, pure_dec_steps + cohort_pf_steps)
         graph_hit_pct = 100.0 * dec_frac if dec_eval["graph_mode"] == "full_graph" else 0.0
         piecewise_pct = 100.0 * dec_frac if dec_eval["graph_mode"] == "piecewise" else 0.0
         host_bound_pct = 100.0 * dec_frac if dec_eval["host_bound"] else 0.0
@@ -266,7 +301,7 @@ class SteadyStateServingModel:
             "concurrency": target_conc,
             "eff_concurrency": float(eff_conc),
             "measured_reqs": num_requests if num_requests > 0 else target_conc * 2,
-            "steps": int(round(decode_steps_per_req + cohort_pf_steps)),
+            "steps": int(round(pure_dec_steps + cohort_pf_steps)),
             "ttft_p50_ms": round(ttft_p50_ms, 3),
             "ttft_p90_ms": round(ttft_p50_ms * 1.15, 3),
             "ttft_p99_ms": round(ttft_p50_ms * 1.30, 3),
@@ -296,6 +331,7 @@ class SteadyStateServingModel:
             "dp_sync_ms": round(tot_dp_sync_ms, 3),
             "eplb_rebalances": 0,
             "avg_active_exp": float(dec_eval.get("active_exp_local", 0.0)),
+            "moe_straggler_skew": float(dec_eval.get("moe_straggler_skew", 1.0)),
             "avg_comm_share_pct": round(100.0 * tot_comm_ms / max(1e-6, tot_gpu_ms), 2),
             "hbm_budget": self.hbm_budget,
             "serving_mode": "fast",
@@ -315,7 +351,9 @@ class SteadyStateServingModel:
         workload_dist: str = "inferencex",
     ) -> Dict[str, Any]:
         if mode != "open-loop":
-            return self._eval_cohort(max(1, int(concurrency)), isl, osl, prefix_hit_rate, num_requests)
+            return self._eval_cohort(
+                max(1, int(concurrency)), isl, osl, prefix_hit_rate, num_requests, workload_dist=workload_dist
+            )
 
         # Authentic 4-iteration Little's Law fixed-point solver for open-loop Poisson arrivals: L = lambda * W
         dp_ranks = max(1, int(self.hbm_budget["dp_ranks"]))
@@ -323,7 +361,7 @@ class SteadyStateServingModel:
         est_conc = max(1, min(max_cap, int(round(max(1e-4, qps) * max(0.5, osl / 40.0)))))
         res = None
         for _ in range(4):
-            res = self._eval_cohort(est_conc, isl, osl, prefix_hit_rate, num_requests)
+            res = self._eval_cohort(est_conc, isl, osl, prefix_hit_rate, num_requests, workload_dist=workload_dist)
             next_conc = max(1, min(max_cap * 2, int(round(max(1e-4, qps) * max(0.05, res["e2e_p50_s"])))))
             if next_conc == est_conc:
                 break

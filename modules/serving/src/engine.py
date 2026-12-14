@@ -85,9 +85,9 @@ def run_serving_simulation(
         if workload.num_requests > 0:
             n_req = workload.num_requests
         elif workload.workload_dist == "inferencex":
-            n_req = max(conc * 3, min(conc * 10, 64))
+            n_req = max(conc * 4, min(conc * 5, 160))
         else:
-            n_req = max(conc, min(conc * 2, 64))
+            n_req = max(conc * 4, min(conc * 5, 128))
 
         res = engine.run(
             mode=workload.workload_mode,

@@ -69,9 +69,11 @@ class KVCachePool:
         self.peak_shared_blocks = 0
         self.preemptions = 0
         self.evictions = 0
+        self.eviction_misses = 0
         self._touch_seq = 0
         # prefix_group -> {"blocks": int, "refcount": int, "last_touch": int}
         self._prefix_entries: Dict[int, Dict[str, int]] = {}
+        self._evicted_prefix_groups: set = set()
 
     def blocks_needed(self, tokens):
         if tokens <= 0:
@@ -105,8 +107,20 @@ class KVCachePool:
             self.used_blocks = max(0, self.used_blocks - b)
             self.shared_blocks = max(0, self.shared_blocks - b)
             self.evictions += 1
+            self._evicted_prefix_groups.add(pg)
             freed += b
         return freed
+
+    def consume_eviction_miss(self, prefix_group: int) -> bool:
+        """
+        Return True (and clear the eviction flag) if `prefix_group` was previously evicted
+        from this pool by LRU under memory pressure and has not yet been re-populated.
+        """
+        if prefix_group in self._evicted_prefix_groups and prefix_group not in self._prefix_entries:
+            self._evicted_prefix_groups.discard(prefix_group)
+            self.eviction_misses += 1
+            return True
+        return False
 
     def can_allocate(self, extra_blocks):
         cap = int(self.total_blocks * self.high_watermark)
@@ -165,6 +179,7 @@ class KVCachePool:
             "refcount": 1,
             "last_touch": self._touch_seq,
         }
+        self._evicted_prefix_groups.discard(pg)
         self.used_blocks += sh_blocks
         self.shared_blocks += sh_blocks
         req.shared_prefix_group = pg
@@ -261,6 +276,10 @@ class DPClusterKVCache:
     @property
     def evictions(self):
         return sum(p.evictions for p in self.pools)
+
+    @property
+    def eviction_misses(self):
+        return sum(p.eviction_misses for p in self.pools)
 
     @property
     def peak_utilization(self):

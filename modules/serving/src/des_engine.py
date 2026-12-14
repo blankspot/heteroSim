@@ -80,6 +80,9 @@ class SingleNodeServingDES:
         return acc
 
     def _sample_skew(self, is_prefill_dominant):
+        # Default first-principles Zipf + EPLB + Multinomial order-statistics routing inside step_oracle
+        if str(self.profile.get("moe_routing_model", "zipf_eplb")).lower() != "fixed_skew":
+            return None
         if is_prefill_dominant:
             raw = max(1.0, self.profile.get("skew_prefill_mean", 1.15))
         else:
@@ -237,6 +240,7 @@ class SingleNodeServingDES:
         total_step_comm_ms = 0.0
         total_dp_sync_ms = 0.0
         active_exp_sum = 0.0
+        moe_skew_sum = 0.0
 
         # True steady-state measurement window [win_start_ms, win_end_ms]
         win_start_ms = 0.0 if warmup_reqs <= 0 else None
@@ -257,6 +261,9 @@ class SingleNodeServingDES:
                 _, _, req = heapq.heappop(future_arrivals)
                 req.dp_rank = self._select_dp_rank(req, dp_ranks, running, waiting, rr_counter)
                 rr_counter += 1
+                if prefix_cache_enabled and req.prefix_hit_tokens > 0:
+                    if kv_cluster.pool(req.dp_rank).consume_eviction_miss(req.prefix_group):
+                        req.prefilled_tokens = 0
                 waiting.append(req)
 
             if not waiting and not running:
@@ -470,6 +477,7 @@ class SingleNodeServingDES:
             total_step_comm_ms += step_info["comm_ms"]
             total_dp_sync_ms += step_info.get("dp_sync_ms", 0.0)
             active_exp_sum += step_info["active_exp_local"]
+            moe_skew_sum += float(step_info.get("moe_straggler_skew", 1.0))
             if step_info["graph_mode"] == "full_graph":
                 graph_steps += 1
             elif step_info["graph_mode"] == "piecewise":
@@ -540,6 +548,9 @@ class SingleNodeServingDES:
                     new_req = make_req(t_now)
                     new_req.dp_rank = self._select_dp_rank(new_req, dp_ranks, running, waiting, rr_counter)
                     rr_counter += 1
+                    if prefix_cache_enabled and new_req.prefix_hit_tokens > 0:
+                        if kv_cluster.pool(new_req.dp_rank).consume_eviction_miss(new_req.prefix_group):
+                            new_req.prefilled_tokens = 0
                     waiting.append(new_req)
                 # Close steady-state window before drain tail begins (when warmup > 0)
                 if (
@@ -594,6 +605,7 @@ class SingleNodeServingDES:
             "ttft_p99_ms": _percentile(ttfts, 99),
             "itl_mean_ms": mean_itl,
             "itl_p50_ms": _percentile(all_itls, 50),
+            "itl_p90_ms": _percentile(all_itls, 90),
             "itl_p99_ms": _percentile(all_itls, 99),
             "e2e_p50_s": _percentile(e2es, 50) / 1000.0,
             "e2e_p99_s": _percentile(e2es, 99) / 1000.0,
@@ -610,6 +622,7 @@ class SingleNodeServingDES:
             "preemptions": kv_cluster.preemptions,
             "recomputed_tokens": total_recomputed_tokens,
             "kv_evictions": kv_cluster.evictions,
+            "prefix_eviction_misses": kv_cluster.eviction_misses,
             "prefix_shared_blocks_peak": kv_cluster.peak_shared_blocks,
             "new_token_ratio_final": round(cur_new_tok_ratio, 3),
             "peak_kv_pct": 100.0 * kv_cluster.peak_utilization,
@@ -618,6 +631,7 @@ class SingleNodeServingDES:
             "dp_sync_ms": round(total_dp_sync_ms, 3),
             "eplb_rebalances": eplb_rebalances,
             "avg_active_exp": active_exp_sum / max(1, steps),
+            "moe_straggler_skew": round(moe_skew_sum / max(1, steps), 4),
             "avg_comm_share_pct": 100.0 * total_step_comm_ms / max(1e-6, total_step_gpu_ms),
             "hbm_budget": self.hbm_budget,
         }

@@ -48,9 +48,31 @@ MFMA_MAP = [
     (r"v_mfma_f32_32x32x32_?(fp4|f8f6f4)", 10),
     (r"v_mfma_scale_f32_16x16x128_?f8f6f4", 9),
     (r"v_mfma_scale_f32_32x32x64_?f8f6f4",  10),
+    (r"v_mfma_f32_16x16x64_?(fp8|bf8)", 12),
+    (r"v_mfma_f32_16x16x32_?(bf16|f16)", 13),
+    (r"v_mfma_f32_32x32x16_?(bf16|f16)", 14),
     (r"v_mfma_f32_4x4x1_?f32",          15),
 ]
 
+# Wave64 CDNA3/CDNA4 MFMA tile shapes (M, N, K) aligned 1:1 with hsim_model.h::kMfma
+MFMA_SHAPES = {
+    0: (32, 32, 8),
+    1: (16, 16, 16),
+    2: (32, 32, 8),
+    3: (16, 16, 16),
+    4: (32, 32, 16),
+    5: (16, 16, 32),
+    6: (32, 32, 2),
+    7: (16, 16, 4),
+    8: (16, 16, 4),
+    9: (16, 16, 128),
+    10: (32, 32, 64),
+    11: (16, 16, 128),
+    12: (16, 16, 64),
+    13: (16, 16, 32),
+    14: (32, 32, 16),
+    15: (4, 4, 1),
+}
 
 # Wave64 CDNA3/CDNA4 ISA operand register widths (src_regs, dst_regs), aligned 1:1 with hsim_model.h::kMfma
 MFMA_REG_WIDTHS = {
@@ -1292,6 +1314,22 @@ def parse_co_file(co_path, loop_iters=8, is_allreduce=False, cfg_mode=False,
                     return False
         return False
 
+    # Valid loop spans for distinguishing steady-state loop-exit guards from internal branches
+    valid_loop_ranges = [(t_pc, s_pc) for (t_pc, s_pc) in back_edges if 0 < (s_pc - t_pc) < 0x8000]
+
+    def _is_loop_exit_guard(src_pc, tgt_pc):
+        """Return True if a forward conditional branch inside a loop jumps out past its back-edge.
+
+        Unrolled AITER GEMM/FMoE/Attention mainloops emit one `s_cbranch_scc0 epilogue` per unrolled
+        sub-step to handle remainder K/KV iterations. During steady-state iterations (controlled by the
+        back-edge `CBR mode=loop trip=N`), these loop-exit guards are NOT taken (prob=0.0); treating
+        them as prob=0.25 would randomly abort 82% of waves on iteration 1 and break monotonicity.
+        """
+        for l_head, l_back in valid_loop_ranges:
+            if l_head <= src_pc < l_back and tgt_pc > l_back:
+                return True
+        return False
+
     if cfg_mode:
         summary["CFG_BLOCKS"] = 1 + len(target_pcs)
 
@@ -1339,7 +1377,12 @@ def parse_co_file(co_path, loop_iters=8, is_allreduce=False, cfg_mode=False,
                         ops.append({"op": "BR", "target": lbl})
                         summary["BR"] += 1
                     else:
-                        prob = ec["early_exit_prob"] if _is_early_exit_target(tgt) else branch_prob
+                        if _is_loop_exit_guard(pc, tgt):
+                            prob = 0.0
+                        elif _is_early_exit_target(tgt):
+                            prob = ec["early_exit_prob"]
+                        else:
+                            prob = branch_prob
                         h_br = _att_hit(pc)
                         h_tgt = _att_hit(tgt)
                         if h_br and h_br > 0 and h_tgt is not None:
@@ -1666,6 +1709,61 @@ def parse_co_file(co_path, loop_iters=8, is_allreduce=False, cfg_mode=False,
         ops.append({"op": "ENDLOOP"})
     return meta, ops, summary
 
+
+_CO_LOOP_GEOM_CACHE = {}
+
+
+def inspect_co_primary_loop(co_path):
+    """Inspect a compiled `.co` binary's primary CFG loop to extract exact ISA work per iteration.
+
+    Returns a cached dict with:
+      - `cfg_loops`: number of CFG back-edges in the target kernel
+      - `prim_mfma_count`: MFMA instructions executed per wave in one primary-loop iteration
+      - `prim_mfma_flops_per_wave`: exact FLOPs/wave/iter (`sum(2*m*n*k)`)
+      - `prim_k_per_dst`: `sum(k_mfma) / len(unique_dst)` (exact K-elements/iter for direct accumulators)
+      - `prim_unique_dsts`: count of distinct accumulator destination registers
+      - `prim_exit_guards`: count of unrolled loop-exit guard branches inside the primary loop
+      - `vgprs`, `agprs`, `lds_bytes`: ELF kernel metadata
+    """
+    ap = os.path.abspath(co_path)
+    if ap in _CO_LOOP_GEOM_CACHE:
+        return _CO_LOOP_GEOM_CACHE[ap]
+    sentinel_trip = 7919
+    meta, ops, summ = parse_co_file(ap, loop_iters=sentinel_trip, cfg_mode=True, primary_loop_only=True)
+    lbl_idx = {ins["name"]: idx for idx, ins in enumerate(ops) if ins["op"] == "LABEL"}
+    prim_ops = []
+    for idx, ins in enumerate(ops):
+        if ins["op"] == "CBR" and ins.get("mode") == "loop" and ins.get("trip") == sentinel_trip:
+            s_i = lbl_idx.get(ins["target"], 0)
+            prim_ops = ops[s_i:idx + 1]
+            break
+    mfmas = [ins for ins in prim_ops if ins["op"] == "MFMA"]
+    flops_wave = 0
+    k_sum = 0
+    dsts = set()
+    for m in mfmas:
+        sm, sn, sk = MFMA_SHAPES.get(int(m.get("aux", 5)) % 16, (16, 16, 32))
+        flops_wave += 2 * sm * sn * sk
+        k_sum += sk
+        dsts.add(int(m.get("dst", -1)))
+    exit_guards = sum(
+        1 for ins in prim_ops[:-1]
+        if ins["op"] == "CBR" and ins.get("mode") == "prob" and float(ins.get("prob", 1.0)) == 0.0
+    )
+    info = {
+        "cfg_loops": int(summ.get("CFG_LOOPS", 0)),
+        "prim_mfma_count": len(mfmas),
+        "prim_mfma_flops_per_wave": flops_wave,
+        "prim_k_per_dst": (float(k_sum) / float(len(dsts))) if dsts else 0.0,
+        "prim_unique_dsts": len(dsts),
+        "prim_exit_guards": exit_guards,
+        "vgprs": int(meta.get("vgprs", 64)),
+        "agprs": int(meta.get("agprs", 0)),
+        "lds_bytes": int(meta.get("lds_bytes", 0)),
+    }
+    _CO_LOOP_GEOM_CACHE[ap] = info
+    return info
+
 def parse_isa_file(isa_path, cfg_mode=False, loop_iters=8, branch_prob=0.25):
     """Parse annotated AMDGPU .s assembly file into native 640-reg HeteroSim-GPU IR (with optional CFG)."""
     meta = {"kernel_name": os.path.basename(isa_path), "vgprs": 64, "agprs": 0, "lds_bytes": 0}
@@ -1907,6 +2005,21 @@ def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocp
     flat_addrs = (rocprof or {}).get("flat_addrs") or []
     va_mask = (1 << GPU_SHIFT) - 1
 
+    # For gemm-2d sharing: rank distinct LD/ASYNC SRDs by static count so the two primary input
+    # operand streams (A[m,k] and B[k,n]) always map to m_tile and n_tile rather than arbitrary
+    # `srd_id % 3` (which accidentally marked e.g. srd=5 in fp8gemm as unshared private-per-CTA!).
+    # ST/ATOMIC streams write the output tile C[m,n] and remain private per CTA.
+    gemm_srd_axis = {}
+    if sharing_mode == "gemm-2d":
+        srd_load_counts = {}
+        for ins in ops:
+            if ins.get("op") in ("LD", "ASYNC"):
+                sid = int(ins.get("srd_id", 0))
+                srd_load_counts[sid] = srd_load_counts.get(sid, 0) + 1
+        ranked_srds = [sid for sid, _ in sorted(srd_load_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+        for rank_i, sid in enumerate(ranked_srds):
+            gemm_srd_axis[sid] = rank_i % 2  # 0 -> m_tile (A), 1 -> n_tile (B)
+
     with open(out_path, "w") as f:
         f.write(f"# HeteroSim-GPU v1.7 Native ISA/CFG Trace: {meta['kernel_name']} (vgprs={vgprs}, lds={lds}B)\n")
         for g in range(gpus):
@@ -2006,11 +2119,9 @@ def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocp
                             elif sharing_mode == "gemm-2d":
                                 m_tile = cta // gy
                                 n_tile = cta % gy
-                                role = ins["srd_id"] % 3
-                                if role == 0:
-                                    eff_cta_off = m_tile * 65536 + w * 4096
-                                elif role == 1:
-                                    eff_cta_off = n_tile * 65536 + w * 4096
+                                if op in ("LD", "ASYNC"):
+                                    axis = gemm_srd_axis.get(int(ins["srd_id"]), int(ins["srd_id"]) % 2)
+                                    eff_cta_off = (m_tile if axis == 0 else n_tile) * 65536 + w * 4096
                             if allocs:
                                 reg = allocs[ins["srd_id"] % len(allocs)]
                                 reg_off = (eff_cta_off + ins["imm_off"]) % max(128, reg["size"])

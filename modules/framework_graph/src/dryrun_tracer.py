@@ -392,7 +392,47 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
     heads_local = max(1, model["n_heads"] // attn_tp)
 
     wb = float(model.get("weight_bytes_per_param", 1.0))
-    gemm_role = "gemm_fp4" if wb <= 0.6 else ("gemm_fp6" if wb <= 0.8 else ("gemm_bf16" if wb >= 1.8 else "gemm_fp8"))
+    attn_wb = float(model.get("attn_weight_bytes_per_param", wb))
+    moe_wb = float(model.get("moe_weight_bytes_per_param", wb))
+    kv_bpe = float(model.get("kv_dtype_bytes", 1.0 if model["attn_type"] == "mla" else 2.0))
+
+    def _infer_prec(explicit, bpe):
+        if explicit:
+            p = str(explicit).lower().strip()
+            return "fp4" if p == "mxfp4" else p
+        if bpe <= 0.54:
+            return "fp4"
+        if bpe <= 0.60:
+            return "int4"
+        if bpe <= 0.80:
+            return "fp6"
+        if bpe >= 1.8:
+            return "bf16"
+        return "fp8"
+
+    attn_prec = _infer_prec(model.get("attn_precision") or model.get("weight_precision"), attn_wb)
+    moe_prec = _infer_prec(model.get("moe_precision") or model.get("weight_precision"), moe_wb)
+
+    _gemm_role_map = {
+        "fp4": "gemm_fp4",
+        "fp6": "gemm_fp6",
+        "bf16": "gemm_bf16",
+        "fp16": "gemm_bf16",
+        "int8": "gemm_int8",
+        "fp8": "gemm_fp8",
+        "int4": "gemm_bf16",
+    }
+    _fmoe_role_map = {
+        "int4": "fmoe_int4",
+        "bf16": "fmoe_bf16",
+        "fp16": "fmoe_bf16",
+        "int8": "fmoe_int8",
+        "fp8": "fmoe_fp8",
+        "fp4": "fmoe_fp8",
+    }
+    gemm_role = _gemm_role_map.get(attn_prec, "gemm_fp8")
+    fmoe_role = _fmoe_role_map.get(moe_prec, "fmoe_fp8")
+    fmoe_s2_role = "fmoe_fp8_s2" if moe_prec == "fp8" else fmoe_role
 
     disabled_ops = {str(x).strip().lower() for x in (prof.get("disabled_custom_ops") or [])}
     unfused_norm_quant = (
@@ -430,44 +470,71 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
         if fused_qkv_a:
             attn_ops.append(
                 _make_op("fused_qkv_a_proj_with_mqa", "gemm", attn_scope, gemm_role,
-                         N=model["q_lora"] + model["kv_compressed"], K=H)
+                         N=model["q_lora"] + model["kv_compressed"], K=H,
+                         precision=attn_prec, weight_bpe=attn_wb)
             )
         else:
             attn_ops += [
-                _make_op("q_a_proj", "gemm", attn_scope, gemm_role, N=model["q_lora"], K=H),
-                _make_op("kv_a_proj_with_mqa", "gemm", attn_scope, gemm_role, N=model["kv_compressed"], K=H),
+                _make_op("q_a_proj", "gemm", attn_scope, gemm_role, N=model["q_lora"], K=H,
+                         precision=attn_prec, weight_bpe=attn_wb),
+                _make_op("kv_a_proj_with_mqa", "gemm", attn_scope, gemm_role, N=model["kv_compressed"], K=H,
+                         precision=attn_prec, weight_bpe=attn_wb),
             ]
         mla_attn_op = _make_op(
             "mla_core_attention", "mla_attn", attn_scope, "mla_decode",
             heads_local=heads_local, v_dim=model["v_dim"],
-            fused_decode_mla=fused_decode_mla,
+            kv_lora=model["kv_lora"], qk_nope=model["qk_nope"], qk_rope=model["qk_rope"],
+            kv_bpe=kv_bpe, fused_decode_mla=fused_decode_mla,
             **({"dsa_topk_tokens": int(model["dsa_topk_tokens"])} if model.get("dsa_topk_tokens") else {}),
         )
         mla_attn_op["prefill_co_role"] = "fmha_prefill"
         attn_ops += [
-            _make_op("q_b_proj", "gemm", attn_scope, gemm_role, N=heads_local * (model["qk_nope"] + model["qk_rope"]), K=model["q_lora"]),
+            _make_op("q_b_proj", "gemm", attn_scope, gemm_role,
+                     N=heads_local * (model["qk_nope"] + model["qk_rope"]), K=model["q_lora"],
+                     precision=attn_prec, weight_bpe=attn_wb),
             _make_op("rope_and_kv_append", "glue", attn_scope, "glue_rope_kv",
                      bytes_per_tok=model["kv_compressed"] * 2 + H // 2, valu_per_line=8, tag="rope_kv"),
             _make_op("mla_kv_b_or_absorb", "mla_absorb", attn_scope, gemm_role,
                      heads_local=heads_local, kv_lora=model["kv_lora"], qk_nope=model["qk_nope"],
-                     v_dim=model["v_dim"], aiter_fp8bmm=aiter_fp8bmm),
-            mla_attn_op,
-            _make_op("o_proj", "gemm", attn_scope, gemm_role, N=H, K=heads_local * model["v_dim"]),
+                     v_dim=model["v_dim"], aiter_fp8bmm=aiter_fp8bmm,
+                     precision=attn_prec, weight_bpe=attn_wb),
         ]
+        if not fused_decode_mla:
+            # Physical unfused decode MLA intermediate tensor materialization (q_nope@W_UK concat q_pe -> HBM)
+            attn_ops.append(
+                _make_op("mla_unfused_q_concat_hbm", "glue", attn_scope, "",
+                         bytes_per_tok=heads_local * (model["kv_lora"] + model["qk_rope"]) * 4,
+                         valu_per_line=4, tag="mla_unfused_q_concat", phase="decode_only")
+            )
+        attn_ops.append(mla_attn_op)
+        if not fused_decode_mla:
+            # Physical unfused decode MLA intermediate output transpose/materialization before W_UV BMM
+            attn_ops.append(
+                _make_op("mla_unfused_out_transpose_hbm", "glue", attn_scope, "",
+                         bytes_per_tok=heads_local * model["kv_lora"] * 4,
+                         valu_per_line=4, tag="mla_unfused_out_transpose", phase="decode_only")
+            )
+        attn_ops.append(
+            _make_op("o_proj", "gemm", attn_scope, gemm_role, N=H, K=heads_local * model["v_dim"],
+                     precision=attn_prec, weight_bpe=attn_wb)
+        )
     else:
         kv_heads_local = max(1, model["n_kv_heads"] // attn_tp)
         gqa_attn_op = _make_op(
             "gqa_core_attention", "gqa_attn", attn_scope, "paged_attn",
             heads_local=heads_local, kv_heads_local=kv_heads_local, head_dim=model["head_dim"],
+            kv_bpe=kv_bpe,
         )
         gqa_attn_op["prefill_co_role"] = "fmha_prefill"
         attn_ops += [
             _make_op("qkv_proj", "gemm", attn_scope, gemm_role,
-                     N=(heads_local + 2 * kv_heads_local) * model["head_dim"], K=H),
+                     N=(heads_local + 2 * kv_heads_local) * model["head_dim"], K=H,
+                     precision=attn_prec, weight_bpe=attn_wb),
             _make_op("rope_and_kv_append", "glue", attn_scope, "glue_rope_kv",
                      bytes_per_tok=2 * kv_heads_local * model["head_dim"] * 2 + H // 2, valu_per_line=8, tag="rope_kv"),
             gqa_attn_op,
-            _make_op("o_proj", "gemm", attn_scope, gemm_role, N=H, K=heads_local * model["head_dim"]),
+            _make_op("o_proj", "gemm", attn_scope, gemm_role, N=H, K=heads_local * model["head_dim"],
+                     precision=attn_prec, weight_bpe=attn_wb),
         ]
 
     tp_ar_extra = {"quick_reduce_quant": qr_quant, "quick_reduce_threshold_bytes": qr_thresh} if qr_quant != "none" else {}
@@ -485,8 +552,10 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
     # Dense FFN layer ops
     dense_inter_local = max(1, model["dense_inter"] // attn_tp)
     dense_ffn_ops = [
-        _make_op("dense_gate_up_proj", "gemm", attn_scope, gemm_role, N=2 * dense_inter_local, K=H),
-        _make_op("dense_down_proj", "gemm", attn_scope, gemm_role, N=H, K=dense_inter_local),
+        _make_op("dense_gate_up_proj", "gemm", attn_scope, gemm_role, N=2 * dense_inter_local, K=H,
+                 precision=attn_prec, weight_bpe=attn_wb),
+        _make_op("dense_down_proj", "gemm", attn_scope, gemm_role, N=H, K=dense_inter_local,
+                 precision=attn_prec, weight_bpe=attn_wb),
     ]
     if is_tp_attn:
         dense_ffn_ops.append(_make_op("ffn_tp_allreduce", "comm_tp_allreduce", "tp_rank", "allreduce",
@@ -503,7 +572,8 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
         moe_scope = "ep_cluster" if is_ep_moe else "tp_rank"
 
         moe_ffn_ops += [
-            _make_op("moe_router_gemm", "gemm", attn_scope, gemm_role, N=model["n_routed"], K=H),
+            _make_op("moe_router_gemm", "gemm", attn_scope, gemm_role, N=model["n_routed"], K=H,
+                     precision=attn_prec, weight_bpe=attn_wb),
             _make_op("aiter_topk_softmax", "topk", attn_scope, "topk", n_routed=model["n_routed"], topk=model["topk"]),
             _make_op("moe_align_block_size", "glue", attn_scope, "glue_moe_align",
                      bytes_per_tok=model["topk"] * H, valu_per_line=3, tag="moe_align"),
@@ -526,16 +596,17 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
                          topk=model["topk"], H=H, ngpu=eff_ep, backend=a2a_backend, mori_quant=mori_quant)
             )
         moe_ffn_ops.append(
-            _make_op("aiter_fmoe_fp8_blockscale", "fmoe", moe_scope, "fmoe_fp8",
+            _make_op(f"aiter_{fmoe_role}_stage1", "fmoe", moe_scope, fmoe_role,
                      n_routed=model["n_routed"], topk=model["topk"],
                      experts_per_gpu=experts_per_gpu, moe_inter_local=moe_inter_local, H=H,
-                     is_2stage=fmoe_2stage)
+                     is_2stage=fmoe_2stage, precision=moe_prec, weight_bpe=moe_wb)
         )
         if fmoe_2stage:
             moe_ffn_ops.append(
-                _make_op("aiter_fmoe_fp8_stage2", "fmoe_s2", moe_scope, "fmoe_fp8_s2",
+                _make_op(f"aiter_{fmoe_role}_stage2", "fmoe_s2", moe_scope, fmoe_s2_role,
                          n_routed=model["n_routed"], topk=model["topk"],
-                         experts_per_gpu=experts_per_gpu, moe_inter_local=moe_inter_local, H=H)
+                         experts_per_gpu=experts_per_gpu, moe_inter_local=moe_inter_local, H=H,
+                         precision=moe_prec, weight_bpe=moe_wb)
             )
         if is_ep_moe:
             moe_ffn_ops.append(
@@ -544,8 +615,10 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
             )
         if shared_inter_local > 0:
             moe_ffn_ops += [
-                _make_op("shared_expert_gate_up", "gemm", attn_scope, gemm_role, N=2 * shared_inter_local, K=H),
-                _make_op("shared_expert_down", "gemm", attn_scope, gemm_role, N=H, K=shared_inter_local),
+                _make_op("shared_expert_gate_up", "gemm", attn_scope, gemm_role, N=2 * shared_inter_local, K=H,
+                         precision=attn_prec, weight_bpe=attn_wb),
+                _make_op("shared_expert_down", "gemm", attn_scope, gemm_role, N=H, K=shared_inter_local,
+                         precision=attn_prec, weight_bpe=attn_wb),
             ]
         if moe_tp > 1 or (is_tp_attn and not is_ep_moe):
             moe_ffn_ops.append(_make_op("moe_tp_allreduce", "comm_tp_allreduce", "tp_rank", "allreduce",
@@ -563,7 +636,8 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
     vocab_local = max(1, model["vocab"] // attn_tp)
     tail_ops = _annotate_dag_ops(
         _bind_manifest([
-            _make_op("lm_head_proj", "gemm", attn_scope, gemm_role, N=vocab_local, K=H),
+            _make_op("lm_head_proj", "gemm", attn_scope, gemm_role, N=vocab_local, K=H,
+                     precision=attn_prec, weight_bpe=attn_wb),
             _make_op("sampler_verify", "glue", attn_scope, "", bytes_per_tok=vocab_local * 2, valu_per_line=4, tag="sample_verify"),
         ], manifest_path, gfx_arch),
         "tail", prof,
@@ -575,7 +649,8 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
         draft_raw = []
         if model.get("mtp_has_eh_proj", False):
             draft_raw.append(_make_op("mtp_eh_norm", "glue", attn_scope, "glue_rmsnorm", bytes_per_tok=H * 4, valu_per_line=6, tag="mtp_eh_norm"))
-            draft_raw.append(_make_op("mtp_eh_proj", "gemm", attn_scope, gemm_role, N=H, K=2 * H))
+            draft_raw.append(_make_op("mtp_eh_proj", "gemm", attn_scope, gemm_role, N=H, K=2 * H,
+                                      precision=attn_prec, weight_bpe=attn_wb))
         draft_template = moe_layer_ops if (model.get("mtp_layer_type") == "moe" and moe_layer_ops) else dense_layer_ops
         draft_raw.extend([dict(op) for op in draft_template])
         draft_raw.extend([dict(op) for op in tail_ops])

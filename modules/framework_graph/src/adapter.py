@@ -42,6 +42,9 @@ BUILTIN_MODELS = {
         "n_shared": 1,
         "vocab": 129280,
         "weight_bytes_per_param": 1.0,  # FP8
+        "weight_precision": "fp8",
+        "attn_precision": "fp8",
+        "moe_precision": "fp8",
         "kv_dtype_bytes": 1.0,          # FP8 KV cache (or 2.0 for BF16)
         "total_params_b": 671.0,
         "mtp_has_eh_proj": True,
@@ -70,6 +73,9 @@ BUILTIN_MODELS = {
         "n_shared": 0,
         "vocab": 151936,
         "weight_bytes_per_param": 1.0,  # FP8
+        "weight_precision": "fp8",
+        "attn_precision": "fp8",
+        "moe_precision": "fp8",
         "kv_dtype_bytes": 2.0,          # BF16 KV cache
         "total_params_b": 235.0,
         "mtp_has_eh_proj": False,
@@ -98,7 +104,41 @@ BUILTIN_MODELS = {
         "n_shared": 0,
         "vocab": 128256,
         "weight_bytes_per_param": 1.0,  # FP8
+        "weight_precision": "fp8",
+        "attn_precision": "fp8",
+        "moe_precision": "fp8",
         "kv_dtype_bytes": 2.0,
+        "total_params_b": 70.6,
+        "mtp_has_eh_proj": False,
+        "mtp_layer_type": "dense",
+    },
+    "llama-3.3-70b": {
+        "name": "Llama-3.3-70B-Instruct",
+        "attn_type": "gqa",
+        "num_layers": 80,
+        "dense_layers": 80,
+        "moe_layers": 0,
+        "H": 8192,
+        "n_heads": 64,
+        "n_kv_heads": 8,
+        "head_dim": 128,
+        "q_lora": 0,
+        "kv_lora": 0,
+        "qk_nope": 128,
+        "qk_rope": 0,
+        "v_dim": 128,
+        "kv_compressed": 0,
+        "dense_inter": 28672,
+        "moe_inter": 0,
+        "n_routed": 0,
+        "topk": 0,
+        "n_shared": 0,
+        "vocab": 128256,
+        "weight_bytes_per_param": 1.0,  # FP8
+        "weight_precision": "fp8",
+        "attn_precision": "fp8",
+        "moe_precision": "fp8",
+        "kv_dtype_bytes": 1.0,          # FP8 KV cache in InferenceX vLLM
         "total_params_b": 70.6,
         "mtp_has_eh_proj": False,
         "mtp_layer_type": "dense",
@@ -126,6 +166,9 @@ BUILTIN_MODELS = {
         "n_shared": 1,
         "vocab": 151552,
         "weight_bytes_per_param": 1.0,  # FP8 weights
+        "weight_precision": "fp8",
+        "attn_precision": "fp8",
+        "moe_precision": "fp8",
         "kv_dtype_bytes": 1.0,          # FP8 latent KV cache
         "dsa_topk_tokens": 2048,        # DeepSeek Sparse Attention top-k cap
         "dsa_indexer_bytes_per_tok": 128,
@@ -156,6 +199,9 @@ BUILTIN_MODELS = {
         "n_shared": 0,
         "vocab": 152064,
         "weight_bytes_per_param": 2.0,  # BF16
+        "weight_precision": "bf16",
+        "attn_precision": "bf16",
+        "moe_precision": "bf16",
         "kv_dtype_bytes": 2.0,
         "total_params_b": 72.7,
         "mtp_has_eh_proj": False,
@@ -184,6 +230,9 @@ BUILTIN_MODELS = {
         "n_shared": 0,
         "vocab": 151936,
         "weight_bytes_per_param": 2.0,  # BF16
+        "weight_precision": "bf16",
+        "attn_precision": "bf16",
+        "moe_precision": "bf16",
         "kv_dtype_bytes": 2.0,
         "total_params_b": 32.8,
         "mtp_has_eh_proj": False,
@@ -211,7 +260,12 @@ BUILTIN_MODELS = {
         "topk": 8,
         "n_shared": 1,
         "vocab": 163840,
-        "weight_bytes_per_param": 0.5625,  # Native INT4/BF16-act checkpoint
+        "weight_bytes_per_param": 0.5625,       # Routed MoE W4A16 INT4 group-32 (0.5B + 2B/32 scale)
+        "weight_precision": "int4",
+        "attn_precision": "bf16",               # Real Kimi-K2.5 compressed-tensors keeps Attn/Dense/Shared/LM-head in BF16
+        "moe_precision": "int4",                # Routed MoE experts quantized to INT4 W4A16
+        "attn_weight_bytes_per_param": 2.0,
+        "moe_weight_bytes_per_param": 0.5625,
         "kv_dtype_bytes": 2.0,
         "total_params_b": 1000.0,
         "mtp_has_eh_proj": False,
@@ -304,8 +358,11 @@ def load_hf_config(config_path, precision="fp8", kv_dtype="bf16"):
         + moe_layers * (attn_params + moe_ffn_params)
     )
 
-    _prec_map = {"int4": 0.55, "fp4": 0.5, "mxfp4": 0.5, "fp6": 0.75, "fp8": 1.0, "int8": 1.0, "bf16": 2.0, "fp16": 2.0}
-    wb = _prec_map.get(precision.lower().strip(), 1.0)
+    _prec_map = {"int4": 0.5625, "fp4": 0.53125, "mxfp4": 0.53125, "fp6": 0.78125, "fp8": 1.0, "int8": 1.0, "bf16": 2.0, "fp16": 2.0}
+    norm_prec = precision.lower().strip()
+    if norm_prec == "mxfp4":
+        norm_prec = "fp4"
+    wb = _prec_map.get(norm_prec, 1.0)
     kb = {"fp8": 1.0, "bf16": 2.0, "fp16": 2.0}.get(kv_dtype.lower(), 2.0)
 
     arch_list = cfg.get("architectures", [])
@@ -335,6 +392,9 @@ def load_hf_config(config_path, precision="fp8", kv_dtype="bf16"):
         "n_shared": n_shared,
         "vocab": vocab,
         "weight_bytes_per_param": wb,
+        "weight_precision": norm_prec,
+        "attn_precision": norm_prec,
+        "moe_precision": norm_prec,
         "kv_dtype_bytes": kb,
         "total_params_b": round(total_params / 1e9, 2),
         "mtp_has_eh_proj": has_mtp,
@@ -351,9 +411,17 @@ def load_model_spec(model_name_or_path, precision=None, kv_dtype=None):
     elif model_name_or_path in BUILTIN_MODELS:
         spec = dict(BUILTIN_MODELS[model_name_or_path])
         if precision:
-            _prec_map = {"int4": 0.55, "fp4": 0.5, "mxfp4": 0.5, "fp6": 0.75, "fp8": 1.0, "int8": 1.0, "bf16": 2.0, "fp16": 2.0}
-            if precision.lower() in _prec_map:
-                spec["weight_bytes_per_param"] = _prec_map[precision.lower()]
+            _prec_map = {"int4": 0.5625, "fp4": 0.53125, "mxfp4": 0.53125, "fp6": 0.78125, "fp8": 1.0, "int8": 1.0, "bf16": 2.0, "fp16": 2.0}
+            p_low = precision.lower().strip()
+            if p_low == "mxfp4":
+                p_low = "fp4"
+            if p_low in _prec_map:
+                spec["weight_bytes_per_param"] = _prec_map[p_low]
+                spec["weight_precision"] = p_low
+                spec["attn_precision"] = p_low
+                spec["moe_precision"] = p_low
+                spec["attn_weight_bytes_per_param"] = _prec_map[p_low]
+                spec["moe_weight_bytes_per_param"] = _prec_map[p_low]
         if kv_dtype:
             spec["kv_dtype_bytes"] = {"fp8": 1.0, "bf16": 2.0, "fp16": 2.0}.get(kv_dtype.lower(), spec["kv_dtype_bytes"])
     else:
@@ -363,49 +431,61 @@ def load_model_spec(model_name_or_path, precision=None, kv_dtype=None):
 
 
 
-def resolve_parallel_topology(parallel="ep8", num_gpus=8, profile=None, model=None):
+def resolve_parallel_topology(parallel="ep8", num_gpus=8, profile=None, model=None, gpus_per_node=None):
     """
-    Resolve orthogonal 3D single-node parallelism topology (Attention TP x DP x MoE EP x MoE TP).
+    Resolve orthogonal 4D single-node or multi-node parallelism topology
+    (Attention TP x DP x MoE EP x MoE TP x Pipeline Parallel PP).
 
     Supports:
       - Legacy strings: "tp1", "tp2", "tp4", "tp8", "ep8", "ep4"
-      - Hybrid strings: "tp8_ep8" (vLLM TP8 Attn + EP8 MoE), "dp2_tp4_ep8" (DP2 x TP4 Attn + EP8 MoE)
+      - Hybrid single-node: "tp8_ep8", "dp2_tp4_ep8"
+      - Multi-node 16/32/64/128+ GPU: "ep64", "ep128", "dp64_ep64", "dp128_ep128",
+        "dp16_tp4_ep64", "dp32_tp4_ep128", "dp8_tp8_ep64", "dp16_tp8_ep128", "tp8_pp8", "tp8_pp16"
       - "auto": derive directly from launch_cmd / AST-extracted profile flags
-        (tp_size, dp_size, ep_size, enable_expert_parallel, enable_dp_attention).
+        (tp_size, dp_size, ep_size, pp_size, enable_expert_parallel, enable_dp_attention).
     """
     prof = profile or {}
     par_s = str(parallel or "ep8").lower().strip()
     warnings_list = []
+    gpn = max(1, int(gpus_per_node if gpus_per_node is not None else (prof.get("gpus_per_node") or 8)))
 
     if par_s == "auto":
         tp = max(1, int(prof.get("tp_size") or 1))
         dp = max(1, int(prof.get("dp_size") or 1))
+        pp = max(1, int(prof.get("pp_size") or 1))
         enable_dp_attn = bool(prof.get("enable_dp_attention", False))
         enable_ep = bool(prof.get("enable_expert_parallel", False)) or (prof.get("ep_size") is not None)
         if enable_dp_attn and dp > 1:
             # SGLang DP-Attention (--tp-size 8 --dp-size 8 --ep-size 8 --enable-dp-attention)
             attn_tp = max(1, tp // dp) if tp >= dp else 1
-            world = max(tp, dp, int(prof.get("ep_size") or dp))
-            ep = int(prof.get("ep_size") or (world if enable_ep else 1))
-            moe_tp = max(1, world // ep) if ep > 1 else tp
+            world_stage = max(tp, dp, int(prof.get("ep_size") or dp))
+            ep = int(prof.get("ep_size") or (world_stage if enable_ep else 1))
+            moe_tp = max(1, world_stage // ep) if ep > 1 else tp
         else:
             attn_tp = tp
-            world = attn_tp * dp
+            world_stage = attn_tp * dp
             if enable_ep:
-                ep = int(prof.get("ep_size") or world)
-                moe_tp = max(1, world // ep)
+                ep = int(prof.get("ep_size") or world_stage)
+                moe_tp = max(1, world_stage // ep)
             else:
                 ep = 1
                 moe_tp = attn_tp
+        world = world_stage * pp
         mode_tag = f"dp{dp}_tp{attn_tp}_ep{ep}" if (dp > 1 or ep > 1) else f"tp{attn_tp}"
+        if pp > 1:
+            mode_tag = f"{mode_tag}_pp{pp}"
     else:
         m_dp = re.search(r"dp(\d+)", par_s)
         m_tp = re.search(r"tp(\d+)", par_s)
         m_ep = re.search(r"ep(\d+)", par_s)
-        if not (m_dp or m_tp or m_ep):
+        m_pp = re.search(r"pp(\d+)", par_s)
+        if not (m_dp or m_tp or m_ep or m_pp):
             raise ValueError(
-                f"Invalid parallel topology '{parallel}'; expected 'tp<N>', 'ep<N>', 'tp<N>_ep<M>', 'dp<D>_tp<T>_ep<E>', or 'auto'"
+                f"Invalid parallel topology '{parallel}'; expected 'tp<N>', 'ep<N>', 'tp<N>_ep<M>', 'dp<D>_tp<T>_ep<E>[_pp<P>]', or 'auto'"
             )
+        pp = int(m_pp.group(1)) if m_pp else 1
+        if pp < 1:
+            raise ValueError(f"Invalid PP size in '{parallel}'")
         if m_tp and not m_ep and not m_dp:
             attn_tp = int(m_tp.group(1))
             if attn_tp < 1:
@@ -413,7 +493,7 @@ def resolve_parallel_topology(parallel="ep8", num_gpus=8, profile=None, model=No
             dp = 1
             ep = 1
             moe_tp = attn_tp
-            world = attn_tp
+            world_stage = attn_tp
             enable_dp_attn = False
         elif m_ep and not m_tp and not m_dp:
             ep = int(m_ep.group(1))
@@ -422,15 +502,16 @@ def resolve_parallel_topology(parallel="ep8", num_gpus=8, profile=None, model=No
             attn_tp = 1
             dp = ep
             moe_tp = 1
-            world = ep
+            world_stage = ep
             enable_dp_attn = (dp > 1)
         else:
             attn_tp = int(m_tp.group(1)) if m_tp else 1
             dp = int(m_dp.group(1)) if m_dp else 1
-            world = max(attn_tp * dp, int(m_ep.group(1)) if m_ep else 1)
+            world_stage = max(attn_tp * dp, int(m_ep.group(1)) if m_ep else 1)
             ep = int(m_ep.group(1)) if m_ep else 1
-            moe_tp = max(1, world // ep) if ep > 1 else attn_tp
+            moe_tp = max(1, world_stage // ep) if ep > 1 else attn_tp
             enable_dp_attn = (dp > 1)
+        world = world_stage * pp
         mode_tag = par_s
 
         # Record advisory warning when explicit `parallel` diverges from parsed launch_cmd flags
@@ -442,10 +523,13 @@ def resolve_parallel_topology(parallel="ep8", num_gpus=8, profile=None, model=No
                     f"explicit parallel='{parallel}' overrides launch_cmd topology (tp={p_tp}, dp={p_dp})"
                 )
 
+    num_nodes = max(1, int(math.ceil(world / float(gpn))))
+
     if model:
         n_heads = int(model.get("n_heads", 0) or 0)
         n_kv_heads = int(model.get("n_kv_heads", 0) or 0)
         n_routed = int(model.get("n_routed", 0) or 0)
+        num_layers = int(model.get("num_layers", 0) or 0)
         if n_heads > 0 and n_heads % attn_tp != 0:
             warnings_list.append(f"n_heads={n_heads} not divisible by attn_tp={attn_tp}")
         if model.get("attn_type") == "mla" and n_heads > 0:
@@ -458,6 +542,8 @@ def resolve_parallel_topology(parallel="ep8", num_gpus=8, profile=None, model=No
             warnings_list.append(f"GQA attn_tp={attn_tp} > n_kv_heads={n_kv_heads} (KV heads replicated across TP ranks)")
         if n_routed > 0 and ep > 1 and (n_routed % ep != 0):
             warnings_list.append(f"n_routed={n_routed} not divisible by ep_size={ep}")
+        if pp > 1 and num_layers > 0 and num_layers < pp:
+            warnings_list.append(f"pp_size={pp} exceeds model num_layers={num_layers}")
 
     return {
         "parallel": mode_tag,
@@ -465,7 +551,11 @@ def resolve_parallel_topology(parallel="ep8", num_gpus=8, profile=None, model=No
         "dp_size": dp,
         "ep_size": ep,
         "moe_tp_size": moe_tp,
+        "pp_size": pp,
         "world_size": world,
+        "gpus_per_node": gpn,
+        "num_nodes": num_nodes,
+        "is_multi_node": num_nodes > 1,
         "enable_dp_attention": enable_dp_attn,
         "is_tp_attn": attn_tp > 1,
         "is_ep_moe": ep > 1,
@@ -557,8 +647,9 @@ def compute_model_hbm_budget(
     dp_ranks = max(1, int(topo["dp_size"]))
     ep_size = max(1, int(topo["ep_size"]))
     moe_tp = max(1, int(topo["moe_tp_size"]))
+    pp_size = max(1, int(topo.get("pp_size", 1)))
 
-    # Approximate per-GPU weight footprint using orthogonal 3D sharding
+    # Approximate per-GPU weight footprint using orthogonal 4D sharding (TP x DP x EP x PP)
     if model["attn_type"] == "mla":
         attn_p = (
             H * model["q_lora"] + model["q_lora"] * model["n_heads"] * (model["qk_nope"] + model["qk_rope"])
@@ -574,18 +665,21 @@ def compute_model_hbm_budget(
     shared_ffn_p = model["n_shared"] * 3 * H * model["moe_inter"]
     embed_p = 2 * model["vocab"] * H
 
-    params_per_gpu = (
-        embed_p / float(attn_tp)
-        + model["dense_layers"] * (attn_p + dense_ffn_p) / float(attn_tp)
-        + model["moe_layers"] * (
-            attn_p / float(attn_tp)
-            + shared_ffn_p / float(attn_tp)
-            + routed_ffn_p / float(ep_size * moe_tp)
-        )
+    attn_wb = float(model.get("attn_weight_bytes_per_param", wb))
+    moe_wb = float(model.get("moe_weight_bytes_per_param", wb))
+    # Under PP > 1, worst-case stage holds ceil(layers / pp_size) layers + 1 embedding/LM-head table
+    embed_stage_p = (embed_p / float(attn_tp)) if pp_size <= 1 else (0.5 * embed_p / float(attn_tp))
+    dense_layers_stage = model["dense_layers"] / float(pp_size)
+    moe_layers_stage = model["moe_layers"] / float(pp_size)
+    non_routed_params_per_gpu = (
+        embed_stage_p
+        + dense_layers_stage * (attn_p + dense_ffn_p) / float(attn_tp)
+        + moe_layers_stage * (attn_p / float(attn_tp) + shared_ffn_p / float(attn_tp))
     )
+    routed_params_per_gpu = moe_layers_stage * (routed_ffn_p / float(ep_size * moe_tp))
 
     draft_bytes = max(0.0, float(spec_draft_weight_gb)) * (1024 ** 3)
-    weight_bytes_per_gpu = params_per_gpu * wb + draft_bytes
+    weight_bytes_per_gpu = non_routed_params_per_gpu * attn_wb + routed_params_per_gpu * moe_wb + draft_bytes
 
     # Framework-aware memory pool semantics:
     # - vLLM `gpu_memory_utilization` caps total (weights + KV + activations + piecewise graph pool)
@@ -611,11 +705,12 @@ def compute_model_hbm_budget(
     kv_bpe = model.get("kv_dtype_bytes", 1.0 if model["attn_type"] == "mla" else 2.0)
     scale_mult = 1.0 + max(0.0, float(kv_scale_overhead_ratio))
     dsa_extra = float(model.get("dsa_indexer_bytes_per_tok", 0.0))
+    layers_per_stage = max(1.0, model["num_layers"] / float(pp_size))
     if model["attn_type"] == "mla":
-        kv_bytes_per_tok_per_gpu = model["num_layers"] * (model["kv_compressed"] * kv_bpe * scale_mult + dsa_extra)
+        kv_bytes_per_tok_per_gpu = layers_per_stage * (model["kv_compressed"] * kv_bpe * scale_mult + dsa_extra)
     else:
         kv_heads_local = max(1, model["n_kv_heads"] // attn_tp)
-        kv_bytes_per_tok_per_gpu = model["num_layers"] * 2 * kv_heads_local * model["head_dim"] * kv_bpe * scale_mult
+        kv_bytes_per_tok_per_gpu = layers_per_stage * 2 * kv_heads_local * model["head_dim"] * kv_bpe * scale_mult
 
     max_tokens_per_gpu = int(kv_pool_bytes_per_gpu // max(1.0, kv_bytes_per_tok_per_gpu))
     total_cluster_kv_tokens = max_tokens_per_gpu * dp_ranks
@@ -633,6 +728,9 @@ def compute_model_hbm_budget(
         "attn_tp_size": attn_tp,
         "ep_size": ep_size,
         "moe_tp_size": moe_tp,
+        "pp_size": pp_size,
+        "num_nodes": int(topo.get("num_nodes", 1)),
+        "gpus_per_node": int(topo.get("gpus_per_node", 8)),
         "eplb_num_redundant_experts": int(eplb_num_redundant_experts),
     }
 
@@ -720,6 +818,10 @@ FRAMEWORK_PROFILES = {
         "skew_decode_mean": 1.25,
         "skew_decode_std": 0.18,
         "skew_prefill_mean": 1.15,
+        "moe_routing_model": "zipf_eplb",
+        "moe_zipf_alpha": 0.45,
+        "gpus_per_node": 8,
+        "inter_node_nic_gbps": None,
     },
     "vllm": {
         "framework": "vllm",
@@ -802,6 +904,10 @@ FRAMEWORK_PROFILES = {
         "skew_decode_mean": 1.28,
         "skew_decode_std": 0.20,
         "skew_prefill_mean": 1.15,
+        "moe_routing_model": "zipf_eplb",
+        "moe_zipf_alpha": 0.45,
+        "gpus_per_node": 8,
+        "inter_node_nic_gbps": None,
     },
 }
 

@@ -102,6 +102,10 @@ def evaluate_operator_suite(
             res = oracle.run_real_co(
                 arch, co_name, ctas, 4, k_iters, scale_ctas_cap=cus,
                 sharing_mode="gemm-2d", grid_dim=(m_tiles, n_tiles, 1),
+                op_meta={
+                    "op_type": "gemm", "B_heads": 1, "M": M, "N": N, "K": K,
+                    "tile_bm": BM, "tile_bn": BN, "precision": spec.get("precision", "fp8"),
+                },
             )
             us = float(res["us"])
             cycles = int(res.get("cycles", 0))
@@ -123,13 +127,18 @@ def evaluate_operator_suite(
             us = float(oracle.run_mla_stage1_stage2_persistent(
                 arch, co_name, ctas, 4, kv_iters, reduce_bytes, cus=cus,
                 grid_dim=(seqs * q_tile_mult, head_grps, splits),
+                op_meta={
+                    "op_type": "mla_decode", "seqs": seqs, "q_len": q_len,
+                    "heads_local": n_heads, "head_groups": head_grps,
+                    "kv_len": kv_len, "kv_lora": 512, "qk_rope": 64, "kv_bpe": 1.0, "precision": "fp8",
+                },
             ))
         elif op_type == "fmoe":
             active_exp = int(spec.get("active_exp", 16))
             m_tiles = int(spec.get("m_tiles", 2))
             n_local = int(spec.get("n_local", 2048))
             K = int(spec.get("K", 7168))
-            _, fbn, fbk = gpu["fmoe_tile"]
+            fbm, fbn, fbk = gpu["fmoe_tile"]
             n_tiles = max(1, math.ceil(n_local / float(fbn)))
             ctas = max(1, active_exp * m_tiles * n_tiles)
             k_iters = max(1, math.ceil(K / float(fbk)))
@@ -137,6 +146,11 @@ def evaluate_operator_suite(
             res = oracle.run_real_co(
                 arch, co_name, ctas, 4, k_iters, scale_ctas_cap=cus,
                 sharing_mode="moe-decode", grid_dim=(m_tiles, active_exp, 1),
+                op_meta={
+                    "op_type": "fmoe", "stage": 1, "active_exp": active_exp,
+                    "eff_tok_per_exp": max(1, m_tiles * fbm), "moe_inter_local": n_local,
+                    "H": K, "tile_bm": fbm, "precision": spec.get("precision", "fp8"),
+                },
             )
             us = float(res["us"])
             cycles = int(res.get("cycles", 0))
@@ -146,7 +160,7 @@ def evaluate_operator_suite(
             us = float(oracle.run_glue_stream(arch, nbytes, valu_per_line=vpl, cus=cus, tag=name))
         elif op_type in ("allreduce", "alltoall"):
             nbytes = int(spec.get("nbytes", 1048576))
-            us = float(oracle.run_xgmi_comm(multi_arch, nbytes, mode=op_type))
+            us = float(oracle.run_xgmi_comm(multi_arch, nbytes, mode=op_type, num_gpus=int(gpu.get("num_gpus", 8))))
         else:
             raise ValueError(f"Unsupported op_type {op_type!r} in operator suite")
 
