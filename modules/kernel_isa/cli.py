@@ -9,8 +9,19 @@ import json
 import os
 import sys
 
-from .analyzer import analyze_kernel_cost_report, compare_kernel_modes, format_markdown_report
-from .src.operator_engine import evaluate_operator_suite
+if __package__ in (None, ""):
+    _repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from modules.kernel_isa.analyzer import (
+        analyze_kernel_cost_report,
+        compare_kernel_modes,
+        format_markdown_report,
+    )
+    from modules.kernel_isa.src.operator_engine import evaluate_operator_suite
+else:
+    from .analyzer import analyze_kernel_cost_report, compare_kernel_modes, format_markdown_report
+    from .src.operator_engine import evaluate_operator_suite
 
 
 def main(argv=None) -> int:

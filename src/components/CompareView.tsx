@@ -127,8 +127,15 @@ export const CompareView: React.FC<CompareViewProps> = ({
     </div>
   );
 
-  const chartRows = (result?.rows ?? []).map((r) => ({
-    concurrency: `C=${r.concurrency}`,
+  const chartRows = (result?.rows ?? []).map((r, idx) => ({
+    concurrency:
+      r.point_label != null && r.point_label !== ''
+        ? /^\d+$/.test(r.point_label)
+          ? `C=${r.point_label}`
+          : r.point_label
+        : r.concurrency != null
+          ? `C=${r.concurrency}`
+          : `#${idx + 1}`,
     aTot: r.a_tot_tok_s_gpu,
     bTot: r.b_tot_tok_s_gpu,
     aInter: r.a_interactivity,
@@ -266,7 +273,9 @@ export const CompareView: React.FC<CompareViewProps> = ({
             <div className="bg-white border border-slate-200 rounded-lg p-4">
               <p className="text-xs text-slate-500">Runtime Speedup (B over A)</p>
               <p className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
-                {formatFixed(result.speedup_b_over_a_x, 1)}x
+                {result.speedup_b_over_a_x != null
+                  ? `${formatFixed(result.speedup_b_over_a_x, 1)}x`
+                  : '—'}
               </p>
               <p className="mt-1 text-xs font-mono text-slate-500">
                 {formatFixed(result.elapsed_a_s, 3)}s vs {formatFixed(result.elapsed_b_s, 3)}s
@@ -276,7 +285,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
             <div className="bg-white border border-slate-200 rounded-lg p-4">
               <p className="text-xs text-slate-500">Interactivity MAPE</p>
               <p className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
-                {formatFixed(result.inter_mape_pct, 2)}%
+                {result.inter_mape_pct != null ? `${formatFixed(result.inter_mape_pct, 2)}%` : '—'}
               </p>
               <p className="mt-1 text-xs text-slate-500">Mean abs % divergence</p>
             </div>
@@ -284,7 +293,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
             <div className="bg-white border border-slate-200 rounded-lg p-4">
               <p className="text-xs text-slate-500">Tot/GPU MAPE</p>
               <p className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
-                {formatFixed(result.tot_mape_pct, 2)}%
+                {result.tot_mape_pct != null ? `${formatFixed(result.tot_mape_pct, 2)}%` : '—'}
               </p>
               <p className="mt-1 text-xs text-slate-500">Throughput divergence</p>
             </div>
@@ -292,7 +301,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
             <div className="bg-white border border-slate-200 rounded-lg p-4">
               <p className="text-xs text-slate-500">Compared Points</p>
               <p className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
-                {result.rows.length}
+                {result.matched_points ?? result.rows.length}
               </p>
               <p className="mt-1 text-xs text-slate-500">
                 {result.label_a} vs {result.label_b}
@@ -358,32 +367,42 @@ export const CompareView: React.FC<CompareViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-                  {result.rows.map((r) => (
-                    <tr key={r.concurrency} className="hover:bg-slate-50/70">
-                      <td className="py-2.5 px-4 font-semibold text-slate-900">C={r.concurrency}</td>
-                      <td className="py-2.5 px-3 text-right text-slate-700">
-                        {formatFixed(r.a_interactivity, 2)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right text-slate-900">
-                        {formatFixed(r.b_interactivity, 2)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right text-amber-700">
-                        {formatSignedPct(r.inter_diff_pct, 1)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right text-slate-700">
-                        {formatFixed(r.a_tot_tok_s_gpu, 1)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right text-slate-900">
-                        {formatFixed(r.b_tot_tok_s_gpu, 1)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right text-rose-700">
-                        {formatSignedPct(r.tot_diff_pct, 1)}
-                      </td>
-                      <td className="py-2.5 px-4 text-right text-slate-700">
-                        {formatFixed(r.a_ttft_p50_ms, 1)} / {formatFixed(r.b_ttft_p50_ms, 1)}
-                      </td>
-                    </tr>
-                  ))}
+                  {result.rows.map((r, idx) => {
+                    const rowLabel =
+                      r.point_label != null && r.point_label !== ''
+                        ? /^\d+$/.test(r.point_label)
+                          ? `C=${r.point_label}`
+                          : r.point_label
+                        : r.concurrency != null
+                          ? `C=${r.concurrency}`
+                          : `#${idx + 1}`;
+                    return (
+                      <tr key={`${rowLabel}-${idx}`} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-4 font-semibold text-slate-900">{rowLabel}</td>
+                        <td className="py-2.5 px-3 text-right text-slate-700">
+                          {formatFixed(r.a_interactivity, 2)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-slate-900">
+                          {formatFixed(r.b_interactivity, 2)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-amber-700">
+                          {formatSignedPct(r.inter_diff_pct, 1)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-slate-700">
+                          {formatFixed(r.a_tot_tok_s_gpu, 1)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-slate-900">
+                          {formatFixed(r.b_tot_tok_s_gpu, 1)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-rose-700">
+                          {formatSignedPct(r.tot_diff_pct, 1)}
+                        </td>
+                        <td className="py-2.5 px-4 text-right text-slate-700">
+                          {formatFixed(r.a_ttft_p50_ms, 1)} / {formatFixed(r.b_ttft_p50_ms, 1)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

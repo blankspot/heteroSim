@@ -12,9 +12,21 @@ import json
 import os
 import sys
 
-from contracts import TraceJob
-from .analyzer import analyze_microarch_metrics, compare_microarch_modes, format_markdown_report
-from .runner import MicroarchRunner
+if __package__ in (None, ""):
+    _repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from contracts import TraceJob
+    from modules.microarch.python.analyzer import (
+        analyze_microarch_metrics,
+        compare_microarch_modes,
+        format_markdown_report,
+    )
+    from modules.microarch.python.runner import MicroarchRunner
+else:
+    from contracts import TraceJob
+    from .analyzer import analyze_microarch_metrics, compare_microarch_modes, format_markdown_report
+    from .runner import MicroarchRunner
 
 
 def main(argv=None) -> int:

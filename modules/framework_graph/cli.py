@@ -9,13 +9,25 @@ import json
 import os
 import sys
 
-from .analyzer import (
-    analyze_framework_bundle,
-    audit_all_profiles,
-    compare_framework_modes,
-    format_markdown_report,
-)
-from .src.pipeline import build_framework_bundle
+if __package__ in (None, ""):
+    _repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from modules.framework_graph.analyzer import (
+        analyze_framework_bundle,
+        audit_all_profiles,
+        compare_framework_modes,
+        format_markdown_report,
+    )
+    from modules.framework_graph.src.pipeline import build_framework_bundle
+else:
+    from .analyzer import (
+        analyze_framework_bundle,
+        audit_all_profiles,
+        compare_framework_modes,
+        format_markdown_report,
+    )
+    from .src.pipeline import build_framework_bundle
 
 
 def main(argv=None) -> int:

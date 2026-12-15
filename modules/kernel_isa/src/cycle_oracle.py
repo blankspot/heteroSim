@@ -139,12 +139,26 @@ class KernelSimCache:
             "remote": int(grab(r"remote (\d+)")),
         }
 
+    def _ensure_bin(self) -> str:
+        if self.bin_path and os.path.exists(self.bin_path) and os.access(self.bin_path, os.X_OK):
+            return self.bin_path
+        resolved = _default_microarch_bin(self.repo_root, backend=self.backend)
+        if os.path.exists(resolved) and os.access(resolved, os.X_OK):
+            self.bin_path = resolved
+            return self.bin_path
+        target = "heterosim_gpu" if self.backend == "gpu" else "heterosim_cpu"
+        raise FileNotFoundError(
+            f"Microarch binary not found at '{self.bin_path}'. "
+            f"Build it first with `make {target}` or `make -C modules/microarch {target}`."
+        )
+
     def run_htr(self, arch: str, htr_path: str, cache_key=None) -> dict:
         if cache_key and cache_key in self.cache:
             self.cache_hits += 1
             return self.cache[cache_key]
+        bin_path = self._ensure_bin()
         cmd = [
-            self.bin_path,
+            bin_path,
             "--arch", arch,
             "--backend", self.backend,
             "--threads", str(self.threads),
@@ -467,8 +481,9 @@ class KernelSimCache:
                         f.write(f"ST 0x{dst_addr:x} 1 3 -1\n")
                         f.write("ENDLOOP\nWAITCNT 0 -1\nEXIT\nENDWAVE\n")
                     f.write("ENDWG\n")
+            bin_path = self._ensure_bin()
             run_cmd_l = [
-                self.bin_path, "--arch", arch, "--backend", self.backend,
+                bin_path, "--arch", arch, "--backend", self.backend,
                 "--threads", str(self.threads), "--fidelity", self.fidelity,
                 "--launch-cyc", "0", "--trace", f"{s1_path},{s2_path}",
             ]
@@ -476,7 +491,12 @@ class KernelSimCache:
                 run_cmd_l.append("--no-cal")
             elif self.cal_file:
                 run_cmd_l += ["--cal-file", self.cal_file]
-            out = subprocess.check_output(run_cmd_l, text=True)
+            proc = subprocess.run(run_cmd_l, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Microarch persistent MLA execution failed (rc={proc.returncode}): {proc.stderr}\n{proc.stdout}"
+                )
+            out = proc.stdout
             k2_part = out.split("Kernel 2/2")[1] if "Kernel 2/2" in out else out
             m_us = re.search(r"sim cycles \d+ \(([0-9.]+) us", k2_part)
             s2_us_base = float(m_us.group(1)) if m_us else 1.0
@@ -509,7 +529,8 @@ class KernelSimCache:
             self.cache_hits += 1
             base = self.cache[key]
         else:
-            htr_path = os.path.join(self.tmp_dir, f"glue_{tag}_{ctas}_{sim_iters}.htr")
+            safe_tag = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(tag or "glue")).strip("_") or "glue"
+            htr_path = os.path.join(self.tmp_dir, f"glue_{safe_tag}_{ctas}_{sim_iters}.htr")
             with open(htr_path, "w", encoding="utf-8") as f:
                 f.write(f"# Non-AITER Glue Kernel ({tag}): {total_bytes} B\n")
                 for c in range(ctas):

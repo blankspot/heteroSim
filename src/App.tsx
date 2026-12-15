@@ -27,7 +27,7 @@ type TabId = 'simulator' | 'compare' | 'alignment' | 'catalog';
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.FC<{ className?: string }> }> = [
   { id: 'simulator', label: 'Simulator', icon: SlidersHorizontal },
   { id: 'compare', label: 'Mode Comparison', icon: GitCompare },
-  { id: 'alignment', label: '5-Axis Alignment', icon: Activity },
+  { id: 'alignment', label: '8-Axis Alignment', icon: Activity },
   { id: 'catalog', label: 'Profiles & Kernels', icon: Layers },
 ];
 
@@ -192,7 +192,55 @@ export function App() {
   const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? 'Simulator';
 
   const handleSelectProfileFromCatalog = (profileId: string) => {
-    const next = { ...simConfig, profile: profileId };
+    const profileDefaults: Record<string, Partial<SimulationRequest>> = {
+      inferencex_dsr1_mi300x_sglang_v0519: {
+        model: 'deepseek-r1-671b',
+        gpu: 'mi300x',
+        parallel: 'ep8',
+        mtp_k: 0,
+      },
+      sglang_mi300x_dsv3_mtp_v050: {
+        model: 'deepseek-r1-671b',
+        gpu: 'mi300x',
+        parallel: 'ep8',
+        mtp_k: 2,
+      },
+      sglang_mi350x_kimi_k25_v059: {
+        model: 'kimi-k2.5',
+        gpu: 'mi350x',
+        parallel: 'tp4',
+        mtp_k: 0,
+      },
+      vllm_mi300x_glm53_dp8ep8_v028: {
+        model: 'glm-5.3-fp8',
+        gpu: 'mi300x',
+        parallel: 'dp8ep8',
+        mtp_k: 0,
+      },
+      vllm_mi355x_dsr1_fp8_v0101: {
+        model: 'deepseek-r1-671b',
+        gpu: 'mi355x',
+        parallel: 'tp8',
+        mtp_k: 0,
+      },
+      vllm_mi355x_quickreduce_v0202: {
+        model: 'qwen2.5-72b',
+        gpu: 'mi355x',
+        parallel: 'tp2',
+        mtp_k: 0,
+      },
+      vllm_mi355x_qwen3_235b_v0101: {
+        model: 'qwen3-235b-a22b',
+        gpu: 'mi355x',
+        parallel: 'tp8',
+        mtp_k: 0,
+      },
+    };
+    const next: SimulationRequest = {
+      ...simConfig,
+      ...(profileDefaults[profileId] ?? {}),
+      profile: profileId,
+    };
     setSimConfig(next);
     setActiveTab('simulator');
     runSimulation(next);

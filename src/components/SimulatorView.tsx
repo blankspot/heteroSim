@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CartesianGrid,
   Legend,
@@ -57,6 +57,14 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   const [concText, setConcText] = useState(config.concurrencies.join(', '));
   const [validationError, setValidationError] = useState<string | null>(null);
   const [showMarkdown, setShowMarkdown] = useState(false);
+
+  const concKey = config.concurrencies.join(', ');
+  useEffect(() => {
+    setConcText((prev) => {
+      const parsedPrev = parseConcurrencies(prev).join(', ');
+      return parsedPrev === concKey ? prev : concKey;
+    });
+  }, [concKey]);
 
   const sweepSummary = useMemo(
     () => summarizeSweep(report?.serving_report.results ?? []),
@@ -130,6 +138,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
 
   const results = report?.serving_report.results ?? [];
   const refComp = report?.serving_report.reference_comparison;
+  const hasRefPoints = Boolean(refComp && Array.isArray(refComp.points) && refComp.points.length > 0);
   const hbm = report?.serving_report.hbm_budget;
   const graph = report?.framework_summary.graph_summary;
 
@@ -266,7 +275,14 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
               id="sim-concurrencies"
               type="text"
               value={concText}
-              onChange={(e) => setConcText(e.target.value)}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setConcText(raw);
+                const parsed = parseConcurrencies(raw);
+                if (parsed.length > 0) {
+                  onConfigChange({ ...config, concurrencies: parsed });
+                }
+              }}
               placeholder="9, 17, 28"
               className="w-full h-9 px-2.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-600/20 focus:border-rose-700"
             />
@@ -341,7 +357,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           </div>
 
           <div className="flex flex-wrap gap-1.5" role="group" aria-label="Fidelity presets">
-            {catalog.presets.slice(0, 3).map((preset) => {
+            {catalog.presets.map((preset) => {
               const active = activePresetId === preset.id;
               return (
                 <button
@@ -402,6 +418,15 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
               );
             })}
           </div>
+
+          {config.modes.kernel_isa === 'cycle' && (
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              Kernel ISA <span className="font-mono text-slate-700">cycle</span> mode executes real
+              AMDGPU <span className="font-mono">.co</span> traces on{' '}
+              <span className="font-mono text-slate-700">heterosim_cpu</span> (results are cached
+              across runs; first cold run may take 1–3 minutes).
+            </p>
+          )}
         </div>
 
         {validationError && (
@@ -495,7 +520,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                   : 'Run a simulation to view scaling curves.'}
               </p>
             </div>
-            {refComp && (
+            {hasRefPoints && refComp && (
               <div className="text-xs font-mono text-slate-600 tabular-nums">
                 Ref {refComp.reference} · Inter MAPE {formatFixed(refComp.inter_mape_pct, 1)}% ·
                 Tot MAPE {formatFixed(refComp.tot_mape_pct, 1)}%
@@ -556,7 +581,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     dot={{ r: 4 }}
                     isAnimationActive={false}
                   />
-                  {refComp && (
+                  {hasRefPoints && (
                     <Line
                       yAxisId="left"
                       type="monotone"
@@ -579,7 +604,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     dot={{ r: 4 }}
                     isAnimationActive={false}
                   />
-                  {refComp && (
+                  {hasRefPoints && (
                     <Line
                       yAxisId="right"
                       type="monotone"
@@ -766,7 +791,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
         </div>
 
         {/* Measured Reference Alignment Table */}
-        {refComp && refComp.points.length > 0 && (
+        {hasRefPoints && refComp && (
           <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
             <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-slate-900">

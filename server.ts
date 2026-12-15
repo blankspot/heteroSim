@@ -1,6 +1,6 @@
 import express from 'express';
 import { execFile } from 'node:child_process';
-import { promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -10,10 +10,22 @@ const execFileAsync = promisify(execFile);
 const REPO_ROOT = process.cwd();
 const PORT = 3000;
 const HOST = '0.0.0.0';
+const WEB_ORACLE_CACHE_JSON = path.join(os.tmpdir(), 'heterosim_web_oracle_cache.json');
 
 const ALLOWED_MODES = new Set<LayerMode>(['fast', 'cycle']);
 const ALLOWED_GPUS = new Set(['mi300x', 'mi325x', 'mi350x', 'mi355x']);
-const ALLOWED_PARALLELS = ['ep8', 'tp8', 'tp4', 'tp2', 'dp8ep8'];
+const ALLOWED_PARALLELS = [
+  'ep8',
+  'tp8',
+  'tp4',
+  'tp2',
+  'dp8ep8',
+  'ep16',
+  'ep32',
+  'ep64',
+  'ep128',
+  'tp8_pp8',
+];
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
 
 function sanitizeMode(value: unknown, fallback: LayerMode = 'fast'): LayerMode {
@@ -71,23 +83,58 @@ async function runPython(args: string[], timeoutMs = 120_000): Promise<{ stdout:
 }
 
 let cachedCatalog: CatalogResponse | null = null;
+let buildingHeterosimCpu: Promise<void> | null = null;
+
+async function checkHasHeterosimCpu(): Promise<boolean> {
+  const candidates = [
+    path.join(REPO_ROOT, 'modules', 'microarch', 'heterosim_cpu'),
+    path.join(REPO_ROOT, 'heterosim_cpu'),
+  ];
+  for (const binPath of candidates) {
+    try {
+      await fs.access(binPath, fsConstants.X_OK);
+      return true;
+    } catch {
+      // try next candidate
+    }
+  }
+  return false;
+}
+
+async function ensureHeterosimCpu(): Promise<void> {
+  if (await checkHasHeterosimCpu()) return;
+  if (!buildingHeterosimCpu) {
+    const jobs = Math.max(1, Math.min(8, os.cpus().length || 2));
+    buildingHeterosimCpu = execFileAsync('make', [`-j${jobs}`, 'heterosim_cpu'], {
+      cwd: REPO_ROOT,
+      timeout: 180_000,
+      maxBuffer: 8 * 1024 * 1024,
+    })
+      .then(() => {
+        if (cachedCatalog) cachedCatalog.has_heterosim_cpu = true;
+      })
+      .finally(() => {
+        buildingHeterosimCpu = null;
+      });
+  }
+  await buildingHeterosimCpu;
+  if (!(await checkHasHeterosimCpu())) {
+    throw new Error('Failed to build heterosim_cpu binary. Run `make heterosim_cpu` in the repository root.');
+  }
+}
 
 async function buildCatalog(): Promise<CatalogResponse> {
-  if (cachedCatalog) return cachedCatalog;
+  const hasHeterosimCpu = await checkHasHeterosimCpu();
+  if (cachedCatalog) {
+    cachedCatalog.has_heterosim_cpu = hasHeterosimCpu;
+    return cachedCatalog;
+  }
 
   let version = '0.0.0';
   try {
     version = (await fs.readFile(path.join(REPO_ROOT, 'VERSION'), 'utf-8')).trim();
   } catch {
     // ignore missing VERSION
-  }
-
-  let hasHeterosimCpu = false;
-  try {
-    await fs.access(path.join(REPO_ROOT, 'heterosim_cpu'));
-    hasHeterosimCpu = true;
-  } catch {
-    hasHeterosimCpu = false;
   }
 
   const profilesDir = path.join(REPO_ROOT, 'modules', 'framework_graph', 'assets', 'profiles');
@@ -280,6 +327,9 @@ async function createServer() {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-align-'));
 
     try {
+      if (kernelMode === 'cycle') {
+        await ensureHeterosimCpu();
+      }
       const args = [
         '-m',
         'orchestrator',
@@ -290,10 +340,15 @@ async function createServer() {
         microarchMode,
         '--serving-mode',
         servingMode,
+        '--axes',
+        '0,1,2,3,4,5,6,7',
         '--out-dir',
         tmpDir,
       ];
-      await runPython(args, 180_000);
+      if (kernelMode === 'cycle') {
+        args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
+      }
+      await runPython(args, kernelMode === 'cycle' ? 600_000 : 180_000);
       const rawJson = await fs.readFile(path.join(tmpDir, 'alignment_report.json'), 'utf-8');
       let markdown = '';
       try {
@@ -307,7 +362,8 @@ async function createServer() {
         source: `live(${kernelMode}/${microarchMode}/${servingMode})`,
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Alignment benchmark failed';
+      const stderr = (err as { stderr?: string })?.stderr;
+      const message = stderr?.trim() || (err instanceof Error ? err.message : 'Alignment benchmark failed');
       res.status(500).json({ error: message });
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
@@ -335,6 +391,10 @@ async function createServer() {
 
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-run-'));
     try {
+      const usesCycleKernel = modes.kernel_isa === 'cycle';
+      if (usesCycleKernel) {
+        await ensureHeterosimCpu();
+      }
       const args = [
         '-m',
         'orchestrator',
@@ -370,8 +430,11 @@ async function createServer() {
         '--out-dir',
         tmpDir,
       ];
+      if (usesCycleKernel) {
+        args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
+      }
 
-      await runPython(args, 180_000);
+      await runPython(args, usesCycleKernel ? 600_000 : 180_000);
       const reportRaw = await fs.readFile(path.join(tmpDir, 'e2e_report.json'), 'utf-8');
       const mdRaw = await fs.readFile(path.join(tmpDir, 'e2e_report.md'), 'utf-8').catch(() => '');
 
@@ -424,6 +487,10 @@ async function createServer() {
 
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-cmp-'));
     try {
+      const usesCycleKernel = modesA.kernel_isa === 'cycle' || modesB.kernel_isa === 'cycle';
+      if (usesCycleKernel) {
+        await ensureHeterosimCpu();
+      }
       const args = [
         '-m',
         'orchestrator',
@@ -453,8 +520,11 @@ async function createServer() {
         '--out-dir',
         tmpDir,
       ];
+      if (usesCycleKernel) {
+        args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
+      }
 
-      await runPython(args, 180_000);
+      await runPython(args, usesCycleKernel ? 600_000 : 180_000);
       const compRaw = await fs.readFile(path.join(tmpDir, 'comparison.json'), 'utf-8');
       const mdRaw = await fs.readFile(path.join(tmpDir, 'comparison.md'), 'utf-8').catch(() => '');
 

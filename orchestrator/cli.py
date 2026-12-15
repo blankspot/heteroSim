@@ -242,11 +242,11 @@ def main(argv=None) -> int:
     p_cmp.add_argument("--label-b", default="Run-B")
     p_cmp.set_defaults(func=cmd_compare)
 
-    p_bm = sub.add_parser("benchmark", help="Run 6-axis alignment suite (Axis 0 audit + Axis 1-5 physics)")
+    p_bm = sub.add_parser("benchmark", help="Run 8-axis alignment suite (Axis 0 audit + Axis 1-7 physics & blind validation)")
     p_bm.add_argument("--kernel-mode", default="fast", choices=["cycle", "fast"])
     p_bm.add_argument("--microarch-mode", default="fast", choices=["cycle", "fast"])
     p_bm.add_argument("--serving-mode", default="cycle", choices=["cycle", "fast"])
-    p_bm.add_argument("--axes", default="0,1,2,3,4,5")
+    p_bm.add_argument("--axes", default="0,1,2,3,4,5,6,7")
     p_bm.add_argument("--threads", type=int, default=4)
     p_bm.add_argument("--no-cal", action="store_true")
     p_bm.add_argument("--cache-json", default="")

@@ -59,18 +59,39 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
       id: 'axis5',
       title: report?.axis5?.axis ?? 'Axis 5: Kimi-K2.5 Decode MLA',
       ok: report?.axis5?.accuracy_ok ?? false,
-      detail: `Scale Err ${formatFixed(report?.axis5?.scale_err_pct, 1)}%`,
+      detail: `C1 Err ${formatSignedPct(report?.axis5?.c1_err_pct, 1)} · Scale Err ${formatSignedPct(report?.axis5?.scale_err_pct, 1)}`,
     },
+    ...(report?.axis6
+      ? [
+          {
+            id: 'axis6',
+            title: report.axis6.axis ?? 'Axis 6: Blind Validation — Llama-3.3-70B',
+            ok: report.axis6.accuracy_ok ?? false,
+            detail: `Blind MAPE ${formatFixed(report.axis6.mape_pct, 1)}% · ${report.axis6.cases.length} Pareto points`,
+          },
+        ]
+      : []),
+    ...(report?.axis7
+      ? [
+          {
+            id: 'axis7',
+            title: report.axis7.axis ?? 'Axis 7: Blind Validation — MI355X FP4 / PD / FlyDSL',
+            ok: report.axis7.accuracy_ok ?? false,
+            detail: `FP4/FP8 MAPE ${formatFixed(report.axis7.fp4_fp8_mape_pct, 1)}% · 72g PD + FlyDSL`,
+          },
+        ]
+      : []),
   ];
 
   const passCount = axesSummary.filter((a) => a.ok).length;
+  const totalAxes = axesSummary.length;
 
   return (
     <div className="space-y-6">
       <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-base font-semibold text-slate-900">
-            5-Axis Silicon Alignment Suite
+            8-Axis Silicon Alignment & Blind Validation Suite
           </h2>
           <p className="text-xs text-slate-500 mt-1">
             Source: <span className="font-mono text-slate-700">{source}</span>
@@ -83,7 +104,7 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                 </span>
                 {' · '}
                 <span className="font-mono tabular-nums text-slate-700">
-                  {passCount}/6 axes passing
+                  {passCount}/{totalAxes} axes passing
                 </span>
               </>
             )}
@@ -147,7 +168,7 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
       {report ? (
         <>
           {/* Axis Status Grid */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
             {axesSummary.map((ax) => (
               <div
                 key={ax.id}
@@ -349,6 +370,147 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                         </td>
                       </tr>
                     ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* Axis 5 & Axis 6 Side-by-Side */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {report.axis5 && report.axis5.cases.length >= 2 && (
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200">
+                  <h3 className="text-sm font-semibold text-slate-900">{report.axis5.axis}</h3>
+                </div>
+                <div className="p-5 space-y-3 text-xs text-slate-700">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                    <span>C=1 Output Throughput (4x MI350X TP=4)</span>
+                    <span className="font-mono tabular-nums text-slate-900">
+                      Ref {formatFixed(report.axis5.cases[0].ref_c1_out, 2)} vs Sim{' '}
+                      {formatFixed(report.axis5.cases[0].sim_c1_out, 2)} tok/s (
+                      {formatSignedPct(report.axis5.cases[0].c1_err_pct, 1)})
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                    <span>C=16 Output Throughput</span>
+                    <span className="font-mono tabular-nums text-slate-900">
+                      Ref {formatFixed(report.axis5.cases[0].ref_c16_out, 2)} vs Sim{' '}
+                      {formatFixed(report.axis5.cases[0].sim_c16_out, 2)} tok/s (
+                      {formatSignedPct(report.axis5.cases[0].c16_err_pct, 1)})
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                    <span>C=1 to C=16 Scaling Ratio</span>
+                    <span className="font-mono tabular-nums text-slate-900">
+                      Ref {formatFixed(report.axis5.cases[0].ref_ratio, 2)}x vs Sim{' '}
+                      {formatFixed(report.axis5.cases[0].sim_ratio, 2)}x (
+                      {formatSignedPct(report.axis5.cases[0].scale_err_pct, 1)})
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>Fused Decode MLA Gain (C=1)</span>
+                    <span className="font-mono tabular-nums text-emerald-700 font-medium">
+                      +{formatFixed(report.axis5.cases[1].fused_gain_pct, 1)}% (
+                      {formatFixed(report.axis5.cases[1].sim_unfused_out, 2)} →{' '}
+                      {formatFixed(report.axis5.cases[1].sim_fused_out, 2)} tok/s)
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {report.axis6 && report.axis6.cases.length > 0 && (
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-slate-900">{report.axis6.axis}</h3>
+                  <span className="text-xs font-mono text-slate-600 tabular-nums">
+                    MAPE {formatFixed(report.axis6.mape_pct, 2)}%
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                        <th className="py-2.5 px-4 font-medium">Configuration</th>
+                        <th className="py-2.5 px-3 font-medium text-right">Ref Tot/Chip</th>
+                        <th className="py-2.5 px-3 font-medium text-right">Sim Tot/Chip</th>
+                        <th className="py-2.5 px-4 font-medium text-right">Err%</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                      {report.axis6.cases.map((c) => (
+                        <tr key={c.case} className="hover:bg-slate-50/70">
+                          <td className="py-2.5 px-4 font-sans font-medium text-slate-900">
+                            {c.case}
+                          </td>
+                          <td className="py-2.5 px-3 text-right text-slate-600">
+                            {formatFixed(c.ref_tot_per_chip, 0)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right text-slate-900">
+                            {formatFixed(c.sim_tot_per_chip, 1)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right text-amber-700">
+                            {formatSignedPct(c.err_pct, 1)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Axis 7: Blind Validation — MI355X FP4/FP8, 72-GPU PD Disagg & FlyDSL */}
+          {report.axis7 && report.axis7.cases.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-slate-900">{report.axis7.axis}</h3>
+                <span className="text-xs font-mono text-slate-600 tabular-nums">
+                  FP4/FP8 MAPE {formatFixed(report.axis7.fp4_fp8_mape_pct, 2)}%
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <th className="py-2.5 px-4 font-medium">Benchmark Case</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Reference</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Simulated</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Delta / Notes</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                    {report.axis7.cases.map((c) => {
+                      const isFlydsl = c.sim_tpot_reduction_pct != null;
+                      return (
+                        <tr key={c.metric} className="hover:bg-slate-50/70">
+                          <td className="py-2.5 px-4 font-sans font-medium text-slate-900">
+                            {c.metric}
+                          </td>
+                          <td className="py-2.5 px-3 text-right text-slate-600">
+                            {isFlydsl
+                              ? `-${formatFixed(c.ref_tpot_reduction_pct, 0)}% TPOT / -${formatFixed(c.ref_ttft_reduction_pct, 0)}% TTFT`
+                              : formatFixed(c.ref, 0)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right text-slate-900">
+                            {isFlydsl
+                              ? `-${formatFixed(c.sim_tpot_reduction_pct, 1)}% TPOT / -${formatFixed(c.sim_ttft_reduction_pct, 1)}% TTFT`
+                              : formatFixed(c.sim, 1)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right text-amber-700">
+                            {isFlydsl
+                              ? 'Trend Match'
+                              : c.fp4_vs_fp8_gain_pct != null
+                                ? `${formatSignedPct(c.err_pct, 1)} (FP4 +${formatFixed(c.fp4_vs_fp8_gain_pct, 1)}%)`
+                                : c.pd_interactivity != null
+                                  ? `${formatSignedPct(c.err_pct, 1)} (@ ${formatFixed(c.pd_interactivity, 1)}u vs ${formatFixed(c.coloc_at_50u, 0)} coloc)`
+                                  : formatSignedPct(c.err_pct, 1)}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

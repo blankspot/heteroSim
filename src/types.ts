@@ -217,15 +217,17 @@ export interface CompareRequest {
 }
 
 export interface ComparisonRow {
-  concurrency: number;
+  point_label?: string;
+  concurrency?: number | null;
+  qps?: number | null;
   a_interactivity: number;
   b_interactivity: number;
-  inter_diff_pct: number;
+  inter_diff_pct: number | null;
   a_tot_tok_s_gpu: number;
   b_tot_tok_s_gpu: number;
-  tot_diff_pct: number;
-  a_ttft_p50_ms: number;
-  b_ttft_p50_ms: number;
+  tot_diff_pct: number | null;
+  a_ttft_p50_ms: number | null;
+  b_ttft_p50_ms: number | null;
 }
 
 export interface ComparisonReport {
@@ -235,9 +237,12 @@ export interface ComparisonReport {
   modes_b: ModuleModes;
   elapsed_a_s: number;
   elapsed_b_s: number;
-  speedup_b_over_a_x: number;
-  inter_mape_pct: number;
-  tot_mape_pct: number;
+  speedup_b_over_a_x: number | null;
+  matched_points?: number;
+  unmatched_a?: string[];
+  unmatched_b?: string[];
+  inter_mape_pct: number | null;
+  tot_mape_pct: number | null;
   rows: ComparisonRow[];
   markdown?: string;
 }
@@ -330,6 +335,53 @@ export interface AlignmentReport {
     c16_err_pct: number;
     scale_err_pct: number;
     accuracy_ok: boolean;
-    cases: Array<Record<string, unknown>>;
+    cases: Array<{
+      ref_ratio?: number;
+      sim_ratio?: number;
+      scale_err_pct?: number;
+      sim_c1_out?: number;
+      sim_c16_out?: number;
+      ref_c1_out?: number;
+      ref_c16_out?: number;
+      c1_err_pct?: number;
+      c16_err_pct?: number;
+      sim_unfused_out?: number;
+      sim_fused_out?: number;
+      fused_gain_pct?: number;
+      [key: string]: unknown;
+    }>;
+  };
+  axis6?: {
+    axis: string;
+    trend_ok: boolean;
+    mape_pct: number;
+    accuracy_ok: boolean;
+    cases: Array<{
+      case: string;
+      target_interactivity: number;
+      ref_tot_per_chip: number;
+      sim_tot_per_chip: number;
+      err_pct: number;
+    }>;
+  };
+  axis7?: {
+    axis: string;
+    trend_ok: boolean;
+    fp4_fp8_mape_pct: number;
+    accuracy_ok: boolean;
+    cases: Array<{
+      metric: string;
+      ref?: number;
+      sim?: number;
+      err_pct?: number;
+      fp4_vs_fp8_gain_pct?: number;
+      ref_gain_pct?: number;
+      pd_interactivity?: number;
+      coloc_at_50u?: number;
+      sim_tpot_reduction_pct?: number;
+      ref_tpot_reduction_pct?: number;
+      sim_ttft_reduction_pct?: number;
+      ref_ttft_reduction_pct?: number;
+    }>;
   };
 }

@@ -13,11 +13,25 @@ import json
 import os
 import sys
 
-from contracts import FrameworkBundle, WorkloadSpec
-from modules.framework_graph import build_framework_bundle
-from modules.kernel_isa import create_operator_oracle
-from .analyzer import analyze_serving_report, compare_serving_modes, format_markdown_report
-from .src.engine import run_serving_simulation
+if __package__ in (None, ""):
+    _repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from contracts import FrameworkBundle, WorkloadSpec
+    from modules.framework_graph import build_framework_bundle
+    from modules.kernel_isa import create_operator_oracle
+    from modules.serving.analyzer import (
+        analyze_serving_report,
+        compare_serving_modes,
+        format_markdown_report,
+    )
+    from modules.serving.src.engine import run_serving_simulation
+else:
+    from contracts import FrameworkBundle, WorkloadSpec
+    from modules.framework_graph import build_framework_bundle
+    from modules.kernel_isa import create_operator_oracle
+    from .analyzer import analyze_serving_report, compare_serving_modes, format_markdown_report
+    from .src.engine import run_serving_simulation
 
 
 def main(argv=None) -> int:

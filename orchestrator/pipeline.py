@@ -40,16 +40,25 @@ def _resolve_eff_gpus(bundle: FrameworkBundle, fallback_parallel: str) -> int:
                 return int(val)
         tp = container.get("tp_size") or container.get("tensor_parallel_size")
         dp = container.get("dp_size") or container.get("data_parallel_size")
+        pp = container.get("pp_size") or container.get("pipeline_parallel_size")
         if isinstance(tp, (int, float)) and int(tp) > 0:
-            return int(tp) * (int(dp) if isinstance(dp, (int, float)) and int(dp) > 0 else 1)
+            dp_n = int(dp) if isinstance(dp, (int, float)) and int(dp) > 0 else 1
+            pp_n = int(pp) if isinstance(pp, (int, float)) and int(pp) > 0 else 1
+            return int(tp) * dp_n * pp_n
 
     p = str(bundle.parallel or fallback_parallel or "").strip().lower()
-    m_tp_dp = re.match(r"^tp(\d+)[+_]?dp(\d+)$", p) or re.match(r"^dp(\d+)[+_]?tp(\d+)$", p)
-    if m_tp_dp:
-        return int(m_tp_dp.group(1)) * int(m_tp_dp.group(2))
-    m_single = re.search(r"(?:tp|ep|dp)(\d+)", p)
-    if m_single:
-        return max(1, int(m_single.group(1)))
+    m_tp_dp_pp = re.findall(r"(tp|dp|pp|ep)(\d+)", p)
+    if m_tp_dp_pp:
+        dims = {k: max(1, int(v)) for k, v in m_tp_dp_pp}
+        # Note: in MoE topologies like dp8ep8, ep8 spans the 8 dp ranks (8 GPUs total, not 64),
+        # whereas tp * dp * pp represent orthogonal world-size axes.
+        tp_n = dims.get("tp", 1)
+        dp_n = dims.get("dp", 1)
+        pp_n = dims.get("pp", 1)
+        ep_n = dims.get("ep", 1)
+        if "tp" in dims or "dp" in dims or "pp" in dims:
+            return max(tp_n * dp_n * pp_n, ep_n)
+        return ep_n
     return 8
 
 

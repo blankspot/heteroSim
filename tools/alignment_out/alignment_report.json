@@ -143,49 +143,49 @@
   "axis1": {
     "axis": "Axis 1: InferenceX DeepSeek-R1 (MI300X/MI355X)",
     "monotonic_scaling_ok": true,
-    "interactivity_mape_pct": 15.23,
-    "tot_per_chip_mape_pct": 19.15,
+    "interactivity_mape_pct": 20.12,
+    "tot_per_chip_mape_pct": 24.49,
     "accuracy_ok": true,
     "cases": [
       {
         "gpu": "mi300x",
         "concurrency": 9,
         "ref_interactivity": 44.0,
-        "sim_interactivity": 50.6,
-        "interactivity_err_pct": 15.0,
+        "sim_interactivity": 52.86,
+        "interactivity_err_pct": 20.14,
         "ref_tot_per_chip": 407,
-        "sim_tot_per_chip": 491.8,
-        "tot_per_chip_err_pct": 20.84
+        "sim_tot_per_chip": 519.0,
+        "tot_per_chip_err_pct": 27.52
       },
       {
         "gpu": "mi300x",
         "concurrency": 17,
         "ref_interactivity": 33.0,
-        "sim_interactivity": 34.42,
-        "interactivity_err_pct": 4.3,
+        "sim_interactivity": 37.24,
+        "interactivity_err_pct": 12.85,
         "ref_tot_per_chip": 592,
-        "sim_tot_per_chip": 640.3,
-        "tot_per_chip_err_pct": 8.16
+        "sim_tot_per_chip": 696.6,
+        "tot_per_chip_err_pct": 17.67
       },
       {
         "gpu": "mi300x",
         "concurrency": 28,
         "ref_interactivity": 23.0,
-        "sim_interactivity": 26.83,
-        "interactivity_err_pct": 16.65,
+        "sim_interactivity": 27.6,
+        "interactivity_err_pct": 20.0,
         "ref_tot_per_chip": 706,
-        "sim_tot_per_chip": 824.4,
-        "tot_per_chip_err_pct": 16.77
+        "sim_tot_per_chip": 842.3,
+        "tot_per_chip_err_pct": 19.31
       },
       {
         "gpu": "mi355x",
         "concurrency": 44,
         "ref_interactivity": 44.0,
-        "sim_interactivity": 33.01,
-        "interactivity_err_pct": -24.98,
+        "sim_interactivity": 31.91,
+        "interactivity_err_pct": -27.48,
         "ref_tot_per_chip": 2319,
-        "sim_tot_per_chip": 1604.1,
-        "tot_per_chip_err_pct": -30.83
+        "sim_tot_per_chip": 1543.4,
+        "tot_per_chip_err_pct": -33.45
       }
     ]
   },
@@ -198,22 +198,22 @@
       {
         "workload": "96K/32K (Long Context)",
         "ref_dp8ep8_vs_tp8_pct": 147.0,
-        "sim_dp8ep8_vs_tp8_pct": 182.6,
+        "sim_dp8ep8_vs_tp8_pct": 279.9,
         "sign_match": true,
-        "sim_tp8_output_tok_s": 178.3,
-        "sim_dp8ep8_output_tok_s": 503.8,
+        "sim_tp8_output_tok_s": 46.2,
+        "sim_dp8ep8_output_tok_s": 175.5,
         "hbm_tp8_cluster_kv_toks": 1335448,
         "hbm_dep_cluster_kv_toks": 8976272,
-        "tp8_preemptions": 229,
+        "tp8_preemptions": 17843,
         "dep_preemptions": 0
       },
       {
         "workload": "8K/1K (Short Context)",
         "ref_dp8ep8_vs_tp8_pct": -26.0,
-        "sim_dp8ep8_vs_tp8_pct": -23.3,
+        "sim_dp8ep8_vs_tp8_pct": -21.0,
         "sign_match": true,
-        "sim_tp8_output_tok_s": 1005.3,
-        "sim_dp8ep8_output_tok_s": 770.8,
+        "sim_tp8_output_tok_s": 1104.7,
+        "sim_dp8ep8_output_tok_s": 872.5,
         "hbm_tp8_cluster_kv_toks": 1335448,
         "hbm_dep_cluster_kv_toks": 8976272,
         "tp8_preemptions": 0,
@@ -224,38 +224,38 @@
   "axis3": {
     "axis": "Axis 3: QuickReduce Comm Compression (2x MI355X, TP=2)",
     "all_monotonic_ok": true,
-    "int4_mape_pct": 10.16,
-    "int3_mape_pct": 10.56,
+    "int4_mape_pct": 13.25,
+    "int3_mape_pct": 13.51,
     "accuracy_ok": true,
     "cases": [
       {
         "model": "qwen3-235b-a22b",
         "ref_int4_speedup": 1.264,
-        "sim_int4_speedup": 1.233,
-        "int4_err_pct": -2.45,
+        "sim_int4_speedup": 1.437,
+        "int4_err_pct": 13.69,
         "ref_int3_speedup": 1.307,
-        "sim_int3_speedup": 1.261,
-        "int3_err_pct": -3.52,
+        "sim_int3_speedup": 1.498,
+        "int3_err_pct": 14.61,
         "monotonic_ok": true
       },
       {
         "model": "qwen2.5-72b",
         "ref_int4_speedup": 1.38,
-        "sim_int4_speedup": 1.505,
-        "int4_err_pct": 9.06,
+        "sim_int4_speedup": 1.495,
+        "int4_err_pct": 8.33,
         "ref_int3_speedup": 1.451,
-        "sim_int3_speedup": 1.579,
-        "int3_err_pct": 8.82,
+        "sim_int3_speedup": 1.567,
+        "int3_err_pct": 7.99,
         "monotonic_ok": true
       },
       {
         "model": "qwen3-32b",
         "ref_int4_speedup": 1.287,
-        "sim_int4_speedup": 1.531,
-        "int4_err_pct": 18.96,
+        "sim_int4_speedup": 1.515,
+        "int4_err_pct": 17.72,
         "ref_int3_speedup": 1.349,
-        "sim_int3_speedup": 1.61,
-        "int3_err_pct": 19.35,
+        "sim_int3_speedup": 1.591,
+        "int3_err_pct": 17.94,
         "monotonic_ok": true
       }
     ]
@@ -267,9 +267,9 @@
     "cases": [
       {
         "concurrency": 1,
-        "base_output_tok_s": 72.0,
-        "mtp_output_tok_s": 147.3,
-        "sim_speedup": 2.05,
+        "base_output_tok_s": 72.6,
+        "mtp_output_tok_s": 151.4,
+        "sim_speedup": 2.08,
         "ref_speedup_band": [
           1.2,
           2.1
@@ -278,9 +278,9 @@
       },
       {
         "concurrency": 8,
-        "base_output_tok_s": 374.9,
-        "mtp_output_tok_s": 477.4,
-        "sim_speedup": 1.27,
+        "base_output_tok_s": 399.3,
+        "mtp_output_tok_s": 524.0,
+        "sim_speedup": 1.31,
         "ref_speedup_band": [
           1.2,
           2.1
@@ -289,9 +289,9 @@
       },
       {
         "concurrency": 32,
-        "base_output_tok_s": 623.3,
-        "mtp_output_tok_s": 824.3,
-        "sim_speedup": 1.32,
+        "base_output_tok_s": 707.7,
+        "mtp_output_tok_s": 969.8,
+        "sim_speedup": 1.37,
         "ref_speedup_band": [
           1.2,
           2.1
@@ -303,31 +303,104 @@
   "axis5": {
     "axis": "Axis 5: Kimi-K2.5 Unfused Decode MLA & Scaling (4x MI350X, TP=4)",
     "scaling_ok": true,
-    "c1_err_pct": 149.1,
-    "c16_err_pct": 860.97,
-    "scale_err_pct": 285.66,
-    "accuracy_ok": false,
+    "c1_err_pct": 25.46,
+    "c16_err_pct": 7.57,
+    "scale_err_pct": -14.34,
+    "accuracy_ok": true,
     "cases": [
       {
         "metric": "C=1 -> C=16 Output Throughput Scaling",
         "ref_ratio": 2.86,
-        "sim_ratio": 11.03,
-        "scale_err_pct": 285.66,
-        "sim_c1_out": 67.48,
-        "sim_c16_out": 744.56,
+        "sim_ratio": 2.45,
+        "scale_err_pct": -14.34,
+        "sim_c1_out": 33.99,
+        "sim_c16_out": 83.35,
         "ref_c1_out": 27.09,
         "ref_c16_out": 77.48,
-        "c1_err_pct": 149.1,
-        "c16_err_pct": 860.97
+        "c1_err_pct": 25.46,
+        "c16_err_pct": 7.57
       },
       {
         "metric": "SGLANG_ROCM_FUSED_DECODE_MLA=0 vs 1 Sensitivity (C=1)",
-        "sim_unfused_out": 67.48,
-        "sim_fused_out": 72.49,
-        "fused_gain_pct": 7.4
+        "sim_unfused_out": 33.99,
+        "sim_fused_out": 35.25,
+        "fused_gain_pct": 3.7
       }
     ]
   },
-  "elapsed_s": 0.56,
-  "oracle_sim_calls": 1627
+  "axis6": {
+    "axis": "Axis 6: Blind Validation — InferenceX Llama-3.3-70B (MI300X/MI355X FP8/FP4)",
+    "trend_ok": true,
+    "mape_pct": 10.62,
+    "accuracy_ok": true,
+    "cases": [
+      {
+        "case": "MI300X FP8 (TP=4) @ 50u",
+        "target_interactivity": 50.0,
+        "ref_tot_per_chip": 1482.0,
+        "sim_tot_per_chip": 1442.6,
+        "err_pct": -2.66
+      },
+      {
+        "case": "MI355X FP8 (TP=4) @ 50u",
+        "target_interactivity": 50.0,
+        "ref_tot_per_chip": 2613.0,
+        "sim_tot_per_chip": 2275.8,
+        "err_pct": -12.9
+      },
+      {
+        "case": "MI355X FP4 (TP=4) @ 50u",
+        "target_interactivity": 50.0,
+        "ref_tot_per_chip": 2878.0,
+        "sim_tot_per_chip": 3332.9,
+        "err_pct": 15.81
+      },
+      {
+        "case": "MI355X FP4 (TP=4) @ 30u",
+        "target_interactivity": 30.0,
+        "ref_tot_per_chip": 5337.0,
+        "sim_tot_per_chip": 4743.4,
+        "err_pct": -11.12
+      }
+    ]
+  },
+  "axis7": {
+    "axis": "Axis 7: Blind Validation — MI355X FP4/FP8, PD Disagg (72g) & FlyDSL W4A16",
+    "trend_ok": true,
+    "fp4_fp8_mape_pct": 4.05,
+    "accuracy_ok": true,
+    "cases": [
+      {
+        "metric": "MI355X DeepSeek-R1 FP8 @ 66u (tok/s/chip)",
+        "ref": 807.0,
+        "sim": 817.3,
+        "err_pct": 1.28
+      },
+      {
+        "metric": "MI355X DeepSeek-R1 FP4 @ 66u (tok/s/chip)",
+        "ref": 1848.0,
+        "sim": 1722.0,
+        "err_pct": -6.82,
+        "fp4_vs_fp8_gain_pct": 110.7,
+        "ref_gain_pct": 129.0
+      },
+      {
+        "metric": "MI355X DeepSeek-R1 4P+5D Disagg (72g) vs Coloc @ ~50u",
+        "ref": 2306.0,
+        "sim": 2984.21,
+        "err_pct": 29.41,
+        "pd_interactivity": 49.74,
+        "coloc_at_50u": 1086.0
+      },
+      {
+        "metric": "Kimi-K2.5 FlyDSL vs Triton W4A16 Latency Reduction (4x MI350X)",
+        "sim_tpot_reduction_pct": 48.6,
+        "ref_tpot_reduction_pct": 69.0,
+        "sim_ttft_reduction_pct": 86.9,
+        "ref_ttft_reduction_pct": 65.0
+      }
+    ]
+  },
+  "elapsed_s": 24.35,
+  "oracle_sim_calls": 26351
 }
