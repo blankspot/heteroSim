@@ -15,6 +15,7 @@ import type {
   CatalogResponse,
   CompareRequest,
   ComparisonReport,
+  JobProgress,
   LayerMode,
   ModuleModes,
   SimulationRequest,
@@ -26,6 +27,7 @@ interface CompareViewProps {
   result: ComparisonReport | null;
   loading: boolean;
   elapsedS: number;
+  progress: JobProgress | null;
   error: ApiErrorState | null;
   profileDefaults: Record<string, Partial<SimulationRequest>>;
   onCompare: (req: CompareRequest) => void;
@@ -101,6 +103,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
   result,
   loading,
   elapsedS,
+  progress,
   error,
   profileDefaults,
   onCompare,
@@ -416,6 +419,29 @@ export const CompareView: React.FC<CompareViewProps> = ({
           {renderModeGroup('Run A (Baseline)', labelA, setLabelA, modesA, setModesA)}
           {renderModeGroup('Run B (Candidate)', labelB, setLabelB, modesB, setModesB)}
         </div>
+
+        {loading && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-md text-xs"
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <span className="w-2 h-2 rounded-full bg-rose-600 animate-pulse shrink-0" />
+              <span className="font-medium text-slate-900 truncate">
+                {progress?.stage || 'Comparing modes'}
+              </span>
+              {progress && (progress.sim_calls > 0 || progress.cache_hits > 0) && (
+                <span className="font-mono text-[11px] text-slate-600 truncate">
+                  · {progress.sim_calls} .co sims · {progress.cache_hits} hits
+                  {progress.last_kernel ? ` · ${progress.last_kernel}` : ''}
+                </span>
+              )}
+            </div>
+            <span className="font-mono tabular-nums text-slate-600 shrink-0">
+              Elapsed {elapsedS}s
+            </span>
+          </div>
+        )}
 
         {(formError || error) && (
           <div

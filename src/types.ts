@@ -144,6 +144,29 @@ export interface ApiErrorState {
   details?: string;
 }
 
+export interface JobProgress {
+  stage: string;
+  sim_calls: number;
+  cache_hits: number;
+  last_kernel?: string;
+}
+
+export type AsyncJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface AsyncJobState<T = unknown> {
+  job_id: string;
+  kind: 'simulate' | 'compare' | 'alignment';
+  status: AsyncJobStatus;
+  elapsed_s: number;
+  progress: JobProgress;
+  result?: T;
+  error?: {
+    status: number;
+    error: string;
+    details?: string;
+  };
+}
+
 export interface E2EPipelineReport {
   modes: ModuleModes;
   config: Record<string, unknown>;

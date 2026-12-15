@@ -22,6 +22,7 @@ import type {
   ApiErrorState,
   CatalogResponse,
   E2EPipelineReport,
+  JobProgress,
   LayerMode,
   ModuleModes,
   SimulationRequest,
@@ -41,6 +42,7 @@ interface SimulatorViewProps {
   markdown: string;
   loading: boolean;
   elapsedS: number;
+  progress: JobProgress | null;
   error: ApiErrorState | null;
   config: SimulationRequest;
   profileDefaults: Record<string, Partial<SimulationRequest>>;
@@ -87,6 +89,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   markdown,
   loading,
   elapsedS,
+  progress,
   error,
   config,
   profileDefaults,
@@ -537,6 +540,18 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             </button>
           )}
         </div>
+
+        {loading && progress && (
+          <div className="text-[11px] font-mono text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-3 py-2 space-y-0.5">
+            <div className="text-slate-800 truncate">{progress.stage}</div>
+            {(progress.sim_calls > 0 || progress.cache_hits > 0 || progress.last_kernel) && (
+              <div className="truncate text-slate-500">
+                {progress.sim_calls} .co sims · {progress.cache_hits} hits
+                {progress.last_kernel ? ` · ${progress.last_kernel}` : ''}
+              </div>
+            )}
+          </div>
+        )}
       </form>
 
       {/* Live Results Main Viewport */}
@@ -546,15 +561,23 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             role="status"
             className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-white border border-slate-200 rounded-lg text-xs"
           >
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-2 h-2 rounded-full bg-rose-600 animate-pulse shrink-0" />
-              <span className="font-medium text-slate-900 truncate">
-                Running{' '}
-                <span className="font-mono">
-                  L3={config.modes.framework_graph} · L2={config.modes.kernel_isa} · L1=
-                  {isCycleKernel ? config.modes.microarch : 'bypass'} · L4={config.modes.serving}
-                </span>
-              </span>
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <span className="w-2 h-2 mt-1 rounded-full bg-rose-600 animate-pulse shrink-0" />
+              <div className="min-w-0 space-y-0.5">
+                <div className="font-medium text-slate-900 truncate">
+                  {progress?.stage || 'Running simulation'}{' '}
+                  <span className="font-mono font-normal text-slate-500">
+                    (L3={config.modes.framework_graph} L2={config.modes.kernel_isa} L1=
+                    {isCycleKernel ? config.modes.microarch : 'bypass'} L4={config.modes.serving})
+                  </span>
+                </div>
+                {progress && (progress.sim_calls > 0 || progress.cache_hits > 0 || progress.last_kernel) && (
+                  <div className="font-mono text-[11px] text-slate-600 truncate">
+                    {progress.sim_calls} .co sims · {progress.cache_hits} cache hits
+                    {progress.last_kernel ? ` · ${progress.last_kernel}` : ''}
+                  </div>
+                )}
+              </div>
             </div>
             <div className="flex items-center gap-3 shrink-0">
               <span className="font-mono tabular-nums text-slate-600">Elapsed {elapsedS}s</span>

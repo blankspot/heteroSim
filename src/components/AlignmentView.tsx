@@ -1,26 +1,32 @@
 import React, { useState } from 'react';
-import { RefreshCw, CheckCircle2, XCircle, AlertCircle } from 'lucide-react';
-import type { AlignmentReport, ApiErrorState, LayerMode } from '../types';
+import { RefreshCw, CheckCircle2, XCircle, AlertCircle, Square } from 'lucide-react';
+import type { AlignmentReport, ApiErrorState, JobProgress, LayerMode } from '../types';
 import { formatFixed, formatSignedPct } from '../utils/simFormat';
 
 interface AlignmentViewProps {
   report: AlignmentReport | null;
   source: string;
   loading: boolean;
+  elapsedS: number;
+  progress: JobProgress | null;
   error: ApiErrorState | null;
   onRunBenchmark: (opts: {
     kernel_mode: LayerMode;
     microarch_mode: LayerMode;
     serving_mode: LayerMode;
   }) => void;
+  onCancel: () => void;
 }
 
 export const AlignmentView: React.FC<AlignmentViewProps> = ({
   report,
   source,
   loading,
+  elapsedS,
+  progress,
   error,
   onRunBenchmark,
+  onCancel,
 }) => {
   const [servingMode, setServingMode] = useState<LayerMode>('cycle');
 
@@ -150,10 +156,35 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
             className="h-9 px-4 inline-flex items-center gap-2 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            {loading ? 'Running Suite...' : 'Re-run Benchmark'}
+            {loading ? `Running (${elapsedS}s)...` : 'Re-run Benchmark'}
           </button>
+          {loading && (
+            <button
+              type="button"
+              onClick={onCancel}
+              className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <Square className="w-3.5 h-3.5" />
+              Cancel
+            </button>
+          )}
         </div>
       </div>
+
+      {loading && progress && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-white border border-slate-200 rounded-lg text-xs"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="w-2 h-2 rounded-full bg-rose-600 animate-pulse shrink-0" />
+            <span className="font-medium text-slate-900 truncate">{progress.stage}</span>
+          </div>
+          <span className="font-mono tabular-nums text-slate-600 shrink-0">
+            Elapsed {elapsedS}s
+          </span>
+        </div>
+      )}
 
       {error && (
         <div

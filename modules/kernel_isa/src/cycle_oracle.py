@@ -117,6 +117,7 @@ class KernelSimCache:
         self._cal_sig = self._compute_cal_sig()
         self._zero_loop_cos = set()
         self._lock = threading.Lock()
+        self._progress_enabled = (os.environ.get("HETEROSIM_PROGRESS") == "1")
         self.cache = {}
         self.sim_calls = 0
         self.cache_hits = 0
@@ -185,7 +186,29 @@ class KernelSimCache:
             f"Build it first with `make {target}` or `make -C modules/microarch {target}`."
         )
 
-    def run_htr(self, arch: str, htr_path: str, cache_key=None, threads_override: int | None = None) -> dict:
+    def _emit_progress(self, kernel_label: str = "") -> None:
+        if not self._progress_enabled:
+            return
+        payload = {
+            "sim_calls": int(self.sim_calls),
+            "cache_hits": int(self.cache_hits),
+        }
+        if kernel_label:
+            payload["kernel"] = kernel_label
+        try:
+            sys.stderr.write(f"__HSIM_PROGRESS__ {json.dumps(payload)}\n")
+            sys.stderr.flush()
+        except OSError:
+            pass
+
+    def run_htr(
+        self,
+        arch: str,
+        htr_path: str,
+        cache_key=None,
+        threads_override: int | None = None,
+        progress_label: str = "",
+    ) -> dict:
         if cache_key:
             with self._lock:
                 if cache_key in self.cache:
@@ -214,6 +237,7 @@ class KernelSimCache:
             self.sim_calls += 1
             if cache_key:
                 self.cache[cache_key] = res
+            self._emit_progress(progress_label)
         return res
 
     def _run_co_exact(
@@ -260,7 +284,12 @@ class KernelSimCache:
             gpus=1, ctas_per_gpu=int(sim_ctas), waves_per_cta=int(waves),
             sharing_mode=sharing_mode, grid_dim=gdim_tuple, compact=True,
         )
-        res = self.run_htr(arch, htr_path, threads_override=threads_override)
+        res = self.run_htr(
+            arch,
+            htr_path,
+            threads_override=threads_override,
+            progress_label=os.path.basename(co_name),
+        )
         res["cfg_loops"] = int(summary.get("CFG_LOOPS", 0))
         res["mfma_static"] = int(summary.get("MFMA", 0))
         try:
@@ -575,6 +604,7 @@ class KernelSimCache:
             iter_scale = float(max(1, tot_lines // (r_ctas * 4))) / float(r_lines_w)
             pers = {"s2_us": s2_us_base * iter_scale}
             self.sim_calls += 1
+            self._emit_progress(f"{os.path.basename(co_name)} (MLA S1+S2)")
             for fp in (s1_path, s2_path):
                 try:
                     os.remove(fp)
@@ -619,7 +649,7 @@ class KernelSimCache:
                         f.write("ENDLOOP\n")
                         f.write("WAITCNT 0 -1\nEXIT\nENDWAVE\n")
                     f.write("ENDWG\n")
-            base = self.run_htr(arch, htr_path)
+            base = self.run_htr(arch, htr_path, progress_label=f"glue:{tag}")
             self.cache[key] = base
             self.save_cache()
             try:
@@ -805,7 +835,7 @@ class KernelSimCache:
                                 f.write("EXIT\nENDWAVE\n")
                             f.write("ENDWG\n")
 
-        res = self.run_htr(multi_arch, htr_path, cache_key=key)
+        res = self.run_htr(multi_arch, htr_path, cache_key=key, progress_label=f"xgmi:{mode}({n_gpu}g)")
         self.save_cache()
         try:
             os.remove(htr_path)

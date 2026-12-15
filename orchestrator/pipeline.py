@@ -11,8 +11,10 @@ Connects all 4 independent stack modules through versioned `contracts/` schemas:
 """
 from __future__ import annotations
 
+import json
 import os
 import re
+import sys
 import time
 import warnings
 from typing import Any, Dict
@@ -27,6 +29,16 @@ from modules.kernel_isa import (
 )
 from modules.serving import analyze_serving_report, run_serving_simulation
 from modules.serving.analyzer import format_markdown_report as format_serving_md
+
+
+def _emit_stage_progress(stage: str) -> None:
+    if os.environ.get("HETEROSIM_PROGRESS") != "1":
+        return
+    try:
+        sys.stderr.write(f"__HSIM_PROGRESS__ {json.dumps({'stage': stage})}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
 
 
 def _resolve_eff_gpus(bundle: FrameworkBundle, fallback_parallel: str) -> int:
@@ -89,6 +101,7 @@ class HeteroSimOrchestrator:
         # ------------------------------------------------------------------
         # Stage 1: Layer 3 (framework_graph)
         # ------------------------------------------------------------------
+        _emit_stage_progress(f"L3 Framework Graph ({modes.framework_graph})")
         t0 = time.perf_counter()
         bundle = build_framework_bundle(
             mode=modes.framework_graph,
@@ -114,6 +127,10 @@ class HeteroSimOrchestrator:
         # ------------------------------------------------------------------
         # Stage 2: Layer 2 (kernel_isa) + Layer 1 (microarch) Oracle Wiring
         # ------------------------------------------------------------------
+        _emit_stage_progress(
+            f"L2 Kernel ISA ({modes.kernel_isa})"
+            + (f" + L1 Microarch ({modes.microarch})" if modes.kernel_isa == "cycle" else "")
+        )
         t1 = time.perf_counter()
         eff_gpu = bundle.gpu or cfg.gpu
         eff_gpus = _resolve_eff_gpus(bundle, cfg.parallel)
@@ -145,6 +162,10 @@ class HeteroSimOrchestrator:
         # ------------------------------------------------------------------
         # Stage 3: Layer 4 (serving)
         # ------------------------------------------------------------------
+        _emit_stage_progress(
+            f"L4 Serving ({modes.serving})"
+            + (f" · L2/L1 .co microarch ({modes.microarch})" if modes.kernel_isa == "cycle" else "")
+        )
         t2 = time.perf_counter()
         serving_report = run_serving_simulation(
             bundle=bundle,

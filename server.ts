@@ -1,10 +1,18 @@
 import express from 'express';
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { CatalogResponse, LayerMode, ModuleModes, ProfileEntry } from './src/types';
+import type {
+  AsyncJobStatus,
+  CatalogResponse,
+  JobProgress,
+  LayerMode,
+  ModuleModes,
+  ProfileEntry,
+} from './src/types';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = process.cwd();
@@ -159,7 +167,7 @@ function formatPythonError(
   if (rec?.name === 'AbortError' || rec?.code === 'ABORT_ERR') {
     return { status: 499, error: 'Simulation cancelled by user.' };
   }
-  if (rec?.killed && rec?.signal === 'SIGTERM') {
+  if (rec?.killed && (rec?.signal === 'SIGTERM' || rec?.signal === 'SIGKILL')) {
     return {
       status: 504,
       error:
@@ -183,6 +191,265 @@ function formatPythonError(
     error: cleanMsg || fallback,
     details: lines.length > 1 ? raw : undefined,
   };
+}
+
+const PROGRESS_PREFIX = '__HSIM_PROGRESS__ ';
+
+function killProcessTree(child: ChildProcess | undefined): void {
+  if (!child || child.exitCode !== null || child.killed) return;
+  const pid = child.pid;
+  const send = (sig: NodeJS.Signals) => {
+    if (pid && process.platform !== 'win32') {
+      try {
+        process.kill(-pid, sig);
+        return;
+      } catch {
+        // Fallback to direct child signal if process group already gone
+      }
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      // ignore
+    }
+  };
+  send('SIGTERM');
+  const timer = setTimeout(() => {
+    if (child.exitCode === null) send('SIGKILL');
+  }, 2000);
+  timer.unref();
+}
+
+function runPythonStreamed(
+  args: string[],
+  opts: {
+    timeoutMs: number;
+    signal?: AbortSignal;
+    onProgress?: (patch: Partial<JobProgress>) => void;
+  }
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+      reject(abortErr);
+      return;
+    }
+
+    const child = spawn('python3', args, {
+      cwd: REPO_ROOT,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        PYTHONUNBUFFERED: '1',
+        HETEROSIM_PROGRESS: '1',
+      },
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let stderrLineBuf = '';
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+
+    const handleStderrLine = (line: string) => {
+      if (line.startsWith(PROGRESS_PREFIX)) {
+        const jsonPart = line.slice(PROGRESS_PREFIX.length).trim();
+        try {
+          const parsed = JSON.parse(jsonPart) as Record<string, unknown>;
+          const patch: Partial<JobProgress> = {};
+          if (typeof parsed.stage === 'string') patch.stage = parsed.stage;
+          if (typeof parsed.sim_calls === 'number') patch.sim_calls = parsed.sim_calls;
+          if (typeof parsed.cache_hits === 'number') patch.cache_hits = parsed.cache_hits;
+          if (typeof parsed.kernel === 'string') patch.last_kernel = parsed.kernel;
+          opts.onProgress?.(patch);
+        } catch {
+          // Ignore malformed progress marker
+        }
+      } else if (stderr.length < 128 * 1024) {
+        stderr += (stderr ? '\n' : '') + line;
+      }
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < 4 * 1024 * 1024) {
+        stdout += chunk.toString('utf-8');
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrLineBuf += chunk.toString('utf-8');
+      const lines = stderrLineBuf.split(/\r?\n/);
+      stderrLineBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        handleStderrLine(line);
+      }
+    });
+
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(child);
+    };
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child);
+    }, opts.timeoutMs);
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onAbort);
+    };
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+
+    child.on('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (stderrLineBuf) {
+        handleStderrLine(stderrLineBuf);
+        stderrLineBuf = '';
+      }
+      if (aborted) {
+        const abortErr = new Error('Aborted');
+        abortErr.name = 'AbortError';
+        reject(abortErr);
+        return;
+      }
+      if (timedOut) {
+        const err = new Error('Process timed out') as Error & {
+          killed?: boolean;
+          signal?: string;
+          stderr?: string;
+        };
+        err.killed = true;
+        err.signal = 'SIGTERM';
+        err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      if (code !== 0) {
+        const err = new Error(stderr.trim() || `Python exited with code ${code ?? signal}`) as Error & {
+          stderr?: string;
+          code?: string;
+        };
+        err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+  });
+}
+
+type JobKind = 'simulate' | 'compare' | 'alignment';
+
+interface InternalJob {
+  id: string;
+  kind: JobKind;
+  status: AsyncJobStatus;
+  startedAt: number;
+  finishedAt?: number;
+  progress: JobProgress;
+  result?: unknown;
+  error?: { status: number; error: string; details?: string };
+  abortCtrl: AbortController;
+}
+
+const jobStore = new Map<string, InternalJob>();
+
+function pruneJobs(): void {
+  const now = Date.now();
+  for (const [id, job] of jobStore.entries()) {
+    if (job.finishedAt && now - job.finishedAt > 30 * 60_000) {
+      jobStore.delete(id);
+    }
+  }
+  while (jobStore.size > 50) {
+    const oldest = jobStore.keys().next().value;
+    if (!oldest) break;
+    const item = jobStore.get(oldest);
+    if (item && item.status === 'running') break;
+    jobStore.delete(oldest);
+  }
+}
+
+function serializeJob(job: InternalJob) {
+  const endTs = job.finishedAt ?? Date.now();
+  return {
+    job_id: job.id,
+    kind: job.kind,
+    status: job.status,
+    elapsed_s: Math.round(((endTs - job.startedAt) / 1000) * 10) / 10,
+    progress: job.progress,
+    ...(job.status === 'completed' ? { result: job.result } : {}),
+    ...(job.status === 'failed' && job.error ? { error: job.error } : {}),
+  };
+}
+
+function startBackgroundJob<T>(
+  kind: JobKind,
+  fallbackError: string,
+  runner: (ctx: {
+    signal: AbortSignal;
+    onProgress: (patch: Partial<JobProgress>) => void;
+  }) => Promise<T>
+): InternalJob {
+  pruneJobs();
+  const job: InternalJob = {
+    id: randomUUID(),
+    kind,
+    status: 'running',
+    startedAt: Date.now(),
+    progress: {
+      stage: 'Initializing pipeline',
+      sim_calls: 0,
+      cache_hits: 0,
+    },
+    abortCtrl: new AbortController(),
+  };
+  jobStore.set(job.id, job);
+
+  const onProgress = (patch: Partial<JobProgress>) => {
+    if (job.status !== 'running') return;
+    job.progress = {
+      ...job.progress,
+      ...patch,
+    };
+  };
+
+  void runner({ signal: job.abortCtrl.signal, onProgress })
+    .then((result) => {
+      if (job.status === 'cancelled' || job.abortCtrl.signal.aborted) {
+        job.status = 'cancelled';
+        job.finishedAt = Date.now();
+        return;
+      }
+      job.result = result;
+      job.status = 'completed';
+      job.finishedAt = Date.now();
+    })
+    .catch((err) => {
+      if (job.status === 'cancelled' || job.abortCtrl.signal.aborted) {
+        job.status = 'cancelled';
+        job.finishedAt = Date.now();
+        return;
+      }
+      job.error = formatPythonError(err, fallbackError);
+      job.status = 'failed';
+      job.finishedAt = Date.now();
+    });
+
+  return job;
 }
 
 async function buildCatalog(): Promise<CatalogResponse> {
@@ -382,57 +649,106 @@ async function createServer() {
     }
   });
 
+  app.get('/api/jobs/:id', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const job = jobStore.get(String(req.params.id));
+    if (!job) {
+      res.status(404).json({ error: 'Job not found or expired.' });
+      return;
+    }
+    res.json(serializeJob(job));
+  });
+
+  const handleCancelJob = (req: express.Request, res: express.Response) => {
+    const job = jobStore.get(String(req.params.id));
+    if (!job) {
+      res.status(404).json({ error: 'Job not found or expired.' });
+      return;
+    }
+    if (job.status === 'running' || job.status === 'queued') {
+      job.status = 'cancelled';
+      job.finishedAt = Date.now();
+      job.abortCtrl.abort();
+    }
+    res.json(serializeJob(job));
+  };
+  app.post('/api/jobs/:id/cancel', handleCancelJob);
+  app.delete('/api/jobs/:id', handleCancelJob);
+
   app.post('/api/alignment/run', async (req, res) => {
     const kernelMode = sanitizeMode(req.body?.kernel_mode, 'fast');
     const microarchMode = sanitizeMode(req.body?.microarch_mode, 'fast');
     const servingMode = sanitizeMode(req.body?.serving_mode, 'cycle');
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-align-'));
+    const isAsync = req.query.async === '1' || req.body?.async === true;
+
+    const executeAlignment = async (ctx: {
+      signal: AbortSignal;
+      onProgress?: (patch: Partial<JobProgress>) => void;
+    }) => {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-align-'));
+      try {
+        if (kernelMode === 'cycle') {
+          ctx.onProgress?.({ stage: 'Preparing heterosim_cpu' });
+          await ensureHeterosimCpu();
+        }
+        ctx.onProgress?.({ stage: 'Running 8-Axis Alignment Suite' });
+        const args = [
+          '-m',
+          'orchestrator',
+          'benchmark',
+          '--kernel-mode',
+          kernelMode,
+          '--microarch-mode',
+          microarchMode,
+          '--serving-mode',
+          servingMode,
+          '--axes',
+          '0,1,2,3,4,5,6,7',
+          '--out-dir',
+          tmpDir,
+        ];
+        if (kernelMode === 'cycle') {
+          args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
+        }
+        await runPythonStreamed(args, {
+          timeoutMs: kernelMode === 'cycle' ? 1_200_000 : 300_000,
+          signal: ctx.signal,
+          onProgress: ctx.onProgress,
+        });
+        const rawJson = await fs.readFile(path.join(tmpDir, 'alignment_report.json'), 'utf-8');
+        let markdown = '';
+        try {
+          markdown = await fs.readFile(path.join(tmpDir, 'alignment_report.md'), 'utf-8');
+        } catch {
+          markdown = '';
+        }
+        return {
+          report: JSON.parse(rawJson),
+          markdown,
+          source: `live(${kernelMode}/${microarchMode}/${servingMode})`,
+        };
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    };
+
+    if (isAsync) {
+      const job = startBackgroundJob('alignment', 'Alignment benchmark failed', executeAlignment);
+      res.status(202).json(serializeJob(job));
+      return;
+    }
+
     const abortCtrl = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) abortCtrl.abort();
     });
-
     try {
-      if (kernelMode === 'cycle') {
-        await ensureHeterosimCpu();
-      }
-      const args = [
-        '-m',
-        'orchestrator',
-        'benchmark',
-        '--kernel-mode',
-        kernelMode,
-        '--microarch-mode',
-        microarchMode,
-        '--serving-mode',
-        servingMode,
-        '--axes',
-        '0,1,2,3,4,5,6,7',
-        '--out-dir',
-        tmpDir,
-      ];
-      if (kernelMode === 'cycle') {
-        args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
-      }
-      await runPython(args, kernelMode === 'cycle' ? 600_000 : 180_000, abortCtrl.signal);
-      const rawJson = await fs.readFile(path.join(tmpDir, 'alignment_report.json'), 'utf-8');
-      let markdown = '';
-      try {
-        markdown = await fs.readFile(path.join(tmpDir, 'alignment_report.md'), 'utf-8');
-      } catch {
-        markdown = '';
-      }
-      res.json({
-        report: JSON.parse(rawJson),
-        markdown,
-        source: `live(${kernelMode}/${microarchMode}/${servingMode})`,
-      });
+      const result = await executeAlignment({ signal: abortCtrl.signal });
+      res.json(result);
     } catch (err) {
       if (res.writableEnded || abortCtrl.signal.aborted) return;
       const formatted = formatPythonError(err, 'Alignment benchmark failed');
       res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
-    } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 
@@ -454,70 +770,92 @@ async function createServer() {
     const mtpK = sanitizeInt(body.mtp_k, 0, 8, 0);
     const mtpAlpha = sanitizeFloat(body.mtp_alpha, 0.0, 1.0, 0.8);
     const prefixHitRate = sanitizeFloat(body.prefix_hit_rate, 0.0, 1.0, 0.0);
+    const isAsync = req.query.async === '1' || body.async === true;
 
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-run-'));
+    const executeSimulate = async (ctx: {
+      signal: AbortSignal;
+      onProgress?: (patch: Partial<JobProgress>) => void;
+    }) => {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-run-'));
+      try {
+        const usesCycleKernel = modes.kernel_isa === 'cycle';
+        if (usesCycleKernel) {
+          ctx.onProgress?.({ stage: 'Preparing heterosim_cpu' });
+          await ensureHeterosimCpu();
+        }
+        ctx.onProgress?.({ stage: 'Starting 4-layer orchestrator' });
+        const args = [
+          '-m',
+          'orchestrator',
+          'run',
+          '--profile',
+          profile,
+          '--model',
+          model,
+          '--gpu',
+          gpu,
+          '--parallel',
+          parallel,
+          '--framework-mode',
+          modes.framework_graph,
+          '--kernel-mode',
+          modes.kernel_isa,
+          '--microarch-mode',
+          modes.microarch,
+          '--serving-mode',
+          modes.serving,
+          '--isl',
+          String(isl),
+          '--osl',
+          String(osl),
+          '--mtp-k',
+          String(mtpK),
+          '--mtp-alpha',
+          String(mtpAlpha),
+          '--prefix-hit-rate',
+          String(prefixHitRate),
+          '--concurrencies',
+          ...concurrencies.map(String),
+          '--out-dir',
+          tmpDir,
+        ];
+        if (usesCycleKernel) {
+          args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
+        }
+
+        await runPythonStreamed(args, {
+          timeoutMs: usesCycleKernel ? 1_200_000 : 300_000,
+          signal: ctx.signal,
+          onProgress: ctx.onProgress,
+        });
+        const reportRaw = await fs.readFile(path.join(tmpDir, 'e2e_report.json'), 'utf-8');
+        const mdRaw = await fs.readFile(path.join(tmpDir, 'e2e_report.md'), 'utf-8').catch(() => '');
+        return {
+          report: JSON.parse(reportRaw),
+          markdown: mdRaw,
+        };
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    };
+
+    if (isAsync) {
+      const job = startBackgroundJob('simulate', 'Simulation failed', executeSimulate);
+      res.status(202).json(serializeJob(job));
+      return;
+    }
+
     const abortCtrl = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) abortCtrl.abort();
     });
     try {
-      const usesCycleKernel = modes.kernel_isa === 'cycle';
-      if (usesCycleKernel) {
-        await ensureHeterosimCpu();
-      }
-      const args = [
-        '-m',
-        'orchestrator',
-        'run',
-        '--profile',
-        profile,
-        '--model',
-        model,
-        '--gpu',
-        gpu,
-        '--parallel',
-        parallel,
-        '--framework-mode',
-        modes.framework_graph,
-        '--kernel-mode',
-        modes.kernel_isa,
-        '--microarch-mode',
-        modes.microarch,
-        '--serving-mode',
-        modes.serving,
-        '--isl',
-        String(isl),
-        '--osl',
-        String(osl),
-        '--mtp-k',
-        String(mtpK),
-        '--mtp-alpha',
-        String(mtpAlpha),
-        '--prefix-hit-rate',
-        String(prefixHitRate),
-        '--concurrencies',
-        ...concurrencies.map(String),
-        '--out-dir',
-        tmpDir,
-      ];
-      if (usesCycleKernel) {
-        args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
-      }
-
-      await runPython(args, usesCycleKernel ? 600_000 : 180_000, abortCtrl.signal);
-      const reportRaw = await fs.readFile(path.join(tmpDir, 'e2e_report.json'), 'utf-8');
-      const mdRaw = await fs.readFile(path.join(tmpDir, 'e2e_report.md'), 'utf-8').catch(() => '');
-
-      res.json({
-        report: JSON.parse(reportRaw),
-        markdown: mdRaw,
-      });
+      const result = await executeSimulate({ signal: abortCtrl.signal });
+      res.json(result);
     } catch (err) {
-      if (res.writableEnded) return;
+      if (res.writableEnded || abortCtrl.signal.aborted) return;
       const formatted = formatPythonError(err, 'Simulation failed');
       res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
-    } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 
@@ -550,67 +888,89 @@ async function createServer() {
       typeof body.label_b === 'string' && body.label_b.trim().length > 0
         ? body.label_b.trim().slice(0, 48)
         : 'SteadyState-fast';
+    const isAsync = req.query.async === '1' || body.async === true;
 
     const toModeStr = (m: ModuleModes) =>
       `framework_graph=${m.framework_graph},kernel_isa=${m.kernel_isa},microarch=${m.microarch},serving=${m.serving}`;
 
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-cmp-'));
+    const executeCompare = async (ctx: {
+      signal: AbortSignal;
+      onProgress?: (patch: Partial<JobProgress>) => void;
+    }) => {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-cmp-'));
+      try {
+        const usesCycleKernel = modesA.kernel_isa === 'cycle' || modesB.kernel_isa === 'cycle';
+        if (usesCycleKernel) {
+          ctx.onProgress?.({ stage: 'Preparing heterosim_cpu' });
+          await ensureHeterosimCpu();
+        }
+        ctx.onProgress?.({ stage: `Comparing ${labelA} vs ${labelB}` });
+        const args = [
+          '-m',
+          'orchestrator',
+          'compare',
+          '--profile',
+          profile,
+          '--model',
+          model,
+          '--gpu',
+          gpu,
+          '--parallel',
+          parallel,
+          '--isl',
+          String(isl),
+          '--osl',
+          String(osl),
+          '--concurrencies',
+          ...concurrencies.map(String),
+          '--modes-a',
+          toModeStr(modesA),
+          '--modes-b',
+          toModeStr(modesB),
+          '--label-a',
+          labelA,
+          '--label-b',
+          labelB,
+          '--out-dir',
+          tmpDir,
+        ];
+        if (usesCycleKernel) {
+          args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
+        }
+
+        await runPythonStreamed(args, {
+          timeoutMs: usesCycleKernel ? 1_200_000 : 300_000,
+          signal: ctx.signal,
+          onProgress: ctx.onProgress,
+        });
+        const compRaw = await fs.readFile(path.join(tmpDir, 'comparison.json'), 'utf-8');
+        const mdRaw = await fs.readFile(path.join(tmpDir, 'comparison.md'), 'utf-8').catch(() => '');
+        return {
+          ...JSON.parse(compRaw),
+          markdown: mdRaw,
+        };
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    };
+
+    if (isAsync) {
+      const job = startBackgroundJob('compare', 'Comparison failed', executeCompare);
+      res.status(202).json(serializeJob(job));
+      return;
+    }
+
     const abortCtrl = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) abortCtrl.abort();
     });
     try {
-      const usesCycleKernel = modesA.kernel_isa === 'cycle' || modesB.kernel_isa === 'cycle';
-      if (usesCycleKernel) {
-        await ensureHeterosimCpu();
-      }
-      const args = [
-        '-m',
-        'orchestrator',
-        'compare',
-        '--profile',
-        profile,
-        '--model',
-        model,
-        '--gpu',
-        gpu,
-        '--parallel',
-        parallel,
-        '--isl',
-        String(isl),
-        '--osl',
-        String(osl),
-        '--concurrencies',
-        ...concurrencies.map(String),
-        '--modes-a',
-        toModeStr(modesA),
-        '--modes-b',
-        toModeStr(modesB),
-        '--label-a',
-        labelA,
-        '--label-b',
-        labelB,
-        '--out-dir',
-        tmpDir,
-      ];
-      if (usesCycleKernel) {
-        args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
-      }
-
-      await runPython(args, usesCycleKernel ? 600_000 : 180_000, abortCtrl.signal);
-      const compRaw = await fs.readFile(path.join(tmpDir, 'comparison.json'), 'utf-8');
-      const mdRaw = await fs.readFile(path.join(tmpDir, 'comparison.md'), 'utf-8').catch(() => '');
-
-      res.json({
-        ...JSON.parse(compRaw),
-        markdown: mdRaw,
-      });
+      const result = await executeCompare({ signal: abortCtrl.signal });
+      res.json(result);
     } catch (err) {
-      if (res.writableEnded) return;
+      if (res.writableEnded || abortCtrl.signal.aborted) return;
       const formatted = formatPythonError(err, 'Comparison failed');
       res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
-    } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 

@@ -11,10 +11,12 @@ import {
 import type {
   AlignmentReport,
   ApiErrorState,
+  AsyncJobState,
   CatalogResponse,
   CompareRequest,
   ComparisonReport,
   E2EPipelineReport,
+  JobProgress,
   LayerMode,
   SimulationRequest,
 } from './types';
@@ -113,6 +115,143 @@ function useElapsedSeconds(active: boolean): number {
   return elapsed;
 }
 
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function cancelBackendJob(jobId: string | null): void {
+  if (!jobId) return;
+  void fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+    keepalive: true,
+  }).catch(() => {});
+}
+
+type AsyncJobOutcome<T> =
+  | { ok: true; data: T }
+  | { ok: false; cancelled: true }
+  | { ok: false; cancelled?: false; error: ApiErrorState };
+
+async function runAsyncJob<T>(opts: {
+  endpoint: string;
+  body: unknown;
+  signal: AbortSignal;
+  onJobStarted: (jobId: string) => void;
+  onProgress: (progress: JobProgress) => void;
+}): Promise<AsyncJobOutcome<T>> {
+  const startResp = await fetch(`${opts.endpoint}?async=1`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(opts.body),
+    signal: opts.signal,
+  });
+  const startData = await startResp.json();
+  if (!startResp.ok) {
+    return {
+      ok: false,
+      error: {
+        message: startData?.error || `HTTP ${startResp.status}`,
+        details: typeof startData?.details === 'string' ? startData.details : undefined,
+      },
+    };
+  }
+
+  const jobId = String(startData.job_id);
+  opts.onJobStarted(jobId);
+  if (startData.progress) {
+    opts.onProgress(startData.progress as JobProgress);
+  }
+
+  let pollIdx = 0;
+  let consecutiveErrors = 0;
+
+  while (!opts.signal.aborted) {
+    const delayMs = pollIdx === 0 ? 180 : pollIdx === 1 ? 350 : 900;
+    pollIdx += 1;
+    await sleepAbortable(delayMs, opts.signal);
+
+    let pollResp: Response;
+    try {
+      pollResp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: opts.signal,
+      });
+    } catch (err) {
+      if (opts.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return { ok: false, cancelled: true };
+      }
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= 5) {
+        return {
+          ok: false,
+          error: {
+            message:
+              err instanceof Error
+                ? `Lost connection while polling job status: ${err.message}`
+                : 'Lost connection while polling job status',
+          },
+        };
+      }
+      continue;
+    }
+
+    if (!pollResp.ok) {
+      if (pollResp.status === 404) {
+        return {
+          ok: false,
+          error: {
+            message:
+              'Background simulation job was lost (server restarted). Please click Run again — completed .co kernels are cached.',
+          },
+        };
+      }
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= 5) {
+        return { ok: false, error: { message: `Polling failed (HTTP ${pollResp.status})` } };
+      }
+      continue;
+    }
+
+    consecutiveErrors = 0;
+    const job = (await pollResp.json()) as AsyncJobState<T>;
+    if (job.progress) {
+      opts.onProgress(job.progress);
+    }
+    if (job.status === 'completed') {
+      return { ok: true, data: job.result as T };
+    }
+    if (job.status === 'cancelled') {
+      return { ok: false, cancelled: true };
+    }
+    if (job.status === 'failed') {
+      return {
+        ok: false,
+        error: {
+          message: job.error?.error || 'Execution failed',
+          details: job.error?.details,
+        },
+      };
+    }
+  }
+
+  return { ok: false, cancelled: true };
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<TabId>('simulator');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -124,41 +263,66 @@ export function App() {
   const [simReport, setSimReport] = useState<E2EPipelineReport | null>(null);
   const [simMarkdown, setSimMarkdown] = useState('');
   const [simLoading, setSimLoading] = useState(false);
+  const [simProgress, setSimProgress] = useState<JobProgress | null>(null);
   const [simError, setSimError] = useState<ApiErrorState | null>(null);
   const simAbortRef = useRef<AbortController | null>(null);
+  const simJobIdRef = useRef<string | null>(null);
   const simSeqRef = useRef(0);
 
   const [compareResult, setCompareResult] = useState<ComparisonReport | null>(null);
   const [compareLoading, setCompareLoading] = useState(false);
+  const [compareProgress, setCompareProgress] = useState<JobProgress | null>(null);
   const [compareError, setCompareError] = useState<ApiErrorState | null>(null);
   const compareAbortRef = useRef<AbortController | null>(null);
+  const compareJobIdRef = useRef<string | null>(null);
   const compareSeqRef = useRef(0);
 
   const [alignmentReport, setAlignmentReport] = useState<AlignmentReport | null>(null);
   const [alignmentSource, setAlignmentSource] = useState('tools/alignment_out/alignment_report.json');
   const [alignmentLoading, setAlignmentLoading] = useState(false);
+  const [alignmentProgress, setAlignmentProgress] = useState<JobProgress | null>(null);
   const [alignmentError, setAlignmentError] = useState<ApiErrorState | null>(null);
   const alignmentAbortRef = useRef<AbortController | null>(null);
+  const alignmentJobIdRef = useRef<string | null>(null);
   const alignmentSeqRef = useRef(0);
 
   const simElapsedS = useElapsedSeconds(simLoading);
   const compareElapsedS = useElapsedSeconds(compareLoading);
+  const alignmentElapsedS = useElapsedSeconds(alignmentLoading);
 
   const cancelSimulation = useCallback(() => {
+    cancelBackendJob(simJobIdRef.current);
+    simJobIdRef.current = null;
     simAbortRef.current?.abort();
     simAbortRef.current = null;
     simSeqRef.current += 1;
     setSimLoading(false);
+    setSimProgress(null);
   }, []);
 
   const cancelComparison = useCallback(() => {
+    cancelBackendJob(compareJobIdRef.current);
+    compareJobIdRef.current = null;
     compareAbortRef.current?.abort();
     compareAbortRef.current = null;
     compareSeqRef.current += 1;
     setCompareLoading(false);
+    setCompareProgress(null);
+  }, []);
+
+  const cancelAlignment = useCallback(() => {
+    cancelBackendJob(alignmentJobIdRef.current);
+    alignmentJobIdRef.current = null;
+    alignmentAbortRef.current?.abort();
+    alignmentAbortRef.current = null;
+    alignmentSeqRef.current += 1;
+    setAlignmentLoading(false);
+    setAlignmentProgress(null);
   }, []);
 
   const runSimulation = useCallback(async (req: SimulationRequest) => {
+    cancelBackendJob(simJobIdRef.current);
+    simJobIdRef.current = null;
     simAbortRef.current?.abort();
     const ctrl = new AbortController();
     simAbortRef.current = ctrl;
@@ -166,24 +330,26 @@ export function App() {
 
     setSimLoading(true);
     setSimError(null);
+    setSimProgress({ stage: 'Starting simulation', sim_calls: 0, cache_hits: 0 });
     try {
-      const resp = await fetch('/api/simulate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(req),
+      const outcome = await runAsyncJob<{ report: E2EPipelineReport; markdown?: string }>({
+        endpoint: '/api/simulate',
+        body: req,
         signal: ctrl.signal,
+        onJobStarted: (id) => {
+          if (seq === simSeqRef.current) simJobIdRef.current = id;
+        },
+        onProgress: (p) => {
+          if (seq === simSeqRef.current) setSimProgress(p);
+        },
       });
-      const data = await resp.json();
       if (seq !== simSeqRef.current) return;
-      if (!resp.ok) {
-        setSimError({
-          message: data.error || `HTTP ${resp.status}`,
-          details: typeof data.details === 'string' ? data.details : undefined,
-        });
+      if (!outcome.ok) {
+        if (!outcome.cancelled) setSimError(outcome.error);
         return;
       }
-      setSimReport(data.report);
-      setSimMarkdown(data.markdown ?? '');
+      setSimReport(outcome.data.report);
+      setSimMarkdown(outcome.data.markdown ?? '');
     } catch (err) {
       if (seq !== simSeqRef.current) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -193,12 +359,16 @@ export function App() {
     } finally {
       if (seq === simSeqRef.current) {
         setSimLoading(false);
+        setSimProgress(null);
         simAbortRef.current = null;
+        simJobIdRef.current = null;
       }
     }
   }, []);
 
   const runComparison = useCallback(async (req: CompareRequest) => {
+    cancelBackendJob(compareJobIdRef.current);
+    compareJobIdRef.current = null;
     compareAbortRef.current?.abort();
     const ctrl = new AbortController();
     compareAbortRef.current = ctrl;
@@ -206,23 +376,25 @@ export function App() {
 
     setCompareLoading(true);
     setCompareError(null);
+    setCompareProgress({ stage: 'Starting comparison', sim_calls: 0, cache_hits: 0 });
     try {
-      const resp = await fetch('/api/compare', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(req),
+      const outcome = await runAsyncJob<ComparisonReport>({
+        endpoint: '/api/compare',
+        body: req,
         signal: ctrl.signal,
+        onJobStarted: (id) => {
+          if (seq === compareSeqRef.current) compareJobIdRef.current = id;
+        },
+        onProgress: (p) => {
+          if (seq === compareSeqRef.current) setCompareProgress(p);
+        },
       });
-      const data = await resp.json();
       if (seq !== compareSeqRef.current) return;
-      if (!resp.ok) {
-        setCompareError({
-          message: data.error || `HTTP ${resp.status}`,
-          details: typeof data.details === 'string' ? data.details : undefined,
-        });
+      if (!outcome.ok) {
+        if (!outcome.cancelled) setCompareError(outcome.error);
         return;
       }
-      setCompareResult(data);
+      setCompareResult(outcome.data);
     } catch (err) {
       if (seq !== compareSeqRef.current) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -232,12 +404,16 @@ export function App() {
     } finally {
       if (seq === compareSeqRef.current) {
         setCompareLoading(false);
+        setCompareProgress(null);
         compareAbortRef.current = null;
+        compareJobIdRef.current = null;
       }
     }
   }, []);
 
   const loadSavedAlignment = useCallback(async () => {
+    cancelBackendJob(alignmentJobIdRef.current);
+    alignmentJobIdRef.current = null;
     alignmentAbortRef.current?.abort();
     const ctrl = new AbortController();
     alignmentAbortRef.current = ctrl;
@@ -245,6 +421,7 @@ export function App() {
 
     setAlignmentLoading(true);
     setAlignmentError(null);
+    setAlignmentProgress(null);
     try {
       const resp = await fetch('/api/alignment', { signal: ctrl.signal });
       const data = await resp.json();
@@ -278,6 +455,8 @@ export function App() {
       microarch_mode: LayerMode;
       serving_mode: LayerMode;
     }) => {
+      cancelBackendJob(alignmentJobIdRef.current);
+      alignmentJobIdRef.current = null;
       alignmentAbortRef.current?.abort();
       const ctrl = new AbortController();
       alignmentAbortRef.current = ctrl;
@@ -285,24 +464,26 @@ export function App() {
 
       setAlignmentLoading(true);
       setAlignmentError(null);
+      setAlignmentProgress({ stage: 'Starting 8-Axis Alignment Suite', sim_calls: 0, cache_hits: 0 });
       try {
-        const resp = await fetch('/api/alignment/run', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(opts),
+        const outcome = await runAsyncJob<{ report: AlignmentReport; source?: string }>({
+          endpoint: '/api/alignment/run',
+          body: opts,
           signal: ctrl.signal,
+          onJobStarted: (id) => {
+            if (seq === alignmentSeqRef.current) alignmentJobIdRef.current = id;
+          },
+          onProgress: (p) => {
+            if (seq === alignmentSeqRef.current) setAlignmentProgress(p);
+          },
         });
-        const data = await resp.json();
         if (seq !== alignmentSeqRef.current) return;
-        if (!resp.ok) {
-          setAlignmentError({
-            message: data.error || `HTTP ${resp.status}`,
-            details: typeof data.details === 'string' ? data.details : undefined,
-          });
+        if (!outcome.ok) {
+          if (!outcome.cancelled) setAlignmentError(outcome.error);
           return;
         }
-        setAlignmentReport(data.report);
-        setAlignmentSource(data.source ?? 'live');
+        setAlignmentReport(outcome.data.report);
+        setAlignmentSource(outcome.data.source ?? 'live');
       } catch (err) {
         if (seq !== alignmentSeqRef.current) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -312,7 +493,9 @@ export function App() {
       } finally {
         if (seq === alignmentSeqRef.current) {
           setAlignmentLoading(false);
+          setAlignmentProgress(null);
           alignmentAbortRef.current = null;
+          alignmentJobIdRef.current = null;
         }
       }
     },
@@ -343,6 +526,9 @@ export function App() {
 
     return () => {
       active = false;
+      cancelBackendJob(simJobIdRef.current);
+      cancelBackendJob(compareJobIdRef.current);
+      cancelBackendJob(alignmentJobIdRef.current);
       simAbortRef.current?.abort();
       compareAbortRef.current?.abort();
       alignmentAbortRef.current?.abort();
@@ -512,6 +698,7 @@ export function App() {
                   markdown={simMarkdown}
                   loading={simLoading}
                   elapsedS={simElapsedS}
+                  progress={simProgress}
                   error={simError}
                   config={simConfig}
                   profileDefaults={PROFILE_DEFAULTS}
@@ -527,6 +714,7 @@ export function App() {
                   result={compareResult}
                   loading={compareLoading}
                   elapsedS={compareElapsedS}
+                  progress={compareProgress}
                   error={compareError}
                   profileDefaults={PROFILE_DEFAULTS}
                   onCompare={runComparison}
@@ -539,8 +727,11 @@ export function App() {
                   report={alignmentReport}
                   source={alignmentSource}
                   loading={alignmentLoading}
+                  elapsedS={alignmentElapsedS}
+                  progress={alignmentProgress}
                   error={alignmentError}
                   onRunBenchmark={runAlignmentBenchmark}
+                  onCancel={cancelAlignment}
                 />
               )}
 
