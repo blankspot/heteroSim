@@ -15,6 +15,7 @@ from .src.gpu_registry import (
 from .src.cycle_oracle import KernelSimCache
 from .src.fast_oracle import CalibratedAnalyticCache
 from .src.operator_engine import create_operator_oracle, evaluate_operator_suite
+from .src.resource_planner import ResourcePlan, detect_host_resources, plan_simulation_resources
 from .analyzer import analyze_kernel_cost_report, compare_kernel_modes
 
 __all__ = [
@@ -31,6 +32,9 @@ __all__ = [
     "resolve_co_path",
     "KernelSimCache",
     "CalibratedAnalyticCache",
+    "ResourcePlan",
+    "detect_host_resources",
+    "plan_simulation_resources",
     "create_operator_oracle",
     "evaluate_operator_suite",
     "analyze_kernel_cost_report",

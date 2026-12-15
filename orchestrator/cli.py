@@ -57,7 +57,8 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     cal_grp.add_argument("--no-cal", dest="no_cal", action="store_true", default=None, help="Force disable microarch calibration")
     cal_grp.add_argument("--with-cal", dest="no_cal", action="store_false", help="Enable microarch calibration (overrides config JSON)")
     p.add_argument("--backend", default=None, choices=["cpu", "gpu"])
-    p.add_argument("--threads", type=int, default=None)
+    p.add_argument("--threads", type=int, default=None, help="OpenMP threads per microarch worker (0=auto)")
+    p.add_argument("--workers", type=int, default=None, help="Concurrent microarch workers (0=auto)")
     p.add_argument("--cache-json", default=None)
     p.add_argument("--concurrencies", type=int, nargs="+", default=None)
     p.add_argument("--isl", type=int, default=None)
@@ -91,6 +92,7 @@ def _build_cfg_from_args(args):
         "no_cal": args.no_cal,
         "backend": args.backend,
         "threads": args.threads,
+        "workers": args.workers,
         "cache_json": args.cache_json,
         "out_dir": args.out_dir or None,
     }
@@ -177,12 +179,16 @@ def cmd_compare(args) -> int:
 def cmd_benchmark(args) -> int:
     from modules.serving.src import alignment_suite
 
+    eff_threads = args.threads
+    if eff_threads <= 0:
+        from modules.kernel_isa.src.resource_planner import plan_simulation_resources
+        eff_threads = plan_simulation_resources(fidelity=args.microarch_mode).threads_per_sim
     suite_argv = [
         "--mode", "heterosim" if args.kernel_mode == "cycle" else "analytic",
         "--fidelity", args.microarch_mode,
         "--serving-mode", args.serving_mode,
         "--axes", args.axes,
-        "--threads", str(args.threads),
+        "--threads", str(eff_threads),
         "--out-dir", args.out_dir,
     ]
     if args.no_cal:
@@ -235,7 +241,7 @@ def main(argv=None) -> int:
     p_bm.add_argument("--microarch-mode", default="fast", choices=["cycle", "fast"])
     p_bm.add_argument("--serving-mode", default="cycle", choices=["cycle", "fast"])
     p_bm.add_argument("--axes", default="0,1,2,3,4,5,6,7")
-    p_bm.add_argument("--threads", type=int, default=4)
+    p_bm.add_argument("--threads", type=int, default=0, help="OpenMP threads per worker (0=auto)")
     p_bm.add_argument("--no-cal", action="store_true")
     p_bm.add_argument("--cache-json", default="")
     p_bm.add_argument("--out-dir", default="runs/alignment_out")

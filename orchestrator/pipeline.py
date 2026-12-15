@@ -26,6 +26,7 @@ from modules.kernel_isa import (
     create_operator_oracle,
     default_manifest_path,
     get_gpu_config,
+    plan_simulation_resources,
 )
 from modules.serving import analyze_serving_report, run_serving_simulation
 from modules.serving.analyzer import format_markdown_report as format_serving_md
@@ -153,9 +154,19 @@ class HeteroSimOrchestrator:
             microarch_mode=modes.microarch,
             backend=cfg.backend,
             threads=cfg.threads,
+            workers=cfg.workers,
             cache_json=cfg.cache_json,
             cal_file=cfg.cal_file,
             no_cal=cfg.no_cal,
+        )
+        res_plan = (
+            oracle.resource_plan
+            if hasattr(oracle, "resource_plan") and oracle.resource_plan is not None
+            else plan_simulation_resources(
+                threads_override=cfg.threads,
+                workers_override=cfg.workers,
+                fidelity=modes.microarch,
+            )
         )
         timings["kernel_isa_init"] = round(time.perf_counter() - t1, 6)
 
@@ -164,7 +175,11 @@ class HeteroSimOrchestrator:
         # ------------------------------------------------------------------
         _emit_stage_progress(
             f"L4 Serving ({modes.serving})"
-            + (f" · L2/L1 .co microarch ({modes.microarch})" if modes.kernel_isa == "cycle" else "")
+            + (
+                f" · L2/L1 .co microarch ({modes.microarch}, {res_plan.worker_concurrency}w×{res_plan.threads_per_sim}t)"
+                if modes.kernel_isa == "cycle"
+                else ""
+            )
         )
         t2 = time.perf_counter()
         serving_report = run_serving_simulation(
@@ -193,6 +208,7 @@ class HeteroSimOrchestrator:
             "oracle_sim_calls": getattr(oracle, "sim_calls", 0),
             "oracle_cache_hits": getattr(oracle, "cache_hits", 0),
             "manifest_path": mpath,
+            "resource_plan": res_plan.to_dict(),
         }
         if manifest_error:
             kernel_summary["manifest_error"] = manifest_error
@@ -244,6 +260,9 @@ class HeteroSimOrchestrator:
             f"- **Total Wall Time**: `{e2e.total_elapsed_s:.4f} s` | **Layer 2 Oracle Calls**: `{ks.get('oracle_sim_calls', 0)}` (cache hits `{ks.get('oracle_cache_hits', 0)}`)",
             f"- **HBM / KV Budget**: Usable `{hbm.get('hbm_usable_gb', 0)} GB`, Weights `{hbm.get('weights_per_gpu_gb', 0)} GB`, Total Cluster KV `{kv_tokens:,} tok`",
         ]
+        rp = ks.get("resource_plan") if isinstance(ks, dict) else None
+        if isinstance(rp, dict) and rp.get("summary"):
+            lines.append(f"- **Host Resources**: `{rp['summary']}`")
         if ks.get("manifest_error"):
             lines.append(f"- **Manifest Warning**: `{ks['manifest_error']}`")
         lines.extend(["", format_serving_md(sv_analysis)])

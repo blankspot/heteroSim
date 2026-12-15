@@ -225,10 +225,81 @@ def test_cycle_vs_fast_parity_and_multinode_rdma():
     )
 
 
+def test_dynamic_resource_planner_and_parallel_bit_exactness():
+    from modules.kernel_isa import plan_simulation_resources
+    from modules.framework_graph import build_framework_bundle
+    from modules.serving import run_serving_simulation
+    from contracts import WorkloadSpec
+
+    # 1. Verify dynamic sizing across small containers to high-core/high-RAM workstations
+    p_small = plan_simulation_resources(cpus_override=4, avail_mem_gb_override=3.2, total_mem_gb_override=4.0)
+    assert p_small.worker_concurrency == 1 and p_small.threads_per_sim == 4, f"4c/4GB plan mismatch: {p_small}"
+
+    p_laptop = plan_simulation_resources(cpus_override=8, avail_mem_gb_override=12.0, total_mem_gb_override=16.0)
+    assert p_laptop.worker_concurrency == 2 and p_laptop.threads_per_sim == 4, f"8c/16GB plan mismatch: {p_laptop}"
+
+    p_ws16 = plan_simulation_resources(cpus_override=16, avail_mem_gb_override=26.0, total_mem_gb_override=32.0)
+    assert p_ws16.worker_concurrency == 4 and p_ws16.threads_per_sim == 4 and p_ws16.sweep_workers == 4, f"16c/32GB plan mismatch: {p_ws16}"
+
+    p_ws32 = plan_simulation_resources(cpus_override=32, avail_mem_gb_override=52.0, total_mem_gb_override=64.0)
+    assert p_ws32.worker_concurrency == 8 and p_ws32.threads_per_sim == 4 and p_ws32.parallel_large_l1_l2, f"32c/64GB plan mismatch: {p_ws32}"
+
+    p_srv128 = plan_simulation_resources(cpus_override=128, avail_mem_gb_override=220.0, total_mem_gb_override=256.0)
+    assert p_srv128.worker_concurrency == 16 and p_srv128.threads_per_sim == 8 and p_srv128.comm_threads_per_sim == 8, f"128c/256GB plan mismatch: {p_srv128}"
+
+    # RAM-constrained high-core host should cap workers safely by memory budget and upgrade threads/worker
+    p_ram_cap = plan_simulation_resources(cpus_override=32, avail_mem_gb_override=6.0, total_mem_gb_override=8.0)
+    assert p_ram_cap.worker_concurrency <= 3 and p_ram_cap.threads_per_sim == 8, f"RAM-capped plan mismatch: {p_ram_cap}"
+
+    # Explicit overrides
+    p_ov = plan_simulation_resources(
+        threads_override=6, workers_override=3, cpus_override=32, avail_mem_gb_override=64.0, total_mem_gb_override=64.0
+    )
+    assert p_ov.threads_per_sim == 6 and p_ov.worker_concurrency == 3 and p_ov.mode == "override"
+
+    # 2. Bit-exact determinism: serial (1w x 2t) vs parallel (2w x 2t) on real .co cycle oracle
+    #    running a multi-concurrency fast-serving sweep with shared step_oracle & single-flight dedup.
+    bundle = build_framework_bundle(
+        mode="fast",
+        profile="vllm_mi355x_quickreduce_v0202",
+        model="qwen2.5-72b",
+        gpu="mi355x",
+        parallel="tp2",
+    )
+    wl = WorkloadSpec(concurrencies=[4, 8], isl=512, osl=128, num_requests=8, seed=42)
+    with tempfile.TemporaryDirectory() as td:
+        c1 = KernelSimCache(
+            fidelity="fast", threads=2, workers=1, no_cal=True,
+            cache_json=os.path.join(td, "c1.json"),
+        )
+        c2 = KernelSimCache(
+            fidelity="fast", threads=2, workers=2, no_cal=True,
+            cache_json=os.path.join(td, "c2.json"),
+        )
+        r1 = run_serving_simulation(bundle, wl, c1, mode="fast")
+        r2 = run_serving_simulation(bundle, wl, c2, mode="fast")
+        assert len(r1.results) == len(r2.results) == 2
+        for p1, p2 in zip(r1.results, r2.results):
+            assert p1["concurrency"] == p2["concurrency"]
+            assert p1["interactivity"] == p2["interactivity"], f"Interactivity drift: {p1} vs {p2}"
+            assert p1["tot_tok_s_gpu"] == p2["tot_tok_s_gpu"], f"Throughput drift: {p1} vs {p2}"
+            assert p1["ttft_p50_ms"] == p2["ttft_p50_ms"], f"TTFT drift: {p1} vs {p2}"
+        # Single-flight deduplication must prevent duplicate simulation work under 2 concurrent workers
+        assert c2.sim_calls <= c1.sim_calls, f"Parallel single-flight missed dedup: c2={c2.sim_calls} > c1={c1.sim_calls}"
+        assert os.path.exists(os.path.join(td, "c2.json"))
+        print(
+            f"PASS [resource_planner_&_parallel_bit_exact]: 16c={p_ws16.worker_concurrency}w×{p_ws16.threads_per_sim}t, "
+            f"128c={p_srv128.worker_concurrency}w×{p_srv128.threads_per_sim}t, "
+            f"bit-exact 1w vs 2w (sim_calls {c1.sim_calls} vs {c2.sim_calls}, "
+            f"C=4/8 inter={r2.results[0]['interactivity']}/{r2.results[1]['interactivity']})"
+        )
+
+
 if __name__ == "__main__":
     test_fast_mode_all_operators()
     test_cycle_mode_real_co_and_compare()
     test_review_regression_fixes()
     test_first_principles_hardware_physics()
     test_cycle_vs_fast_parity_and_multinode_rdma()
+    test_dynamic_resource_planner_and_parallel_bit_exactness()
     print("ALL kernel_isa standalone tests PASSED")

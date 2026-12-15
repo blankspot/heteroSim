@@ -10,6 +10,7 @@ Produces:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import time
 from typing import Any, Dict, List, Optional
 
@@ -55,19 +56,20 @@ def run_serving_simulation(
     )
 
     inherited_hbm = bundle.hbm_budget if (bundle.hbm_budget and bundle.hbm_budget.get("max_tokens_per_gpu")) else None
-    if m == "cycle":
-        engine = SingleNodeServingDES(
-            step_oracle,
-            bundle.model_spec,
-            gpu,
-            bundle.framework_profile,
-            parallel=parallel,
-            seed=workload.seed,
-            hbm_budget=inherited_hbm,
-            topology=topology,
-        )
-    else:
-        engine = SteadyStateServingModel(
+
+    def _make_engine():
+        if m == "cycle":
+            return SingleNodeServingDES(
+                step_oracle,
+                bundle.model_spec,
+                gpu,
+                bundle.framework_profile,
+                parallel=parallel,
+                seed=workload.seed,
+                hbm_budget=inherited_hbm,
+                topology=topology,
+            )
+        return SteadyStateServingModel(
             step_oracle,
             bundle.model_spec,
             gpu,
@@ -79,9 +81,8 @@ def run_serving_simulation(
             topology=topology,
         )
 
-    results: List[Dict[str, Any]] = []
-    concurrencies = workload.concurrencies if workload.concurrencies else [16]
-    for conc in concurrencies:
+    def _eval_concurrency(conc: int):
+        eng = _make_engine()
         if workload.num_requests > 0:
             n_req = workload.num_requests
         elif workload.workload_dist == "inferencex":
@@ -89,7 +90,7 @@ def run_serving_simulation(
         else:
             n_req = max(conc * 4, min(conc * 5, 128))
 
-        res = engine.run(
+        res = eng.run(
             mode=workload.workload_mode,
             concurrency=conc,
             qps=workload.qps,
@@ -102,10 +103,23 @@ def run_serving_simulation(
         )
         res["output_tok_s"] = round(res["out_tok_s_gpu"] * eff_gpus, 3)
         res["serving_mode"] = m
-        results.append(res)
+        return res, eng.hbm_budget
+
+    concurrencies = workload.concurrencies if workload.concurrencies else [16]
+    oracle_mode = getattr(oracle, "oracle_mode", "fast")
+    plan = getattr(oracle, "resource_plan", None)
+    sweep_workers = int(getattr(plan, "sweep_workers", getattr(oracle, "max_concurrent_sims", 1)))
+
+    if oracle_mode == "cycle" and len(concurrencies) > 1 and sweep_workers > 1:
+        with ThreadPoolExecutor(max_workers=min(sweep_workers, len(concurrencies))) as pool:
+            pairs = list(pool.map(_eval_concurrency, concurrencies))
+    else:
+        pairs = [_eval_concurrency(conc) for conc in concurrencies]
+
+    results: List[Dict[str, Any]] = [p[0] for p in pairs]
+    hbm_budget = pairs[0][1] if pairs else _make_engine().hbm_budget
 
     elapsed = time.perf_counter() - t0
-    oracle_mode = getattr(oracle, "oracle_mode", "fast")
 
     # Optional reference comparison against InferenceX when DeepSeek-R1 + 8K/1K matches
     ref_cmp: Dict[str, Any] = {}
@@ -143,7 +157,7 @@ def run_serving_simulation(
         parallel=parallel,
         oracle_mode=oracle_mode,
         results=results,
-        hbm_budget=engine.hbm_budget,
+        hbm_budget=hbm_budget,
         oracle_calls=step_oracle.oracle_calls,
         oracle_hits=step_oracle.oracle_hits,
         elapsed_s=round(elapsed, 4),

@@ -332,7 +332,8 @@ class PipelineConfig(_JsonMixin):
     cal_file: str = ""
     no_cal: bool = False  # False => follow microarch mode default; True => force disable calibration
     backend: str = "cpu"
-    threads: int = 4
+    threads: int = 0  # 0 => auto-tune OpenMP threads per microarch worker from host CPU/RAM
+    workers: int = 0  # 0 => auto-tune concurrent microarch workers from host CPU/RAM
     cache_json: str = ""
     workload: WorkloadSpec = field(default_factory=WorkloadSpec)
     out_dir: str = ""
@@ -344,9 +345,12 @@ class PipelineConfig(_JsonMixin):
         if isinstance(self.workload, dict):
             self.workload = WorkloadSpec.from_dict(self.workload)
         self.backend = _validate_choice(self.backend, VALID_BACKENDS, "PipelineConfig.backend")
-        if int(self.threads) < 1:
-            raise ValueError(f"PipelineConfig.threads must be >= 1, got {self.threads!r}")
+        if int(self.threads) < 0:
+            raise ValueError(f"PipelineConfig.threads must be >= 0 (0=auto), got {self.threads!r}")
+        if int(self.workers) < 0:
+            raise ValueError(f"PipelineConfig.workers must be >= 0 (0=auto), got {self.workers!r}")
         self.threads = int(self.threads)
+        self.workers = int(self.workers)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]):

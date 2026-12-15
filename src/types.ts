@@ -65,9 +65,26 @@ export interface KernelAssetSummary {
   sample_files: string[];
 }
 
+export interface ResourcePlanInfo {
+  detected_cpus: number;
+  effective_cpus: number;
+  total_mem_gb: number;
+  available_mem_gb: number;
+  mem_budget_gb: number;
+  worker_concurrency: number;
+  threads_per_sim: number;
+  comm_threads_per_sim: number;
+  op_workers: number;
+  sweep_workers: number;
+  target_total_threads?: number;
+  mode?: string;
+  summary: string;
+}
+
 export interface CatalogResponse {
   version: string;
   has_heterosim_cpu: boolean;
+  host_resources?: ResourcePlanInfo;
   profiles: ProfileEntry[];
   models: ModelSpec[];
   gpus: GpuSpec[];
@@ -210,6 +227,7 @@ export interface E2EPipelineReport {
     oracle_cache_hits: number;
     manifest_path: string;
     manifest_error?: string;
+    resource_plan?: ResourcePlanInfo;
   };
   serving_report: {
     mode: string;

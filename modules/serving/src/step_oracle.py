@@ -4,8 +4,10 @@ Consumes any Layer 2 OperatorOracle implementation (cycle KernelSimCache or fast
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
+import threading
 
 from modules.framework_graph.src.adapter import pad_to_hip_graph_bucket, resolve_parallel_topology
 from modules.kernel_isa.src.gpu_registry import compute_moe_stage1_ctas
@@ -77,6 +79,8 @@ class HeteroSimStepOracle:
         self.mtp_alpha = mtp_alpha
         self.exec_graph = exec_graph
         self.step_memo = {}
+        self._memo_lock = threading.Lock()
+        self._memo_inflight = {}
         self.oracle_calls = 0
         self.oracle_hits = 0
 
@@ -455,11 +459,17 @@ class HeteroSimStepOracle:
         eff_dec_kv_len = min(dec_kv_len, dsa_topk) if (dsa_topk > 0 and dec_kv_len > dsa_topk) else dec_kv_len
         default_kv_bpe = float(m.get("kv_dtype_bytes", 1.0 if m["attn_type"] == "mla" else 2.0))
 
-        for op in ops:
+        def _eval_one_op(op):
             otype = op["op_type"]
             pr = op.get("params", {})
             co_override = op.get("bound_co", "")
             prefill_co = op.get("bound_prefill_co") or g["fmha_prefill"]
+
+            d_proj = d_attn = d_ffn = d_glue = d_comm = 0.0
+            d_disp = d_comb = d_shared_ffn = d_routed = 0.0
+            d_s1 = d_s2 = 0.0
+            d_active_exp = None
+            d_skew = None
 
             if otype == "gemm":
                 t = self._sim_gemm(
@@ -467,14 +477,14 @@ class HeteroSimStepOracle:
                     precision=pr.get("precision"), weight_bpe=pr.get("weight_bpe")
                 )
                 if "shared_expert" in op["name"]:
-                    shared_ffn_us += t
-                    ffn_us += t
+                    d_shared_ffn += t
+                    d_ffn += t
                 elif any(k in op["name"] for k in ("dense_", "moe_router")):
-                    ffn_us += t
+                    d_ffn += t
                 else:
-                    proj_us += t
+                    d_proj += t
             elif otype == "bmm":
-                proj_us += self._sim_bmm(
+                d_proj += self._sim_bmm(
                     pr.get("B_heads", 1), M_a, pr["N"], pr["K"], co_override=co_override,
                     precision=pr.get("precision"), weight_bpe=pr.get("weight_bpe")
                 )
@@ -484,7 +494,7 @@ class HeteroSimStepOracle:
                 op_prec = pr.get("precision")
                 op_wbpe = pr.get("weight_bpe")
                 if pf_tok_rank > 0 and dec_seqs_rank == 0:
-                    proj_us += self._sim_gemm(
+                    d_proj += self._sim_gemm(
                         M_a, hl * (pr["qk_nope"] + pr["v_dim"]), pr["kv_lora"],
                         co_override=co_override, precision=op_prec, weight_bpe=op_wbpe
                     )
@@ -493,7 +503,7 @@ class HeteroSimStepOracle:
                     bmm_prec = op_prec if fp8bmm_on else "bf16"
                     bmm_wbpe = op_wbpe if fp8bmm_on else 2.0
                     bmm_co = co_override if fp8bmm_on else ""
-                    proj_us += (
+                    d_proj += (
                         self._sim_bmm(hl, M_a, pr["kv_lora"], pr["qk_nope"], co_override=bmm_co, precision=bmm_prec, weight_bpe=bmm_wbpe)
                         + self._sim_bmm(hl, M_a, pr["v_dim"], pr["kv_lora"], co_override=bmm_co, precision=bmm_prec, weight_bpe=bmm_wbpe)
                     )
@@ -514,15 +524,15 @@ class HeteroSimStepOracle:
                     )
                     if (not fused_mla) and (not has_unfused_mla_glue):
                         dec_tok_rank = dec_seqs_rank * dec_q_len
-                        glue_us += self.cache.run_glue_stream(
+                        d_glue += self.cache.run_glue_stream(
                             arch, dec_tok_rank * hl * (kv_lora + qk_rope) * 4, valu_per_line=4, cus=cus, tag="mla_unfused_q_concat"
                         )
-                        glue_us += self.cache.run_glue_stream(
+                        d_glue += self.cache.run_glue_stream(
                             arch, dec_tok_rank * hl * kv_lora * 4, valu_per_line=4, cus=cus, tag="mla_unfused_out_transpose"
                         )
-                    attn_us += dec_t
+                    d_attn += dec_t
                 if pf_tok_rank > 0:
-                    attn_us += self._sim_fmha_prefill_op(
+                    d_attn += self._sim_fmha_prefill_op(
                         pf_tok_rank, pf_kv_len, hl, hl, qk_nope + qk_rope, v_dim, kv_bpe, prefill_co
                     )
             elif otype == "gqa_attn":
@@ -544,23 +554,23 @@ class HeteroSimStepOracle:
                         "kv_bpe": kv_bpe,
                         "precision": "fp8" if kv_bpe <= 1.05 else "bf16",
                     }
-                    attn_us += self.cache.run_real_co(
+                    d_attn += self.cache.run_real_co(
                         arch, co_override or g["paged_attn"], pa_ctas, 4, kv_iters, scale_ctas_cap=cus, op_meta=pa_meta
                     )["us"]
                 if pf_tok_rank > 0:
-                    attn_us += self._sim_fmha_prefill_op(
+                    d_attn += self._sim_fmha_prefill_op(
                         pf_tok_rank, pf_kv_len, hl, kvl, hd, hd, kv_bpe, prefill_co
                     )
             elif otype == "topk":
                 topk_ctas = max(1, int(math.ceil(M_a / 12.0)))
                 topk_meta = {"op_type": "topk", "M": int(M_a), "n_routed": int(pr.get("n_routed", m["n_routed"])), "topk": int(pr.get("topk", m["topk"]))}
-                ffn_us += self.cache.run_real_co(
+                d_ffn += self.cache.run_real_co(
                     arch, co_override or g["topk"], topk_ctas, 4, 1, scale_ctas_cap=cus, op_meta=topk_meta
                 )["us"]
             elif otype == "fmoe":
                 n_r, topk, exp_gpu, inter_l, H = pr["n_routed"], pr["topk"], pr["experts_per_gpu"], pr["moe_inter_local"], pr["H"]
                 moe_prec, moe_wb = self._resolve_precision("moe", prec_override=pr.get("precision"), bpe_override=pr.get("weight_bpe"))
-                active_exp_local, eff_tok, moe_straggler_skew = self._resolve_moe_routing(
+                d_active_exp, eff_tok, d_skew = self._resolve_moe_routing(
                     total_tokens_padded, n_r, topk, exp_gpu, skew_factor
                 )
                 fm, fgu, fk = g.get("fmoe_tile", (32, 256, 128))
@@ -571,7 +581,7 @@ class HeteroSimStepOracle:
                 bn_co = os.path.basename(fmoe_co).lower()
                 fused_gu = bool(g.get("fmoe_s1_fused_gu", True)) and ("g1u0" not in bn_co) and ("g1u1" in bn_co or "subgu" in bn_co)
                 fmoe_ctas_s1, _ = compute_moe_stage1_ctas(
-                    active_exp_local, m_tiles, inter_l, fgu,
+                    d_active_exp, m_tiles, inter_l, fgu,
                     fused_gate_up_per_tile=fused_gu,
                     co_name=fmoe_co,
                 )
@@ -579,7 +589,7 @@ class HeteroSimStepOracle:
                 s1_meta = {
                     "op_type": "fmoe",
                     "stage": 1,
-                    "active_exp": int(active_exp_local),
+                    "active_exp": int(d_active_exp),
                     "eff_tok_per_exp": int(eff_tok),
                     "moe_inter_local": int(inter_l),
                     "H": int(H),
@@ -592,7 +602,7 @@ class HeteroSimStepOracle:
                 t_moe_s1 = self.cache.run_real_co(
                     arch, fmoe_co, fmoe_ctas_s1, 4,
                     max(1, int(math.ceil(H / float(fk)))), scale_ctas_cap=cus,
-                    sharing_mode="moe-decode", grid_dim=(m_tiles, active_exp_local, 1), op_meta=s1_meta
+                    sharing_mode="moe-decode", grid_dim=(m_tiles, d_active_exp, 1), op_meta=s1_meta
                 )["us"]
                 t_moe_s2 = 0.0
                 if (not has_explicit_s2) and self.profile.get("aiter_fmoe_2stage", g.get("fmoe_2stage", True)):
@@ -603,7 +613,7 @@ class HeteroSimStepOracle:
                     s2_meta = {
                         "op_type": "fmoe",
                         "stage": 2,
-                        "active_exp": int(active_exp_local),
+                        "active_exp": int(d_active_exp),
                         "eff_tok_per_exp": int(eff_tok),
                         "moe_inter_local": int(inter_l),
                         "H": int(H),
@@ -614,24 +624,24 @@ class HeteroSimStepOracle:
                         "act_bpe": 1.0 if moe_prec in ("fp8", "int8") else 2.0,
                     }
                     t_moe_s2 = self.cache.run_real_co(
-                        arch, s2_co, active_exp_local * m_tiles_s2 * n_tiles_s2, 4,
+                        arch, s2_co, d_active_exp * m_tiles_s2 * n_tiles_s2, 4,
                         max(1, int(math.ceil(inter_l / float(s2k)))), scale_ctas_cap=cus,
-                        sharing_mode="moe-decode", grid_dim=(m_tiles_s2, active_exp_local, 1), op_meta=s2_meta
+                        sharing_mode="moe-decode", grid_dim=(m_tiles_s2, d_active_exp, 1), op_meta=s2_meta
                     )["us"]
-                fmoe_s1_us += t_moe_s1
-                fmoe_s2_us += t_moe_s2
-                routed_us += (t_moe_s1 + t_moe_s2)
-                ffn_us += (t_moe_s1 + t_moe_s2)
+                d_s1 += t_moe_s1
+                d_s2 += t_moe_s2
+                d_routed += (t_moe_s1 + t_moe_s2)
+                d_ffn += (t_moe_s1 + t_moe_s2)
                 if not has_mori_quant_glue and self.is_ep:
                     if mori_quant == "fp8-blockwise":
-                        glue_us += self.cache.run_glue_stream(arch, M_a * topk * H * 2, valu_per_line=12, cus=cus, tag="mori_fp8_blockwise")
+                        d_glue += self.cache.run_glue_stream(arch, M_a * topk * H * 2, valu_per_line=12, cus=cus, tag="mori_fp8_blockwise")
                     elif mori_quant == "fp8-direct-cast":
-                        glue_us += self.cache.run_glue_stream(arch, M_a * topk * H * 2, valu_per_line=3, cus=cus, tag="mori_fp8_direct_cast")
+                        d_glue += self.cache.run_glue_stream(arch, M_a * topk * H * 2, valu_per_line=3, cus=cus, tag="mori_fp8_direct_cast")
             elif otype == "fmoe_s2":
                 n_r, topk, exp_gpu, inter_l, H = pr["n_routed"], pr["topk"], pr["experts_per_gpu"], pr["moe_inter_local"], pr["H"]
                 moe_prec, moe_wb = self._resolve_precision("moe", prec_override=pr.get("precision"), bpe_override=pr.get("weight_bpe"))
                 moe_backend = self._resolve_moe_backend(moe_prec)
-                active_exp_local, eff_tok, moe_straggler_skew = self._resolve_moe_routing(
+                d_active_exp, eff_tok, d_skew = self._resolve_moe_routing(
                     total_tokens_padded, n_r, topk, exp_gpu, skew_factor
                 )
                 s2m, s2n, s2k = g.get("fmoe_s2_tile", (32, 128, 128))
@@ -641,7 +651,7 @@ class HeteroSimStepOracle:
                 s2_meta = {
                     "op_type": "fmoe",
                     "stage": 2,
-                    "active_exp": int(active_exp_local),
+                    "active_exp": int(d_active_exp),
                     "eff_tok_per_exp": int(eff_tok),
                     "moe_inter_local": int(inter_l),
                     "H": int(H),
@@ -653,36 +663,79 @@ class HeteroSimStepOracle:
                 }
                 t_moe_s2 = self.cache.run_real_co(
                     arch, s2_co,
-                    active_exp_local * m_tiles_s2 * n_tiles_s2, 4,
+                    d_active_exp * m_tiles_s2 * n_tiles_s2, 4,
                     max(1, int(math.ceil(inter_l / float(s2k)))), scale_ctas_cap=cus,
-                    sharing_mode="moe-decode", grid_dim=(m_tiles_s2, active_exp_local, 1), op_meta=s2_meta
+                    sharing_mode="moe-decode", grid_dim=(m_tiles_s2, d_active_exp, 1), op_meta=s2_meta
                 )["us"]
-                fmoe_s2_us += t_moe_s2
-                routed_us += t_moe_s2
-                ffn_us += t_moe_s2
+                d_s2 += t_moe_s2
+                d_routed += t_moe_s2
+                d_ffn += t_moe_s2
             elif otype == "glue":
                 phase = pr.get("phase", "all")
                 if phase == "decode_only":
-                    if dec_seqs_rank <= 0:
-                        continue
-                    glue_toks = dec_seqs_rank * dec_q_len
+                    if dec_seqs_rank > 0:
+                        glue_toks = dec_seqs_rank * dec_q_len
+                        d_glue += self.cache.run_glue_stream(
+                            arch, glue_toks * pr["bytes_per_tok"], valu_per_line=pr.get("valu_per_line", 4), cus=cus, tag=pr.get("tag", op["name"])
+                        )
                 else:
                     glue_toks = M_a
-                glue_us += self.cache.run_glue_stream(
-                    arch, glue_toks * pr["bytes_per_tok"], valu_per_line=pr.get("valu_per_line", 4), cus=cus, tag=pr.get("tag", op["name"])
-                )
+                    d_glue += self.cache.run_glue_stream(
+                        arch, glue_toks * pr["bytes_per_tok"], valu_per_line=pr.get("valu_per_line", 4), cus=cus, tag=pr.get("tag", op["name"])
+                    )
             elif otype == "comm_ep_dispatch":
                 ep_n = max(2, int(pr.get("ngpu", ep_size)))
                 b = int(M_a * pr["topk"] * pr["H"] * 1.0 * ((ep_n - 1.0) / float(ep_n)))
-                disp_us += self._sim_ep_alltoall(multi_arch, b, ep_n, topk=int(pr.get("topk", m.get("topk", 8))))
+                d_disp += self._sim_ep_alltoall(multi_arch, b, ep_n, topk=int(pr.get("topk", m.get("topk", 8))))
             elif otype == "comm_ep_combine":
                 ep_n = max(2, int(pr.get("ngpu", ep_size)))
                 bpe = 2.0 if mori_quant == "bf16" else (1.008 if mori_quant == "fp8-blockwise" else 1.0)
                 b = int(M_a * pr["topk"] * pr["H"] * bpe * ((ep_n - 1.0) / float(ep_n)))
-                comb_us += self._sim_ep_alltoall(multi_arch, b, ep_n, topk=int(pr.get("topk", m.get("topk", 8))))
+                d_comb += self._sim_ep_alltoall(multi_arch, b, ep_n, topk=int(pr.get("topk", m.get("topk", 8))))
             elif otype == "comm_tp_allreduce":
                 b = M_a * pr["bytes_per_tok"]
-                comm_us += self._sim_tp_allreduce(multi_arch, b)
+                d_comm += self._sim_tp_allreduce(multi_arch, b)
+
+            return (
+                d_proj, d_attn, d_ffn, d_glue, d_comm,
+                d_disp, d_comb, d_shared_ffn, d_routed,
+                d_s1, d_s2, d_active_exp, d_skew,
+            )
+
+        plan = getattr(self.cache, "resource_plan", None)
+        op_workers = int(getattr(plan, "op_workers", getattr(self.cache, "max_concurrent_sims", 1)))
+        use_parallel_ops = (
+            getattr(self.cache, "oracle_mode", "fast") == "cycle"
+            and op_workers > 1
+            and len(ops) > 1
+        )
+        if use_parallel_ops:
+            with ThreadPoolExecutor(max_workers=min(op_workers, len(ops))) as pool:
+                op_results = list(pool.map(_eval_one_op, ops))
+        else:
+            op_results = [_eval_one_op(op) for op in ops]
+
+        # Accumulate in exact original DAG op order for bit-exact determinism
+        for (
+            d_proj, d_attn, d_ffn, d_glue, d_comm,
+            d_disp, d_comb, d_shared_ffn, d_routed,
+            d_s1, d_s2, d_active_exp, d_skew,
+        ) in op_results:
+            proj_us += d_proj
+            attn_us += d_attn
+            ffn_us += d_ffn
+            glue_us += d_glue
+            comm_us += d_comm
+            disp_us += d_disp
+            comb_us += d_comb
+            shared_ffn_us += d_shared_ffn
+            routed_us += d_routed
+            fmoe_s1_us += d_s1
+            fmoe_s2_us += d_s2
+            if d_active_exp is not None:
+                active_exp_local = d_active_exp
+            if d_skew is not None:
+                moe_straggler_skew = d_skew
 
         if disp_us + comb_us > 0.0:
             raw = disp_us + comb_us
@@ -1035,114 +1088,170 @@ class HeteroSimStepOracle:
             q_skew = 1.05 if sf < 1.12 else (1.15 if sf < 1.22 else (1.25 if sf < 1.35 else 1.45))
 
         memo_key = (q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew, graph_mode, use_mtp)
-        if memo_key in self.step_memo:
-            self.oracle_hits += 1
-            return self.step_memo[memo_key]
+        with self._memo_lock:
+            if memo_key in self.step_memo:
+                self.oracle_hits += 1
+                return self.step_memo[memo_key]
+            inflight = self._memo_inflight.get(memo_key)
+            if inflight is None:
+                ev = threading.Event()
+                holder = {"val": None, "err": None}
+                self._memo_inflight[memo_key] = (ev, holder)
+                self.oracle_calls += 1
+                is_owner = True
+            else:
+                ev, holder = inflight
+                is_owner = False
 
-        self.oracle_calls += 1
+        if not is_owner:
+            ev.wait()
+            if holder["err"] is not None:
+                raise holder["err"]
+            with self._memo_lock:
+                self.oracle_hits += 1
+            return holder["val"]
 
-        d_layer = (
-            self._sim_layer_mixed("dense", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew)
-            if m["dense_layers"] > 0 else {"proj": 0, "attn": 0, "ffn": 0, "glue": 0, "comm": 0, "active_exp_local": 0, "moe_straggler_skew": 1.0}
-        )
-        m_layer = (
-            self._sim_layer_mixed("moe", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew)
-            if m["moe_layers"] > 0 else d_layer
-        )
+        try:
+            empty_layer = {"proj": 0, "attn": 0, "ffn": 0, "glue": 0, "comm": 0, "active_exp_local": 0, "moe_straggler_skew": 1.0}
+            lm_tokens = max(1, q_dec * dec_q_len + (1 if q_pf > 0 else 0))
+            lm_tok_rank = lm_tokens if self.dp_size <= 1 else max(1, q_dec_max * dec_q_len + (1 if q_pf_rank > 0 else 0))
+            vocab_local = max(1, m["vocab"] // self.attn_tp)
 
-        n_d = m["dense_layers"]
-        n_m = m["moe_layers"]
-        tot_proj = n_d * d_layer["proj"] + n_m * m_layer["proj"]
-        tot_attn = n_d * d_layer["attn"] + n_m * m_layer["attn"]
-        tot_ffn = n_d * d_layer["ffn"] + n_m * m_layer["ffn"]
-        tot_glue = n_d * d_layer["glue"] + n_m * m_layer["glue"]
-        tot_comm = n_d * d_layer["comm"] + n_m * m_layer["comm"]
+            plan = getattr(self.cache, "resource_plan", None)
+            op_workers = int(getattr(plan, "op_workers", getattr(self.cache, "max_concurrent_sims", 1)))
+            parallel_step = (getattr(self.cache, "oracle_mode", "fast") == "cycle" and op_workers > 1)
 
-        # LM Head + Sampling (computed for decode tokens + 1 last token per finishing prefill chunk)
-        lm_tokens = max(1, q_dec * dec_q_len + (1 if q_pf > 0 else 0))
-        lm_tok_rank = lm_tokens if self.dp_size <= 1 else max(1, q_dec_max * dec_q_len + (1 if q_pf_rank > 0 else 0))
-        vocab_local = max(1, m["vocab"] // self.attn_tp)
-        lm_head_us = self._sim_gemm(lm_tok_rank, vocab_local, H)
-        sample_us = self.cache.run_glue_stream(g["single_arch"], lm_tok_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="sample_verify")
-        tot_glue += lm_head_us + sample_us
+            if parallel_step:
+                with ThreadPoolExecutor(max_workers=min(4, op_workers)) as pool:
+                    f_d = (
+                        pool.submit(
+                            self._sim_layer_mixed, "dense", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew
+                        )
+                        if m["dense_layers"] > 0 else None
+                    )
+                    f_m = (
+                        pool.submit(
+                            self._sim_layer_mixed, "moe", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew
+                        )
+                        if m["moe_layers"] > 0 else None
+                    )
+                    f_lm = pool.submit(self._sim_gemm, lm_tok_rank, vocab_local, H)
+                    f_samp = pool.submit(
+                        self.cache.run_glue_stream, g["single_arch"], lm_tok_rank * vocab_local * 2, 4, cus, "sample_verify"
+                    )
+                    d_layer = f_d.result() if f_d is not None else empty_layer
+                    m_layer = f_m.result() if f_m is not None else d_layer
+                    lm_head_us = f_lm.result()
+                    sample_us = f_samp.result()
+            else:
+                d_layer = (
+                    self._sim_layer_mixed("dense", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew)
+                    if m["dense_layers"] > 0 else empty_layer
+                )
+                m_layer = (
+                    self._sim_layer_mixed("moe", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew)
+                    if m["moe_layers"] > 0 else d_layer
+                )
+                lm_head_us = self._sim_gemm(lm_tok_rank, vocab_local, H)
+                sample_us = self.cache.run_glue_stream(g["single_arch"], lm_tok_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="sample_verify")
 
-        # Kernel dispatch overhead depends on Full HIP Graph vs Piecewise vs Eager
-        kernels_target = m["num_layers"] * p["kernels_per_layer"] + p["kernels_fixed"]
-        if graph_mode == "full_graph":
-            per_k_us = p["host_hip_graph_us_per_kernel"]
-        elif graph_mode == "piecewise":
-            pieces_mult = max(1.0, float(p.get("graph_pieces_per_layer", 2)) / 2.0)
-            per_k_us = p.get("host_piecewise_us_per_kernel", 1.8) * pieces_mult
-        else:
-            per_k_us = p["host_eager_us_per_kernel"]
-        dispatch_us = kernels_target * per_k_us
+            n_d = m["dense_layers"]
+            n_m = m["moe_layers"]
+            tot_proj = n_d * d_layer["proj"] + n_m * m_layer["proj"]
+            tot_attn = n_d * d_layer["attn"] + n_m * m_layer["attn"]
+            tot_ffn = n_d * d_layer["ffn"] + n_m * m_layer["ffn"]
+            tot_glue = n_d * d_layer["glue"] + n_m * m_layer["glue"]
+            tot_comm = n_d * d_layer["comm"] + n_m * m_layer["comm"]
+            tot_glue += lm_head_us + sample_us
 
-        # Optional MTP / EAGLE / NEXTN Draft steps
-        mtp_draft_us = 0.0
-        if use_mtp:
-            draft_tok_per_seq = max(1, spec_topk)
-            draft_layer = self._sim_layer_mixed(
-                m["mtp_layer_type"], max(1, q_dec * draft_tok_per_seq), q_dec, q_dec_max, draft_tok_per_seq, q_dkv, 0, 0, 0, q_skew
-            )
-            seqs_rank = (q_dec * draft_tok_per_seq) if self.dp_size <= 1 else max(1, q_dec_max * draft_tok_per_seq)
-            eh_proj_us = self._sim_gemm(seqs_rank, H, 2 * H) if m.get("mtp_has_eh_proj") else 0.0
-            eh_norm_us = self.cache.run_glue_stream(g["single_arch"], seqs_rank * 2 * H * 2, valu_per_line=6, cus=cus, tag="mtp_eh_norm")
-            draft_lm_us = self._sim_gemm(seqs_rank, vocab_local, H)
-            draft_sample_us = self.cache.run_glue_stream(g["single_arch"], seqs_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="mtp_sample")
-            draft_in_graph = (graph_mode == "full_graph" and p.get("spec_draft_graph_enabled", True))
-            draft_disp_us = p["draft_kernels"] * (p["host_hip_graph_us_per_kernel"] if draft_in_graph else p["host_eager_us_per_kernel"])
-            one_draft_us = (
-                eh_norm_us + eh_proj_us
-                + draft_layer["proj"] + draft_layer["attn"] + draft_layer["ffn"]
-                + draft_layer["glue"] + draft_layer["comm"]
-                + draft_lm_us + draft_sample_us + draft_disp_us
-            )
-            mtp_draft_us = spec_steps * one_draft_us
+            # Kernel dispatch overhead depends on Full HIP Graph vs Piecewise vs Eager
+            kernels_target = m["num_layers"] * p["kernels_per_layer"] + p["kernels_fixed"]
+            if graph_mode == "full_graph":
+                per_k_us = p["host_hip_graph_us_per_kernel"]
+            elif graph_mode == "piecewise":
+                pieces_mult = max(1.0, float(p.get("graph_pieces_per_layer", 2)) / 2.0)
+                per_k_us = p.get("host_piecewise_us_per_kernel", 1.8) * pieces_mult
+            else:
+                per_k_us = p["host_eager_us_per_kernel"]
+            dispatch_us = kernels_target * per_k_us
 
-        # Pipeline Parallelism (PP > 1): inter-stage RDMA P2P activation handoffs
-        if self.pp_size > 1:
-            pp_act_bytes = max(16384, int(max(1, raw_tokens_rank) * H * 2))
-            p2p_us = self._call_xgmi_comm(g["multi_arch"], pp_act_bytes, mode="p2p", num_gpus=self.active_gpus)
-            tot_comm += (self.pp_size - 1) * p2p_us
+            # Optional MTP / EAGLE / NEXTN Draft steps
+            mtp_draft_us = 0.0
+            if use_mtp:
+                draft_tok_per_seq = max(1, spec_topk)
+                draft_layer = self._sim_layer_mixed(
+                    m["mtp_layer_type"], max(1, q_dec * draft_tok_per_seq), q_dec, q_dec_max, draft_tok_per_seq, q_dkv, 0, 0, 0, q_skew
+                )
+                seqs_rank = (q_dec * draft_tok_per_seq) if self.dp_size <= 1 else max(1, q_dec_max * draft_tok_per_seq)
+                eh_proj_us = self._sim_gemm(seqs_rank, H, 2 * H) if m.get("mtp_has_eh_proj") else 0.0
+                eh_norm_us = self.cache.run_glue_stream(g["single_arch"], seqs_rank * 2 * H * 2, valu_per_line=6, cus=cus, tag="mtp_eh_norm")
+                draft_lm_us = self._sim_gemm(seqs_rank, vocab_local, H)
+                draft_sample_us = self.cache.run_glue_stream(g["single_arch"], seqs_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="mtp_sample")
+                draft_in_graph = (graph_mode == "full_graph" and p.get("spec_draft_graph_enabled", True))
+                draft_disp_us = p["draft_kernels"] * (p["host_hip_graph_us_per_kernel"] if draft_in_graph else p["host_eager_us_per_kernel"])
+                one_draft_us = (
+                    eh_norm_us + eh_proj_us
+                    + draft_layer["proj"] + draft_layer["attn"] + draft_layer["ffn"]
+                    + draft_layer["glue"] + draft_layer["comm"]
+                    + draft_lm_us + draft_sample_us + draft_disp_us
+                )
+                mtp_draft_us = spec_steps * one_draft_us
 
-        # DP-Attention cross-rank metadata synchronization (all-gather batch phase/token counts)
-        dp_sync_mode = str(p.get("dp_attn_sync_mode", "mode_align") or "mode_align").lower()
-        dp_sync_us = 0.0
-        if self.dp_size > 1 and dp_sync_mode != "independent":
-            base_sync = 18.0 if dp_sync_mode == "mode_align" else 12.0
-            if self.is_multi_node:
-                base_sync += 4.5 * math.ceil(math.log2(float(self.num_nodes)))
-            dp_sync_us = base_sync
-        gpu_us = tot_proj + tot_attn + tot_ffn + tot_glue + tot_comm + dispatch_us + mtp_draft_us + dp_sync_us
+            # Pipeline Parallelism (PP > 1): inter-stage RDMA P2P activation handoffs
+            if self.pp_size > 1:
+                pp_act_bytes = max(16384, int(max(1, raw_tokens_rank) * H * 2))
+                p2p_us = self._call_xgmi_comm(g["multi_arch"], pp_act_bytes, mode="p2p", num_gpus=self.active_gpus)
+                tot_comm += (self.pp_size - 1) * p2p_us
 
-        # Host CPU scheduler/input preparation overhead (per-DP-rank worker!) & Overlap Scheduler
-        num_active_seqs_rank = (dec_bs_local if self.dp_size > 1 else dec_seqs) + (1 if (pf_tok_max_rank if self.dp_size > 1 else pf_tokens) > 0 else 0)
-        host_prep_us = p["host_prep_base_us"] + p["host_prep_per_seq_us"] * num_active_seqs_rank
-        if is_mixed or pf_tokens > 0:
-            host_prep_us += 180.0
-        host_sync_us = p["host_sync_us"] + (dp_sync_us * 0.5 if self.dp_size > 1 else 0.0)
+            # DP-Attention cross-rank metadata synchronization (all-gather batch phase/token counts)
+            dp_sync_mode = str(p.get("dp_attn_sync_mode", "mode_align") or "mode_align").lower()
+            dp_sync_us = 0.0
+            if self.dp_size > 1 and dp_sync_mode != "independent":
+                base_sync = 18.0 if dp_sync_mode == "mode_align" else 12.0
+                if self.is_multi_node:
+                    base_sync += 4.5 * math.ceil(math.log2(float(self.num_nodes)))
+                dp_sync_us = base_sync
+            gpu_us = tot_proj + tot_attn + tot_ffn + tot_glue + tot_comm + dispatch_us + mtp_draft_us + dp_sync_us
 
-        if p.get("overlap_scheduler", True):
-            step_us = max(gpu_us, host_prep_us) + host_sync_us
-            host_bound = (host_prep_us > gpu_us)
-        else:
-            step_us = gpu_us + host_prep_us + host_sync_us
-            host_bound = True
+            # Host CPU scheduler/input preparation overhead (per-DP-rank worker!) & Overlap Scheduler
+            num_active_seqs_rank = (dec_bs_local if self.dp_size > 1 else dec_seqs) + (1 if (pf_tok_max_rank if self.dp_size > 1 else pf_tokens) > 0 else 0)
+            host_prep_us = p["host_prep_base_us"] + p["host_prep_per_seq_us"] * num_active_seqs_rank
+            if is_mixed or pf_tokens > 0:
+                host_prep_us += 180.0
+            host_sync_us = p["host_sync_us"] + (dp_sync_us * 0.5 if self.dp_size > 1 else 0.0)
 
-        res = {
-            "step_ms": step_us / 1000.0,
-            "gpu_ms": gpu_us / 1000.0,
-            "host_prep_ms": host_prep_us / 1000.0,
-            "dispatch_ms": dispatch_us / 1000.0,
-            "comm_ms": tot_comm / 1000.0,
-            "graph_mode": graph_mode,
-            "host_bound": host_bound,
-            "use_mtp": use_mtp,
-            "spec_disabled_by_bs": spec_disabled_by_bs,
-            "active_exp_local": m_layer["active_exp_local"],
-            "moe_straggler_skew": round(float(m_layer.get("moe_straggler_skew", 1.0)), 4),
-            "tbo_active": bool(m_layer.get("tbo_active", False)),
-            "dp_sync_ms": dp_sync_us / 1000.0,
-        }
-        self.step_memo[memo_key] = res
+            if p.get("overlap_scheduler", True):
+                step_us = max(gpu_us, host_prep_us) + host_sync_us
+                host_bound = (host_prep_us > gpu_us)
+            else:
+                step_us = gpu_us + host_prep_us + host_sync_us
+                host_bound = True
+
+            res = {
+                "step_ms": step_us / 1000.0,
+                "gpu_ms": gpu_us / 1000.0,
+                "host_prep_ms": host_prep_us / 1000.0,
+                "dispatch_ms": dispatch_us / 1000.0,
+                "comm_ms": tot_comm / 1000.0,
+                "graph_mode": graph_mode,
+                "host_bound": host_bound,
+                "use_mtp": use_mtp,
+                "spec_disabled_by_bs": spec_disabled_by_bs,
+                "active_exp_local": m_layer["active_exp_local"],
+                "moe_straggler_skew": round(float(m_layer.get("moe_straggler_skew", 1.0)), 4),
+                "tbo_active": bool(m_layer.get("tbo_active", False)),
+                "dp_sync_ms": dp_sync_us / 1000.0,
+            }
+        except BaseException as exc:
+            with self._memo_lock:
+                holder["err"] = exc
+                self._memo_inflight.pop(memo_key, None)
+                ev.set()
+            raise
+
+        with self._memo_lock:
+            self.step_memo[memo_key] = res
+            holder["val"] = res
+            self._memo_inflight.pop(memo_key, None)
+            ev.set()
         return res

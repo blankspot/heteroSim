@@ -133,7 +133,7 @@ async function checkHasHeterosimCpu(): Promise<boolean> {
 async function ensureHeterosimCpu(): Promise<void> {
   if (await checkHasHeterosimCpu()) return;
   if (!buildingHeterosimCpu) {
-    const jobs = Math.max(1, Math.min(8, os.cpus().length || 2));
+    const jobs = Math.max(1, Math.min(32, os.cpus().length || 2));
     buildingHeterosimCpu = execFileAsync('make', [`-j${jobs}`, 'heterosim_cpu'], {
       cwd: REPO_ROOT,
       timeout: 180_000,
@@ -405,6 +405,14 @@ function startBackgroundJob<T>(
   }) => Promise<T>
 ): InternalJob {
   pruneJobs();
+  // Prevent overlapping heavy jobs of the same kind from competing for CPU/RAM
+  for (const existing of jobStore.values()) {
+    if (existing.kind === kind && (existing.status === 'running' || existing.status === 'queued')) {
+      existing.status = 'cancelled';
+      existing.finishedAt = Date.now();
+      existing.abortCtrl.abort();
+    }
+  }
   const job: InternalJob = {
     id: randomUUID(),
     kind,
@@ -511,11 +519,12 @@ async function buildCatalog(): Promise<CatalogResponse> {
     manifestExists = false;
   }
 
-  // Introspect BUILTIN_MODELS and GPU_REGISTRY directly from Python source
+  // Introspect BUILTIN_MODELS, GPU_REGISTRY, and dynamic host resource plan directly from Python
   const introspectCode = `
 import json
 from modules.framework_graph.src.adapter import BUILTIN_MODELS, GPU_HBM_GB
 from modules.kernel_isa.src.gpu_registry import GPU_REGISTRY
+from modules.kernel_isa.src.resource_planner import plan_simulation_resources
 models = []
 for k, v in BUILTIN_MODELS.items():
     models.append({
@@ -536,19 +545,23 @@ for k, v in GPU_REGISTRY.items():
         "hbm_gb": float(GPU_HBM_GB.get(k, 192.0)),
         "cus": int(v.get("cus", 0)),
     })
-print(json.dumps({"models": models, "gpus": gpus}))
+host_resources = plan_simulation_resources().to_dict()
+print(json.dumps({"models": models, "gpus": gpus, "host_resources": host_resources}))
 `;
 
   let models: CatalogResponse['models'] = [];
   let gpus: CatalogResponse['gpus'] = [];
+  let hostResources: CatalogResponse['host_resources'];
   try {
     const { stdout } = await runPython(['-c', introspectCode], 15_000);
     const data = JSON.parse(stdout) as {
       models: CatalogResponse['models'];
       gpus: CatalogResponse['gpus'];
+      host_resources?: CatalogResponse['host_resources'];
     };
     models = data.models;
     gpus = data.gpus;
+    hostResources = data.host_resources;
   } catch (err) {
     console.warn('Python catalog introspection failed:', err);
   }
@@ -559,6 +572,7 @@ print(json.dumps({"models": models, "gpus": gpus}))
   cachedCatalog = {
     version,
     has_heterosim_cpu: hasHeterosimCpu,
+    host_resources: hostResources,
     profiles,
     models,
     gpus,
@@ -819,6 +833,14 @@ async function createServer() {
           '--out-dir',
           tmpDir,
         ];
+        const threadsOpt = sanitizeInt(body.threads, 0, 16, 0);
+        const workersOpt = sanitizeInt(body.workers, 0, 32, 0);
+        if (threadsOpt > 0) {
+          args.push('--threads', String(threadsOpt));
+        }
+        if (workersOpt > 0) {
+          args.push('--workers', String(workersOpt));
+        }
         if (usesCycleKernel) {
           args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
         }
@@ -989,9 +1011,14 @@ async function createServer() {
     });
   }
 
-  app.listen(PORT, HOST, () => {
+  const httpServer = app.listen(PORT, HOST, () => {
     console.log(`HeteroSim-GPU Workbench listening on http://${HOST}:${PORT}`);
   });
+  // Align keep-alive timeout above Cloud Run / nginx upstream defaults to prevent
+  // mid-request socket resets (502 / "Failed to fetch") on reused connections.
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 0;
 }
 
 createServer().catch((err) => {

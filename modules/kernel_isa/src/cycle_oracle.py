@@ -31,6 +31,7 @@ from .gpu_registry import (
     default_co_dir,
     resolve_co_path,
 )
+from .resource_planner import plan_simulation_resources
 
 
 def _ensure_executable(path: str) -> bool:
@@ -85,7 +86,9 @@ class KernelSimCache:
         repo_root: str = "",
         bin_path: str = "",
         backend: str = "cpu",
-        threads: int = 4,
+        threads: int = 0,
+        workers: int = 0,
+        mem_budget_gb: float = 0.0,
         tmp_dir: str | None = None,
         fidelity: str = "fast",
         cache_json: str = "",
@@ -100,8 +103,16 @@ class KernelSimCache:
         self.bin_path = bin_path or _default_microarch_bin(self.repo_root, backend=backend)
         self.extractor = os.path.join(MODULE_DIR, "src", "isa_extractor.py")
         self.co_dir = default_co_dir()
-        self.threads = int(threads)
         self.fidelity = fidelity  # microarch mode: "fast" | "cycle"
+        self.resource_plan = plan_simulation_resources(
+            threads_override=int(threads or 0),
+            workers_override=int(workers or 0),
+            mem_budget_gb_override=float(mem_budget_gb or 0.0),
+            fidelity=self.fidelity,
+        )
+        self.threads = int(self.resource_plan.threads_per_sim)
+        self.comm_threads = int(self.resource_plan.comm_threads_per_sim)
+        self.max_concurrent_sims = int(self.resource_plan.worker_concurrency)
         self.cache_json = cache_json
         self.cal_file = cal_file
         self.no_cal = bool(no_cal)
@@ -117,6 +128,9 @@ class KernelSimCache:
         self._cal_sig = self._compute_cal_sig()
         self._zero_loop_cos = set()
         self._lock = threading.Lock()
+        self._sim_sem = threading.Semaphore(self.max_concurrent_sims)
+        self._small_pair_sem = threading.Semaphore(max(2, self.max_concurrent_sims))
+        self._inflight = {}
         self._progress_enabled = (os.environ.get("HETEROSIM_PROGRESS") == "1")
         self.cache = {}
         self.sim_calls = 0
@@ -146,17 +160,64 @@ class KernelSimCache:
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
             self._owns_tmp_dir = False
 
-    def save_cache(self):
+    def _save_cache_locked(self):
         if not self.cache_json:
             return
         parent = os.path.dirname(os.path.abspath(self.cache_json))
         if parent:
             os.makedirs(parent, exist_ok=True)
         out = {json.dumps(list(k)): v for k, v in self.cache.items()}
-        tmp_p = f"{self.cache_json}.tmp.{os.getpid()}"
+        tmp_p = f"{self.cache_json}.tmp.{os.getpid()}.{threading.get_ident()}"
         with open(tmp_p, "w", encoding="utf-8") as cf:
             json.dump(out, cf)
         os.replace(tmp_p, self.cache_json)
+
+    def save_cache(self):
+        if not self.cache_json:
+            return
+        with self._lock:
+            self._save_cache_locked()
+
+    def _singleflight_eval(self, key, compute_fn):
+        """Deduplicate concurrent requests for the same uncached key without holding `_lock` during execution."""
+        with self._lock:
+            if key in self.cache:
+                self.cache_hits += 1
+                return self.cache[key]
+            inflight = self._inflight.get(key)
+            if inflight is None:
+                ev = threading.Event()
+                holder = {"val": None, "err": None}
+                self._inflight[key] = (ev, holder)
+                is_owner = True
+            else:
+                ev, holder = inflight
+                is_owner = False
+
+        if not is_owner:
+            ev.wait()
+            if holder["err"] is not None:
+                raise holder["err"]
+            with self._lock:
+                self.cache_hits += 1
+            return holder["val"]
+
+        try:
+            val = compute_fn()
+        except BaseException as exc:
+            with self._lock:
+                holder["err"] = exc
+                self._inflight.pop(key, None)
+                ev.set()
+            raise
+
+        with self._lock:
+            self.cache[key] = val
+            holder["val"] = val
+            self._inflight.pop(key, None)
+            ev.set()
+            self._save_cache_locked()
+        return val
 
     def _parse_sim_output(self, out: str) -> dict:
         m_cyc = re.search(r"sim cycles (\d+) \(([0-9.]+) us", out)
@@ -208,37 +269,38 @@ class KernelSimCache:
         cache_key=None,
         threads_override: int | None = None,
         progress_label: str = "",
+        use_small_pair_sem: bool = False,
     ) -> dict:
-        if cache_key:
+        def _exec_htr() -> dict:
+            bin_path = self._ensure_bin()
+            eff_threads = max(1, int(threads_override)) if threads_override else self.threads
+            cmd = [
+                bin_path,
+                "--arch", arch,
+                "--backend", self.backend,
+                "--threads", str(eff_threads),
+                "--fidelity", self.fidelity,
+                "--launch-cyc", "0",
+                "--trace", htr_path,
+            ]
+            if self.no_cal:
+                cmd.append("--no-cal")
+            elif self.cal_file:
+                cmd += ["--cal-file", self.cal_file]
+            sem = self._small_pair_sem if use_small_pair_sem else self._sim_sem
+            with sem:
+                p = subprocess.run(cmd, capture_output=True, text=True)
+            if p.returncode != 0:
+                raise RuntimeError(f"Microarch execution failed: {p.stderr}\n{p.stdout}")
+            res = self._parse_sim_output(p.stdout)
             with self._lock:
-                if cache_key in self.cache:
-                    self.cache_hits += 1
-                    return self.cache[cache_key]
-        bin_path = self._ensure_bin()
-        eff_threads = max(1, int(threads_override)) if threads_override else self.threads
-        cmd = [
-            bin_path,
-            "--arch", arch,
-            "--backend", self.backend,
-            "--threads", str(eff_threads),
-            "--fidelity", self.fidelity,
-            "--launch-cyc", "0",
-            "--trace", htr_path,
-        ]
-        if self.no_cal:
-            cmd.append("--no-cal")
-        elif self.cal_file:
-            cmd += ["--cal-file", self.cal_file]
-        p = subprocess.run(cmd, capture_output=True, text=True)
-        if p.returncode != 0:
-            raise RuntimeError(f"Microarch execution failed: {p.stderr}\n{p.stdout}")
-        res = self._parse_sim_output(p.stdout)
-        with self._lock:
-            self.sim_calls += 1
-            if cache_key:
-                self.cache[cache_key] = res
-            self._emit_progress(progress_label)
-        return res
+                self.sim_calls += 1
+                self._emit_progress(progress_label)
+            return res
+
+        if cache_key is not None:
+            return self._singleflight_eval(cache_key, _exec_htr)
+        return _exec_htr()
 
     def _run_co_exact(
         self,
@@ -250,70 +312,73 @@ class KernelSimCache:
         sharing_mode="private",
         grid_dim=None,
         threads_override: int | None = None,
+        use_small_pair_sem: bool = False,
     ):
         gdim_key = _normalize_gdim_key(sharing_mode, grid_dim)
         key = ("co_exact_v3", arch, co_name, sim_ctas, waves, sim_loops, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
-        with self._lock:
-            if key in self.cache:
-                self.cache_hits += 1
-                return self.cache[key]
-        co_path = resolve_co_path(co_name, co_dir=self.co_dir, repo_root=self.repo_root)
-        tag = hashlib.md5(str(key).encode()).hexdigest()[:10]
-        htr_path = os.path.join(self.tmp_dir, f"co_{tag}_{threading.get_ident()}.htr")
-        from .isa_extractor import emit_htr, parse_co_file_cached
-        bn_low = os.path.basename(co_path).lower()
-        is_ar = ("all_reduce" in bn_low or "allreduce" in bn_low)
-        cal_for_ext = self.cal_file if (self.cal_file and not self.no_cal) else ""
-        with self._lock:
-            meta, ops, summary = parse_co_file_cached(
-                co_path,
-                loop_iters=int(sim_loops),
-                is_allreduce=is_ar,
-                cfg_mode=True,
-                branch_prob=-1.0,
-                primary_loop_only=(not self.all_loops),
-                cal_file=cal_for_ext,
+
+        def _compute():
+            co_path = resolve_co_path(co_name, co_dir=self.co_dir, repo_root=self.repo_root)
+            tag = hashlib.md5(str(key).encode()).hexdigest()[:10]
+            htr_path = os.path.join(self.tmp_dir, f"co_{tag}_{threading.get_ident()}.htr")
+            from .isa_extractor import emit_htr, parse_co_file_cached
+            bn_low = os.path.basename(co_path).lower()
+            is_ar = ("all_reduce" in bn_low or "allreduce" in bn_low)
+            cal_for_ext = self.cal_file if (self.cal_file and not self.no_cal) else ""
+            with self._lock:
+                meta, ops, summary = parse_co_file_cached(
+                    co_path,
+                    loop_iters=int(sim_loops),
+                    is_allreduce=is_ar,
+                    cfg_mode=True,
+                    branch_prob=-1.0,
+                    primary_loop_only=(not self.all_loops),
+                    cal_file=cal_for_ext,
+                )
+            gdim_tuple = (
+                int(grid_dim[0]) if (grid_dim and len(grid_dim) > 0) else 0,
+                max(1, int(grid_dim[1])) if (grid_dim and len(grid_dim) > 1) else 1,
+                max(1, int(grid_dim[2])) if (grid_dim and len(grid_dim) > 2) else 1,
             )
-        gdim_tuple = (
-            int(grid_dim[0]) if (grid_dim and len(grid_dim) > 0) else 0,
-            max(1, int(grid_dim[1])) if (grid_dim and len(grid_dim) > 1) else 1,
-            max(1, int(grid_dim[2])) if (grid_dim and len(grid_dim) > 2) else 1,
-        )
-        emit_htr(
-            htr_path, meta, ops,
-            gpus=1, ctas_per_gpu=int(sim_ctas), waves_per_cta=int(waves),
-            sharing_mode=sharing_mode, grid_dim=gdim_tuple, compact=True,
-        )
-        res = self.run_htr(
-            arch,
-            htr_path,
-            threads_override=threads_override,
-            progress_label=os.path.basename(co_name),
-        )
-        res["cfg_loops"] = int(summary.get("CFG_LOOPS", 0))
-        res["mfma_static"] = int(summary.get("MFMA", 0))
-        try:
-            os.remove(htr_path)
-        except OSError:
-            pass
-        with self._lock:
-            self.cache[key] = res
-            self.save_cache()
-        return res
+            emit_htr(
+                htr_path, meta, ops,
+                gpus=1, ctas_per_gpu=int(sim_ctas), waves_per_cta=int(waves),
+                sharing_mode=sharing_mode, grid_dim=gdim_tuple, compact=True,
+            )
+            try:
+                res = self.run_htr(
+                    arch,
+                    htr_path,
+                    threads_override=threads_override,
+                    progress_label=os.path.basename(co_name),
+                    use_small_pair_sem=use_small_pair_sem,
+                )
+            finally:
+                try:
+                    os.remove(htr_path)
+                except OSError:
+                    pass
+            res["cfg_loops"] = int(summary.get("CFG_LOOPS", 0))
+            res["mfma_static"] = int(summary.get("MFMA", 0))
+            return res
+
+        return self._singleflight_eval(key, _compute)
 
     def _infer_unrolled_iters(self, co_name, mfma_static):
         bn = os.path.basename(co_name)
         if bn in self.unrolled_iters_override:
             val = max(1.0, float(self.unrolled_iters_override[bn]))
-            self.unrolled_provenance[bn] = (val, "manual_override")
-            return val
-        m_k = re.search(r"_k(\d+)", bn.lower())
-        if m_k:
-            val = max(1.0, float(int(m_k.group(1))) / 128.0)
-            self.unrolled_provenance[bn] = (val, f"filename:_k{m_k.group(1)}/128")
-            return val
-        val = max(1.0, float(mfma_static) / 32.0)
-        self.unrolled_provenance[bn] = (val, f"heuristic:mfma_static({mfma_static})/32")
+            prov = (val, "manual_override")
+        else:
+            m_k = re.search(r"_k(\d+)", bn.lower())
+            if m_k:
+                val = max(1.0, float(int(m_k.group(1))) / 128.0)
+                prov = (val, f"filename:_k{m_k.group(1)}/128")
+            else:
+                val = max(1.0, float(mfma_static) / 32.0)
+                prov = (val, f"heuristic:mfma_static({mfma_static})/32")
+        with self._lock:
+            self.unrolled_provenance[bn] = prov
         return val
 
     def _resolve_effective_loop_iters(self, co_name, waves, loop_iters, op_meta=None):
@@ -386,9 +451,23 @@ class KernelSimCache:
             return max(0.25, k_dim / k_per_iter)
         return max(0.25, float(loop_iters) * (tile_bk / k_per_iter))
 
+    def _co_has_primary_loop(self, co_name: str) -> bool:
+        try:
+            co_path = resolve_co_path(co_name, co_dir=self.co_dir, repo_root=self.repo_root)
+            if not os.path.exists(co_path):
+                return False
+            from .isa_extractor import inspect_co_primary_loop
+            with self._lock:
+                geom = inspect_co_primary_loop(co_path)
+            return int(geom.get("cfg_loops", 0)) > 0
+        except Exception:
+            return False
+
     def _run_co_wave(self, arch, co_name, sim_ctas, waves, loop_iters, sharing_mode="private", grid_dim=None):
         eff_iters = max(0.25, float(loop_iters))
-        if co_name in self._zero_loop_cos:
+        with self._lock:
+            is_zero_loop = (co_name in self._zero_loop_cos)
+        if is_zero_loop:
             r0 = self._run_co_exact(arch, co_name, sim_ctas, waves, 1, sharing_mode=sharing_mode, grid_dim=grid_dim)
             baked = self._infer_unrolled_iters(co_name, r0.get("mfma_static", 64))
             scale = eff_iters / baked
@@ -401,7 +480,8 @@ class KernelSimCache:
                 sharing_mode=sharing_mode, grid_dim=grid_dim,
             )
             if r.get("cfg_loops", 1) == 0:
-                self._zero_loop_cos.add(co_name)
+                with self._lock:
+                    self._zero_loop_cos.add(co_name)
                 baked = self._infer_unrolled_iters(co_name, r.get("mfma_static", 64))
                 scale = eff_iters / baked
                 return r["us"] * scale, r["freq_ghz"], int(r.get("cycles", 0) * scale)
@@ -410,21 +490,43 @@ class KernelSimCache:
         gdim_key = _normalize_gdim_key(sharing_mode, grid_dim)
         k1 = ("co_exact_v3", arch, co_name, sim_ctas, waves, l1, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
         k2 = ("co_exact_v3", arch, co_name, sim_ctas, waves, l2, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
-        if self.backend == "cpu" and self.threads >= 2 and (k1 not in self.cache) and (k2 not in self.cache):
-            half_th = max(1, self.threads // 2)
+        with self._lock:
+            both_uncached = (k1 not in self.cache) and (k2 not in self.cache)
+
+        is_small_grid = int(sim_ctas) <= 64
+        can_parallel_small = (
+            self.backend == "cpu"
+            and is_small_grid
+            and both_uncached
+            and self.resource_plan.parallel_small_l1_l2
+        )
+        can_parallel_large = (
+            self.backend == "cpu"
+            and (not is_small_grid)
+            and both_uncached
+            and self.resource_plan.parallel_large_l1_l2
+            and self._co_has_primary_loop(co_name)
+        )
+
+        if can_parallel_small or can_parallel_large:
+            use_small_pair = (is_small_grid and self.max_concurrent_sims <= 1)
+            th_pair = max(1, self.threads // 2) if use_small_pair else None
             with ThreadPoolExecutor(max_workers=2) as pool:
                 f1 = pool.submit(
                     self._run_co_exact, arch, co_name, sim_ctas, waves, l1,
-                    sharing_mode=sharing_mode, grid_dim=grid_dim, threads_override=half_th,
+                    sharing_mode=sharing_mode, grid_dim=grid_dim,
+                    threads_override=th_pair, use_small_pair_sem=use_small_pair,
                 )
                 f2 = pool.submit(
                     self._run_co_exact, arch, co_name, sim_ctas, waves, l2,
-                    sharing_mode=sharing_mode, grid_dim=grid_dim, threads_override=half_th,
+                    sharing_mode=sharing_mode, grid_dim=grid_dim,
+                    threads_override=th_pair, use_small_pair_sem=use_small_pair,
                 )
                 r1 = f1.result()
                 r2 = f2.result()
             if r1.get("cfg_loops", 1) == 0:
-                self._zero_loop_cos.add(co_name)
+                with self._lock:
+                    self._zero_loop_cos.add(co_name)
                 baked = self._infer_unrolled_iters(co_name, r1.get("mfma_static", 64))
                 return r1["us"] * (eff_iters / baked), r1["freq_ghz"], int(r1.get("cycles", 0) * eff_iters / baked)
         else:
@@ -433,7 +535,8 @@ class KernelSimCache:
                 sharing_mode=sharing_mode, grid_dim=grid_dim,
             )
             if r1.get("cfg_loops", 1) == 0:
-                self._zero_loop_cos.add(co_name)
+                with self._lock:
+                    self._zero_loop_cos.add(co_name)
                 baked = self._infer_unrolled_iters(co_name, r1.get("mfma_static", 64))
                 return r1["us"] * (eff_iters / baked), r1["freq_ghz"], int(r1.get("cycles", 0) * eff_iters / baked)
             r2 = self._run_co_exact(
@@ -458,7 +561,8 @@ class KernelSimCache:
             )
             if self.strict_monotonic:
                 raise ValueError(msg)
-            self.non_monotonic_warnings.append(msg)
+            with self._lock:
+                self.non_monotonic_warnings.append(msg)
             print(f"[WARN] {msg}; falling back to conservative linear upper bound T({l1})/{l1} per iter", file=sys.stderr)
             dt_iter = r1["us"] / float(l1)
             t_fixed = 0.0
@@ -524,25 +628,25 @@ class KernelSimCache:
         sim_loops = min(max(1, int(kv_iters)), 4)
         gdim_key = _normalize_gdim_key("mla-stage1", grid_dim)
         key = ("mla_pers", arch, co_name, sim_ctas, waves, sim_loops, reduce_bytes, gdim_key, cus, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
-        if key in self.cache:
-            self.cache_hits += 1
-            pers = self.cache[key]
-        else:
+
+        def _compute_pers():
             co_path = resolve_co_path(co_name, co_dir=self.co_dir, repo_root=self.repo_root)
             tag = hashlib.md5(str(key).encode()).hexdigest()[:10]
-            s1_path = os.path.join(self.tmp_dir, f"mla_s1_{tag}.htr")
-            s2_path = os.path.join(self.tmp_dir, f"mla_s2_{tag}.htr")
+            tid = threading.get_ident()
+            s1_path = os.path.join(self.tmp_dir, f"mla_s1_{tag}_{tid}.htr")
+            s2_path = os.path.join(self.tmp_dir, f"mla_s2_{tag}_{tid}.htr")
             from .isa_extractor import emit_htr, parse_co_file_cached
             cal_for_ext = self.cal_file if (self.cal_file and not self.no_cal) else ""
-            meta, ops, _summary = parse_co_file_cached(
-                co_path,
-                loop_iters=int(sim_loops),
-                is_allreduce=False,
-                cfg_mode=True,
-                branch_prob=-1.0,
-                primary_loop_only=(not self.all_loops),
-                cal_file=cal_for_ext,
-            )
+            with self._lock:
+                meta, ops, _summary = parse_co_file_cached(
+                    co_path,
+                    loop_iters=int(sim_loops),
+                    is_allreduce=False,
+                    cfg_mode=True,
+                    branch_prob=-1.0,
+                    primary_loop_only=(not self.all_loops),
+                    cal_file=cal_for_ext,
+                )
             gdim_tuple = (
                 int(grid_dim[0]) if (grid_dim and len(grid_dim) > 0) else 0,
                 max(1, int(grid_dim[1])) if (grid_dim and len(grid_dim) > 1) else 1,
@@ -592,7 +696,15 @@ class KernelSimCache:
                 run_cmd_l.append("--no-cal")
             elif self.cal_file:
                 run_cmd_l += ["--cal-file", self.cal_file]
-            proc = subprocess.run(run_cmd_l, capture_output=True, text=True)
+            try:
+                with self._sim_sem:
+                    proc = subprocess.run(run_cmd_l, capture_output=True, text=True)
+            finally:
+                for fp in (s1_path, s2_path):
+                    try:
+                        os.remove(fp)
+                    except OSError:
+                        pass
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"Microarch persistent MLA execution failed (rc={proc.returncode}): {proc.stderr}\n{proc.stdout}"
@@ -602,20 +714,27 @@ class KernelSimCache:
             m_us = re.search(r"sim cycles \d+ \(([0-9.]+) us", k2_part)
             s2_us_base = float(m_us.group(1)) if m_us else 1.0
             iter_scale = float(max(1, tot_lines // (r_ctas * 4))) / float(r_lines_w)
-            pers = {"s2_us": s2_us_base * iter_scale}
-            self.sim_calls += 1
-            self._emit_progress(f"{os.path.basename(co_name)} (MLA S1+S2)")
-            for fp in (s1_path, s2_path):
-                try:
-                    os.remove(fp)
-                except OSError:
-                    pass
-            self.cache[key] = pers
-            self.save_cache()
-        s1_res = self.run_real_co(
-            arch, co_name, mla_ctas, waves, kv_iters,
-            scale_ctas_cap=cus, sharing_mode="mla-stage1", grid_dim=grid_dim, op_meta=op_meta,
-        )
+            with self._lock:
+                self.sim_calls += 1
+                self._emit_progress(f"{os.path.basename(co_name)} (MLA S1+S2)")
+            return {"s2_us": s2_us_base * iter_scale}
+
+        if self.backend == "cpu" and self.max_concurrent_sims >= 2:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_pers = pool.submit(self._singleflight_eval, key, _compute_pers)
+                f_s1 = pool.submit(
+                    self.run_real_co,
+                    arch, co_name, mla_ctas, waves, kv_iters,
+                    scale_ctas_cap=cus, sharing_mode="mla-stage1", grid_dim=grid_dim, op_meta=op_meta,
+                )
+                pers = f_pers.result()
+                s1_res = f_s1.result()
+        else:
+            pers = self._singleflight_eval(key, _compute_pers)
+            s1_res = self.run_real_co(
+                arch, co_name, mla_ctas, waves, kv_iters,
+                scale_ctas_cap=cus, sharing_mode="mla-stage1", grid_dim=grid_dim, op_meta=op_meta,
+            )
         return s1_res["us"] + pers["s2_us"]
 
     def run_glue_stream(self, arch, total_bytes, valu_per_line=4, cus=304, tag="glue"):
@@ -627,11 +746,10 @@ class KernelSimCache:
         iter_scale = float(lines_per_wave) / float(sim_iters)
 
         key = ("glue_v2", arch, ctas, sim_iters, valu_per_line, self.fidelity, self.no_cal, self._cal_sig)
-        if key in self.cache:
-            self.cache_hits += 1
-            base = self.cache[key]
-        else:
-            htr_path = os.path.join(self.tmp_dir, f"glue_{ctas}_{sim_iters}_{valu_per_line}.htr")
+
+        def _compute_glue():
+            tid = threading.get_ident()
+            htr_path = os.path.join(self.tmp_dir, f"glue_{ctas}_{sim_iters}_{valu_per_line}_{tid}.htr")
             with open(htr_path, "w", encoding="utf-8") as f:
                 f.write(f"# Non-AITER Glue Kernel ({tag}): {total_bytes} B\n")
                 for c in range(ctas):
@@ -649,14 +767,15 @@ class KernelSimCache:
                         f.write("ENDLOOP\n")
                         f.write("WAITCNT 0 -1\nEXIT\nENDWAVE\n")
                     f.write("ENDWG\n")
-            base = self.run_htr(arch, htr_path, progress_label=f"glue:{tag}")
-            self.cache[key] = base
-            self.save_cache()
             try:
-                os.remove(htr_path)
-            except OSError:
-                pass
+                return self.run_htr(arch, htr_path, progress_label=f"glue:{tag}")
+            finally:
+                try:
+                    os.remove(htr_path)
+                except OSError:
+                    pass
 
+        base = self._singleflight_eval(key, _compute_glue)
         return base["us"] * iter_scale
 
     def run_xgmi_comm(
@@ -715,130 +834,137 @@ class KernelSimCache:
         peers = n_gpu - 1
         bucket = max(4096, ((msg_bytes + 65535) // 65536) * 65536) if msg_bytes > 65536 else msg_bytes
         key = ("comm", multi_arch, mode, n_gpu, bucket, self.fidelity, self.no_cal, self._cal_sig)
-        if key in self.cache:
-            self.cache_hits += 1
-            return self.cache[key]["us"]
 
-        htr_path = os.path.join(self.tmp_dir, f"comm_{mode}_g{n_gpu}_{bucket}.htr")
-        waves_per_wg = 4
-        lines_per_op = 4
-        bytes_per_op = lines_per_op * LINE_BYTES
+        def _compute_comm():
+            tid = threading.get_ident()
+            htr_path = os.path.join(self.tmp_dir, f"comm_{mode}_g{n_gpu}_{bucket}_{tid}.htr")
+            waves_per_wg = 4
+            lines_per_op = 4
+            bytes_per_op = lines_per_op * LINE_BYTES
 
-        if mode == "allreduce" and bucket <= 512 * 1024:
-            cus_per_gpu = 32 if bucket <= 256 * 1024 else 48
-            total_ops = max(1, (bucket + bytes_per_op - 1) // bytes_per_op)
-            ops_per_wave = max(1, (total_ops + cus_per_gpu * waves_per_wg - 1) // (cus_per_gpu * waves_per_wg))
-            with open(htr_path, "w", encoding="utf-8") as f:
-                f.write(f"# Custom OneShot P2P AllReduce ({n_gpu} GPUs, {bucket} B)\n")
-                for src in range(n_gpu):
-                    lbase = (src << GPU_SHIFT) + 0x10000000
-                    for u in range(cus_per_gpu):
-                        f.write(f"WG gpu={src} xcd={u % 8} vgprs=48 lds=0\n")
-                        for w in range(waves_per_wg):
-                            f.write("WAVE\n")
-                            w_off = (u * waves_per_wg + w) * ops_per_wave * bytes_per_op
-                            if w == 0 and u < peers:
-                                peer = (src + 1 + u) % n_gpu
-                                f.write(f"ATOMIC 0x{(peer << GPU_SHIFT) + 0x10000 + src * 128:x} 1 sc1\n")
-                                f.write("WAITCNT 0 -1\n")
-                            f.write(f"LOOP {ops_per_wave} {bytes_per_op}\n")
-                            f.write(f"LD 0x{lbase + w_off:x} {lines_per_op} sc0\n")
-                            for p in range(1, n_gpu):
-                                peer = (src + p) % n_gpu
-                                f.write(f"LD 0x{(peer << GPU_SHIFT) + 0x10000000 + w_off:x} {lines_per_op} sc0\n")
-                            f.write("WAITCNT 4 -1\nALU\nALU\n")
-                            f.write(f"ST 0x{lbase + 0x08000000 + w_off:x} {lines_per_op}\n")
-                            f.write("ENDLOOP\nWAITCNT 0 -1\nEXIT\nENDWAVE\n")
-                        f.write("ENDWG\n")
-        elif mode == "xgpu_barrier":
-            wgs_per_gpu = 32
-            with open(htr_path, "w", encoding="utf-8") as f:
-                f.write(f"# {n_gpu}-GPU xGMI3 grid_sync + XGpuSync Epoch Barrier (barrier.cuh)\n")
-                for src in range(n_gpu):
-                    lbar = (src << GPU_SHIFT) + 0x00020000
-                    for u in range(wgs_per_gpu):
-                        f.write(f"WG gpu={src} xcd={u % 8} vgprs=48 lds=0\n")
-                        for w in range(waves_per_wg):
-                            f.write("WAVE\n")
-                            if w == 0:
-                                f.write(f"ATOMIC 0x{lbar:x} 1 sc1\nWAITCNT 0 -1\n")
-                                f.write(f"LD 0x{lbar:x} 1 sc1\nWAITCNT 0 -1\n")
-                                if u == 0:
-                                    for p in range(1, n_gpu):
-                                        peer = (src + p) % n_gpu
-                                        f.write(f"ST 0x{(peer << GPU_SHIFT) + 0x00030000 + src * 128:x} 1 sc1\n")
-                                    f.write("WAITCNT 0 -1\n")
-                                peer = (src + 1 + (u % peers)) % n_gpu
-                                f.write(f"LD 0x{(peer << GPU_SHIFT) + 0x00030000 + peer * 128:x} 1 sc1\nWAITCNT 0 -1\n")
-                            f.write("EXIT\nENDWAVE\n")
-                        f.write("ENDWG\n")
-        elif mode in ("petit_direct_push", "petit_combine_sync"):
-            per_peer_bytes = max(bytes_per_op, bucket // peers)
-            cus_per_peer = 4 if per_peer_bytes <= 1024 * 1024 else 8
-            ops_peer = max(1, (per_peer_bytes + bytes_per_op - 1) // bytes_per_op)
-            ops_per_wave = max(1, (ops_peer + cus_per_peer * waves_per_wg - 1) // (cus_per_peer * waves_per_wg))
-            with open(htr_path, "w", encoding="utf-8") as f:
-                f.write(f"# {n_gpu}-GPU xGMI3 {mode} ({bucket} B, {per_peer_bytes} B/peer)\n")
-                for src in range(n_gpu):
-                    lbar = (src << GPU_SHIFT) + 0x00020000
-                    for dst in range(n_gpu):
-                        if dst == src:
-                            continue
-                        rbase = (dst << GPU_SHIFT) + (src << 26)
-                        rticket = (dst << GPU_SHIFT) + 0x00040000 + src * 128
-                        for u in range(cus_per_peer):
-                            f.write(f"WG gpu={src} xcd={(dst + u) % 8} vgprs=48 lds=0\n")
+            if mode == "allreduce" and bucket <= 512 * 1024:
+                cus_per_gpu = 32 if bucket <= 256 * 1024 else 48
+                total_ops = max(1, (bucket + bytes_per_op - 1) // bytes_per_op)
+                ops_per_wave = max(1, (total_ops + cus_per_gpu * waves_per_wg - 1) // (cus_per_gpu * waves_per_wg))
+                with open(htr_path, "w", encoding="utf-8") as f:
+                    f.write(f"# Custom OneShot P2P AllReduce ({n_gpu} GPUs, {bucket} B)\n")
+                    for src in range(n_gpu):
+                        lbase = (src << GPU_SHIFT) + 0x10000000
+                        for u in range(cus_per_gpu):
+                            f.write(f"WG gpu={src} xcd={u % 8} vgprs=48 lds=0\n")
                             for w in range(waves_per_wg):
                                 f.write("WAVE\n")
                                 w_off = (u * waves_per_wg + w) * ops_per_wave * bytes_per_op
+                                if w == 0 and u < peers:
+                                    peer = (src + 1 + u) % n_gpu
+                                    f.write(f"ATOMIC 0x{(peer << GPU_SHIFT) + 0x10000 + src * 128:x} 1 sc1\n")
+                                    f.write("WAITCNT 0 -1\n")
                                 f.write(f"LOOP {ops_per_wave} {bytes_per_op}\n")
-                                f.write(f"ST 0x{rbase + w_off:x} {lines_per_op} sc1\nWAITCNT 4 -1\n")
-                                f.write("ENDLOOP\nWAITCNT 0 -1\n")
+                                f.write(f"LD 0x{lbase + w_off:x} {lines_per_op} sc0\n")
+                                for p in range(1, n_gpu):
+                                    peer = (src + p) % n_gpu
+                                    f.write(f"LD 0x{(peer << GPU_SHIFT) + 0x10000000 + w_off:x} {lines_per_op} sc0\n")
+                                f.write("WAITCNT 4 -1\nALU\nALU\n")
+                                f.write(f"ST 0x{lbase + 0x08000000 + w_off:x} {lines_per_op}\n")
+                                f.write("ENDLOOP\nWAITCNT 0 -1\nEXIT\nENDWAVE\n")
+                            f.write("ENDWG\n")
+            elif mode == "xgpu_barrier":
+                wgs_per_gpu = 32
+                with open(htr_path, "w", encoding="utf-8") as f:
+                    f.write(f"# {n_gpu}-GPU xGMI3 grid_sync + XGpuSync Epoch Barrier (barrier.cuh)\n")
+                    for src in range(n_gpu):
+                        lbar = (src << GPU_SHIFT) + 0x00020000
+                        for u in range(wgs_per_gpu):
+                            f.write(f"WG gpu={src} xcd={u % 8} vgprs=48 lds=0\n")
+                            for w in range(waves_per_wg):
+                                f.write("WAVE\n")
                                 if w == 0:
-                                    if mode == "petit_direct_push":
-                                        f.write(f"ATOMIC 0x{rticket:x} 1 sc1\nWAITCNT 0 -1\n")
-                                        f.write(f"LD 0x{(src << GPU_SHIFT) + 0x00040000 + dst * 128:x} 1 sc1\nWAITCNT 0 -1\n")
-                                    else:
+                                    f.write(f"ATOMIC 0x{lbar:x} 1 sc1\nWAITCNT 0 -1\n")
+                                    f.write(f"LD 0x{lbar:x} 1 sc1\nWAITCNT 0 -1\n")
+                                    if u == 0:
+                                        for p in range(1, n_gpu):
+                                            peer = (src + p) % n_gpu
+                                            f.write(f"ST 0x{(peer << GPU_SHIFT) + 0x00030000 + src * 128:x} 1 sc1\n")
+                                        f.write("WAITCNT 0 -1\n")
+                                    peer = (src + 1 + (u % peers)) % n_gpu
+                                    f.write(f"LD 0x{(peer << GPU_SHIFT) + 0x00030000 + peer * 128:x} 1 sc1\nWAITCNT 0 -1\n")
+                                f.write("EXIT\nENDWAVE\n")
+                            f.write("ENDWG\n")
+            elif mode in ("petit_direct_push", "petit_combine_sync"):
+                per_peer_bytes = max(bytes_per_op, bucket // peers)
+                cus_per_peer = 4 if per_peer_bytes <= 1024 * 1024 else 8
+                ops_peer = max(1, (per_peer_bytes + bytes_per_op - 1) // bytes_per_op)
+                ops_per_wave = max(1, (ops_peer + cus_per_peer * waves_per_wg - 1) // (cus_per_peer * waves_per_wg))
+                with open(htr_path, "w", encoding="utf-8") as f:
+                    f.write(f"# {n_gpu}-GPU xGMI3 {mode} ({bucket} B, {per_peer_bytes} B/peer)\n")
+                    for src in range(n_gpu):
+                        lbar = (src << GPU_SHIFT) + 0x00020000
+                        for dst in range(n_gpu):
+                            if dst == src:
+                                continue
+                            rbase = (dst << GPU_SHIFT) + (src << 26)
+                            rticket = (dst << GPU_SHIFT) + 0x00040000 + src * 128
+                            for u in range(cus_per_peer):
+                                f.write(f"WG gpu={src} xcd={(dst + u) % 8} vgprs=48 lds=0\n")
+                                for w in range(waves_per_wg):
+                                    f.write("WAVE\n")
+                                    w_off = (u * waves_per_wg + w) * ops_per_wave * bytes_per_op
+                                    f.write(f"LOOP {ops_per_wave} {bytes_per_op}\n")
+                                    f.write(f"ST 0x{rbase + w_off:x} {lines_per_op} sc1\nWAITCNT 4 -1\n")
+                                    f.write("ENDLOOP\nWAITCNT 0 -1\n")
+                                    if w == 0:
+                                        if mode == "petit_direct_push":
+                                            f.write(f"ATOMIC 0x{rticket:x} 1 sc1\nWAITCNT 0 -1\n")
+                                            f.write(f"LD 0x{(src << GPU_SHIFT) + 0x00040000 + dst * 128:x} 1 sc1\nWAITCNT 0 -1\n")
+                                        else:
+                                            f.write(f"ATOMIC 0x{lbar:x} 1 sc1\nWAITCNT 0 -1\n")
+                                            f.write(f"ST 0x{(dst << GPU_SHIFT) + 0x00030000 + src * 128:x} 1 sc1\nWAITCNT 0 -1\n")
+                                            f.write(f"LD 0x{(dst << GPU_SHIFT) + 0x00030000 + dst * 128:x} 1 sc1\nWAITCNT 0 -1\n")
+                                    f.write("EXIT\nENDWAVE\n")
+                                f.write("ENDWG\n")
+            else:
+                if mode == "allreduce":
+                    per_peer_bytes = max(bytes_per_op, (bucket * 2) // n_gpu)
+                else:
+                    # msg_bytes is already the (N-1)/N remote all-to-all volume distributed across (N-1) peers
+                    per_peer_bytes = max(bytes_per_op, bucket // peers)
+                cus_per_peer = 4 if per_peer_bytes <= 1024 * 1024 else 8
+                ops_peer = max(1, (per_peer_bytes + bytes_per_op - 1) // bytes_per_op)
+                ops_per_wave = max(1, (ops_peer + cus_per_peer * waves_per_wg - 1) // (cus_per_peer * waves_per_wg))
+                with open(htr_path, "w", encoding="utf-8") as f:
+                    f.write(f"# {n_gpu}-GPU xGMI3 {mode} ({bucket} B, {per_peer_bytes} B/peer)\n")
+                    for src in range(n_gpu):
+                        lbar = (src << GPU_SHIFT) + 0x00020000
+                        for dst in range(n_gpu):
+                            if dst == src:
+                                continue
+                            rbase = (dst << GPU_SHIFT) + (src << 26)
+                            for u in range(cus_per_peer):
+                                f.write(f"WG gpu={src} xcd={(dst + u) % 8} vgprs=48 lds=0\n")
+                                for w in range(waves_per_wg):
+                                    f.write("WAVE\n")
+                                    w_off = (u * waves_per_wg + w) * ops_per_wave * bytes_per_op
+                                    f.write(f"LOOP {ops_per_wave} {bytes_per_op}\n")
+                                    f.write(f"ST 0x{rbase + w_off:x} {lines_per_op} sc0\nWAITCNT 4 -1\n")
+                                    f.write("ENDLOOP\nWAITCNT 0 -1\n")
+                                    if w == 0 and u == 0:
                                         f.write(f"ATOMIC 0x{lbar:x} 1 sc1\nWAITCNT 0 -1\n")
                                         f.write(f"ST 0x{(dst << GPU_SHIFT) + 0x00030000 + src * 128:x} 1 sc1\nWAITCNT 0 -1\n")
-                                        f.write(f"LD 0x{(dst << GPU_SHIFT) + 0x00030000 + dst * 128:x} 1 sc1\nWAITCNT 0 -1\n")
-                                f.write("EXIT\nENDWAVE\n")
-                            f.write("ENDWG\n")
-        else:
-            if mode == "allreduce":
-                per_peer_bytes = max(bytes_per_op, (bucket * 2) // n_gpu)
-            else:
-                # msg_bytes is already the (N-1)/N remote all-to-all volume distributed across (N-1) peers
-                per_peer_bytes = max(bytes_per_op, bucket // peers)
-            cus_per_peer = 4 if per_peer_bytes <= 1024 * 1024 else 8
-            ops_peer = max(1, (per_peer_bytes + bytes_per_op - 1) // bytes_per_op)
-            ops_per_wave = max(1, (ops_peer + cus_per_peer * waves_per_wg - 1) // (cus_per_peer * waves_per_wg))
-            with open(htr_path, "w", encoding="utf-8") as f:
-                f.write(f"# {n_gpu}-GPU xGMI3 {mode} ({bucket} B, {per_peer_bytes} B/peer)\n")
-                for src in range(n_gpu):
-                    lbar = (src << GPU_SHIFT) + 0x00020000
-                    for dst in range(n_gpu):
-                        if dst == src:
-                            continue
-                        rbase = (dst << GPU_SHIFT) + (src << 26)
-                        for u in range(cus_per_peer):
-                            f.write(f"WG gpu={src} xcd={(dst + u) % 8} vgprs=48 lds=0\n")
-                            for w in range(waves_per_wg):
-                                f.write("WAVE\n")
-                                w_off = (u * waves_per_wg + w) * ops_per_wave * bytes_per_op
-                                f.write(f"LOOP {ops_per_wave} {bytes_per_op}\n")
-                                f.write(f"ST 0x{rbase + w_off:x} {lines_per_op} sc0\nWAITCNT 4 -1\n")
-                                f.write("ENDLOOP\nWAITCNT 0 -1\n")
-                                if w == 0 and u == 0:
-                                    f.write(f"ATOMIC 0x{lbar:x} 1 sc1\nWAITCNT 0 -1\n")
-                                    f.write(f"ST 0x{(dst << GPU_SHIFT) + 0x00030000 + src * 128:x} 1 sc1\nWAITCNT 0 -1\n")
-                                f.write("EXIT\nENDWAVE\n")
-                            f.write("ENDWG\n")
+                                    f.write("EXIT\nENDWAVE\n")
+                                f.write("ENDWG\n")
 
-        res = self.run_htr(multi_arch, htr_path, cache_key=key, progress_label=f"xgmi:{mode}({n_gpu}g)")
-        self.save_cache()
-        try:
-            os.remove(htr_path)
-        except OSError:
-            pass
+            try:
+                return self.run_htr(
+                    multi_arch,
+                    htr_path,
+                    threads_override=self.comm_threads,
+                    progress_label=f"xgmi:{mode}({n_gpu}g)",
+                )
+            finally:
+                try:
+                    os.remove(htr_path)
+                except OSError:
+                    pass
+
+        res = self._singleflight_eval(key, _compute_comm)
         return res["us"]

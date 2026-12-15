@@ -884,6 +884,17 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     hits
                   </span>
                 </div>
+                {report.kernel_summary.resource_plan && (
+                  <div className="py-2 flex items-center justify-between gap-2">
+                    <span className="text-slate-600">Host Auto-Sizing</span>
+                    <span className="font-mono tabular-nums text-slate-900 text-right">
+                      {report.kernel_summary.resource_plan.worker_concurrency}w×
+                      {report.kernel_summary.resource_plan.threads_per_sim}t ·{' '}
+                      {report.kernel_summary.resource_plan.effective_cpus} CPUs /{' '}
+                      {formatFixed(report.kernel_summary.resource_plan.mem_budget_gb, 1)} GB budget
+                    </span>
+                  </div>
+                )}
               </div>
 
               {(topoWarnings.length > 0 || manifestError) && (

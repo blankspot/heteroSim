@@ -146,6 +146,21 @@ type AsyncJobOutcome<T> =
   | { ok: false; cancelled: true }
   | { ok: false; cancelled?: false; error: ApiErrorState };
 
+async function safeParseJson(resp: Response): Promise<Record<string, unknown> | null> {
+  const text = await resp.text();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504 || status === 429;
+}
+
 async function runAsyncJob<T>(opts: {
   endpoint: string;
   body: unknown;
@@ -153,26 +168,61 @@ async function runAsyncJob<T>(opts: {
   onJobStarted: (jobId: string) => void;
   onProgress: (progress: JobProgress) => void;
 }): Promise<AsyncJobOutcome<T>> {
-  const startResp = await fetch(`${opts.endpoint}?async=1`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(opts.body),
-    signal: opts.signal,
-  });
-  const startData = await startResp.json();
-  if (!startResp.ok) {
+  let startData: Record<string, unknown> | null = null;
+  let lastStartErr = 'Failed to start background job';
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (opts.signal.aborted) return { ok: false, cancelled: true };
+    if (attempt > 0) {
+      await sleepAbortable(400 * attempt, opts.signal);
+    }
+    let startResp: Response;
+    try {
+      startResp = await fetch(`${opts.endpoint}?async=1`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts.body),
+        signal: opts.signal,
+      });
+    } catch (err) {
+      if (opts.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return { ok: false, cancelled: true };
+      }
+      lastStartErr = err instanceof Error ? err.message : 'Network error';
+      continue;
+    }
+
+    const parsed = await safeParseJson(startResp);
+    if (startResp.ok && parsed && typeof parsed.job_id === 'string') {
+      startData = parsed;
+      break;
+    }
+    if (isRetryableStatus(startResp.status) || !parsed) {
+      lastStartErr = `Server/proxy returned HTTP ${startResp.status}`;
+      continue;
+    }
     return {
       ok: false,
       error: {
-        message: startData?.error || `HTTP ${startResp.status}`,
-        details: typeof startData?.details === 'string' ? startData.details : undefined,
+        message: typeof parsed.error === 'string' ? parsed.error : `HTTP ${startResp.status}`,
+        details: typeof parsed.details === 'string' ? parsed.details : undefined,
       },
     };
   }
 
-  const jobId = String(startData.job_id);
+  if (!startData || typeof startData.job_id !== 'string') {
+    return {
+      ok: false,
+      error: {
+        message: `Could not reach simulator backend (${lastStartErr}). Try refreshing the preview window and re-running.`,
+      },
+    };
+  }
+
+  const jobId = startData.job_id;
   opts.onJobStarted(jobId);
-  if (startData.progress) {
+  if (startData.progress && typeof startData.progress === 'object') {
     opts.onProgress(startData.progress as JobProgress);
   }
 
@@ -180,7 +230,7 @@ async function runAsyncJob<T>(opts: {
   let consecutiveErrors = 0;
 
   while (!opts.signal.aborted) {
-    const delayMs = pollIdx === 0 ? 180 : pollIdx === 1 ? 350 : 900;
+    const delayMs = pollIdx === 0 ? 200 : pollIdx === 1 ? 400 : 1000;
     pollIdx += 1;
     await sleepAbortable(delayMs, opts.signal);
 
@@ -188,6 +238,7 @@ async function runAsyncJob<T>(opts: {
     try {
       pollResp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
         method: 'GET',
+        credentials: 'same-origin',
         cache: 'no-store',
         signal: opts.signal,
       });
@@ -196,21 +247,21 @@ async function runAsyncJob<T>(opts: {
         return { ok: false, cancelled: true };
       }
       consecutiveErrors += 1;
-      if (consecutiveErrors >= 5) {
+      if (consecutiveErrors >= 8) {
         return {
           ok: false,
           error: {
             message:
-              err instanceof Error
-                ? `Lost connection while polling job status: ${err.message}`
-                : 'Lost connection while polling job status',
+              'Lost connection to simulator backend while polling (preview session or container may have restarted). Refresh the page and re-run — completed .co kernels are cached.',
+            details: err instanceof Error ? err.message : String(err),
           },
         };
       }
       continue;
     }
 
-    if (!pollResp.ok) {
+    const parsed = await safeParseJson(pollResp);
+    if (!pollResp.ok || !parsed) {
       if (pollResp.status === 404) {
         return {
           ok: false,
@@ -221,14 +272,19 @@ async function runAsyncJob<T>(opts: {
         };
       }
       consecutiveErrors += 1;
-      if (consecutiveErrors >= 5) {
-        return { ok: false, error: { message: `Polling failed (HTTP ${pollResp.status})` } };
+      if (consecutiveErrors >= 8) {
+        return {
+          ok: false,
+          error: {
+            message: `Polling failed (HTTP ${pollResp.status}). Refresh the preview window and try again.`,
+          },
+        };
       }
       continue;
     }
 
     consecutiveErrors = 0;
-    const job = (await pollResp.json()) as AsyncJobState<T>;
+    const job = parsed as unknown as AsyncJobState<T>;
     if (job.progress) {
       opts.onProgress(job.progress);
     }
@@ -596,6 +652,13 @@ export function App() {
               ? `${catalog.profiles.length} profiles · ${catalog.kernels.total_co_files} .co kernels`
               : 'Loading workspace...'}
           </div>
+          {catalog?.host_resources && (
+            <div className="font-mono text-[11px] text-slate-500 pt-0.5">
+              {catalog.host_resources.effective_cpus} CPUs ·{' '}
+              {catalog.host_resources.available_mem_gb.toFixed(1)} GB free ·{' '}
+              {catalog.host_resources.worker_concurrency}w×{catalog.host_resources.threads_per_sim}t
+            </div>
+          )}
         </div>
       </aside>
 

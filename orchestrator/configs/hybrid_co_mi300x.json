@@ -9,7 +9,8 @@
   "model": "deepseek-r1-671b",
   "gpu": "mi300x",
   "parallel": "ep8",
-  "threads": 4,
+  "threads": 0,
+  "workers": 0,
   "workload": {
     "workload_mode": "closed-loop",
     "concurrencies": [9, 17, 28],
