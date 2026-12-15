@@ -12,10 +12,12 @@ Connects all 4 independent stack modules through versioned `contracts/` schemas:
 from __future__ import annotations
 
 import os
+import re
 import time
+import warnings
 from typing import Any, Dict
 
-from contracts import E2EPipelineReport, PipelineConfig
+from contracts import E2EPipelineReport, FrameworkBundle, PipelineConfig
 from modules.framework_graph import analyze_framework_bundle, build_framework_bundle
 from modules.kernel_isa import (
     apply_manifest_to_gpu,
@@ -25,6 +27,30 @@ from modules.kernel_isa import (
 )
 from modules.serving import analyze_serving_report, run_serving_simulation
 from modules.serving.analyzer import format_markdown_report as format_serving_md
+
+
+def _resolve_eff_gpus(bundle: FrameworkBundle, fallback_parallel: str) -> int:
+    """Resolve effective GPU count from Stage 1 FrameworkBundle before falling back to parallel string."""
+    for container in (bundle.hbm_budget, bundle.framework_profile):
+        if not isinstance(container, dict):
+            continue
+        for key in ("num_gpus", "world_size", "eff_gpus", "total_gpus"):
+            val = container.get(key)
+            if isinstance(val, (int, float)) and int(val) > 0:
+                return int(val)
+        tp = container.get("tp_size") or container.get("tensor_parallel_size")
+        dp = container.get("dp_size") or container.get("data_parallel_size")
+        if isinstance(tp, (int, float)) and int(tp) > 0:
+            return int(tp) * (int(dp) if isinstance(dp, (int, float)) and int(dp) > 0 else 1)
+
+    p = str(bundle.parallel or fallback_parallel or "").strip().lower()
+    m_tp_dp = re.match(r"^tp(\d+)[+_]?dp(\d+)$", p) or re.match(r"^dp(\d+)[+_]?tp(\d+)$", p)
+    if m_tp_dp:
+        return int(m_tp_dp.group(1)) * int(m_tp_dp.group(2))
+    m_single = re.search(r"(?:tp|ep|dp)(\d+)", p)
+    if m_single:
+        return max(1, int(m_single.group(1)))
+    return 8
 
 
 class HeteroSimOrchestrator:
@@ -61,7 +87,7 @@ class HeteroSimOrchestrator:
             rocprofv3_csv=cfg.rocprofv3_csv,
             manifest_path=cfg.manifest_path,
         )
-        timings["framework_graph"] = round(time.perf_counter() - t0, 4)
+        timings["framework_graph"] = round(time.perf_counter() - t0, 6)
         fw_analysis = analyze_framework_bundle(bundle)
         if cfg.out_dir:
             p_fg = os.path.join(cfg.out_dir, "01_framework_bundle.json")
@@ -72,15 +98,21 @@ class HeteroSimOrchestrator:
         # Stage 2: Layer 2 (kernel_isa) + Layer 1 (microarch) Oracle Wiring
         # ------------------------------------------------------------------
         t1 = time.perf_counter()
-        is_tp = str(cfg.parallel).lower().startswith("tp")
-        eff_gpus = int(cfg.parallel[2:]) if (is_tp and str(cfg.parallel)[2:].isdigit()) else 8
-        gpu_cfg = get_gpu_config(cfg.gpu, eff_gpus=eff_gpus)
+        eff_gpu = bundle.gpu or cfg.gpu
+        eff_gpus = _resolve_eff_gpus(bundle, cfg.parallel)
+        gpu_cfg = get_gpu_config(eff_gpu, eff_gpus=eff_gpus)
         mpath = cfg.manifest_path or default_manifest_path()
+        manifest_error = ""
         if mpath and mpath != "none" and os.path.exists(mpath):
             try:
                 apply_manifest_to_gpu(gpu_cfg, mpath, verbose=False)
-            except Exception:
-                pass
+            except Exception as exc:
+                manifest_error = f"{type(exc).__name__}: {exc}"
+                warnings.warn(
+                    f"Failed to apply kernel manifest {mpath!r}: {manifest_error}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
         oracle = create_operator_oracle(
             mode=modes.kernel_isa,
@@ -91,7 +123,7 @@ class HeteroSimOrchestrator:
             cal_file=cfg.cal_file,
             no_cal=cfg.no_cal,
         )
-        timings["kernel_isa_init"] = round(time.perf_counter() - t1, 4)
+        timings["kernel_isa_init"] = round(time.perf_counter() - t1, 6)
 
         # ------------------------------------------------------------------
         # Stage 3: Layer 4 (serving)
@@ -106,7 +138,7 @@ class HeteroSimOrchestrator:
         )
         if hasattr(oracle, "save_cache"):
             oracle.save_cache()
-        timings["serving"] = round(time.perf_counter() - t2, 4)
+        timings["serving"] = round(time.perf_counter() - t2, 6)
         sv_analysis = analyze_serving_report(serving_report)
 
         if cfg.out_dir:
@@ -114,14 +146,25 @@ class HeteroSimOrchestrator:
             serving_report.to_json(p_sv)
             artifacts["serving_report"] = p_sv
 
-        total_elapsed = round(time.perf_counter() - t_total, 4)
-        kernel_summary = {
+        total_elapsed = round(time.perf_counter() - t_total, 6)
+        kernel_summary: Dict[str, Any] = {
             "mode": modes.kernel_isa,
             "microarch_mode": modes.microarch if modes.kernel_isa == "cycle" else "bypassed(kernel_isa=fast)",
+            "effective_gpu": eff_gpu,
+            "effective_gpus": eff_gpus,
             "oracle_sim_calls": getattr(oracle, "sim_calls", 0),
             "oracle_cache_hits": getattr(oracle, "cache_hits", 0),
             "manifest_path": mpath,
         }
+        if manifest_error:
+            kernel_summary["manifest_error"] = manifest_error
+
+        p_e2e = os.path.join(cfg.out_dir, "e2e_report.json") if cfg.out_dir else ""
+        p_md = os.path.join(cfg.out_dir, "e2e_report.md") if cfg.out_dir else ""
+        if cfg.out_dir:
+            # Register final report paths BEFORE persisting e2e_report.json so on-disk JSON is complete.
+            artifacts["e2e_report"] = p_e2e
+            artifacts["e2e_report_md"] = p_md
 
         e2e = E2EPipelineReport(
             modes=modes.to_dict(),
@@ -135,15 +178,10 @@ class HeteroSimOrchestrator:
         )
 
         if cfg.out_dir:
-            p_e2e = os.path.join(cfg.out_dir, "e2e_report.json")
-            e2e.to_json(p_e2e)
-            artifacts["e2e_report"] = p_e2e
-
             md = self.format_e2e_markdown(e2e, sv_analysis)
-            p_md = os.path.join(cfg.out_dir, "e2e_report.md")
             with open(p_md, "w", encoding="utf-8") as f:
                 f.write(md)
-            artifacts["e2e_report_md"] = p_md
+            e2e.to_json(p_e2e)
 
         return e2e
 
@@ -152,7 +190,8 @@ class HeteroSimOrchestrator:
         m = e2e.modes
         ks = e2e.kernel_summary
         fw = e2e.framework_summary
-        hbm = fw.get("hbm_summary", {})
+        hbm = fw.get("hbm_summary", {}) if isinstance(fw, dict) else {}
+        kv_tokens = int(hbm.get("total_cluster_kv_tokens") or 0)
         lines = [
             "# HeteroSim-GPU End-to-End Orchestrator Report",
             "",
@@ -162,11 +201,12 @@ class HeteroSimOrchestrator:
             f"| Layer 3 | `framework_graph` | `{m['framework_graph']}` | {e2e.stage_timings_s.get('framework_graph', 0.0):.4f} |",
             f"| Layer 2 | `kernel_isa` | `{m['kernel_isa']}` | {e2e.stage_timings_s.get('kernel_isa_init', 0.0):.4f} (init) |",
             f"| Layer 1 | `microarch` | `{ks.get('microarch_mode', m['microarch'])}` | (invoked by L2) |",
-            f"| Layer 4 | `serving` | `{m['serving']}` | {e2e.stage_timings_s.get('serving', 0.0):.4f} |",
+            f"| Layer 4 | `serving` | `{m['serving']}` | {e2e.stage_timings_s.get('serving', 0.0):.4f} (incl. L2/L1 calls) |",
             "",
             f"- **Total Wall Time**: `{e2e.total_elapsed_s:.4f} s` | **Layer 2 Oracle Calls**: `{ks.get('oracle_sim_calls', 0)}` (cache hits `{ks.get('oracle_cache_hits', 0)}`)",
-            f"- **HBM / KV Budget**: Usable `{hbm.get('hbm_usable_gb', 0)} GB`, Weights `{hbm.get('weights_per_gpu_gb', 0)} GB`, Total Cluster KV `{hbm.get('total_cluster_kv_tokens', 0):,} tok`",
-            "",
-            format_serving_md(sv_analysis),
+            f"- **HBM / KV Budget**: Usable `{hbm.get('hbm_usable_gb', 0)} GB`, Weights `{hbm.get('weights_per_gpu_gb', 0)} GB`, Total Cluster KV `{kv_tokens:,} tok`",
         ]
+        if ks.get("manifest_error"):
+            lines.append(f"- **Manifest Warning**: `{ks['manifest_error']}`")
+        lines.extend(["", format_serving_md(sv_analysis)])
         return "\n".join(lines)

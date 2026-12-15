@@ -53,21 +53,22 @@ sensitivity: heterosim_cpu
 
 # Modular standalone & orchestrator test targets
 test-microarch: heterosim_cpu
-	python3 modules/microarch/tests/test_microarch.py
+	PYTHONPATH=. python3 modules/microarch/tests/test_microarch.py
 
 test-kernel: heterosim_cpu
-	python3 modules/kernel_isa/tests/test_kernel_isa.py
+	PYTHONPATH=. python3 modules/kernel_isa/tests/test_kernel_isa.py
 
 test-framework:
-	python3 modules/framework_graph/tests/test_framework_graph.py
+	PYTHONPATH=. python3 modules/framework_graph/tests/test_framework_graph.py
+	PYTHONPATH=. python3 modules/framework_graph/tests/test_framework_image_extractor.py
 
 test-serving:
-	python3 modules/serving/tests/test_serving.py
+	PYTHONPATH=. python3 modules/serving/tests/test_serving.py
 
 test-orchestrator: heterosim_cpu
-	python3 orchestrator/tests/test_orchestrator.py
+	PYTHONPATH=. python3 orchestrator/tests/test_orchestrator.py
 
-test-all: check-invariance test-microarch test-kernel test-framework test-serving test-orchestrator
+test-all: check-invariance check-golden test-microarch test-kernel test-framework test-serving test-orchestrator
 
 clean:
 	$(MAKE) -C $(MICROARCH_DIR) clean

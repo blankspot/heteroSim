@@ -5,11 +5,15 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
 
 SCHEMA_VERSION = "3.0"
 VALID_MODES = ("cycle", "fast")
+VALID_BACKENDS = ("cpu", "gpu")
+VALID_WORKLOAD_MODES = ("closed-loop", "open-loop")
+VALID_WORKLOAD_DISTS = ("fixed", "inferencex", "gamma")
 
 
 def validate_mode(mode: str, module_name: str = "") -> str:
@@ -18,6 +22,40 @@ def validate_mode(mode: str, module_name: str = "") -> str:
         prefix = f"[{module_name}] " if module_name else ""
         raise ValueError(f"{prefix}Invalid mode {mode!r}; expected one of {VALID_MODES}")
     return m
+
+
+def _validate_optional_microarch_mode(mode: Optional[str]) -> str:
+    """Validate optional Layer 1 microarch mode; allows bypass sentinels when L2 runs in fast mode."""
+    if mode is None:
+        return ""
+    m = str(mode).strip().lower()
+    if m in ("", "none", "n/a", "bypassed") or m.startswith("bypassed("):
+        return m
+    return validate_mode(m, "microarch")
+
+
+def _validate_choice(value: str, valid: tuple, field_name: str) -> str:
+    v = str(value).strip().lower()
+    if v not in valid:
+        raise ValueError(f"Invalid {field_name} {value!r}; expected one of {valid}")
+    return v
+
+
+def _check_schema_version(cls_name: str, data: Dict[str, Any]) -> None:
+    sv = data.get("schema_version")
+    if not sv:
+        return
+    try:
+        in_major = str(sv).split(".", 1)[0]
+        cur_major = SCHEMA_VERSION.split(".", 1)[0]
+        if in_major != cur_major:
+            warnings.warn(
+                f"{cls_name}: loading schema_version={sv!r} with current SCHEMA_VERSION={SCHEMA_VERSION!r}",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+    except Exception:
+        pass
 
 
 class _JsonMixin:
@@ -41,6 +79,7 @@ class _JsonMixin:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]):
+        _check_schema_version(cls.__name__, data)
         fields = cls.__dataclass_fields__.keys()
         filtered = {k: v for k, v in data.items() if k in fields}
         return cls(**filtered)
@@ -65,6 +104,10 @@ class TraceJob(_JsonMixin):
 
     def __post_init__(self):
         self.mode = validate_mode(self.mode, "microarch")
+        self.backend = _validate_choice(self.backend, VALID_BACKENDS, "TraceJob.backend")
+        if int(self.threads) < 1:
+            raise ValueError(f"TraceJob.threads must be >= 1, got {self.threads!r}")
+        self.threads = int(self.threads)
 
 
 @dataclass
@@ -106,6 +149,9 @@ class MicroarchMetrics(_JsonMixin):
     elapsed_host_s: float = 0.0
     schema_version: str = SCHEMA_VERSION
 
+    def __post_init__(self):
+        self.mode = validate_mode(self.mode, "microarch")
+
 
 # ---------------------------------------------------------------------------
 # Contract 2 (L2 -> L4 / Orchestrator): KernelCostReport
@@ -124,6 +170,10 @@ class OperatorCostRecord(_JsonMixin):
     microarch_mode: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self):
+        self.mode = validate_mode(self.mode, "kernel_isa")
+        self.microarch_mode = _validate_optional_microarch_mode(self.microarch_mode)
+
 
 @dataclass
 class KernelCostReport(_JsonMixin):
@@ -138,6 +188,10 @@ class KernelCostReport(_JsonMixin):
     elapsed_s: float = 0.0
     manifest_path: str = ""
     schema_version: str = SCHEMA_VERSION
+
+    def __post_init__(self):
+        self.mode = validate_mode(self.mode, "kernel_isa")
+        self.microarch_mode = _validate_optional_microarch_mode(self.microarch_mode)
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +236,35 @@ class WorkloadSpec(_JsonMixin):
     mtp_alpha: float = 0.80
     seed: int = 42
     schema_version: str = SCHEMA_VERSION
+
+    def __post_init__(self):
+        self.workload_mode = _validate_choice(
+            self.workload_mode, VALID_WORKLOAD_MODES, "WorkloadSpec.workload_mode"
+        )
+        self.workload_dist = _validate_choice(
+            self.workload_dist, VALID_WORKLOAD_DISTS, "WorkloadSpec.workload_dist"
+        )
+        if self.workload_mode == "closed-loop":
+            if not self.concurrencies or any(int(c) <= 0 for c in self.concurrencies):
+                raise ValueError(
+                    f"WorkloadSpec.concurrencies must contain positive ints in closed-loop mode, got {self.concurrencies!r}"
+                )
+            self.concurrencies = [int(c) for c in self.concurrencies]
+        if self.workload_mode == "open-loop" and float(self.qps) <= 0.0:
+            raise ValueError(f"WorkloadSpec.qps must be > 0 in open-loop mode, got {self.qps!r}")
+        if int(self.isl) <= 0 or int(self.osl) <= 0:
+            raise ValueError(f"WorkloadSpec.isl and osl must be > 0, got isl={self.isl!r}, osl={self.osl!r}")
+        if int(self.num_requests) < 0 or int(self.warmup_reqs) < 0:
+            raise ValueError(
+                f"WorkloadSpec.num_requests and warmup_reqs must be >= 0, "
+                f"got num_requests={self.num_requests!r}, warmup_reqs={self.warmup_reqs!r}"
+            )
+        if not (0.0 <= float(self.prefix_hit_rate) <= 1.0):
+            raise ValueError(f"WorkloadSpec.prefix_hit_rate must be in [0, 1], got {self.prefix_hit_rate!r}")
+        if int(self.mtp_k) < 0:
+            raise ValueError(f"WorkloadSpec.mtp_k must be >= 0, got {self.mtp_k!r}")
+        if not (0.0 <= float(self.mtp_alpha) <= 1.0):
+            raise ValueError(f"WorkloadSpec.mtp_alpha must be in [0, 1], got {self.mtp_alpha!r}")
 
 
 @dataclass
@@ -247,7 +330,7 @@ class PipelineConfig(_JsonMixin):
     rocprofv3_csv: str = ""
     manifest_path: str = ""
     cal_file: str = ""
-    no_cal: bool = False
+    no_cal: bool = False  # False => follow microarch mode default; True => force disable calibration
     backend: str = "cpu"
     threads: int = 4
     cache_json: str = ""
@@ -255,8 +338,19 @@ class PipelineConfig(_JsonMixin):
     out_dir: str = ""
     schema_version: str = SCHEMA_VERSION
 
+    def __post_init__(self):
+        if isinstance(self.modes, dict):
+            self.modes = ModuleModes.from_dict(self.modes)
+        if isinstance(self.workload, dict):
+            self.workload = WorkloadSpec.from_dict(self.workload)
+        self.backend = _validate_choice(self.backend, VALID_BACKENDS, "PipelineConfig.backend")
+        if int(self.threads) < 1:
+            raise ValueError(f"PipelineConfig.threads must be >= 1, got {self.threads!r}")
+        self.threads = int(self.threads)
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]):
+        _check_schema_version(cls.__name__, data)
         d = dict(data)
         if isinstance(d.get("modes"), dict):
             d["modes"] = ModuleModes.from_dict(d["modes"])

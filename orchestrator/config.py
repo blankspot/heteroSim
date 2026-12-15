@@ -58,7 +58,7 @@ def parse_modes_string(spec: str, base: Optional[ModuleModes] = None) -> ModuleM
     """Parse e.g. 'framework_graph=fast,kernel_isa=cycle,microarch=fast,serving=cycle'."""
     cur = base.to_dict() if base is not None else ModuleModes().to_dict()
     if not spec:
-        return ModuleModes(**cur)
+        return ModuleModes.from_dict(cur)
     for token in spec.split(","):
         token = token.strip()
         if not token:
@@ -70,7 +70,7 @@ def parse_modes_string(spec: str, base: Optional[ModuleModes] = None) -> ModuleM
         if not canon:
             raise ValueError(f"Unknown module {k!r}; expected one of framework_graph, kernel_isa, microarch, serving")
         cur[canon] = validate_mode(v, canon)
-    return ModuleModes(**cur)
+    return ModuleModes.from_dict(cur)
 
 
 def resolve_pipeline_config(
@@ -106,7 +106,13 @@ def resolve_pipeline_config(
         cfg.modes.serving = validate_mode(serving_mode, "serving")
 
     if overrides:
+        valid_fields = set(PipelineConfig.__dataclass_fields__.keys())
         for k, v in overrides.items():
-            if v is not None and hasattr(cfg, k):
+            if k not in valid_fields:
+                raise ValueError(
+                    f"Unknown PipelineConfig override key {k!r}; valid keys: {sorted(valid_fields)}"
+                )
+            if v is not None:
                 setattr(cfg, k, v)
+        cfg.__post_init__()
     return cfg

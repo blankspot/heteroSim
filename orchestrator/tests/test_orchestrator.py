@@ -12,6 +12,7 @@ if REPO_ROOT not in sys.path:
 
 from contracts import E2EPipelineReport, ModuleModes, PipelineConfig, WorkloadSpec
 from orchestrator import HeteroSimOrchestrator, compare_pipeline_runs, resolve_pipeline_config
+from orchestrator.comparator import format_comparison_markdown
 
 
 def test_per_module_mode_routing_and_artifacts():
@@ -46,11 +47,12 @@ def test_per_module_mode_routing_and_artifacts():
         assert rep_fast.modes == {"framework_graph": "fast", "kernel_isa": "fast", "microarch": "fast", "serving": "fast"}
         assert rep_mixed.modes == {"framework_graph": "cycle", "kernel_isa": "fast", "microarch": "fast", "serving": "cycle"}
 
-        # Check all expected stage artifacts exist and reload cleanly
-        for k in ("framework_bundle", "serving_report", "e2e_report", "e2e_report_md"):
-            assert os.path.exists(rep_mixed.artifacts[k]), f"Missing artifact: {k}"
+        # Check all expected stage artifacts exist both in-memory and in persisted e2e_report.json
         reloaded = E2EPipelineReport.from_json(rep_mixed.artifacts["e2e_report"])
         assert reloaded.modes["serving"] == "cycle"
+        for k in ("framework_bundle", "serving_report", "e2e_report", "e2e_report_md"):
+            assert os.path.exists(rep_mixed.artifacts[k]), f"Missing artifact: {k}"
+            assert reloaded.artifacts.get(k) == rep_mixed.artifacts[k], f"Persisted e2e_report.json missing artifact key: {k}"
 
         comp = compare_pipeline_runs(rep_mixed, rep_fast, "mixed-DES", "full-fast")
         assert len(comp["rows"]) == 2
@@ -69,7 +71,43 @@ def test_config_json_loading():
     print("PASS [config_json_override]: loaded full_fast.json + overrode serving=cycle")
 
 
+def test_validation_and_comparator_edge_cases():
+    # Reject unknown override key
+    try:
+        resolve_pipeline_config(overrides={"nonexistent_key": 123})
+        raise AssertionError("Expected ValueError for unknown override key")
+    except ValueError:
+        pass
+
+    # Reject invalid workload parameters
+    try:
+        WorkloadSpec(workload_mode="closed_loop")
+        raise AssertionError("Expected ValueError for invalid workload_mode")
+    except ValueError:
+        pass
+
+    # Comparator handles zero baseline & disjoint points without blowing up
+    ra = E2EPipelineReport(
+        modes={}, config={}, total_elapsed_s=1.0,
+        serving_report={"results": [{"concurrency": 8, "interactivity": 0.0, "tot_tok_s_gpu": 100.0}]},
+    )
+    rb = E2EPipelineReport(
+        modes={}, config={}, total_elapsed_s=0.5,
+        serving_report={"results": [{"concurrency": 8, "interactivity": 50.0, "tot_tok_s_gpu": 110.0}, {"concurrency": 16, "interactivity": 40.0, "tot_tok_s_gpu": 200.0}]},
+    )
+    comp = compare_pipeline_runs(ra, rb, "A", "B")
+    assert comp["matched_points"] == 1
+    assert comp["rows"][0]["inter_diff_pct"] is None
+    assert comp["inter_mape_pct"] is None
+    assert comp["tot_mape_pct"] == 10.0
+    assert comp["unmatched_b"] == ["16"]
+    md = format_comparison_markdown(comp)
+    assert "N/A" in md and "TTFT P50" in md
+    print("PASS [validation_and_comparator_edge_cases]")
+
+
 if __name__ == "__main__":
     test_per_module_mode_routing_and_artifacts()
     test_config_json_loading()
+    test_validation_and_comparator_edge_cases()
     print("ALL orchestrator end-to-end tests PASSED")

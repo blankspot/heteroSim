@@ -1,5 +1,7 @@
-# Core Python tools in tools/ use only the Python 3 standard library.
+# Core Python modules (contracts/, orchestrator/, modules/) and compatibility wrappers in tools/
+# use only the Python 3 standard library.
 # Optional dependencies below are only required for framework dry-run tracing
-# (tools/framework_dryrun_tracer.py --mode sglang-dryrun / vllm-dryrun):
+# (modules/framework_graph/src/dryrun_tracer.py or tools/framework_dryrun_tracer.py
+#  --mode sglang-dryrun / vllm-dryrun):
 # torch>=2.4.0
 # transformers>=4.44.0

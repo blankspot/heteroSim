@@ -1,12 +1,14 @@
 # HeteroSim-GPU 模块化总体架构文档
 
+> 版本说明：代码仓库当前发行版为 `VERSION` (`2.9`)，跨层 JSON 契约 Schema 版本为 `contracts.SCHEMA_VERSION` (`3.0`)。
+
 ## 1. 四层技术栈总览
 
 HeteroSim-GPU 按物理与软件边界重构为 **4 个完全解耦的技术栈模块**、**1 个共享数据契约层（`contracts/`）** 与 **1 个顶层总体调度框架（`orchestrator/`）**：
 
 ```mermaid
 flowchart TD
-    ORCH["orchestrator/ 总体调度框架\n单模块 cycle/fast 模式配置 | 产物持久化 | 跨模式对比 | 5轴对齐"]
+    ORCH["orchestrator/ 总体调度框架\n单模块 cycle/fast 模式配置 | 产物持久化 | 跨模式对比 | 6轴对齐(Axis 0-5)"]
 
     L3["Layer 3: modules/framework_graph\n推理框架 AST/CLI 提取 | HBM/KV 预算 | 计算图 DAG"]
     L2["Layer 2: modules/kernel_isa\n.co 收集/反汇编 | 算子成本 Oracle | xGMI3 通信"]
@@ -14,9 +16,10 @@ flowchart TD
     L4["Layer 4: modules/serving\n单节点服务调度 | KV 块池 | DES & 稳态服务仿真"]
 
     ORCH --> L3 & L2 & L1 & L4
+    L3 -- "FrameworkBundle (JSON) -> GPU/拓扑装配" --> L2
     L3 -- "FrameworkBundle (JSON)" --> L4
     L2 -- "TraceJob (.htr) -> MicroarchMetrics" --> L1
-    L2 -- "OperatorOracle / KernelCostReport" --> L4
+    L2 -- "OperatorOracle (实时回调) / KernelCostReport (独立分析)" --> L4
     L4 -- "ServingMetricsReport (JSON)" --> ORCH
 ```
 
@@ -26,11 +29,11 @@ flowchart TD
 
 | 层级 | 模块目录 | 核心语言 | `cycle` 模式（严格机理） | `fast` 模式（实测对齐/快速） | 设计文档 | 使用文档 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Layer 1** | `modules/microarch/` | C++17 / CUDA / Python | `--fidelity cycle`（VGPR 4-Bank / SIMT / FR-FCFS） | `--fidelity fast` + `calibration.json` 实测微基准标定 | [DESIGN.md](../modules/microarch/docs/DESIGN.md) | [USAGE.md](../modules/microarch/docs/USAGE.md) |
+| **Layer 1** | `modules/microarch/` | C++17 / CUDA / Python | `--fidelity cycle`（VGPR 4-Bank / SIMT / FR-FCFS） | `--fidelity fast` + `modules/microarch/config/calibration.json` 实测微基准标定 | [DESIGN.md](../modules/microarch/docs/DESIGN.md) | [USAGE.md](../modules/microarch/docs/USAGE.md) |
 | **Layer 2** | `modules/kernel_isa/` | Python + AMDGPU `.co` | 真实 `.co` CFG 反汇编 + 两点差分调用 Layer 1 | 校准 Roofline + QuickReduce/MoRI 解析模型 | [DESIGN.md](../modules/kernel_isa/docs/DESIGN.md) | [USAGE.md](../modules/kernel_isa/docs/USAGE.md) |
 | **Layer 3** | `modules/framework_graph/` | Python | Docker/rootfs AST 提取 + 严格 CLI 解析 + Dry-Run/Trace | 标准化实测 Profile + HF Config 规则合成 DAG | [DESIGN.md](../modules/framework_graph/docs/DESIGN.md) | [USAGE.md](../modules/framework_graph/docs/USAGE.md) |
 | **Layer 4** | `modules/serving/` | Python | `SingleNodeServingDES` 事件驱动离散事件仿真 | `SteadyStateServingModel` 稳态平均场快速模型 | [DESIGN.md](../modules/serving/docs/DESIGN.md) | [USAGE.md](../modules/serving/docs/USAGE.md) |
-| **Top** | `orchestrator/` | Python | 任意单模块混合模式编排、跨模式对比与 5 轴基准 | — | 本文档 | [ORCHESTRATOR_USAGE.md](ORCHESTRATOR_USAGE.md) |
+| **Top** | `orchestrator/` | Python | 任意单模块混合模式编排、跨模式对比与 6 轴对齐基准（Axis 0–5） | — | 本文档 | [ORCHESTRATOR_USAGE.md](ORCHESTRATOR_USAGE.md) |
 
 ---
 
@@ -43,4 +46,4 @@ flowchart TD
    - `modules/framework_graph/`：零依赖 `microarch` / `serving`。
    - `modules/serving/`：通过 `OperatorOracle` 协议解耦算子耗时来源，可通过离线 `FrameworkBundle` JSON 独立运行。
 2. **每层可独立运行与分析**：每个模块提供 `cli.py` + `analyzer.py` + `tests/test_<module>.py`，支持一键生成自身 JSON 产物、Markdown 诊断报告及 `cycle` vs `fast` 模式偏差分析。
-3. **向后兼容**：根目录 `Makefile`、`calibration.json`、`regress.sh` 与 `tools/*.py` 均保留兼容入口/薄转发层，保障既有脚本与工作流无缝衔接。
+3. **向后兼容**：根目录 `Makefile` 与 `tools/*.py` 均保留兼容入口/薄转发层；原微架构标定配置与回归脚本分别归档于 `modules/microarch/config/calibration.json` 与 `modules/microarch/tests/regress.sh`（通过根目录 `Makefile` 统一代理调用）。

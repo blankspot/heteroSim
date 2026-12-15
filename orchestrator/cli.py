@@ -5,7 +5,7 @@ orchestrator/cli.py — Top-level CLI for HeteroSim-GPU 4-Layer Orchestrator.
 Subcommands:
   - run       : Execute 4-layer E2E pipeline with per-module cycle/fast mode control
   - compare   : Compare two per-module mode combinations side-by-side
-  - benchmark : Run 5-axis alignment benchmark suite under selected module modes
+  - benchmark : Run 6-axis alignment benchmark suite (Axis 0 audit + Axis 1-5 physics)
   - inspect   : Summarize an existing e2e_report.json
 """
 from __future__ import annotations
@@ -16,11 +16,21 @@ import json
 import os
 import sys
 
-from contracts import E2EPipelineReport, ServingMetricsReport, WorkloadSpec
-from modules.serving.analyzer import analyze_serving_report
-from .comparator import compare_pipeline_runs, format_comparison_markdown
-from .config import MODE_PRESETS, parse_modes_string, resolve_pipeline_config
-from .pipeline import HeteroSimOrchestrator
+if __package__ in (None, ""):
+    _repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from contracts import E2EPipelineReport, ServingMetricsReport, WorkloadSpec
+    from modules.serving.analyzer import analyze_serving_report
+    from orchestrator.comparator import compare_pipeline_runs, format_comparison_markdown
+    from orchestrator.config import MODE_PRESETS, parse_modes_string, resolve_pipeline_config
+    from orchestrator.pipeline import HeteroSimOrchestrator
+else:
+    from contracts import E2EPipelineReport, ServingMetricsReport, WorkloadSpec
+    from modules.serving.analyzer import analyze_serving_report
+    from .comparator import compare_pipeline_runs, format_comparison_markdown
+    from .config import MODE_PRESETS, parse_modes_string, resolve_pipeline_config
+    from .pipeline import HeteroSimOrchestrator
 
 
 def _add_common_pipeline_args(p: argparse.ArgumentParser):
@@ -43,7 +53,9 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--rocprofv3-csv", default=None)
     p.add_argument("--manifest", default=None)
     p.add_argument("--cal-file", default=None)
-    p.add_argument("--no-cal", action="store_true", default=False)
+    cal_grp = p.add_mutually_exclusive_group()
+    cal_grp.add_argument("--no-cal", dest="no_cal", action="store_true", default=None, help="Force disable microarch calibration")
+    cal_grp.add_argument("--with-cal", dest="no_cal", action="store_false", help="Enable microarch calibration (overrides config JSON)")
     p.add_argument("--backend", default=None, choices=["cpu", "gpu"])
     p.add_argument("--threads", type=int, default=None)
     p.add_argument("--cache-json", default=None)
@@ -51,6 +63,8 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--isl", type=int, default=None)
     p.add_argument("--osl", type=int, default=None)
     p.add_argument("--num-requests", type=int, default=None)
+    p.add_argument("--warmup-reqs", type=int, default=None)
+    p.add_argument("--workload-dist", default=None, choices=["fixed", "inferencex", "gamma"])
     p.add_argument("--mtp-k", type=int, default=None)
     p.add_argument("--mtp-alpha", type=float, default=None)
     p.add_argument("--prefix-hit-rate", type=float, default=None)
@@ -74,6 +88,7 @@ def _build_cfg_from_args(args):
         "rocprofv3_csv": args.rocprofv3_csv,
         "manifest_path": args.manifest,
         "cal_file": args.cal_file,
+        "no_cal": args.no_cal,
         "backend": args.backend,
         "threads": args.threads,
         "cache_json": args.cache_json,
@@ -89,8 +104,6 @@ def _build_cfg_from_args(args):
         serving_mode=args.serving_mode,
         overrides=overrides,
     )
-    if args.no_cal:
-        cfg.no_cal = True
     wl = cfg.workload
     if args.concurrencies is not None:
         wl.concurrencies = args.concurrencies
@@ -100,6 +113,10 @@ def _build_cfg_from_args(args):
         wl.osl = args.osl
     if args.num_requests is not None:
         wl.num_requests = args.num_requests
+    if args.warmup_reqs is not None:
+        wl.warmup_reqs = args.warmup_reqs
+    if args.workload_dist is not None:
+        wl.workload_dist = args.workload_dist
     if args.mtp_k is not None:
         wl.mtp_k = args.mtp_k
     if args.mtp_alpha is not None:
@@ -112,6 +129,7 @@ def _build_cfg_from_args(args):
         wl.qps = args.qps
     if args.seed is not None:
         wl.seed = args.seed
+    wl.__post_init__()
     return cfg
 
 
@@ -126,12 +144,26 @@ def cmd_run(args) -> int:
     return 0
 
 
+def _split_cache_path(path: str, tag: str) -> str:
+    root, ext = os.path.splitext(path)
+    return f"{root}.{tag}{ext or '.json'}"
+
+
 def cmd_compare(args) -> int:
     base_cfg = _build_cfg_from_args(args)
     cfg_a = copy.deepcopy(base_cfg)
     cfg_b = copy.deepcopy(base_cfg)
     cfg_a.modes = parse_modes_string(args.modes_a, base=cfg_a.modes)
     cfg_b.modes = parse_modes_string(args.modes_b, base=cfg_b.modes)
+    if (
+        base_cfg.cache_json
+        and cfg_a.modes.kernel_isa == "cycle"
+        and cfg_b.modes.kernel_isa == "cycle"
+        and cfg_a.modes.microarch != cfg_b.modes.microarch
+    ):
+        # Isolate oracle cache files when comparing different L1 microarch fidelities.
+        cfg_a.cache_json = _split_cache_path(base_cfg.cache_json, f"a_{cfg_a.modes.microarch}")
+        cfg_b.cache_json = _split_cache_path(base_cfg.cache_json, f"b_{cfg_b.modes.microarch}")
     if args.out_dir:
         cfg_a.out_dir = os.path.join(args.out_dir, "run_a")
         cfg_b.out_dir = os.path.join(args.out_dir, "run_b")
@@ -147,7 +179,7 @@ def cmd_compare(args) -> int:
     if args.out_dir:
         os.makedirs(args.out_dir, exist_ok=True)
         with open(os.path.join(args.out_dir, "comparison.json"), "w", encoding="utf-8") as f:
-            json.dump(comp, f, indent=2)
+            json.dump(comp, f, indent=2, ensure_ascii=False)
             f.write("\n")
         with open(os.path.join(args.out_dir, "comparison.md"), "w", encoding="utf-8") as f:
             f.write(md)
@@ -170,12 +202,20 @@ def cmd_benchmark(args) -> int:
     if args.cache_json:
         suite_argv += ["--cache-json", args.cache_json]
     old_argv = sys.argv
+    rc = 0
     try:
         sys.argv = ["alignment_suite"] + suite_argv
-        alignment_suite.main()
+        ret = alignment_suite.main()
+        if isinstance(ret, int):
+            rc = ret
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            rc = exc.code
+        elif exc.code is not None:
+            rc = 1
     finally:
         sys.argv = old_argv
-    return 0
+    return rc
 
 
 def cmd_inspect(args) -> int:
@@ -202,7 +242,7 @@ def main(argv=None) -> int:
     p_cmp.add_argument("--label-b", default="Run-B")
     p_cmp.set_defaults(func=cmd_compare)
 
-    p_bm = sub.add_parser("benchmark", help="Run 5-axis alignment suite under selected module modes")
+    p_bm = sub.add_parser("benchmark", help="Run 6-axis alignment suite (Axis 0 audit + Axis 1-5 physics)")
     p_bm.add_argument("--kernel-mode", default="fast", choices=["cycle", "fast"])
     p_bm.add_argument("--microarch-mode", default="fast", choices=["cycle", "fast"])
     p_bm.add_argument("--serving-mode", default="cycle", choices=["cycle", "fast"])
