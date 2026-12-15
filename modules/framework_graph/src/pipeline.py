@@ -78,11 +78,17 @@ def build_framework_bundle(
 
     gpu_key = gpu.lower().strip()
     gfx_arch, default_gpus = GPU_GFX_MAP.get(gpu_key, ("gfx942", 8))
-    eff_gpus = (
-        int(parallel[2:])
-        if (str(parallel).lower().startswith("tp") and str(parallel)[2:].isdigit())
-        else default_gpus
-    )
+    import re
+    p_low = str(parallel or "").strip().lower()
+    p_parts = re.findall(r"(tp|dp|pp|ep)(\d+)", p_low)
+    if p_parts:
+        dims = {k: max(1, int(v)) for k, v in p_parts}
+        if "tp" in dims or "dp" in dims or "pp" in dims:
+            eff_gpus = max(dims.get("tp", 1) * dims.get("dp", 1) * dims.get("pp", 1), dims.get("ep", 1))
+        else:
+            eff_gpus = dims.get("ep", default_gpus)
+    else:
+        eff_gpus = default_gpus
 
     mpath = manifest_path or _default_manifest_path()
     model_spec = load_model_spec(model, precision=precision, kv_dtype=kv_dtype)

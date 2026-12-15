@@ -73,11 +73,16 @@ function sanitizeId(value: unknown, fallback: string): string {
   return fallback;
 }
 
-async function runPython(args: string[], timeoutMs = 120_000): Promise<{ stdout: string; stderr: string }> {
+async function runPython(
+  args: string[],
+  timeoutMs = 120_000,
+  signal?: AbortSignal
+): Promise<{ stdout: string; stderr: string }> {
   return execFileAsync('python3', args, {
     cwd: REPO_ROOT,
     timeout: timeoutMs,
     maxBuffer: 16 * 1024 * 1024,
+    signal,
     env: { ...process.env, PYTHONUNBUFFERED: '1' },
   });
 }
@@ -85,17 +90,33 @@ async function runPython(args: string[], timeoutMs = 120_000): Promise<{ stdout:
 let cachedCatalog: CatalogResponse | null = null;
 let buildingHeterosimCpu: Promise<void> | null = null;
 
+async function ensureExecutable(binPath: string): Promise<boolean> {
+  try {
+    await fs.access(binPath, fsConstants.X_OK);
+    return true;
+  } catch {
+    try {
+      const st = await fs.stat(binPath);
+      if (st.isFile()) {
+        await fs.chmod(binPath, 0o755);
+        await fs.access(binPath, fsConstants.X_OK);
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+}
+
 async function checkHasHeterosimCpu(): Promise<boolean> {
   const candidates = [
     path.join(REPO_ROOT, 'modules', 'microarch', 'heterosim_cpu'),
     path.join(REPO_ROOT, 'heterosim_cpu'),
   ];
   for (const binPath of candidates) {
-    try {
-      await fs.access(binPath, fsConstants.X_OK);
+    if (await ensureExecutable(binPath)) {
       return true;
-    } catch {
-      // try next candidate
     }
   }
   return false;
@@ -121,6 +142,47 @@ async function ensureHeterosimCpu(): Promise<void> {
   if (!(await checkHasHeterosimCpu())) {
     throw new Error('Failed to build heterosim_cpu binary. Run `make heterosim_cpu` in the repository root.');
   }
+}
+
+function formatPythonError(
+  err: unknown,
+  fallback: string
+): { status: number; error: string; details?: string } {
+  const rec = err as {
+    stderr?: string;
+    killed?: boolean;
+    signal?: string;
+    code?: string;
+    name?: string;
+    message?: string;
+  };
+  if (rec?.name === 'AbortError' || rec?.code === 'ABORT_ERR') {
+    return { status: 499, error: 'Simulation cancelled by user.' };
+  }
+  if (rec?.killed && rec?.signal === 'SIGTERM') {
+    return {
+      status: 504,
+      error:
+        'Simulation timed out before completing. Try fewer concurrency points (e.g. C=9) or run Hybrid .co + Fast Serving first to warm the .co oracle cache.',
+      details: rec.stderr?.trim() || rec.message,
+    };
+  }
+  const raw = (rec?.stderr?.trim() || (err instanceof Error ? err.message : fallback)).trim();
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const lastLine = lines.length > 0 ? lines[lines.length - 1] : fallback;
+  const isUserConfigError =
+    /^(ValueError|KeyError):/i.test(lastLine) ||
+    /HBM OOM/i.test(lastLine) ||
+    /exceeds usable HBM/i.test(lastLine);
+  const cleanMsg = lastLine.replace(/^(ValueError|RuntimeError|FileNotFoundError|KeyError):\s*/i, '');
+  return {
+    status: isUserConfigError ? 400 : 500,
+    error: cleanMsg || fallback,
+    details: lines.length > 1 ? raw : undefined,
+  };
 }
 
 async function buildCatalog(): Promise<CatalogResponse> {
@@ -325,6 +387,10 @@ async function createServer() {
     const microarchMode = sanitizeMode(req.body?.microarch_mode, 'fast');
     const servingMode = sanitizeMode(req.body?.serving_mode, 'cycle');
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-align-'));
+    const abortCtrl = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    });
 
     try {
       if (kernelMode === 'cycle') {
@@ -348,7 +414,7 @@ async function createServer() {
       if (kernelMode === 'cycle') {
         args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
       }
-      await runPython(args, kernelMode === 'cycle' ? 600_000 : 180_000);
+      await runPython(args, kernelMode === 'cycle' ? 600_000 : 180_000, abortCtrl.signal);
       const rawJson = await fs.readFile(path.join(tmpDir, 'alignment_report.json'), 'utf-8');
       let markdown = '';
       try {
@@ -362,9 +428,9 @@ async function createServer() {
         source: `live(${kernelMode}/${microarchMode}/${servingMode})`,
       });
     } catch (err) {
-      const stderr = (err as { stderr?: string })?.stderr;
-      const message = stderr?.trim() || (err instanceof Error ? err.message : 'Alignment benchmark failed');
-      res.status(500).json({ error: message });
+      if (res.writableEnded || abortCtrl.signal.aborted) return;
+      const formatted = formatPythonError(err, 'Alignment benchmark failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -390,6 +456,10 @@ async function createServer() {
     const prefixHitRate = sanitizeFloat(body.prefix_hit_rate, 0.0, 1.0, 0.0);
 
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-run-'));
+    const abortCtrl = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    });
     try {
       const usesCycleKernel = modes.kernel_isa === 'cycle';
       if (usesCycleKernel) {
@@ -434,7 +504,7 @@ async function createServer() {
         args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
       }
 
-      await runPython(args, usesCycleKernel ? 600_000 : 180_000);
+      await runPython(args, usesCycleKernel ? 600_000 : 180_000, abortCtrl.signal);
       const reportRaw = await fs.readFile(path.join(tmpDir, 'e2e_report.json'), 'utf-8');
       const mdRaw = await fs.readFile(path.join(tmpDir, 'e2e_report.md'), 'utf-8').catch(() => '');
 
@@ -443,10 +513,9 @@ async function createServer() {
         markdown: mdRaw,
       });
     } catch (err) {
-      const stderr = (err as { stderr?: string })?.stderr;
-      res.status(500).json({
-        error: stderr?.trim() || (err instanceof Error ? err.message : 'Simulation failed'),
-      });
+      if (res.writableEnded) return;
+      const formatted = formatPythonError(err, 'Simulation failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -486,6 +555,10 @@ async function createServer() {
       `framework_graph=${m.framework_graph},kernel_isa=${m.kernel_isa},microarch=${m.microarch},serving=${m.serving}`;
 
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-cmp-'));
+    const abortCtrl = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    });
     try {
       const usesCycleKernel = modesA.kernel_isa === 'cycle' || modesB.kernel_isa === 'cycle';
       if (usesCycleKernel) {
@@ -524,7 +597,7 @@ async function createServer() {
         args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
       }
 
-      await runPython(args, usesCycleKernel ? 600_000 : 180_000);
+      await runPython(args, usesCycleKernel ? 600_000 : 180_000, abortCtrl.signal);
       const compRaw = await fs.readFile(path.join(tmpDir, 'comparison.json'), 'utf-8');
       const mdRaw = await fs.readFile(path.join(tmpDir, 'comparison.md'), 'utf-8').catch(() => '');
 
@@ -533,10 +606,9 @@ async function createServer() {
         markdown: mdRaw,
       });
     } catch (err) {
-      const stderr = (err as { stderr?: string })?.stderr;
-      res.status(500).json({
-        error: stderr?.trim() || (err instanceof Error ? err.message : 'Comparison failed'),
-      });
+      if (res.writableEnded) return;
+      const formatted = formatPythonError(err, 'Comparison failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }

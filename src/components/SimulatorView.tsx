@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CartesianGrid,
   Legend,
@@ -9,8 +9,17 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Play, AlertCircle, FileText, ChevronDown, ChevronUp } from 'lucide-react';
+import {
+  Play,
+  AlertCircle,
+  AlertTriangle,
+  FileText,
+  ChevronDown,
+  ChevronUp,
+  Square,
+} from 'lucide-react';
 import type {
+  ApiErrorState,
   CatalogResponse,
   E2EPipelineReport,
   LayerMode,
@@ -31,10 +40,13 @@ interface SimulatorViewProps {
   report: E2EPipelineReport | null;
   markdown: string;
   loading: boolean;
-  error: string | null;
+  elapsedS: number;
+  error: ApiErrorState | null;
   config: SimulationRequest;
+  profileDefaults: Record<string, Partial<SimulationRequest>>;
   onConfigChange: (next: SimulationRequest) => void;
   onRun: (req: SimulationRequest) => void;
+  onCancel: () => void;
 }
 
 const LAYER_META: Array<{ key: keyof ModuleModes; layer: string; name: string }> = [
@@ -44,19 +56,54 @@ const LAYER_META: Array<{ key: keyof ModuleModes; layer: string; name: string }>
   { key: 'serving', layer: 'L4', name: 'Serving Engine' },
 ];
 
+function safeParseInt(raw: string, fallback: number): number {
+  const v = Number.parseInt(raw, 10);
+  return Number.isFinite(v) ? v : fallback;
+}
+
+function safeParseFloat(raw: string, fallback: number): number {
+  const v = Number.parseFloat(raw);
+  return Number.isFinite(v) ? v : fallback;
+}
+
+function formatExtractionMethod(method?: string): string {
+  if (!method) return 'standardized';
+  if (method === 'profile_plus_strict_launch_parse') return 'strict launch parse';
+  if (method === 'standardized_profile') return 'standardized';
+  return method.replace(/_/g, ' ');
+}
+
+function formatMicroarchStatus(mode?: string): string {
+  if (!mode) return '—';
+  if (mode.startsWith('bypassed')) return 'bypassed (L2=fast)';
+  if (mode === 'cycle') return 'cycle (strict)';
+  if (mode === 'fast') return 'fast (calibrated)';
+  return mode;
+}
+
 export const SimulatorView: React.FC<SimulatorViewProps> = ({
   catalog,
   report,
   markdown,
   loading,
+  elapsedS,
   error,
   config,
+  profileDefaults,
   onConfigChange,
   onRun,
+  onCancel,
 }) => {
   const [concText, setConcText] = useState(config.concurrencies.join(', '));
   const [validationError, setValidationError] = useState<string | null>(null);
   const [showMarkdown, setShowMarkdown] = useState(false);
+  const errorBannerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (error && errorBannerRef.current) {
+      errorBannerRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [error]);
 
   const concKey = config.concurrencies.join(', ');
   useEffect(() => {
@@ -106,6 +153,15 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
     return match?.id ?? 'custom';
   }, [catalog.presets, config.modes]);
 
+  const handleProfileChange = (profileId: string) => {
+    const defaults = profileDefaults[profileId] ?? {};
+    onConfigChange({
+      ...config,
+      ...defaults,
+      profile: profileId,
+    });
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const parsed = parseConcurrencies(concText);
@@ -141,6 +197,12 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   const hasRefPoints = Boolean(refComp && Array.isArray(refComp.points) && refComp.points.length > 0);
   const hbm = report?.serving_report.hbm_budget;
   const graph = report?.framework_summary.graph_summary;
+  const prov = report?.framework_summary.provenance;
+  const effGpus = report?.kernel_summary.effective_gpus;
+  const topoWarnings = prov?.topology_warnings ?? [];
+  const manifestError = report?.kernel_summary.manifest_error;
+  const isCycleKernel = config.modes.kernel_isa === 'cycle';
+  const reportUsesCycleKernel = report?.modes.kernel_isa === 'cycle';
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
@@ -164,7 +226,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             <select
               id="sim-profile"
               value={config.profile}
-              onChange={(e) => onConfigChange({ ...config, profile: e.target.value })}
+              onChange={(e) => handleProfileChange(e.target.value)}
               className="w-full h-9 px-2.5 text-sm bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-600/20 focus:border-rose-700"
             >
               {catalog.profiles.map((p) => (
@@ -243,7 +305,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 max={131072}
                 value={config.isl}
                 onChange={(e) =>
-                  onConfigChange({ ...config, isl: Number.parseInt(e.target.value || '0', 10) })
+                  onConfigChange({ ...config, isl: safeParseInt(e.target.value, 0) })
                 }
                 className="w-full h-9 px-2.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-600/20 focus:border-rose-700"
               />
@@ -260,7 +322,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 max={32768}
                 value={config.osl}
                 onChange={(e) =>
-                  onConfigChange({ ...config, osl: Number.parseInt(e.target.value || '0', 10) })
+                  onConfigChange({ ...config, osl: safeParseInt(e.target.value, 0) })
                 }
                 className="w-full h-9 px-2.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-600/20 focus:border-rose-700"
               />
@@ -300,7 +362,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 max={8}
                 value={config.mtp_k}
                 onChange={(e) =>
-                  onConfigChange({ ...config, mtp_k: Number.parseInt(e.target.value || '0', 10) })
+                  onConfigChange({ ...config, mtp_k: safeParseInt(e.target.value, 0) })
                 }
                 className="w-full h-9 px-2.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-600/20 focus:border-rose-700"
               />
@@ -318,7 +380,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 max={1}
                 value={config.mtp_alpha}
                 onChange={(e) =>
-                  onConfigChange({ ...config, mtp_alpha: Number.parseFloat(e.target.value || '0') })
+                  onConfigChange({ ...config, mtp_alpha: safeParseFloat(e.target.value, 0) })
                 }
                 className="w-full h-9 px-2.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-600/20 focus:border-rose-700"
               />
@@ -338,7 +400,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 onChange={(e) =>
                   onConfigChange({
                     ...config,
-                    prefix_hit_rate: Number.parseFloat(e.target.value || '0'),
+                    prefix_hit_rate: safeParseFloat(e.target.value, 0),
                   })
                 }
                 className="w-full h-9 px-2.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-600/20 focus:border-rose-700"
@@ -379,6 +441,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           <div className="divide-y divide-slate-100 border border-slate-200 rounded-md">
             {LAYER_META.map((layer) => {
               const current = config.modes[layer.key];
+              const l1Bypassed = layer.key === 'microarch' && !isCycleKernel;
               return (
                 <div
                   key={layer.key}
@@ -386,14 +449,29 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="font-mono text-slate-400 w-5">{layer.layer}</span>
-                    <span className="font-medium text-slate-800 truncate">{layer.name}</span>
+                    <span className={`font-medium truncate ${l1Bypassed ? 'text-slate-400' : 'text-slate-800'}`}>
+                      {layer.name}
+                    </span>
+                    {l1Bypassed && (
+                      <span
+                        className="font-mono text-[11px] text-slate-400"
+                        title="Layer 1 Microarch is invoked only when Layer 2 Kernel ISA is set to cycle."
+                      >
+                        bypassed
+                      </span>
+                    )}
                   </div>
-                  <div className="flex items-center bg-slate-100 p-0.5 rounded-md shrink-0">
+                  <div
+                    className={`flex items-center bg-slate-100 p-0.5 rounded-md shrink-0 ${
+                      l1Bypassed ? 'opacity-50' : ''
+                    }`}
+                  >
                     <button
                       type="button"
+                      disabled={l1Bypassed}
                       onClick={() => setLayerMode(layer.key, 'fast')}
                       aria-label={`${layer.name} fast mode`}
-                      className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                      className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap disabled:cursor-not-allowed ${
                         current === 'fast'
                           ? 'bg-white text-slate-900 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
@@ -403,9 +481,10 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      disabled={l1Bypassed}
                       onClick={() => setLayerMode(layer.key, 'cycle')}
                       aria-label={`${layer.name} cycle mode`}
-                      className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                      className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap disabled:cursor-not-allowed ${
                         current === 'cycle'
                           ? 'bg-white text-rose-700 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
@@ -419,12 +498,14 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             })}
           </div>
 
-          {config.modes.kernel_isa === 'cycle' && (
+          {isCycleKernel && (
             <p className="text-[11px] text-slate-500 leading-relaxed">
-              Kernel ISA <span className="font-mono text-slate-700">cycle</span> mode executes real
+              Kernel ISA <span className="font-mono text-slate-700">cycle</span> executes real
               AMDGPU <span className="font-mono">.co</span> traces on{' '}
-              <span className="font-mono text-slate-700">heterosim_cpu</span> (results are cached
-              across runs; first cold run may take 1–3 minutes).
+              <span className="font-mono text-slate-700">heterosim_cpu</span> (L1=
+              <span className="font-mono text-slate-700">{config.modes.microarch}</span>). Results
+              are cached progressively across runs; for first cold runs start with 1 concurrency
+              point (e.g. <span className="font-mono">9</span>).
             </p>
           )}
         </div>
@@ -436,27 +517,78 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           </div>
         )}
 
-        <button
-          type="submit"
-          disabled={loading}
-          className="w-full h-10 px-4 inline-flex items-center justify-center gap-2 text-sm font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
-        >
-          <Play className="w-4 h-4" />
-          {loading ? 'Running Orchestrator...' : 'Run Simulation'}
-        </button>
+        <div className="flex gap-2">
+          <button
+            type="submit"
+            disabled={loading}
+            className="flex-1 h-10 px-4 inline-flex items-center justify-center gap-2 text-sm font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
+          >
+            <Play className="w-4 h-4" />
+            {loading ? `Running (${elapsedS}s)...` : 'Run Simulation'}
+          </button>
+          {loading && (
+            <button
+              type="button"
+              onClick={onCancel}
+              className="h-10 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <Square className="w-3.5 h-3.5" />
+              Cancel
+            </button>
+          )}
+        </div>
       </form>
 
       {/* Live Results Main Viewport */}
       <div className="xl:col-span-8 space-y-6">
+        {loading && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-white border border-slate-200 rounded-lg text-xs"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-rose-600 animate-pulse shrink-0" />
+              <span className="font-medium text-slate-900 truncate">
+                Running{' '}
+                <span className="font-mono">
+                  L3={config.modes.framework_graph} · L2={config.modes.kernel_isa} · L1=
+                  {isCycleKernel ? config.modes.microarch : 'bypass'} · L4={config.modes.serving}
+                </span>
+              </span>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="font-mono tabular-nums text-slate-600">Elapsed {elapsedS}s</span>
+              <button
+                type="button"
+                onClick={onCancel}
+                className="text-rose-700 hover:text-rose-800 font-medium"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
         {error && (
           <div
+            ref={errorBannerRef}
             role="alert"
             className="flex items-start gap-2.5 p-4 text-sm text-rose-900 bg-rose-50 border border-rose-200 rounded-lg"
           >
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-700" />
-            <div className="space-y-1">
+            <div className="space-y-1.5 min-w-0 flex-1">
               <p className="font-medium">Simulation execution failed</p>
-              <p className="font-mono text-xs text-rose-800 break-all">{error}</p>
+              <p className="font-mono text-xs text-rose-800 break-words">{error.message}</p>
+              {error.details && (
+                <details className="pt-1">
+                  <summary className="text-xs text-rose-700 cursor-pointer select-none">
+                    Show diagnostic traceback
+                  </summary>
+                  <pre className="mt-2 p-2.5 bg-white/80 border border-rose-200 rounded text-[11px] font-mono text-rose-900 overflow-x-auto whitespace-pre-wrap">
+                    {error.details}
+                  </pre>
+                </details>
+              )}
             </div>
           </div>
         )}
@@ -466,7 +598,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           <div className="bg-white border border-slate-200 rounded-lg p-4">
             <p className="text-xs text-slate-500">Peak Throughput / GPU</p>
             <p className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
-              {loading ? '...' : formatFixed(sweepSummary.peakTotPerGpu, 1)}
+              {loading && !report ? '...' : formatFixed(sweepSummary.peakTotPerGpu, 1)}
             </p>
             <p className="mt-1 text-xs text-slate-500 font-mono">
               tok/s {sweepSummary.peakTotConcurrency ? `· C=${sweepSummary.peakTotConcurrency}` : ''}
@@ -476,7 +608,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           <div className="bg-white border border-slate-200 rounded-lg p-4">
             <p className="text-xs text-slate-500">Peak Interactivity</p>
             <p className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
-              {loading ? '...' : formatFixed(sweepSummary.peakInteractivity, 1)}
+              {loading && !report ? '...' : formatFixed(sweepSummary.peakInteractivity, 1)}
             </p>
             <p className="mt-1 text-xs text-slate-500 font-mono">
               tok/s/user{' '}
@@ -489,7 +621,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           <div className="bg-white border border-slate-200 rounded-lg p-4">
             <p className="text-xs text-slate-500">Min TTFT (P50)</p>
             <p className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
-              {loading ? '...' : formatFixed(sweepSummary.minTtftMs, 1)}
+              {loading && !report ? '...' : formatFixed(sweepSummary.minTtftMs, 1)}
             </p>
             <p className="mt-1 text-xs text-slate-500 font-mono">
               ms · Preempts {sweepSummary.totalPreemptions}
@@ -499,10 +631,12 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           <div className="bg-white border border-slate-200 rounded-lg p-4">
             <p className="text-xs text-slate-500">Orchestrator Wall Time</p>
             <p className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
-              {loading ? '...' : `${formatFixed(report?.total_elapsed_s, 3)}s`}
+              {loading && !report ? '...' : `${formatFixed(report?.total_elapsed_s, 3)}s`}
             </p>
-            <p className="mt-1 text-xs text-slate-500 font-mono">
-              Oracle calls {report?.kernel_summary.oracle_sim_calls ?? 0}
+            <p className="mt-1 text-xs text-slate-500 font-mono truncate">
+              {reportUsesCycleKernel
+                ? `L2 sims ${report?.kernel_summary.oracle_sim_calls ?? 0} · hits ${report?.kernel_summary.oracle_cache_hits ?? 0}`
+                : `Analytic L2 · ${report?.serving_report.oracle_hits ?? 0} hits`}
             </p>
           </div>
         </div>
@@ -514,9 +648,9 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
               <h3 className="text-sm font-semibold text-slate-900">
                 Concurrency Scaling: Interactivity vs Throughput per GPU
               </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p className="text-xs text-slate-500 mt-0.5 font-mono">
                 {report
-                  ? `${report.framework_summary.model} · ${report.framework_summary.gpu.toUpperCase()} (${report.framework_summary.gfx_arch}) · ${report.framework_summary.parallel} · serving=${report.modes.serving}`
+                  ? `${report.framework_summary.model} · ${effGpus ?? '—'}× ${report.framework_summary.gpu.toUpperCase()} (${report.framework_summary.gfx_arch}) · ${report.framework_summary.parallel} · L3=${report.modes.framework_graph} L2=${report.modes.kernel_isa} L1=${reportUsesCycleKernel ? report.modes.microarch : 'bypass'} L4=${report.modes.serving}`
                   : 'Run a simulation to view scaling curves.'}
               </p>
             </div>
@@ -578,7 +712,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     name="Sim Tot/GPU (tok/s)"
                     stroke="#be123c"
                     strokeWidth={2.5}
-                    dot={{ r: 4 }}
+                    dot={{ r: 5 }}
                     isAnimationActive={false}
                   />
                   {hasRefPoints && (
@@ -590,7 +724,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                       stroke="#be123c"
                       strokeDasharray="5 4"
                       strokeWidth={1.75}
-                      dot={{ r: 3 }}
+                      dot={{ r: 3.5 }}
                       isAnimationActive={false}
                     />
                   )}
@@ -601,7 +735,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     name="Sim Interactivity (tok/s/u)"
                     stroke="#0f172a"
                     strokeWidth={2.25}
-                    dot={{ r: 4 }}
+                    dot={{ r: 5 }}
                     isAnimationActive={false}
                   />
                   {hasRefPoints && (
@@ -613,7 +747,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                       stroke="#64748b"
                       strokeDasharray="5 4"
                       strokeWidth={1.75}
-                      dot={{ r: 3 }}
+                      dot={{ r: 3.5 }}
                       isAnimationActive={false}
                     />
                   )}
@@ -622,7 +756,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             </div>
           ) : (
             <div className="h-56 flex items-center justify-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-md">
-              {loading ? 'Executing 4-layer orchestrator pipeline...' : 'No simulation output yet.'}
+              {loading ? `Executing 4-layer orchestrator pipeline (${elapsedS}s)...` : 'No simulation output yet.'}
             </div>
           )}
         </div>
@@ -687,42 +821,64 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             </div>
 
             <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
-              <div className="flex items-baseline justify-between">
+              <div className="flex items-baseline justify-between gap-2">
                 <h3 className="text-sm font-semibold text-slate-900">4-Layer Execution Summary</h3>
                 <span className="text-xs font-mono text-slate-500">
-                  DAG {graph?.dag_valid ? 'Valid' : 'Issues'}
+                  {effGpus ? `${effGpus} GPUs · ` : ''}DAG {graph?.dag_valid ? 'Valid' : 'Issues'}
                 </span>
               </div>
 
               <div className="divide-y divide-slate-100 text-xs">
-                <div className="py-2 flex items-center justify-between">
-                  <span className="text-slate-600">L3 Framework Graph ({report.modes.framework_graph})</span>
-                  <span className="font-mono tabular-nums text-slate-900">
-                    {formatFixed(report.stage_timings_s.framework_graph, 4)} s ·{' '}
-                    {graph?.dense_layers ?? 0}D / {graph?.moe_layers ?? 0}MoE
+                <div className="py-2 flex items-center justify-between gap-2">
+                  <span className="text-slate-600">
+                    L3 Framework ({report.modes.framework_graph})
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-900 text-right">
+                    {formatExtractionMethod(prov?.extraction_method)} · {graph?.dense_layers ?? 0}D /{' '}
+                    {graph?.moe_layers ?? 0}MoE
                   </span>
                 </div>
-                <div className="py-2 flex items-center justify-between">
+                <div className="py-2 flex items-center justify-between gap-2">
                   <span className="text-slate-600">L2 Kernel ISA ({report.modes.kernel_isa})</span>
-                  <span className="font-mono tabular-nums text-slate-900">
-                    {formatFixed(report.stage_timings_s.kernel_isa_init, 4)} s ·{' '}
-                    {formatFixed(graph?.bound_co_coverage_pct, 1)}% .co bound
+                  <span className="font-mono tabular-nums text-slate-900 text-right">
+                    {reportUsesCycleKernel
+                      ? `${report.kernel_summary.oracle_sim_calls} sims · ${report.kernel_summary.oracle_cache_hits} hits · `
+                      : ''}
+                    {formatFixed(graph?.bound_co_coverage_pct, 1)}% .co
                   </span>
                 </div>
-                <div className="py-2 flex items-center justify-between">
+                <div className="py-2 flex items-center justify-between gap-2">
                   <span className="text-slate-600">L1 Microarch</span>
-                  <span className="font-mono text-slate-900">
-                    {report.kernel_summary.microarch_mode}
+                  <span className="font-mono text-slate-900 text-right">
+                    {formatMicroarchStatus(report.kernel_summary.microarch_mode)}
                   </span>
                 </div>
-                <div className="py-2 flex items-center justify-between">
+                <div className="py-2 flex items-center justify-between gap-2">
                   <span className="text-slate-600">L4 Serving ({report.modes.serving})</span>
-                  <span className="font-mono tabular-nums text-slate-900">
-                    {formatFixed(report.stage_timings_s.serving, 4)} s · hits{' '}
-                    {report.serving_report.oracle_hits}
+                  <span className="font-mono tabular-nums text-slate-900 text-right">
+                    {formatFixed(report.stage_timings_s.serving, 3)}s ·{' '}
+                    {report.serving_report.oracle_calls} evals / {report.serving_report.oracle_hits}{' '}
+                    hits
                   </span>
                 </div>
               </div>
+
+              {(topoWarnings.length > 0 || manifestError) && (
+                <div className="pt-2 border-t border-slate-100 space-y-1">
+                  {manifestError && (
+                    <div className="flex items-start gap-1.5 text-[11px] text-amber-800">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span className="font-mono break-words">{manifestError}</span>
+                    </div>
+                  )}
+                  {topoWarnings.map((w, idx) => (
+                    <div key={idx} className="flex items-start gap-1.5 text-[11px] text-amber-800">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -732,7 +888,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
             <h3 className="text-sm font-semibold text-slate-900">Concurrency Sweep Metrics</h3>
             <span className="text-xs text-slate-500 font-mono">
-              {results.length} sweep points
+              {results.length} sweep {results.length === 1 ? 'point' : 'points'}
             </span>
           </div>
           <div className="overflow-x-auto">

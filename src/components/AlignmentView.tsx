@@ -1,13 +1,13 @@
 import React, { useState } from 'react';
 import { RefreshCw, CheckCircle2, XCircle, AlertCircle } from 'lucide-react';
-import type { AlignmentReport, LayerMode } from '../types';
+import type { AlignmentReport, ApiErrorState, LayerMode } from '../types';
 import { formatFixed, formatSignedPct } from '../utils/simFormat';
 
 interface AlignmentViewProps {
   report: AlignmentReport | null;
   source: string;
   loading: boolean;
-  error: string | null;
+  error: ApiErrorState | null;
   onRunBenchmark: (opts: {
     kernel_mode: LayerMode;
     microarch_mode: LayerMode;
@@ -161,7 +161,19 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
           className="flex items-start gap-2 p-4 text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-lg"
         >
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{error}</span>
+          <div className="space-y-1 min-w-0 flex-1">
+            <p className="font-mono break-words">{error.message}</p>
+            {error.details && (
+              <details>
+                <summary className="text-rose-700 cursor-pointer select-none">
+                  Show diagnostic traceback
+                </summary>
+                <pre className="mt-1.5 p-2 bg-white/80 border border-rose-200 rounded text-[11px] font-mono text-rose-900 overflow-x-auto whitespace-pre-wrap">
+                  {error.details}
+                </pre>
+              </details>
+            )}
+          </div>
         </div>
       )}
 

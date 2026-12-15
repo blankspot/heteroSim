@@ -22,8 +22,20 @@ MODULE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO_ROOT = os.path.dirname(os.path.dirname(MODULE_DIR))
 
 
+def _ensure_executable(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    if os.access(path, os.X_OK):
+        return True
+    try:
+        os.chmod(path, os.stat(path).st_mode | 0o111)
+        return os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
 def find_binary(backend: str = "cpu", explicit_bin: str = "") -> str:
-    if explicit_bin and os.path.exists(explicit_bin):
+    if explicit_bin and _ensure_executable(explicit_bin):
         return explicit_bin
     name = "heterosim_gpu" if backend == "gpu" else "heterosim_cpu"
     candidates = [
@@ -31,7 +43,7 @@ def find_binary(backend: str = "cpu", explicit_bin: str = "") -> str:
         os.path.join(REPO_ROOT, name),
     ]
     for p in candidates:
-        if os.path.exists(p) and os.access(p, os.X_OK):
+        if _ensure_executable(p):
             return p
     return candidates[0]
 

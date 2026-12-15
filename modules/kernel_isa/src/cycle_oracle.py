@@ -10,6 +10,7 @@ Mechanism-strict operator & collective communication cost model:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import atexit
 import hashlib
 import shutil
@@ -20,6 +21,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 
 from .gpu_registry import (
     GPU_SHIFT,
@@ -31,6 +33,18 @@ from .gpu_registry import (
 )
 
 
+def _ensure_executable(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    if os.access(path, os.X_OK):
+        return True
+    try:
+        os.chmod(path, os.stat(path).st_mode | 0o111)
+        return os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
 def _default_microarch_bin(repo_root: str, backend: str = "cpu") -> str:
     name = "heterosim_gpu" if backend == "gpu" else "heterosim_cpu"
     cands = [
@@ -38,9 +52,27 @@ def _default_microarch_bin(repo_root: str, backend: str = "cpu") -> str:
         os.path.join(repo_root, name),
     ]
     for p in cands:
-        if os.path.exists(p) and os.access(p, os.X_OK):
+        if _ensure_executable(p):
             return p
     return cands[0]
+
+
+def _normalize_gdim_key(sharing_mode: str, grid_dim) -> str:
+    """Keep only grid_dim axes that physically affect memory addresses under `sharing_mode`."""
+    if not grid_dim:
+        return ""
+    gx = int(grid_dim[0]) if len(grid_dim) > 0 else 0
+    gy = max(1, int(grid_dim[1])) if len(grid_dim) > 1 else 1
+    gz = max(1, int(grid_dim[2])) if len(grid_dim) > 2 else 1
+    if sharing_mode == "private":
+        return ""
+    if sharing_mode == "gemm-2d":
+        return f"y={gy}"
+    if sharing_mode == "moe-decode":
+        return f"x={gx}"
+    if sharing_mode == "mla-stage1":
+        return f"y={gy},z={gz}"
+    return f"{gx},{gy},{gz}"
 
 
 class KernelSimCache:
@@ -84,6 +116,7 @@ class KernelSimCache:
             atexit.register(self.close)
         self._cal_sig = self._compute_cal_sig()
         self._zero_loop_cos = set()
+        self._lock = threading.Lock()
         self.cache = {}
         self.sim_calls = 0
         self.cache_hits = 0
@@ -140,10 +173,10 @@ class KernelSimCache:
         }
 
     def _ensure_bin(self) -> str:
-        if self.bin_path and os.path.exists(self.bin_path) and os.access(self.bin_path, os.X_OK):
+        if self.bin_path and _ensure_executable(self.bin_path):
             return self.bin_path
         resolved = _default_microarch_bin(self.repo_root, backend=self.backend)
-        if os.path.exists(resolved) and os.access(resolved, os.X_OK):
+        if _ensure_executable(resolved):
             self.bin_path = resolved
             return self.bin_path
         target = "heterosim_gpu" if self.backend == "gpu" else "heterosim_cpu"
@@ -152,16 +185,19 @@ class KernelSimCache:
             f"Build it first with `make {target}` or `make -C modules/microarch {target}`."
         )
 
-    def run_htr(self, arch: str, htr_path: str, cache_key=None) -> dict:
-        if cache_key and cache_key in self.cache:
-            self.cache_hits += 1
-            return self.cache[cache_key]
+    def run_htr(self, arch: str, htr_path: str, cache_key=None, threads_override: int | None = None) -> dict:
+        if cache_key:
+            with self._lock:
+                if cache_key in self.cache:
+                    self.cache_hits += 1
+                    return self.cache[cache_key]
         bin_path = self._ensure_bin()
+        eff_threads = max(1, int(threads_override)) if threads_override else self.threads
         cmd = [
             bin_path,
             "--arch", arch,
             "--backend", self.backend,
-            "--threads", str(self.threads),
+            "--threads", str(eff_threads),
             "--fidelity", self.fidelity,
             "--launch-cyc", "0",
             "--trace", htr_path,
@@ -174,9 +210,10 @@ class KernelSimCache:
         if p.returncode != 0:
             raise RuntimeError(f"Microarch execution failed: {p.stderr}\n{p.stdout}")
         res = self._parse_sim_output(p.stdout)
-        self.sim_calls += 1
-        if cache_key:
-            self.cache[cache_key] = res
+        with self._lock:
+            self.sim_calls += 1
+            if cache_key:
+                self.cache[cache_key] = res
         return res
 
     def _run_co_exact(
@@ -188,46 +225,51 @@ class KernelSimCache:
         sim_loops,
         sharing_mode="private",
         grid_dim=None,
+        threads_override: int | None = None,
     ):
-        gdim_str = ",".join(str(x) for x in grid_dim) if grid_dim else ""
-        key = ("co_exact_v3", arch, co_name, sim_ctas, waves, sim_loops, sharing_mode, gdim_str, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
-        if key in self.cache:
-            self.cache_hits += 1
-            return self.cache[key]
+        gdim_key = _normalize_gdim_key(sharing_mode, grid_dim)
+        key = ("co_exact_v3", arch, co_name, sim_ctas, waves, sim_loops, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
+        with self._lock:
+            if key in self.cache:
+                self.cache_hits += 1
+                return self.cache[key]
         co_path = resolve_co_path(co_name, co_dir=self.co_dir, repo_root=self.repo_root)
         tag = hashlib.md5(str(key).encode()).hexdigest()[:10]
-        htr_path = os.path.join(self.tmp_dir, f"co_{tag}.htr")
-        cmd = [
-            sys.executable,
-            self.extractor,
-            "--from-co", co_path,
-            "--cfg",
-            "--ctas", str(sim_ctas),
-            "--waves", str(waves),
-            "--loop-iters", str(sim_loops),
-            "--sharing-mode", sharing_mode,
-            "--out", htr_path,
-        ]
-        if not self.all_loops:
-            cmd.insert(4, "--primary-loop-only")
-        if gdim_str:
-            cmd += ["--grid-dim", gdim_str]
-        if self.cal_file and not self.no_cal:
-            cmd += ["--cal-file", self.cal_file]
-        p = subprocess.run(cmd, capture_output=True, text=True)
-        if p.returncode != 0:
-            raise RuntimeError(f"Extractor failed on {co_name}: {p.stderr}\n{p.stdout}")
-        res = self.run_htr(arch, htr_path)
-        m_lp = re.search(r"loops=(\d+)", p.stdout)
-        m_mf = re.search(r"MFMA=(\d+)", p.stdout)
-        res["cfg_loops"] = int(m_lp.group(1)) if m_lp else 0
-        res["mfma_static"] = int(m_mf.group(1)) if m_mf else 0
+        htr_path = os.path.join(self.tmp_dir, f"co_{tag}_{threading.get_ident()}.htr")
+        from .isa_extractor import emit_htr, parse_co_file_cached
+        bn_low = os.path.basename(co_path).lower()
+        is_ar = ("all_reduce" in bn_low or "allreduce" in bn_low)
+        cal_for_ext = self.cal_file if (self.cal_file and not self.no_cal) else ""
+        with self._lock:
+            meta, ops, summary = parse_co_file_cached(
+                co_path,
+                loop_iters=int(sim_loops),
+                is_allreduce=is_ar,
+                cfg_mode=True,
+                branch_prob=-1.0,
+                primary_loop_only=(not self.all_loops),
+                cal_file=cal_for_ext,
+            )
+        gdim_tuple = (
+            int(grid_dim[0]) if (grid_dim and len(grid_dim) > 0) else 0,
+            max(1, int(grid_dim[1])) if (grid_dim and len(grid_dim) > 1) else 1,
+            max(1, int(grid_dim[2])) if (grid_dim and len(grid_dim) > 2) else 1,
+        )
+        emit_htr(
+            htr_path, meta, ops,
+            gpus=1, ctas_per_gpu=int(sim_ctas), waves_per_cta=int(waves),
+            sharing_mode=sharing_mode, grid_dim=gdim_tuple, compact=True,
+        )
+        res = self.run_htr(arch, htr_path, threads_override=threads_override)
+        res["cfg_loops"] = int(summary.get("CFG_LOOPS", 0))
+        res["mfma_static"] = int(summary.get("MFMA", 0))
         try:
             os.remove(htr_path)
         except OSError:
             pass
-        self.cache[key] = res
-        self.save_cache()
+        with self._lock:
+            self.cache[key] = res
+            self.save_cache()
         return res
 
     def _infer_unrolled_iters(self, co_name, mfma_static):
@@ -336,18 +378,39 @@ class KernelSimCache:
                 return r["us"] * scale, r["freq_ghz"], int(r.get("cycles", 0) * scale)
             return r["us"], r["freq_ghz"], r.get("cycles", 0)
         l1, l2 = 2, 4
-        r1 = self._run_co_exact(
-            arch, co_name, sim_ctas, waves, l1,
-            sharing_mode=sharing_mode, grid_dim=grid_dim,
-        )
-        if r1.get("cfg_loops", 1) == 0:
-            self._zero_loop_cos.add(co_name)
-            baked = self._infer_unrolled_iters(co_name, r1.get("mfma_static", 64))
-            return r1["us"] * (eff_iters / baked), r1["freq_ghz"], int(r1.get("cycles", 0) * eff_iters / baked)
-        r2 = self._run_co_exact(
-            arch, co_name, sim_ctas, waves, l2,
-            sharing_mode=sharing_mode, grid_dim=grid_dim,
-        )
+        gdim_key = _normalize_gdim_key(sharing_mode, grid_dim)
+        k1 = ("co_exact_v3", arch, co_name, sim_ctas, waves, l1, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
+        k2 = ("co_exact_v3", arch, co_name, sim_ctas, waves, l2, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
+        if self.backend == "cpu" and self.threads >= 2 and (k1 not in self.cache) and (k2 not in self.cache):
+            half_th = max(1, self.threads // 2)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(
+                    self._run_co_exact, arch, co_name, sim_ctas, waves, l1,
+                    sharing_mode=sharing_mode, grid_dim=grid_dim, threads_override=half_th,
+                )
+                f2 = pool.submit(
+                    self._run_co_exact, arch, co_name, sim_ctas, waves, l2,
+                    sharing_mode=sharing_mode, grid_dim=grid_dim, threads_override=half_th,
+                )
+                r1 = f1.result()
+                r2 = f2.result()
+            if r1.get("cfg_loops", 1) == 0:
+                self._zero_loop_cos.add(co_name)
+                baked = self._infer_unrolled_iters(co_name, r1.get("mfma_static", 64))
+                return r1["us"] * (eff_iters / baked), r1["freq_ghz"], int(r1.get("cycles", 0) * eff_iters / baked)
+        else:
+            r1 = self._run_co_exact(
+                arch, co_name, sim_ctas, waves, l1,
+                sharing_mode=sharing_mode, grid_dim=grid_dim,
+            )
+            if r1.get("cfg_loops", 1) == 0:
+                self._zero_loop_cos.add(co_name)
+                baked = self._infer_unrolled_iters(co_name, r1.get("mfma_static", 64))
+                return r1["us"] * (eff_iters / baked), r1["freq_ghz"], int(r1.get("cycles", 0) * eff_iters / baked)
+            r2 = self._run_co_exact(
+                arch, co_name, sim_ctas, waves, l2,
+                sharing_mode=sharing_mode, grid_dim=grid_dim,
+            )
         if r2["us"] < r1["us"]:
             # Retry with warmer steady-state pair (3, 6) to eliminate cold-cache/DVFS window transient
             l1, l2 = 3, 6
@@ -430,8 +493,8 @@ class KernelSimCache:
     ):
         sim_ctas = min(max(1, int(mla_ctas)), max(1, int(cus)))
         sim_loops = min(max(1, int(kv_iters)), 4)
-        gdim_str = ",".join(str(x) for x in grid_dim) if grid_dim else ""
-        key = ("mla_pers", arch, co_name, sim_ctas, waves, sim_loops, reduce_bytes, gdim_str, cus, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
+        gdim_key = _normalize_gdim_key("mla-stage1", grid_dim)
+        key = ("mla_pers", arch, co_name, sim_ctas, waves, sim_loops, reduce_bytes, gdim_key, cus, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
         if key in self.cache:
             self.cache_hits += 1
             pers = self.cache[key]
@@ -440,18 +503,27 @@ class KernelSimCache:
             tag = hashlib.md5(str(key).encode()).hexdigest()[:10]
             s1_path = os.path.join(self.tmp_dir, f"mla_s1_{tag}.htr")
             s2_path = os.path.join(self.tmp_dir, f"mla_s2_{tag}.htr")
-            cmd = [
-                sys.executable, self.extractor, "--from-co", co_path, "--cfg",
-                "--ctas", str(sim_ctas), "--waves", str(waves), "--loop-iters", str(sim_loops),
-                "--sharing-mode", "mla-stage1", "--out", s1_path,
-            ]
-            if not self.all_loops:
-                cmd.insert(4, "--primary-loop-only")
-            if gdim_str:
-                cmd += ["--grid-dim", gdim_str]
-            if self.cal_file and not self.no_cal:
-                cmd += ["--cal-file", self.cal_file]
-            subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            from .isa_extractor import emit_htr, parse_co_file_cached
+            cal_for_ext = self.cal_file if (self.cal_file and not self.no_cal) else ""
+            meta, ops, _summary = parse_co_file_cached(
+                co_path,
+                loop_iters=int(sim_loops),
+                is_allreduce=False,
+                cfg_mode=True,
+                branch_prob=-1.0,
+                primary_loop_only=(not self.all_loops),
+                cal_file=cal_for_ext,
+            )
+            gdim_tuple = (
+                int(grid_dim[0]) if (grid_dim and len(grid_dim) > 0) else 0,
+                max(1, int(grid_dim[1])) if (grid_dim and len(grid_dim) > 1) else 1,
+                max(1, int(grid_dim[2])) if (grid_dim and len(grid_dim) > 2) else 1,
+            )
+            emit_htr(
+                s1_path, meta, ops,
+                gpus=1, ctas_per_gpu=int(sim_ctas), waves_per_cta=int(waves),
+                sharing_mode="mla-stage1", grid_dim=gdim_tuple, compact=True,
+            )
             # Infer Stage-1 output ST base region from s1_path so Stage-2 genuinely hits persistent L2
             s1_st_base = 0x18000000
             try:
@@ -459,7 +531,7 @@ class KernelSimCache:
                     for ln in s1f:
                         if ln.startswith("ST 0x"):
                             s1_st_base = int(ln.split()[1], 16) & ~0x3FFFFFF
-                        elif ln.startswith("ENDWAVE"):
+                        elif ln.startswith(("ENDWAVE", "ENDTEMPLATE")):
                             break
             except OSError:
                 pass
@@ -512,7 +584,7 @@ class KernelSimCache:
             self.save_cache()
         s1_res = self.run_real_co(
             arch, co_name, mla_ctas, waves, kv_iters,
-            scale_ctas_cap=cus, sharing_mode="mla-stage1", grid_dim=grid_dim,
+            scale_ctas_cap=cus, sharing_mode="mla-stage1", grid_dim=grid_dim, op_meta=op_meta,
         )
         return s1_res["us"] + pers["s2_us"]
 
@@ -524,13 +596,12 @@ class KernelSimCache:
         sim_iters = min(lines_per_wave, 16)
         iter_scale = float(lines_per_wave) / float(sim_iters)
 
-        key = ("glue", arch, tag, ctas, sim_iters, valu_per_line, self.fidelity, self.no_cal, self._cal_sig)
+        key = ("glue_v2", arch, ctas, sim_iters, valu_per_line, self.fidelity, self.no_cal, self._cal_sig)
         if key in self.cache:
             self.cache_hits += 1
             base = self.cache[key]
         else:
-            safe_tag = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(tag or "glue")).strip("_") or "glue"
-            htr_path = os.path.join(self.tmp_dir, f"glue_{safe_tag}_{ctas}_{sim_iters}.htr")
+            htr_path = os.path.join(self.tmp_dir, f"glue_{ctas}_{sim_iters}_{valu_per_line}.htr")
             with open(htr_path, "w", encoding="utf-8") as f:
                 f.write(f"# Non-AITER Glue Kernel ({tag}): {total_bytes} B\n")
                 for c in range(ctas):

@@ -1993,10 +1993,66 @@ def parse_isa_file(isa_path, cfg_mode=False, loop_iters=8, branch_prob=0.25):
     return meta, ops, summary
 
 
+_CO_PARSE_CACHE = {}
+
+
+def parse_co_file_cached(
+    co_path,
+    loop_iters=8,
+    is_allreduce=False,
+    cfg_mode=True,
+    branch_prob=-1.0,
+    primary_loop_only=True,
+    cal_file="",
+    kernel_filter="",
+):
+    """In-process cached wrapper around parse_co_file to avoid re-decoding ELF .co binaries."""
+    abs_p = os.path.abspath(co_path)
+    try:
+        st = os.stat(abs_p)
+        mtime_ns = st.st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    ext_cal = load_extractor_cal(cal_file)
+    eff_bp = float(branch_prob) if float(branch_prob) >= 0.0 else float(ext_cal["default_branch_prob"])
+    key = (
+        abs_p,
+        mtime_ns,
+        int(loop_iters),
+        bool(is_allreduce),
+        bool(cfg_mode),
+        round(eff_bp, 6),
+        bool(primary_loop_only),
+        cal_file or "",
+        kernel_filter or "",
+    )
+    hit = _CO_PARSE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    res = parse_co_file(
+        abs_p,
+        loop_iters=int(loop_iters),
+        is_allreduce=bool(is_allreduce),
+        cfg_mode=bool(cfg_mode),
+        branch_prob=eff_bp,
+        att_hits={},
+        primary_loop_only=bool(primary_loop_only),
+        ext_cal=ext_cal,
+        kernel_filter=kernel_filter,
+    )
+    _CO_PARSE_CACHE[key] = res
+    return res
+
+
 def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocprof=None,
-             sharing_mode="private", grid_dim=(0, 1, 1)):
+             sharing_mode="private", grid_dim=(0, 1, 1), compact=False):
     """Materialize `.htr` with independent physical tensor regions (grounded in rocprofv3 allocations
-    when available), CFG labels/branches, and optional inline dynamic ADDRSTREAM."""
+    when available), CFG labels/branches, and optional inline dynamic ADDRSTREAM.
+
+    When `compact=True` and no dynamic rocprofv3 overrides / multi-GPU peer offsets are active,
+    emits a single `TEMPLATE w0` block and per-wave `WAVE_FROM w0` lines that expand to the
+    exact bit-identical instruction stream and physical addresses inside `hsim_trace.h`.
+    """
     vgprs = meta["vgprs"]
     sgprs = meta.get("sgprs", 0)
     lds = meta["lds_bytes"]
@@ -2020,8 +2076,154 @@ def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocp
         for rank_i, sid in enumerate(ranked_srds):
             gemm_srd_axis[sid] = rank_i % 2  # 0 -> m_tile (A), 1 -> n_tile (B)
 
+    def _pc_bytes(ins_d, default_bytes=4):
+        s = ""
+        if ins_d.get("pc"):
+            s += f" pc=0x{ins_d['pc']:x}"
+        b = ins_d.get("bytes", default_bytes)
+        if b != 4:
+            s += f" bytes={b}"
+        return s
+
+    use_compact = bool(compact) and (gpus == 1) and (not allocs) and (not dyn_addrs) and (not flat_addrs)
+    if use_compact:
+        for ins in ops:
+            if ins.get("peer_off"):
+                use_compact = False
+                break
+
     with open(out_path, "w") as f:
         f.write(f"# HeteroSim-GPU v1.7 Native ISA/CFG Trace: {meta['kernel_name']} (vgprs={vgprs}, lds={lds}B)\n")
+        if use_compact:
+            gx = grid_dim[0] if grid_dim[0] > 0 else max(1, ctas_per_gpu)
+            gy = max(1, grid_dim[1])
+            gz = max(1, grid_dim[2])
+            f.write("TEMPLATE w0\n")
+            for ins in ops:
+                op = ins["op"]
+                if op == "LABEL":
+                    f.write(f"LABEL {ins['name']}\n")
+                elif op == "BR":
+                    f.write(f"BR {ins['target']}{_pc_bytes(ins)}\n")
+                elif op == "CBR":
+                    m = ins.get("mode", "prob")
+                    pb = _pc_bytes(ins)
+                    div_a = " div=1" if ins.get("div") else ""
+                    if m == "loop":
+                        f.write(f"CBR {ins['target']} loop={ins['trip']} stride={ins.get('stride', 0)}{pb}\n")
+                    elif m == "mask":
+                        f.write(f"CBR {ins['target']} mask=0x{ins['mask']:x}{pb}{div_a}\n")
+                    else:
+                        f.write(f"CBR {ins['target']} prob={ins.get('prob', 0.5):.4f}{pb}{div_a}\n")
+                elif op == "LOOP":
+                    f.write(f"LOOP {ins['count']} {ins['stride']}\n")
+                elif op == "ENDLOOP":
+                    f.write("ENDLOOP\n")
+                elif op == "SETPRIO":
+                    f.write(f"SETPRIO {ins['prio']}{_pc_bytes(ins)}\n")
+                elif op == "NOP":
+                    f.write(f"NOP {ins.get('count', 1)}{_pc_bytes(ins)}\n")
+                elif op in ("ALU", "SALU", "SFU", "SMEM"):
+                    rt = f" {ins['rate']}" if (op == "ALU" and ins.get("rate")) else ""
+                    s2_attr = f" src2={ins['s2']}" if ins.get("s2", -1) >= 0 else ""
+                    f.write(f"{op} {ins['dst']} {ins['s0']} {ins['s1']}{rt}{s2_attr}{_pc_bytes(ins)}\n")
+                elif op == "MFMA":
+                    extra = ""
+                    if ins.get("s2", -1) >= 0:
+                        extra += f" src2={ins['s2']}"
+                    if ins.get("dw", 1) > 1:
+                        extra += f" dw={ins['dw']} s0w={ins.get('s0w', 2)} s1w={ins.get('s1w', 2)} s2w={ins.get('s2w', ins['dw'])}"
+                    extra += _pc_bytes(ins, default_bytes=8)
+                    f.write(f"MFMA {ins['aux']} {ins['dst']} {ins['s0']} {ins['s1']}{extra}\n")
+                elif op in ("LDS", "LDS_ATOMIC"):
+                    extra = ""
+                    if ins.get("s2", -1) >= 0:
+                        extra += f" src2={ins['s2']}"
+                    if ins.get("dw", 1) > 1:
+                        extra += f" dw={ins['dw']}"
+                    if ins.get("s1w", 1) > 1:
+                        extra += f" s1w={ins['s1w']}"
+                    if ins.get("s2w", 1) > 1:
+                        extra += f" s2w={ins['s2w']}"
+                    extra += _pc_bytes(ins)
+                    f.write(f"{op} {ins['stride']} {ins['dst']} {ins['s0']} {ins['s1']} {ins['width']}{extra}\n")
+                elif op in ("LD", "ATOMIC", "ST", "ASYNC"):
+                    # grp=0: default private cta_off; grp=1/2: sharing-mode axis offsets
+                    grp = 0
+                    if sharing_mode == "mla-stage1":
+                        role = ins["srd_id"] % 3
+                        if role == 0:
+                            grp = 1
+                        elif role == 1:
+                            grp = 2
+                    elif sharing_mode == "moe-decode":
+                        if ins["srd_id"] % 2 == 0:
+                            grp = 1
+                    elif sharing_mode == "gemm-2d":
+                        if op in ("LD", "ASYNC"):
+                            axis = gemm_srd_axis.get(int(ins["srd_id"]), int(ins["srd_id"]) % 2)
+                            grp = 1 if axis == 0 else 2
+                    srd_base = 0x10000000 + (ins["srd_id"] * 0x04000000)
+                    base_addr = srd_base + ins["imm_off"]
+                    mods = " ".join(ins["mods"])
+                    pb = _pc_bytes(ins)
+                    grp_attr = f" grp={grp}" if grp != 0 else ""
+                    if op in ("LD", "ATOMIC"):
+                        dw_attr = f" dw={ins['dw']}" if ins.get("dw", 1) > 1 else ""
+                        f.write(f"{op} 0x{base_addr:x} {ins['nlines']} {ins['dst']} {ins['s0']} {ins['s1']}"
+                                + (f" {mods}" if mods else "") + dw_attr + grp_attr + pb + "\n")
+                    elif op == "ST":
+                        sw_attr = f" s0w={ins['s0w']}" if ins.get("s0w", 1) > 1 else ""
+                        f.write(f"ST 0x{base_addr:x} {ins['nlines']} {ins['s0']} {ins['s1']}"
+                                + (f" {mods}" if mods else "") + sw_attr + grp_attr + pb + "\n")
+                    else:
+                        f.write(f"ASYNC 0x{base_addr:x} {ins['nlines']}"
+                                + (f" {mods}" if mods else "") + grp_attr + pb + "\n")
+                elif op == "WAITCNT":
+                    vs = ins.get("vs", -1)
+                    pb = _pc_bytes(ins)
+                    if vs >= 0:
+                        f.write(f"WAITCNT {ins['vm']} {ins['lg']} {vs}{pb}\n")
+                    else:
+                        f.write(f"WAITCNT {ins['vm']} {ins['lg']}{pb}\n")
+                elif op == "DEPCTR":
+                    f.write(f"DEPCTR {ins.get('dep', 0)}{_pc_bytes(ins)}\n")
+                elif op == "BARRIER":
+                    f.write(f"BARRIER{_pc_bytes(ins)}\n")
+                elif op == "EXIT":
+                    f.write(f"EXIT{_pc_bytes(ins)}\n")
+            f.write("ENDTEMPLATE\n")
+            for cta in range(ctas_per_gpu):
+                f.write(f"WG gpu=0 xcd={cta % 8} vgprs={vgprs} sgprs={sgprs} lds={lds}\n")
+                if sharing_mode == "mla-stage1":
+                    b_idx = cta // (gy * gz)
+                    rem = cta % (gy * gz)
+                    y_idx = rem // gz
+                    z_idx = rem % gz
+                    base1 = (b_idx * gz + z_idx) * 65536
+                    base2 = (b_idx * gy + y_idx) * 65536
+                    for w in range(waves_per_cta):
+                        w_off = w * 4096
+                        f.write(f"WAVE_FROM w0 off0=0x{cta * 65536 + w_off:x} off1=0x{base1 + w_off:x} off2=0x{base2 + w_off:x}\n")
+                elif sharing_mode == "moe-decode":
+                    base1 = (cta % gx) * 65536
+                    for w in range(waves_per_cta):
+                        w_off = w * 4096
+                        f.write(f"WAVE_FROM w0 off0=0x{cta * 65536 + w_off:x} off1=0x{base1 + w_off:x}\n")
+                elif sharing_mode == "gemm-2d":
+                    m_tile = cta // gy
+                    n_tile = cta % gy
+                    base1 = m_tile * 65536
+                    base2 = n_tile * 65536
+                    for w in range(waves_per_cta):
+                        w_off = w * 4096
+                        f.write(f"WAVE_FROM w0 off0=0x{cta * 65536 + w_off:x} off1=0x{base1 + w_off:x} off2=0x{base2 + w_off:x}\n")
+                else:
+                    for w in range(waves_per_cta):
+                        f.write(f"WAVE_FROM w0 off0=0x{cta * 65536 + w * 4096:x}\n")
+                f.write("ENDWG\n")
+            return
+
         for g in range(gpus):
             for cta in range(ctas_per_gpu):
                 f.write(f"WG gpu={g} xcd={cta % 8} vgprs={vgprs} sgprs={sgprs} lds={lds}\n")
@@ -2040,14 +2242,6 @@ def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocp
                             chunk = " ".join(f"0x{a:x}" for a in w_addrs[k0:k0+16])
                             f.write(f"ADDRSTREAM {chunk}\n")
 
-                    def _pc_bytes(ins_d, default_bytes=4):
-                        s = ""
-                        if ins_d.get("pc"):
-                            s += f" pc=0x{ins_d['pc']:x}"
-                        b = ins_d.get("bytes", default_bytes)
-                        if b != 4:
-                            s += f" bytes={b}"
-                        return s
                     cta_off = cta * 65536 + w * 4096
                     gx = grid_dim[0] if grid_dim[0] > 0 else max(1, ctas_per_gpu)
                     gy = max(1, grid_dim[1])

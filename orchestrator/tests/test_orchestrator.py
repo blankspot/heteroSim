@@ -46,6 +46,8 @@ def test_per_module_mode_routing_and_artifacts():
 
         assert rep_fast.modes == {"framework_graph": "fast", "kernel_isa": "fast", "microarch": "fast", "serving": "fast"}
         assert rep_mixed.modes == {"framework_graph": "cycle", "kernel_isa": "fast", "microarch": "fast", "serving": "cycle"}
+        assert rep_fast.kernel_summary.get("effective_gpus") == 8, f"Expected 8 GPUs, got {rep_fast.kernel_summary}"
+        assert rep_mixed.kernel_summary.get("effective_gpus") == 8, f"Expected 8 GPUs under cycle L3, got {rep_mixed.kernel_summary}"
 
         # Check all expected stage artifacts exist both in-memory and in persisted e2e_report.json
         reloaded = E2EPipelineReport.from_json(rep_mixed.artifacts["e2e_report"])

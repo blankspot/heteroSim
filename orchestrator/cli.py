@@ -144,26 +144,14 @@ def cmd_run(args) -> int:
     return 0
 
 
-def _split_cache_path(path: str, tag: str) -> str:
-    root, ext = os.path.splitext(path)
-    return f"{root}.{tag}{ext or '.json'}"
-
-
 def cmd_compare(args) -> int:
     base_cfg = _build_cfg_from_args(args)
     cfg_a = copy.deepcopy(base_cfg)
     cfg_b = copy.deepcopy(base_cfg)
     cfg_a.modes = parse_modes_string(args.modes_a, base=cfg_a.modes)
     cfg_b.modes = parse_modes_string(args.modes_b, base=cfg_b.modes)
-    if (
-        base_cfg.cache_json
-        and cfg_a.modes.kernel_isa == "cycle"
-        and cfg_b.modes.kernel_isa == "cycle"
-        and cfg_a.modes.microarch != cfg_b.modes.microarch
-    ):
-        # Isolate oracle cache files when comparing different L1 microarch fidelities.
-        cfg_a.cache_json = _split_cache_path(base_cfg.cache_json, f"a_{cfg_a.modes.microarch}")
-        cfg_b.cache_json = _split_cache_path(base_cfg.cache_json, f"b_{cfg_b.modes.microarch}")
+    # Note: CycleKernelOracle cache keys already include (fidelity, no_cal, all_loops, cal_sig),
+    # so Run A and Run B safely share base_cfg.cache_json without cross-fidelity contamination.
     if args.out_dir:
         cfg_a.out_dir = os.path.join(args.out_dir, "run_a")
         cfg_b.out_dir = os.path.join(args.out_dir, "run_b")

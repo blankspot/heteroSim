@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   GitCompare,
@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type {
   AlignmentReport,
+  ApiErrorState,
   CatalogResponse,
   CompareRequest,
   ComparisonReport,
@@ -31,6 +32,51 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.FC<{ className?: 
   { id: 'catalog', label: 'Profiles & Kernels', icon: Layers },
 ];
 
+export const PROFILE_DEFAULTS: Record<string, Partial<SimulationRequest>> = {
+  inferencex_dsr1_mi300x_sglang_v0519: {
+    model: 'deepseek-r1-671b',
+    gpu: 'mi300x',
+    parallel: 'ep8',
+    mtp_k: 0,
+  },
+  sglang_mi300x_dsv3_mtp_v050: {
+    model: 'deepseek-r1-671b',
+    gpu: 'mi300x',
+    parallel: 'ep8',
+    mtp_k: 2,
+  },
+  sglang_mi350x_kimi_k25_v059: {
+    model: 'kimi-k2.5',
+    gpu: 'mi350x',
+    parallel: 'tp4',
+    mtp_k: 0,
+  },
+  vllm_mi300x_glm53_dp8ep8_v028: {
+    model: 'glm-5.3-fp8',
+    gpu: 'mi300x',
+    parallel: 'dp8ep8',
+    mtp_k: 0,
+  },
+  vllm_mi355x_dsr1_fp8_v0101: {
+    model: 'deepseek-r1-671b',
+    gpu: 'mi355x',
+    parallel: 'tp8',
+    mtp_k: 0,
+  },
+  vllm_mi355x_quickreduce_v0202: {
+    model: 'qwen2.5-72b',
+    gpu: 'mi355x',
+    parallel: 'tp2',
+    mtp_k: 0,
+  },
+  vllm_mi355x_qwen3_235b_v0101: {
+    model: 'qwen3-235b-a22b',
+    gpu: 'mi355x',
+    parallel: 'tp8',
+    mtp_k: 0,
+  },
+};
+
 const DEFAULT_SIM_CONFIG: SimulationRequest = {
   profile: 'inferencex_dsr1_mi300x_sglang_v0519',
   model: 'deepseek-r1-671b',
@@ -50,6 +96,23 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
   prefix_hit_rate: 0.0,
 };
 
+function useElapsedSeconds(active: boolean): number {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!active) {
+      setElapsed(0);
+      return;
+    }
+    const start = Date.now();
+    setElapsed(0);
+    const id = window.setInterval(() => {
+      setElapsed(Math.floor((Date.now() - start) / 1000));
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [active]);
+  return elapsed;
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<TabId>('simulator');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -61,18 +124,46 @@ export function App() {
   const [simReport, setSimReport] = useState<E2EPipelineReport | null>(null);
   const [simMarkdown, setSimMarkdown] = useState('');
   const [simLoading, setSimLoading] = useState(false);
-  const [simError, setSimError] = useState<string | null>(null);
+  const [simError, setSimError] = useState<ApiErrorState | null>(null);
+  const simAbortRef = useRef<AbortController | null>(null);
+  const simSeqRef = useRef(0);
 
   const [compareResult, setCompareResult] = useState<ComparisonReport | null>(null);
   const [compareLoading, setCompareLoading] = useState(false);
-  const [compareError, setCompareError] = useState<string | null>(null);
+  const [compareError, setCompareError] = useState<ApiErrorState | null>(null);
+  const compareAbortRef = useRef<AbortController | null>(null);
+  const compareSeqRef = useRef(0);
 
   const [alignmentReport, setAlignmentReport] = useState<AlignmentReport | null>(null);
   const [alignmentSource, setAlignmentSource] = useState('tools/alignment_out/alignment_report.json');
   const [alignmentLoading, setAlignmentLoading] = useState(false);
-  const [alignmentError, setAlignmentError] = useState<string | null>(null);
+  const [alignmentError, setAlignmentError] = useState<ApiErrorState | null>(null);
+  const alignmentAbortRef = useRef<AbortController | null>(null);
+  const alignmentSeqRef = useRef(0);
+
+  const simElapsedS = useElapsedSeconds(simLoading);
+  const compareElapsedS = useElapsedSeconds(compareLoading);
+
+  const cancelSimulation = useCallback(() => {
+    simAbortRef.current?.abort();
+    simAbortRef.current = null;
+    simSeqRef.current += 1;
+    setSimLoading(false);
+  }, []);
+
+  const cancelComparison = useCallback(() => {
+    compareAbortRef.current?.abort();
+    compareAbortRef.current = null;
+    compareSeqRef.current += 1;
+    setCompareLoading(false);
+  }, []);
 
   const runSimulation = useCallback(async (req: SimulationRequest) => {
+    simAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    simAbortRef.current = ctrl;
+    const seq = ++simSeqRef.current;
+
     setSimLoading(true);
     setSimError(null);
     try {
@@ -80,21 +171,39 @@ export function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(req),
+        signal: ctrl.signal,
       });
       const data = await resp.json();
+      if (seq !== simSeqRef.current) return;
       if (!resp.ok) {
-        throw new Error(data.error || `HTTP ${resp.status}`);
+        setSimError({
+          message: data.error || `HTTP ${resp.status}`,
+          details: typeof data.details === 'string' ? data.details : undefined,
+        });
+        return;
       }
       setSimReport(data.report);
       setSimMarkdown(data.markdown ?? '');
     } catch (err) {
-      setSimError(err instanceof Error ? err.message : 'Simulation failed');
+      if (seq !== simSeqRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setSimError({
+        message: err instanceof Error ? err.message : 'Simulation failed',
+      });
     } finally {
-      setSimLoading(false);
+      if (seq === simSeqRef.current) {
+        setSimLoading(false);
+        simAbortRef.current = null;
+      }
     }
   }, []);
 
   const runComparison = useCallback(async (req: CompareRequest) => {
+    compareAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    compareAbortRef.current = ctrl;
+    const seq = ++compareSeqRef.current;
+
     setCompareLoading(true);
     setCompareError(null);
     try {
@@ -102,34 +211,64 @@ export function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(req),
+        signal: ctrl.signal,
       });
       const data = await resp.json();
+      if (seq !== compareSeqRef.current) return;
       if (!resp.ok) {
-        throw new Error(data.error || `HTTP ${resp.status}`);
+        setCompareError({
+          message: data.error || `HTTP ${resp.status}`,
+          details: typeof data.details === 'string' ? data.details : undefined,
+        });
+        return;
       }
       setCompareResult(data);
     } catch (err) {
-      setCompareError(err instanceof Error ? err.message : 'Comparison failed');
+      if (seq !== compareSeqRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setCompareError({
+        message: err instanceof Error ? err.message : 'Comparison failed',
+      });
     } finally {
-      setCompareLoading(false);
+      if (seq === compareSeqRef.current) {
+        setCompareLoading(false);
+        compareAbortRef.current = null;
+      }
     }
   }, []);
 
   const loadSavedAlignment = useCallback(async () => {
+    alignmentAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    alignmentAbortRef.current = ctrl;
+    const seq = ++alignmentSeqRef.current;
+
     setAlignmentLoading(true);
     setAlignmentError(null);
     try {
-      const resp = await fetch('/api/alignment');
+      const resp = await fetch('/api/alignment', { signal: ctrl.signal });
       const data = await resp.json();
+      if (seq !== alignmentSeqRef.current) return;
       if (!resp.ok) {
-        throw new Error(data.error || `HTTP ${resp.status}`);
+        setAlignmentError({
+          message: data.error || `HTTP ${resp.status}`,
+          details: typeof data.details === 'string' ? data.details : undefined,
+        });
+        return;
       }
       setAlignmentReport(data.report);
       setAlignmentSource(data.source ?? 'saved');
     } catch (err) {
-      setAlignmentError(err instanceof Error ? err.message : 'Failed to load alignment report');
+      if (seq !== alignmentSeqRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setAlignmentError({
+        message: err instanceof Error ? err.message : 'Failed to load alignment report',
+      });
     } finally {
-      setAlignmentLoading(false);
+      if (seq === alignmentSeqRef.current) {
+        setAlignmentLoading(false);
+        alignmentAbortRef.current = null;
+      }
     }
   }, []);
 
@@ -139,6 +278,11 @@ export function App() {
       microarch_mode: LayerMode;
       serving_mode: LayerMode;
     }) => {
+      alignmentAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      alignmentAbortRef.current = ctrl;
+      const seq = ++alignmentSeqRef.current;
+
       setAlignmentLoading(true);
       setAlignmentError(null);
       try {
@@ -146,17 +290,30 @@ export function App() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(opts),
+          signal: ctrl.signal,
         });
         const data = await resp.json();
+        if (seq !== alignmentSeqRef.current) return;
         if (!resp.ok) {
-          throw new Error(data.error || `HTTP ${resp.status}`);
+          setAlignmentError({
+            message: data.error || `HTTP ${resp.status}`,
+            details: typeof data.details === 'string' ? data.details : undefined,
+          });
+          return;
         }
         setAlignmentReport(data.report);
         setAlignmentSource(data.source ?? 'live');
       } catch (err) {
-        setAlignmentError(err instanceof Error ? err.message : 'Benchmark failed');
+        if (seq !== alignmentSeqRef.current) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setAlignmentError({
+          message: err instanceof Error ? err.message : 'Benchmark failed',
+        });
       } finally {
-        setAlignmentLoading(false);
+        if (seq === alignmentSeqRef.current) {
+          setAlignmentLoading(false);
+          alignmentAbortRef.current = null;
+        }
       }
     },
     []
@@ -186,59 +343,18 @@ export function App() {
 
     return () => {
       active = false;
+      simAbortRef.current?.abort();
+      compareAbortRef.current?.abort();
+      alignmentAbortRef.current?.abort();
     };
   }, [runSimulation, loadSavedAlignment]);
 
   const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? 'Simulator';
 
   const handleSelectProfileFromCatalog = (profileId: string) => {
-    const profileDefaults: Record<string, Partial<SimulationRequest>> = {
-      inferencex_dsr1_mi300x_sglang_v0519: {
-        model: 'deepseek-r1-671b',
-        gpu: 'mi300x',
-        parallel: 'ep8',
-        mtp_k: 0,
-      },
-      sglang_mi300x_dsv3_mtp_v050: {
-        model: 'deepseek-r1-671b',
-        gpu: 'mi300x',
-        parallel: 'ep8',
-        mtp_k: 2,
-      },
-      sglang_mi350x_kimi_k25_v059: {
-        model: 'kimi-k2.5',
-        gpu: 'mi350x',
-        parallel: 'tp4',
-        mtp_k: 0,
-      },
-      vllm_mi300x_glm53_dp8ep8_v028: {
-        model: 'glm-5.3-fp8',
-        gpu: 'mi300x',
-        parallel: 'dp8ep8',
-        mtp_k: 0,
-      },
-      vllm_mi355x_dsr1_fp8_v0101: {
-        model: 'deepseek-r1-671b',
-        gpu: 'mi355x',
-        parallel: 'tp8',
-        mtp_k: 0,
-      },
-      vllm_mi355x_quickreduce_v0202: {
-        model: 'qwen2.5-72b',
-        gpu: 'mi355x',
-        parallel: 'tp2',
-        mtp_k: 0,
-      },
-      vllm_mi355x_qwen3_235b_v0101: {
-        model: 'qwen3-235b-a22b',
-        gpu: 'mi355x',
-        parallel: 'tp8',
-        mtp_k: 0,
-      },
-    };
     const next: SimulationRequest = {
       ...simConfig,
-      ...(profileDefaults[profileId] ?? {}),
+      ...(PROFILE_DEFAULTS[profileId] ?? {}),
       profile: profileId,
     };
     setSimConfig(next);
@@ -371,7 +487,7 @@ export function App() {
             className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             <Play className="w-3.5 h-3.5" />
-            {simLoading ? 'Running...' : 'Quick Run'}
+            {simLoading ? `Running (${simElapsedS}s)...` : 'Quick Run'}
           </button>
         </header>
 
@@ -395,10 +511,13 @@ export function App() {
                   report={simReport}
                   markdown={simMarkdown}
                   loading={simLoading}
+                  elapsedS={simElapsedS}
                   error={simError}
                   config={simConfig}
+                  profileDefaults={PROFILE_DEFAULTS}
                   onConfigChange={setSimConfig}
                   onRun={runSimulation}
+                  onCancel={cancelSimulation}
                 />
               )}
 
@@ -407,8 +526,11 @@ export function App() {
                   catalog={catalog}
                   result={compareResult}
                   loading={compareLoading}
+                  elapsedS={compareElapsedS}
                   error={compareError}
+                  profileDefaults={PROFILE_DEFAULTS}
                   onCompare={runComparison}
+                  onCancel={cancelComparison}
                 />
               )}
 

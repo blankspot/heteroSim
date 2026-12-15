@@ -14,7 +14,9 @@ gpu: heterosim_gpu
 
 heterosim_cpu:
 	$(MAKE) -C $(MICROARCH_DIR) heterosim_cpu
+	chmod +x $(MICROARCH_DIR)/heterosim_cpu
 	cp -f $(MICROARCH_DIR)/heterosim_cpu ./heterosim_cpu
+	chmod +x ./heterosim_cpu
 
 heterosim_cpu_chk:
 	$(MAKE) -C $(MICROARCH_DIR) heterosim_cpu_chk

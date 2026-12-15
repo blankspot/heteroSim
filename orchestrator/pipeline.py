@@ -31,6 +31,12 @@ from modules.serving.analyzer import format_markdown_report as format_serving_md
 
 def _resolve_eff_gpus(bundle: FrameworkBundle, fallback_parallel: str) -> int:
     """Resolve effective GPU count from Stage 1 FrameworkBundle before falling back to parallel string."""
+    topo = (bundle.provenance or {}).get("topology") if isinstance(bundle.provenance, dict) else None
+    if isinstance(topo, dict):
+        ws = topo.get("world_size")
+        if isinstance(ws, (int, float)) and int(ws) > 0:
+            return int(ws)
+
     for container in (bundle.hbm_budget, bundle.framework_profile):
         if not isinstance(container, dict):
             continue
@@ -44,6 +50,8 @@ def _resolve_eff_gpus(bundle: FrameworkBundle, fallback_parallel: str) -> int:
         if isinstance(tp, (int, float)) and int(tp) > 0:
             dp_n = int(dp) if isinstance(dp, (int, float)) and int(dp) > 0 else 1
             pp_n = int(pp) if isinstance(pp, (int, float)) and int(pp) > 0 else 1
+            if container.get("enable_dp_attention") and dp_n > 1 and int(tp) == dp_n:
+                return int(tp) * pp_n
             return int(tp) * dp_n * pp_n
 
     p = str(bundle.parallel or fallback_parallel or "").strip().lower()

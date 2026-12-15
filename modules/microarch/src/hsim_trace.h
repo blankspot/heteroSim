@@ -59,15 +59,23 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
   grid.clear();
 
   struct PendingFixup { size_t inst_idx = 0; std::string label; BranchMode mode = BR_PROB; };
-  bool in_wg = false, in_wave = false;
+  struct WaveTemplate {
+    std::vector<Inst> insts;
+    std::vector<uint8_t> addr_grps;  // 0..3 for VMEM ops, 255 otherwise
+  };
+  bool in_wg = false, in_wave = false, in_template = false;
+  std::string cur_template_name;
   Workgroup cur_wg;
   std::vector<Inst> cur_wave;
+  std::vector<uint8_t> cur_wave_grps;
   std::vector<uint64_t> cur_wave_addrs;
   std::unordered_map<std::string, size_t> labels;
   std::vector<PendingFixup> fixups;
+  std::unordered_map<std::string, WaveTemplate> templates;
 
-  auto emit = [&](const Inst& inst) {
+  auto emit = [&](const Inst& inst, uint8_t grp = 255) {
     cur_wave.push_back(inst);
+    if (in_template) cur_wave_grps.push_back(grp);
   };
 
   std::string line;
@@ -83,6 +91,67 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
     if (tok == "HEADER") {
       // Optional trace-level metadata line (e.g. `HEADER waves_per_wg=8`)
       continue;
+    } else if (tok == "TEMPLATE") {
+      if (!(iss >> cur_template_name)) {
+        std::fprintf(stderr, "%s:%d: TEMPLATE missing name\n", path.c_str(), lineno);
+        return false;
+      }
+      in_template = true;
+      cur_wave.clear();
+      cur_wave_grps.clear();
+      cur_wave_addrs.clear();
+      labels.clear();
+      fixups.clear();
+    } else if (tok == "ENDTEMPLATE") {
+      if (in_template) {
+        if (cur_wave.empty() || cur_wave.back().op != OP_EXIT) {
+          Inst ex; ex.op = OP_EXIT; cur_wave.push_back(ex); cur_wave_grps.push_back(255);
+        }
+        for (const auto& fx : fixups) {
+          auto it = labels.find(fx.label);
+          if (it == labels.end()) {
+            std::fprintf(stderr, "%s:%d: undefined CFG label '%s'\n", path.c_str(), lineno, fx.label.c_str());
+            return false;
+          }
+          cur_wave[fx.inst_idx].aux = branch_aux((uint32_t)it->second, fx.mode);
+        }
+        WaveTemplate wt;
+        wt.insts = std::move(cur_wave);
+        wt.addr_grps = std::move(cur_wave_grps);
+        templates[cur_template_name] = std::move(wt);
+      }
+      in_template = false;
+      cur_template_name.clear();
+    } else if (tok == "WAVE_FROM") {
+      std::string tname;
+      if (!(iss >> tname)) {
+        std::fprintf(stderr, "%s:%d: WAVE_FROM missing template name\n", path.c_str(), lineno);
+        return false;
+      }
+      auto it = templates.find(tname);
+      if (it == templates.end()) {
+        std::fprintf(stderr, "%s:%d: unknown TEMPLATE '%s'\n", path.c_str(), lineno, tname.c_str());
+        return false;
+      }
+      uint64_t offs[4] = {0, 0, 0, 0};
+      std::string kv;
+      while (iss >> kv) {
+        if (kv.rfind("off0=", 0) == 0) offs[0] = parse_u64(kv.substr(5));
+        else if (kv.rfind("off1=", 0) == 0) offs[1] = parse_u64(kv.substr(5));
+        else if (kv.rfind("off2=", 0) == 0) offs[2] = parse_u64(kv.substr(5));
+        else if (kv.rfind("off3=", 0) == 0) offs[3] = parse_u64(kv.substr(5));
+      }
+      if (in_wg) {
+        const WaveTemplate& wt = it->second;
+        std::vector<Inst> insts = wt.insts;
+        const size_t n = insts.size();
+        for (size_t i = 0; i < n; ++i) {
+          uint8_t g = wt.addr_grps[i];
+          if (g < 4) insts[i].addr += offs[g];
+        }
+        cur_wg.waves.push_back(std::move(insts));
+        cur_wg.wave_addrs.emplace_back();
+      }
     } else if (tok == "WG") {
       if (in_wg) {
         std::fprintf(stderr, "WARN: %s:%d: nested/unclosed WG before new WG\n", path.c_str(), lineno);
@@ -128,11 +197,11 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
       std::string sc, ss;
       if (iss >> sc) lb.aux = (uint32_t)std::max(0, parse_i32(sc));
       if (iss >> ss) lb.addr = parse_u64(ss);
-      cur_wave.push_back(lb);
+      emit(lb);
     } else if (tok == "ENDLOOP") {
       Inst le; le.op = OP_LOOP_END;
-      cur_wave.push_back(le);
-    } else if (in_wave) {
+      emit(le);
+    } else if (in_wave || in_template) {
       Inst ins;
       std::string a1, a2, a3, a4, a5;
       if (tok == "LABEL") {
@@ -225,47 +294,50 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         emit(ins);
       } else if (tok == "LD" || tok == "ATOMIC") {
         ins.op = (tok == "LD") ? OP_LD : OP_ATOMIC;
-        uint32_t stride = 1; uint8_t flags = MEM_NONE;
+        uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0;
         if (iss >> a1) ins.addr = parse_u64(a1);
         if (iss >> a2) ins.nlines = (uint16_t)parse_i32(a2);
         int reg_idx = 0;
         std::string extra;
         while (iss >> extra) {
           if (apply_cycle_attr(ins, extra)) continue;
+          else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(3, parse_i32(extra.substr(4)))); continue; }
           else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
           else if (reg_idx == 0) { ins.dst = (int16_t)parse_i32(extra); ++reg_idx; }
           else if (reg_idx == 1) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
           else if (reg_idx == 2) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
         }
         ins.aux = mem_aux(stride, flags);
-        emit(ins);
+        emit(ins, grp);
       } else if (tok == "ST") {
         ins.op = OP_ST;
-        uint32_t stride = 1; uint8_t flags = MEM_NONE;
+        uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0;
         if (iss >> a1) ins.addr = parse_u64(a1);
         if (iss >> a2) ins.nlines = (uint16_t)parse_i32(a2);
         int reg_idx = 0;
         std::string extra;
         while (iss >> extra) {
           if (apply_cycle_attr(ins, extra)) continue;
+          else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(3, parse_i32(extra.substr(4)))); continue; }
           else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
           else if (reg_idx == 0) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
           else if (reg_idx == 1) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
         }
         ins.aux = mem_aux(stride, flags);
-        emit(ins);
+        emit(ins, grp);
       } else if (tok == "ASYNC") {
         ins.op = OP_CP_ASYNC;
-        uint32_t stride = 1; uint8_t flags = MEM_NONE;
+        uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0;
         if (iss >> a1) ins.addr = parse_u64(a1);
         if (iss >> a2) ins.nlines = (uint16_t)parse_i32(a2);
         std::string extra;
         while (iss >> extra) {
           if (apply_cycle_attr(ins, extra)) continue;
+          else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(3, parse_i32(extra.substr(4)))); continue; }
           else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
         }
         ins.aux = mem_aux(stride, flags);
-        emit(ins);
+        emit(ins, grp);
       } else if (tok == "LDS" || tok == "LDS_ATOMIC") {
         ins.op = (tok == "LDS_ATOMIC") ? OP_LDS_ATOMIC : OP_LDS;
         uint32_t stride = 1;

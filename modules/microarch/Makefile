@@ -2,7 +2,7 @@ CXX  ?= g++
 NVCC ?= nvcc
 ARCH ?= sm_89
 
-CXXFLAGS = -O2 -std=c++17 -Wall -Wextra -fopenmp -Isrc
+CXXFLAGS = -O3 -std=c++17 -Wall -Wextra -fopenmp -Isrc
 NVCCFLAGS = -O2 -std=c++17 -arch=$(ARCH) -Xcompiler -fopenmp -Isrc
 DEPS = src/hsim_calibration.h src/hsim_model.h src/hsim_arch.h src/hsim_backend.h src/hsim_core.h src/hsim_trace.h
 

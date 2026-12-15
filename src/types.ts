@@ -139,6 +139,11 @@ export interface ReferenceComparison {
   tot_mape_pct: number;
 }
 
+export interface ApiErrorState {
+  message: string;
+  details?: string;
+}
+
 export interface E2EPipelineReport {
   modes: ModuleModes;
   config: Record<string, unknown>;
@@ -150,6 +155,15 @@ export interface E2EPipelineReport {
     gpu: string;
     gfx_arch: string;
     parallel: string;
+    provenance?: {
+      layer_mode?: string;
+      profile_source?: string;
+      extraction_method?: string;
+      graph_method?: string;
+      parsed_env_count?: number;
+      parsed_launch_overrides?: Record<string, unknown>;
+      topology_warnings?: string[];
+    };
     hbm_summary: HbmBudget;
     graph_summary: {
       dense_layers: number;
@@ -167,9 +181,12 @@ export interface E2EPipelineReport {
   kernel_summary: {
     mode: string;
     microarch_mode: string;
+    effective_gpu?: string;
+    effective_gpus?: number;
     oracle_sim_calls: number;
     oracle_cache_hits: number;
     manifest_path: string;
+    manifest_error?: string;
   };
   serving_report: {
     mode: string;
