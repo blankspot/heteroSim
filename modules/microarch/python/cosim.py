@@ -8,9 +8,16 @@ L1-memio fabric engine on a single event timeline:
     cycle-level kernel output: `cycles / freq_ghz / 1000` us);
   - each task may launch fabric flows at task start (`flows_start`, true overlap) or at
     task end (`flows_end`, followed by async/pipelined comm);
-  - tasks and flows have explicit dependencies (`depends_on` task/flow IDs), so the
-    scheduler captures real per-flow/packet release times instead of a single
-    `max(compute_us, io_makespan)` window;
+  - **kernel memory scoreboard coupling**: a task may declare `wait_flows` (plus optional
+    `load_issue_us`): those flows are issued on the task's GPU at `start + load_issue_us`
+    and the task cannot retire until its scoreboard clears (all waited flows complete);
+    the excess beyond the task's base compute duration is reported as scoreboard stall;
+  - **shared cycle clock** (`clock="cycle"`): every event timestamp is quantized to the
+    integer GPU clock grid (`1 / (freq_ghz * 1000)` us), matching the C++ `SharedCycleClock`
+    used by the kernel data-plane backend;
+  - **packet/credit feedback** (`fabric_fidelity="packet"`): the co-sim fixed-point feeds
+    real packet/credit/DCQCN flow completion times from the packet-mode fabric engine back
+    into task scoreboards and flow starts, iterating until task/flow times converge;
   - computes overlap/exposed-comm/utilization metrics and can execute either in Python
     or via the C++ engine (`heterosim_cpu --cosim-stream ...`).
 """
@@ -24,7 +31,7 @@ import tempfile
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
-from contracts import ComputeTrace, FabricMessageStream, SystemTopology
+from contracts import ComputeTrace, FabricMessage, FabricMessageStream, SystemTopology
 from contracts.schemas import SCHEMA_VERSION
 from modules.microarch.python.compute import run_compute_trace
 from modules.microarch.python.memio import (
@@ -33,6 +40,7 @@ from modules.microarch.python.memio import (
     _build_flows,
     _effective_bw,
     find_cpp_io_binary,
+    simulate_memio,
 )
 
 
@@ -43,6 +51,7 @@ def _flow_to_cosim(f: Dict[str, Any]) -> Dict[str, Any]:
         "dst_gpu": int(f.get("dst_gpu", 0)), "size_bytes": int(f["size_bytes"]),
         "ready_us": float(f["ready_us"]), "extra_us": float(f.get("extra_us", 0.0)),
         "coherence_us": float(f.get("coherence_us", 0.0)),
+        "pfc_priority": int(f.get("pfc_priority", 0) or 0),
         "depends_on": [], "attached": False,
         "edges": [
             {
@@ -120,10 +129,14 @@ def build_cosim_trace(
     cycles_by_gpu: Optional[Dict[int, float]] = None,
     compute_kwargs: Optional[Dict[str, Any]] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    clock: str = "us",
+    freq_ghz: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Build a versioned co-sim trace (`compute_tasks` + `flows`) on `topology`."""
     if flow_launch not in ("after_compute", "concurrent", "manual"):
         raise ValueError(f"flow_launch must be after_compute|concurrent|manual, got {flow_launch!r}")
+    if clock not in ("us", "cycle"):
+        raise ValueError(f"clock must be us|cycle, got {clock!r}")
     if compute_tasks is None:
         if compute_trace is None:
             compute_tasks = []
@@ -133,7 +146,7 @@ def build_cosim_trace(
             )
     tasks: List[Dict[str, Any]] = []
     arch = (topology.metadata or {}).get("arch_spec", {}) or {}
-    default_freq = float(arch.get("clock_ghz", 2.1) or 2.1)
+    default_freq = float(freq_ghz or arch.get("clock_ghz", 2.1) or 2.1)
     for i, t in enumerate(compute_tasks):
         d = dict(t)
         d.setdefault("task_id", f"task{i}")
@@ -145,6 +158,8 @@ def build_cosim_trace(
         d["depends_on"] = list(d.get("depends_on", []) or [])
         d["flows_start"] = list(d.get("flows_start", []) or [])
         d["flows_end"] = list(d.get("flows_end", []) or [])
+        d["wait_flows"] = list(d.get("wait_flows", []) or [])
+        d["load_issue_us"] = max(0.0, float(d.get("load_issue_us", 0.0) or 0.0))
         tasks.append(d)
 
     flows: List[Dict[str, Any]] = []
@@ -166,10 +181,13 @@ def build_cosim_trace(
     tasks_by_gpu: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     for t in tasks:
         tasks_by_gpu[int(t["gpu"])].append(t)
-    task_by_id = {t["task_id"]: t for t in tasks}
+    wait_flow_ids = {fid for t in tasks for fid in t["wait_flows"]}
+    flow_ids = {f["flow_id"] for f in flows}
 
     if flow_launch in ("after_compute", "concurrent"):
         for f in flows:
+            if f["flow_id"] in wait_flow_ids:
+                continue
             if f["depends_on"] and flow_launch == "after_compute" and not tasks_by_gpu.get(int(f["src_gpu"])):
                 continue
             candidates = tasks_by_gpu.get(int(f["src_gpu"]), [])
@@ -178,6 +196,10 @@ def build_cosim_trace(
             target = candidates[-1] if flow_launch == "after_compute" else candidates[0]
             bucket = "flows_end" if flow_launch == "after_compute" else "flows_start"
             target[bucket].append(f["flow_id"])
+            f["attached"] = True
+    # Load-wait flows are released by their waiter task (start + load_issue_us).
+    for f in flows:
+        if f["flow_id"] in wait_flow_ids and f["flow_id"] in flow_ids:
             f["attached"] = True
     if sync_after_comm:
         flow_dep_map = {f["flow_id"]: set(f.get("depends_on", [])) for f in flows}
@@ -196,7 +218,7 @@ def build_cosim_trace(
         "schema_version": SCHEMA_VERSION,
         "compute_tasks": tasks,
         "flows": flows,
-        "params": {},
+        "params": {"clock": clock, "freq_ghz": float(default_freq)},
         "metadata": dict(metadata or {}),
     }
 
@@ -229,22 +251,42 @@ def _intersection_len(a: List[Tuple[float, float]], b: List[Tuple[float, float]]
     return total
 
 
-def _cosim_python(trace: Dict[str, Any]) -> Dict[str, Any]:
+def _cosim_python(
+    trace: Dict[str, Any],
+    flow_end_override: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
     tasks = list(trace.get("compute_tasks", []))
     flows = list(trace.get("flows", []))
+    params = trace.get("params") or {}
+    cycle_clock = str(params.get("clock", "us")) == "cycle"
+    freq_ghz = float(params.get("freq_ghz", 2.1) or 2.1)
+    cyc_per_us = max(1e-9, freq_ghz * 1000.0)
+
+    def q(x: float) -> float:
+        if not cycle_clock:
+            return float(x)
+        return math.floor(float(x) * cyc_per_us + 0.5) / cyc_per_us
+
     task_by_id = {t["task_id"]: i for i, t in enumerate(tasks)}
     flow_by_id = {f["flow_id"]: i for i, f in enumerate(flows)}
     t_state = [0] * len(tasks)  # 0 pending, 1 running, 2 done
+    t_waiting = [False] * len(tasks)
+    t_stalled = [False] * len(tasks)
     f_state = [0] * len(flows)  # 0 waiting, 1 scheduled, 2 active, 3 done
     t_start = [0.0] * len(tasks)
     t_end = [0.0] * len(tasks)
+    t_base_end = [0.0] * len(tasks)
     f_start = [0.0] * len(flows)
     f_end = [0.0] * len(flows)
     f_latency = [0.0] * len(flows)
+    f_release = [0.0] * len(flows)
     gpu_busy: Dict[int, int] = {}
     done_ids: set = set()
     release_req: set = set()
+    release_at: Dict[int, float] = {}
     link_states: Dict[str, Dict[str, Any]] = {}
+    scoreboard_stall_us = 0.0
+    scoreboard_stalls = 0
 
     import heapq
     heap: List[Tuple[float, int, str, int]] = []
@@ -267,7 +309,33 @@ def _cosim_python(trace: Dict[str, Any]) -> Dict[str, Any]:
             if not _deps_done(f.get("depends_on", [])):
                 continue
             f_state[i] = 1
-            _push(max(now, float(f.get("ready_us", 0.0))), "FLOW_LAUNCH", i)
+            _push(q(max(now, float(f.get("ready_us", 0.0)))), "FLOW_LAUNCH", i)
+
+    def _finish_task(i: int, t: float):
+        nonlocal scoreboard_stall_us, scoreboard_stalls
+        t_state[i] = 2
+        t_end[i] = t
+        gpu = int(tasks[i].get("gpu", 0))
+        if gpu_busy.get(gpu) == i:
+            gpu_busy.pop(gpu, None)
+        done_ids.add(tasks[i]["task_id"])
+        stall = max(0.0, t - t_base_end[i])
+        if stall > 1e-9:
+            t_stalled[i] = True
+            scoreboard_stalls += 1
+            scoreboard_stall_us += stall
+        _try_start_tasks(t)
+        _try_release_flows(t)
+
+    def _schedule_release(fid: str, at: float):
+        fi = flow_by_id.get(fid)
+        if fi is None or f_state[fi] != 0:
+            return
+        prev = release_at.get(fi)
+        if prev is not None and prev <= at:
+            return
+        release_at[fi] = at
+        _push(q(at), "RELEASE", fi)
 
     def _try_start_tasks(now: float):
         changed = True
@@ -290,15 +358,16 @@ def _cosim_python(trace: Dict[str, Any]) -> Dict[str, Any]:
                     continue
                 t_state[i] = 1
                 t_start[i] = now
-                t_end[i] = now + float(t.get("duration_us", 0.0))
+                t_base_end[i] = q(now + float(t.get("duration_us", 0.0)))
                 gpu_busy[gpu] = i
-                _push(t_end[i], "TASK_DONE", i)
+                _push(t_base_end[i], "TASK_DONE", i)
+                load_issue = max(0.0, float(t.get("load_issue_us", 0.0) or 0.0))
                 for fid in t.get("flows_start", []):
-                    if fid in flow_by_id:
-                        release_req.add(fid)
+                    _schedule_release(fid, now)
                 for fid in t.get("flows_end", []):
-                    if fid in flow_by_id:
-                        release_req.add(fid)
+                    _schedule_release(fid, now)
+                for fid in t.get("wait_flows", []):
+                    _schedule_release(fid, now + load_issue)
                 changed = True
 
     def _launch_flow(i: int, t: float):
@@ -307,6 +376,7 @@ def _cosim_python(trace: Dict[str, Any]) -> Dict[str, Any]:
         ready = float(f.get("ready_us", 0.0))
         extra = float(f.get("extra_us", 0.0))
         cursor = max(float(t), ready + extra)
+        f_release[i] = q(max(float(t), ready))
         size = float(f.get("size_bytes", 0.0))
         first_start = None
         for e in f.get("edges", []):
@@ -332,10 +402,28 @@ def _cosim_python(trace: Dict[str, Any]) -> Dict[str, Any]:
             st["num_flows"] += 1
             st["packets"] += 1
             cursor = start + service + float(e.get("latency_us", 0.0))
-        f_start[i] = float(first_start) if first_start is not None else float(t)
-        f_end[i] = cursor
-        f_latency[i] = max(0.0, cursor - ready) if f.get("edges") else 0.0
-        _push(cursor, "FLOW_DONE", i)
+        if flow_end_override is not None and f["flow_id"] in flow_end_override:
+            cursor = max(float(t), float(flow_end_override[f["flow_id"]]))
+        f_start[i] = q(float(first_start)) if first_start is not None else float(t)
+        f_end[i] = q(cursor)
+        f_latency[i] = max(0.0, f_end[i] - ready) if f.get("edges") else 0.0
+        _push(f_end[i], "FLOW_DONE", i)
+
+    def _finish_waiters(now: float):
+        again = True
+        while again:
+            again = False
+            for i, t in enumerate(tasks):
+                if t_state[i] != 1 or not t_waiting[i]:
+                    continue
+                if now < t_base_end[i] - 1e-9:
+                    continue
+                wf = t.get("wait_flows", [])
+                if all(w in done_ids for w in wf):
+                    t_waiting[i] = False
+                    _finish_task(i, max(now, t_base_end[i]))
+                    again = True
+                    break
 
     _try_release_flows(0.0)
     _try_start_tasks(0.0)
@@ -345,22 +433,24 @@ def _cosim_python(trace: Dict[str, Any]) -> Dict[str, Any]:
         if etype == "FLOW_LAUNCH":
             if f_state[idx] == 1:
                 _launch_flow(idx, t)
+        elif etype == "RELEASE":
+            if idx < len(flows) and release_at.get(idx, 1e18) <= t + 1e-9:
+                release_req.add(flows[idx]["flow_id"])
+                _try_release_flows(t)
         elif etype == "TASK_DONE":
             if t_state[idx] != 1:
                 continue
-            t_state[idx] = 2
-            t_end[idx] = t
-            gpu = int(tasks[idx].get("gpu", 0))
-            if gpu_busy.get(gpu) == idx:
-                gpu_busy.pop(gpu, None)
-            done_ids.add(tasks[idx]["task_id"])
-            _try_start_tasks(t)
-            _try_release_flows(t)
+            wf = tasks[idx].get("wait_flows", [])
+            if any(w not in done_ids for w in wf):
+                t_waiting[idx] = True
+                continue
+            _finish_task(idx, max(t, t_base_end[idx]))
         elif etype == "FLOW_DONE":
             if f_state[idx] != 2:
                 continue
             f_state[idx] = 3
             done_ids.add(flows[idx]["flow_id"])
+            _finish_waiters(t)
             _try_start_tasks(t)
             _try_release_flows(t)
 
@@ -411,13 +501,17 @@ def _cosim_python(trace: Dict[str, Any]) -> Dict[str, Any]:
         "tasks": [
             {"task_id": tasks[i]["task_id"], "gpu": int(tasks[i].get("gpu", 0)),
              "start_us": round(t_start[i], 6), "end_us": round(t_end[i], 6),
-             "duration_us": round(t_end[i] - t_start[i], 6)}
+             "duration_us": round(t_end[i] - t_start[i], 6),
+             "base_end_us": round(t_base_end[i], 6),
+             "stall_us": round(max(0.0, t_end[i] - t_base_end[i]), 6),
+             "stalled": bool(t_stalled[i])}
             for i in range(len(tasks))
         ],
         "flows": [
             {"flow_id": flows[i]["flow_id"], "start_us": round(f_start[i], 6), "end_us": round(f_end[i], 6),
              "latency_us": round(f_latency[i], 6), "size_bytes": int(flows[i].get("size_bytes", 0)),
-             "src_gpu": int(flows[i].get("src_gpu", 0)), "dst_gpu": int(flows[i].get("dst_gpu", 0))}
+             "src_gpu": int(flows[i].get("src_gpu", 0)), "dst_gpu": int(flows[i].get("dst_gpu", 0)),
+             "release_us": round(f_release[i], 6)}
             for i in range(len(flows))
         ],
         "link_metrics": link_metrics,
@@ -428,6 +522,12 @@ def _cosim_python(trace: Dict[str, Any]) -> Dict[str, Any]:
             "engine": "python", "compute_tasks": len(tasks), "flows": len(flows),
             "timeline_origin_us": round(start_min, 6), "timeline_end_us": round(end_max, 6),
             "overlap_definition": "union(compute active) intersect union(flow active)",
+            "clock": "cycle" if cycle_clock else "us", "freq_ghz": freq_ghz,
+            "total_cycles": int(round(total_us * cyc_per_us)) if cycle_clock else None,
+            "scoreboard_stall_us": round(scoreboard_stall_us, 6),
+            "scoreboard_stalls": int(scoreboard_stalls),
+            "stalled_tasks": int(sum(1 for x in t_stalled if x)),
+            "flow_end_override": bool(flow_end_override),
         },
     }
 
@@ -457,6 +557,96 @@ def _run_cosim_cpp(trace: Dict[str, Any], cpp_bin: Optional[str]) -> Dict[str, A
     return raw
 
 
+def _packet_feedback_loop(
+    topology: SystemTopology,
+    trace: Dict[str, Any],
+    *,
+    fabric_dcqcn: Optional[bool],
+    max_packets: int,
+    max_iterations: int,
+    convergence_tol_us: float,
+) -> Dict[str, Any]:
+    """Fixed-point coupling of packet/credit fabric events back into kernel scoreboards."""
+    override: Dict[str, float] = {}
+    prev_sig = None
+    converged = False
+    iterations = 0
+    pres: Optional[Dict[str, Any]] = None
+    res: Optional[Dict[str, Any]] = None
+    last_changed = 0.0
+    for it in range(max(1, int(max_iterations))):
+        iterations = it + 1
+        res = _cosim_python(trace, flow_end_override=override)
+        sig = tuple((t["task_id"], round(t["start_us"], 6), round(t["end_us"], 6)) for t in res["tasks"])
+        msgs: List[FabricMessage] = []
+        for f, fr in zip(trace["flows"], res["flows"]):
+            if not f.get("edges"):
+                continue
+            fid = str(f["flow_id"])
+            msg_id = fid[4:] if fid.startswith("msg:") else fid
+            msgs.append(FabricMessage(
+                msg_id=msg_id, src_gpu=int(f.get("src_gpu", 0)), dst_gpu=int(f.get("dst_gpu", 0)),
+                size_bytes=int(f.get("size_bytes", 0)), protocol=str(f.get("protocol") or "auto"),
+                phase=int(f.get("phase", 0)), kind=str(f.get("kind") or "data"),
+                ready_us=float(fr.get("release_us", 0.0)),
+                metadata={"pfc_priority": int(f.get("pfc_priority", 0) or 0)},
+            ))
+        if not msgs:
+            converged = True
+            break
+        pres = simulate_memio(
+            topology, fabric_stream=FabricMessageStream(messages=msgs), fidelity="packet",
+            dcqcn=fabric_dcqcn, max_packets=max(1000, int(max_packets)), backend="python",
+        )
+        fs = {str(row["flow_id"]): float(row["end_us"]) for row in pres.get("metadata", {}).get("flow_summary", [])}
+        new_override: Dict[str, float] = {}
+        for f in trace["flows"]:
+            fid = str(f["flow_id"])
+            if fid in fs:
+                new_override[fid] = max(float(fs[fid]), 0.0)
+        same_override = (len(new_override) == len(override)) and all(
+            abs(new_override[k] - override[k]) <= convergence_tol_us for k in new_override
+        )
+        if override:
+            last_changed = max((abs(new_override.get(k, override[k]) - override[k]) for k in override), default=0.0)
+        converged = same_override and (prev_sig == sig)
+        prev_sig = sig
+        override = new_override
+        if pres.get("metadata", {}).get("packet_mode_fallback"):
+            break
+        if converged:
+            break
+    if res is None:
+        res = _cosim_python(trace, flow_end_override=override)
+    # Align final task/flow timing with the last converged packet override.
+    res = _cosim_python(trace, flow_end_override=override)
+    if pres is not None:
+        res["link_metrics"] = pres.get("link_metrics", res["link_metrics"])
+        pfs = {str(row["flow_id"]): row for row in pres.get("metadata", {}).get("flow_summary", [])}
+        for fr in res["flows"]:
+            row = pfs.get(str(fr["flow_id"]))
+            if row is not None:
+                fr["end_us"] = round(float(row["end_us"]), 6)
+                fr["latency_us"] = round(float(row["latency_us"]), 6)
+                fr["packet_feedback"] = True
+        res["metadata"]["packet_feedback"] = {
+            "fabric_fidelity": "packet", "iterations": int(iterations), "converged": bool(converged),
+            "override_flows": len(override), "last_delta_us": round(float(last_changed), 6),
+            "num_packets": int(pres.get("metadata", {}).get("num_packets", 0)),
+            "packet_mode_fallback": bool(pres.get("metadata", {}).get("packet_mode_fallback", False)),
+            "dcqcn": pres.get("metadata", {}).get("dcqcn", {"enabled": False}),
+            "engine": "python+packet",
+        }
+    else:
+        res["metadata"]["packet_feedback"] = {
+            "fabric_fidelity": "packet", "iterations": int(iterations), "converged": False,
+            "override_flows": 0, "num_packets": 0, "engine": "python",
+        }
+    res["metadata"]["engine"] = "python+packet"
+    res["engine"] = "python+packet"
+    return res
+
+
 def simulate_cosim(
     topology: SystemTopology,
     *,
@@ -471,16 +661,37 @@ def simulate_cosim(
     backend: str = "python",
     cpp_bin: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    clock: str = "us",
+    freq_ghz: Optional[float] = None,
+    fabric_fidelity: str = "flow",
+    fabric_dcqcn: Optional[bool] = None,
+    max_packets: int = 200000,
+    max_iterations: int = 12,
+    convergence_tol_us: float = 1e-6,
 ) -> Dict[str, Any]:
-    """Run the joint compute/communication co-simulation (Python or C++ backend)."""
+    """Run the joint compute/communication co-simulation (Python or C++ backend).
+
+    - `clock="cycle"` quantizes all event times to the integer GPU cycle grid.
+    - Tasks may declare `wait_flows` (+ `load_issue_us`) to model kernel memory
+      scoreboard stalls on flow completion.
+    - `fabric_fidelity="packet"` runs a fixed-point loop where packet/credit/DCQCN
+      flow completion times feed task scoreboards and flow launch times.
+    """
     if backend not in ("python", "cpp", "auto"):
         raise ValueError(f"backend must be python|cpp|auto, got {backend!r}")
+    if fabric_fidelity not in ("flow", "packet"):
+        raise ValueError(f"fabric_fidelity must be flow|packet, got {fabric_fidelity!r}")
     trace = build_cosim_trace(
         topology, compute_trace=compute_trace, fabric_stream=fabric_stream,
         compute_tasks=compute_tasks, flow_launch=flow_launch, sync_after_comm=sync_after_comm,
         flow_deps=flow_deps, cycles_by_gpu=cycles_by_gpu, compute_kwargs=compute_kwargs,
-        metadata=metadata,
+        metadata=metadata, clock=clock, freq_ghz=freq_ghz,
     )
+    if fabric_fidelity == "packet":
+        return _packet_feedback_loop(
+            topology, trace, fabric_dcqcn=fabric_dcqcn, max_packets=max_packets,
+            max_iterations=max_iterations, convergence_tol_us=convergence_tol_us,
+        )
     reason = ""
     if backend in ("cpp", "auto"):
         binary = find_cpp_io_binary(cpp_bin)
@@ -499,6 +710,7 @@ def simulate_cosim(
 
 
 def format_cosim_markdown(res: Dict[str, Any], title: str = "Compute / Communication Co-Simulation") -> str:
+    meta = res.get("metadata", {}) or {}
     lines = [
         f"# {title}",
         "",
@@ -506,13 +718,29 @@ def format_cosim_markdown(res: Dict[str, Any], title: str = "Compute / Communica
         f"**Compute busy**: `{res.get('compute_busy_us', 0.0):.2f} us` | **Comm active**: `{res.get('comm_active_us', 0.0):.2f} us`",
         f"- **Overlap**: `{res.get('overlap_us', 0.0):.2f} us` | **Exposed comm**: `{res.get('comm_exposed_us', 0.0):.2f} us` | "
         f"**Serial baseline**: `{res.get('serial_us', 0.0):.2f} us` | **Speedup vs serial**: `{res.get('speedup', 0.0):.2f}x`",
+    ]
+    if meta.get("clock") == "cycle" or meta.get("scoreboard_stalls"):
+        lines.append(
+            f"- **Clock**: `{meta.get('clock', 'us')}` @ `{meta.get('freq_ghz', 0.0):.3f} GHz` | "
+            f"**Scoreboard stalls**: `{meta.get('scoreboard_stalls', 0)}` tasks / `{meta.get('scoreboard_stall_us', 0.0):.2f} us`"
+        )
+    pf = meta.get("packet_feedback")
+    if isinstance(pf, dict):
+        lines.append(
+            f"- **Packet feedback**: iterations `{pf.get('iterations', 0)}`, converged `{pf.get('converged', False)}`, "
+            f"packets `{pf.get('num_packets', 0)}`"
+        )
+    lines += [
         "",
         "## Tasks",
-        "| Task | GPU | Start (us) | End (us) | Duration (us) |",
-        "| :--- | ---: | ---: | ---: | ---: |",
+        "| Task | GPU | Start (us) | End (us) | Duration (us) | Stall (us) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for t in res.get("tasks", []):
-        lines.append(f"| {t['task_id']} | {t['gpu']} | {t['start_us']:.2f} | {t['end_us']:.2f} | {t['duration_us']:.2f} |")
+        lines.append(
+            f"| {t['task_id']} | {t['gpu']} | {t['start_us']:.2f} | {t['end_us']:.2f} | "
+            f"{t['duration_us']:.2f} | {t.get('stall_us', 0.0):.2f} |"
+        )
     if res.get("flows"):
         lines += ["", "## Flows", "| Flow | Start (us) | End (us) | Latency (us) | Size (B) |", "| :--- | ---: | ---: | ---: | ---: |"]
         for f in res["flows"][:20]:

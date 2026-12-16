@@ -632,7 +632,8 @@ def test_io_followup_coherence_dcqcn_collectives_calibration_and_cpp():
     assert cs["directory_lookups"] == 6 and cs["invalidations"] == 2 and cs["dirty_recalls"] == 1 and cs["snoops"] == 0
     assert cs["remote_atomics"] == 1 and cs["local_atomics"] == 0 and cs["atomic_ops"] == 1
     # enhanced model adds probe-filter hit/miss latency and directory-shard conflict penalty
-    assert abs(cs["coherence_penalty_us"] - 1.60) < 1e-6 and abs(cs["atomic_penalty_us"] - 0.77) < 1e-6
+    # round 3: multi-level probe filter (L0 region + L1 line) updates penalty to 1.684 us
+    assert abs(cs["coherence_penalty_us"] - 1.684) < 1e-6 and abs(cs["atomic_penalty_us"] - 0.77) < 1e-6
     assert cs["probe_filter_hits"] > 0 and cs["probe_filter_misses"] > 0
     flow_by_id = {fe["flow_id"]: fe for fe in coh["metadata"]["flow_summary"]}
     assert flow_by_id["mem:r2"]["latency_us"] > flow_by_id["mem:r2"]["coherence_us"] > 0.0
@@ -1024,6 +1025,375 @@ def test_io_followup_round2_coherence_cosim_autotune_dcqcn_calibration():
           "probabilistic ECN + dynamic alpha + CNP suppression + PFC frames/watchdog, microbenchmark calibration import + Axis2/7 regression")
 
 
+def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqcn_pfc():
+    """Round 3: cycle-clock scoreboard co-sim + packet feedback, directory HW queues / multi-level
+    ProFO / SC-TSO-RCpc checks, multi-objective autotune + cache + SHARP calibration, QCN state
+    machine / PFC priority + deadlock + switch shared buffer (Python/C++ parity)."""
+    import copy
+    import json
+    import math
+    import os
+    import subprocess
+    import tempfile
+    from contracts import (
+        build_system_topology, ComputeTrace, ComputeOp, FabricMessageStream, FabricMessage,
+        MemRequestStream, MemRequest, IoPerfReport,
+    )
+    from modules.microarch.python.memio import simulate_memio, find_cpp_io_binary
+    from modules.microarch.python.cosim import simulate_cosim
+    from modules.kernel_isa import L2IoEngine
+    from modules.kernel_isa.src.l2_io import engine as l2_engine_mod
+    from tools.calibrate_io import (
+        apply_measurements, axis2_axis7_io_regression, sharp_microbenchmark_template,
+    )
+
+    cpp_bin = find_cpp_io_binary()
+
+    # ---- #1 cycle-exact kernel scoreboard co-sim + packet/credit feedback + shared clock ----
+    t2 = build_system_topology("mi355x", gpus=2)
+    fs = FabricMessageStream(messages=[
+        FabricMessage(msg_id="m0", src_gpu=0, dst_gpu=1, size_bytes=4 * 1024 * 1024, protocol="xgmi")
+    ])
+    t_load = [
+        {"task_id": "ld", "gpu": 0, "duration_us": 20.0, "wait_flows": ["msg:m0"], "load_issue_us": 0.0},
+        {"task_id": "use", "gpu": 0, "duration_us": 50.0, "depends_on": ["ld"]},
+    ]
+    r_sb = simulate_cosim(t2, compute_tasks=t_load, fabric_stream=fs, flow_launch="manual", backend="python")
+    ld, use = r_sb["tasks"]
+    assert abs(ld["stall_us"] - (r_sb["flows"][0]["end_us"] - 20.0)) < 1e-5 and ld["stalled"]
+    assert abs(use["start_us"] - r_sb["flows"][0]["end_us"]) < 1e-6
+    assert abs(r_sb["metadata"]["scoreboard_stall_us"] - ld["stall_us"]) < 1e-5
+    # cycle clock quantizes events to the 1/(freq*1000) us grid; cycles are integers
+    r_cyc = simulate_cosim(t2, compute_tasks=t_load, fabric_stream=fs, flow_launch="manual",
+                           clock="cycle", backend="python")
+    assert r_cyc["metadata"]["clock"] == "cycle" and r_cyc["metadata"]["total_cycles"] > 0
+    cp_us = r_cyc["metadata"]["freq_ghz"] * 1000.0
+    for t in r_cyc["tasks"]:
+        for key in ("start_us", "end_us", "stall_us"):
+            assert abs(t[key] * cp_us - round(t[key] * cp_us)) < 1e-3, (t, key)
+    # packet/credit feedback fixed point: converged flow end matches packet engine end
+    r_pkt = simulate_cosim(t2, compute_tasks=t_load, fabric_stream=fs, flow_launch="manual",
+                           clock="cycle", fabric_fidelity="packet", fabric_dcqcn=False,
+                           max_iterations=8, backend="python")
+    pf = r_pkt["metadata"]["packet_feedback"]
+    assert pf["converged"] and pf["iterations"] >= 1 and pf["packet_mode_fallback"] is False
+    check_stream = FabricMessageStream(messages=[
+        FabricMessage(msg_id="m0", src_gpu=0, dst_gpu=1, size_bytes=4 * 1024 * 1024,
+                      protocol="xgmi", ready_us=r_pkt["flows"][0]["release_us"])
+    ])
+    p_only = simulate_memio(t2, fabric_stream=check_stream, fidelity="packet", dcqcn=False, backend="python")
+    p_end = p_only["metadata"]["flow_summary"][0]["end_us"]
+    # xGMI links use 128B MTU (one cache line per packet)
+    assert pf["num_packets"] == p_only["metadata"]["num_packets"] == 4 * 1024 * 1024 // 128
+    assert abs(r_pkt["tasks"][0]["end_us"] - max(20.0, p_end)) < 1e-4
+    # contended packet feedback (8-to-1 incast) converges to a different (larger) makespan than flow mode
+    t8 = build_system_topology("mi300x", gpus=8)
+    incast = FabricMessageStream(messages=[
+        FabricMessage(msg_id=f"inc-{g}", src_gpu=g, dst_gpu=0, size_bytes=256 * 1024, protocol="rdma")
+        for g in range(1, 8)
+    ])
+    inc_tasks = [
+        {"task_id": f"g{g}", "gpu": g, "duration_us": 5.0, "wait_flows": [f"msg:inc-{g}"]}
+        for g in range(1, 8)
+    ]
+    r_inc_flow = simulate_cosim(t8, compute_tasks=inc_tasks, fabric_stream=incast, flow_launch="manual",
+                                fabric_fidelity="flow", backend="python")
+    r_inc_pkt = simulate_cosim(t8, compute_tasks=inc_tasks, fabric_stream=incast, flow_launch="manual",
+                               fabric_fidelity="packet", fabric_dcqcn=True, max_iterations=10, backend="python")
+    ipf = r_inc_pkt["metadata"]["packet_feedback"]
+    assert ipf["converged"] and ipf["iterations"] <= 10
+    assert r_inc_pkt["metadata"]["scoreboard_stalls"] >= 1
+    assert ipf["dcqcn"]["enabled"] is True
+    if cpp_bin:
+        for clk in ("us", "cycle"):
+            py = simulate_cosim(t2, compute_tasks=t_load, fabric_stream=fs, flow_launch="manual",
+                                clock=clk, backend="python")
+            cp = simulate_cosim(t2, compute_tasks=t_load, fabric_stream=fs, flow_launch="manual",
+                                clock=clk, backend="cpp", cpp_bin=cpp_bin)
+            assert cp["engine"] == "cpp"
+            assert abs(cp["total_us"] - py["total_us"]) < 1e-3
+            assert abs(cp["metadata"]["scoreboard_stall_us"] - py["metadata"]["scoreboard_stall_us"]) < 1e-3
+            assert cp["metadata"]["scoreboard_stalls"] == py["metadata"]["scoreboard_stalls"]
+            if clk == "cycle":
+                assert cp["metadata"]["total_cycles"] == py["metadata"]["total_cycles"]
+            assert abs(cp["tasks"][0]["end_us"] - py["tasks"][0]["end_us"]) < 1e-3
+        # shared cycle clock + cycle-exact packet/credit fabric feedback into kernel scoreboard
+        base_args = [cpp_bin, "--arch", "mi300x", "--gpus", "2", "--xcds", "1", "--cus", "2",
+                     "--waves", "1", "--backend", "cpu", "--workload", "gemm", "--remote", "5",
+                     "--window", "5000"]
+        p0 = subprocess.run(base_args + ["--fabric-feedback", "5,2.0,512,128"],
+                            capture_output=True, text=True, timeout=180)
+        p1 = subprocess.run(base_args, capture_output=True, text=True, timeout=180)
+        assert p0.returncode == 0 and p1.returncode == 0
+        out0, out1 = p0.stdout, p1.stdout
+        assert "[FabricFeedback]" in out0 and "stalled 16" in out0
+        assert "credit_stall_cycles=0" not in out0
+        assert "scoreboard_stall_cycles=0" not in out0
+        cyc_fb = int(out0.split("sim cycles ")[1].split(" ")[0])
+        cyc_base = int(out1.split("sim cycles ")[1].split(" ")[0])
+        assert cyc_fb > cyc_base
+
+    # ---- #2 coherence: directory HW queue, multi-level probe filter, memory consistency ----
+    topo_q = build_system_topology("mi300x", gpus=8)
+    topo_q.metadata["io_calibration"] = copy.deepcopy(topo_q.metadata["io_calibration"])
+    topo_q.metadata["io_calibration"]["coherence"].update({"dir_queue_depth": 4, "dir_queue_service_us": 0.05})
+    q_reqs = [
+        MemRequest(req_id=f"q{i}", bytes=128, target="hbm", kind="read", source_gpu=0,
+                   source_die="gpu0-xcd0", coherence="mesi",
+                   metadata={"address": 0x400000 + (i % 4) * 128})
+        for i in range(96)
+    ]
+    cq = simulate_memio(topo_q, mem_stream=MemRequestStream(requests=q_reqs, metadata={"coherence_protocol": "mesi"}),
+                        fidelity="flow")["metadata"]["coherence"]
+    assert cq["dir_queue_depth"] == 4 and cq["dir_queue_full_stalls"] > 0
+    assert cq["dir_backpressure_us"] > 0.0 and cq["max_dir_queue_wait_us"] > 0.0
+    assert cq["dir_shard_queue_len_peak"] >= 4
+    # multi-level probe filter: L0 region hit when requester is the only GPU caching in the region
+    pf_reqs = [
+        MemRequest(req_id="p0", bytes=128, target="hbm", kind="write", source_gpu=0, source_die="gpu0-xcd0",
+                   coherence="mesi", metadata={"address": 0x500000, "exclusive": True}),
+        MemRequest(req_id="p1", bytes=128, target="hbm", kind="read", source_gpu=0, source_die="gpu0-xcd0",
+                   coherence="mesi", metadata={"address": 0x500000}),
+        MemRequest(req_id="p2", bytes=128, target="remote_gpu", target_gpu=0, kind="read", source_gpu=1,
+                   source_die="gpu1-xcd0", coherence="mesi", metadata={"address": 0x500000}),
+        MemRequest(req_id="p3", bytes=128, target="remote_gpu", target_gpu=0, kind="read", source_gpu=1,
+                   source_die="gpu1-xcd0", coherence="mesi", metadata={"address": 0x500000}),
+    ]
+    cp = simulate_memio(topo_q, mem_stream=MemRequestStream(requests=pf_reqs, metadata={"coherence_protocol": "mesi"}),
+                        fidelity="flow")["metadata"]["coherence"]
+    assert cp["probe_filter_levels"] == 2 and len(cp["probe_filter_level_hits"]) == 2
+    assert cp["probe_filter_hits"] == cp["probe_filter_l0_hits"] + cp["probe_filter_l1_hits"]
+    assert cp["probe_filter_l0_hits"] >= 1 and cp["probe_filter_l1_lookups"] >= 1
+    assert cp["probe_filter_level_hits"][0] == cp["probe_filter_l0_hits"]
+    assert cp["probe_filter_hierarchy"] == "l0_region_per_gpu,l1_line_per_shard"
+
+    t8 = build_system_topology("mi300x", gpus=8)
+    def _mm(model, reqs):
+        c = simulate_memio(t8, mem_stream=MemRequestStream(
+            requests=reqs, metadata={"coherence_protocol": "mesi", "memory_model": model}),
+            fidelity="flow")["metadata"]["coherence"]
+        return c
+    # TSO: store then load to a different address can bypass the buffered store
+    tso_reqs = [
+        MemRequest(req_id="w0", bytes=64, target="hbm", kind="write", source_gpu=0, source_die="gpu0-xcd0",
+                   metadata={"address": 0x1000}),
+        MemRequest(req_id="r1", bytes=64, target="hbm", kind="read", source_gpu=0, source_die="gpu0-xcd0",
+                   ready_us=0.01, metadata={"address": 0x2000, "observed_after": ["w0"]}),
+    ]
+    c_tso = _mm("tso", tso_reqs)
+    assert c_tso["memory_model"] == "tso" and c_tso["store_buffer_bypasses"] >= 1
+    assert c_tso["store_buffer_drain_us"] >= 0.05 and c_tso["memory_model_pass"]
+    c_sc = _mm("sc", tso_reqs)
+    assert c_sc["model_order_penalty_us"] > 0.0 and c_sc["memory_model_pass"] and c_sc["model_violations"] == 0
+    # future observed write: SC violation; TSO allowed as store-buffer bypass; RCpc allowed for relaxed read
+    bad_reqs = [
+        MemRequest(req_id="r0", bytes=64, target="hbm", kind="read", source_gpu=0, source_die="gpu0-xcd0",
+                   metadata={"address": 0x3000, "observed_after": ["w1"]}),
+        MemRequest(req_id="w1", bytes=64, target="hbm", kind="write", source_gpu=1, source_die="gpu1-xcd0",
+                   ready_us=1.0, metadata={"address": 0x3000}),
+    ]
+    c_sc_bad = _mm("sc", bad_reqs)
+    assert c_sc_bad["model_violations"] == 1 and c_sc_bad["memory_model_pass"] is False
+    assert c_sc_bad["model_violation_examples"][0]["req_id"] == "r0"
+    c_tso_bad = _mm("tso", bad_reqs)
+    assert c_tso_bad["model_violations"] == 0 and c_tso_bad["store_buffer_bypasses"] >= 1
+    c_rcpc_bad = _mm("rcpc", bad_reqs)
+    assert c_rcpc_bad["model_violations"] == 0 and c_rcpc_bad["rcpc_reorder_events"] >= 1
+    # acquire load observing a future remote write is an RCpc violation; relaxed load is not
+    acq_reqs = [MemRequest(req_id="r0", bytes=64, target="hbm", kind="read", source_gpu=0, source_die="gpu0-xcd0",
+                           memory_order="acquire", metadata={"address": 0x3000, "observed_after": ["w1"]}),
+                MemRequest(req_id="w1", bytes=64, target="hbm", kind="write", source_gpu=1, source_die="gpu1-xcd0",
+                           ready_us=1.0, metadata={"address": 0x3000})]
+    c_rcpc_acq = _mm("rcpc", acq_reqs)
+    assert c_rcpc_acq["model_violations"] == 1 and c_rcpc_acq["memory_model_pass"] is False
+    # default remains model-free / backward compatible
+    c_def = simulate_memio(t8, mem_stream=MemRequestStream(requests=tso_reqs, metadata={"coherence_protocol": "mesi"}),
+                           fidelity="flow")["metadata"]["coherence"]
+    assert c_def["memory_model"] == "none" and c_def["model_order_penalty_us"] == 0.0
+    IoPerfReport.from_dict(simulate_memio(
+        t8, mem_stream=MemRequestStream(requests=bad_reqs, metadata={"coherence_protocol": "mesi", "memory_model": "sc"}),
+        fidelity="flow"), strict=True)
+
+    # ---- #3 multi-objective autotune + cache + SHARP / energy calibration ----
+    e64 = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8)
+    l2_engine_mod._AUTOTUNE_CACHE.clear()
+    r_lat = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="latency")
+    at_lat = r_lat["metadata"]["autotune"]
+    assert at_lat["objective"] == "latency" and at_lat["selected"] == "sharp"
+    assert at_lat["cache_hit"] is False and at_lat["autotune_fidelity"] == "flow"
+    for c in at_lat["candidates"]:
+        assert c["energy_uj"] > 0.0 and c["throughput_gbps"] > 0.0
+        assert c["latency_p99_us"] >= c["latency_p50_us"] >= 0.0
+    assert set(at_lat["pareto_frontier"]) <= {c["algo"] for c in at_lat["candidates"]}
+    # Pareto trade-off: sharp wins makespan, hierarchical wins energy, ring wins tail (p99)
+    assert "sharp" in at_lat["pareto_frontier"] and "hierarchical" in at_lat["pareto_frontier"]
+    assert "ring" in at_lat["pareto_frontier"] and "rhd" not in at_lat["pareto_frontier"]
+    r_lat2 = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="latency")
+    assert r_lat2["metadata"]["autotune"]["cache_hit"] is True
+    assert r_lat2["metadata"]["autotune"]["selected"] == at_lat["selected"]
+    assert abs(r_lat2["total_us"] - r_lat["total_us"]) < 1e-9
+    r_energy = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="energy")
+    at_en = r_energy["metadata"]["autotune"]
+    assert at_en["cache_hit"] is False and at_en["selected"] != at_lat["selected"]
+    assert at_en["selected"] == min(at_en["candidates"], key=lambda c: c["energy_uj"])["algo"]
+    r_tail = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="tail")
+    at_tail = r_tail["metadata"]["autotune"]
+    assert at_tail["objective"] == "tail"
+    assert at_tail["selected"] == min(at_tail["candidates"], key=lambda c: c["latency_p99_us"])["algo"]
+    r_bal = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="balanced",
+                         weights={"latency": 0.4, "tail": 0.2, "energy": 0.3, "throughput": 0.1})
+    at_bal = r_bal["metadata"]["autotune"]
+    assert at_bal["objective"] == "balanced" and at_bal["weights"]["energy"] == 0.3
+    assert at_bal["selected"] in {c["algo"] for c in at_bal["candidates"]}
+    # persistent autotune cache round-trip
+    with tempfile.TemporaryDirectory() as td:
+        cache_path = os.path.join(td, "autotune_cache.json")
+        l2_engine_mod._AUTOTUNE_CACHE.clear()
+        e8 = L2IoEngine(arch="mi355x", gpus=8, gpus_per_node=8)
+        a1 = e8.evaluate("allreduce", 4 * 1024 * 1024, algo="autotune", autotune_cache_path=cache_path)
+        assert a1["metadata"]["autotune"]["cache_hit"] is False and os.path.isfile(cache_path)
+        l2_engine_mod._AUTOTUNE_CACHE.clear()
+        a2 = e8.evaluate("allreduce", 4 * 1024 * 1024, algo="autotune", autotune_cache_path=cache_path)
+        assert a2["metadata"]["autotune"]["cache_hit"] is True
+        assert a2["metadata"]["autotune"]["selected"] == a1["metadata"]["autotune"]["selected"]
+        with open(cache_path, "r", encoding="utf-8") as f:
+            disk = json.load(f)
+        assert isinstance(disk, dict) and len(disk) >= 1
+    # flow pre-screen + packet/DCQCN re-evaluation of top-k candidates
+    e16 = L2IoEngine(arch="mi355x", gpus=16, nodes=2, gpus_per_node=8)
+    r_short = e16.evaluate("allreduce", 256 * 1024, algo="autotune",
+                           autotune_fidelity="shortlist_packet", autotune_topk=2, use_autotune_cache=False)
+    at_s = r_short["metadata"]["autotune"]
+    assert at_s["autotune_fidelity"] == "shortlist_packet"
+    shortlisted = [c for c in at_s["candidates"] if c["shortlisted"]]
+    assert 1 <= len(shortlisted) <= 2
+    assert all(c["fidelity"] == "packet" for c in shortlisted)
+    assert any(c["fidelity"] == "flow" and not c["shortlisted"] for c in at_s["candidates"])
+    assert at_s["selected"] in {c["algo"] for c in shortlisted}
+    assert r_short["fidelity"] == "flow"  # final run re-evaluated at requested fidelity
+
+    # SHARP fabric microbenchmark calibration + validation + energy model override
+    base_cal_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+                                 "modules", "microarch", "config", "calibration_io.json")
+    with open(base_cal_path, "r", encoding="utf-8") as f:
+        base_cal = json.load(f)
+    sharp_tpl = sharp_microbenchmark_template("mi355x")
+    assert "sharp.reduce_gbps" in sharp_tpl["measurements"] and "sharp.units_per_switch" in sharp_tpl["measurements"]
+    meas = {
+        "sharp.reduce_gbps": 950.0, "sharp.buffer_bytes": 8388608, "sharp.latency_us": 0.55,
+        "sharp.units_per_switch": 4, "sharp.mtu_bytes": 32768, "energy.pj_per_byte.rdma": 3.5,
+    }
+    cal_sharp = apply_measurements(base_cal, meas, "mi355x", host="unit-fabric", measured_at="2026-12-16T01:00:00Z",
+                                   commands=["sharp-microbench"])
+    assert cal_sharp["provenance"]["sharp"]["status"] == "microbenchmark"
+    assert cal_sharp["provenance"]["energy"]["status"] == "microbenchmark"
+    assert cal_sharp["defaults"]["sharp"]["reduce_gbps"] == 950.0
+    assert cal_sharp["defaults"]["sharp"]["buffer_bytes"] == 8388608 and isinstance(cal_sharp["defaults"]["sharp"]["buffer_bytes"], int)
+    assert cal_sharp["defaults"]["sharp"]["units_per_switch"] == 4
+    assert cal_sharp["defaults"]["energy"]["pj_per_byte"]["rdma"] == 3.5
+    for bad in ({"sharp.units_per_switch": 2.5}, {"energy.pj_per_byte.not_a_link": 1.0}):
+        try:
+            apply_measurements(base_cal, bad, "mi355x")
+            raise AssertionError(f"invalid measurement must be rejected: {bad}")
+        except ValueError:
+            pass
+    with tempfile.TemporaryDirectory() as td:
+        cal_path = os.path.join(td, "cal_sharp.json")
+        with open(cal_path, "w", encoding="utf-8") as f:
+            json.dump(cal_sharp, f)
+        e_sharp = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8, io_cal_path=cal_path)
+        r_sh = e_sharp.evaluate("allreduce", 16 * 1024 * 1024, algo="sharp")
+        sh = r_sh["metadata"]["sharp"]
+        assert sh["switch_reduce_gbps"] == 950.0 and sh["units_per_switch"] == 4
+        assert sh["buffer_bytes"] == 8388608 and sh["reduce_latency_us"] == 0.55
+        r_auto_cal = e_sharp.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="energy",
+                                      use_autotune_cache=False)
+        en_rows = {c["algo"]: c["energy_uj"] for c in r_auto_cal["metadata"]["autotune"]["candidates"]}
+        en_default = {c["algo"]: c["energy_uj"] for c in at_en["candidates"]}
+        assert en_rows["sharp"] != en_default["sharp"]
+        reg = axis2_axis7_io_regression(cal_path)
+        assert reg["axis7_io"]["sharp_reduce_gbps"] == 950.0
+        assert reg["axis7_io"]["sharp_units_per_switch"] == 4
+        assert reg["axis7_io"]["sharp_provenance_status"] == "microbenchmark"
+        assert reg["axis7_io"]["sharp_allreduce_16mb_us"] > 0.0
+
+    # ---- #4 DCQCN QCN state machine + PFC priority/deadlock + switch shared buffer ----
+    t16 = build_system_topology("mi355x", gpus=16, nodes=2, gpus_per_node=8)
+    t16.metadata["io_calibration"] = copy.deepcopy(t16.metadata["io_calibration"])
+    t16.metadata["io_calibration"]["dcqcn"].update({
+        "pfc_headroom_bytes": 65536, "shared_buffer_pool_bytes": 120000,
+        "pfc_quantum_us": 0.3, "pfc_watchdog_us": 1.0,
+    })
+    incast16 = [FabricMessage(msg_id=f"a{g}", src_gpu=g, dst_gpu=8, size_bytes=1024 * 1024,
+                              protocol="rdma", metadata={"pfc_priority": g % 2}) for g in range(0, 8)]
+    incast16 += [FabricMessage(msg_id=f"b{g}", src_gpu=g, dst_gpu=0, size_bytes=1024 * 1024,
+                               protocol="rdma", metadata={"pfc_priority": g % 2}) for g in range(8, 16)]
+    stream16 = FabricMessageStream(messages=incast16)
+    r_q = simulate_memio(t16, fabric_stream=stream16, fidelity="packet", ecn_delay_us=0.001,
+                         pfc_delay_us=0.002, dcqcn=True, backend="python")
+    dq = r_q["metadata"]["dcqcn"]
+    assert dq["qcn_state_machine"] is True and dq["fast_recovery_bytes"] == 65536
+    assert dq["fast_recovery_transitions"] > 0 and dq["fast_recovery_exits"] > 0
+    assert dq["active_increase_steps"] > 0 and dq["hyper_increase_entries"] > 0
+    assert dq["pfc_priority_aware"] is True and dq["pfc_priorities_seen"] == [0, 1]
+    assert set(dq["pfc_pause_frames_by_priority"].keys()) == {"0", "1"}
+    assert sum(dq["pfc_pause_frames_by_priority"].values()) == dq["pfc_pause_frames"]
+    assert dq["pfc_xoff_frames"] > 0 and dq["pfc_xon_frames"] > 0
+    assert dq["switch_count"] >= 1 and dq["switch_buffer_peak_bytes"] > 0
+    assert dq["switch_buffer_headroom_hits"] > 0 and dq["switch_buffer_pool_hits"] > 0
+    assert dq["pfc_deadlock_events"] > 0 and dq["pfc_deadlock_cycles"] > 0.0
+    # priority-unaware mode collapses all PFC frames onto priority 0
+    t16_u = build_system_topology("mi355x", gpus=16, nodes=2, gpus_per_node=8)
+    t16_u.metadata["io_calibration"] = copy.deepcopy(t16_u.metadata["io_calibration"])
+    t16_u.metadata["io_calibration"]["dcqcn"].update({
+        "pfc_headroom_bytes": 65536, "shared_buffer_pool_bytes": 120000,
+        "pfc_quantum_us": 0.3, "pfc_watchdog_us": 1.0, "pfc_priority_aware": 0,
+    })
+    dq_u = simulate_memio(t16_u, fabric_stream=stream16, fidelity="packet", ecn_delay_us=0.001,
+                          pfc_delay_us=0.002, dcqcn=True, backend="python")["metadata"]["dcqcn"]
+    assert dq_u["pfc_priority_aware"] is False
+    assert set(dq_u["pfc_pause_frames_by_priority"].keys()) == {"0"}
+    assert dq_u["pfc_pause_frames"] == dq_u["pfc_pause_frames_by_priority"]["0"]
+    # QCN state machine disabled: no fast-recovery / hyper-increase transitions
+    t16_q = build_system_topology("mi355x", gpus=16, nodes=2, gpus_per_node=8)
+    t16_q.metadata["io_calibration"] = copy.deepcopy(t16_q.metadata["io_calibration"])
+    t16_q.metadata["io_calibration"]["dcqcn"].update({
+        "pfc_headroom_bytes": 65536, "shared_buffer_pool_bytes": 120000,
+        "pfc_quantum_us": 0.3, "pfc_watchdog_us": 1.0, "qcn_state_machine": 0,
+    })
+    dq_off = simulate_memio(t16_q, fabric_stream=stream16, fidelity="packet", ecn_delay_us=0.001,
+                            pfc_delay_us=0.002, dcqcn=True, backend="python")["metadata"]["dcqcn"]
+    assert dq_off["qcn_state_machine"] is False
+    assert dq_off["fast_recovery_transitions"] == 0 and dq_off["hyper_increase_entries"] == 0
+    # C++ parity for QCN / PFC priority / deadlock / switch buffer
+    if cpp_bin:
+        cp_q = simulate_memio(t16, fabric_stream=stream16, fidelity="packet", ecn_delay_us=0.001,
+                              pfc_delay_us=0.002, dcqcn=True, backend="cpp", cpp_bin=cpp_bin)
+        dcp = cp_q["metadata"]["dcqcn"]
+        assert cp_q["metadata"]["engine"] == "cpp"
+        assert abs(cp_q["metadata"]["io_makespan_us"] - r_q["metadata"]["io_makespan_us"]) < 1e-4
+        for k in ("pfc_pause_frames", "pfc_watchdog_hits", "fast_recovery_transitions",
+                  "fast_recovery_exits", "active_increase_steps", "hyper_increase_entries",
+                  "hyper_increase_steps", "pfc_xoff_frames", "pfc_xon_frames",
+                  "pfc_deadlock_events", "pfc_deadlock_watchdog_breaks", "switch_count",
+                  "switch_buffer_peak_bytes", "switch_buffer_headroom_hits", "switch_buffer_pool_hits",
+                  "pfc_priorities_seen", "pfc_pause_frames_by_priority"):
+            assert dcp.get(k) == dq.get(k), (k, dcp.get(k), dq.get(k))
+        assert abs(float(dcp.get("pfc_deadlock_cycles", 0.0)) - float(dq.get("pfc_deadlock_cycles", 0.0))) < 1e-4
+        assert abs(float(dcp.get("avg_rate_drop_pct", 0.0)) - float(dq.get("avg_rate_drop_pct", 0.0))) < 1e-2
+        lcp = {x["link_id"]: (x["tx_bytes"], x["ecn_marks"], x["credit_stalls"], x.get("pfc_pause_frames"))
+               for x in cp_q["link_metrics"]}
+        lpy = {x["link_id"]: (x["tx_bytes"], x["ecn_marks"], x["credit_stalls"], x.get("pfc_pause_frames"))
+               for x in r_q["link_metrics"]}
+        assert lcp == lpy
+
+    print("PASS [io_followup_round3]: cycle-clock scoreboard co-sim (+wait_flows/C++ parity) + packet/credit fixed-point "
+          "feedback + shared-clock FabricFeedback kernel test; directory HW queue/backpressure + multi-level probe "
+          "filter + SC/TSO/RCpc checks; multi-objective autotune (latency/tail/energy/balanced, Pareto, shortlist_packet, "
+          "persistent cache) + SHARP/energy microbenchmark calibration; QCN state machine + PFC priority/deadlock/switch "
+          "shared buffer with C++ parity")
+
+
 if __name__ == "__main__":
     test_fast_mode_all_operators()
     test_cycle_mode_real_co_and_compare()
@@ -1035,4 +1405,5 @@ if __name__ == "__main__":
     test_p0_p3_die_system_io_and_network()
     test_io_followup_coherence_dcqcn_collectives_calibration_and_cpp()
     test_io_followup_round2_coherence_cosim_autotune_dcqcn_calibration()
+    test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqcn_pfc()
     print("ALL kernel_isa standalone tests PASSED")

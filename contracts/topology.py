@@ -528,6 +528,7 @@ def build_system_topology(
             "coherence": dict((io_cal.get("defaults", {}) or {}).get("coherence", {}) or {}),
             "dcqcn": dict((io_cal.get("defaults", {}) or {}).get("dcqcn", {}) or {}),
             "sharp": dict((io_cal.get("defaults", {}) or {}).get("sharp", {}) or {}),
+            "energy": dict((io_cal.get("defaults", {}) or {}).get("energy", {}) or {}),
             "provenance": dict(io_cal.get("provenance", {}) or {}),
         },
         "topology": {

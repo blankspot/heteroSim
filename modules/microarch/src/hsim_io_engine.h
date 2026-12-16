@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <queue>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -204,8 +205,13 @@ struct Flow {
   long long size_bytes = 0;
   double ready_us = 0.0, extra_us = 0.0, coherence_us = 0.0;
   int phase = 0, src_gpu = 0, dst_gpu = 0;
+  int pfc_priority = 0;
   std::vector<Edge> edges;
 };
+
+inline bool is_switch_die(const std::string& s) {
+  return s.rfind("leaf", 0) == 0 || s.rfind("spine", 0) == 0;
+}
 
 struct Pkt {
   int flow_idx = -1;
@@ -217,6 +223,7 @@ struct Pkt {
   double send_t = 0.0;
   bool ecn = false;
   bool cnp_sent = false;
+  int prio = 0;
 };
 
 struct LinkState {
@@ -227,8 +234,16 @@ struct LinkState {
   int cnp_suppressed = 0, pfc_pause_frames = 0, pfc_watchdog_hits = 0;
   double queue_delay_sum = 0.0, max_queue_delay_us = 0.0, credit_stall_us = 0.0, pfc_pause_us = 0.0;
   double credit_block_start = -1.0, next_pfc_frame_us = 0.0;
+  std::map<int, double> next_pfc_frame_by_prio;
+  std::map<int, int> pfc_pause_frames_by_prio;
+  std::string switch_die;
   bool serving = false;
   std::deque<Pkt*> queue;
+};
+
+struct PauseState {
+  double until = 0.0, start = 0.0;
+  bool watchdog_counted = false;
 };
 
 struct FlowState {
@@ -242,9 +257,15 @@ struct FlowState {
   bool waiting = false;
   int rate_reductions = 0, cnp_received = 0, recoveries = 0;
   double last_reduce_us = -1e18, last_ai_us = -1e18, rtt_us = 1e-3, final_rate = 0.0;
-  double paused_until = 0.0, pause_start = 0.0, next_cnp_allowed_us = -1e18;
+  double next_cnp_allowed_us = -1e18;
   double alpha = 0.2, last_alpha_us = 0.0;
-  bool watchdog_counted = false;
+  int priority = 0;
+  std::map<int, PauseState> pause;
+  int qcn_state = 0;  // 0 active, 1 fast_recovery, 2 hyper_increase
+  long long bc = 0;
+  int ai_streak = 0;
+  int fast_recovery_transitions = 0, fast_recovery_exits = 0;
+  int active_increase_steps = 0, hyper_increase_entries = 0, hyper_increase_steps = 0;
 };
 
 struct DcqcnCfg {
@@ -256,6 +277,12 @@ struct DcqcnCfg {
   double ecn_min_us = 0.0, ecn_max_us = 0.0, ecn_max_prob = 0.5;
   int pfc_enable = 1;
   double pfc_quantum_us = 0.5, pfc_watchdog_us = 2.0;
+  bool qcn_state_machine = true;
+  long long fast_recovery_bytes = 65536;
+  int hyper_increase_rounds = 3;
+  double hyper_increase_ai_mult = 2.0;
+  bool pfc_priority_aware = true, pfc_deadlock_detect = true;
+  long long pfc_headroom_bytes = 0, shared_buffer_pool_bytes = 67108864;
 };
 
 struct Params {
@@ -281,6 +308,16 @@ struct SimResult {
   int total_cnp_sent = 0, cnp_suppressed = 0, pfc_pause_frames = 0, pfc_watchdog_hits = 0;
   double avg_rate_drop_pct = 0.0, max_rate_drop_pct = 0.0, min_final_rate_gbps = 0.0;
   std::map<std::string, double> final_rate_gbps;
+  // round 3: QCN timer state machine + PFC priority/deadlock/switch shared buffer
+  int fast_recovery_transitions = 0, fast_recovery_exits = 0;
+  int active_increase_steps = 0, hyper_increase_entries = 0, hyper_increase_steps = 0;
+  int pfc_xoff_frames = 0, pfc_xon_frames = 0;
+  int pfc_deadlock_events = 0, pfc_deadlock_watchdog_breaks = 0;
+  double pfc_deadlock_cycles = 0.0;
+  int switch_count = 0, switch_buffer_peak_bytes = 0;
+  int switch_buffer_headroom_hits = 0, switch_buffer_pool_hits = 0;
+  std::map<int, int> pfc_pause_frames_by_priority;
+  std::set<int> pfc_priorities_seen;
 };
 
 inline double effective_bw(const Edge& e, bool* credit_limited = nullptr) {
@@ -418,6 +455,16 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
     return;
   }
 
+  const bool qsm = D.qcn_state_machine;
+  const long long fast_recovery_bytes = std::max(1LL, D.fast_recovery_bytes);
+  const int hyper_rounds = std::max(1, D.hyper_increase_rounds);
+  const double hyper_mult = D.hyper_increase_ai_mult;
+  const bool prio_aware = D.pfc_priority_aware;
+  const bool deadlock_detect = D.pfc_deadlock_detect;
+  const long long headroom_bytes = std::max(0LL, D.pfc_headroom_bytes);
+  const long long shared_pool = std::max(0LL, D.shared_buffer_pool_bytes);
+  const bool pfc_on = D.pfc_enable != 0;
+
   std::vector<LinkState> links;
   std::unordered_map<std::string, int> link_idx;
   auto get_link = [&](const Edge& e) -> int {
@@ -426,6 +473,8 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
     int si = (int)links.size();
     LinkState st;
     st.edge = e;
+    if (is_switch_die(e.src)) st.switch_die = e.src;
+    else if (is_switch_die(e.dst)) st.switch_die = e.dst;
     links.push_back(st);
     link_idx[e.link_id] = si;
     return si;
@@ -442,6 +491,7 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
     st.size = f.size_bytes;
     st.ready = f.ready_us + f.extra_us;
     st.next_send = st.ready;
+    st.priority = f.pfc_priority;
     double path_bw = 1e30;
     double lat_sum = 0.0;
     for (const Edge& e : f.edges) {
@@ -459,10 +509,12 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
     st.min_cwnd = (double)std::max(pi.mtu, D.min_cwnd_bytes);
     st.rtt_us = std::max(1e-3, 2.0 * lat_sum);
     st.final_rate = path_bw;
-    st.paused_until = 0.0; st.pause_start = 0.0; st.watchdog_counted = false;
     st.next_cnp_allowed_us = -1e18;
     st.alpha = D.alpha_init;
     st.last_alpha_us = st.ready;
+    st.qcn_state = 0;
+    st.bc = 0;
+    st.ai_streak = 0;
   }
 
   std::priority_queue<Ev, std::vector<Ev>, EvCmp> heap;
@@ -482,6 +534,117 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
     if (pi.n > 0) push(states[pi.fi].ready, 0, pi.fi, 0, nullptr);
   }
 
+  // ---- PFC / QCN / switch shared-buffer state ---------------------------------
+  struct SwState {
+    long long used = 0, peak = 0;
+    std::map<int, long long> used_by_prio;
+    int headroom_hits = 0, pool_hits = 0, xoff_total = 0, xon_total = 0;
+    std::map<int, int> xoff, xon;
+    std::set<int> active;
+  };
+  std::map<std::string, SwState> sw_state;
+  double deadlock_since = -1.0, deadlock_cycles = 0.0;
+  int deadlock_events = 0, deadlock_watchdog_breaks = 0, pfc_xoff_frames = 0, pfc_xon_frames = 0;
+  std::set<std::string> deadlock_flows;
+
+  auto pause_of = [](FlowState& fs, int pr) -> PauseState& {
+    return fs.pause[pr];
+  };
+
+  auto detect_deadlock = [&](double now) {
+    if (!deadlock_detect) return;
+    std::map<std::pair<int, int>, std::set<std::pair<int, int>>> adj;
+    struct FE { std::pair<int, int> a, b; std::string fid; };
+    std::vector<FE> fedges;
+    for (int fi = 0; fi < (int)flows.size(); ++fi) {
+      FlowState& st = states[fi];
+      if (st.n <= 0) continue;
+      int pr = prio_aware ? st.priority : 0;
+      auto it = st.pause.find(pr);
+      if (it == st.pause.end() || it->second.until <= now + 1e-12) continue;
+      int a = flows[fi].src_gpu, b = flows[fi].dst_gpu;
+      if (a == b) continue;
+      adj[{pr, a}].insert({pr, b});
+      fedges.push_back({{pr, a}, {pr, b}, flows[fi].flow_id});
+    }
+    std::set<std::pair<int, int>> cyc_nodes;
+    std::map<std::pair<int, int>, int> color;
+    std::function<void(std::pair<int, int>, std::vector<std::pair<int, int>>&)> dfs;
+    dfs = [&](std::pair<int, int> u, std::vector<std::pair<int, int>>& stack) {
+      color[u] = 1;
+      stack.push_back(u);
+      auto it = adj.find(u);
+      if (it != adj.end()) {
+        for (const auto& v : it->second) {
+          int c = color.count(v) ? color[v] : 0;
+          if (c == 1) {
+            auto pos = std::find(stack.begin(), stack.end(), v);
+            if (pos != stack.end()) cyc_nodes.insert(pos, stack.end());
+          } else if (c == 0) {
+            dfs(v, stack);
+          }
+        }
+      }
+      stack.pop_back();
+      color[u] = 2;
+    };
+    for (const auto& kv : adj) {
+      int c = color.count(kv.first) ? color[kv.first] : 0;
+      if (c == 0) {
+        std::vector<std::pair<int, int>> stack;
+        dfs(kv.first, stack);
+      }
+    }
+    std::set<std::string> in_cycle;
+    for (const auto& fe : fedges) {
+      if (cyc_nodes.count(fe.a) && cyc_nodes.count(fe.b)) in_cycle.insert(fe.fid);
+    }
+    if (!in_cycle.empty()) {
+      deadlock_flows.insert(in_cycle.begin(), in_cycle.end());
+      if (deadlock_since < 0.0) {
+        deadlock_since = now;
+        deadlock_events++;
+      }
+    } else if (deadlock_since >= 0.0) {
+      deadlock_cycles += std::max(0.0, now - deadlock_since);
+      deadlock_since = -1.0;
+    }
+  };
+
+  std::function<void(FlowState&, LinkState&, int, double)> apply_pause;
+  apply_pause = [&](FlowState& fs, LinkState& st, int pr, double now) {
+    const double quantum = std::max(0.0, D.pfc_quantum_us);
+    const double watchdog = std::max(quantum, D.pfc_watchdog_us);
+    if (quantum <= 0.0) return;
+    auto nit = st.next_pfc_frame_by_prio.find(pr);
+    const double nxt = (nit != st.next_pfc_frame_by_prio.end()) ? nit->second : 0.0;
+    if (now < nxt - 1e-12) return;
+    st.next_pfc_frame_by_prio[pr] = now + quantum;
+    PauseState& p = pause_of(fs, pr);
+    if (p.until <= now + 1e-12) {
+      p.start = now;
+      p.watchdog_counted = false;
+    }
+    const double old_until = p.until;
+    double new_until = std::max(old_until, now + quantum);
+    if (new_until - p.start > watchdog + 1e-12) {
+      if (!p.watchdog_counted) {
+        st.pfc_watchdog_hits++;
+        p.watchdog_counted = true;
+        if (deadlock_flows.count(flows[fs.flow_idx].flow_id)) deadlock_watchdog_breaks++;
+      }
+      new_until = p.start + watchdog;
+    }
+    const double added = std::max(0.0, new_until - std::max(now, old_until));
+    if (added > 0.0) {
+      st.pfc_pause_frames++;
+      st.pfc_pause_us += added;
+      st.pfc_pause_frames_by_prio[pr]++;
+      p.until = std::max(old_until, new_until);
+      detect_deadlock(now);
+    }
+  };
+
   auto try_start = [&](LinkState& st, double now) {
     while (!st.serving && !st.queue.empty()) {
       Pkt* pkt = st.queue.front();
@@ -499,6 +662,23 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
       }
       st.queue.pop_front();
       st.queue_bytes = std::max(0LL, st.queue_bytes - psz);
+      // switch shared buffer release (on dequeue) + xon check
+      if (!st.switch_die.empty()) {
+        SwState& sw = sw_state[st.switch_die];
+        const int pr = prio_aware ? pkt->prio : 0;
+        sw.used = std::max(0LL, sw.used - psz);
+        sw.used_by_prio[pr] = std::max(0LL, sw.used_by_prio[pr] - psz);
+        if (sw.active.count(pr)) {
+          const bool still_head = headroom_bytes > 0 && sw.used_by_prio[pr] > (long long)(headroom_bytes * 0.8);
+          const bool still_pool = shared_pool > 0 && sw.used > (long long)(shared_pool * 0.8);
+          if (!still_head && !still_pool) {
+            sw.active.erase(pr);
+            sw.xon[pr]++;
+            sw.xon_total++;
+            pfc_xon_frames++;
+          }
+        }
+      }
       const int hop = pkt->hop;
       auto it = pkt->arrival.find(hop);
       const double arrival = (it != pkt->arrival.end()) ? it->second : now;
@@ -528,32 +708,10 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
           }
         }
       }
-      if (delay > P.pfc_delay_us && D.pfc_enable != 0) {
-        const double quantum = std::max(0.0, D.pfc_quantum_us);
-        const double watchdog = std::max(quantum, D.pfc_watchdog_us);
-        if (quantum > 0.0 && now >= st.next_pfc_frame_us - 1e-12) {
-          st.next_pfc_frame_us = now + quantum;
-          FlowState& fs = states[pkt->flow_idx];
-          if (fs.paused_until <= now + 1e-12) {
-            fs.pause_start = now;
-            fs.watchdog_counted = false;
-          }
-          const double old_until = fs.paused_until;
-          double new_until = std::max(old_until, now + quantum);
-          if (new_until - fs.pause_start > watchdog + 1e-12) {
-            if (!fs.watchdog_counted) {
-              st.pfc_watchdog_hits++;
-              fs.watchdog_counted = true;
-            }
-            new_until = fs.pause_start + watchdog;
-          }
-          const double added = std::max(0.0, new_until - std::max(now, old_until));
-          if (added > 0.0) {
-            st.pfc_pause_frames++;
-            st.pfc_pause_us += added;
-            fs.paused_until = std::max(old_until, new_until);
-          }
-        }
+      if (delay > P.pfc_delay_us && pfc_on) {
+        FlowState& fs = states[pkt->flow_idx];
+        const int pr = prio_aware ? fs.priority : 0;
+        apply_pause(fs, st, pr, now);
       }
       const double bw = effective_bw(st.edge);
       const double service = bw > 0.0 ? psz / (bw * 1000.0) : 0.0;
@@ -571,13 +729,16 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
     FlowState& st = states[fi];
     if (st.n <= 0 || st.next_pkt >= st.n) return;
     if (now < st.next_send - 1e-12) { push(st.next_send, 0, fi, 0, nullptr); return; }
-    if (now < st.paused_until - 1e-12) {
-      push(std::max(st.paused_until, st.next_send), 0, fi, 0, nullptr);
+    const int pr = prio_aware ? st.priority : 0;
+    auto pit = st.pause.find(pr);
+    const double p_until = (pit != st.pause.end()) ? pit->second.until : 0.0;
+    if (now < p_until - 1e-12) {
+      push(std::max(p_until, st.next_send), 0, fi, 0, nullptr);
       return;
     }
-    if (st.paused_until > 0.0 && now >= st.paused_until - 1e-12) {
-      st.pause_start = 0.0;
-      st.watchdog_counted = false;
+    if (pit != st.pause.end() && p_until > 0.0 && now >= p_until - 1e-12) {
+      pit->second.start = 0.0;
+      pit->second.watchdog_counted = false;
     }
     const long long remaining = st.size - st.sent_bytes;
     if (remaining <= 0) return;
@@ -594,10 +755,19 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
     pkt.ready_us = st.ready;
     pkt.hop = 0;
     pkt.send_t = now;
+    pkt.prio = st.priority;
     pkt_pool.push_back(pkt);
     Pkt* pp = &pkt_pool.back();
     st.next_pkt++;
     st.sent_bytes += psz;
+    if (qsm) {
+      st.bc += psz;
+      if (st.qcn_state == 1 && st.bc >= fast_recovery_bytes) {
+        st.qcn_state = 0;
+        st.fast_recovery_exits++;
+        st.ai_streak = 0;
+      }
+    }
     if (use_dcqcn) {
       st.inflight += psz;
       const double spacing = (double)psz / (std::max(1e-9, st.rate) * 1000.0);
@@ -613,7 +783,10 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
     FlowState& st = states[fi];
     if (!st.waiting || st.next_pkt >= st.n) return;
     st.waiting = false;
-    push(std::max({now, st.next_send, st.paused_until}), 0, fi, 0, nullptr);
+    const int pr = prio_aware ? st.priority : 0;
+    auto pit = st.pause.find(pr);
+    const double pu = (pit != st.pause.end()) ? pit->second.until : 0.0;
+    push(std::max({now, st.next_send, pu}), 0, fi, 0, nullptr);
   };
 
   while (!heap.empty()) {
@@ -636,6 +809,12 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
           st.alpha *= std::pow(1.0 - g, n_iv);
           st.last_alpha_us += n_iv * iv;
         }
+      }
+      if (qsm && st.qcn_state != 1) {
+        st.qcn_state = 1;
+        st.fast_recovery_transitions++;
+        st.bc = 0;
+        st.ai_streak = 0;
       }
       if (t - st.last_reduce_us >= D.cnp_interval_us - 1e-12) {
         st.alpha = (1.0 - g) * st.alpha + g;
@@ -664,7 +843,20 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
             st.last_alpha_us += n_iv * iv;
           }
         }
-        const double ai_step = st.max_rate * D.ai_rate_frac * 0.25;
+        double ai_step = st.max_rate * D.ai_rate_frac * 0.25;
+        if (qsm) {
+          if (st.qcn_state == 2) {
+            ai_step *= hyper_mult;
+            st.hyper_increase_steps++;
+          } else if (st.qcn_state == 0) {
+            st.active_increase_steps++;
+            st.ai_streak++;
+            if (st.ai_streak >= hyper_rounds) {
+              st.qcn_state = 2;
+              st.hyper_increase_entries++;
+            }
+          }
+        }
         const double old_cwnd = st.cwnd, old_rate = st.rate;
         st.cwnd = std::min(st.max_cwnd, st.cwnd + st.mtu);
         st.rate = std::min(st.max_rate, st.rate + ai_step);
@@ -690,6 +882,27 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
       st.queue.push_back(pkt);
       st.queue_bytes += pkt->size;
       if (st.queue_bytes > st.max_queue_bytes) st.max_queue_bytes = st.queue_bytes;
+      if (!st.switch_die.empty()) {
+        SwState& sw = sw_state[st.switch_die];
+        const int pr = prio_aware ? states[pkt->flow_idx].priority : 0;
+        sw.used += pkt->size;
+        sw.used_by_prio[pr] += pkt->size;
+        if (sw.used > sw.peak) sw.peak = sw.used;
+        if (pfc_on) {
+          const bool hit_head = headroom_bytes > 0 && sw.used_by_prio[pr] > headroom_bytes;
+          const bool hit_pool = shared_pool > 0 && sw.used > shared_pool;
+          if (hit_head) sw.headroom_hits++;
+          if (hit_pool) sw.pool_hits++;
+          if ((hit_head || hit_pool) && !sw.active.count(pr)) {
+            sw.active.insert(pr);
+            sw.xoff[pr]++;
+            sw.xoff_total++;
+            pfc_xoff_frames++;
+            FlowState& fs = states[pkt->flow_idx];
+            apply_pause(fs, st, prio_aware ? pr : 0, t);
+          }
+        }
+      }
       st.num_flows++;
       try_start(st, t);
     } else if (ev.type == 2) {  // DEPART
@@ -714,7 +927,7 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
   for (int fi = 0; fi < (int)flows.size(); ++fi) {
     const Flow& f = flows[fi];
     const bool has_edges = !f.edges.empty();
-    double end = f.ready_us + (has_edges ? 0.0 : 0.0);
+    double end = f.ready_us;
     if (!flow_pkt_ends[fi].empty()) {
       end = *std::max_element(flow_pkt_ends[fi].begin(), flow_pkt_ends[fi].end());
     } else if (!has_edges) {
@@ -726,6 +939,9 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
     R.flow_latencies[fi] = lat;
     R.flow_ends.push_back({fi, end, lat});
     if (end > R.makespan_us) R.makespan_us = end;
+  }
+  if (deadlock_detect && deadlock_since >= 0.0) {
+    deadlock_cycles += std::max(0.0, R.makespan_us - deadlock_since);
   }
 
   // DCQCN telemetry
@@ -746,17 +962,39 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
     if (drop > drop_max) drop_max = drop;
     if (st.final_rate < min_final) min_final = st.final_rate;
     R.final_rate_gbps[flows[fi].flow_id] = st.final_rate;
+    R.fast_recovery_transitions += st.fast_recovery_transitions;
+    R.fast_recovery_exits += st.fast_recovery_exits;
+    R.active_increase_steps += st.active_increase_steps;
+    R.hyper_increase_entries += st.hyper_increase_entries;
+    R.hyper_increase_steps += st.hyper_increase_steps;
+    R.pfc_priorities_seen.insert(st.priority);
   }
   R.total_cnp_sent = 0; R.cnp_suppressed = 0; R.pfc_pause_frames = 0; R.pfc_watchdog_hits = 0;
+  R.pfc_pause_frames_by_priority.clear();
   for (const auto& l : links) {
     R.total_cnp_sent += l.cnp_sent;
     R.cnp_suppressed += l.cnp_suppressed;
     R.pfc_pause_frames += l.pfc_pause_frames;
     R.pfc_watchdog_hits += l.pfc_watchdog_hits;
+    for (const auto& kv : l.pfc_pause_frames_by_prio) R.pfc_pause_frames_by_priority[kv.first] += kv.second;
   }
   R.avg_rate_drop_pct = active > 0 ? drop_sum / active : 0.0;
   R.max_rate_drop_pct = drop_max;
   R.min_final_rate_gbps = active > 0 ? min_final : 0.0;
+  R.pfc_xoff_frames = pfc_xoff_frames;
+  R.pfc_xon_frames = pfc_xon_frames;
+  R.pfc_deadlock_events = deadlock_events;
+  R.pfc_deadlock_cycles = deadlock_cycles;
+  R.pfc_deadlock_watchdog_breaks = deadlock_watchdog_breaks;
+  R.switch_count = (int)sw_state.size();
+  R.switch_buffer_peak_bytes = 0;
+  R.switch_buffer_headroom_hits = 0;
+  R.switch_buffer_pool_hits = 0;
+  for (const auto& kv : sw_state) {
+    R.switch_buffer_peak_bytes = std::max(R.switch_buffer_peak_bytes, (int)kv.second.peak);
+    R.switch_buffer_headroom_hits += kv.second.headroom_hits;
+    R.switch_buffer_pool_hits += kv.second.pool_hits;
+  }
   R.links = links;
 }
 
@@ -834,6 +1072,34 @@ inline void write_result_json(const std::string& path, const std::vector<Flow>& 
     << ", \"avg_rate_drop_pct\": " << R.avg_rate_drop_pct
     << ", \"max_rate_drop_pct\": " << R.max_rate_drop_pct
     << ", \"min_final_rate_gbps\": " << R.min_final_rate_gbps
+    << ", \"qcn_state_machine\": " << (P.dcqcn.qcn_state_machine ? "true" : "false")
+    << ", \"fast_recovery_bytes\": " << P.dcqcn.fast_recovery_bytes
+    << ", \"hyper_increase_rounds\": " << P.dcqcn.hyper_increase_rounds
+    << ", \"hyper_increase_ai_mult\": " << P.dcqcn.hyper_increase_ai_mult
+    << ", \"fast_recovery_transitions\": " << R.fast_recovery_transitions
+    << ", \"fast_recovery_exits\": " << R.fast_recovery_exits
+    << ", \"active_increase_steps\": " << R.active_increase_steps
+    << ", \"hyper_increase_entries\": " << R.hyper_increase_entries
+    << ", \"hyper_increase_steps\": " << R.hyper_increase_steps
+    << ", \"pfc_priority_aware\": " << (P.dcqcn.pfc_priority_aware ? "true" : "false")
+    << ", \"pfc_headroom_bytes\": " << P.dcqcn.pfc_headroom_bytes
+    << ", \"shared_buffer_pool_bytes\": " << P.dcqcn.shared_buffer_pool_bytes
+    << ", \"pfc_priorities_seen\": [";
+  { bool f1 = true; for (int pr : R.pfc_priorities_seen) { if (!f1) o << ", "; f1 = false; o << pr; } }
+  o << "], \"pfc_pause_frames_by_priority\": {";
+  { bool f1 = true; for (const auto& kv : R.pfc_pause_frames_by_priority) {
+      if (!f1) { o << ", "; }
+      f1 = false;
+      o << "\"" << kv.first << "\": " << kv.second; } }
+  o << "}\n    , \"pfc_xoff_frames\": " << R.pfc_xoff_frames
+    << ", \"pfc_xon_frames\": " << R.pfc_xon_frames
+    << ", \"pfc_deadlock_events\": " << R.pfc_deadlock_events
+    << ", \"pfc_deadlock_cycles\": " << R.pfc_deadlock_cycles
+    << ", \"pfc_deadlock_watchdog_breaks\": " << R.pfc_deadlock_watchdog_breaks
+    << ", \"switch_count\": " << R.switch_count
+    << ", \"switch_buffer_peak_bytes\": " << R.switch_buffer_peak_bytes
+    << ", \"switch_buffer_headroom_hits\": " << R.switch_buffer_headroom_hits
+    << ", \"switch_buffer_pool_hits\": " << R.switch_buffer_pool_hits
     << ", \"final_rate_gbps\": {";
   bool first = true;
   for (const auto& kv : R.final_rate_gbps) {
@@ -885,6 +1151,14 @@ inline bool load_trace(const std::string& path, std::vector<Flow>& flows, Params
       P.dcqcn.pfc_enable = (int)jnum(dj->get("pfc_enable"), P.dcqcn.pfc_enable);
       P.dcqcn.pfc_quantum_us = jnum(dj->get("pfc_quantum_us"), P.dcqcn.pfc_quantum_us);
       P.dcqcn.pfc_watchdog_us = jnum(dj->get("pfc_watchdog_us"), P.dcqcn.pfc_watchdog_us);
+      P.dcqcn.qcn_state_machine = jbool(dj->get("qcn_state_machine"), P.dcqcn.qcn_state_machine);
+      P.dcqcn.fast_recovery_bytes = (long long)jnum(dj->get("fast_recovery_bytes"), (double)P.dcqcn.fast_recovery_bytes);
+      P.dcqcn.hyper_increase_rounds = (int)jnum(dj->get("hyper_increase_rounds"), P.dcqcn.hyper_increase_rounds);
+      P.dcqcn.hyper_increase_ai_mult = jnum(dj->get("hyper_increase_ai_mult"), P.dcqcn.hyper_increase_ai_mult);
+      P.dcqcn.pfc_priority_aware = jbool(dj->get("pfc_priority_aware"), P.dcqcn.pfc_priority_aware);
+      P.dcqcn.pfc_deadlock_detect = jbool(dj->get("pfc_deadlock_detect"), P.dcqcn.pfc_deadlock_detect);
+      P.dcqcn.pfc_headroom_bytes = (long long)jnum(dj->get("pfc_headroom_bytes"), (double)P.dcqcn.pfc_headroom_bytes);
+      P.dcqcn.shared_buffer_pool_bytes = (long long)jnum(dj->get("shared_buffer_pool_bytes"), (double)P.dcqcn.shared_buffer_pool_bytes);
     }
   }
   const JVal* fl = root.get("flows");
@@ -903,6 +1177,7 @@ inline bool load_trace(const std::string& path, std::vector<Flow>& flows, Params
     f.phase = (int)jnum(fj.get("phase"), 0.0);
     f.src_gpu = (int)jnum(fj.get("src_gpu"), 0.0);
     f.dst_gpu = (int)jnum(fj.get("dst_gpu"), 0.0);
+    f.pfc_priority = (int)jnum(fj.get("pfc_priority"), 0.0);
     const JVal* ej = fj.get("edges");
     if (ej && ej->type == JVal::ARR) {
       for (const JVal& e : ej->arr) {

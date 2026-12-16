@@ -1,9 +1,12 @@
 // hsim_backend.h — Data-plane backend interface and CPU reference implementation (bit-exact with GpuBackend).
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <memory>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "hsim_model.h"
@@ -238,6 +241,163 @@ class CpuBackend : public IMemBackend {
 #ifdef HSIM_CHECK_ORDER
   std::vector<uint32_t> last_t_[kNumStages];
 #endif
+};
+
+// ---------------------------------------------------------------------------
+// Shared cycle clock + cycle-exact packet/credit fabric feedback
+//
+// `SharedCycleClock` is the single cycle-domain clock shared by the kernel
+// issue/scoreboard model (`Sim`) and the memory data-plane backend.  Requests for
+// remote GPUs can additionally be routed through `CycleFabric` (packetized
+// store-and-forward with credit flow control in integer cycles); the resulting
+// packet/credit completion cycle is fed back into the kernel memory scoreboard by
+// extending `Done::t` (so dependent waves stall until the fabric delivers data).
+// ---------------------------------------------------------------------------
+struct SharedCycleClock {
+  uint64_t cycle = 0;
+  double freq_ghz = 2.1;
+  uint64_t now() const { return cycle; }
+  void advance_to(uint64_t c) { if (c > cycle) cycle = c; }
+  void advance_by(uint64_t d) { cycle += d; }
+  double cycles_to_us(uint64_t c) const { return freq_ghz > 0.0 ? (double)c / (freq_ghz * 1000.0) : 0.0; }
+  uint64_t us_to_cycles(double us) const {
+    if (freq_ghz <= 0.0 || us <= 0.0) return 0;
+    return (uint64_t)std::llround(us * freq_ghz * 1000.0);
+  }
+};
+
+struct CycleFabricConfig {
+  double bw_gbps = 5.0;
+  double latency_us = 1.2;
+  long long credit_bytes = 1048576;
+  int mtu_bytes = 4096;
+};
+
+class CycleFabric {
+ public:
+  CycleFabric(const CycleFabricConfig& cfg, double freq_ghz) : cfg_(cfg), freq_(freq_ghz > 0.0 ? freq_ghz : 2.1) {
+    bytes_per_cycle_ = std::max(1e-9, cfg_.bw_gbps / freq_);  // GB/s / GHz = B/cycle
+    prop_cycles_ = (uint64_t)std::max<long long>(0, std::llround(cfg_.latency_us * freq_ * 1000.0));
+  }
+  void reset() {
+    link_free_ = 0; last_completion_ = 0; last_completion_ever_ = 0;
+    requests_ = 0; packets_ = 0; tx_bytes_ = 0; credit_stall_cycles_ = 0; queue_cycles_ = 0;
+    last_reported_ = 0;
+    credit_returns_.clear();
+  }
+  uint64_t submit(uint64_t now_cycle, uint64_t bytes) {
+    if (bytes == 0) return now_cycle;
+    requests_++;
+    tx_bytes_ += bytes;
+    const uint64_t mtu = (uint64_t)std::max(1, cfg_.mtu_bytes);
+    const uint64_t pkt_count = (bytes + mtu - 1) / mtu;
+    uint64_t remain = bytes;
+    uint64_t last_done = now_cycle;
+    for (uint64_t i = 0; i < pkt_count; ++i) {
+      const uint64_t psz = std::min<uint64_t>(mtu, remain);
+      remain -= psz;
+      const uint64_t tx_cycles = (uint64_t)std::max(1.0, std::ceil((double)psz / bytes_per_cycle_));
+      const uint64_t base_start = std::max(link_free_, now_cycle);
+      uint64_t start = base_start;
+      if (cfg_.credit_bytes > 0) {
+        long long outst = 0;
+        for (const auto& cr : credit_returns_) if (cr.first > start) outst += cr.second;
+        if (outst > 0 && outst + (long long)psz > cfg_.credit_bytes) {
+          long long need = outst + (long long)psz - cfg_.credit_bytes;
+          long long freed = 0;
+          uint64_t wait_until = start;
+          for (const auto& cr : credit_returns_) {
+            if (cr.first <= start) continue;
+            freed += cr.second;
+            if (cr.first > wait_until) wait_until = cr.first;
+            if (freed >= need) break;
+          }
+          if (wait_until > start) {
+            credit_stall_cycles_ += wait_until - start;
+            start = wait_until;
+          }
+        }
+      }
+      if (start > base_start) queue_cycles_ += start - base_start;
+      link_free_ = start + tx_cycles;
+      const uint64_t done = link_free_ + prop_cycles_;
+      if (done > last_done) last_done = done;
+      if (cfg_.credit_bytes > 0) {
+        const uint64_t credit_back = done + prop_cycles_;
+        credit_returns_.push_back({credit_back, (long long)psz});
+        // prune credits already returned before now_cycle
+        while (!credit_returns_.empty() && credit_returns_.front().first <= now_cycle) credit_returns_.pop_front();
+      }
+    }
+    packets_ += pkt_count;
+    last_completion_ = last_done;
+    if (last_done > last_completion_ever_) last_completion_ever_ = last_done;
+    last_reported_ = last_done;
+    return last_done;
+  }
+  uint64_t metadata() const { return last_reported_; }
+  uint64_t requests() const { return requests_; }
+  uint64_t packets() const { return packets_; }
+  uint64_t tx_bytes() const { return tx_bytes_; }
+  uint64_t credit_stall_cycles() const { return credit_stall_cycles_; }
+  uint64_t queue_cycles() const { return queue_cycles_; }
+  uint64_t last_completion_cycle() const { return last_completion_ever_; }
+
+ private:
+  CycleFabricConfig cfg_;
+  double freq_ = 2.1, bytes_per_cycle_ = 1.0;
+  uint64_t prop_cycles_ = 0;
+  uint64_t link_free_ = 0, last_completion_ = 0, last_completion_ever_ = 0, last_reported_ = 0;
+  uint64_t requests_ = 0, packets_ = 0, tx_bytes_ = 0, credit_stall_cycles_ = 0, queue_cycles_ = 0;
+  std::deque<std::pair<uint64_t, long long>> credit_returns_;
+};
+
+class FabricFeedbackBackend : public IMemBackend {
+ public:
+  FabricFeedbackBackend(const Config& c, std::unique_ptr<IMemBackend> inner, SharedCycleClock* clock,
+                        const CycleFabricConfig& fcfg)
+      : c_(c), inner_(std::move(inner)), clock_(clock), fabric_(fcfg, c.freq_ghz) {}
+  const char* name() const override { return "cpu-reference+fabric-feedback"; }
+  size_t pending() const override { return inner_ ? inner_->pending() : 0; }
+  void reset_clocks_preserve_tags() override {
+    if (inner_) inner_->reset_clocks_preserve_tags();
+    fabric_.reset();
+    req_bytes_.clear();
+    fabric_requests_ = fabric_stalled_ = scoreboard_stall_cycles_ = 0;
+  }
+  void advance(const std::vector<MemReq>& nr, uint32_t B, std::vector<Done>& done) override {
+    for (const MemReq& r : nr) {
+      if (is_remote(c_, r)) req_bytes_[r.gseq] = (uint64_t)c_.line_bytes;
+    }
+    inner_->advance(nr, B, done);
+    const uint64_t now = clock_ ? clock_->now() : (uint64_t)B;
+    for (Done& d : done) {
+      if (!d.remote) continue;
+      auto it = req_bytes_.find(d.gseq);
+      if (it == req_bytes_.end()) continue;
+      const uint64_t bytes = it->second;
+      req_bytes_.erase(it);
+      const uint64_t fd = fabric_.submit(now, bytes);
+      fabric_requests_++;
+      if (fd > d.t) {
+        scoreboard_stall_cycles_ += (fd - (uint64_t)d.t);
+        d.t = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
+        fabric_stalled_++;
+      }
+    }
+  }
+  uint64_t fabric_requests() const { return fabric_requests_; }
+  uint64_t fabric_stalled() const { return fabric_stalled_; }
+  uint64_t scoreboard_stall_cycles() const { return scoreboard_stall_cycles_; }
+  const CycleFabric& fabric() const { return fabric_; }
+
+ private:
+  Config c_;
+  std::unique_ptr<IMemBackend> inner_;
+  SharedCycleClock* clock_;
+  CycleFabric fabric_;
+  std::unordered_map<uint64_t, uint64_t> req_bytes_;
+  uint64_t fabric_requests_ = 0, fabric_stalled_ = 0, scoreboard_stall_cycles_ = 0;
 };
 
 std::unique_ptr<IMemBackend> make_cpu_backend(const Config& c);

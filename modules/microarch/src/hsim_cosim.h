@@ -2,9 +2,16 @@
 //
 // Consumes a co-sim trace whose compute tasks carry cycle-derived durations
 // (`cycles / freq_ghz / 1000` us) and whose fabric flows may be launched at task start
-// (true compute/comm overlap) or task end, with task/flow dependency gating.  It runs
-// compute and flow-level IO on one discrete-event timeline, replacing the coarse
-// `max(compute_us, io_makespan)` window model with per-task/per-flow overlap accounting.
+// (true compute/comm overlap) or task end, with task/flow dependency gating.
+//
+// Round 3 additions (mirrors modules/microarch/python/cosim.py):
+//   - kernel memory-scoreboard coupling: a task may list `wait_flows` (+ `load_issue_us`);
+//     those flows are released at `task_start + load_issue_us` and the task cannot retire
+//     until all waited flows complete; the excess over the base compute duration is
+//     accounted as scoreboard stall;
+//   - shared cycle clock (`params.clock == "cycle"`): all event timestamps are quantized
+//     onto the integer GPU clock grid `1 / (freq_ghz * 1000)` us, matching the kernel /
+//     memory-backend shared `SharedCycleClock` cycle domain.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -44,6 +51,8 @@ struct CosimTask {
   std::vector<std::string> depends_on;
   std::vector<std::string> flows_start;
   std::vector<std::string> flows_end;
+  std::vector<std::string> wait_flows;
+  double load_issue_us = 0.0;
 };
 
 struct CosimFlow {
@@ -56,20 +65,31 @@ struct CosimFlow {
   std::vector<Edge> edges;
 };
 
+struct CosimParams {
+  bool cycle_clock = false;
+  double freq_ghz = 2.1;
+};
+
 struct CosimResult {
   double total_us = 0.0;
   double compute_busy_us = 0.0, compute_active_us = 0.0, compute_span_us = 0.0;
   double comm_span_us = 0.0, comm_active_us = 0.0;
   double overlap_us = 0.0, comm_exposed_us = 0.0, compute_only_us = 0.0;
   double serial_us = 0.0, speedup = 0.0;
-  std::vector<double> task_start, task_end, flow_start, flow_end, flow_latency;
+  std::vector<double> task_start, task_end, task_base_end;
+  std::vector<char> task_stalled;
+  std::vector<double> flow_start, flow_end, flow_latency;
   std::vector<LinkState> links;
+  int scoreboard_stalls = 0;
+  double scoreboard_stall_us = 0.0;
+  bool cycle_clock = false;
+  double freq_ghz = 2.1;
 };
 
 struct CEv {
   double t = 0.0;
   uint64_t seq = 0;
-  int type = 0;  // 0 FLOW_LAUNCH, 1 FLOW_DONE, 2 TASK_DONE
+  int type = 0;  // 0 FLOW_LAUNCH, 1 FLOW_DONE, 2 TASK_DONE, 3 RELEASE
   int idx = 0;
 };
 struct CEvCmp {
@@ -110,7 +130,8 @@ inline double intersection_len(const std::vector<std::pair<double, double>>& a,
 }
 
 inline bool load_cosim_trace(const std::string& path, std::vector<CosimTask>& tasks,
-                             std::vector<CosimFlow>& flows, std::string& err) {
+                             std::vector<CosimFlow>& flows, std::string& err,
+                             CosimParams* params = nullptr) {
   std::ifstream in(path, std::ios::binary);
   if (!in) { err = "cannot open co-sim trace: " + path; return false; }
   std::ostringstream ss;
@@ -121,6 +142,13 @@ inline bool load_cosim_trace(const std::string& path, std::vector<CosimTask>& ta
   if (!parser.parse(root) || root.type != JVal::OBJ) {
     err = "invalid co-sim trace JSON near byte " + std::to_string(parser.position());
     return false;
+  }
+  if (params) {
+    const JVal* pj = root.get("params");
+    if (pj && pj->type == JVal::OBJ) {
+      params->cycle_clock = (jstr(pj->get("clock"), "us") == "cycle");
+      params->freq_ghz = std::max(1e-6, jnum(pj->get("freq_ghz"), 2.1));
+    }
   }
   tasks.clear();
   const JVal* tj = root.get("compute_tasks");
@@ -136,12 +164,15 @@ inline bool load_cosim_trace(const std::string& path, std::vector<CosimTask>& ta
         const double f = jnum(t.get("freq_ghz"), 2.1);
         if (cyc > 0.0) ct.duration_us = cyc / (std::max(1e-6, f) * 1000.0);
       }
+      ct.load_issue_us = std::max(0.0, jnum(t.get("load_issue_us"), 0.0));
       const JVal* d = t.get("depends_on");
       if (d && d->type == JVal::ARR) for (const auto& x : d->arr) ct.depends_on.push_back(x.str);
       const JVal* fs = t.get("flows_start");
       if (fs && fs->type == JVal::ARR) for (const auto& x : fs->arr) ct.flows_start.push_back(x.str);
       const JVal* fe = t.get("flows_end");
       if (fe && fe->type == JVal::ARR) for (const auto& x : fe->arr) ct.flows_end.push_back(x.str);
+      const JVal* wf = t.get("wait_flows");
+      if (wf && wf->type == JVal::ARR) for (const auto& x : wf->arr) ct.wait_flows.push_back(x.str);
       tasks.push_back(std::move(ct));
     }
   }
@@ -188,16 +219,28 @@ inline bool load_cosim_trace(const std::string& path, std::vector<CosimTask>& ta
 }
 
 inline bool run_cosim(const std::vector<CosimTask>& tasks, const std::vector<CosimFlow>& flows,
-                      CosimResult& R, std::string& err) {
+                      CosimResult& R, std::string& err, const CosimParams& P = CosimParams()) {
   const int nt = (int)tasks.size(), nf = (int)flows.size();
+  const bool cycle_clock = P.cycle_clock;
+  const double freq_ghz = std::max(1e-6, P.freq_ghz);
+  const double cyc_per_us = freq_ghz * 1000.0;
+  auto Q = [&](double x) -> double {
+    if (!cycle_clock) return x;
+    return std::floor(x * cyc_per_us + 0.5) / cyc_per_us;
+  };
+  R.cycle_clock = cycle_clock;
+  R.freq_ghz = freq_ghz;
   std::unordered_map<std::string, int> task_idx, flow_idx;
   for (int i = 0; i < nt; ++i) task_idx[tasks[i].task_id] = i;
   for (int i = 0; i < nf; ++i) flow_idx[flows[i].flow_id] = i;
   std::vector<int> t_state(nt, 0), f_state(nf, 0);
-  R.task_start.assign(nt, 0.0); R.task_end.assign(nt, 0.0);
+  std::vector<char> t_waiting(nt, 0), t_stalled(nt, 0);
+  R.task_start.assign(nt, 0.0); R.task_end.assign(nt, 0.0); R.task_base_end.assign(nt, 0.0);
+  R.task_stalled.assign(nt, 0);
   R.flow_start.assign(nf, 0.0); R.flow_end.assign(nf, 0.0); R.flow_latency.assign(nf, 0.0);
   std::unordered_map<int, int> gpu_busy;
   std::unordered_set<std::string> done_ids, release_req;
+  std::unordered_map<int, double> release_at;
   std::vector<LinkState> links;
   std::unordered_map<std::string, int> link_idx;
   auto get_link = [&](const Edge& e) -> int {
@@ -217,12 +260,27 @@ inline bool run_cosim(const std::vector<CosimTask>& tasks, const std::vector<Cos
   std::priority_queue<CEv, std::vector<CEv>, CEvCmp> heap;
   uint64_t seq = 0;
   auto push = [&](double t, int type, int idx) {
-    CEv ev; ev.t = t; ev.seq = ++seq; ev.type = type; ev.idx = idx;
+    CEv ev; ev.t = Q(t); ev.seq = ++seq; ev.type = type; ev.idx = idx;
     heap.push(ev);
   };
 
   std::function<void(double)> try_release_flows;
   std::function<void(double)> try_start_tasks;
+  std::function<void(int, double)> finish_task;
+  std::function<void(const std::string&, double)> schedule_release;
+  std::function<void(double)> finish_waiters;
+
+  schedule_release = [&](const std::string& fid, double at) {
+    auto it = flow_idx.find(fid);
+    if (it == flow_idx.end()) return;
+    int fi = it->second;
+    if (f_state[fi] != 0) return;
+    auto ra = release_at.find(fi);
+    if (ra != release_at.end() && ra->second <= at) return;
+    release_at[fi] = at;
+    push(at, 3, fi);
+  };
+
   try_release_flows = [&](double now) {
     for (int i = 0; i < nf; ++i) {
       if (f_state[i] != 0) continue;
@@ -233,6 +291,25 @@ inline bool run_cosim(const std::vector<CosimTask>& tasks, const std::vector<Cos
       push(std::max(now, f.ready_us), 0, i);
     }
   };
+
+  finish_task = [&](int i, double t) {
+    t_state[i] = 2;
+    R.task_end[i] = t;
+    const int gpu = tasks[i].gpu;
+    auto it = gpu_busy.find(gpu);
+    if (it != gpu_busy.end() && it->second == i) gpu_busy.erase(it);
+    done_ids.insert(tasks[i].task_id);
+    const double stall = std::max(0.0, t - R.task_base_end[i]);
+    if (stall > 1e-9) {
+      t_stalled[i] = 1;
+      R.task_stalled[i] = 1;
+      R.scoreboard_stalls++;
+      R.scoreboard_stall_us += stall;
+    }
+    try_start_tasks(t);
+    try_release_flows(t);
+  };
+
   try_start_tasks = [&](double now) {
     bool changed = true;
     while (changed) {
@@ -249,12 +326,34 @@ inline bool run_cosim(const std::vector<CosimTask>& tasks, const std::vector<Cos
         if (earlier_pending) continue;
         t_state[i] = 1;
         R.task_start[i] = now;
-        R.task_end[i] = now + t.duration_us;
+        R.task_base_end[i] = Q(now + t.duration_us);
         gpu_busy[t.gpu] = i;
-        push(R.task_end[i], 2, i);
-        for (const auto& fid : t.flows_start) if (flow_idx.count(fid)) release_req.insert(fid);
-        for (const auto& fid : t.flows_end) if (flow_idx.count(fid)) release_req.insert(fid);
+        push(R.task_base_end[i], 2, i);
+        for (const auto& fid : t.flows_start) schedule_release(fid, now);
+        for (const auto& fid : t.flows_end) schedule_release(fid, now);
+        for (const auto& fid : t.wait_flows) schedule_release(fid, now + t.load_issue_us);
         changed = true;
+      }
+    }
+  };
+
+  finish_waiters = [&](double now) {
+    bool again = true;
+    while (again) {
+      again = false;
+      for (int i = 0; i < nt; ++i) {
+        if (t_state[i] != 1 || !t_waiting[i]) continue;
+        if (now < R.task_base_end[i] - 1e-9) continue;
+        bool all_done = true;
+        for (const auto& w : tasks[i].wait_flows) {
+          if (!done_ids.count(w)) { all_done = false; break; }
+        }
+        if (all_done) {
+          t_waiting[i] = 0;
+          finish_task(i, std::max(now, R.task_base_end[i]));
+          again = true;
+          break;
+        }
       }
     }
   };
@@ -294,24 +393,29 @@ inline bool run_cosim(const std::vector<CosimTask>& tasks, const std::vector<Cos
         st.packets++;
         cursor = start + service + e.latency;
       }
-      R.flow_start[ev.idx] = has_first ? first_start : t;
-      R.flow_end[ev.idx] = cursor;
-      R.flow_latency[ev.idx] = f.edges.empty() ? 0.0 : std::max(0.0, cursor - ready);
-      push(cursor, 1, ev.idx);
-    } else if (ev.type == 2) {  // TASK_DONE
+      R.flow_start[ev.idx] = Q(has_first ? first_start : t);
+      R.flow_end[ev.idx] = Q(cursor);
+      R.flow_latency[ev.idx] = f.edges.empty() ? 0.0 : std::max(0.0, R.flow_end[ev.idx] - ready);
+      push(R.flow_end[ev.idx], 1, ev.idx);
+    } else if (ev.type == 3) {  // RELEASE
+      auto ra = release_at.find(ev.idx);
+      if (ev.idx < nf && ra != release_at.end() && ra->second <= t + 1e-9) {
+        release_req.insert(flows[ev.idx].flow_id);
+        try_release_flows(t);
+      }
+    } else if (ev.type == 2) {  // TASK_DONE (base compute end; gated by wait_flows)
       if (t_state[ev.idx] != 1) continue;
-      t_state[ev.idx] = 2;
-      R.task_end[ev.idx] = t;
-      const int gpu = tasks[ev.idx].gpu;
-      auto it = gpu_busy.find(gpu);
-      if (it != gpu_busy.end() && it->second == ev.idx) gpu_busy.erase(it);
-      done_ids.insert(tasks[ev.idx].task_id);
-      try_start_tasks(t);
-      try_release_flows(t);
+      bool waiting = false;
+      for (const auto& w : tasks[ev.idx].wait_flows) {
+        if (!done_ids.count(w)) { waiting = true; break; }
+      }
+      if (waiting) { t_waiting[ev.idx] = 1; continue; }
+      finish_task(ev.idx, std::max(t, R.task_base_end[ev.idx]));
     } else if (ev.type == 1) {  // FLOW_DONE
       if (f_state[ev.idx] != 2) continue;
       f_state[ev.idx] = 3;
       done_ids.insert(flows[ev.idx].flow_id);
+      finish_waiters(t);
       try_start_tasks(t);
       try_release_flows(t);
     }
@@ -386,9 +490,13 @@ inline void write_cosim_json(const std::string& path, const std::vector<CosimTas
   for (size_t i = 0; i < R.flow_latency.size(); ++i) { if (i) o << ", "; o << R.flow_latency[i]; }
   o << "],\n  \"tasks\": [\n";
   for (size_t i = 0; i < tasks.size(); ++i) {
+    const double stall = std::max(0.0, R.task_end[i] - R.task_base_end[i]);
     o << "    {\"task_id\": \"" << jesc(tasks[i].task_id) << "\", \"gpu\": " << tasks[i].gpu
       << ", \"start_us\": " << R.task_start[i] << ", \"end_us\": " << R.task_end[i]
-      << ", \"duration_us\": " << (R.task_end[i] - R.task_start[i]) << "}";
+      << ", \"duration_us\": " << (R.task_end[i] - R.task_start[i])
+      << ", \"base_end_us\": " << R.task_base_end[i]
+      << ", \"stall_us\": " << stall
+      << ", \"stalled\": " << (R.task_stalled[i] ? "true" : "false") << "}";
     if (i + 1 < tasks.size()) o << ",";
     o << "\n";
   }
@@ -425,21 +533,29 @@ inline void write_cosim_json(const std::string& path, const std::vector<CosimTas
     o << "    \"" << jesc(st.edge.link_id) << " (" << jesc(st.edge.kind) << ") util=" << util << "%\"";
     ++nb;
   }
+  const long long total_cycles = R.cycle_clock ? (long long)std::llround(R.total_us * R.freq_ghz * 1000.0) : -1;
   o << "\n  ],\n  \"metadata\": {\"engine\": \"cpp\", \"compute_tasks\": " << tasks.size()
     << ", \"flows\": " << flows.size()
+    << ", \"clock\": \"" << (R.cycle_clock ? "cycle" : "us") << "\""
+    << ", \"freq_ghz\": " << R.freq_ghz
+    << ", \"total_cycles\": " << (R.cycle_clock ? std::to_string(total_cycles) : "null")
+    << ", \"scoreboard_stall_us\": " << R.scoreboard_stall_us
+    << ", \"scoreboard_stalls\": " << R.scoreboard_stalls
+    << ", \"stalled_tasks\": " << (int)std::count(R.task_stalled.begin(), R.task_stalled.end(), (char)1)
     << ", \"overlap_definition\": \"union(compute active) intersect union(flow active)\"}\n}\n";
 }
 
 inline int run_cosim_file(const std::string& in_path, const std::string& out_path) {
   std::vector<CosimTask> tasks;
   std::vector<CosimFlow> flows;
+  CosimParams P;
   std::string err;
-  if (!load_cosim_trace(in_path, tasks, flows, err)) {
+  if (!load_cosim_trace(in_path, tasks, flows, err, &P)) {
     std::fprintf(stderr, "ERROR: %s\n", err.c_str());
     return 1;
   }
   CosimResult R;
-  if (!run_cosim(tasks, flows, R, err)) {
+  if (!run_cosim(tasks, flows, R, err, P)) {
     std::fprintf(stderr, "ERROR: %s\n", err.c_str());
     return 1;
   }

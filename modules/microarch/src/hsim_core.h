@@ -212,6 +212,8 @@ class Sim {
  public:
   Sim(const Config& c, IMemBackend* mem, SchedPolicy pol = SchedPolicy::GTO)
       : c_(c), mem_(mem), pol_(pol) {}
+  // Share the kernel cycle clock with the memory/fabric data-plane backend.
+  void set_shared_clock(SharedCycleClock* clk) { clock_ = clk; }
 
   void load(const std::vector<std::vector<Inst>>& traces, int wg_size = 0) {
     grid_mode_ = false;
@@ -380,6 +382,7 @@ class Sim {
     std::vector<MemReq> nr;
     std::vector<Done> done;
     uint32_t cycle = 0;
+    if (clock_) clock_->cycle = 0;
     inflight_cnt_ = 0;
     // Window-invariant DVFS evaluation computed after all windows & drain complete
 
@@ -432,6 +435,7 @@ class Sim {
       }
 #endif
 
+      if (clock_) clock_->advance_to(end);
       if (!nr.empty() || inflight_cnt_ > 0) {
         mem_->advance(nr, end, done);
         if (prof_en) {
@@ -2799,6 +2803,7 @@ default: return STALL_NONE;
 
   Config c_;
   IMemBackend* mem_;
+  SharedCycleClock* clock_ = nullptr;
   SchedPolicy pol_;
   bool grid_mode_ = false;
   int nw_ = 0;

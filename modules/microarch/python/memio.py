@@ -283,6 +283,7 @@ def _build_flows(
                 "metadata": dict(m.metadata), "extra_us": extra_us,
                 "in_network_reduce": bool(m.metadata.get("in_network_reduce")),
                 "rail": int(m.metadata.get("rail")) if m.metadata.get("rail") is not None else None,
+                "pfc_priority": int(m.metadata.get("pfc_priority", m.metadata.get("priority", 0)) or 0),
             })
 
     if mem_stream is not None:
@@ -375,6 +376,15 @@ _COH_DEFAULTS = {
     "probe_filter_levels": 2,
     "probe_filter_hit_lat_us": 0.012,
     "probe_filter_miss_lat_us": 0.048,
+    "probe_filter_l0_lat_us": 0.008,
+    "probe_filter_l1_lat_us": 0.012,
+    "probe_filter_region_lines": 64,
+    "dir_queue_depth": 32,
+    "dir_queue_service_us": 0.0,
+    "dir_backpressure_lat_us": 0.020,
+    "memory_model": "none",
+    "tso_store_buffer_lat_us": 0.050,
+    "model_order_lat_us": 0.030,
     "atomic_contention_lat_us": 0.060,
     "atomic_rollback_lat_us": 0.090,
     "fence_lat_us": 0.080,
@@ -392,6 +402,122 @@ def _coherence_params(topology: SystemTopology) -> Dict[str, Any]:
     return out
 
 
+def _apply_memory_model(
+    requests: List[Any],
+    flow_by_id: Dict[str, Dict[str, Any]],
+    model: str,
+    cal: Dict[str, Any],
+    summary: Dict[str, Any],
+) -> None:
+    """Enforce/check a memory consistency model (SC / TSO / RCpc / relaxed).
+
+    Adds model-imposed ordering cost to the corresponding flow (`extra_us`) and checks
+    optional observation traces: `MemRequest.metadata["observed_after"]` lists request
+    ids whose effects this access claims to have observed.  Violations are recorded under
+    `model_violations` / `model_violation_examples` (`memory_model_pass` is False).
+    """
+    if model == "none" or not requests:
+        return
+    ordered = sorted(enumerate(requests), key=lambda it: (float(it[1].ready_us), int(it[0])))
+    info: Dict[str, Dict[str, Any]] = {}
+    gpu_seq: Dict[int, int] = {}
+    for idx, r in ordered:
+        g = int(r.source_gpu)
+        seq = gpu_seq.get(g, 0)
+        gpu_seq[g] = seq + 1
+        info[r.req_id] = {"ready": float(r.ready_us), "gpu": g, "seq": seq,
+                          "kind": r.kind, "order": str(r.memory_order or "relaxed"),
+                          "fence": bool(r.fence), "idx": idx}
+    order_lat = float(cal["model_order_lat_us"])
+    store_buf_lat = float(cal["tso_store_buffer_lat_us"])
+    gpu_ready: Dict[int, float] = {}
+    sc_free = 0.0
+    pending_stores: Dict[int, List[Tuple[int, float]]] = {}
+    checked = 0
+    violations = 0
+    samples: List[Dict[str, Any]] = []
+    order_pen_total = 0.0
+    for idx, r in ordered:
+        fi = info[r.req_id]
+        flow = flow_by_id.get(f"mem:{r.req_id}")
+        ready = float(r.ready_us)
+        addr = int(r.metadata.get("address", -1))
+        gpu = int(r.source_gpu)
+        pen = 0.0
+        if model == "sc":
+            start = max(ready, sc_free)
+            pen += max(0.0, start - ready) + order_lat
+            sc_free = start + order_lat
+        elif model == "tso":
+            if r.kind == "write":
+                pending_stores.setdefault(gpu, []).append((addr, ready + store_buf_lat))
+                summary["store_buffer_drain_us"] += store_buf_lat
+            elif r.kind == "read":
+                for (paddr, vis) in pending_stores.get(gpu, []):
+                    if vis > ready + 1e-12:
+                        if addr == paddr and addr >= 0:
+                            pen += (vis - ready)
+                        else:
+                            summary["store_buffer_bypasses"] += 1
+                if pen > 0.0:
+                    gpu_ready[gpu] = max(gpu_ready.get(gpu, 0.0), ready + pen)
+        elif model == "rcpc":
+            if r.memory_order in ("acquire", "release", "acq_rel", "seq_cst") or r.fence:
+                prev = gpu_ready.get(gpu, 0.0)
+                if prev > ready + 1e-12:
+                    pen += prev - ready
+                pen += order_lat
+                gpu_ready[gpu] = max(ready, prev) + order_lat
+            else:
+                prev = gpu_ready.get(gpu, 0.0)
+                if prev > ready + 1e-12:
+                    summary["rcpc_reorder_events"] += 1
+        checked += 1
+        obs = r.metadata.get("observed_after") or []
+        if isinstance(obs, str):
+            obs = [obs]
+        for oid in obs:
+            oi = info.get(str(oid))
+            if oi is None:
+                continue
+            reason = ""
+            future_same_gpu = (oi["gpu"] == gpu and oi["seq"] > fi["seq"])
+            future_time = oi["ready"] > ready + 1e-12
+            if model == "sc":
+                if future_same_gpu or future_time:
+                    reason = "sc_total_order_requires_observed_effect_before_access"
+            elif model == "tso":
+                if future_same_gpu:
+                    reason = "tso_program_order"
+                elif future_time:
+                    if oi["kind"] == "write" and r.kind == "read" and \
+                            oi["ready"] + store_buf_lat > ready + 1e-12:
+                        summary["store_buffer_bypasses"] += 1
+                    elif oi["kind"] != "write":
+                        reason = "tso_store_forward_only_for_writes"
+            elif model == "rcpc":
+                if future_same_gpu or future_time:
+                    if r.memory_order in ("acquire", "acq_rel", "seq_cst") or r.fence:
+                        reason = "rcpc_acquire_or_fence_requires_visibility"
+                    else:
+                        summary["rcpc_reorder_events"] += 1
+            if reason:
+                violations += 1
+                if len(samples) < 5:
+                    samples.append({"req_id": r.req_id, "observed": str(oid),
+                                    "model": model, "reason": reason})
+        order_pen_total += pen
+        if flow is not None and pen > 0.0:
+            flow["extra_us"] = float(flow.get("extra_us", 0.0)) + pen
+            flow["memory_model_penalty_us"] = round(float(flow.get("memory_model_penalty_us", 0.0)) + pen, 6)
+    summary["memory_model"] = model
+    summary["model_checked_ops"] = checked
+    summary["model_violations"] = violations
+    summary["model_violation_examples"] = samples
+    summary["model_order_penalty_us"] = round(order_pen_total, 6)
+    summary["memory_model_pass"] = (violations == 0)
+
+
 def _apply_coherence(
     topology: SystemTopology,
     mem_stream: Optional[MemRequestStream],
@@ -400,11 +526,16 @@ def _apply_coherence(
 ) -> Dict[str, Any]:
     """Model directory / snoop / MESI / MOESI coherence and atomic transactions.
 
-    Enhanced protocol model (follow-up #2):
+    Enhanced protocol model (follow-up #2 + round 3):
       - explicit per-line MESI/MOESI state machine (M/E/S/O/I) with writebacks,
         upgrades/downgrades and MOESI owned-shared dirty supply;
-      - sharded directory with capacity overflow fallback to snoop broadcast;
-      - multi-level probe filter hit/miss timing;
+      - sharded directory with a bounded per-shard hardware request queue (depth,
+        service time, backpressure/queue-full stalls) and capacity overflow fallback
+        to snoop broadcast;
+      - multi-level probe-filter hierarchy (per-GPU region filter L0 -> per-line filter
+        L1) with per-level hit/miss counters and snoop-avoidance latency;
+      - memory consistency model (SC / TSO / RCpc / relaxed) order enforcement and
+        observation-trace checking (`observed_after` metadata);
       - atomic memory ordering (relaxed/acquire/release/acq_rel/seq_cst + fence),
         per-line atomic RMW serialization, contention and CAS rollback retries;
       - bulk requests larger than `max_tracked_lines` are scaled with a coherence
@@ -420,6 +551,11 @@ def _apply_coherence(
         # Opt-in: default remains "none" unless calibration explicitly sets a default_protocol.
         _coh_cfg = ((topology.metadata or {}).get("io_calibration", {}) or {}).get("coherence", {}) or {}
         stream_proto = str(_coh_cfg.get("default_protocol", "none"))
+    mem_model = str((mem_stream.metadata or {}).get("memory_model", cal.get("memory_model", "none")) if mem_stream else "none").lower()
+    if mem_model not in ("none", "relaxed", "sc", "tso", "rcpc"):
+        raise ValueError(f"memory_model must be none|relaxed|sc|tso|rcpc, got {mem_model!r}")
+    pf_levels = max(1, int(cal["probe_filter_levels"]))
+    dir_q_depth = max(1, int(cal["dir_queue_depth"]))
     summary: Dict[str, Any] = {
         "enabled": False, "protocols": [], "line_bytes": line_bytes,
         "directory_lookups": 0, "snoops": 0, "snoop_broadcasts": 0,
@@ -431,11 +567,22 @@ def _apply_coherence(
         "state_transitions": {}, "writebacks": 0, "downgrades": 0, "owned_supply": 0,
         "directory_shards": int(cal["dir_shards"]), "dir_shard_conflicts": 0,
         "dir_shard_queue_us": 0.0, "directory_overflows": 0, "overflow_fallbacks": 0,
-        "probe_filter_levels": int(cal["probe_filter_levels"]),
+        "dir_queue_depth": dir_q_depth, "dir_queue_full_stalls": 0,
+        "dir_backpressure_us": 0.0, "max_dir_queue_wait_us": 0.0,
+        "dir_shard_queue_len_peak": 0,
+        "probe_filter_levels": pf_levels,
+        "probe_filter_hierarchy": "l0_region_per_gpu,l1_line_per_shard" if pf_levels >= 2 else "l1_line",
         "probe_filter_hits": 0, "probe_filter_misses": 0, "probe_filter_lat_us": 0.0,
+        "probe_filter_l0_hits": 0, "probe_filter_l1_hits": 0,
+        "probe_filter_l0_lookups": 0, "probe_filter_l1_lookups": 0,
+        "probe_filter_level_hits": [0] * min(2, pf_levels),
         "atomic_contention": 0, "atomic_rollbacks": 0, "fence_count": 0,
         "memory_orders": {}, "overflow_scaled_lines": 0,
         "coherence_pipeline_width": int(cal["coherence_pipeline_width"]),
+        "memory_model": mem_model, "model_checked_ops": 0, "model_violations": 0,
+        "model_violation_examples": [], "model_order_penalty_us": 0.0,
+        "store_buffer_bypasses": 0, "store_buffer_drain_us": 0.0,
+        "rcpc_reorder_events": 0, "memory_model_pass": True,
     }
     if mem_stream is None or not mem_stream.requests:
         return summary
@@ -448,6 +595,9 @@ def _apply_coherence(
     dir_capacity = max(1, int(cal["dir_capacity_lines"]))
     pipeline_width = max(1, int(cal["coherence_pipeline_width"]))
     shard_free: Dict[int, float] = {}
+    shard_queue: Dict[int, List[float]] = {}
+    pf_region_sharers: Dict[Tuple[int, int], set] = {}
+    pf_region_lines = max(1, int(cal.get("probe_filter_region_lines", 64)))
     atomic_line_free: Dict[Tuple[int, int], float] = {}
     seq_cst_free = 0.0
     protocols_seen = set()
@@ -509,17 +659,6 @@ def _apply_coherence(
         ev["dir_lookup"] = 1
         pen += float(cal["dir_lookup_lat_us"])
         old = entry.get("state", "I")
-        if not entry.get("pf_valid", False):
-            summary["probe_filter_misses"] += 1
-            pf_lat = float(cal["probe_filter_miss_lat_us"])
-            summary["probe_filter_lat_us"] += pf_lat
-            pen += pf_lat
-            entry["pf_valid"] = True
-        else:
-            summary["probe_filter_hits"] += 1
-            pf_lat = float(cal["probe_filter_hit_lat_us"])
-            summary["probe_filter_lat_us"] += pf_lat
-            pen += pf_lat
         use_moesi = (proto == "moesi")
         if is_write:
             victims = set(entry["sharers"]) - {requester}
@@ -615,8 +754,6 @@ def _apply_coherence(
 
         pen = 0.0
         ev_tot = {"dir_lookup": 0, "snoops": 0, "snoop_bcast": 0, "inval": 0, "dirty": 0}
-        pf_miss = 0
-        pf_hit = 0
         overflow_fb = 0
         if proto != "none":
             protocols_seen.add(proto)
@@ -626,12 +763,30 @@ def _apply_coherence(
             if directory_like:
                 shard = int((home_gpu * 131 + base_line) % dir_shards)
                 ready_t = float(r.ready_us)
+                q = shard_queue.setdefault(shard, [])
+                q[:] = [ft for ft in q if ft > ready_t + 1e-12]
+                pending_now = len(q)
+                if pending_now > summary["dir_shard_queue_len_peak"]:
+                    summary["dir_shard_queue_len_peak"] = pending_now
                 start_t = max(ready_t, shard_free.get(shard, 0.0))
-                if start_t > ready_t + 1e-12:
+                wait_t = max(0.0, start_t - ready_t)
+                if wait_t > 1e-12:
                     summary["dir_shard_conflicts"] += 1
-                    summary["dir_shard_queue_us"] += (start_t - ready_t)
+                    summary["dir_shard_queue_us"] += wait_t
+                    summary["max_dir_queue_wait_us"] = max(summary["max_dir_queue_wait_us"], wait_t)
                     pen += float(cal["dir_shard_conflict_penalty_us"])
-                shard_free[shard] = start_t + tracked * float(cal["dir_lookup_lat_us"])
+                if pending_now >= dir_q_depth:
+                    # Bounded directory hardware queue is full: requester is backpressured
+                    # (retry/credit stall) until a shard queue slot drains.
+                    summary["dir_queue_full_stalls"] += 1
+                    summary["dir_backpressure_us"] += wait_t
+                    pen += float(cal["dir_backpressure_lat_us"])
+                svc_per_req = float(cal.get("dir_queue_service_us", 0.0) or 0.0)
+                if svc_per_req <= 0.0:
+                    svc_per_req = float(cal["dir_lookup_lat_us"])
+                service_t = svc_per_req * float(max(1, tracked))
+                shard_free[shard] = start_t + service_t
+                q.append(shard_free[shard])
             for i in range(tracked):
                 key = (home_gpu, int((base_line + i) & 0x7FFFFFFFFFFFFFFF))
                 overflowed = (proto in ("directory", "mesi", "moesi")) and (
@@ -657,18 +812,41 @@ def _apply_coherence(
                     continue
                 entry = state.get(key)
                 if entry is None:
-                    entry = {"state": "I", "sharers": set(), "owner": None, "dirty": False, "pf_valid": False}
+                    entry = {"state": "I", "sharers": set(), "owner": None, "dirty": False,
+                             "pf_valid": False, "pf_seen": False}
                     state[key] = entry
-                pf_before = (entry.get("pf_valid", False), int(summary["probe_filter_hits"]), int(summary["probe_filter_misses"]))
+                region = base_line // pf_region_lines
+                if directory_like:
+                    # Multi-level probe filter: L0 per-GPU coarse region filter -> L1 per-line
+                    # sharer filter.  A filter hit avoids broadcast snoops and bounds probe
+                    # traffic to the known sharer set; compulsory first touch misses.
+                    rset = pf_region_sharers.get((home_gpu, region))
+                    seen = bool(entry.get("pf_seen", False))
+                    pf_pen = float(cal["probe_filter_l0_lat_us"])
+                    summary["probe_filter_l0_lookups"] += 1
+                    if not seen:
+                        summary["probe_filter_misses"] += 1
+                        pf_pen += float(cal["probe_filter_l1_lat_us"]) + float(cal["probe_filter_miss_lat_us"])
+                    elif rset is None or not (rset - {requester}):
+                        summary["probe_filter_l0_hits"] += 1
+                        if summary["probe_filter_level_hits"]:
+                            summary["probe_filter_level_hits"][0] += 1
+                    else:
+                        summary["probe_filter_l1_lookups"] += 1
+                        pf_pen += float(cal["probe_filter_l1_lat_us"])
+                        summary["probe_filter_l1_hits"] += 1
+                        if len(summary["probe_filter_level_hits"]) > 1:
+                            summary["probe_filter_level_hits"][1] += 1
+                    summary["probe_filter_lat_us"] += pf_pen
+                    pen += pf_pen
                 p, ev = _line_access(proto, entry, requester, is_write, r.kind == "atomic", exclusive)
                 pen += p
                 for k in ev_tot:
                     ev_tot[k] += ev[k]
-                if proto in ("directory", "mesi", "moesi"):
-                    if entry.get("pf_valid") and not pf_before[0]:
-                        pf_miss += 1
-                    elif pf_before[0]:
-                        pf_hit += 1
+                if directory_like:
+                    entry["pf_seen"] = True
+                    entry["pf_valid"] = True
+                    pf_region_sharers.setdefault((home_gpu, region), set()).add(requester)
         scale = float(total_lines) / float(tracked)
         per_line_pen = pen / float(tracked) if tracked > 0 else 0.0
         if total_lines > tracked:
@@ -752,9 +930,13 @@ def _apply_coherence(
         if r.kind == "atomic":
             flow["atomic_op"] = r.atomic_op
 
+    summary["probe_filter_hits"] = int(summary["probe_filter_l0_hits"]) + int(summary["probe_filter_l1_hits"])
+    _apply_memory_model(mem_stream.requests, flow_by_id, mem_model, cal, summary)
     summary["protocols"] = sorted(protocols_seen) or (["atomic_only"] if summary["atomic_ops"] else ["none"])
     for k in ("coherence_penalty_us", "atomic_penalty_us", "atomic_order_penalty_us",
-              "atomic_serialization_us", "dir_shard_queue_us", "probe_filter_lat_us"):
+              "atomic_serialization_us", "dir_shard_queue_us", "dir_backpressure_us",
+              "max_dir_queue_wait_us", "probe_filter_lat_us", "model_order_penalty_us",
+              "store_buffer_drain_us"):
         summary[k] = round(float(summary.get(k, 0.0)), 6)
     return summary
 
@@ -766,6 +948,7 @@ class _LinkState:
         "ecn_marks", "pfc_pause_us", "max_queue_bytes", "packets", "inflight_bytes",
         "serving", "queue", "queue_bytes", "credit_block_start", "cnp_sent",
         "cnp_suppressed", "pfc_pause_frames", "pfc_watchdog_hits", "next_pfc_frame_us",
+        "next_pfc_frame_by_prio", "pfc_pause_frames_by_prio", "switch_die",
     )
 
     def __init__(self, edge: Dict[str, Any]):
@@ -793,6 +976,9 @@ class _LinkState:
         self.pfc_pause_frames = 0
         self.pfc_watchdog_hits = 0
         self.next_pfc_frame_us = 0.0
+        self.next_pfc_frame_by_prio: Dict[int, float] = {}
+        self.pfc_pause_frames_by_prio: Dict[int, int] = {}
+        self.switch_die = ""
 
 
 def _effective_bw(edge: Dict[str, Any]) -> Tuple[float, bool]:
@@ -894,6 +1080,14 @@ _DCQCN_DEFAULTS = {
     "pfc_enable": 1,
     "pfc_quantum_us": 0.5,
     "pfc_watchdog_us": 2.0,
+    "qcn_state_machine": 1,
+    "fast_recovery_bytes": 65536,
+    "hyper_increase_rounds": 3,
+    "hyper_increase_ai_mult": 2.0,
+    "pfc_priority_aware": 1,
+    "pfc_deadlock_detect": 1,
+    "pfc_headroom_bytes": 0,
+    "shared_buffer_pool_bytes": 67108864,
 }
 
 
@@ -963,6 +1157,22 @@ def _simulate_packet_mode(
         res["dcqcn"] = {"enabled": False, "fallback_to_flow": True, "rate_reductions": 0}
         return res
 
+    qsm = bool(int(dcqcn_cfg.get("qcn_state_machine", 1)))
+    fast_recovery_bytes = max(1, int(dcqcn_cfg.get("fast_recovery_bytes", 65536)))
+    hyper_rounds = max(1, int(dcqcn_cfg.get("hyper_increase_rounds", 3)))
+    hyper_mult = float(dcqcn_cfg.get("hyper_increase_ai_mult", 2.0))
+    prio_aware = bool(int(dcqcn_cfg.get("pfc_priority_aware", 1)))
+    deadlock_detect = bool(int(dcqcn_cfg.get("pfc_deadlock_detect", 1)))
+    headroom_bytes = max(0, int(dcqcn_cfg.get("pfc_headroom_bytes", 0)))
+    shared_pool = max(0, int(dcqcn_cfg.get("shared_buffer_pool_bytes", 67108864)))
+    pfc_on = bool(int(dcqcn_cfg.get("pfc_enable", 1)))
+    switch_nodes: set = set()
+    if topology is not None:
+        try:
+            switch_nodes = {d.id for d in topology.dies_by_kind("switch")}
+        except Exception:
+            switch_nodes = set()
+
     link_states: Dict[str, _LinkState] = {}
     heap: List[Tuple[float, int, str, int, Any]] = []
     seq = 0
@@ -971,11 +1181,27 @@ def _simulate_packet_mode(
     flow_pkt_ends: Dict[str, List[float]] = defaultdict(list)
     flow_meta: Dict[str, Dict[str, Any]] = {}
     states: Dict[str, Dict[str, Any]] = {}
+    sw_state: Dict[str, Dict[str, Any]] = {}
+    pfc_xoff_frames = 0
+    pfc_xon_frames = 0
+    deadlock_since: Optional[float] = None
+    deadlock_events = 0
+    deadlock_cycles = 0.0
+    deadlock_watchdog_breaks = 0
+    deadlock_flows: set = set()
 
     def _push(t: float, etype: str, a: int, b: Any):
         nonlocal seq
         seq += 1
         heapq.heappush(heap, (t, seq, etype, a, b))
+
+    def _sw(die: str) -> Dict[str, Any]:
+        s = sw_state.get(die)
+        if s is None:
+            s = {"used": 0, "used_by_prio": defaultdict(int), "peak": 0, "headroom_hits": 0,
+                 "pool_hits": 0, "xoff": defaultdict(int), "xon": defaultdict(int), "active": set()}
+            sw_state[die] = s
+        return s
 
     for f, mtu, n in plan:
         fid = f["flow_id"]
@@ -997,13 +1223,18 @@ def _simulate_packet_mode(
             "cwnd": float(cwnd0), "max_cwnd": float(max(mtu, int(f["size_bytes"]))),
             "min_cwnd": float(min_cwnd),
             "inflight": 0, "next_send": flow_ready, "waiting": False,
-            "paused_until": 0.0, "pause_start": 0.0, "watchdog_counted": False,
+            "priority": int(f.get("pfc_priority", 0) or 0),
+            "pause": {},
             "next_cnp_allowed_us": -1e18,
             "alpha": float(dcqcn_cfg.get("alpha_init", 0.2)),
             "last_alpha_us": flow_ready,
             "rate_reductions": 0, "cnp_received": 0, "recoveries": 0,
             "last_reduce_us": -1e18, "last_ai_us": -1e18, "rtt_us": rtt_us,
             "final_rate": path_bw, "ecn_feedback": 0,
+            "qcn_state": "active", "bc": 0, "ai_streak": 0,
+            "fast_recovery_transitions": 0, "fast_recovery_exits": 0,
+            "active_increase_steps": 0, "hyper_increase_entries": 0,
+            "hyper_increase_steps": 0,
         }
         _push(flow_ready, "FLOW_SEND", 0, fid)
 
@@ -1012,8 +1243,125 @@ def _simulate_packet_mode(
         st = link_states.get(lid)
         if st is None:
             st = _LinkState(edge)
+            if edge.get("src") in switch_nodes:
+                st.switch_die = str(edge.get("src"))
+            elif edge.get("dst") in switch_nodes:
+                st.switch_die = str(edge.get("dst"))
             link_states[lid] = st
         return st
+
+    def _pause_of(fs: Dict[str, Any], prio: int) -> Dict[str, Any]:
+        p = fs["pause"].get(prio)
+        if p is None:
+            p = {"until": 0.0, "start": 0.0, "watchdog_counted": False}
+            fs["pause"][prio] = p
+        return p
+
+    def _detect_deadlock(now: float) -> None:
+        nonlocal deadlock_since, deadlock_events, deadlock_cycles
+        if not deadlock_detect:
+            return
+        adj: Dict[Tuple[int, int], set] = {}
+        flow_edges: List[Tuple[Tuple[int, int], Tuple[int, int], str]] = []
+        for st in states.values():
+            pr = st["priority"] if prio_aware else 0
+            p = st["pause"].get(pr)
+            if p and p["until"] > now + 1e-12:
+                a = int(st["f"].get("src_gpu", 0))
+                b = int(st["f"].get("dst_gpu", 0))
+                if a == b:
+                    continue
+                adj.setdefault((pr, a), set()).add((pr, b))
+                flow_edges.append(((pr, a), (pr, b), st["f"]["flow_id"]))
+        cyc_nodes: set = set()
+
+        def _dfs(u, stack, color):
+            color[u] = 1
+            stack.append(u)
+            for v in sorted(adj.get(u, ())):
+                c = color.get(v, 0)
+                if c == 1:
+                    i = stack.index(v)
+                    cyc_nodes.update(stack[i:])
+                elif c == 0:
+                    _dfs(v, stack, color)
+            stack.pop()
+            color[u] = 2
+
+        color: Dict[Any, int] = {}
+        for u in sorted(adj.keys()):
+            if color.get(u, 0) == 0:
+                _dfs(u, [], color)
+        in_cycle = {fid for (a, b, fid) in flow_edges if a in cyc_nodes and b in cyc_nodes}
+        if in_cycle:
+            deadlock_flows.update(in_cycle)
+            if deadlock_since is None:
+                deadlock_since = now
+                deadlock_events += 1
+        elif deadlock_since is not None:
+            deadlock_cycles += max(0.0, now - deadlock_since)
+            deadlock_since = None
+
+    def _apply_pause(fs: Dict[str, Any], st: _LinkState, prio: int, now: float) -> None:
+        nonlocal deadlock_watchdog_breaks
+        quantum = max(0.0, float(dcqcn_cfg.get("pfc_quantum_us", 0.5)))
+        watchdog = max(quantum, float(dcqcn_cfg.get("pfc_watchdog_us", 2.0)))
+        if quantum <= 0.0:
+            return
+        nxt = st.next_pfc_frame_by_prio.get(prio, 0.0)
+        if now < nxt - 1e-12:
+            return
+        st.next_pfc_frame_by_prio[prio] = now + quantum
+        p = _pause_of(fs, prio)
+        if p["until"] <= now + 1e-12:
+            p["start"] = now
+            p["watchdog_counted"] = False
+        old_until = p["until"]
+        new_until = max(old_until, now + quantum)
+        if new_until - p["start"] > watchdog + 1e-12:
+            if not p["watchdog_counted"]:
+                st.pfc_watchdog_hits += 1
+                p["watchdog_counted"] = True
+                if fs["f"]["flow_id"] in deadlock_flows:
+                    deadlock_watchdog_breaks += 1
+            new_until = p["start"] + watchdog
+        added = max(0.0, new_until - max(now, old_until))
+        if added > 0.0:
+            st.pfc_pause_frames += 1
+            st.pfc_pause_us += added
+            st.pfc_pause_frames_by_prio[prio] = st.pfc_pause_frames_by_prio.get(prio, 0) + 1
+            p["until"] = max(old_until, new_until)
+            _detect_deadlock(now)
+
+    def _sw_pressure(sw: Dict[str, Any], pkt: Dict[str, Any], st: _LinkState, now: float) -> None:
+        nonlocal pfc_xoff_frames
+        if not pfc_on:
+            return
+        pr = int(pkt.get("prio", 0))
+        hit_head = headroom_bytes > 0 and sw["used_by_prio"].get(pr, 0) > headroom_bytes
+        hit_pool = shared_pool > 0 and sw["used"] > shared_pool
+        if hit_head:
+            sw["headroom_hits"] += 1
+        if hit_pool:
+            sw["pool_hits"] += 1
+        if (hit_head or hit_pool) and pr not in sw["active"]:
+            sw["active"].add(pr)
+            sw["xoff"][pr] += 1
+            pfc_xoff_frames += 1
+            fs = states.get(pkt["flow_id"])
+            if fs is not None:
+                _apply_pause(fs, st, pr if prio_aware else 0, now)
+
+    def _sw_release(sw: Dict[str, Any], pr: int) -> None:
+        nonlocal pfc_xon_frames
+        if pr not in sw["active"]:
+            return
+        still_head = headroom_bytes > 0 and sw["used_by_prio"].get(pr, 0) > int(headroom_bytes * 0.8)
+        still_pool = shared_pool > 0 and sw["used"] > int(shared_pool * 0.8)
+        if not still_head and not still_pool:
+            sw["active"].discard(pr)
+            sw["xon"][pr] += 1
+            pfc_xon_frames += 1
 
     def _flow_send(fid: str, now: float):
         st = states.get(fid)
@@ -1022,12 +1370,15 @@ def _simulate_packet_mode(
         if now < st["next_send"] - 1e-12:
             _push(st["next_send"], "FLOW_SEND", 0, fid)
             return
-        if now < st["paused_until"] - 1e-12:
-            _push(max(st["paused_until"], st["next_send"]), "FLOW_SEND", 0, fid)
+        prio = st["priority"] if prio_aware else 0
+        p = st["pause"].get(prio)
+        p_until = p["until"] if p else 0.0
+        if now < p_until - 1e-12:
+            _push(max(p_until, st["next_send"]), "FLOW_SEND", 0, fid)
             return
-        if st["paused_until"] > 0.0 and now >= st["paused_until"] - 1e-12:
-            st["pause_start"] = 0.0
-            st["watchdog_counted"] = False
+        if p is not None and p_until > 0.0 and now >= p_until - 1e-12:
+            p["start"] = 0.0
+            p["watchdog_counted"] = False
         remaining = st["size"] - st["sent_bytes"]
         if remaining <= 0:
             return
@@ -1041,10 +1392,16 @@ def _simulate_packet_mode(
             "flow_idx": int(st.get("flow_idx", 0)),
             "ready_us": st["ready"], "route": st["f"]["edges"],
             "hop_arrival": {}, "hop_idx": 0, "send_t": now,
-            "ecn": False, "cnp_sent": False,
+            "ecn": False, "cnp_sent": False, "prio": int(st["priority"]),
         }
         st["next_pkt"] += 1
         st["sent_bytes"] += int(psz)
+        if qsm:
+            st["bc"] += int(psz)
+            if st["qcn_state"] == "fast_recovery" and st["bc"] >= fast_recovery_bytes:
+                st["qcn_state"] = "active"
+                st["fast_recovery_exits"] += 1
+                st["ai_streak"] = 0
         if use_dcqcn:
             st["inflight"] += int(psz)
             spacing = psz / (max(1e-9, st["rate"]) * 1000.0)
@@ -1060,7 +1417,10 @@ def _simulate_packet_mode(
         if st is None or not st["waiting"] or st["next_pkt"] >= st["n"]:
             return
         st["waiting"] = False
-        _push(max(now, st["next_send"], st["paused_until"]), "FLOW_SEND", 0, fid)
+        prio = st["priority"] if prio_aware else 0
+        p = st["pause"].get(prio)
+        pu = p["until"] if p else 0.0
+        _push(max(now, st["next_send"], pu), "FLOW_SEND", 0, fid)
 
     def _try_start(st: _LinkState, now: float):
         while st.serving is None and st.queue:
@@ -1079,6 +1439,13 @@ def _simulate_packet_mode(
                 st.credit_block_start = None
             st.queue.popleft()
             st.queue_bytes = max(0, st.queue_bytes - psz)
+            swd = st.switch_die
+            if swd:
+                sw = sw_state[swd]
+                pr = int(pkt.get("prio", 0)) if prio_aware else 0
+                sw["used"] = max(0, sw["used"] - psz)
+                sw["used_by_prio"][pr] = max(0, sw["used_by_prio"].get(pr, 0) - psz)
+                _sw_release(sw, pr)
             hop = pkt["hop_idx"]
             arrival = pkt["hop_arrival"].get(hop, now)
             delay = max(0.0, now - arrival)
@@ -1103,28 +1470,10 @@ def _simulate_packet_mode(
                             _push(now + cnp_delay, "CNP", 0, pkt)
                         elif fs is not None:
                             st.cnp_suppressed += 1
-            if delay > pfc_delay_us and bool(int(dcqcn_cfg.get("pfc_enable", 1))):
-                quantum = max(0.0, float(dcqcn_cfg.get("pfc_quantum_us", 0.5)))
-                watchdog = max(quantum, float(dcqcn_cfg.get("pfc_watchdog_us", 2.0)))
-                if quantum > 0.0 and now >= st.next_pfc_frame_us - 1e-12:
-                    st.next_pfc_frame_us = now + quantum
-                    fs = states.get(pkt["flow_id"])
-                    if fs is not None:
-                        if fs["paused_until"] <= now + 1e-12:
-                            fs["pause_start"] = now
-                            fs["watchdog_counted"] = False
-                        old_until = fs["paused_until"]
-                        new_until = max(old_until, now + quantum)
-                        if new_until - fs["pause_start"] > watchdog + 1e-12:
-                            if not fs["watchdog_counted"]:
-                                st.pfc_watchdog_hits += 1
-                                fs["watchdog_counted"] = True
-                            new_until = fs["pause_start"] + watchdog
-                        added = max(0.0, new_until - max(now, old_until))
-                        if added > 0.0:
-                            st.pfc_pause_frames += 1
-                            st.pfc_pause_us += added
-                            fs["paused_until"] = max(old_until, new_until)
+            if delay > pfc_delay_us and pfc_on:
+                fs = states.get(pkt["flow_id"])
+                if fs is not None:
+                    _apply_pause(fs, st, int(pkt.get("prio", 0)) if prio_aware else 0, now)
             bw, _ = _effective_bw(st.edge)
             service = psz / (bw * 1000.0) if bw > 0 else 0.0
             st.serving = pkt
@@ -1154,6 +1503,11 @@ def _simulate_packet_mode(
                 if n_iv > 0:
                     st["alpha"] *= (1.0 - g) ** n_iv
                     st["last_alpha_us"] += n_iv * iv
+            if qsm and st["qcn_state"] != "fast_recovery":
+                st["qcn_state"] = "fast_recovery"
+                st["fast_recovery_transitions"] += 1
+                st["bc"] = 0
+                st["ai_streak"] = 0
             if t - st["last_reduce_us"] >= float(dcqcn_cfg["cnp_interval_us"]) - 1e-12:
                 st["alpha"] = (1.0 - g) * st["alpha"] + g
                 st["last_alpha_us"] = t
@@ -1179,6 +1533,16 @@ def _simulate_packet_mode(
                             st["alpha"] *= (1.0 - g) ** n_iv
                             st["last_alpha_us"] += n_iv * iv
                     ai_step = st["max_rate"] * float(dcqcn_cfg["ai_rate_frac"]) * 0.25
+                    if qsm:
+                        if st["qcn_state"] == "hyper_increase":
+                            ai_step *= hyper_mult
+                            st["hyper_increase_steps"] += 1
+                        elif st["qcn_state"] == "active":
+                            st["active_increase_steps"] += 1
+                            st["ai_streak"] += 1
+                            if st["ai_streak"] >= hyper_rounds:
+                                st["qcn_state"] = "hyper_increase"
+                                st["hyper_increase_entries"] += 1
                     before = (st["cwnd"], st["rate"])
                     st["cwnd"] = min(st["max_cwnd"], st["cwnd"] + st["mtu"])
                     st["rate"] = min(st["max_rate"], st["rate"] + ai_step)
@@ -1206,6 +1570,15 @@ def _simulate_packet_mode(
             st.queue_bytes += pkt["size"]
             if st.queue_bytes > st.max_queue_bytes:
                 st.max_queue_bytes = st.queue_bytes
+            swd = st.switch_die
+            if swd:
+                sw = _sw(swd)
+                pr = int(pkt.get("prio", 0)) if prio_aware else 0
+                sw["used"] += pkt["size"]
+                sw["used_by_prio"][pr] += pkt["size"]
+                if sw["used"] > sw["peak"]:
+                    sw["peak"] = sw["used"]
+                _sw_pressure(sw, pkt, st, t)
             st.num_flows += 1
             _try_start(st, t)
         elif etype == "DEPART":
@@ -1241,9 +1614,16 @@ def _simulate_packet_mode(
         })
         if end > makespan:
             makespan = end
+    if deadlock_detect and deadlock_since is not None:
+        deadlock_cycles += max(0.0, makespan - deadlock_since)
 
     active_states = [st for st in states.values() if st["n"] > 0]
     drops = [100.0 * (1.0 - st["final_rate"] / max(1e-12, st["max_rate"])) for st in active_states]
+    prio_frames: Dict[str, int] = {}
+    for lst in link_states.values():
+        for pr, cnt in lst.pfc_pause_frames_by_prio.items():
+            key = str(pr)
+            prio_frames[key] = int(prio_frames.get(key, 0)) + int(cnt)
     dcqcn_meta = {
         "enabled": bool(use_dcqcn),
         "alpha": float(dcqcn_cfg["alpha"]),
@@ -1270,6 +1650,30 @@ def _simulate_packet_mode(
         "max_rate_drop_pct": round(max(drops), 3) if drops else 0.0,
         "min_final_rate_gbps": round(min((st["final_rate"] for st in active_states), default=0.0), 3),
         "final_rate_gbps": {fid: round(st["final_rate"], 3) for fid, st in states.items()},
+        # ---- round 3: QCN timer state machine + PFC priority / deadlock / shared buffer ----
+        "qcn_state_machine": qsm,
+        "fast_recovery_bytes": fast_recovery_bytes,
+        "hyper_increase_rounds": hyper_rounds,
+        "hyper_increase_ai_mult": hyper_mult,
+        "fast_recovery_transitions": int(sum(st["fast_recovery_transitions"] for st in active_states)),
+        "fast_recovery_exits": int(sum(st["fast_recovery_exits"] for st in active_states)),
+        "active_increase_steps": int(sum(st["active_increase_steps"] for st in active_states)),
+        "hyper_increase_entries": int(sum(st["hyper_increase_entries"] for st in active_states)),
+        "hyper_increase_steps": int(sum(st["hyper_increase_steps"] for st in active_states)),
+        "pfc_priority_aware": prio_aware,
+        "pfc_headroom_bytes": headroom_bytes,
+        "shared_buffer_pool_bytes": shared_pool,
+        "pfc_priorities_seen": sorted({int(st["priority"]) for st in active_states}),
+        "pfc_pause_frames_by_priority": {k: int(v) for k, v in sorted(prio_frames.items(), key=lambda kv: int(kv[0]))},
+        "pfc_xoff_frames": int(pfc_xoff_frames),
+        "pfc_xon_frames": int(pfc_xon_frames),
+        "pfc_deadlock_events": int(deadlock_events),
+        "pfc_deadlock_cycles": round(float(deadlock_cycles), 6),
+        "pfc_deadlock_watchdog_breaks": int(deadlock_watchdog_breaks),
+        "switch_count": len(sw_state),
+        "switch_buffer_peak_bytes": int(max((s["peak"] for s in sw_state.values()), default=0)),
+        "switch_buffer_headroom_hits": int(sum(s["headroom_hits"] for s in sw_state.values())),
+        "switch_buffer_pool_hits": int(sum(s["pool_hits"] for s in sw_state.values())),
     }
     return {
         "makespan_us": makespan,
@@ -1347,6 +1751,7 @@ def _export_io_flows(flows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "coherence_us": float(f.get("coherence_us", 0.0)),
             "phase": int(f.get("phase", 0)), "src_gpu": int(f.get("src_gpu", 0)),
             "dst_gpu": int(f.get("dst_gpu", 0)),
+            "pfc_priority": int(f.get("pfc_priority", 0) or 0),
             "edges": [
                 {
                     "link_id": e["link_id"], "kind": e.get("kind"), "src": e.get("src"), "dst": e.get("dst"),
@@ -1398,6 +1803,14 @@ def _simulate_via_cpp(
                 "pfc_enable": int(dcqcn_cfg.get("pfc_enable", 1)),
                 "pfc_quantum_us": float(dcqcn_cfg.get("pfc_quantum_us", 0.5)),
                 "pfc_watchdog_us": float(dcqcn_cfg.get("pfc_watchdog_us", 2.0)),
+                "qcn_state_machine": int(dcqcn_cfg.get("qcn_state_machine", 1)),
+                "fast_recovery_bytes": int(dcqcn_cfg.get("fast_recovery_bytes", 65536)),
+                "hyper_increase_rounds": int(dcqcn_cfg.get("hyper_increase_rounds", 3)),
+                "hyper_increase_ai_mult": float(dcqcn_cfg.get("hyper_increase_ai_mult", 2.0)),
+                "pfc_priority_aware": int(dcqcn_cfg.get("pfc_priority_aware", 1)),
+                "pfc_deadlock_detect": int(dcqcn_cfg.get("pfc_deadlock_detect", 1)),
+                "pfc_headroom_bytes": int(dcqcn_cfg.get("pfc_headroom_bytes", 0)),
+                "shared_buffer_pool_bytes": int(dcqcn_cfg.get("shared_buffer_pool_bytes", 67108864)),
             },
         },
         "flows": _export_io_flows(flows),

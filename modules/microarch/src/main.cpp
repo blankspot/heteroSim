@@ -413,9 +413,13 @@ static std::vector<Workgroup> gen_aiter_moe_llm(const Config& c, const MoeParams
   return grid;
 }
 
+static SharedCycleClock* g_shared_clock = nullptr;
+static FabricFeedbackBackend* g_fabric_backend = nullptr;
+
 static Stats run_one(const Config& c, IMemBackend* be, SchedPolicy p,
                      const std::vector<std::vector<Inst>>& tr, double* ms) {
   Sim sim(c, be, p);
+  sim.set_shared_clock(g_shared_clock);
   sim.load(tr);
   auto t0 = std::chrono::steady_clock::now();
   Stats s = sim.run();
@@ -426,6 +430,7 @@ static Stats run_one(const Config& c, IMemBackend* be, SchedPolicy p,
 static Stats run_grid(const Config& c, IMemBackend* be, SchedPolicy p,
                       const std::vector<Workgroup>& grid, double* ms) {
   Sim sim(c, be, p);
+  sim.set_shared_clock(g_shared_clock);
   sim.load_grid(grid);
   auto t0 = std::chrono::steady_clock::now();
   Stats s = sim.run();
@@ -1055,7 +1060,7 @@ int main(int argc, char** argv) {
   std::string backend = "both", bench, workload = "attn", trace_path, addr_trace_path, cal_file;
   std::string io_stream_path, io_out_path, io_fidelity = "flow";
   long long io_max_packets = -1;
-  std::string cosim_stream_path, cosim_out_path;
+  std::string cosim_stream_path, cosim_out_path, fabric_spec;
   bool est_4060 = false, no_cal = false;
   SchedPolicy pol = SchedPolicy::GTO;
   MoeParams mp;
@@ -1085,6 +1090,8 @@ int main(int argc, char** argv) {
       "  --io-max-packets <N>      Packet budget override (default: trace params)\n"
       "  --cosim-stream <json>     Run joint compute/comm co-simulation on one timeline\n"
       "  --cosim-out <json>        Output path for co-simulation result JSON\n"
+      "  --fabric-feedback <bw_gbps>,<lat_us>,<credit_bytes>,<mtu>  Feed cycle-exact packet/credit\n"
+      "                            fabric completion cycles into the kernel memory scoreboard\n"
       "  --cal-file <file.json>    Load empirical calibration JSON\n"
       "  --no-cal                  Disable empirical calibration (pure arch specs)\n"
       "  --estimate-4060           Print VRAM & Host RAM resource budget\n"
@@ -1249,6 +1256,7 @@ int main(int argc, char** argv) {
     else if (k == "--io-max-packets") io_max_packets = std::atoll(vs.c_str());
     else if (k == "--cosim-stream") cosim_stream_path = vs;
     else if (k == "--cosim-out") cosim_out_path = vs;
+    else if (k == "--fabric-feedback") fabric_spec = vs;
     else if (k == "--bench") bench = vs;
     else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); return 1; }
   }
@@ -1391,9 +1399,41 @@ int main(int argc, char** argv) {
 
   Stats cpu_s, gpu_s;
   bool have_cpu = false, have_gpu = false;
+  if (!fabric_spec.empty()) {
+    CycleFabricConfig fc;
+    std::sscanf(fabric_spec.c_str(), "%lf,%lf,%lld,%d", &fc.bw_gbps, &fc.latency_us,
+                &fc.credit_bytes, &fc.mtu_bytes);
+    SharedCycleClock* sclk = new SharedCycleClock();
+    sclk->freq_ghz = c.freq_ghz;
+    g_shared_clock = sclk;
+  }
   if (backend == "cpu" || backend == "both") {
-    auto be = make_cpu_backend(c);
+    std::unique_ptr<IMemBackend> be;
+    if (!fabric_spec.empty()) {
+      CycleFabricConfig fc;
+      std::sscanf(fabric_spec.c_str(), "%lf,%lf,%lld,%d", &fc.bw_gbps, &fc.latency_us,
+                  &fc.credit_bytes, &fc.mtu_bytes);
+      auto fb = std::unique_ptr<FabricFeedbackBackend>(new FabricFeedbackBackend(
+          c, make_cpu_backend(c), g_shared_clock, fc));
+      g_fabric_backend = fb.get();
+      be = std::move(fb);
+    } else {
+      be = make_cpu_backend(c);
+    }
     cpu_s = run_backend(be.get());
+    if (g_fabric_backend) {
+      const CycleFabric& f = g_fabric_backend->fabric();
+      std::printf("  [FabricFeedback] remote reqs=%llu (stalled %llu) | packets=%llu tx_bytes=%llu | "
+                  "credit_stall_cycles=%llu queue_cycles=%llu | scoreboard_stall_cycles=%llu | "
+                  "fabric_makespan_cycle=%llu (shared clock cycle=%llu)\n",
+                  (unsigned long long)g_fabric_backend->fabric_requests(),
+                  (unsigned long long)g_fabric_backend->fabric_stalled(),
+                  (unsigned long long)f.packets(), (unsigned long long)f.tx_bytes(),
+                  (unsigned long long)f.credit_stall_cycles(), (unsigned long long)f.queue_cycles(),
+                  (unsigned long long)g_fabric_backend->scoreboard_stall_cycles(),
+                  (unsigned long long)f.last_completion_cycle(),
+                  (unsigned long long)(g_shared_clock ? g_shared_clock->now() : 0));
+    }
     have_cpu = true;
   }
 #ifdef HSIM_WITH_CUDA

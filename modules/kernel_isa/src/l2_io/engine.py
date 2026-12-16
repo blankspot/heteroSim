@@ -13,6 +13,9 @@ queueing / credit stalls, per-Die traffic breakdown and bottleneck list.
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
+import os
 from typing import Any, Dict, List, Optional
 
 from contracts import (
@@ -24,6 +27,74 @@ from contracts import (
 from modules.microarch.python.memio import simulate_memio
 
 from .collectives import plan_collective
+
+_DEFAULT_ENERGY_PJ_PER_BYTE = {
+    "xgmi": 3.0, "rdma": 4.0, "pcie": 5.0, "switch_reduce": 2.0,
+    "switch": 1.5, "hbm": 6.0, "l2": 0.5, "die": 1.0, "noc": 1.0,
+}
+_DEFAULT_BALANCED_WEIGHTS = {"latency": 0.5, "throughput": 0.1, "tail": 0.2, "energy": 0.2}
+# Process-local autotune result cache; optionally persisted via `autotune_cache_path`.
+_AUTOTUNE_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _energy_pj_table(topology: SystemTopology) -> Dict[str, float]:
+    table = dict(_DEFAULT_ENERGY_PJ_PER_BYTE)
+    raw = ((topology.metadata or {}).get("io_calibration", {}) or {}).get("energy", {}) or {}
+    pj = raw.get("pj_per_byte", raw) if isinstance(raw, dict) else {}
+    if isinstance(pj, dict):
+        for k, v in pj.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                table[str(k)] = float(v)
+    return table
+
+
+def _link_energy_uj(link_metrics: List[Dict[str, Any]], pj_table: Dict[str, float]) -> float:
+    total_pj = 0.0
+    for lm in link_metrics or []:
+        coef = float(pj_table.get(str(lm.get("kind", "")), 1.0))
+        total_pj += float(lm.get("tx_bytes", 0) or 0) * coef
+    return round(total_pj / 1e6, 6)
+
+
+def _pareto_frontier(rows: List[Dict[str, Any]]) -> List[str]:
+    """Non-dominated candidates over (total_us, latency_p99_us, energy_uj) — lower is better."""
+    keys = ("total_us", "latency_p99_us", "energy_uj")
+    front: List[str] = []
+    for r in rows:
+        dominated = False
+        for q in rows:
+            if q is r:
+                continue
+            if all(float(q.get(k, 0.0)) <= float(r.get(k, 0.0)) + 1e-12 for k in keys) and any(
+                float(q.get(k, 0.0)) < float(r.get(k, 0.0)) - 1e-12 for k in keys
+            ):
+                dominated = True
+                break
+        if not dominated:
+            front.append(str(r["algo"]))
+    return sorted(front)
+
+
+def _candidate_score(row: Dict[str, Any], rows: List[Dict[str, Any]], objective: str,
+                     weights: Dict[str, float]) -> float:
+    if objective == "latency":
+        return float(row["total_us"])
+    if objective == "tail":
+        return float(row["latency_p99_us"])
+    if objective == "energy":
+        return float(row["energy_uj"])
+    if objective == "throughput":
+        return -float(row["throughput_gbps"])
+    # balanced: normalized weighted cost (lower is better)
+    mins = {k: max(1e-12, min(float(r.get(k, 0.0)) for r in rows))
+            for k in ("total_us", "latency_p99_us", "energy_uj")}
+    max_tp = max(max(1e-12, float(r.get("throughput_gbps", 0.0))) for r in rows)
+    tp = float(row.get("throughput_gbps", 0.0))
+    tp_cost = (max_tp / tp) if tp > 0 else 1e9
+    return (float(weights.get("latency", 0.5)) * float(row["total_us"]) / mins["total_us"]
+            + float(weights.get("tail", 0.2)) * float(row["latency_p99_us"]) / mins["latency_p99_us"]
+            + float(weights.get("energy", 0.2)) * float(row["energy_uj"]) / mins["energy_uj"]
+            + float(weights.get("throughput", 0.1)) * tp_cost)
 
 
 def _empty_report(topology: SystemTopology, fidelity: str, compute_us: float, overlap: bool, meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -151,46 +222,182 @@ class L2IoEngine:
         backend: str = "python",
         cpp_bin: Optional[str] = None,
         autotune: Optional[bool] = None,
+        objective: str = "latency",
+        weights: Optional[Dict[str, float]] = None,
+        autotune_fidelity: str = "flow",
+        autotune_topk: int = 3,
+        use_autotune_cache: bool = True,
+        autotune_cache_path: Optional[str] = None,
         **plan_kwargs,
     ) -> Dict[str, Any]:
         plan_kwargs = dict(plan_kwargs)
         passed_algo = str(plan_kwargs.pop("algo", "auto") or "auto")
         want_autotune = (autotune is True) or (autotune is None and passed_algo.lower() in ("autotune", "auto-tune"))
         if want_autotune:
+            obj = str(objective or "latency").lower()
+            if obj not in ("latency", "throughput", "tail", "energy", "balanced"):
+                raise ValueError(f"objective must be latency|throughput|tail|energy|balanced, got {objective!r}")
+            afid = str(autotune_fidelity or "flow").lower()
+            if afid not in ("flow", "packet", "shortlist_packet"):
+                raise ValueError(f"autotune_fidelity must be flow|packet|shortlist_packet, got {autotune_fidelity!r}")
+            wts = dict(_DEFAULT_BALANCED_WEIGHTS)
+            if isinstance(weights, dict):
+                wts.update({k: float(v) for k, v in weights.items() if isinstance(v, (int, float))})
             cands = self._autotune_candidates(collective, msg_bytes, participants, passed_algo)
-            cand_rows: List[Dict[str, Any]] = []
-            for cand in cands:
+            pj_table = _energy_pj_table(self.topology)
+            io_cal = (self.topology.metadata or {}).get("io_calibration", {}) or {}
+            plan_fp = {k: plan_kwargs[k] for k in sorted(plan_kwargs)
+                       if k in ("topk", "chunk_bytes", "protocol", "gpus_per_node", "overlap")}
+            key_obj = {
+                "topology": self.topology.name, "gpus": int(self.topology.gpus),
+                "nodes": int(self.topology.nodes), "gpn": int(self.topology.gpus_per_node),
+                "cal_sha": io_cal.get("sha256", ""),
+                "failed": sorted(str(x) for x in ((self.topology.metadata or {}).get("failed_links", []) or [])),
+                "energy": pj_table,
+                "collective": str(collective).lower(), "msg_bytes": int(msg_bytes),
+                "participants": list(participants) if participants is not None else "all",
+                "candidates": list(cands), "objective": obj,
+                "weights": wts if obj == "balanced" else None,
+                "autotune_fidelity": afid,
+                "topk": int(autotune_topk) if afid == "shortlist_packet" else None,
+                "dcqcn": dcqcn, "coherence": coherence,
+                "packet_params": {"ecn_delay_us": ecn_delay_us, "pfc_delay_us": pfc_delay_us,
+                                  "max_packets": max_packets} if afid != "flow" else None,
+                "plan": plan_fp,
+            }
+            cache_key = hashlib.sha1(json.dumps(key_obj, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+            cache_store = _AUTOTUNE_CACHE
+            file_cache: Dict[str, Any] = {}
+            if autotune_cache_path and os.path.isfile(autotune_cache_path):
                 try:
-                    rr = self.evaluate(
-                        collective, msg_bytes, participants=participants,
-                        compute_us=0.0, overlap=False, fidelity="flow",
-                        ecn_delay_us=ecn_delay_us, pfc_delay_us=pfc_delay_us,
-                        max_packets=max_packets, dcqcn=dcqcn, coherence=coherence,
-                        backend="python", cpp_bin=None, autotune=False, algo=cand, **plan_kwargs,
-                    )
+                    with open(autotune_cache_path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        file_cache = loaded
                 except Exception:
-                    continue
-                cand_rows.append({
-                    "algo": cand,
-                    "total_us": round(float(rr.get("total_us", 0.0)), 6),
-                    "phases": len(rr.get("phases_us", [])),
-                })
-            if not cand_rows:
-                raise ValueError(f"autotune found no valid candidate for collective={collective!r}")
-            best = min(cand_rows, key=lambda x: (x["total_us"], x["algo"]))
+                    file_cache = {}
+            cache_hit = False
+            cached = None
+            if use_autotune_cache:
+                if cache_key in cache_store:
+                    cached = cache_store[cache_key]
+                elif cache_key in file_cache:
+                    cached = file_cache[cache_key]
+                    _AUTOTUNE_CACHE[cache_key] = cached
+            if cached is not None:
+                cand_rows = copy.deepcopy(cached["candidates"])
+                selected = str(cached["selected"])
+                cache_hit = True
+            else:
+                def _row_from(cand: str, rr: Dict[str, Any], fid_mode: str, shortlisted: bool) -> Dict[str, Any]:
+                    meta = rr.get("metadata", {}) or {}
+                    total_us = float(rr.get("total_us", 0.0))
+                    wire = int(meta.get("total_wire_bytes", 0) or 0)
+                    tp = round(wire * 8.0 / (total_us * 1000.0), 4) if total_us > 0 else 0.0
+                    return {
+                        "algo": cand, "fidelity": fid_mode,
+                        "shortlisted": bool(shortlisted),
+                        "total_us": round(total_us, 6),
+                        "phases": len(rr.get("phases_us", [])),
+                        "latency_p50_us": round(float(rr.get("latency_p50_us", 0.0)), 6),
+                        "latency_p99_us": round(float(rr.get("latency_p99_us", 0.0)), 6),
+                        "throughput_gbps": tp,
+                        "energy_uj": _link_energy_uj(rr.get("link_metrics", []), pj_table),
+                        "packet_mode_fallback": bool(meta.get("packet_mode_fallback", False)),
+                    }
+
+                def _eval_cand(cand: str, fid_mode: str) -> Optional[Dict[str, Any]]:
+                    try:
+                        return self.evaluate(
+                            collective, msg_bytes, participants=participants,
+                            compute_us=0.0, overlap=False, fidelity=fid_mode,
+                            ecn_delay_us=ecn_delay_us, pfc_delay_us=pfc_delay_us,
+                            max_packets=max_packets, dcqcn=dcqcn, coherence=coherence,
+                            backend="python", cpp_bin=None, autotune=False, algo=cand, **plan_kwargs,
+                        )
+                    except Exception:
+                        return None
+
+                cand_rows: List[Dict[str, Any]] = []
+                if afid in ("flow", "packet"):
+                    score_fid = "packet" if afid == "packet" else "flow"
+                    for cand in cands:
+                        rr = _eval_cand(cand, score_fid)
+                        if rr is not None:
+                            cand_rows.append(_row_from(cand, rr, score_fid, True))
+                else:  # shortlist_packet: flow pre-screen, packet/DCQCN re-evaluation of top-k
+                    flow_rows: List[Dict[str, Any]] = []
+                    for cand in cands:
+                        rr = _eval_cand(cand, "flow")
+                        if rr is not None:
+                            flow_rows.append(_row_from(cand, rr, "flow", False))
+                    if not flow_rows:
+                        raise ValueError(f"autotune found no valid candidate for collective={collective!r}")
+                    flow_rows.sort(key=lambda r: (_candidate_score(r, flow_rows, obj, wts), r["algo"]))
+                    k = max(1, min(int(autotune_topk), len(flow_rows)))
+                    short = [r["algo"] for r in flow_rows[:k]]
+                    for r in flow_rows:
+                        if r["algo"] in short:
+                            rr = _eval_cand(r["algo"], "packet")
+                            if rr is not None:
+                                row = _row_from(r["algo"], rr, "packet", True)
+                                cand_rows.append(row)
+                            else:
+                                r["shortlisted"] = True
+                                cand_rows.append(r)
+                        else:
+                            cand_rows.append(r)
+                if not cand_rows:
+                    raise ValueError(f"autotune found no valid candidate for collective={collective!r}")
+                pool = [r for r in cand_rows if r.get("shortlisted", True)] or cand_rows
+                best = min(pool, key=lambda r: (_candidate_score(r, pool, obj, wts), r["algo"]))
+                selected = str(best["algo"])
+                cached = {
+                    "selected": selected,
+                    "best_us": float(best["total_us"]),
+                    "candidates": cand_rows,
+                    "objective": obj,
+                    "weights": wts if obj == "balanced" else None,
+                    "autotune_fidelity": afid,
+                    "pareto_frontier": _pareto_frontier(cand_rows),
+                    "created_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
+                }
+                if use_autotune_cache:
+                    _AUTOTUNE_CACHE[cache_key] = cached
+                    if autotune_cache_path:
+                        file_cache[cache_key] = cached
+                        try:
+                            d = os.path.dirname(os.path.abspath(autotune_cache_path))
+                            if d:
+                                os.makedirs(d, exist_ok=True)
+                            with open(autotune_cache_path, "w", encoding="utf-8") as f:
+                                json.dump(file_cache, f, indent=2, ensure_ascii=False)
+                        except Exception:
+                            pass
+            selected_row = next((r for r in cand_rows if r["algo"] == selected), cand_rows[0])
             res = self.evaluate(
                 collective, msg_bytes, participants=participants,
                 compute_us=compute_us, overlap=overlap, fidelity=fidelity,
                 ecn_delay_us=ecn_delay_us, pfc_delay_us=pfc_delay_us,
                 max_packets=max_packets, dcqcn=dcqcn, coherence=coherence,
-                backend=backend, cpp_bin=cpp_bin, autotune=False, algo=best["algo"], **plan_kwargs,
+                backend=backend, cpp_bin=cpp_bin, autotune=False, algo=selected, **plan_kwargs,
             )
             res.setdefault("metadata", {})["autotune"] = {
                 "enabled": True,
-                "selected": best["algo"],
-                "best_us": best["total_us"],
+                "selected": selected,
+                "best_us": round(float(selected_row.get("total_us", 0.0)), 6),
                 "candidates": cand_rows,
-                "objective": "min flow-level total_us; packet/DCQCN re-evaluated on selected algorithm",
+                "objective": obj,
+                "weights": wts if obj == "balanced" else None,
+                "autotune_fidelity": afid,
+                "pareto_frontier": cached.get("pareto_frontier", _pareto_frontier(cand_rows)),
+                "cache_hit": bool(cache_hit),
+                "cache_key": cache_key,
+                "objective_note": (
+                    "multi-objective autotune over " + obj
+                    + (" (flow pre-screen + packet/DCQCN re-evaluation of top-k)" if afid == "shortlist_packet"
+                       else f" ({afid} fidelity); final run re-evaluated at requested fidelity on selected algorithm")
+                ),
             }
             return res
         plan_kwargs["algo"] = passed_algo
@@ -415,7 +622,14 @@ def format_io_report_markdown(res: Dict[str, Any], title: str = "L2-io / L1-memi
     at = meta.get("autotune") or {}
     if isinstance(at, dict) and at.get("enabled"):
         cand_txt = ", ".join(f"{c['algo']}={c['total_us']:.1f}us" for c in at.get("candidates", []))
-        lines.append(f"- **Autotune**: selected `{at.get('selected')}` (best `{at.get('best_us', 0.0):.2f} us`) from [{cand_txt}]")
+        extra = ""
+        if at.get("objective"):
+            extra = f" | objective `{at.get('objective')}` | fidelity `{at.get('autotune_fidelity', 'flow')}`"
+        if at.get("pareto_frontier"):
+            extra += f" | Pareto [{', '.join(at['pareto_frontier'])}]"
+        if at.get("cache_hit"):
+            extra += " | cache hit"
+        lines.append(f"- **Autotune**: selected `{at.get('selected')}` (best `{at.get('best_us', 0.0):.2f} us`) from [{cand_txt}]{extra}")
     if meta.get("packet_mode_fallback"):
         lines.append("- **Packet fallback**: at least one phase exceeded `max_packets` and ran the flow-level model (see metadata.packet_mode_fallback_info per phase)")
     dc = meta.get("dcqcn") or {}

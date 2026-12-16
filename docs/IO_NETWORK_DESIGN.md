@@ -210,3 +210,41 @@ flowchart TD
 
 - WSL Ubuntu-24.04：`check_golden` 7/7、`test_microarch`、`test_kernel_isa`（新增 `io_followup_round2`，含 C++/Python co-sim、MESI/MOESI/原子、autotune/SHARP/故障、DCQCN/PFC、标定导入对拍）、framework/serving/orchestrator 全部通过。
 - 新增 C++ CLI：`heterosim_cpu --cosim-stream <trace.json> --cosim-out <out.json>`（与 `--io-stream` 共用 `hsim_io_engine.h` 数据结构）。
+
+## 10. 第四轮深化（2026-12-16）：cycle 级联合、完整一致性机制、多目标调优与 QCN/PFC
+
+本轮针对 §9 结尾列出的 4 项剩余边界继续实现：
+
+### 10.1 cycle-exact packet/kernel 联合与共享周期时钟（#1）
+
+- **共享周期时钟**：`hsim_backend.h` 新增 `SharedCycleClock`（`cycle / freq_ghz / advance_to / us_to_cycles`），`hsim_core.h` 的 `Sim` 通过 `set_shared_clock()` 在每个窗口边界 `cycle` 同步推进，kernel 发射/scoreboard 与内存数据面后端读取同一时钟。
+- **packet/credit → scoreboard 反馈**：`hsim_backend.h` 新增 `CycleFabric`（整数周期域 packet 化 store-and-forward，按 `bw_gbps/freq_ghz` 折算 bytes/cycle，MTU 分包、传播周期、credit 窗口与返回值回收、`credit_stall_cycles`/`queue_cycles`）与 `FabricFeedbackBackend` 包装器：对每个远程 `MemReq`（`is_remote`）在内部后端完成周期上叠加 `CycleFabric::submit()` 的包/credit 完成周期，直接延长 `Done::t`，使依赖该数据的 wave 在 kernel scoreboard 上真实停顿。CLI：`--fabric-feedback <bw_gbps>,<lat_us>,<credit_bytes>,<mtu>`，输出 `[FabricFeedback]` 统计（`remote reqs / stalled / packets / credit_stall_cycles / queue_cycles / scoreboard_stall_cycles / fabric_makespan_cycle`）。
+- **co-sim 周期时钟与 scoreboard**：`cosim.py` / `hsim_cosim.h` 新增 `clock="us"|"cycle"`（所有事件时间戳量化到 `1/(freq_ghz*1000) us` 整数周期网格，输出 `metadata.clock/freq_ghz/total_cycles`）；任务新增 `wait_flows` + `load_issue_us`：等待 flow 在任务开始后 `load_issue_us` 由本任务发起，任务在基础计算时长之后必须等全部等待 flow 完成才可退休，超额部分计入 `stall_us` 与 `metadata.scoreboard_stall_us / scoreboard_stalls / stalled_tasks`。
+- **packet 固定点反馈**：`simulate_cosim(..., fabric_fidelity="packet", fabric_dcqcn=..., max_iterations=..., convergence_tol_us=...)` 以 flow 级时间线为初值，将每轮流释放时间送入 packet 引擎（含 credit/ECN/DCQCN/PFC），把 `flow_summary.end_us` 回写为任务 scoreboard 与下游 flow 的释放约束，迭代至任务/flow 时间戳与 flow 结束时间收敛；`metadata.packet_feedback` 记录 `iterations / converged / num_packets / dcqcn / last_delta_us`，最终 `link_metrics` 取 packet 引擎结果。C++/Python 在 us 与 cycle 两种时钟、`wait_flows` 场景下对拍一致（cycle 数完全相同）。
+
+### 10.2 一致性协议完整性（#2）
+
+- **目录硬件队列**：每个目录分片建模有界请求队列（`dir_queue_depth`、`dir_queue_service_us`）：同分片并发请求排队 `dir_shard_conflicts/dir_shard_queue_us/max_dir_queue_wait_us`，队列深度打满触发背压（`dir_queue_full_stalls`、`dir_backpressure_us`、`dir_backpressure_lat_us`），报告 `dir_shard_queue_len_peak`。
+- **多级 Probe Filter 层次**：L0 为 per-GPU 粗粒度 region filter（`probe_filter_region_lines`），L0 命中（仅本 requester 在 region 内有缓存）直接跳过 L1；否则查 L1 per-line sharer filter（`probe_filter_l1_lat_us`），首次访问 compulsory miss 计入 `probe_filter_misses` 并附加 `probe_filter_miss_lat_us`；新增 `probe_filter_l0_hits / probe_filter_l1_hits / probe_filter_l0_lookups / probe_filter_l1_lookups / probe_filter_level_hits / probe_filter_hierarchy`。
+- **内存一致性模型**：`MemRequestStream.metadata["memory_model"]` 或 cal `defaults.coherence.memory_model` 支持 `none|relaxed|sc|tso|rcpc`。模型施加的排序代价计入 flow `extra_us` 与 `memory_model_penalty_us`：SC 全序串行化（`model_order_lat_us`）；TSO 每 GPU store buffer（`tso_store_buffer_lat_us`，不同地址的 store→load 可 bypass，计入 `store_buffer_bypasses`，同地址需等待 drain）；RCpc 仅 acquire/release/fence 建立顺序，relaxed 访问可重排（`rcpc_reorder_events`）。同步支持观测轨迹检查：`MemRequest.metadata["observed_after"]` 列出被观测请求 id，按模型判定 `model_violations / model_violation_examples / memory_model_pass`。
+
+### 10.3 集合/SHARP 多目标调优、缓存与标定（#3）
+
+- **多目标 auto-tuning**：`L2IoEngine.evaluate(..., autotune=True, objective="latency"|"throughput"|"tail"|"energy"|"balanced", weights={...}, autotune_fidelity="flow"|"packet"|"shortlist_packet", autotune_topk=3, use_autotune_cache=True, autotune_cache_path=...)`。
+  - 每个候选输出 `total_us / latency_p50_us / latency_p99_us / throughput_gbps / energy_uj / phases`；`energy_uj` 按链路 `tx_bytes × pj_per_byte[kind]` 计算（`defaults.energy.pj_per_byte` 可标定）。
+  - `balanced` 使用归一化加权代价；所有目标均输出非支配 Pareto 前沿 `pareto_frontier`（(total_us, latency_p99_us, energy_uj) 三维），例如 MI355X 64 卡 16MB AllReduce：sharp 最优时延、hierarchical 最优能耗、ring 最优 p99。
+  - `shortlist_packet`：先 flow 档筛选 top-k，再对入选者以 packet/DCQCN 复算并按 packet 指标选优；最终仍以请求的 fidelity 对选中算法复算。
+  - 缓存：进程内 `_AUTOTUNE_CACHE` + 可选 JSON 持久化路径，key 包含拓扑/校准 SHA/故障链路/能耗表/collective/消息大小/参与者/候选集/目标/权重/调优 fidelity/DCQCN/一致性/packet 参数；`metadata.autotune.cache_hit` 可观测。
+- **SHARP/energy 标定**：`tools/calibrate_io.py` 新增 `sharp_microbenchmark_template()` 与 `--sharp-template`（`sharp.reduce_gbps/buffer_bytes/latency_us/units_per_switch/mtu_bytes`），`apply_measurements` 校验整数键与 `energy.pj_per_byte.<kind>` 嵌套键，provenance 置为 `microbenchmark`；`--regress-axis2-axis7` 输出 `sharp_allreduce_16mb_us / sharp_reduce_gbps / sharp_units_per_switch / sharp_provenance_status`。
+
+### 10.4 QCN 状态机、PFC 优先级/死锁与交换机共享缓冲（#4）
+
+- **QCN 定时器状态机**（`qcn_state_machine`，Python/C++ 同步）：每 flow 维护 `active / fast_recovery / hyper_increase` 状态、CNP 触发的 fast recovery（`fast_recovery_bytes` 字节计数后退出）、连续 `hyper_increase_rounds` 次加性恢复后进入 hyper increase（AI 步长 × `hyper_increase_ai_mult`）；统计 `fast_recovery_transitions / fast_recovery_exits / active_increase_steps / hyper_increase_entries / hyper_increase_steps`。
+- **PFC 优先级**：flow 支持 `metadata["pfc_priority"]`（0..7）；pause 状态、帧节奏与统计按 (flow, priority) 独立（`pfc_priority_aware`，关闭时所有帧折算到 priority 0），`pfc_pause_frames_by_priority / pfc_priorities_seen` 可观察优先级隔离。
+- **PFC 死锁检测**：在暂停事件上构建 `(priority, src_gpu) -> (priority, dst_gpu)` wait-for 图，检测到环即累计 `pfc_deadlock_events / pfc_deadlock_cycles`，watchdog 截断处于死锁环中 flow 的暂停时计 `pfc_deadlock_watchdog_breaks`。
+- **交换机共享缓冲**：按 `leaf*/spine*` 交换机聚合队列占用（`switch_count / switch_buffer_peak_bytes`），支持共享池 `shared_buffer_pool_bytes` 与每优先级 headroom `pfc_headroom_bytes` 触发 PFC XOFF（`pfc_xoff_frames / switch_buffer_headroom_hits / switch_buffer_pool_hits`），占用回落至 80% 阈值以下产生 XON（`pfc_xon_frames`）。所有新增计数与 C++ 引擎逐项对拍一致。
+
+### 10.5 验证
+
+- WSL Ubuntu-24.04：`check_golden` 7/7、`test_microarch`、`test_kernel_isa`（新增 `io_followup_round3` 覆盖上述 4 项与 C++/Python 对拍）、framework_graph/framework_image_extractor/serving/orchestrator 全部通过。
+- 典型数据：`--fabric-feedback "5,2.0,512,128"` 令 2 GPU 小规模 gemm 的 remote 请求 16/16 被 fabric 延迟，credit_stall_cycles=8163、scoreboard_stall_cycles=79188，kernel 周期 37420→51564；16 卡双向 incast 触发 `pfc_xoff_frames=2 / pfc_xon_frames=2 / switch_buffer_peak_bytes=2772992 / pfc_deadlock_events=19`，Python/C++ 完全一致。

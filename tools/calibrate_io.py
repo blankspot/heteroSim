@@ -24,7 +24,7 @@ from contracts.topology import IO_CAL_OVERRIDABLE_KEYS, load_io_calibration  # n
 
 DEFAULT_CAL = os.path.join(REPO_ROOT, "modules", "microarch", "config", "calibration_io.json")
 ARCH_KEYS = set(IO_CAL_OVERRIDABLE_KEYS)
-DEFAULTS_SECTIONS = ("coherence", "dcqcn", "sharp")
+DEFAULTS_SECTIONS = ("coherence", "dcqcn", "sharp", "energy")
 
 
 def measurement_template(arch: str = "mi355x") -> Dict[str, Any]:
@@ -62,8 +62,41 @@ def measurement_template(arch: str = "mi355x") -> Dict[str, Any]:
             "sharp.reduce_gbps": 800.0,
             "sharp.buffer_bytes": 4194304,
             "sharp.latency_us": 0.7,
+            "sharp.units_per_switch": 8,
+            "sharp.mtu_bytes": 65536,
         },
     }
+
+
+def sharp_microbenchmark_template(arch: str = "mi355x") -> Dict[str, Any]:
+    """Measurement template targeting SHARP / in-network reduction fabric parameters."""
+    return {
+        "arch": arch,
+        "host": "<hostname / switch-fabric testbed>",
+        "measured_at": datetime.now(timezone.utc).isoformat(),
+        "method": {
+            "sharp.reduce_gbps": "SHARP/switch-reduction collective bandwidth (e.g. perftest sharp allreduce 4-64MB)",
+            "sharp.buffer_bytes": "sweep message/buffer until reduction throughput saturates; record per-unit buffer",
+            "sharp.latency_us": "empty/small-message reduction latency minus NIC/wire one-way latency",
+            "sharp.units_per_switch": "number of concurrent reduction engines per switch port group (vendor spec / concurrency sweep)",
+            "sharp.mtu_bytes": "reduction-unit packet/frame size from capture or vendor datasheet",
+        },
+        "commands": [
+            "ib_write_bw -d <mlx5_x> -s 65536 -q 8 <peer>",
+            "perftest sharp / switch-reduce microbenchmark over 2..N nodes (see docs/IO_CALIBRATION_RUNBOOK.md)",
+        ],
+        "measurements": {
+            "sharp.reduce_gbps": 800.0,
+            "sharp.buffer_bytes": 4194304,
+            "sharp.latency_us": 0.7,
+            "sharp.units_per_switch": 8,
+            "sharp.mtu_bytes": 65536,
+        },
+    }
+
+
+SHARP_INT_KEYS = {"sharp.units_per_switch", "sharp.buffer_bytes", "sharp.mtu_bytes",
+                  "sharp.reduce_gbps"}
 
 
 def _validate_positive(key: str, val: Any) -> float:
@@ -100,16 +133,29 @@ def apply_measurements(
             if section not in DEFAULTS_SECTIONS:
                 raise ValueError(f"unknown measurement section {section!r} in {key!r}")
             out["defaults"].setdefault(section, {})
-            if sub not in out["defaults"][section]:
-                raise ValueError(f"unknown measurement key {key!r}")
-            cur = out["defaults"][section][sub]
-            if isinstance(cur, str):
-                out["defaults"][section][sub] = str(raw_val)
-            elif isinstance(cur, bool):
-                out["defaults"][section][sub] = 1 if bool(raw_val) else 0
+            if section == "energy" and sub.startswith("pj_per_byte."):
+                kind = sub.split(".", 1)[1]
+                eb = out["defaults"].setdefault("energy", {}).setdefault("pj_per_byte", {})
+                if kind not in eb:
+                    raise ValueError(f"unknown measurement key {key!r}")
+                eb[kind] = _validate_positive(key, raw_val)
+                pkey = "energy"
             else:
-                out["defaults"][section][sub] = _validate_positive(key, raw_val)
-            pkey = section
+                if sub not in out["defaults"][section]:
+                    raise ValueError(f"unknown measurement key {key!r}")
+                cur = out["defaults"][section][sub]
+                if isinstance(cur, str):
+                    out["defaults"][section][sub] = str(raw_val)
+                elif isinstance(cur, bool):
+                    out["defaults"][section][sub] = 1 if bool(raw_val) else 0
+                else:
+                    v = _validate_positive(key, raw_val)
+                    if key in SHARP_INT_KEYS:
+                        if abs(v - round(v)) > 1e-9:
+                            raise ValueError(f"measurement {key!r} must be an integer, got {raw_val!r}")
+                        v = int(round(v))
+                    out["defaults"][section][sub] = v
+                pkey = section
         else:
             if key not in ARCH_KEYS:
                 raise ValueError(f"unknown arch measurement key {key!r}; expected one of {sorted(ARCH_KEYS)}")
@@ -170,6 +216,9 @@ def axis2_axis7_io_regression(cal_path: Optional[str] = None, no_io_cal: bool = 
     e7 = L2IoEngine(arch="mi355x", gpus=72, nodes=9, gpus_per_node=8, io_cal_path=cal_path, no_io_cal=no_io_cal)
     kv = e7.evaluate("pd_kv_transfer", 32 * 1024 * 1024, participants=[0, 71],
                      metadata={"pairs": [[0, 71]]}, protocol="rdma")
+    sharp = e7.evaluate("allreduce", 16 * 1024 * 1024, algo="sharp")
+    sharp_meta = sharp.get("metadata", {}).get("sharp", {})
+    sharp_prov = (e7.topology.metadata.get("io_calibration", {}).get("provenance", {}) or {}).get("sharp", {})
     return {
         "axis2_io": {
             "arch": "mi300x", "gpus": 8,
@@ -185,6 +234,10 @@ def axis2_axis7_io_regression(cal_path: Optional[str] = None, no_io_cal: bool = 
             "latency_p99_us": round(float(kv.get("latency_p99_us", 0.0)), 3),
             "bottleneck": (kv.get("bottlenecks") or [""])[0],
             "calibration": e7.topology.metadata.get("io_calibration", {}).get("sha256", ""),
+            "sharp_allreduce_16mb_us": round(float(sharp["total_us"]), 3),
+            "sharp_reduce_gbps": float(sharp_meta.get("switch_reduce_gbps", 0.0)),
+            "sharp_units_per_switch": int(sharp_meta.get("units_per_switch", 0)),
+            "sharp_provenance_status": str(sharp_prov.get("status", "unknown")),
         },
     }
 
@@ -199,6 +252,7 @@ def main(argv=None) -> int:
     ap.add_argument("--status", default="microbenchmark")
     ap.add_argument("--template", action="store_true", help="Print a measurements template JSON and exit")
     ap.add_argument("--template-arch", default="mi355x")
+    ap.add_argument("--sharp-template", action="store_true", help="Print SHARP fabric microbenchmark template JSON and exit")
     ap.add_argument("--regress-axis2-axis7", action="store_true", help="Run IO-level Axis 2/7 regression")
     ap.add_argument("--io-cal-file", default="", help="Calibration file for --regress-axis2-axis7")
     ap.add_argument("--no-io-cal", action="store_true")
@@ -206,6 +260,9 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.template:
         print(json.dumps(measurement_template(args.template_arch), indent=2, ensure_ascii=False))
+        return 0
+    if args.sharp_template:
+        print(json.dumps(sharp_microbenchmark_template(args.template_arch), indent=2, ensure_ascii=False))
         return 0
     if args.regress_axis2_axis7:
         res = axis2_axis7_io_regression(args.io_cal_file or None, no_io_cal=bool(args.no_io_cal))

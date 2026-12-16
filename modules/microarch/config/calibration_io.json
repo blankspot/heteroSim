@@ -52,6 +52,12 @@
       "source": "in-network reduction unit throughput/buffer/latency initial architecture estimate",
       "status": "uncalibrated_estimate",
       "notes": "Measure SHARP/switch reduction throughput and buffer via in-network reduction microbenchmark on target fabric."
+    },
+    "energy": {
+      "unit": "pJ per byte",
+      "source": "per-link-kind energy-per-bit initial architecture estimates (xGMI/RDMA/PCIe/switch/HBM/L2)",
+      "status": "uncalibrated_estimate",
+      "notes": "Replace with on-device link energy measurements (e.g. power telemetry delta during STREAM / RDMA traffic) for energy objective autotuning."
     }
   },
   "defaults": {
@@ -70,6 +76,15 @@
       "probe_filter_levels": 2,
       "probe_filter_hit_lat_us": 0.012,
       "probe_filter_miss_lat_us": 0.048,
+      "probe_filter_l0_lat_us": 0.008,
+      "probe_filter_l1_lat_us": 0.012,
+      "probe_filter_region_lines": 64,
+      "dir_queue_depth": 32,
+      "dir_queue_service_us": 0.0,
+      "dir_backpressure_lat_us": 0.02,
+      "memory_model": "none",
+      "tso_store_buffer_lat_us": 0.05,
+      "model_order_lat_us": 0.03,
       "atomic_contention_lat_us": 0.06,
       "atomic_rollback_lat_us": 0.09,
       "fence_lat_us": 0.08,
@@ -95,7 +110,15 @@
       "ecn_max_prob": 0.5,
       "pfc_enable": 1,
       "pfc_quantum_us": 0.5,
-      "pfc_watchdog_us": 2.0
+      "pfc_watchdog_us": 2.0,
+      "qcn_state_machine": 1,
+      "fast_recovery_bytes": 65536,
+      "hyper_increase_rounds": 3,
+      "hyper_increase_ai_mult": 2.0,
+      "pfc_priority_aware": 1,
+      "pfc_deadlock_detect": 1,
+      "pfc_headroom_bytes": 0,
+      "shared_buffer_pool_bytes": 67108864
     },
     "sharp": {
       "reduce_gbps": 800.0,
@@ -103,6 +126,19 @@
       "buffer_bytes": 4194304,
       "latency_us": 0.7,
       "mtu_bytes": 65536
+    },
+    "energy": {
+      "pj_per_byte": {
+        "xgmi": 3.0,
+        "rdma": 4.0,
+        "pcie": 5.0,
+        "switch_reduce": 2.0,
+        "switch": 1.5,
+        "hbm": 6.0,
+        "l2": 0.5,
+        "die": 1.0,
+        "noc": 1.0
+      }
     }
   },
   "arch": {

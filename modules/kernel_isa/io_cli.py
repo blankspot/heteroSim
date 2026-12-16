@@ -51,6 +51,15 @@ def main(argv=None) -> int:
     ap.add_argument("--protocol", default="auto", choices=["auto", "xgmi", "rdma", "hybrid"])
     ap.add_argument("--topk", type=int, default=8)
     ap.add_argument("--chunk-bytes", type=int, default=0)
+    ap.add_argument("--objective", default="latency",
+                    choices=["latency", "throughput", "tail", "energy", "balanced"],
+                    help="Autotune objective (latency|throughput|tail|energy|balanced)")
+    ap.add_argument("--autotune-fidelity", default="flow", choices=["flow", "packet", "shortlist_packet"],
+                    help="Candidate scoring fidelity (flow|packet|shortlist_packet)")
+    ap.add_argument("--autotune-topk", type=int, default=3,
+                    help="Top-k flow candidates re-evaluated as packet for shortlist_packet")
+    ap.add_argument("--autotune-cache", default="", help="Persistent autotune cache JSON path")
+    ap.add_argument("--no-autotune-cache", action="store_true", help="Disable autotune result cache")
     ap.add_argument("--fidelity", default="flow", choices=["flow", "packet"])
     ap.add_argument("--backend", default="python", choices=["python", "cpp", "auto"],
                     help="IO timing engine: python, C++ trace engine, or auto (cpp for packet when built)")
@@ -83,6 +92,10 @@ def main(argv=None) -> int:
         chunk_bytes=args.chunk_bytes, ecn_delay_us=args.ecn_delay_us, pfc_delay_us=args.pfc_delay_us,
         dcqcn=args.dcqcn, backend=args.backend, cpp_bin=(args.cpp_bin or None),
         autotune=(True if args.autotune else None),
+        objective=args.objective, autotune_fidelity=args.autotune_fidelity,
+        autotune_topk=args.autotune_topk,
+        use_autotune_cache=(not args.no_autotune_cache),
+        autotune_cache_path=(args.autotune_cache or None),
     )
     md = format_io_report_markdown(res, title=f"L2-io / L1-memio — {args.collective} on {topo.name}")
     if args.out_dir:
