@@ -12,6 +12,7 @@
 #endif
 #include "hsim_arch.h"
 #include "hsim_core.h"
+#include "hsim_cosim.h"
 #include "hsim_io_engine.h"
 #include "hsim_trace.h"
 
@@ -1054,6 +1055,7 @@ int main(int argc, char** argv) {
   std::string backend = "both", bench, workload = "attn", trace_path, addr_trace_path, cal_file;
   std::string io_stream_path, io_out_path, io_fidelity = "flow";
   long long io_max_packets = -1;
+  std::string cosim_stream_path, cosim_out_path;
   bool est_4060 = false, no_cal = false;
   SchedPolicy pol = SchedPolicy::GTO;
   MoeParams mp;
@@ -1081,6 +1083,8 @@ int main(int argc, char** argv) {
       "  --io-fidelity <flow|packet>  IO trace fidelity (default: flow)\n"
       "  --io-out <json>           Output path for IO trace result JSON\n"
       "  --io-max-packets <N>      Packet budget override (default: trace params)\n"
+      "  --cosim-stream <json>     Run joint compute/comm co-simulation on one timeline\n"
+      "  --cosim-out <json>        Output path for co-simulation result JSON\n"
       "  --cal-file <file.json>    Load empirical calibration JSON\n"
       "  --no-cal                  Disable empirical calibration (pure arch specs)\n"
       "  --estimate-4060           Print VRAM & Host RAM resource budget\n"
@@ -1243,12 +1247,17 @@ int main(int argc, char** argv) {
     else if (k == "--io-out") io_out_path = vs;
     else if (k == "--io-fidelity") io_fidelity = vs;
     else if (k == "--io-max-packets") io_max_packets = std::atoll(vs.c_str());
+    else if (k == "--cosim-stream") cosim_stream_path = vs;
+    else if (k == "--cosim-out") cosim_out_path = vs;
     else if (k == "--bench") bench = vs;
     else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); return 1; }
   }
 #ifdef _OPENMP
   if (threads > 0) omp_set_num_threads(threads);
 #endif
+  if (!cosim_stream_path.empty()) {
+    return hsim_cosim::run_cosim_file(cosim_stream_path, cosim_out_path);
+  }
   if (!io_stream_path.empty()) {
     if (io_fidelity != "flow" && io_fidelity != "packet") {
       std::fprintf(stderr, "unknown --io-fidelity '%s' (expected flow|packet)\n", io_fidelity.c_str());

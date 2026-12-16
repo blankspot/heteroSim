@@ -130,3 +130,36 @@ print(r["metadata"]["coherence"], r["metadata"]["engine"])
 - `MemRequest(kind="atomic", atomic_op="add")` 会按本地/远端原子 RMW 计费，并输出 `remote_atomics/local_atomics/atomic_penalty_us`。
 - `dcqcn=True/False` 控制 packet 档 DCQCN，默认取 `calibration_io.json` 的 `defaults.dcqcn.enabled`。
 - `calibration_io.json` 支持按架构覆盖 `sdf_lanes/sdf_wire_eff/sdf_bandwidth_gbps/pcie_wire_eff/nic_wire_eff/nic_hop_lat_us/switch_lat_us/...`；未知键或非正数会报错。
+
+## 6. 联合 co-sim、一致性深化与标定导入（第三轮）
+
+```python
+from contracts import build_system_topology, FabricMessageStream, FabricMessage, ComputeTrace, ComputeOp
+from modules.microarch.python import simulate_cosim
+
+topo = build_system_topology("mi355x", gpus=2)
+fs = FabricMessageStream(messages=[FabricMessage(msg_id="m0", src_gpu=0, dst_gpu=1,
+                                                  size_bytes=4*1024*1024, protocol="xgmi")])
+tasks = [
+    {"task_id": "t0", "gpu": 0, "duration_us": 100.0},
+    {"task_id": "t1", "gpu": 0, "duration_us": 100.0, "depends_on": ["t0"]},
+]
+r = simulate_cosim(topo, compute_tasks=tasks, fabric_stream=fs,
+                   flow_launch="after_compute", backend="auto")
+print(r["total_us"], r["compute_busy_us"], r["comm_active_us"], r["overlap_us"], r["speedup"])
+
+# 用真实内核周期换算任务时长
+tr = ComputeTrace(ops=[ComputeOp(op_id="g0", m=4096, n=4096, k=7168, precision="fp8")])
+r2 = simulate_cosim(topo, compute_trace=tr, cycles_by_gpu={0: 18030, 1: 18030}, fabric_stream=fs,
+                    flow_launch="concurrent")
+```
+
+```bash
+# 直接运行 co-sim trace
+./modules/microarch/heterosim_cpu --cosim-stream cosim.json --cosim-out cosim_out.json
+```
+
+- `flow_launch`: `after_compute`（附到源 GPU 最后一个任务结束后）、`concurrent`（附到首个任务开始，真实重叠）、`manual`（用 `flow_deps` 与任务 `depends_on`/`flows_*` 手控）；`sync_after_comm=True` 让后续任务等待前序任务产生的通信。
+- 一致性：`MemRequest.coherence` 支持 `directory|snoop|mesi|moesi`；新增 `memory_order`（relaxed/acquire/release/acq_rel/seq_cst）与 `fence`；`metadata.atomic_ops/cas_attempts/cas_contended_fail` 可控制原子传输规模/CAS 重试。
+- 标定导入：`python3 tools/calibrate_io.py --template --template-arch mi355x > meas.json`，填写实测值后 `python3 tools/calibrate_io.py --measurements meas.json --out measured_cal.json`，再用 `--io-cal-file measured_cal.json`；详见 `docs/IO_CALIBRATION_RUNBOOK.md`。
+- 链路故障：`from contracts import set_link_failures`，标记后 `L2IoEngine`/`simulate_memio` 自动绕行健康 rail。

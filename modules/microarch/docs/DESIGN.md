@@ -89,3 +89,11 @@ modules/microarch/
 - `src/hsim_io_engine.h`：C++ 加速的 die-aware flow/packet IO 引擎，输入由 `SystemTopology + MemRequestStream/FabricMessageStream` 经 Python 桥解析路由后的 JSON trace（`flows[].edges[]`、MTU/credit/带宽/延迟、`extra_us`），输出 `makespan_us / flow_latencies / flow_ends / links / dcqcn`。事件语义与 `modules/microarch/python/memio.py` 对齐（含 CREDIT 窗口、ECN/PFC、DCQCN 的 FLOW_SEND/CNP/ACK 事件）。入口：`heterosim_cpu --io-stream <trace.json> --io-fidelity flow|packet --io-out <out.json>`。
 - `config/calibration_io.json`：独立 IO/网络标定文件，覆盖 SDF lane/带宽、xGMI、PCIe/NIC 有效效率、NIC/switch 延迟、一致性协议延迟与 DCQCN 参数，并为每项记录 `provenance`；由 `contracts/topology.py` 加载并写入 `SystemTopology.metadata.io_calibration`（SHA-256 可审计）。
 - 边界：C++ 周期级 kernel 引擎（`hsim_model.h` / `hsim_backend.h`）仍按指令/grid 运行；IO trace 引擎用于系统级大规模 packet trace，二者尚未在同一周期时间轴联合调度。
+
+## 8. 第三轮深化子模块（2026-12-16）
+
+- `src/hsim_cosim.h`：联合 compute/comm co-sim 引擎，输入 `compute_tasks`（支持 `duration_us` 或 `cycles`/`freq_ghz`）与 `flows`（`attached`/`depends_on`/任务 `flows_start`/`flows_end`），在单一事件时间轴执行任务与 flow-level 链路时序，输出 overlap/exposed/serial/speedup 与任务/flow 时间线。CLI：`heterosim_cpu --cosim-stream <json> --cosim-out <json>`。
+- `python/cosim.py`：`tasks_from_compute_trace()`（支持 `cycles_by_gpu`）、`build_cosim_trace()`（`flow_launch=after_compute|concurrent|manual`、`sync_after_comm`、`flow_deps`）、`simulate_cosim(..., backend=python|cpp|auto)`、`format_cosim_markdown()`。
+- `python/memio.py`：MESI/MOESI 状态机、目录分片/溢出、Probe Filter、原子内存序/竞争/回滚、大块流水折算；概率 ECN/动态 α/CNP 抑制/PFC pause 帧与 watchdog；SHARP `switch_reduce` 虚拟归约单元；自适应 rail 负载选择与故障回退。
+- `config/calibration_io.json`：新增 coherence/dcqcn/sharp 细项；`tools/calibrate_io.py` 可把硬件微基准写入 provenance=`microbenchmark`。
+- 边界：co-sim 使用 cycle 级任务时长 + flow 级链路模型；packet 事件尚未反压到指令级 scoreboard。

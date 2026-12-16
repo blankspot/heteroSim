@@ -162,3 +162,51 @@ flowchart TD
 3. **集合算法与 SHARP 粒度**：`ring/tree/rhd` 已逐步 phase 化，但仍是静态算法选择（无运行时拓扑感知 auto-tuning）；SHARP 以 GPU↔leaf/spine 显式消息 + switch 归约延迟计费模拟，未建模交换机内归约单元吞吐/缓冲/多租户竞争；多 rail 条带为静态均分，未模拟自适应 rail 选路与故障降级。
 4. **DCQCN 简化**：实现了 ECN→CNP→乘性降速/降窗 + 每 RTT 加性恢复与 packet pacing，但 `alpha` 固定、未实现 CNP 定时器/gamma 参数、ECN 标记概率（当前按排队延迟阈值确定性标记）及 NIC/交换机 PFC watchdog；`pfc_pause_us` 仍为排队延迟的统计量而非真实 pause 帧。
 5. **参数标定状态**：`calibration_io.json` 提供字段级 provenance 与覆盖机制，但当前值仍为 `uncalibrated_estimate`（SDF/PCIe/NIC/switch/一致性/DCQCN 初始值），需在目标 MI300X/MI355X + 实际 NIC/交换机上用 STREAM、perftest、pointer-chase/atomic 微基准替换为 `microbenchmark` 并回归 Axis 2/7。
+
+## 9. 第三轮深化（2026-12-16）
+
+本轮针对第 8 节 #1–#5 的剩余限制继续深化：
+
+### 9.1 联合计算/通信 co-simulation（#1）
+
+- 新增 `modules/microarch/python/cosim.py` 与 C++ `src/hsim_cosim.h`（`heterosim_cpu --cosim-stream <json> --cosim-out <json>`）。
+- 输入：`compute_tasks`（支持 `duration_us` 或内核周期换算 `cycles / freq_ghz / 1000`；`tasks_from_compute_trace()` 可由 `ComputeTrace` 或 `cycles_by_gpu` 内核周期输出生成）与 `flows`（支持任务 `flows_start` / `flows_end` 释放、任务/flow `depends_on` 依赖门控、`sync_after_comm` 同步语义）。
+- 同一离散事件时间轴上调度任务与 flow-level 链路资源，输出 `total_us / compute_busy_us / compute_active_us / comm_active_us / overlap_us / comm_exposed_us / compute_only_us / serial_us / speedup` 及 task/flow 时间线。
+- 相比 `max(compute_us, io_makespan)` 窗口模型，可表达“某任务结束后异步发起通信、后续任务与其重叠/等待”的细粒度关系；C++ 与 Python 后端结果一致。
+- 边界：仍为 cycle 级任务时长 + flow 级链路时序的联合调度，尚未把每个 packet 事件反压到指令级 scoreboard（属于后续 cycle-exact packet/kernel 联合仿真）。
+
+### 9.2 一致性协议深化（#2）
+
+- `coherence` 新增 `mesi` / `moesi` 显式行级状态机（I/E/S/M/O）：记录 `state_transitions`、`writebacks`、`downgrades`、`owned_supply`；MOESI 下 M→O 保留脏 owner 并由 owner 供数。
+- 目录分片：`dir_shards`、`dir_shard_conflicts`、`dir_shard_queue_us`、`dir_shard_conflict_penalty_us`；目录容量 `dir_capacity_lines` 溢出后转入 snoop 广播回退（`directory_overflows` / `overflow_fallbacks`）。
+- 多级 Probe Filter：`probe_filter_levels`、`probe_filter_hits/misses/lat_us`。
+- 原子语义：`MemRequest.memory_order`（`relaxed|acquire|release|acq_rel|seq_cst`）与 `fence`；按 `(home_gpu, line)` 做 RMW 串行化（`atomic_contention` / `atomic_serialization_us`），支持 CAS 重试回滚（`cas_attempts`/`cas_contended_fail` → `atomic_rollbacks`）。
+- 大块请求：超过 `max_tracked_lines` 的剩余行按 `coherence_pipeline_width` 并行折算（`overflow_scaled_lines`），不再线性假设全串行。
+- 标定：`calibration_io.json` 的 `defaults.coherence` 新增分片/容量/Probe Filter/原子竞争与回滚/内存序/流水宽度默认值（仍为 `uncalibrated_estimate`）。
+
+### 9.3 集合算法 auto-tuning、SHARP 归约单元与自适应 rail（#3）
+
+- `L2IoEngine.evaluate(..., algo="autotune")` 或 `autotune=True`（CLI `--autotune`）：运行时评估候选算法（多节点 AllReduce: hierarchical / sharp / rhd / ring；单节点: twoshot / ring / rhd / tree / oneshot；AllToAll、AllGather/ReduceScatter、Broadcast 同理）并选择 flow 档最优，输出 `metadata.autotune.{selected,best_us,candidates}`。
+- SHARP 改为显式 `switch_reduce` 虚拟链路：按交换机 die + 归约单元编号建模，带 `reduce_gbps`（每单元）、`units_per_switch`、`buffer_bytes`（credit 窗口）、`latency_us`、`mtu_bytes`；报告 `metadata.sharp.{reduce_links,total_reduce_bytes,reduce_credit_stalls,reduce_queue_delay_sum_us,max_utilization_pct}`，可观察多 slot/多租户争用与小 buffer 背压。
+- 自适应 rail 与故障降级：`set_link_failures(topology, link_ids)` 标记链路故障；`_RouteCache` 跳过 failed 链路，按 `rail_load` 选择最轻负载健康 rail，显式 stripe rail 失效时自动回退其余健康 rail；同节点 `auto` 协议在 xGMI 失效时回退 RDMA 路径。
+- 默认计费结果（MI355X）：64 卡 16MB AllReduce hierarchical `305.5 us`、SHARP（8 单元）`239.7 us`、autotune 自动选 SHARP；单归约单元+256KB buffer 时 SHARP 退化到 `1631.3 us` 且 `reduce_credit_stalls=128`；4 rail 64 卡 AllToAll `30.9 us`，故障 2 条 rail 后 `50.4 us`。
+
+### 9.4 DCQCN / PFC 细节（#4）
+
+- 概率 ECN：`ecn_mode="probabilistic"`（默认）按 `(delay - ecn_min)/(ecn_max - ecn_min) * ecn_max_prob` 计算标记概率，使用 C++/Python 一致的整数哈希确定性采样；可切回 `threshold`。
+- 动态 α：`alpha_init` / `alpha_g` / `alpha_decay_interval_us`，CNP 到达时更新 `α ← (1-g)α+g`，超时按 `(1-g)^n` 衰减；降速倍率改为 `1 - α/2`。
+- CNP 抑制/定时器：每 flow `cnp_suppress_us` 内不重复发 CNP，统计 `cnp_suppressed`；`cnp_interval_us` 控制降速最小间隔。
+- PFC 帧与 watchdog：排队超 `pfc_delay_us` 时按 `pfc_quantum_us` 向源端发真实 pause 帧并暂停其 `FLOW_SEND`；持续暂停超 `pfc_watchdog_us` 记 `pfc_watchdog_hits` 并截断暂停；`pfc_pause_us` 改为实际 pause 时间，新增 `pfc_pause_frames`。
+- 指标：`metadata.dcqcn` 增加 `ecn_mode/alpha_init/alpha_g/cnp_suppress_us/cnp_suppressed/pfc_pause_frames/pfc_watchdog_hits`；链路指标增加 `cnp_suppressed/pfc_pause_frames/pfc_watchdog_hits`。C++/Python 对拍完全一致。
+
+### 9.5 标定导入与 Axis 2/7 回归工具（#5）
+
+- 新增 `tools/calibrate_io.py`：`--template` 生成测量模板；`apply_measurements()` 校验测量键/正值并写入 `arch.<arch>` 或 `defaults.{coherence,dcqcn,sharp}`，把对应 `provenance[*].status` 更新为 `microbenchmark` 并记录 host/时间/命令，追加 `calibration_runs`。
+- 新增 `docs/IO_CALIBRATION_RUNBOOK.md`：给出 MI300X/MI355X STREAM、PCIe copy、perftest/ib_write_bw/lat、一致性/原子、SHARP 归约的测量步骤与字段映射。
+- `--regress-axis2-axis7`：以 L1/L2 IO 引擎运行 Axis 2 代理（MI300X 8 卡 TP AllReduce vs DP/EP AllToAll）与 Axis 7 代理（MI355X 72 卡 PD KV 32MB RDMA 传输），输出校准 SHA 与指标，便于替换真实微基准后回归。
+- 说明：当前仓库默认标定值仍为 `uncalibrated_estimate`；真实硬件测量需在目标平台运行上述基准后由工具导入，不能用合成值冒充 microbenchmark。
+
+### 9.6 第三轮验证
+
+- WSL Ubuntu-24.04：`check_golden` 7/7、`test_microarch`、`test_kernel_isa`（新增 `io_followup_round2`，含 C++/Python co-sim、MESI/MOESI/原子、autotune/SHARP/故障、DCQCN/PFC、标定导入对拍）、framework/serving/orchestrator 全部通过。
+- 新增 C++ CLI：`heterosim_cpu --cosim-stream <trace.json> --cosim-out <out.json>`（与 `--io-stream` 共用 `hsim_io_engine.h` 数据结构）。

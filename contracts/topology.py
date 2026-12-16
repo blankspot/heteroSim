@@ -313,6 +313,29 @@ def get_arch_spec(arch: str, io_cal_path: Optional[str] = None, no_io_cal: bool 
     return spec
 
 
+def set_link_failures(topology: SystemTopology, link_ids, clear: bool = False) -> SystemTopology:
+    """Mark fabric links as failed/down (or restore them) for failure-degradation studies.
+
+    `_RouteCache` skips failed links and performs adaptive rail fallback on the remaining
+    healthy paths.  Link IDs are the `LinkSpec.id` values (e.g. `rdma-nic-gpu0-r0-leaf0`).
+    """
+    cur = set((topology.metadata or {}).get("failed_links", []) or [])
+    if clear:
+        cur.clear()
+    for lid in link_ids or []:
+        cur.add(str(lid))
+    topology.metadata = dict(topology.metadata or {})
+    topology.metadata["failed_links"] = sorted(cur)
+    for ln in topology.links:
+        if ln.id in cur:
+            ln.metadata = dict(ln.metadata or {})
+            ln.metadata["failed"] = True
+        elif clear:
+            ln.metadata = dict(ln.metadata or {})
+            ln.metadata.pop("failed", None)
+    return topology
+
+
 def build_system_topology(
     arch: str = "mi300x",
     gpus: int = 8,
@@ -504,6 +527,7 @@ def build_system_topology(
             "arch_overrides": cal_applied,
             "coherence": dict((io_cal.get("defaults", {}) or {}).get("coherence", {}) or {}),
             "dcqcn": dict((io_cal.get("defaults", {}) or {}).get("dcqcn", {}) or {}),
+            "sharp": dict((io_cal.get("defaults", {}) or {}).get("sharp", {}) or {}),
             "provenance": dict(io_cal.get("provenance", {}) or {}),
         },
         "topology": {

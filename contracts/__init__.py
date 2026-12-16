@@ -42,7 +42,7 @@ from .system import (
 )
 from .topology import (
     GPU_ARCH_SPECS, get_arch_spec, build_system_topology,
-    load_io_calibration, default_io_cal_path,
+    load_io_calibration, default_io_cal_path, set_link_failures,
 )
 
 __all__ = [
@@ -82,4 +82,5 @@ __all__ = [
     "build_system_topology",
     "load_io_calibration",
     "default_io_cal_path",
+    "set_link_failures",
 ]

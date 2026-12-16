@@ -393,9 +393,11 @@ class MemRequest(_Item):
     ready_us: float = 0.0
     # Coherence / atomic semantics (review follow-up #2).  "auto" resolves to the
     # stream/topology protocol and defaults to "none" for backward compatibility.
-    coherence: str = "auto"              # auto | none | directory | snoop
+    coherence: str = "auto"              # auto | none | directory | snoop | mesi | moesi
     line_bytes: int = 0                  # 0 => coherence calibration default (128 B)
     atomic_op: str = "add"               # add | cas | exch | min | max | fadd
+    memory_order: str = "relaxed"        # relaxed | acquire | release | acq_rel | seq_cst
+    fence: bool = False                  # explicit order/fence after the access
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def validate(self):
@@ -411,12 +413,16 @@ class MemRequest(_Item):
             raise ValueError(f"MemRequest {self.req_id}: count must be >= 1")
         if not _is_num(self.ready_us) or self.ready_us < 0:
             raise ValueError(f"MemRequest {self.req_id}: ready_us must be >= 0")
-        if self.coherence not in ("auto", "none", "directory", "snoop"):
+        if self.coherence not in ("auto", "none", "directory", "snoop", "mesi", "moesi"):
             raise ValueError(f"MemRequest {self.req_id}: coherence invalid {self.coherence!r}")
         if isinstance(self.line_bytes, bool) or not isinstance(self.line_bytes, int) or self.line_bytes < 0:
             raise ValueError(f"MemRequest {self.req_id}: line_bytes must be >= 0")
         if self.kind == "atomic" and self.atomic_op not in ("add", "fadd", "cas", "exch", "min", "max"):
             raise ValueError(f"MemRequest {self.req_id}: atomic_op invalid {self.atomic_op!r}")
+        if self.memory_order not in ("relaxed", "acquire", "release", "acq_rel", "seq_cst"):
+            raise ValueError(f"MemRequest {self.req_id}: memory_order invalid {self.memory_order!r}")
+        if not isinstance(self.fence, bool):
+            raise ValueError(f"MemRequest {self.req_id}: fence must be bool")
         return self
 
 

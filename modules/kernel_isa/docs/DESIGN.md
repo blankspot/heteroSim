@@ -94,3 +94,10 @@ Layer 2 在既有算子 Oracle 路径（`fast_oracle.py` / `cycle_oracle.py` / `
   - AllGather/ReduceScatter 新增 `ring` 逐步 phase；Broadcast 支持 `tree`。
 - `l2_io/engine.py`：支持 `backend=python|cpp|auto`、`dcqcn`、`coherence`、`max_packets`；报告 metadata 增加 `engine`、`cpp_fallback_reason`、`dcqcn`、`coherence`、`in_network_reduce_msgs`；`plan_metadata` 透传 `inter_algo/rhd_mode/in_network_reduction/n_rails/sharp_*`。
 - `CalibratedAnalyticCache.run_system_comm()` 继续作为既有标量 Oracle 的桥接入口，返回完整 `IoPerfReport`。
+
+## 8. 第三轮深化（2026-12-16）
+
+- `l2_io/engine.py`：`evaluate(..., algo="autotune"|autotune=True)` 运行时评估候选集合并选择 flow 档最快算法，metadata 输出 `autotune`；报告汇总 `sharp` 交换归约单元指标。
+- `l2_io/collectives.py`：SHARP 消息经 `FabricMessage.src_die/dst_die` 路由到 leaf/spine；`_build_flows` 按 `(switch_die, slot % units_per_switch)` 插入 `switch_reduce` 虚拟链路。
+- `io_cli.py`：新增 `--autotune`；`--algo autotune` 同义；保留 `--backend cpp|auto`、`--dcqcn`、`--io-cal-file` 等。
+- `modules/microarch/python/cosim.py` 提供联合时间轴 co-sim，可与 `L2IoEngine.plan()` 生成的 `FabricMessageStream` 组合使用。

@@ -119,3 +119,28 @@ print(r["metadata"]["engine"], r["metadata"]["plan_metadata"], r["metadata"]["dc
 - C++ 引擎要求本地可执行的 `heterosim_cpu`（Linux/WSL 下 `make heterosim_cpu`；`HSIM_IO_BIN` 可指定路径）。`backend="auto"` 在 packet 档自动选择 C++，失败回退 Python 并在 `metadata.cpp_fallback_reason` 记录。
 - 多 rail 条带条件：`protocol="rdma"`、拓扑 `rails>1`、消息 `>= max(4096, rails*1024)` 字节；其余消息按 `metadata.rail` 轮转。
 - SHARP 通过 `FabricMessage.src_die/dst_die` 路由到 `leaf-r*/spine-r*` 交换机 Die；拓扑节点 >8 时自动经过 spine（`sharp_leaf_to_spine_reduce` / `sharp_spine_broadcast`）。
+
+## 6. 第三轮深化用法（auto-tuning / co-sim / 标定）
+
+```bash
+# 运行时算法 auto-tuning（多节点会评估 hierarchical/sharp/rhd/ring）
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 \
+  --collective allreduce --bytes 16M --algo autotune
+
+# 等价写法
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 \
+  --collective allreduce --bytes 16M --autotune
+
+# SHARP 归约单元指标（meta.sharp）与 buffer 争用可通过 --io-cal-file 调整
+python3 tools/calibrate_io.py --template --template-arch mi355x > meas.json
+python3 tools/calibrate_io.py --measurements meas.json --out measured_io.json
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 \
+  --collective allreduce --bytes 16M --algo sharp --io-cal-file measured_io.json
+
+# Axis 2 / Axis 7 IO 回归代理
+python3 tools/calibrate_io.py --regress-axis2-axis7 --io-cal-file measured_io.json
+```
+
+- 自动调优目标为 flow 档 `total_us`；选定算法后会按请求的 fidelity/backend/DCQCN 重新评估并返回 `metadata.autotune.selected` 与候选耗时。
+- 链路故障降级：`set_link_failures(topology, ["rdma-nic-gpu0-r2-leaf0", ...])` 后重新创建 `L2IoEngine(topology=...)` 即可。
+- 标定导入会把相关 provenance 的 `status` 改为 `microbenchmark`；默认文件仍为 `uncalibrated_estimate`，避免把估计值误当实测值。

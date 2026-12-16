@@ -73,3 +73,13 @@ Layer 1 与 Layer 2 已在保持既有 C++ 周期级引擎与标量 `OperatorOra
 - **IO 标定**：新增 `modules/microarch/config/calibration_io.json`，带字段级 `provenance`（source/unit/status）与 SHA-256；`build_system_topology` / `L2IoEngine` / `io_cli` 支持 `io_cal_path` 与 `no_io_cal`。
 
 详细说明见 [IO_NETWORK_DESIGN.md](IO_NETWORK_DESIGN.md)。
+
+## 6. 第三轮深化（2026-12-16）
+
+- **联合 co-sim**：`modules/microarch/python/cosim.py` + `modules/microarch/src/hsim_cosim.h`（`heterosim_cpu --cosim-stream`）把周期换算的 compute task 与 fabric flow 放在同一事件时间轴，支持任务起止释放通信、任务/flow 依赖与精确 overlap/exposed/串行加速比统计。
+- **一致性协议**：`mesi`/`moesi` 显式状态机、目录分片/容量溢出回退、多级 probe filter、原子内存序/fence/行级竞争/CAS 回滚；大块请求按 `coherence_pipeline_width` 折算。
+- **集合与网络**：`algo="autotune"`/`--autotune` 运行时选优；SHARP 虚拟 `switch_reduce` 归约单元（吞吐/缓冲/多 slot 争用）；`set_link_failures()` + 自适应 rail 负载选择与故障回退。
+- **DCQCN/PFC**：概率 ECN、动态 α、CNP 抑制、PFC pause 帧与 watchdog。
+- **标定工作流**：`tools/calibrate_io.py` + `docs/IO_CALIBRATION_RUNBOOK.md`，把硬件微基准导入 `calibration_io.json` 并更新 provenance 为 `microbenchmark`。
+
+详细设计/数据见 [IO_NETWORK_DESIGN.md](IO_NETWORK_DESIGN.md) 与 [IO_CALIBRATION_RUNBOOK.md](IO_CALIBRATION_RUNBOOK.md)。

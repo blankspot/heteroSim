@@ -36,6 +36,7 @@ def _empty_report(topology: SystemTopology, fidelity: str, compute_us: float, ov
             **meta, "io_makespan_us": 0.0, "num_flows": 0, "overlap": bool(overlap),
             "phase_completion_us": {}, "flow_summary": [], "topology": topology.name,
             "engine": "python", "cpp_fallback_reason": "",
+            "sharp": {"enabled": False, "reduce_links": 0},
         },
     )
     rep.validate()
@@ -64,7 +65,10 @@ def _merge_link_metrics(acc: Dict[str, Dict[str, Any]], rows: List[Dict[str, Any
         cur["credit_stall_us"] = round(float(cur.get("credit_stall_us", 0.0)) + float(r.get("credit_stall_us", 0.0)), 6)
         cur["ecn_marks"] = int(cur.get("ecn_marks", 0)) + int(r.get("ecn_marks", 0))
         cur["cnp_sent"] = int(cur.get("cnp_sent", 0)) + int(r.get("cnp_sent", 0))
+        cur["cnp_suppressed"] = int(cur.get("cnp_suppressed", 0)) + int(r.get("cnp_suppressed", 0))
         cur["pfc_pause_us"] = round(float(cur.get("pfc_pause_us", 0.0)) + float(r.get("pfc_pause_us", 0.0)), 6)
+        cur["pfc_pause_frames"] = int(cur.get("pfc_pause_frames", 0)) + int(r.get("pfc_pause_frames", 0))
+        cur["pfc_watchdog_hits"] = int(cur.get("pfc_watchdog_hits", 0)) + int(r.get("pfc_watchdog_hits", 0))
         cur["max_queue_bytes"] = int(max(int(cur.get("max_queue_bytes", 0)), int(r.get("max_queue_bytes", 0))))
 
 
@@ -108,6 +112,29 @@ class L2IoEngine:
     def plan(self, collective: str, msg_bytes: int, **kwargs):
         return plan_collective(self.topology, collective, msg_bytes, **kwargs)
 
+    def _autotune_candidates(self, collective: str, msg_bytes: int,
+                             participants: Optional[List[int]], passed_algo: str) -> List[str]:
+        coll = str(collective or "").lower()
+        parts = list(participants) if participants is not None else list(range(int(self.topology.gpus)))
+        gpn = max(1, int(self.topology.gpus_per_node or 8))
+        multi = len({int(p) // gpn for p in parts}) > 1
+        if coll == "allreduce":
+            cands = ["hierarchical", "sharp", "rhd", "ring"] if multi else ["twoshot", "ring", "rhd", "tree", "oneshot"]
+        elif coll == "alltoall":
+            cands = ["hierarchical", "direct"] if multi else ["direct"]
+        elif coll in ("allgather", "reducescatter"):
+            cands = ["pairwise", "ring"]
+        elif coll == "broadcast":
+            cands = ["flat", "tree"]
+        elif coll == "pd_kv_transfer":
+            cands = ["pairwise"]
+        else:
+            cands = ["oneshot" if coll == "allreduce" else "auto"]
+        pa = str(passed_algo or "auto").lower()
+        if pa not in ("auto", "autotune", "auto-tune") and pa not in cands:
+            cands = [pa] + cands
+        return cands
+
     def evaluate(
         self,
         collective: str,
@@ -123,8 +150,50 @@ class L2IoEngine:
         coherence: Optional[str] = None,
         backend: str = "python",
         cpp_bin: Optional[str] = None,
+        autotune: Optional[bool] = None,
         **plan_kwargs,
     ) -> Dict[str, Any]:
+        plan_kwargs = dict(plan_kwargs)
+        passed_algo = str(plan_kwargs.pop("algo", "auto") or "auto")
+        want_autotune = (autotune is True) or (autotune is None and passed_algo.lower() in ("autotune", "auto-tune"))
+        if want_autotune:
+            cands = self._autotune_candidates(collective, msg_bytes, participants, passed_algo)
+            cand_rows: List[Dict[str, Any]] = []
+            for cand in cands:
+                try:
+                    rr = self.evaluate(
+                        collective, msg_bytes, participants=participants,
+                        compute_us=0.0, overlap=False, fidelity="flow",
+                        ecn_delay_us=ecn_delay_us, pfc_delay_us=pfc_delay_us,
+                        max_packets=max_packets, dcqcn=dcqcn, coherence=coherence,
+                        backend="python", cpp_bin=None, autotune=False, algo=cand, **plan_kwargs,
+                    )
+                except Exception:
+                    continue
+                cand_rows.append({
+                    "algo": cand,
+                    "total_us": round(float(rr.get("total_us", 0.0)), 6),
+                    "phases": len(rr.get("phases_us", [])),
+                })
+            if not cand_rows:
+                raise ValueError(f"autotune found no valid candidate for collective={collective!r}")
+            best = min(cand_rows, key=lambda x: (x["total_us"], x["algo"]))
+            res = self.evaluate(
+                collective, msg_bytes, participants=participants,
+                compute_us=compute_us, overlap=overlap, fidelity=fidelity,
+                ecn_delay_us=ecn_delay_us, pfc_delay_us=pfc_delay_us,
+                max_packets=max_packets, dcqcn=dcqcn, coherence=coherence,
+                backend=backend, cpp_bin=cpp_bin, autotune=False, algo=best["algo"], **plan_kwargs,
+            )
+            res.setdefault("metadata", {})["autotune"] = {
+                "enabled": True,
+                "selected": best["algo"],
+                "best_us": best["total_us"],
+                "candidates": cand_rows,
+                "objective": "min flow-level total_us; packet/DCQCN re-evaluated on selected algorithm",
+            }
+            return res
+        plan_kwargs["algo"] = passed_algo
         fid = fidelity or self.fidelity
         comm_op, plan = self.plan(collective, msg_bytes, participants=participants, **plan_kwargs)
         if overlap is None:
@@ -173,7 +242,15 @@ class L2IoEngine:
         def _accum_meta(acc: Dict[str, Any], row: Dict[str, Any]):
             for k, v in row.items():
                 if isinstance(v, bool) or isinstance(v, (int, float)):
-                    if k in ("alpha", "min_rate_frac", "cwnd_init_bytes", "cnp_interval_us", "line_bytes"):
+                    if k in (
+                        "alpha", "alpha_init", "alpha_g", "alpha_decay_interval_us",
+                        "min_rate_frac", "cwnd_init_bytes", "cnp_interval_us", "cnp_suppress_us",
+                        "ecn_max_prob", "pfc_quantum_us", "pfc_watchdog_us", "line_bytes",
+                        "dir_shards", "dir_capacity_lines", "probe_filter_levels",
+                        "coherence_pipeline_width",
+                    ):
+                        acc.setdefault(k, v)
+                    elif k == "ecn_mode":
                         acc.setdefault(k, v)
                     elif k in ("avg_rate_drop_pct", "max_rate_drop_pct"):
                         acc[k] = round(max(float(acc.get(k, 0.0)), float(v)), 3)
@@ -241,6 +318,20 @@ class L2IoEngine:
             row["utilization_pct"] = round(min(100.0, 100.0 * float(row.get("busy_us", 0.0)) / max(1e-9, io_total)), 2)
             link_metrics.append(row)
         link_metrics.sort(key=lambda x: (-float(x.get("busy_us", 0.0)), x["link_id"]))
+        sharp_links = [lm for lm in link_metrics if lm.get("kind") == "switch_reduce"]
+        _sharp_cfg = ((self.topology.metadata or {}).get("io_calibration", {}) or {}).get("sharp", {}) or {}
+        sharp_summary = {
+            "enabled": bool(sharp_links),
+            "switch_reduce_gbps": float(_sharp_cfg.get("reduce_gbps", 800.0) or 800.0),
+            "units_per_switch": max(1, int(_sharp_cfg.get("units_per_switch", 8) or 8)),
+            "buffer_bytes": int(_sharp_cfg.get("buffer_bytes", 4 * 1024 * 1024) or (4 * 1024 * 1024)),
+            "reduce_latency_us": float(_sharp_cfg.get("latency_us", 0.7) or 0.7),
+            "reduce_links": len(sharp_links),
+            "total_reduce_bytes": int(sum(lm.get("tx_bytes", 0) for lm in sharp_links)),
+            "reduce_credit_stalls": int(sum(lm.get("credit_stalls", 0) for lm in sharp_links)),
+            "reduce_queue_delay_sum_us": round(float(sum(lm.get("avg_queue_delay_us", 0.0) * max(1, lm.get("num_flows", 0)) for lm in sharp_links)), 6),
+            "max_utilization_pct": round(max((lm.get("utilization_pct", 0.0) for lm in sharp_links), default=0.0), 2),
+        }
         die_metrics = sorted(
             die_acc.values(),
             key=lambda x: (-(x["tx_bytes"] + x["rx_bytes"] + x["hbm_bytes"] + x["l2_bytes"]), x["die_id"]),
@@ -271,6 +362,7 @@ class L2IoEngine:
                 "overlap": bool(overlap),
                 "num_packets": int(packets_total),
                 "in_network_reduce_msgs": int(in_network_msgs_total),
+                "sharp": sharp_summary,
                 "packet_mode_fallback": bool(fallback_any),
                 "phase_completion_us": phase_done,
                 "flow_summary": flow_summary,
@@ -320,6 +412,10 @@ def format_io_report_markdown(res: Dict[str, Any], title: str = "L2-io / L1-memi
         f"- **Engine**: `{meta.get('engine', 'python')}` | **Packets**: `{meta.get('num_packets', 0)}` | "
         f"**In-network reduce msgs**: `{meta.get('in_network_reduce_msgs', 0)}`",
     ]
+    at = meta.get("autotune") or {}
+    if isinstance(at, dict) and at.get("enabled"):
+        cand_txt = ", ".join(f"{c['algo']}={c['total_us']:.1f}us" for c in at.get("candidates", []))
+        lines.append(f"- **Autotune**: selected `{at.get('selected')}` (best `{at.get('best_us', 0.0):.2f} us`) from [{cand_txt}]")
     if meta.get("packet_mode_fallback"):
         lines.append("- **Packet fallback**: at least one phase exceeded `max_packets` and ran the flow-level model (see metadata.packet_mode_fallback_info per phase)")
     dc = meta.get("dcqcn") or {}

@@ -45,7 +45,9 @@ def main(argv=None) -> int:
                     choices=["allreduce", "alltoall", "allgather", "reducescatter", "sendrecv", "broadcast", "barrier", "pd_kv_transfer"])
     ap.add_argument("--bytes", dest="msg_bytes", default="16M", help="Per-GPU payload size (K/M/G suffix supported)")
     ap.add_argument("--algo", default="auto",
-                    help="auto|oneshot|twoshot|ring|tree|rhd|hierarchical|sharp|direct|pairwise")
+                    help="auto|autotune|oneshot|twoshot|ring|tree|rhd|hierarchical|sharp|direct|pairwise")
+    ap.add_argument("--autotune", action="store_true",
+                    help="Runtime topology-aware algorithm selection (evaluates candidate algorithms and picks fastest)")
     ap.add_argument("--protocol", default="auto", choices=["auto", "xgmi", "rdma", "hybrid"])
     ap.add_argument("--topk", type=int, default=8)
     ap.add_argument("--chunk-bytes", type=int, default=0)
@@ -80,6 +82,7 @@ def main(argv=None) -> int:
         algo=args.algo, protocol=args.protocol, topk=args.topk,
         chunk_bytes=args.chunk_bytes, ecn_delay_us=args.ecn_delay_us, pfc_delay_us=args.pfc_delay_us,
         dcqcn=args.dcqcn, backend=args.backend, cpp_bin=(args.cpp_bin or None),
+        autotune=(True if args.autotune else None),
     )
     md = format_io_report_markdown(res, title=f"L2-io / L1-memio — {args.collective} on {topo.name}")
     if args.out_dir:

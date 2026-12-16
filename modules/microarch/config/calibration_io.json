@@ -39,25 +39,43 @@
       "unit": "us",
       "source": "anchored to modules/microarch/config/calibration.json coh_probe_lat_cal/dir_inval_pen and CDNA3/4 IF latency assumptions",
       "status": "uncalibrated_estimate",
-      "notes": "Probe latency scales with MI300X/MI355X clock; validate with pointer-chase/atomic microbenchmarks."
+      "notes": "Probe/directory/atomic estimates; validate with pointer-chase, atomic, and multi-GPU coherence microbenchmarks."
     },
     "dcqcn": {
       "unit": "mixed",
       "source": "DCQCN paper (Zhu et al., SIGCOMM 2015) alpha=0.5 multiplicative decrease + additive increase parameters",
       "status": "uncalibrated_estimate",
-      "notes": "Alpha/min-rate/cwnd are protocol defaults; tune against ECN-marked incast microbenchmarks."
+      "notes": "DCQCN alpha/gamma/CNP/PFC defaults from protocol specification and initial estimates; tune via ECN-marked incast microbenchmarks."
+    },
+    "sharp": {
+      "unit": "GB/s, bytes, us",
+      "source": "in-network reduction unit throughput/buffer/latency initial architecture estimate",
+      "status": "uncalibrated_estimate",
+      "notes": "Measure SHARP/switch reduction throughput and buffer via in-network reduction microbenchmark on target fabric."
     }
   },
   "defaults": {
     "coherence": {
       "line_bytes": 128,
-      "dir_lookup_lat_us": 0.030,
+      "dir_lookup_lat_us": 0.03,
       "snoop_lat_us": 0.45,
-      "inval_lat_us": 0.100,
-      "dirty_recall_lat_us": 0.550,
-      "atomic_local_lat_us": 0.120,
-      "atomic_remote_lat_us": 0.650,
-      "max_tracked_lines": 4096
+      "inval_lat_us": 0.1,
+      "dirty_recall_lat_us": 0.55,
+      "atomic_local_lat_us": 0.12,
+      "atomic_remote_lat_us": 0.65,
+      "max_tracked_lines": 4096,
+      "dir_shards": 16,
+      "dir_capacity_lines": 8192,
+      "dir_shard_conflict_penalty_us": 0.02,
+      "probe_filter_levels": 2,
+      "probe_filter_hit_lat_us": 0.012,
+      "probe_filter_miss_lat_us": 0.048,
+      "atomic_contention_lat_us": 0.06,
+      "atomic_rollback_lat_us": 0.09,
+      "fence_lat_us": 0.08,
+      "seq_cst_lat_us": 0.15,
+      "coherence_pipeline_width": 16,
+      "default_protocol": "none"
     },
     "dcqcn": {
       "enabled": 1,
@@ -66,7 +84,25 @@
       "cwnd_init_bytes": 262144,
       "min_cwnd_bytes": 16384,
       "ai_rate_frac": 0.02,
-      "cnp_interval_us": 1.0
+      "cnp_interval_us": 1.0,
+      "alpha_init": 0.2,
+      "alpha_g": 0.125,
+      "alpha_decay_interval_us": 4.0,
+      "cnp_suppress_us": 0.25,
+      "ecn_mode": "probabilistic",
+      "ecn_min_us": 0.0,
+      "ecn_max_us": 0.0,
+      "ecn_max_prob": 0.5,
+      "pfc_enable": 1,
+      "pfc_quantum_us": 0.5,
+      "pfc_watchdog_us": 2.0
+    },
+    "sharp": {
+      "reduce_gbps": 800.0,
+      "units_per_switch": 8,
+      "buffer_bytes": 4194304,
+      "latency_us": 0.7,
+      "mtu_bytes": 65536
     }
   },
   "arch": {
@@ -130,7 +166,7 @@
     "mi355x": {
       "sdf_lanes": 8,
       "sdf_wire_eff": 1.0,
-      "iod_hop_lat_us": 0.020,
+      "iod_hop_lat_us": 0.02,
       "xgmi_raw_gbs": 76.8,
       "xgmi_wire_eff": 0.7529411764705882,
       "xgmi_prop_us": 0.45,

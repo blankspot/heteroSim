@@ -3,6 +3,7 @@ from .runner import MicroarchRunner, find_binary, find_default_cal_file
 from .analyzer import analyze_microarch_metrics, compare_microarch_modes
 from .compute import ComputeEngine, run_compute_trace
 from .memio import simulate_memio
+from .cosim import simulate_cosim, build_cosim_trace, tasks_from_compute_trace, format_cosim_markdown
 
 __all__ = [
     "MicroarchRunner",
@@ -13,4 +14,8 @@ __all__ = [
     "ComputeEngine",
     "run_compute_trace",
     "simulate_memio",
+    "simulate_cosim",
+    "build_cosim_trace",
+    "tasks_from_compute_trace",
+    "format_cosim_markdown",
 ]
