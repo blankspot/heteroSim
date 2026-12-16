@@ -34,6 +34,8 @@ from modules.kernel_isa.src.gpu_registry import default_manifest_path
 from modules.serving.src.moe_routing import expected_normal_max
 from modules.serving.src.step_oracle import HeteroSimStepOracle
 
+_KV_IO_ENGINE_CACHE: Dict[tuple, Any] = {}
+
 
 def compute_kv_transfer_bytes(model: Dict[str, Any], seq_len: int) -> int:
     """
@@ -230,6 +232,61 @@ class DisaggregatedPDServingModel:
             "cluster_kv_bw_gbs": round(cluster_kv_bw_gbs, 2),
         }
 
+    def evaluate_kv_transfer_network(self, isl: int, num_reqs: int = 1, fidelity: str = "flow") -> Dict[str, Any]:
+        """Detailed die-aware network simulation for the PD KV-cache RDMA transfer path.
+
+        Uses the shared L2-io / L1-memio engine (leaf/spine RDMA topology, PCIe/NIC links,
+        link utilization, queueing, credit/ECN metrics).  Returns a compact summary suitable
+        for serving reports; the authoritative legacy scalar model above is unchanged.
+        """
+        try:
+            from contracts import build_system_topology
+            from modules.kernel_isa.src.l2_io.engine import L2IoEngine
+        except Exception as exc:  # pragma: no cover - defensive for standalone use
+            return {"error": f"{type(exc).__name__}: {exc}"}
+        arch = str(self.base_gpu.get("name_key") or "").lower()
+        if arch not in ("mi300x", "mi325x", "mi350x", "mi355x"):
+            arch = "mi355x" if str(self.base_gpu.get("gfx_arch", "")) == "gfx950" else "mi300x"
+        gpn = max(1, min(8, int(self.profile.get("gpus_per_node", 8) or 8)))
+        total_gpus = max(2, int(self.total_gpus))
+        nodes = int(math.ceil(total_gpus / float(gpn)))
+        src_gpu = 0
+        dst_gpu = min(total_gpus - 1, int(self.total_p_gpus))
+        kv_bytes = compute_kv_transfer_bytes(self.model, isl) * max(1, int(num_reqs))
+        cache_key = (arch, total_gpus, gpn, nodes, fidelity)
+        eng = _KV_IO_ENGINE_CACHE.get(cache_key)
+        if eng is None:
+            topo = build_system_topology(arch=arch, gpus=total_gpus, nodes=nodes, gpus_per_node=gpn)
+            eng = L2IoEngine(topology=topo, fidelity=fidelity)
+            _KV_IO_ENGINE_CACHE[cache_key] = eng
+        res = eng.evaluate(
+            "pd_kv_transfer", int(kv_bytes), participants=[src_gpu, dst_gpu],
+            protocol="rdma", metadata={"pairs": [[src_gpu, dst_gpu]]},
+        )
+        top_links = [
+            {
+                "link_id": lm["link_id"], "kind": lm["kind"],
+                "utilization_pct": lm["utilization_pct"],
+                "avg_queue_delay_us": lm["avg_queue_delay_us"],
+                "credit_stalls": lm["credit_stalls"], "ecn_marks": lm["ecn_marks"],
+            }
+            for lm in res.get("link_metrics", [])[:5]
+        ]
+        return {
+            "source": "l2_io/l1_memio",
+            "fidelity": fidelity,
+            "topology": eng.topology.name,
+            "topology_summary": eng.topology.summary(),
+            "src_gpu": src_gpu, "dst_gpu": dst_gpu,
+            "kv_bytes": int(kv_bytes),
+            "total_us": res["total_us"],
+            "exposed_io_us": res["exposed_io_us"],
+            "latency_p99_us": res["latency_p99_us"],
+            "bottlenecks": res.get("bottlenecks", [])[:3],
+            "top_links": top_links,
+            "num_messages": res.get("metadata", {}).get("num_flows", 0),
+        }
+
     def run(
         self,
         decode_concurrency_per_inst: int = 64,
@@ -237,6 +294,7 @@ class DisaggregatedPDServingModel:
         osl: int = 1024,
         prefix_hit_rate: float = 0.0,
         prefill_batch_tokens: Optional[int] = None,
+        include_network_detail: bool = True,
     ) -> Dict[str, Any]:
         """
         Evaluate steady-state disaggregated serving at `decode_concurrency_per_inst` active decode
@@ -270,6 +328,7 @@ class DisaggregatedPDServingModel:
         # --- Stage 2: Inter-Node RDMA KV-Cache Transfer ---
         kv_info = self._eval_kv_rdma_transfer(isl)
         lambda_kv_fabric = kv_info["max_kv_req_s"]
+        kv_network = self.evaluate_kv_transfer_network(isl) if include_network_detail else {}
 
         # --- Stage 3: Dedicated Decode Pool (Pure Full-HIP-Graph, Zero Prefill Stalls) ---
         d_dp = max(1, int(self.d_topo["dp_size"]))
@@ -325,6 +384,7 @@ class DisaggregatedPDServingModel:
         return {
             "mode": "pd_disaggregated",
             "kv_transfer_mode": self.kv_transfer_mode,
+            "kv_network": kv_network,
             "num_prefill_instances": self.num_p_inst,
             "num_decode_instances": self.num_d_inst,
             "total_prefill_gpus": self.total_p_gpus,
@@ -387,7 +447,8 @@ def recommend_pd_split(
             mtp_k=mtp_k,
             mtp_alpha=mtp_alpha,
         )
-        r = sim.run(decode_concurrency_per_inst=decode_concurrency_per_inst, isl=isl, osl=osl)
+        r = sim.run(decode_concurrency_per_inst=decode_concurrency_per_inst, isl=isl, osl=osl,
+                    include_network_detail=False)
         candidates.append(r)
         if best is None or r["tot_tok_s_gpu"] > best["tot_tok_s_gpu"]:
             best = r

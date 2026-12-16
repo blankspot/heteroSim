@@ -1276,4 +1276,84 @@ class CalibratedAnalyticCache:
         # with one intra-node forwarding dependency fence (smooth overlap + 0.25 residual serialization)
         t_pipe = max(t_rdma, t_xgmi) + 0.25 * min(t_rdma, t_xgmi)
         return round(launch_us + t_pipe, 3)
+    # ------------------------------------------------------------------
+    # L2-io / L1-memio die-aware system fabric integration (P2/P3)
+    # ------------------------------------------------------------------
+    def _arch_key(self, multi_arch: str) -> str:
+        s = str(multi_arch or "").lower()
+        if "355" in s or "950" in s:
+            return "mi355x"
+        if "350" in s:
+            return "mi350x"
+        if "325" in s:
+            return "mi325x"
+        return "mi300x"
 
+    def system_topology(self, multi_arch: str, num_gpus: int = 8, gpus_per_node: int = 8,
+                        nodes: Optional[int] = None, nics_per_gpu: Optional[int] = None):
+        """Return (and cache) the die-aware `SystemTopology` for this GPU arch/cluster size."""
+        from contracts import build_system_topology
+        gpn = max(1, min(8, int(gpus_per_node or 8)))
+        n_gpu = max(1, int(num_gpus))
+        if nodes is None:
+            nodes = int(math.ceil(n_gpu / float(gpn)))
+        key = (self._arch_key(multi_arch), n_gpu, int(nodes), gpn, nics_per_gpu)
+        cache = getattr(self, "_sys_topo_cache", None)
+        if cache is None:
+            cache = {}
+            self._sys_topo_cache = cache
+        if key not in cache:
+            cache[key] = build_system_topology(
+                arch=key[0], gpus=n_gpu, nodes=int(nodes), gpus_per_node=gpn, nics_per_gpu=nics_per_gpu,
+            )
+        return cache[key]
+
+    def run_system_comm(
+        self,
+        multi_arch: str,
+        msg_bytes: int,
+        mode: str = "allreduce",
+        num_gpus: int = 8,
+        gpus_per_node: int = 8,
+        *,
+        participants: Optional[list] = None,
+        algo: str = "auto",
+        protocol: str = "auto",
+        topk: int = 8,
+        fidelity: str = "flow",
+        compute_us: float = 0.0,
+        overlap: bool = True,
+        topology=None,
+        metadata: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Evaluate a collective on the die-aware L1-memio / L2-io network model.
+
+        Returns the full `IoPerfReport` dict (phase timings, link utilization / queueing /
+        credit stalls / ECN marks, per-Die traffic, bottlenecks).  This coexists with the
+        legacy `run_xgmi_comm()` scalar oracle; callers can migrate incrementally.
+        """
+        from modules.kernel_isa.src.l2_io.engine import L2IoEngine
+        gpn = max(1, min(8, int(gpus_per_node or 8)))
+        n_gpu = max(2, int(num_gpus))
+        topo = topology or self.system_topology(multi_arch, num_gpus=n_gpu, gpus_per_node=gpn)
+        key = (topo.name, fidelity)
+        cache = getattr(self, "_io_engine_cache", None)
+        if cache is None:
+            cache = {}
+            self._io_engine_cache = cache
+        if key not in cache:
+            cache[key] = L2IoEngine(topology=topo, fidelity=fidelity)
+        eng = cache[key]
+        coll_mode = {"p2p": "sendrecv", "xgpu_barrier": "barrier"}.get(str(mode).lower(), str(mode).lower())
+        if participants is None:
+            if coll_mode == "sendrecv":
+                participants = [0, n_gpu - 1]
+            else:
+                participants = list(range(n_gpu))
+        self.sim_calls += 1
+        return eng.evaluate(
+            coll_mode, int(msg_bytes), participants=participants, algo=algo, protocol=protocol,
+            topk=int(topk), compute_us=float(compute_us or 0.0), overlap=bool(overlap),
+            metadata=dict(metadata or {}), **kwargs,
+        )

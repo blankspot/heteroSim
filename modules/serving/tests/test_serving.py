@@ -347,6 +347,9 @@ def test_pd_disaggregation_multinode():
     r_pipe = pd_pipe.run(decode_concurrency_per_inst=96, isl=8192, osl=1024)
     r_bulk = pd_bulk.run(decode_concurrency_per_inst=96, isl=8192, osl=1024)
     assert r_pipe["total_gpus"] == 72 and r_pipe["tot_tok_s_gpu"] > 1500.0
+    net = r_pipe.get("kv_network", {})
+    assert net.get("source") == "l2_io/l1_memio" and net.get("total_us", 0.0) > 0.0
+    assert net.get("top_links") and "mi355x-72g" in net.get("topology", "")
     assert r_pipe["kv_exposed_ms"] < r_bulk["kv_exposed_ms"] * 0.15
 
     # 3. Automatic P:D ratio optimizer allocates more Prefill nodes for 8K/1K than for long-CoT 2K/4K

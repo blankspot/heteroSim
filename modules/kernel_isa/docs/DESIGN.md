@@ -71,3 +71,15 @@ modules/kernel_isa/
 2. **Wave 量化与单调性**：`cycle_oracle.py` 的两点差分与 `fast_oracle.py` 的 partial-wave 曲线必须保证随 `ctas` 与 `loop_iters` 单调非减。
 3. **资产路径自包含**：不得硬编码仓库根目录下的旧 `tools/` 路径，统一经 `gpu_registry.resolve_co_path()` 与 `default_manifest_path()` 解析。
 4. **缓存键完整性**：`KernelSimCache` 缓存键必须包含 `fidelity`（microarch 模式）与 `no_cal`，避免不同微架构模式串缓存。
+
+---
+
+## 6. L2-compute / L2-io 子模块（P0–P3）
+
+Layer 2 在既有算子 Oracle 路径（`fast_oracle.py` / `cycle_oracle.py` / `isa_extractor.py` / `operator_engine.py`，即 **L2-compute**）之外新增 **L2-io** 包（`src/l2_io/`）：
+
+- `collectives.py`：`plan_collective()` 将集合通信语义转为 phase 化 `FabricMessage`：AllReduce（oneshot/twoshot/ring/hierarchical）、AllToAll（direct/hierarchical + topk 去重 gamma）、AllGather/ReduceScatter、SendRecv/Broadcast/Barrier、PD KV 分块传输。
+- `engine.py`：`L2IoEngine.evaluate()` 逐 phase 调用 L1-memio（`modules.microarch.python.memio`），输出 `IoPerfReport`（phase 耗时、链路利用率/排队/credit/ECN/PFC、Die 流量、瓶颈、compute/comm 重叠）。
+- 兼容接入：`CalibratedAnalyticCache.run_system_comm()` 保留原有 `run_xgmi_comm()` 标量接口不变；独立 CLI 为 `python3 -m modules.kernel_isa.io_cli`。
+
+拓扑/物理参数与契约见 `contracts/system.py`、`contracts/topology.py` 与 `docs/IO_NETWORK_DESIGN.md`。

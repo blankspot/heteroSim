@@ -69,3 +69,20 @@ python3 modules/kernel_isa/tests/test_kernel_isa.py
 # 2. CFG 多分支与 rocprofv3 多格式轨迹验证
 python3 modules/kernel_isa/tests/cfg_rocprofv3_eval.py
 ```
+
+---
+
+## 4. L2-io 集合通信与网络评测（P2/P3）
+
+```bash
+# 8 卡单节点 AllReduce（twoshot）；输出 phase 耗时、链路利用率/排队/credit/ECN 与瓶颈
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 8 --collective allreduce --bytes 16M --algo twoshot
+
+# 64 卡 8 节点 AllToAll（hierarchical + RDMA leaf；可选 --fidelity packet 观察 ECN/PFC）
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 --collective alltoall --bytes 16M --topk 8 --out-dir runs/io_out
+
+# 与计算窗口重叠评估：compute_us=200 时 total=max(compute, io)，exposed=total-compute
+python3 -m modules.kernel_isa.io_cli --arch mi300x --gpus 16 --nodes 2 --collective allreduce --bytes 4M --fidelity packet --compute-us 200
+```
+
+Python 接口：`from modules.kernel_isa import L2IoEngine` 或 `CalibratedAnalyticCache().run_system_comm("mi355x-8g", 16*1024*1024, mode="alltoall", num_gpus=64, gpus_per_node=8, topk=8)`。

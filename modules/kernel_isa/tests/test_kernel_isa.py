@@ -399,6 +399,171 @@ def test_review_contracts_calibration_and_resource_planner_fixes():
     print("PASS [review_m03_m04_m08]: strict contracts, absolute cal path, unknown-memory conservative plan")
 
 
+def test_p0_p3_die_system_io_and_network():
+    """P0-P3: die topology / contracts, L1 compute+memio co-sim, L2 collectives, scale-out network."""
+    import copy
+    import math
+    from contracts import (
+        build_system_topology, SystemTopology, ComputeTrace, ComputeOp,
+        MemRequestStream, MemRequest, FabricMessageStream, FabricMessage, CommOp,
+        IoPerfReport, GPU_ARCH_SPECS,
+    )
+    from modules.microarch.python.compute import run_compute_trace
+    from modules.microarch.python.memio import simulate_memio, _RouteCache
+    from modules.kernel_isa import L2IoEngine, format_io_report_markdown
+    from modules.kernel_isa.src.l2_io import plan_collective
+
+    # ---- P0: physical arch preset + die-aware topology -------------------
+    assert GPU_ARCH_SPECS["mi300x"]["hbm_peak_gbps"] == 5300.0
+    assert GPU_ARCH_SPECS["mi355x"]["hbm_peak_gbps"] == 8000.0
+    assert GPU_ARCH_SPECS["mi300x"]["xcds"] == 8 and GPU_ARCH_SPECS["mi300x"]["iods"] == 4
+    assert GPU_ARCH_SPECS["mi355x"]["xcds"] == 8 and GPU_ARCH_SPECS["mi355x"]["iods"] == 2
+
+    t8 = build_system_topology("mi300x", gpus=8).strict_validate()
+    assert len(t8.dies_by_kind("xcd")) == 64 and len(t8.dies_by_kind("iod")) == 32
+    xgmi8 = [ln for ln in t8.links if ln.kind == "xgmi"]
+    assert len(xgmi8) == 28, f"8-GPU UBB should be a K8 full mesh (28 links), got {len(xgmi8)}"
+    assert all(ln.bidirectional for ln in xgmi8)
+    r2 = SystemTopology.from_dict(t8.to_dict(), strict=True)
+    assert len(r2.dies) == len(t8.dies) and len(r2.links) == len(t8.links)
+    bad = t8.to_dict()
+    bad["links"] = bad["links"] + [dict(bad["links"][0])]  # duplicate link id
+    try:
+        SystemTopology.from_dict(bad, strict=True)
+        raise AssertionError("duplicate link id must fail validation")
+    except ValueError:
+        pass
+
+    t16n = build_system_topology("mi355x", gpus=16, nodes=2, gpus_per_node=8)
+    assert len(t16n.dies_by_kind("nic")) == 16
+    assert any(ln.kind == "rdma" for ln in t16n.links)
+    t128 = build_system_topology("mi355x", gpus=128, nodes=16, gpus_per_node=8)
+    sw_tiers = {d.metadata.get("tier") for d in t128.dies if d.kind == "switch"}
+    assert {"leaf", "spine"} <= sw_tiers
+    route_128 = _RouteCache(t128).route(0, 127, protocol="auto", msg_id="m")
+    rdma_hops = [e for e in route_128 if e["kind"] == "rdma"]
+    assert len(rdma_hops) >= 3, f"16-node route should cross leaf->spine->leaf: {route_128}"
+    assert [e["kind"] for e in route_128][0] == "pcie" and route_128[-1]["kind"] == "pcie"
+
+    # ---- P1-compute: per-die compute pipeline ----------------------------
+    t355 = build_system_topology("mi355x", gpus=8)
+    op_one = ComputeOp(op_id="g1", op_type="gemm", m=4096, n=4096, k=7168, precision="fp8")
+    trace_one = ComputeTrace(ops=[op_one]).strict_validate()
+    cu_one = run_compute_trace(trace_one, t355)
+    expected_us = (2 * 4096 * 4096 * 7168) / (4613.7 * 0.85 * 1e12) * 1e6
+    assert abs(cu_one["compute_us"] - expected_us) < 1.5, (cu_one["compute_us"], expected_us)
+    assert len(cu_one["die_metrics"]) == 64
+    trace_grp = ComputeTrace(ops=[
+        ComputeOp(op_id="a", m=4096, n=4096, k=7168, precision="fp8", group_id="g"),
+        ComputeOp(op_id="b", m=4096, n=4096, k=7168, precision="fp8", group_id="g"),
+    ])
+    assert abs(run_compute_trace(trace_grp, t355)["compute_us"] - cu_one["compute_us"]) < 1.0, "group ops must run concurrently"
+
+    # ---- P1-memio: memory hierarchy + flow/packet fabric -----------------
+    hbm_req = MemRequestStream(requests=[
+        MemRequest(req_id="hbm1", bytes=64 * 1024 * 1024, target="hbm", source_die="gpu0-xcd0"),
+        MemRequest(req_id="l2_1", bytes=16 * 1024 * 1024, target="l2", source_die="gpu0-xcd0"),
+    ]).strict_validate()
+    rm = simulate_memio(t355, mem_stream=hbm_req, fidelity="flow")
+    # 64MB through XCD->IOD SDF (2.46 TB/s) + per-IOD HBM (8TB/s*0.85/2 = 3.4TB/s)
+    assert 40.0 < rm["metadata"]["io_makespan_us"] < 55.0, rm["metadata"]["io_makespan_us"]
+    assert any(dm["hbm_bytes"] >= 64 * 1024 * 1024 for dm in rm["die_metrics"])
+    assert any(dm["l2_bytes"] >= 16 * 1024 * 1024 for dm in rm["die_metrics"])
+    IoPerfReport.from_dict(rm, strict=True)
+
+    msg_small = FabricMessageStream(messages=[
+        FabricMessage(msg_id="m0", src_gpu=0, dst_gpu=1, size_bytes=64 * 1024, protocol="xgmi")
+    ])
+    rf = simulate_memio(t8, fabric_stream=msg_small, fidelity="flow")
+    rp = simulate_memio(t8, fabric_stream=msg_small, fidelity="packet")
+    assert rf["metadata"]["io_makespan_us"] > 1.0 and rp["metadata"]["io_makespan_us"] >= rf["metadata"]["io_makespan_us"] * 0.95
+    assert rp["metadata"]["num_packets"] > 0 and not rp["metadata"]["packet_mode_fallback"]
+    assert all(lm["utilization_pct"] <= 100.0 for lm in rf["link_metrics"])
+
+    # Many-to-one incast triggers ECN/PFC metrics; tiny credit window triggers credit stalls
+    incast = FabricMessageStream(messages=[
+        FabricMessage(msg_id=f"inc-{g}", src_gpu=g, dst_gpu=0, size_bytes=256 * 1024, protocol="rdma")
+        for g in range(1, 8)
+    ])
+    ri = simulate_memio(t8, fabric_stream=incast, fidelity="packet", ecn_delay_us=0.001, pfc_delay_us=0.002)
+    assert sum(lm["ecn_marks"] for lm in ri["link_metrics"]) > 0
+    assert sum(lm["pfc_pause_us"] for lm in ri["link_metrics"]) > 0.0
+    t_lim = copy.deepcopy(t8)
+    for ln in t_lim.links:
+        if ln.kind == "rdma":
+            ln.credit_bytes = 4096
+    r_lim = simulate_memio(
+        t_lim,
+        fabric_stream=FabricMessageStream(messages=[FabricMessage(msg_id="x", src_gpu=0, dst_gpu=1, size_bytes=64 * 1024, protocol="rdma")]),
+        fidelity="packet",
+    )
+    r_free = simulate_memio(
+        t8,
+        fabric_stream=FabricMessageStream(messages=[FabricMessage(msg_id="x", src_gpu=0, dst_gpu=1, size_bytes=64 * 1024, protocol="rdma")]),
+        fidelity="packet",
+    )
+    assert sum(lm["credit_stalls"] for lm in r_lim["link_metrics"]) > 0
+    assert r_lim["total_us"] > r_free["total_us"]
+
+    # ---- P2: L2-io collective planner + engine ---------------------------
+    eng = L2IoEngine(arch="mi355x", gpus=8, gpus_per_node=8)
+    r_two = eng.evaluate("allreduce", 16 * 1024 * 1024, algo="twoshot")
+    r_one = eng.evaluate("allreduce", 16 * 1024 * 1024, algo="oneshot")
+    assert r_two["metadata"]["algo"] == "twoshot" and len(r_two["phases_us"]) == 2
+    assert r_two["total_us"] < r_one["total_us"] * 0.5, f"twoshot should beat oneshot on 8-GPU 16MB: {r_two['total_us']} vs {r_one['total_us']}"
+    # per-link full-mesh twoshot: 2 * (S/N) / link_bw = 2 * 2MB / 57.8GB/s ~ 72.5us
+    assert 65.0 < r_two["total_us"] < 85.0, r_two["total_us"]
+    assert all(lm["kind"] in ("xgmi",) for lm in r_two["link_metrics"] if lm["tx_bytes"] > 0)
+
+    r_a2a = eng.evaluate("alltoall", 16 * 1024 * 1024)
+    assert r_a2a["total_us"] >= r_two["total_us"] * 0.5 and len(r_a2a["phases_us"]) == 1
+    r_ov = eng.evaluate("allreduce", 16 * 1024 * 1024, compute_us=1000.0, overlap=True)
+    assert r_ov["total_us"] == 1000.0 and r_ov["exposed_io_us"] == 0.0
+    r_ex = eng.evaluate("allreduce", 16 * 1024 * 1024, compute_us=10.0, overlap=True)
+    assert abs(r_ex["exposed_io_us"] - (r_ex["metadata"]["io_makespan_us"] - 10.0)) < 1e-4
+
+    eng64 = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8)
+    r_ar64 = eng64.evaluate("allreduce", 16 * 1024 * 1024)
+    assert r_ar64["metadata"]["algo"] == "hierarchical" and len(r_ar64["phases_us"]) == 4
+    kinds64 = {lm["kind"] for lm in r_ar64["link_metrics"] if lm["tx_bytes"] > 0}
+    assert "rdma" in kinds64 and "xgmi" in kinds64 and "pcie" in kinds64
+
+    comm_op, plan = plan_collective(eng64.topology, "alltoall", 16 * 1024 * 1024, topk=8)
+    assert comm_op.metadata["dedup_gamma"] < 1.0 and comm_op.metadata["multi_node"] is True
+    r_a2a64 = eng64.evaluate("alltoall", 16 * 1024 * 1024, topk=8)
+    assert r_a2a64["total_us"] > r_ar64["total_us"] * 0.5
+
+    # PD KV transfer chunking: default 1 MiB chunks
+    _, kv_plan = plan_collective(t16n, "pd_kv_transfer", 3 * 1024 * 1024 + 123,
+                                 participants=[0, 8], metadata={"pairs": [[0, 8]]})
+    kv_msgs = [m for ph in kv_plan for m in ph["messages"]]
+    assert len(kv_msgs) == 4 and all(m.kind == "kv" and m.protocol == "rdma" for m in kv_msgs)
+
+    # fast_oracle bridge returns the full IoPerfReport contract
+    fast = CalibratedAnalyticCache()
+    r_sys = fast.run_system_comm("mi355x-8g", 16 * 1024 * 1024, mode="allreduce", num_gpus=8, gpus_per_node=8)
+    IoPerfReport.from_dict(r_sys, strict=True)
+    assert r_sys["metadata"]["algo"] in ("twoshot", "oneshot")
+
+    # ---- P3: scale-out network (multi-rail 800G vs 400G, leaf/spine) -----
+    e355 = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8, nics_per_gpu=4)
+    e300 = L2IoEngine(arch="mi300x", gpus=64, nodes=8, gpus_per_node=8, nics_per_gpu=4)
+    r355 = e355.evaluate("alltoall", 4 * 1024 * 1024, topk=8)
+    r300 = e300.evaluate("alltoall", 4 * 1024 * 1024, topk=8)
+    assert r355["total_us"] < r300["total_us"], f"MI355X 800G rails should beat MI300X 400G: {r355['total_us']} vs {r300['total_us']}"
+    r128 = L2IoEngine(arch="mi355x", gpus=128, nodes=16, gpus_per_node=8).evaluate(
+        "sendrecv", 4 * 1024 * 1024, participants=[0, 127], metadata={"src_gpu": 0, "dst_gpu": 127}, protocol="rdma",
+    )
+    assert r128["total_us"] > r355["total_us"] * 0.1 and any(lm["kind"] == "rdma" for lm in r128["link_metrics"])
+    md = format_io_report_markdown(r355)
+    assert "Bottleneck Links" in md and "Top Die Traffic" in md
+    print(
+        f"PASS [p0_p3_die_system_io]: topo {t8.summary()}; compute={cu_one['compute_us']:.1f}us; "
+        f"mem_hbm={rm['metadata']['io_makespan_us']:.1f}us; AR twoshot/oneshot={r_two['total_us']:.1f}/{r_one['total_us']:.1f}us; "
+        f"64g AR/A2A={r_ar64['total_us']:.1f}/{r_a2a64['total_us']:.1f}us; 4-rail A2A MI355X/MI300X={r355['total_us']:.1f}/{r300['total_us']:.1f}us"
+    )
+
+
 if __name__ == "__main__":
     test_fast_mode_all_operators()
     test_cycle_mode_real_co_and_compare()
@@ -407,4 +572,5 @@ if __name__ == "__main__":
     test_cycle_vs_fast_parity_and_multinode_rdma()
     test_dynamic_resource_planner_and_parallel_bit_exactness()
     test_review_contracts_calibration_and_resource_planner_fixes()
+    test_p0_p3_die_system_io_and_network()
     print("ALL kernel_isa standalone tests PASSED")

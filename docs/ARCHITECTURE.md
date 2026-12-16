@@ -48,3 +48,16 @@ flowchart TD
 2. **每层可独立运行与分析**：每个模块提供 `cli.py` + `analyzer.py` + `tests/test_<module>.py`，支持一键生成自身 JSON 产物、Markdown 诊断报告及 `cycle` vs `fast` 模式偏差分析。
 3. **向后兼容**：根目录 `Makefile` 与 `tools/*.py` 均保留兼容入口/薄转发层；原微架构标定配置与回归脚本分别归档于 `modules/microarch/config/calibration.json` 与 `modules/microarch/tests/regress.sh`（通过根目录 `Makefile` 统一代理调用）。
 4. **构建产物不入库**：`heterosim_cpu` / `heterosim_cpu_chk` / `heterosim_gpu` 等编译产物不提交到 Git（已列入 `.gitignore`）。首次运行真实 `.co` 或 cycle 路径前，请在 Linux/WSL 下执行 `make cpu`（等价 `make -C modules/microarch heterosim_cpu`）在本地生成；发布用二进制应通过 CI 构建产物或 GitHub Releases 附件分发，避免仓库内预编译二进制与源码不同步。
+
+---
+
+## 4. L1/L2 Compute / IO 拆分与网络仿真（P0–P3）
+
+Layer 1 与 Layer 2 已在保持既有 C++ 周期级引擎与标量 `OperatorOracle` 兼容的前提下，按 **Die 边界** 拆出计算与 IO 子模块，并共享 `contracts/system.py`（`SystemTopology`、`ComputeTrace`、`MemRequestStream`、`FabricMessageStream`、`IoPerfReport`）与 `contracts/topology.py`（MI300X/MI325X/MI350X/MI355X 物理 arch pack）：
+
+- **L1-compute**（`modules/microarch/python/compute.py`）：按 Die 评估 `ComputeTrace`；原 C++ `heterosim_cpu`/`runner.py` 继续负责逐 kernel 周期级仿真。
+- **L1-memio**（`modules/microarch/python/memio.py`）：per-XCD L2 slice、per-IOD HBM 通道、XCD↔IOD SDF、PCIe、xGMI3、RDMA leaf/spine 网络；支持 `flow` 与 `packet` 两档保真度，输出链路利用率/排队/credit/ECN/PFC 与 Die 流量明细。
+- **L2-compute**：既有 `fast_oracle.py` / `cycle_oracle.py` / `isa_extractor.py` / `operator_engine.py`。
+- **L2-io**（`modules/kernel_isa/src/l2_io/`）：AllReduce / AllToAll / AllGather / ReduceScatter / PD KV 传输的算法与 phase 规划，驱动 L1-memio 输出 `IoPerfReport`；`CalibratedAnalyticCache.run_system_comm()` 提供集成入口，独立 CLI 为 `python3 -m modules.kernel_isa.io_cli`。
+
+详细设计、参数来源、验证结果与已知限制见 [IO_NETWORK_DESIGN.md](IO_NETWORK_DESIGN.md)。

@@ -55,3 +55,9 @@ modules/serving/
 1. **Oracle 抽象隔离**：`step_oracle.py` 只能调用 `OperatorOracle` 协议方法，不得直接依赖 `subprocess`、`heterosim_cpu` 或 `.co` 文件路径。
 2. **双模式指标 Schema 一致性**：`SingleNodeServingDES.run()` 与 `SteadyStateServingModel.run()` 必须返回一致的指标字段，确保下游分析器与调度框架无感知切换。
 3. **关键物理单调性**：修改调度/通信逻辑后必须验证：并发升高时 Interactivity 单调下降、总吞吐单调上升（未撞 KV 墙前）、MTP 带来正向加速、QuickReduce 满足 `INT3 > INT4 > NONE`（`ar_bytes >= 1 MB`）。
+
+---
+
+## 5. PD 分离 KV 传输 Die 级网络明细（P2/P3）
+
+`DisaggregatedPDServingModel.run()` 默认附带 `kv_network` 字段：通过 `L2IoEngine` 的 `pd_kv_transfer` 规划（默认 1 MiB 分块，RDMA 路径）在共享 `SystemTopology` 上评估 prefill GPU → decode GPU 的 KV 传输，返回 `total_us / exposed_io_us / latency_p99_us / bottlenecks / top_links / topology_summary`。原有标量 `kv_exposed_ms`、`cluster_kv_bw_gbs` 等物理流守恒指标保持不变；`recommend_pd_split()` 批量搜索时关闭该明细以控制开销。

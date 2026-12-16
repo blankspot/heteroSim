@@ -19,7 +19,7 @@ import time
 import warnings
 from typing import Any, Dict
 
-from contracts import E2EPipelineReport, FrameworkBundle, PipelineConfig
+from contracts import E2EPipelineReport, FrameworkBundle, PipelineConfig, build_system_topology
 from modules.framework_graph import analyze_framework_bundle, build_framework_bundle
 from modules.kernel_isa import (
     apply_manifest_to_gpu,
@@ -212,6 +212,28 @@ class HeteroSimOrchestrator:
         }
         if manifest_error:
             kernel_summary["manifest_error"] = manifest_error
+        # Die-aware topology summary shared by L1-memio / L2-io (P0-P3 integration).
+        try:
+            gpn_eff = max(1, min(8, int(eff_gpus)))
+            topo_eff = build_system_topology(
+                arch=eff_gpu, gpus=max(1, int(eff_gpus)), nodes=int((int(eff_gpus) + gpn_eff - 1) // gpn_eff),
+                gpus_per_node=gpn_eff,
+            )
+            die_counts: Dict[str, int] = {}
+            for d in topo_eff.dies:
+                die_counts[d.kind] = die_counts.get(d.kind, 0) + 1
+            link_counts: Dict[str, int] = {}
+            for ln in topo_eff.links:
+                link_counts[ln.kind] = link_counts.get(ln.kind, 0) + 1
+            kernel_summary["io_topology"] = {
+                "name": topo_eff.name,
+                "summary": topo_eff.summary(),
+                "dies": die_counts,
+                "links": link_counts,
+                "source": "l1_memio/l2_io",
+            }
+        except Exception as exc:
+            kernel_summary["io_topology_error"] = f"{type(exc).__name__}: {exc}"
 
         p_e2e = os.path.join(cfg.out_dir, "e2e_report.json") if cfg.out_dir else ""
         p_md = os.path.join(cfg.out_dir, "e2e_report.md") if cfg.out_dir else ""
@@ -258,6 +280,7 @@ class HeteroSimOrchestrator:
             f"| Layer 4 | `serving` | `{m['serving']}` | {e2e.stage_timings_s.get('serving', 0.0):.4f} (incl. L2/L1 calls) |",
             "",
             f"- **Total Wall Time**: `{e2e.total_elapsed_s:.4f} s` | **Layer 2 Oracle Calls**: `{ks.get('oracle_sim_calls', 0)}` (cache hits `{ks.get('oracle_cache_hits', 0)}`)",
+            (f"- **Die-aware Fabric Topology**: `{ks['io_topology']['summary']}`" if isinstance(ks.get("io_topology"), dict) else ""),
             f"- **HBM / KV Budget**: Usable `{hbm.get('hbm_usable_gb', 0)} GB`, Weights `{hbm.get('weights_per_gpu_gb', 0)} GB`, Total Cluster KV `{kv_tokens:,} tok`",
         ]
         rp = ks.get("resource_plan") if isinstance(ks, dict) else None

@@ -52,6 +52,8 @@ def test_per_module_mode_routing_and_artifacts():
         # Check all expected stage artifacts exist both in-memory and in persisted e2e_report.json
         reloaded = E2EPipelineReport.from_json(rep_mixed.artifacts["e2e_report"])
         assert reloaded.modes["serving"] == "cycle"
+        assert isinstance(rep_mixed.kernel_summary.get("io_topology"), dict)
+        assert "dies" in rep_mixed.kernel_summary["io_topology"] and "links" in rep_mixed.kernel_summary["io_topology"]
         for k in ("framework_bundle", "serving_report", "e2e_report", "e2e_report_md"):
             assert os.path.exists(rep_mixed.artifacts[k]), f"Missing artifact: {k}"
             assert reloaded.artifacts.get(k) == rep_mixed.artifacts[k], f"Persisted e2e_report.json missing artifact key: {k}"

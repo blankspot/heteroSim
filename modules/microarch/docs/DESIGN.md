@@ -72,3 +72,14 @@ modules/microarch/
 2. **架构常量与经验标定分离**：硬件白皮书规格放 `hsim_arch.h`，经验标定系数必须放 `hsim_calibration.h` + `config/calibration.json` 并保证 `--no-cal` 可一键清零。
 3. **CPU / CUDA 后端一致性**：修改数据平面逻辑时需同时检查 `hsim_backend.h` 与 `hsim_gpu.cu`。
 4. **零向上依赖**：`modules/microarch/` 禁止 import `kernel_isa`、`framework_graph`、`serving` 或 `orchestrator`。
+
+---
+
+## 6. L1-compute / L1-memio 子模块（P0–P3）
+
+为把计算与 IO 以 Die 为边界解耦，Layer 1 在既有 C++ 周期级内核仿真之外新增两个 Python 子模块：
+
+- `python/compute.py`（**L1-compute**）：消费 `contracts.ComputeTrace`，按 `precision` 峰值算力、效率、group 并发与目标 XCD 计算每 Die busy/util 与算子时间线；C++ `heterosim_cpu` + `runner.py` 继续作为逐 kernel 周期级计算后端。
+- `python/memio.py`（**L1-memio**）：消费 `contracts.SystemTopology`、`MemRequestStream`、`FabricMessageStream`，实现 per-XCD L2 slice / per-IOD HBM 通道、XCD↔IOD SDF、PCIe、xGMI3、RDMA leaf/spine 路由；支持 flow 级 FIFO 与 packet 级 store-and-forward（MTU 分包、credit 流控、ECN/PFC 指标），输出 `IoPerfReport`。
+
+详细契约与参数见 `docs/IO_NETWORK_DESIGN.md`。

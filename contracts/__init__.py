@@ -21,6 +21,26 @@ from .schemas import (
     E2EPipelineReport,
 )
 from .oracle import OperatorOracle
+from .system import (
+    VALID_DIE_KINDS,
+    VALID_LINK_KINDS,
+    VALID_MEM_TARGETS,
+    VALID_MEM_KINDS,
+    VALID_COLLECTIVES,
+    VALID_PROTOCOLS,
+    DieSpec,
+    LinkSpec,
+    SystemTopology,
+    ComputeOp,
+    ComputeTrace,
+    MemRequest,
+    MemRequestStream,
+    CommOp,
+    FabricMessage,
+    FabricMessageStream,
+    IoPerfReport,
+)
+from .topology import GPU_ARCH_SPECS, get_arch_spec, build_system_topology
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -37,4 +57,24 @@ __all__ = [
     "PipelineConfig",
     "E2EPipelineReport",
     "OperatorOracle",
+    "VALID_DIE_KINDS",
+    "VALID_LINK_KINDS",
+    "VALID_MEM_TARGETS",
+    "VALID_MEM_KINDS",
+    "VALID_COLLECTIVES",
+    "VALID_PROTOCOLS",
+    "DieSpec",
+    "LinkSpec",
+    "SystemTopology",
+    "ComputeOp",
+    "ComputeTrace",
+    "MemRequest",
+    "MemRequestStream",
+    "CommOp",
+    "FabricMessage",
+    "FabricMessageStream",
+    "IoPerfReport",
+    "GPU_ARCH_SPECS",
+    "get_arch_spec",
+    "build_system_topology",
 ]

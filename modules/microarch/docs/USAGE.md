@@ -80,3 +80,22 @@ make -C modules/microarch sensitivity
 # 4. ASan / UBSan 内存安全检查
 make -C modules/microarch asan ubsan
 ```
+
+---
+
+## 4. L1-compute / L1-memio Python API（P0–P3）
+
+```python
+from contracts import build_system_topology, ComputeTrace, ComputeOp, MemRequestStream, MemRequest
+from modules.microarch.python import run_compute_trace, simulate_memio
+
+topo = build_system_topology("mi355x", gpus=8)
+trace = ComputeTrace(ops=[ComputeOp(op_id="gemm", op_type="gemm", m=4096, n=4096, k=7168, precision="fp8")])
+comp = run_compute_trace(trace, topo)          # per-XCD compute_us / die_metrics
+mem = simulate_memio(topo, mem_stream=MemRequestStream(requests=[
+    MemRequest(req_id="hbm", bytes=64 * 1024 * 1024, target="hbm", source_die="gpu0-xcd0")
+]), fidelity="flow")                           # link_metrics / die_metrics / bottlenecks
+```
+
+- `fidelity="flow"` 为默认快速流级模型；`fidelity="packet"` 启用 MTU 分包、credit 流控与 ECN/PFC 指标（包数超限自动回退 flow 并在 metadata 标注）。
+- 集合通信/网络评测统一使用 `python3 -m modules.kernel_isa.io_cli`（见 Layer 2 使用文档）。
