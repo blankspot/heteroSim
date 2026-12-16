@@ -11,6 +11,8 @@ make -C modules/microarch heterosim_cpu_chk
 make -C modules/microarch heterosim_gpu ARCH=sm_89
 ```
 
+> 说明：`heterosim_cpu` / `heterosim_cpu_chk` / `heterosim_gpu` 等均为编译产物，**不随仓库提交**（已列入仓库根 `.gitignore`），请先执行上面的构建命令生成后再运行相关测试或 CLI 命令。
+
 ---
 
 ## 2. 独立运行与结果分析（Python CLI）

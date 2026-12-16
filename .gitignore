@@ -1,0 +1,21 @@
+# Compiled simulation binaries (build with: make cpu / make -C modules/microarch heterosim_cpu)
+/heterosim_cpu
+/heterosim_cpu_chk
+/heterosim_gpu
+/heterosim_gpu_chk
+/heterosim_cpu_asan
+/heterosim_cpu_ubsan
+/modules/microarch/heterosim_cpu
+/modules/microarch/heterosim_cpu_chk
+/modules/microarch/heterosim_gpu
+/modules/microarch/heterosim_gpu_chk
+/modules/microarch/heterosim_cpu_asan
+/modules/microarch/heterosim_cpu_ubsan
+
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+
+# Node / frontend dependencies and build output
+node_modules/
+dist/

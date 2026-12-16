@@ -47,3 +47,4 @@ flowchart TD
    - `modules/serving/`：通过 `OperatorOracle` 协议解耦算子耗时来源，可通过离线 `FrameworkBundle` JSON 独立运行。
 2. **每层可独立运行与分析**：每个模块提供 `cli.py` + `analyzer.py` + `tests/test_<module>.py`，支持一键生成自身 JSON 产物、Markdown 诊断报告及 `cycle` vs `fast` 模式偏差分析。
 3. **向后兼容**：根目录 `Makefile` 与 `tools/*.py` 均保留兼容入口/薄转发层；原微架构标定配置与回归脚本分别归档于 `modules/microarch/config/calibration.json` 与 `modules/microarch/tests/regress.sh`（通过根目录 `Makefile` 统一代理调用）。
+4. **构建产物不入库**：`heterosim_cpu` / `heterosim_cpu_chk` / `heterosim_gpu` 等编译产物不提交到 Git（已列入 `.gitignore`）。首次运行真实 `.co` 或 cycle 路径前，请在 Linux/WSL 下执行 `make cpu`（等价 `make -C modules/microarch heterosim_cpu`）在本地生成；发布用二进制应通过 CI 构建产物或 GitHub Releases 附件分发，避免仓库内预编译二进制与源码不同步。
