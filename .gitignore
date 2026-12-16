@@ -19,3 +19,15 @@ __pycache__/
 # Node / frontend dependencies and build output
 node_modules/
 dist/
+
+# Coverage / profiling artifacts
+.coverage
+.coverage.*
+*.gcda
+*.gcno
+*.gcov
+.pytest_cache/
+htmlcov/
+
+# Generated run outputs (alignment reports under tools/alignment_out are tracked)
+runs/
