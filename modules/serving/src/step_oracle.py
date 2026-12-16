@@ -435,7 +435,6 @@ class HeteroSimStepOracle:
         dp_ranks = self.dp_size
         ep_size = self.ep_size
         mori_quant = self.profile.get("mori_quant", "bf16")
-        eplb_extra = int(self.profile.get("eplb_num_redundant_experts", 0)) if self.profile.get("eplb_enabled", False) else 0
 
         if dp_ranks <= 1:
             dec_seqs_rank = dec_seqs
@@ -1060,7 +1059,6 @@ class HeteroSimStepOracle:
         # spec_num_draft_tokens never silently override an explicit --mtp-k.
         spec_steps = int(self.mtp_k) if use_mtp else 0
         spec_topk = max(1, int(p.get("spec_eagle_topk", 1)))
-        spec_draft_toks = (1 + int(self.mtp_k)) if use_mtp else 1
         dec_q_len = (1 + int(self.mtp_k)) if use_mtp else 1
 
         raw_tokens = dec_seqs * dec_q_len + pf_tokens

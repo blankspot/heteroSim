@@ -48,8 +48,10 @@ def test_layer0_contracts():
     from modules.microarch.python.memio import simulate_memio
 
     t8 = build_system_topology("mi300x", gpus=8)
-    assert t8.validate() is not False or True
-    assert SystemTopology.from_dict(t8.to_dict()).validate() is not False or True
+    assert t8.validate() is t8
+    rt = SystemTopology.from_dict(t8.to_dict())
+    assert rt.validate() is rt
+    assert rt.gpus == t8.gpus and len(rt.links) == len(t8.links) and len(rt.dies) == len(t8.dies)
 
     def _bad(fn, exc=ValueError):
         try:
@@ -276,6 +278,7 @@ def test_layer1_cpp_engine():
 def test_layer2_kernel_isa():
     import argparse
     import ast
+    from modules.kernel_isa import L2IoEngine
     from modules.kernel_isa import cli as kernel_cli
     from modules.kernel_isa import io_cli
     from modules.kernel_isa.src import co_collector, gpu_registry, isa_extractor, trace_gen
@@ -298,6 +301,24 @@ def test_layer2_kernel_isa():
                                          "--bytes", "4096", "--topk", "4"])
         assert rc == 0 and "Collective / Algo" in txt
     assert io_cli._parse_bytes("4K") == 4096 and io_cli._parse_bytes("2M") == 2 * 1024 * 1024
+
+    # review H-2 regression: autotune cache key must include the full plan fingerprint
+    from modules.kernel_isa.src.l2_io import engine as l2_engine_mod
+    l2_engine_mod._AUTOTUNE_CACHE.clear()
+    e8 = L2IoEngine(arch="mi300x", gpus=8)
+    sr_a = e8.evaluate("sendrecv", 65536, participants=[0, 1],
+                       metadata={"src_gpu": 0, "dst_gpu": 1}, autotune=True)
+    l2_engine_mod._AUTOTUNE_CACHE.clear()
+    sr_b = e8.evaluate("sendrecv", 65536, participants=[0, 1],
+                       metadata={"src_gpu": 1, "dst_gpu": 0}, autotune=True)
+    at_a, at_b = sr_a["metadata"]["autotune"], sr_b["metadata"]["autotune"]
+    assert at_a["cache_key"] != at_b["cache_key"] and at_a["plan_digest"] != at_b["plan_digest"]
+    l2_engine_mod._AUTOTUNE_CACHE.clear()
+    bc_a = e8.evaluate("broadcast", 65536, participants=[0, 1, 2, 3], metadata={"root_gpu": 0}, autotune=True)
+    l2_engine_mod._AUTOTUNE_CACHE.clear()
+    bc_b = e8.evaluate("broadcast", 65536, participants=[0, 1, 2, 3], metadata={"root_gpu": 3}, autotune=True)
+    assert bc_a["metadata"]["autotune"]["cache_key"] != bc_b["metadata"]["autotune"]["cache_key"]
+    assert isinstance(at_a.get("errors"), list) and at_a.get("cache_write_error", "") == ""
 
     # kernel_isa standalone CLI (fast analytic)
     with tempfile.TemporaryDirectory() as td:
@@ -478,10 +499,13 @@ def test_layer3_framework_graph():
         assert rc == 0 and os.path.isfile(out) and os.path.isfile(md)
         with open(out, "r", encoding="utf-8") as f:
             bundle = json.load(f)
-        assert bundle.get("model") or bundle.get("metadata") or bundle
+        assert bundle["mode"] == "fast" and bundle["framework"] == "sglang" and bundle["gpu"] == "mi300x"
+        assert bundle["model_spec"]["H"] > 0 and bundle["hbm_budget"]["max_tokens_per_gpu"] > 0
+        assert bundle["execution_graph"]["topology"]["world_size"] >= 1
 
     rc, txt = _capture(fw_cli.main, ["--audit-profiles"])
-    assert rc in (0, 1) and txt.strip().startswith("{")
+    audit = json.loads(txt)
+    assert rc == (0 if audit["passed"] else 1) and isinstance(audit.get("profiles", audit.get("cases", [])), list)
 
     # adapter helpers
     spec = adapter.load_model_spec("deepseek-r1-671b")
@@ -691,7 +715,7 @@ def test_layer_orchestrator():
             "benchmark", "--kernel-mode", "fast", "--microarch-mode", "fast", "--serving-mode", "fast",
             "--axes", "0", "--threads", "2", "--out-dir", os.path.join(td, "bench"),
         ])
-        assert rc in (0, 1)
+        assert rc == 0
         old_argv = sys.argv
         try:
             sys.argv = ["orchestrator", "inspect", report_path]
@@ -764,6 +788,17 @@ def test_layer_tools():
     print("PASS [layer_tools]: calibrate_io CLI (template/sharp/dry-run/out/errors/regression) + %d shims" % len(shims))
 
 
+def test_layer_frontend_server_guards():
+    """Static guards for the Express 5 production route (review H-1) and env overrides (L-10)."""
+    path = os.path.join(REPO_ROOT, "server.ts")
+    with open(path, "r", encoding="utf-8") as f:
+        src = f.read()
+    assert "app.get('*'" not in src and 'app.get("*")' not in src, "Express 5 rejects the bare '*' wildcard route"
+    assert "process.env.PORT" in src and "HETEROSIM_HOST" in src
+    assert "res.sendFile(path.join(distDir, 'index.html'))" in src
+    print("PASS [layer_frontend_server]: Express 5 SPA fallback + PORT/HOST/REPO_ROOT env overrides")
+
+
 if __name__ == "__main__":
     test_layer0_contracts()
     test_layer1_microarch_python()
@@ -773,4 +808,5 @@ if __name__ == "__main__":
     test_layer4_serving()
     test_layer_orchestrator()
     test_layer_tools()
+    test_layer_frontend_server_guards()
     print("ALL layer coverage tests PASSED")

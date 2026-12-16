@@ -17,7 +17,6 @@ Supported offline sources:
   4. --compile-triton <spec>: Offline AOT-compile Triton kernels via `GPUTarget("hip", arch, 64)`
 """
 import argparse
-import glob
 import json
 import os
 import re

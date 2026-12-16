@@ -15,9 +15,11 @@ import type {
 } from './src/types';
 
 const execFileAsync = promisify(execFile);
-const REPO_ROOT = process.cwd();
-const PORT = 3000;
-const HOST = '0.0.0.0';
+const REPO_ROOT = process.env.HETEROSIM_REPO_ROOT
+  ? path.resolve(process.env.HETEROSIM_REPO_ROOT)
+  : process.cwd();
+const PORT = Number.parseInt(process.env.PORT ?? process.env.HETEROSIM_PORT ?? '3000', 10) || 3000;
+const HOST = process.env.HETEROSIM_HOST ?? '0.0.0.0';
 const WEB_ORACLE_CACHE_JSON = path.join(os.tmpdir(), 'heterosim_web_oracle_cache.json');
 
 const ALLOWED_MODES = new Set<LayerMode>(['fast', 'cycle']);
@@ -1006,7 +1008,9 @@ async function createServer() {
   } else {
     const distDir = path.join(REPO_ROOT, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    // Express 5 (path-to-regexp v8) rejects the bare `'*'` wildcard; use a terminal
+    // middleware so every non-API GET falls back to the SPA entry point.
+    app.use((_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

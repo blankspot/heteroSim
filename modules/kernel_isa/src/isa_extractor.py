@@ -23,7 +23,6 @@ CDNA4 (gfx950, MI355X) assembly (.s) OR precompiled ROCm/aiter HSACO `.co` ELF b
 """
 import argparse
 import csv
-import glob
 import json
 import os
 import re
@@ -103,6 +102,9 @@ CBRANCH_MNEMS = (
     "s_cbranch_vccz", "s_cbranch_vccnz",
     "s_cbranch_execz", "s_cbranch_execnz",
 )
+
+# Table names are interpolated into SQL, so only plain identifiers are accepted (review L-4).
+_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 REG_RE = re.compile(r"\b([vas])(?:\[(\d+):\d+\]|(\d+))(?!\d)")
 SRD_RE = re.compile(r"\bs\[(\d+):(\d+)\]")
@@ -241,7 +243,11 @@ def _ingest_rocpd_db(fp, res, match_fn):
     try:
         conn = sqlite3.connect(fp)
         cur = conn.cursor()
-        tables = {r[0].lower(): r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        tables = {
+            r[0].lower(): r[0]
+            for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            if _SQL_IDENT_RE.match(r[0])
+        }
         ingested = False
 
         # Kernel dispatches

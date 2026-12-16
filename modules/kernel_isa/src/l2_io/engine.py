@@ -246,8 +246,12 @@ class L2IoEngine:
             cands = self._autotune_candidates(collective, msg_bytes, participants, passed_algo)
             pj_table = _energy_pj_table(self.topology)
             io_cal = (self.topology.metadata or {}).get("io_calibration", {}) or {}
-            plan_fp = {k: plan_kwargs[k] for k in sorted(plan_kwargs)
-                       if k in ("topk", "chunk_bytes", "protocol", "gpus_per_node", "overlap")}
+            # Full plan fingerprint (incl. metadata such as pairs/root_gpu/src_gpu/dst_gpu):
+            # a partial key collided across different communication plans (review H-2).
+            plan_fp = {k: plan_kwargs[k] for k in sorted(plan_kwargs)}
+            plan_digest = hashlib.blake2b(
+                json.dumps(plan_fp, sort_keys=True, default=str).encode("utf-8"), digest_size=16,
+            ).hexdigest()
             key_obj = {
                 "topology": self.topology.name, "gpus": int(self.topology.gpus),
                 "nodes": int(self.topology.nodes), "gpn": int(self.topology.gpus_per_node),
@@ -264,8 +268,11 @@ class L2IoEngine:
                 "packet_params": {"ecn_delay_us": ecn_delay_us, "pfc_delay_us": pfc_delay_us,
                                   "max_packets": max_packets} if afid != "flow" else None,
                 "plan": plan_fp,
+                "plan_digest": plan_digest,
             }
-            cache_key = hashlib.sha1(json.dumps(key_obj, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+            cache_key = hashlib.blake2b(
+                json.dumps(key_obj, sort_keys=True, default=str).encode("utf-8"), digest_size=20,
+            ).hexdigest()
             cache_store = _AUTOTUNE_CACHE
             file_cache: Dict[str, Any] = {}
             if autotune_cache_path and os.path.isfile(autotune_cache_path):
@@ -278,6 +285,8 @@ class L2IoEngine:
                     file_cache = {}
             cache_hit = False
             cached = None
+            cand_errors: List[Dict[str, str]] = []
+            cache_write_error = ""
             if use_autotune_cache:
                 if cache_key in cache_store:
                     cached = cache_store[cache_key]
@@ -287,6 +296,7 @@ class L2IoEngine:
             if cached is not None:
                 cand_rows = copy.deepcopy(cached["candidates"])
                 selected = str(cached["selected"])
+                cand_errors = list(cached.get("errors", []) or [])
                 cache_hit = True
             else:
                 def _row_from(cand: str, rr: Dict[str, Any], fid_mode: str, shortlisted: bool) -> Dict[str, Any]:
@@ -315,7 +325,12 @@ class L2IoEngine:
                             max_packets=max_packets, dcqcn=dcqcn, coherence=coherence,
                             backend="python", cpp_bin=None, autotune=False, algo=cand, **plan_kwargs,
                         )
-                    except Exception:
+                    except Exception as exc:
+                        # Candidates that fail evaluation are dropped, but never silently (review M-3).
+                        cand_errors.append({
+                            "algo": cand, "fidelity": fid_mode,
+                            "error": f"{type(exc).__name__}: {exc}"[:300],
+                        })
                         return None
 
                 cand_rows: List[Dict[str, Any]] = []
@@ -360,6 +375,8 @@ class L2IoEngine:
                     "weights": wts if obj == "balanced" else None,
                     "autotune_fidelity": afid,
                     "pareto_frontier": _pareto_frontier(cand_rows),
+                    "errors": cand_errors,
+                    "plan_digest": plan_digest,
                     "created_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
                 }
                 if use_autotune_cache:
@@ -372,8 +389,8 @@ class L2IoEngine:
                                 os.makedirs(d, exist_ok=True)
                             with open(autotune_cache_path, "w", encoding="utf-8") as f:
                                 json.dump(file_cache, f, indent=2, ensure_ascii=False)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            cache_write_error = f"{type(exc).__name__}: {exc}"[:300]
             selected_row = next((r for r in cand_rows if r["algo"] == selected), cand_rows[0])
             res = self.evaluate(
                 collective, msg_bytes, participants=participants,
@@ -393,6 +410,9 @@ class L2IoEngine:
                 "pareto_frontier": cached.get("pareto_frontier", _pareto_frontier(cand_rows)),
                 "cache_hit": bool(cache_hit),
                 "cache_key": cache_key,
+                "plan_digest": plan_digest,
+                "errors": cand_errors,
+                "cache_write_error": cache_write_error,
                 "objective_note": (
                     "multi-objective autotune over " + obj
                     + (" (flow pre-screen + packet/DCQCN re-evaluation of top-k)" if afid == "shortlist_packet"

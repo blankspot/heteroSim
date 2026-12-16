@@ -416,6 +416,28 @@ static std::vector<Workgroup> gen_aiter_moe_llm(const Config& c, const MoeParams
 static SharedCycleClock* g_shared_clock = nullptr;
 static FabricFeedbackBackend* g_fabric_backend = nullptr;
 
+// Parse `--fabric-feedback <bw_gbps>,<latency_us>,<credit_bytes>,<mtu_bytes>` with validation
+// (review M-6: the previous code ignored sscanf failures and parsed the spec twice).
+static bool parse_fabric_spec(const std::string& spec, CycleFabricConfig& fc, std::string& err) {
+  double bw = 0.0, lat = 0.0;
+  long long credit = 0;
+  int mtu = 0;
+  const int n = std::sscanf(spec.c_str(), "%lf,%lf,%lld,%d", &bw, &lat, &credit, &mtu);
+  if (n != 4) {
+    err = "expected <bw_gbps>,<latency_us>,<credit_bytes>,<mtu_bytes>";
+    return false;
+  }
+  if (!(bw > 0.0) || !(lat >= 0.0) || credit < 0 || mtu <= 0) {
+    err = "require bw_gbps > 0, latency_us >= 0, credit_bytes >= 0, mtu_bytes > 0";
+    return false;
+  }
+  fc.bw_gbps = bw;
+  fc.latency_us = lat;
+  fc.credit_bytes = credit;
+  fc.mtu_bytes = mtu;
+  return true;
+}
+
 static Stats run_one(const Config& c, IMemBackend* be, SchedPolicy p,
                      const std::vector<std::vector<Inst>>& tr, double* ms) {
   Sim sim(c, be, p);
@@ -1399,20 +1421,20 @@ int main(int argc, char** argv) {
 
   Stats cpu_s, gpu_s;
   bool have_cpu = false, have_gpu = false;
+  CycleFabricConfig fc;
   if (!fabric_spec.empty()) {
-    CycleFabricConfig fc;
-    std::sscanf(fabric_spec.c_str(), "%lf,%lf,%lld,%d", &fc.bw_gbps, &fc.latency_us,
-                &fc.credit_bytes, &fc.mtu_bytes);
-    SharedCycleClock* sclk = new SharedCycleClock();
-    sclk->freq_ghz = c.freq_ghz;
-    g_shared_clock = sclk;
+    std::string ferr;
+    if (!parse_fabric_spec(fabric_spec, fc, ferr)) {
+      std::fprintf(stderr, "ERROR: invalid --fabric-feedback %s: %s\n", fabric_spec.c_str(), ferr.c_str());
+      return 1;
+    }
+    static SharedCycleClock sclk;
+    sclk.freq_ghz = c.freq_ghz;
+    g_shared_clock = &sclk;
   }
   if (backend == "cpu" || backend == "both") {
     std::unique_ptr<IMemBackend> be;
     if (!fabric_spec.empty()) {
-      CycleFabricConfig fc;
-      std::sscanf(fabric_spec.c_str(), "%lf,%lf,%lld,%d", &fc.bw_gbps, &fc.latency_us,
-                  &fc.credit_bytes, &fc.mtu_bytes);
       auto fb = std::unique_ptr<FabricFeedbackBackend>(new FabricFeedbackBackend(
           c, make_cpu_backend(c), g_shared_clock, fc));
       g_fabric_backend = fb.get();

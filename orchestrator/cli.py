@@ -20,13 +20,13 @@ if __package__ in (None, ""):
     _repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
-    from contracts import E2EPipelineReport, ServingMetricsReport, WorkloadSpec
+    from contracts import E2EPipelineReport, ServingMetricsReport
     from modules.serving.analyzer import analyze_serving_report
     from orchestrator.comparator import compare_pipeline_runs, format_comparison_markdown
     from orchestrator.config import MODE_PRESETS, parse_modes_string, resolve_pipeline_config
     from orchestrator.pipeline import HeteroSimOrchestrator
 else:
-    from contracts import E2EPipelineReport, ServingMetricsReport, WorkloadSpec
+    from contracts import E2EPipelineReport, ServingMetricsReport
     from modules.serving.analyzer import analyze_serving_report
     from .comparator import compare_pipeline_runs, format_comparison_markdown
     from .config import MODE_PRESETS, parse_modes_string, resolve_pipeline_config

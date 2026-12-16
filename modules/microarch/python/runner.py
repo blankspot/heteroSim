@@ -14,7 +14,7 @@ import os
 import re
 import subprocess
 import time
-from typing import Dict, Optional
+from typing import Dict
 
 from contracts import MicroarchMetrics, TraceJob, validate_mode
 

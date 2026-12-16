@@ -264,7 +264,6 @@ def plan_collective(
                                 _add(ph0, a, b, shard, "xgmi")
                 n_nodes = len(node_groups)
                 # Per-slot messages: each GPU slot across nodes is reduced in the fabric.
-                leaf_groups: Dict[str, List[int]] = defaultdict(list)  # leaf die -> gpu list per slot
                 slot_leaf: Dict[Tuple[int, int], str] = {}
                 for slot in range(k_max):
                     for ni, G in enumerate(node_groups):
@@ -373,7 +372,6 @@ def plan_collective(
                 inter_algo = "rhd" if (max_peers > 1 and _is_power_of_two(max_peers) and all(_is_power_of_two(len(p)) for _, p in slots_peers)) else "ring"
                 if inter_algo == "rhd":
                     steps = int(round(math.log2(max_peers)))
-                    sizes = [max(1, shard // (1 << (s + 1))) for s in range(steps)]
                     for s in range(steps):
                         ph = _phase(f"inter_rhd_rs_step{s}")
                         for slot, peers in slots_peers:

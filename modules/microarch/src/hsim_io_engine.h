@@ -289,6 +289,8 @@ struct Params {
   double ecn_delay_us = 5.0, pfc_delay_us = 50.0;
   long long max_packets = 200000;
   DcqcnCfg dcqcn;
+  // Authoritative switch-die ids (review M-5).  Empty => fall back to the leaf*/spine* heuristic.
+  std::set<std::string> switch_dies;
 };
 
 struct SimResult {
@@ -467,14 +469,18 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
 
   std::vector<LinkState> links;
   std::unordered_map<std::string, int> link_idx;
+  auto is_switch = [&](const std::string& id) -> bool {
+    if (!P.switch_dies.empty()) return P.switch_dies.count(id) > 0;
+    return is_switch_die(id);
+  };
   auto get_link = [&](const Edge& e) -> int {
     auto it = link_idx.find(e.link_id);
     if (it != link_idx.end()) return it->second;
     int si = (int)links.size();
     LinkState st;
     st.edge = e;
-    if (is_switch_die(e.src)) st.switch_die = e.src;
-    else if (is_switch_die(e.dst)) st.switch_die = e.dst;
+    if (is_switch(e.src)) st.switch_die = e.src;
+    else if (is_switch(e.dst)) st.switch_die = e.dst;
     links.push_back(st);
     link_idx[e.link_id] = si;
     return si;
@@ -669,8 +675,10 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
         sw.used = std::max(0LL, sw.used - psz);
         sw.used_by_prio[pr] = std::max(0LL, sw.used_by_prio[pr] - psz);
         if (sw.active.count(pr)) {
-          const bool still_head = headroom_bytes > 0 && sw.used_by_prio[pr] > (long long)(headroom_bytes * 0.8);
-          const bool still_pool = shared_pool > 0 && sw.used > (long long)(shared_pool * 0.8);
+          const bool still_head = headroom_bytes > 0 &&
+              sw.used_by_prio[pr] > static_cast<long long>(static_cast<double>(headroom_bytes) * 0.8);
+          const bool still_pool = shared_pool > 0 &&
+              sw.used > static_cast<long long>(static_cast<double>(shared_pool) * 0.8);
           if (!still_head && !still_pool) {
             sw.active.erase(pr);
             sw.xon[pr]++;
@@ -1131,6 +1139,11 @@ inline bool load_trace(const std::string& path, std::vector<Flow>& flows, Params
     P.ecn_delay_us = jnum(pj->get("ecn_delay_us"), P.ecn_delay_us);
     P.pfc_delay_us = jnum(pj->get("pfc_delay_us"), P.pfc_delay_us);
     P.max_packets = (long long)jnum(pj->get("max_packets"), (double)P.max_packets);
+    const JVal* sdj = pj->get("switch_dies");
+    if (sdj && sdj->type == JVal::ARR) {
+      P.switch_dies.clear();
+      for (const JVal& x : sdj->arr) if (x.type == JVal::STR) P.switch_dies.insert(x.str);
+    }
     const JVal* dj = pj->get("dcqcn");
     if (dj && dj->type == JVal::OBJ) {
       P.dcqcn.enabled = jbool(dj->get("enabled"), false);

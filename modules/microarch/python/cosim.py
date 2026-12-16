@@ -566,44 +566,70 @@ def _packet_feedback_loop(
     max_iterations: int,
     convergence_tol_us: float,
 ) -> Dict[str, Any]:
-    """Fixed-point coupling of packet/credit fabric events back into kernel scoreboards."""
+    """Fixed-point coupling of packet/credit fabric events back into kernel scoreboards.
+
+    Each iteration schedules the co-sim timeline, releases the flows at their scheduler
+    times into the packet-mode fabric engine (credit / ECN / DCQCN / PFC), and feeds the
+    packet-level flow completion times back as `flow_end_override` until task/flow times
+    converge.  When the loop does not converge (iteration budget or packet fallback) the
+    packet simulation is re-run once with the final release times so the reported link
+    metrics and flow ends always belong to the returned timeline (review M-1/M-2).
+    """
     override: Dict[str, float] = {}
     prev_sig = None
     converged = False
     iterations = 0
     pres: Optional[Dict[str, Any]] = None
-    res: Optional[Dict[str, Any]] = None
     last_changed = 0.0
-    for it in range(max(1, int(max_iterations))):
-        iterations = it + 1
-        res = _cosim_python(trace, flow_end_override=override)
-        sig = tuple((t["task_id"], round(t["start_us"], 6), round(t["end_us"], 6)) for t in res["tasks"])
+    # Explicit flow_id <-> packet msg_id mapping (non `msg:` flows are wrapped, never dropped).
+    id_map: Dict[str, str] = {}
+    rev_map: Dict[str, str] = {}
+
+    def _msg_id_for(fid: str) -> str:
+        return fid[4:] if fid.startswith("msg:") else f"cosim:{fid}"
+
+    for f in trace["flows"]:
+        fid = str(f["flow_id"])
+        mid = _msg_id_for(fid)
+        id_map[fid] = mid
+        rev_map[f"msg:{mid}"] = fid
+
+    def _messages_for(res: Dict[str, Any]) -> List[FabricMessage]:
         msgs: List[FabricMessage] = []
         for f, fr in zip(trace["flows"], res["flows"]):
             if not f.get("edges"):
                 continue
             fid = str(f["flow_id"])
-            msg_id = fid[4:] if fid.startswith("msg:") else fid
             msgs.append(FabricMessage(
-                msg_id=msg_id, src_gpu=int(f.get("src_gpu", 0)), dst_gpu=int(f.get("dst_gpu", 0)),
+                msg_id=id_map[fid], src_gpu=int(f.get("src_gpu", 0)), dst_gpu=int(f.get("dst_gpu", 0)),
                 size_bytes=int(f.get("size_bytes", 0)), protocol=str(f.get("protocol") or "auto"),
                 phase=int(f.get("phase", 0)), kind=str(f.get("kind") or "data"),
                 ready_us=float(fr.get("release_us", 0.0)),
                 metadata={"pfc_priority": int(f.get("pfc_priority", 0) or 0)},
             ))
-        if not msgs:
-            converged = True
-            break
-        pres = simulate_memio(
+        return msgs
+
+    def _run_packet(msgs: List[FabricMessage]) -> Dict[str, Any]:
+        return simulate_memio(
             topology, fabric_stream=FabricMessageStream(messages=msgs), fidelity="packet",
             dcqcn=fabric_dcqcn, max_packets=max(1000, int(max_packets)), backend="python",
         )
+
+    for it in range(max(1, int(max_iterations))):
+        iterations = it + 1
+        res = _cosim_python(trace, flow_end_override=override)
+        sig = tuple((t["task_id"], round(t["start_us"], 6), round(t["end_us"], 6)) for t in res["tasks"])
+        msgs = _messages_for(res)
+        if not msgs:
+            converged = True
+            break
+        pres = _run_packet(msgs)
         fs = {str(row["flow_id"]): float(row["end_us"]) for row in pres.get("metadata", {}).get("flow_summary", [])}
         new_override: Dict[str, float] = {}
-        for f in trace["flows"]:
-            fid = str(f["flow_id"])
-            if fid in fs:
-                new_override[fid] = max(float(fs[fid]), 0.0)
+        for fid in id_map:
+            pk = f"msg:{id_map[fid]}"
+            if pk in fs:
+                new_override[fid] = max(float(fs[pk]), 0.0)
         same_override = (len(new_override) == len(override)) and all(
             abs(new_override[k] - override[k]) <= convergence_tol_us for k in new_override
         )
@@ -616,31 +642,52 @@ def _packet_feedback_loop(
             break
         if converged:
             break
-    if res is None:
-        res = _cosim_python(trace, flow_end_override=override)
-    # Align final task/flow timing with the last converged packet override.
+
+    # Final timeline with the last flow-end override.
     res = _cosim_python(trace, flow_end_override=override)
+    recomputed = False
+    metrics_stale = False
+    if pres is not None and not converged:
+        final_msgs = _messages_for(res)
+        if final_msgs:
+            try:
+                pres = _run_packet(final_msgs)
+                recomputed = True
+            except Exception:
+                metrics_stale = True
     if pres is not None:
         res["link_metrics"] = pres.get("link_metrics", res["link_metrics"])
         pfs = {str(row["flow_id"]): row for row in pres.get("metadata", {}).get("flow_summary", [])}
+        unmapped = 0
         for fr in res["flows"]:
-            row = pfs.get(str(fr["flow_id"]))
+            fid = str(fr["flow_id"])
+            row = pfs.get(f"msg:{id_map.get(fid, fid)}")
             if row is not None:
                 fr["end_us"] = round(float(row["end_us"]), 6)
                 fr["latency_us"] = round(float(row["latency_us"]), 6)
                 fr["packet_feedback"] = True
+            else:
+                unmapped += 1
+        # Keep headline totals consistent with the (possibly recomputed) flow ends.
+        res["total_us"] = round(max(
+            [float(t["end_us"]) for t in res["tasks"]] + [float(f["end_us"]) for f in res["flows"]] + [0.0],
+        ), 6)
         res["metadata"]["packet_feedback"] = {
             "fabric_fidelity": "packet", "iterations": int(iterations), "converged": bool(converged),
             "override_flows": len(override), "last_delta_us": round(float(last_changed), 6),
             "num_packets": int(pres.get("metadata", {}).get("num_packets", 0)),
             "packet_mode_fallback": bool(pres.get("metadata", {}).get("packet_mode_fallback", False)),
             "dcqcn": pres.get("metadata", {}).get("dcqcn", {"enabled": False}),
+            "recomputed_final_pass": bool(recomputed),
+            "metrics_stale": bool(metrics_stale),
+            "unmapped_flows": int(unmapped),
             "engine": "python+packet",
         }
     else:
         res["metadata"]["packet_feedback"] = {
             "fabric_fidelity": "packet", "iterations": int(iterations), "converged": False,
-            "override_flows": 0, "num_packets": 0, "engine": "python",
+            "override_flows": 0, "num_packets": 0, "recomputed_final_pass": False,
+            "metrics_stale": False, "unmapped_flows": 0, "engine": "python",
         }
     res["metadata"]["engine"] = "python+packet"
     res["engine"] = "python+packet"

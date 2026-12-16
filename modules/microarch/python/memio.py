@@ -415,6 +415,12 @@ def _apply_memory_model(
     optional observation traces: `MemRequest.metadata["observed_after"]` lists request
     ids whose effects this access claims to have observed.  Violations are recorded under
     `model_violations` / `model_violation_examples` (`memory_model_pass` is False).
+
+    Scope notes (review M-4):
+      - SC is modelled as a single global serialization point (no separate per-GPU program
+        order queue); TSO/RCpc track per-GPU state.
+      - The TSO store buffer is pruned as time advances (entries whose visibility time has
+        passed are dropped), so long streams stay O(active window) instead of O(n).
     """
     if model == "none" or not requests:
         return
@@ -432,7 +438,8 @@ def _apply_memory_model(
     store_buf_lat = float(cal["tso_store_buffer_lat_us"])
     gpu_ready: Dict[int, float] = {}
     sc_free = 0.0
-    pending_stores: Dict[int, List[Tuple[int, float]]] = {}
+    # per-GPU store buffer as (address, visible_at_us); pruned as time advances
+    pending_stores: Dict[int, deque] = {}
     checked = 0
     violations = 0
     samples: List[Dict[str, Any]] = []
@@ -449,16 +456,18 @@ def _apply_memory_model(
             pen += max(0.0, start - ready) + order_lat
             sc_free = start + order_lat
         elif model == "tso":
+            pend = pending_stores.setdefault(gpu, deque())
+            while pend and pend[0][1] <= ready + 1e-12:
+                pend.popleft()
             if r.kind == "write":
-                pending_stores.setdefault(gpu, []).append((addr, ready + store_buf_lat))
+                pend.append((addr, ready + store_buf_lat))
                 summary["store_buffer_drain_us"] += store_buf_lat
             elif r.kind == "read":
-                for (paddr, vis) in pending_stores.get(gpu, []):
-                    if vis > ready + 1e-12:
-                        if addr == paddr and addr >= 0:
-                            pen += (vis - ready)
-                        else:
-                            summary["store_buffer_bypasses"] += 1
+                for (paddr, vis) in pend:
+                    if addr == paddr and addr >= 0:
+                        pen += (vis - ready)
+                    else:
+                        summary["store_buffer_bypasses"] += 1
                 if pen > 0.0:
                     gpu_ready[gpu] = max(gpu_ready.get(gpu, 0.0), ready + pen)
         elif model == "rcpc":
@@ -1770,6 +1779,7 @@ def _export_io_flows(flows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def _simulate_via_cpp(
     flows: List[Dict[str, Any]], fidelity: str, ecn_delay_us: float, pfc_delay_us: float,
     max_packets: int, use_dcqcn: bool, dcqcn_cfg: Dict[str, Any], cpp_bin: Optional[str] = None,
+    switch_dies: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     import json
     import os
@@ -1784,6 +1794,8 @@ def _simulate_via_cpp(
         "params": {
             "ecn_delay_us": float(ecn_delay_us), "pfc_delay_us": float(pfc_delay_us),
             "max_packets": int(max_packets),
+            # Authoritative switch-die list (review M-5): the C++ engine must not guess from names.
+            "switch_dies": sorted({str(x) for x in (switch_dies or [])}),
             "dcqcn": {
                 "enabled": bool(use_dcqcn),
                 "alpha": float(dcqcn_cfg.get("alpha", 0.5)),
@@ -1893,6 +1905,7 @@ def simulate_memio(
                 sim = _simulate_via_cpp(
                     flows, fidelity, ecn_delay_us, pfc_delay_us, max_packets,
                     use_dcqcn, dcqcn_cfg, cpp_bin=cpp_bin,
+                    switch_dies=[d.id for d in topology.dies_by_kind("switch")],
                 )
                 engine_used = "cpp"
             except Exception as exc:

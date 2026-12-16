@@ -20,7 +20,7 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from contracts.topology import IO_CAL_OVERRIDABLE_KEYS, load_io_calibration  # noqa: E402
+from contracts.topology import IO_CAL_OVERRIDABLE_KEYS  # noqa: E402
 
 DEFAULT_CAL = os.path.join(REPO_ROOT, "modules", "microarch", "config", "calibration_io.json")
 ARCH_KEYS = set(IO_CAL_OVERRIDABLE_KEYS)
@@ -136,8 +136,15 @@ def apply_measurements(
             if section == "energy" and sub.startswith("pj_per_byte."):
                 kind = sub.split(".", 1)[1]
                 eb = out["defaults"].setdefault("energy", {}).setdefault("pj_per_byte", {})
+                if not eb:
+                    raise ValueError(
+                        f"cannot apply {key!r}: calibration file has no defaults.energy.pj_per_byte table "
+                        "(add an energy.pj_per_byte map to the base calibration first)"
+                    )
                 if kind not in eb:
-                    raise ValueError(f"unknown measurement key {key!r}")
+                    raise ValueError(
+                        f"unknown measurement key {key!r}; known link kinds: {sorted(eb.keys())}"
+                    )
                 eb[kind] = _validate_positive(key, raw_val)
                 pkey = "energy"
             else:

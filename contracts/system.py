@@ -18,7 +18,7 @@ import json
 import os
 import warnings
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from .schemas import SCHEMA_VERSION, _check_schema_version
 

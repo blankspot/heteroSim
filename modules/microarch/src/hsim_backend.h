@@ -366,8 +366,16 @@ class FabricFeedbackBackend : public IMemBackend {
     fabric_requests_ = fabric_stalled_ = scoreboard_stall_cycles_ = 0;
   }
   void advance(const std::vector<MemReq>& nr, uint32_t B, std::vector<Done>& done) override {
+    ++advance_stamp_;
+    // Drop stale entries (requests that never produced a Done) so the map stays bounded (review M-8).
+    if (req_bytes_.size() > kPruneThreshold) {
+      for (auto it = req_bytes_.begin(); it != req_bytes_.end();) {
+        if (advance_stamp_ - it->second.second > kPruneWindow) it = req_bytes_.erase(it);
+        else ++it;
+      }
+    }
     for (const MemReq& r : nr) {
-      if (is_remote(c_, r)) req_bytes_[r.gseq] = (uint64_t)c_.line_bytes;
+      if (is_remote(c_, r)) req_bytes_[r.gseq] = {(uint64_t)c_.line_bytes, advance_stamp_};
     }
     inner_->advance(nr, B, done);
     const uint64_t now = clock_ ? clock_->now() : (uint64_t)B;
@@ -375,7 +383,7 @@ class FabricFeedbackBackend : public IMemBackend {
       if (!d.remote) continue;
       auto it = req_bytes_.find(d.gseq);
       if (it == req_bytes_.end()) continue;
-      const uint64_t bytes = it->second;
+      const uint64_t bytes = it->second.first;
       req_bytes_.erase(it);
       const uint64_t fd = fabric_.submit(now, bytes);
       fabric_requests_++;
@@ -396,7 +404,10 @@ class FabricFeedbackBackend : public IMemBackend {
   std::unique_ptr<IMemBackend> inner_;
   SharedCycleClock* clock_;
   CycleFabric fabric_;
-  std::unordered_map<uint64_t, uint64_t> req_bytes_;
+  std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> req_bytes_;  // gseq -> (bytes, stamp)
+  uint64_t advance_stamp_ = 0;
+  static constexpr size_t kPruneThreshold = 8192;
+  static constexpr uint64_t kPruneWindow = 4096;
   uint64_t fabric_requests_ = 0, fabric_stalled_ = 0, scoreboard_stall_cycles_ = 0;
 };
 

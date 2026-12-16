@@ -373,7 +373,9 @@ class SteadyStateServingModel:
                 converged = True
                 break
             est_conc = next_conc
-        assert res is not None
+        if res is None:
+            # Explicit failure instead of `assert` (stripped under `python -O`, review M-7).
+            raise RuntimeError("open-loop QPS sizing failed to evaluate any concurrency point")
         # Add M/G/1-style queueing delay if offered QPS approaches or exceeds server goodput
         cap_qps = max(1e-6, res["goodput_req_s"])
         rho = min(0.98, max(0.0, qps / cap_qps))
