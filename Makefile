@@ -6,7 +6,7 @@ MICROARCH_DIR = modules/microarch
 .PHONY: all cpu gpu heterosim_cpu heterosim_cpu_chk heterosim_gpu heterosim_gpu_chk \
         check check-invariance check-golden check-order check-order-gpu \
         asan ubsan sensitivity test-microarch test-kernel test-framework test-serving \
-        test-orchestrator test-all clean
+        test-orchestrator test-layers test-all clean
 
 all: heterosim_cpu
 cpu: heterosim_cpu
@@ -70,7 +70,11 @@ test-serving:
 test-orchestrator: heterosim_cpu
 	PYTHONPATH=. python3 orchestrator/tests/test_orchestrator.py
 
-test-all: check-invariance check-golden test-microarch test-kernel test-framework test-serving test-orchestrator
+# Layer-by-layer coverage suite (contracts -> L1 -> L2 -> L3 -> L4 -> orchestrator -> tools)
+test-layers: heterosim_cpu
+	PYTHONPATH=. python3 tests/test_layer_coverage.py
+
+test-all: check-invariance check-golden test-microarch test-kernel test-framework test-serving test-orchestrator test-layers
 
 clean:
 	$(MAKE) -C $(MICROARCH_DIR) clean
