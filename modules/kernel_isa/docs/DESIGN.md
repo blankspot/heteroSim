@@ -106,3 +106,17 @@ Layer 2 在既有算子 Oracle 路径（`fast_oracle.py` / `cycle_oracle.py` / `
 - `l2_io/collectives.py`：SHARP 上行归约消息经 `FabricMessage.src_die/dst_die` 路由到 leaf/spine 并插入 `switch_reduce` 虚拟链路（下行广播不重复计入归约）；跨节点 `hierarchical` RHD 为双向步进交换；`broadcast(algo="tree")` 按树层并发 phase 组织。
 - `io_cli.py`：支持 `--autotune`、`--objective`、`--autotune-fidelity`、`--autotune-topk`、`--autotune-cache`、`--no-autotune-cache`、`--algo ...|flat|autotune`、`--backend cpp|auto`、`--dcqcn`、`--io-cal-file` 等。
 - `modules/microarch/python/cosim.py` 提供联合时间轴 co-sim（含 `clock="cycle"` 与 `fabric_fidelity="packet"`），可与 `L2IoEngine.plan()` 生成的 `FabricMessageStream` 组合使用。
+
+## 9. 算子供给链扩展：ATOM / TileLang / ROCm 底层库（`op_catalog.py`）
+
+为扩大 L1/L2 可用算子覆盖，Layer 2 新增 `src/op_catalog.py` 与资产 `assets/operator_catalog.json`：
+
+- **SGLang-ATOM 插件架构**：`ATOMPluginRegistry` 与 `resolve_operator_backend()` 建模 ATOM 后端路径注册/分发；框架通过 ATOM 注册的 `aiter` / `mori` / `rccl` 路径调用优化内核；当 AITER 不覆盖某精度或变体（例如 gfx950 BF16 FMoE）时，按 fallback 链调度 ATOM 管理的优化 HIP / Triton 内核。支持运行时 `register_atom_plugin()` 扩展自定义插件。
+- **TileLang 自定义算子补位**：`tilelang` backend 具备 Wave64 / LDS swizzle 特征（`lds_bytes`、`valu_scale`、`isa_eta`），用于填补非标准精度（如 MI300X BF16 FlashAttention 变体）与激活/归一化等热点算子；可通过 profile `use_tilelang`、`tilelang_kernels`、`prefer_tilelang_roles` 或逐算子 `operator_backends` 指定。
+- **ROCm 底层库兜底**：`hipblaslt`（GEMM）、`flash_attn_rocm`（Attention）、`triton_amd`（通用 elementwise/reduction/MoE）与 `pytorch` eager 组成逐级兜底链，统一输出 `backend` / `provider` / `plugin` / `kernel` / `via_atom` / `fallback_chain` 元数据。
+- **新增可仿真算子**：`activation`（SiLU/GeLU/SwiGLU 等）、`norm`（RMSNorm/LayerNorm）、`rope`、`kv_cache`（paged append/gather/swap）、`quant` / `dequant`、`dsa_indexer`、`sampling`、`moe_align` / `moe_permute`、`embedding` 及稀疏/滑窗 attention 变体；由 `estimate_operator_work()` 统一计算 FLOPs / HBM / VALU / SFU / scatter 工作负载。
+- **双模式同步实现**：
+  - `fast_oracle.py::run_operator()` 使用后端 traits + Roofline/Wave/DVFS 物理模型评估新算子，并让现有 GEMM/FMoE/Attention 等按后端效率修正；
+  - `cycle_oracle.py::run_operator()` 根据算子工作负载与后端 traits（Wave64、LDS staging、VALU/SFU/MFMA 指令配比）合成 `.htr` 并在 Layer 1 微架构上执行；
+  - `contracts/oracle.py` 的 `OperatorOracle` 协议同步新增 `run_operator()`，`run_glue_stream()` 新增可选 `backend` / `op_meta` 参数（默认保持向后兼容）。
+- **CLI 与套件**：`evaluate_operator_suite(..., suite="extended")` / `evaluate_extended_operator_suite()` 可评测新增算子；CLI 支持 `--suite extended`、`--operator-backend`、`--profile-json`、`--catalog`、`--list-operators`、`--list-backends`。

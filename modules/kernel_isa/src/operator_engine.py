@@ -12,6 +12,13 @@ from contracts import KernelCostReport, OperatorCostRecord, validate_mode
 from .cycle_oracle import KernelSimCache
 from .fast_oracle import CalibratedAnalyticCache
 from .gpu_registry import apply_manifest_to_gpu, default_manifest_path, get_gpu_config
+from .op_catalog import (
+    get_operator_catalog,
+    infer_role,
+    normalize_precision,
+    resolve_operator_backend,
+    resolve_tag_role,
+)
 
 
 def create_operator_oracle(
@@ -56,6 +63,73 @@ def default_operator_benchmark_spec(gpu: Dict[str, Any]) -> List[Dict[str, Any]]
     ]
 
 
+def extended_operator_benchmark_spec(gpu: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """
+    Extended operator suite covering the operator supply chain added for L1/L2:
+    activations, norms, RoPE, paged KV cache, quant/dequant, DSA indexer, sampling,
+    MoE align/permute and embedding gather (in addition to the default 7-op suite).
+    """
+    return [
+        {"name": "activation_swiglu_bf16", "op_type": "activation", "M": 512, "H": 7168, "kind": "swiglu", "precision": "bf16"},
+        {"name": "norm_rmsnorm_bf16", "op_type": "norm", "M": 512, "H": 7168, "kind": "rmsnorm", "precision": "bf16"},
+        {"name": "rope_qk_bf16", "op_type": "rope", "tokens": 512, "n_heads": 128, "head_dim": 128, "precision": "bf16"},
+        {"name": "kv_cache_append_paged", "op_type": "kv_cache", "seqs": 16, "q_len": 1, "kv_heads": 8, "head_dim": 128, "kv_len": 4096, "kv_bpe": 2.0, "mode": "append"},
+        {"name": "quant_fp8_blockwise", "op_type": "quant", "M": 512, "K": 7168, "in_precision": "bf16", "out_precision": "fp8", "scheme": "blockwise"},
+        {"name": "dsa_indexer_fp8", "op_type": "dsa_indexer", "M": 256, "H": 7168, "indexer_dim": 128, "kv_len": 4096, "topk": 2048, "precision": "fp8"},
+        {"name": "sampling_top_p", "op_type": "sampling", "M": 16, "vocab": 129280, "kind": "top_p", "precision": "fp32"},
+        {"name": "moe_align_bf16", "op_type": "moe_align", "M": 512, "topk": 8, "H": 7168, "precision": "bf16"},
+        {"name": "embedding_gather_bf16", "op_type": "embedding", "tokens": 512, "vocab": 129280, "H": 7168, "precision": "bf16"},
+    ]
+
+
+def _resolve_spec_backend(spec: Dict[str, Any], gpu: Dict[str, Any], profile: Optional[Dict[str, Any]],
+                          operator_backend: str = "", catalog_path: str = "") -> Dict[str, Any]:
+    op_type = str(spec.get("op_type", "")).lower()
+    if op_type == "gemm":
+        prec = spec.get("precision", "fp8")
+    elif op_type in ("fmoe", "fmoe_s2"):
+        prec = spec.get("precision", "fp8")
+    elif op_type in ("mla_decode", "mla_attn"):
+        prec = spec.get("precision", "fp8")
+    elif op_type == "glue":
+        prec = spec.get("precision", "bf16")
+    else:
+        prec = spec.get("precision") or spec.get("in_precision") or "bf16"
+    role = str(spec.get("role") or spec.get("co_role") or "").strip()
+    if not role:
+        if op_type == "glue":
+            role, _ = resolve_tag_role(spec.get("tag", spec.get("name", "")))
+        else:
+            role = infer_role(op_type, normalize_precision(prec, "bf16"), spec)
+    return resolve_operator_backend(
+        role or op_type,
+        arch=gpu["gfx_arch"],
+        precision=normalize_precision(prec, "bf16"),
+        profile=profile,
+        backend=spec.get("backend") or operator_backend,
+        params=spec,
+        catalog_path=catalog_path,
+    )
+
+
+def _backend_metadata(res: Dict[str, Any]) -> Dict[str, Any]:
+    if not res:
+        return {}
+    return {
+        "selected_backend": res.get("backend", ""),
+        "backend": res.get("backend", ""),
+        "backend_role": res.get("role", ""),
+        "provider": res.get("provider", ""),
+        "plugin": res.get("plugin", ""),
+        "kernel": res.get("kernel_name", ""),
+        "via_atom": bool(res.get("via_atom", False)),
+        "selected_by": res.get("selected_by", ""),
+        "fallback_used": bool(res.get("fallback_used", False)),
+        "fallback_chain": list(res.get("fallback_chain") or []),
+        "supported": bool(res.get("supported", False)),
+    }
+
+
 def evaluate_operator_suite(
     gpu_key: str = "mi300x",
     mode: str = "fast",
@@ -63,6 +137,10 @@ def evaluate_operator_suite(
     ops: Optional[List[Dict[str, Any]]] = None,
     manifest_path: str = "",
     oracle=None,
+    suite: str = "default",
+    operator_backend: str = "",
+    profile: Optional[Dict[str, Any]] = None,
+    catalog_path: str = "",
     **oracle_kwargs,
 ) -> KernelCostReport:
     """Evaluate a suite of operators and emit a canonical KernelCostReport contract."""
@@ -79,7 +157,12 @@ def evaluate_operator_suite(
     if oracle is None:
         oracle = create_operator_oracle(mode=m, microarch_mode=ma_mode, **oracle_kwargs)
 
-    op_list = ops if ops is not None else default_operator_benchmark_spec(gpu)
+    if ops is not None:
+        op_list = ops
+    elif str(suite).lower() in ("extended", "catalog", "full"):
+        op_list = extended_operator_benchmark_spec(gpu)
+    else:
+        op_list = default_operator_benchmark_spec(gpu)
     records: List[Dict[str, Any]] = []
     t0 = time.perf_counter()
 
@@ -93,6 +176,9 @@ def evaluate_operator_suite(
         name = spec["name"]
         co_name = ""
         cycles = 0
+        res_backend = _resolve_spec_backend(spec, gpu, profile, operator_backend=operator_backend, catalog_path=catalog_path)
+        eff_backend = res_backend.get("backend", "") if res_backend.get("supported") else ""
+        b_meta = {"backend": eff_backend} if eff_backend else {}
 
         if op_type == "gemm":
             M, N, K = int(spec["M"]), int(spec["N"]), int(spec["K"])
@@ -109,6 +195,12 @@ def evaluate_operator_suite(
             else:
                 g_bm, g_bn, g_bk = (BM, BN, BK)
                 co_name = gpu["gemm_fp8"]
+            _explicit_b = bool(spec.get("backend") or operator_backend or profile)
+            if _explicit_b and res_backend.get("tile") and not spec.get("tile"):
+                try:
+                    g_bm, g_bn, g_bk = (int(res_backend["tile"][0]), int(res_backend["tile"][1]), int(res_backend["tile"][2]))
+                except (TypeError, ValueError, IndexError):
+                    pass
             m_tiles = max(1, math.ceil(M / g_bm))
             n_tiles = max(1, math.ceil(N / g_bn))
             ctas = m_tiles * n_tiles
@@ -118,7 +210,7 @@ def evaluate_operator_suite(
                 sharing_mode="gemm-2d", grid_dim=(m_tiles, n_tiles, 1),
                 op_meta={
                     "op_type": "gemm", "B_heads": 1, "M": M, "N": N, "K": K,
-                    "tile_bm": g_bm, "tile_bn": g_bn, "precision": prec,
+                    "tile_bm": g_bm, "tile_bn": g_bn, "precision": prec, **b_meta,
                 },
             )
             us = float(res["us"])
@@ -145,6 +237,7 @@ def evaluate_operator_suite(
                     "op_type": "mla_decode", "seqs": seqs, "q_len": q_len,
                     "heads_local": n_heads, "head_groups": head_grps,
                     "kv_len": kv_len, "kv_lora": 512, "qk_rope": 64, "kv_bpe": 1.0, "precision": "fp8",
+                    **b_meta,
                 },
             ))
         elif op_type == "fmoe":
@@ -171,7 +264,7 @@ def evaluate_operator_suite(
                 op_meta={
                     "op_type": "fmoe", "stage": 1, "active_exp": active_exp,
                     "eff_tok_per_exp": max(1, m_tiles * fbm), "moe_inter_local": n_local,
-                    "H": K, "tile_bm": fbm, "precision": prec,
+                    "H": K, "tile_bm": fbm, "precision": prec, **b_meta,
                 },
             )
             us = float(res["us"])
@@ -179,12 +272,27 @@ def evaluate_operator_suite(
         elif op_type == "glue":
             nbytes = int(spec.get("nbytes", 65536))
             vpl = int(spec.get("valu_per_line", 4))
-            us = float(oracle.run_glue_stream(arch, nbytes, valu_per_line=vpl, cus=cus, tag=name))
+            glue_backend = eff_backend if (spec.get("backend") or operator_backend or profile) else ""
+            try:
+                us = float(oracle.run_glue_stream(
+                    arch, nbytes, valu_per_line=vpl, cus=cus, tag=name,
+                    backend=glue_backend,
+                    op_meta={"precision": str(spec.get("precision", "bf16"))},
+                ))
+            except TypeError:
+                us = float(oracle.run_glue_stream(arch, nbytes, valu_per_line=vpl, cus=cus, tag=name))
         elif op_type in ("allreduce", "alltoall"):
             nbytes = int(spec.get("nbytes", 1048576))
             us = float(oracle.run_xgmi_comm(multi_arch, nbytes, mode=op_type, num_gpus=int(gpu.get("num_gpus", 8))))
         else:
-            raise ValueError(f"Unsupported op_type {op_type!r} in operator suite")
+            # Catalog/JIT/glue-style operators (activation, norm, rope, kv_cache, quant,
+            # dequant, dsa_indexer, sampling, moe_align, embedding, attention variants...)
+            if hasattr(oracle, "run_operator"):
+                res_op = oracle.run_operator(arch, op_type, params=spec, backend=eff_backend, cus=cus)
+                us = float(res_op.get("us", 0.0))
+                cycles = int(res_op.get("cycles", 0))
+            else:
+                raise ValueError(f"Unsupported op_type {op_type!r} in operator suite")
 
         rec = OperatorCostRecord(
             name=name,
@@ -196,6 +304,7 @@ def evaluate_operator_suite(
             params={k: v for k, v in spec.items() if k not in ("name", "op_type")},
             microarch_cycles=cycles,
             microarch_mode=ma_mode if m == "cycle" else "none",
+            metadata=_backend_metadata(res_backend),
         )
         records.append(rec.to_dict())
 
@@ -212,4 +321,20 @@ def evaluate_operator_suite(
         cache_hits=getattr(oracle, "cache_hits", 0),
         elapsed_s=round(elapsed, 4),
         manifest_path=mpath,
+    )
+
+
+def evaluate_extended_operator_suite(
+    gpu_key: str = "mi300x",
+    mode: str = "fast",
+    microarch_mode: str = "fast",
+    **kwargs,
+) -> KernelCostReport:
+    """Evaluate the extended catalog operator suite (activations/norm/RoPE/KV/quant/indexer/sampling/...)."""
+    return evaluate_operator_suite(
+        gpu_key=gpu_key,
+        mode=mode,
+        microarch_mode=microarch_mode,
+        suite="extended",
+        **kwargs,
     )

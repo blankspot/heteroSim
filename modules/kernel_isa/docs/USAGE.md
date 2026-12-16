@@ -149,3 +149,42 @@ python3 tools/calibrate_io.py --regress-axis2-axis7 --io-cal-file measured_io.js
 - 自动调优支持 `--objective latency|throughput|tail|energy|balanced` 与 `--autotune-fidelity flow|packet|shortlist_packet`（默认 `latency` + `flow`）；同时输出三维 `pareto_frontier` 与候选指标（`total_us`/`latency_p99_us`/`throughput_gbps`/`energy_uj`），选定算法后仍按请求的 `--fidelity`/`--backend`/`--dcqcn` 复算并返回最终报告。可通过 `--no-autotune-cache` 禁用缓存。
 - 链路故障降级：`set_link_failures(topology, ["rdma-nic-gpu0-r2-leaf0", ...])` 后重新创建 `L2IoEngine(topology=...)` 即可。
 - 标定导入会把相关 provenance 的 `status` 改为 `microbenchmark`（支持 `sharp.*` 与 `energy.pj_per_byte.<kind>`）；默认文件仍为 `uncalibrated_estimate`，避免把估计值误当实测值。
+
+## 7. 算子供给链：ATOM / TileLang / ROCm 底层库
+
+```bash
+# 查看可用算子目录与后端列表（aiter/mori/rccl/hip/tilelang/hipblaslt/flash_attn_rocm/triton_amd/pytorch）
+python3 -m modules.kernel_isa.cli --list-operators
+python3 -m modules.kernel_isa.cli --list-backends
+
+# 评测扩展算子套件（activation / norm / rope / kv_cache / quant / dsa_indexer / sampling / moe_align / embedding）
+python3 -m modules.kernel_isa.cli --mode fast --gpu mi355x --suite extended --out runs/ki_ext.json --analyze
+
+# 指定算子后端或加载框架 profile（含 use_atom/use_tilelang/tilelang_kernels/prefer_tilelang_roles 等）
+python3 -m modules.kernel_isa.cli --mode fast --gpu mi300x --suite extended --operator-backend tilelang
+python3 -m modules.kernel_isa.cli --mode fast --gpu mi300x --suite extended --profile-json runs/extracted_framework_profile.json
+```
+
+```python
+from modules.kernel_isa import (
+    resolve_operator_backend, evaluate_extended_operator_suite,
+    register_atom_plugin, list_available_operators, get_backend_traits,
+)
+
+# ATOM 插件分发 + 自动兜底（AITER -> ATOM HIP/Triton -> TileLang -> hipBLASLt/FlashAttention/Triton）
+res = resolve_operator_backend(
+    "fmha_prefill", arch="mi300x", precision="bf16",
+    profile={"use_atom": True, "prefer_tilelang_roles": ["fmha_prefill"]},
+)
+print(res["backend"], res["provider"], res["kernel_name"], res["fallback_chain"])
+
+# 注册自定义 ATOM 后端路径
+register_atom_plugin("my_hip_gemm", "hip", roles=["gemm_fp8"], arches=["gfx942"],
+                     precisions=["fp8"], kernel="my_hip_gemm_v2", priority=200)
+
+# 扩展算子套件（双模式：fast 解析模型 / cycle 合成 L1 .htr 轨迹）
+rep = evaluate_extended_operator_suite(gpu_key="mi300x", mode="fast", operator_backend="tilelang")
+```
+
+- profile/环境变量开关：`use_atom`、`atom_plugins`、`use_tilelang`、`tilelang_kernels`、`prefer_tilelang_roles`、`use_hipblaslt`、`use_flash_attn_rocm`、`use_triton_amd`、`disabled_backends`、`operator_backends`（也支持 `SGLANG_USE_ATOM` / `SGLANG_USE_TILELANG` / `SGLANG_TILELANG_KERNELS` / `DISABLED_BACKENDS` / `OPERATOR_BACKENDS` 环境变量提取）。
+- 默认行为保持向后兼容：AITER/MORI/RCCL 为中性基线；仅在 profile 显式切换或 AITER 不覆盖某变体（如 gfx950 BF16 FMoE、自定义激活）时才启用 TileLang/底层库路径。

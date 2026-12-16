@@ -14,7 +14,27 @@ from .src.gpu_registry import (
 )
 from .src.cycle_oracle import KernelSimCache
 from .src.fast_oracle import CalibratedAnalyticCache
-from .src.operator_engine import create_operator_oracle, default_operator_benchmark_spec, evaluate_operator_suite
+from .src.operator_engine import (
+    create_operator_oracle,
+    default_operator_benchmark_spec,
+    evaluate_extended_operator_suite,
+    evaluate_operator_suite,
+    extended_operator_benchmark_spec,
+)
+from .src.op_catalog import (
+    ATOMPluginRegistry,
+    OperatorBackendCatalog,
+    clear_custom_atom_plugins,
+    estimate_operator_work,
+    get_backend_traits,
+    get_operator_catalog,
+    list_atom_plugins,
+    list_available_operators,
+    list_backends,
+    load_operator_catalog,
+    register_atom_plugin,
+    resolve_operator_backend,
+)
 from .src.resource_planner import ResourcePlan, detect_host_resources, plan_simulation_resources
 from .analyzer import analyze_kernel_cost_report, compare_kernel_modes, format_markdown_report
 from .src.l2_io import L2IoEngine, format_io_report_markdown, plan_collective
@@ -38,7 +58,21 @@ __all__ = [
     "plan_simulation_resources",
     "create_operator_oracle",
     "default_operator_benchmark_spec",
+    "extended_operator_benchmark_spec",
     "evaluate_operator_suite",
+    "evaluate_extended_operator_suite",
+    "ATOMPluginRegistry",
+    "OperatorBackendCatalog",
+    "clear_custom_atom_plugins",
+    "estimate_operator_work",
+    "get_backend_traits",
+    "get_operator_catalog",
+    "list_atom_plugins",
+    "list_available_operators",
+    "list_backends",
+    "load_operator_catalog",
+    "register_atom_plugin",
+    "resolve_operator_backend",
     "analyze_kernel_cost_report",
     "compare_kernel_modes",
     "format_markdown_report",

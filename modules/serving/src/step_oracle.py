@@ -11,6 +11,11 @@ import threading
 
 from modules.framework_graph.src.adapter import pad_to_hip_graph_bucket, resolve_parallel_topology
 from modules.kernel_isa.src.gpu_registry import compute_moe_stage1_ctas
+from modules.kernel_isa.src.op_catalog import (
+    infer_role,
+    resolve_operator_backend,
+    resolve_tag_role,
+)
 from .moe_routing import compute_moe_routing_stats
 
 
@@ -83,6 +88,7 @@ class HeteroSimStepOracle:
         self._memo_inflight = {}
         self.oracle_calls = 0
         self.oracle_hits = 0
+        self._backend_resolution_cache = {}
 
         if "paged_attn" not in self.gpu:
             self.gpu["paged_attn"] = (
@@ -90,6 +96,62 @@ class HeteroSimStepOracle:
                 if self.gpu["gfx_arch"] == "gfx950"
                 else "pa_bf16_gqa8_mtp_msk1.co"
             )
+
+    def _resolve_operator_backend(self, role, op_type="", precision="bf16", params=None):
+        """Resolve ATOM/TileLang/ROCm-library backend for this profile/GPU (cached)."""
+        p = params or {}
+        r = str(role or "").strip()
+        if not r:
+            r = infer_role(op_type or "glue", precision, p)
+        key = (r, str(op_type or ""), str(precision))
+        if key in self._backend_resolution_cache:
+            return self._backend_resolution_cache[key]
+        try:
+            res = resolve_operator_backend(
+                r, arch=self.gpu["gfx_arch"], precision=precision,
+                profile=self.profile, params=p,
+            )
+        except Exception:
+            res = {"supported": False, "backend": "", "role": r}
+        self._backend_resolution_cache[key] = res
+        return res
+
+    def _backend_meta(self, role, op_type="", precision="bf16", params=None):
+        res = self._resolve_operator_backend(role, op_type, precision, params)
+        if not res.get("supported"):
+            return {}
+        b = res.get("backend", "")
+        if not b:
+            return {}
+        return {"backend": b}
+
+    def _glue_stream(self, arch, total_bytes, valu_per_line=4, cus=304, tag="glue"):
+        """
+        Profile-aware wrapper around oracle.run_glue_stream.  Legacy neutral AITER/MORI/RCCL
+        paths keep exact prior results; TileLang/Triton/HIP overrides only activate when the
+        profile explicitly chooses them (prefer_tilelang_roles / operator_backends / etc.).
+        """
+        role, op_type = resolve_tag_role(tag)
+        prec = "fp8" if op_type == "quant" else "bf16"
+        res = self._resolve_operator_backend(role, op_type, prec, {"tag": tag})
+        b = res.get("backend", "") if res.get("supported") else ""
+        prof = self.profile or {}
+        ob_map = prof.get("operator_backends") or {}
+        explicit = bool(
+            prof.get("operator_backend")
+            or (isinstance(ob_map, dict) and (role in ob_map or tag in ob_map or op_type in ob_map))
+            or role in set(prof.get("prefer_tilelang_roles") or [])
+            or role in set(prof.get("tilelang_kernels") or [])
+        )
+        if role == "glue_stream" and not explicit:
+            b = ""
+        try:
+            return self.cache.run_glue_stream(
+                arch, total_bytes, valu_per_line=valu_per_line, cus=cus,
+                tag=tag, backend=b, op_meta={"precision": prec},
+            )
+        except TypeError:
+            return self.cache.run_glue_stream(arch, total_bytes, valu_per_line=valu_per_line, cus=cus, tag=tag)
 
     def _resolve_precision(self, component="attn", prec_override=None, bpe_override=None):
         m = self.model
@@ -189,6 +251,16 @@ class HeteroSimStepOracle:
         prec, w_bpe = self._resolve_precision("attn", prec_override=precision, bpe_override=weight_bpe)
         gemm_co, (BM, BN, BK) = self._select_gemm_co_and_tile(M, prec, co_override=co_override)
         cus = self.gpu["cus"]
+        res_b = self._resolve_operator_backend(
+            infer_role("gemm", prec, {"M": M, "N": N, "K": K, "precision": prec}),
+            "gemm", prec, {"M": M, "N": N, "K": K, "precision": prec},
+        )
+        b_backend = res_b.get("backend", "") if res_b.get("supported") else ""
+        if b_backend and b_backend not in ("aiter", "mori", "rccl", "atom") and res_b.get("tile"):
+            try:
+                BM, BN, BK = int(res_b["tile"][0]), int(res_b["tile"][1]), int(res_b["tile"][2])
+            except (TypeError, ValueError, IndexError):
+                pass
         m_tiles = max(1, math.ceil(M / BM))
         n_tiles = max(1, math.ceil(N / BN))
         base_ctas = m_tiles * n_tiles
@@ -215,6 +287,8 @@ class HeteroSimStepOracle:
             "out_bpe": 2.0,
             "split_k": int(split_k),
         }
+        if b_backend:
+            meta["backend"] = b_backend
         return self.cache.run_real_co(
             arch, gemm_co, ctas, 4, k_iters, scale_ctas_cap=cus,
             sharing_mode="gemm-2d", grid_dim=(m_tiles, n_tiles, 1), op_meta=meta
@@ -225,6 +299,8 @@ class HeteroSimStepOracle:
         prec, w_bpe = self._resolve_precision("attn", prec_override=precision, bpe_override=weight_bpe)
         gemm_co, (BM, BN, BK) = self._select_gemm_co_and_tile(M, prec, co_override=co_override)
         cus = self.gpu["cus"]
+        res_b = self._resolve_operator_backend("bmm", "bmm", prec, {"B_heads": B_heads, "M": M, "N": N, "K": K, "precision": prec})
+        b_backend = res_b.get("backend", "") if res_b.get("supported") else ""
         m_tiles = max(1, math.ceil(M / BM))
         n_tiles = max(1, math.ceil(N / BN))
         ctas = max(1, B_heads * m_tiles * n_tiles)
@@ -243,6 +319,8 @@ class HeteroSimStepOracle:
             "out_bpe": 2.0,
             "split_k": 1,
         }
+        if b_backend:
+            meta["backend"] = b_backend
         return self.cache.run_real_co(
             arch, gemm_co, ctas, 4, k_iters, scale_ctas_cap=cus,
             sharing_mode="gemm-2d", grid_dim=(m_tiles, n_tiles, 1), op_meta=meta
@@ -319,7 +397,7 @@ class HeteroSimStepOracle:
             # local HBM still streams uncompressed input/output and the inline block-32 codec
             # quantizes/dequantizes all `(1 + 1/tp_gpus) * ar_bytes` elements across RS + AG phases.
             codec_bytes = max(16384, int(round(ar_bytes * (1.0 + 1.0 / float(tp_gpus)))))
-            codec_us = self.cache.run_glue_stream(
+            codec_us = self._glue_stream(
                 arch, codec_bytes, valu_per_line=codec_valu * 2, cus=cus, tag=f"qr_{qr_quant}_codec"
             )
             barrier_us = self._call_xgmi_comm(multi_arch, 64, mode="xgpu_barrier", num_gpus=tp_gpus)
@@ -365,6 +443,10 @@ class HeteroSimStepOracle:
             "kv_bpe": float(kv_bpe),
             "precision": kv_prec,
         }
+        _role_mla = "mla_decode_mtp" if use_mtp_co else "mla_decode"
+        res_b = self._resolve_operator_backend(_role_mla, "mla_decode", kv_prec, meta)
+        if res_b.get("supported") and res_b.get("backend"):
+            meta["backend"] = res_b["backend"]
         if kv_splits > 1:
             # Fused persistent MLA stores BF16 partial V (v_dim*2 B); unfused Triton stores FP32 partial latent (kv_lora*4 B)
             partial_bytes = (
@@ -402,6 +484,9 @@ class HeteroSimStepOracle:
             "kv_bpe": float(kv_bpe),
             "precision": fmha_prec,
         }
+        res_b = self._resolve_operator_backend("fmha_prefill", "fmha_prefill", fmha_prec, meta)
+        if res_b.get("supported") and res_b.get("backend"):
+            meta["backend"] = res_b["backend"]
         return self.cache.run_real_co(
             arch, prefill_co, fmha_ctas, 4, kv_iters, scale_ctas_cap=cus, op_meta=meta
         )["us"]
@@ -529,10 +614,10 @@ class HeteroSimStepOracle:
                     )
                     if (not fused_mla) and (not has_unfused_mla_glue):
                         dec_tok_rank = dec_seqs_rank * dec_q_len
-                        d_glue += self.cache.run_glue_stream(
+                        d_glue += self._glue_stream(
                             arch, dec_tok_rank * hl * (kv_lora + qk_rope) * 4, valu_per_line=4, cus=cus, tag="mla_unfused_q_concat"
                         )
-                        d_glue += self.cache.run_glue_stream(
+                        d_glue += self._glue_stream(
                             arch, dec_tok_rank * hl * kv_lora * 4, valu_per_line=4, cus=cus, tag="mla_unfused_out_transpose"
                         )
                     d_attn += dec_t
@@ -559,6 +644,9 @@ class HeteroSimStepOracle:
                         "kv_bpe": kv_bpe,
                         "precision": "fp8" if kv_bpe <= 1.05 else "bf16",
                     }
+                    _res_pa = self._resolve_operator_backend("paged_attn", "gqa_decode", pa_meta["precision"], pa_meta)
+                    if _res_pa.get("supported") and _res_pa.get("backend"):
+                        pa_meta["backend"] = _res_pa["backend"]
                     d_attn += self.cache.run_real_co(
                         arch, co_override or g["paged_attn"], pa_ctas, 4, kv_iters, scale_ctas_cap=cus, op_meta=pa_meta
                     )["us"]
@@ -569,6 +657,9 @@ class HeteroSimStepOracle:
             elif otype == "topk":
                 topk_ctas = max(1, int(math.ceil(M_a / 12.0)))
                 topk_meta = {"op_type": "topk", "M": int(M_a), "n_routed": int(pr.get("n_routed", m["n_routed"])), "topk": int(pr.get("topk", m["topk"]))}
+                _res_tk = self._resolve_operator_backend("topk", "topk", "bf16", topk_meta)
+                if _res_tk.get("supported") and _res_tk.get("backend"):
+                    topk_meta["backend"] = _res_tk["backend"]
                 d_ffn += self.cache.run_real_co(
                     arch, co_override or g["topk"], topk_ctas, 4, 1, scale_ctas_cap=cus, op_meta=topk_meta
                 )["us"]
@@ -604,6 +695,9 @@ class HeteroSimStepOracle:
                     "weight_bpe": moe_wb,
                     "act_bpe": 1.0 if moe_prec in ("fp8", "int8") else 2.0,
                 }
+                _res_moe = self._resolve_operator_backend("", "fmoe", moe_prec, s1_meta)
+                if _res_moe.get("supported") and _res_moe.get("backend"):
+                    s1_meta["backend"] = _res_moe["backend"]
                 t_moe_s1 = self.cache.run_real_co(
                     arch, fmoe_co, fmoe_ctas_s1, 4,
                     max(1, int(math.ceil(H / float(fk)))), scale_ctas_cap=cus,
@@ -628,6 +722,9 @@ class HeteroSimStepOracle:
                         "weight_bpe": moe_wb,
                         "act_bpe": 1.0 if moe_prec in ("fp8", "int8") else 2.0,
                     }
+                    _res_moe2 = self._resolve_operator_backend("", "fmoe", moe_prec, s2_meta)
+                    if _res_moe2.get("supported") and _res_moe2.get("backend"):
+                        s2_meta["backend"] = _res_moe2["backend"]
                     t_moe_s2 = self.cache.run_real_co(
                         arch, s2_co, d_active_exp * m_tiles_s2 * n_tiles_s2, 4,
                         max(1, int(math.ceil(inter_l / float(s2k)))), scale_ctas_cap=cus,
@@ -639,9 +736,9 @@ class HeteroSimStepOracle:
                 d_ffn += (t_moe_s1 + t_moe_s2)
                 if not has_mori_quant_glue and self.is_ep:
                     if mori_quant == "fp8-blockwise":
-                        d_glue += self.cache.run_glue_stream(arch, M_a * topk * H * 2, valu_per_line=12, cus=cus, tag="mori_fp8_blockwise")
+                        d_glue += self._glue_stream(arch, M_a * topk * H * 2, valu_per_line=12, cus=cus, tag="mori_fp8_blockwise")
                     elif mori_quant == "fp8-direct-cast":
-                        d_glue += self.cache.run_glue_stream(arch, M_a * topk * H * 2, valu_per_line=3, cus=cus, tag="mori_fp8_direct_cast")
+                        d_glue += self._glue_stream(arch, M_a * topk * H * 2, valu_per_line=3, cus=cus, tag="mori_fp8_direct_cast")
             elif otype == "fmoe_s2":
                 n_r, topk, exp_gpu, inter_l, H = pr["n_routed"], pr["topk"], pr["experts_per_gpu"], pr["moe_inter_local"], pr["H"]
                 moe_prec, moe_wb = self._resolve_precision("moe", prec_override=pr.get("precision"), bpe_override=pr.get("weight_bpe"))
@@ -666,6 +763,9 @@ class HeteroSimStepOracle:
                     "weight_bpe": moe_wb,
                     "act_bpe": 1.0 if moe_prec in ("fp8", "int8") else 2.0,
                 }
+                _res_moe2 = self._resolve_operator_backend("", "fmoe", moe_prec, s2_meta)
+                if _res_moe2.get("supported") and _res_moe2.get("backend"):
+                    s2_meta["backend"] = _res_moe2["backend"]
                 t_moe_s2 = self.cache.run_real_co(
                     arch, s2_co,
                     d_active_exp * m_tiles_s2 * n_tiles_s2, 4,
@@ -680,12 +780,12 @@ class HeteroSimStepOracle:
                 if phase == "decode_only":
                     if dec_seqs_rank > 0:
                         glue_toks = dec_seqs_rank * dec_q_len
-                        d_glue += self.cache.run_glue_stream(
+                        d_glue += self._glue_stream(
                             arch, glue_toks * pr["bytes_per_tok"], valu_per_line=pr.get("valu_per_line", 4), cus=cus, tag=pr.get("tag", op["name"])
                         )
                 else:
                     glue_toks = M_a
-                    d_glue += self.cache.run_glue_stream(
+                    d_glue += self._glue_stream(
                         arch, glue_toks * pr["bytes_per_tok"], valu_per_line=pr.get("valu_per_line", 4), cus=cus, tag=pr.get("tag", op["name"])
                     )
             elif otype == "comm_ep_dispatch":
@@ -700,6 +800,52 @@ class HeteroSimStepOracle:
             elif otype == "comm_tp_allreduce":
                 b = M_a * pr["bytes_per_tok"]
                 d_comm += self._sim_tp_allreduce(multi_arch, b)
+            elif otype in (
+                "activation", "norm", "rope", "kv_cache", "quant", "dequant",
+                "sampling", "dsa_indexer", "indexer", "moe_align", "moe_permute",
+                "embedding", "attention", "flash_attention",
+            ):
+                # Extended catalog operators (TileLang/ATOM/ROCm libs) from traced DAGs
+                cp = dict(pr)
+                if otype in ("activation", "norm", "quant", "dequant", "moe_align", "moe_permute"):
+                    cp.setdefault("M", int(M_a))
+                elif otype == "rope":
+                    cp.setdefault("tokens", int(M_a))
+                    cp.setdefault("n_heads", int(pr.get("n_heads", m.get("n_heads", 64))))
+                elif otype == "kv_cache":
+                    cp.setdefault("seqs", int(dec_seqs_rank if dec_seqs_rank > 0 else M_a))
+                    cp.setdefault("q_len", int(dec_q_len))
+                elif otype in ("dsa_indexer", "indexer"):
+                    cp.setdefault("M", int(M_a))
+                    cp.setdefault("H", int(m.get("H", 7168)))
+                elif otype == "embedding":
+                    cp.setdefault("tokens", int(M_a))
+                    cp.setdefault("H", int(m.get("H", 7168)))
+                elif otype == "sampling":
+                    cp.setdefault("M", int(max(1, dec_seqs_rank if dec_seqs_rank > 0 else M_a)))
+                elif otype in ("attention", "flash_attention"):
+                    cp.setdefault("pf_tokens", int(max(1, pf_tok_rank if pf_tok_rank > 0 else M_a)))
+                    cp.setdefault("pf_kv_len", int(max(pf_kv_len, cp["pf_tokens"])))
+                    cp.setdefault("heads_local", int(m.get("n_heads", 64) // max(1, self.attn_tp)))
+                op_prec = str(cp.get("precision") or cp.get("in_precision") or m.get("attn_precision") or m.get("weight_precision") or "bf16")
+                cp.setdefault("precision", op_prec)
+                role = str(op.get("co_role") or "").strip() or infer_role(otype, op_prec, cp)
+                res_op_b = self._resolve_operator_backend(role, otype, op_prec, cp)
+                backend = res_op_b.get("backend", "") if res_op_b.get("supported") else ""
+                if hasattr(self.cache, "run_operator"):
+                    r_op = self.cache.run_operator(arch, otype, params=cp, backend=backend, cus=cus)
+                    t_op = float(r_op.get("us", 0.0))
+                else:
+                    nbytes = int(cp.get("nbytes", 0) or 0)
+                    t_op = float(self._glue_stream(arch, max(128, nbytes), valu_per_line=int(cp.get("valu_per_line", 4)), cus=cus, tag=op["name"])) if nbytes else 0.0
+                if otype in ("dsa_indexer", "indexer", "attention", "flash_attention"):
+                    d_attn += t_op
+                elif otype == "embedding":
+                    d_proj += t_op
+                elif otype == "activation":
+                    d_ffn += t_op
+                else:
+                    d_glue += t_op
 
             return (
                 d_proj, d_attn, d_ffn, d_glue, d_comm,
@@ -846,11 +992,11 @@ class HeteroSimStepOracle:
                 )
                 if not fused_mla:
                     dec_tok_rank = dec_seqs_rank * dec_q_len
-                    unfused_mla_glue_us += self.cache.run_glue_stream(
+                    unfused_mla_glue_us += self._glue_stream(
                         arch, dec_tok_rank * heads_local * (m["kv_lora"] + m["qk_rope"]) * 4,
                         valu_per_line=4, cus=cus, tag="mla_unfused_q_concat"
                     )
-                    unfused_mla_glue_us += self.cache.run_glue_stream(
+                    unfused_mla_glue_us += self._glue_stream(
                         arch, dec_tok_rank * heads_local * m["kv_lora"] * 4,
                         valu_per_line=4, cus=cus, tag="mla_unfused_out_transpose"
                     )
@@ -976,20 +1122,20 @@ class HeteroSimStepOracle:
         rmsnorm_mult = 1.0 if (self.is_tp and self.profile.get("fused_allreduce_rmsnorm", False) and "-rms_norm" not in disabled_ops) else 2.0
         if unfused_nq:
             nq_us = rmsnorm_mult * (
-                self.cache.run_glue_stream(arch, act_bytes * 2, valu_per_line=4, cus=cus, tag="rmsnorm_unfused")
-                + self.cache.run_glue_stream(arch, int(act_bytes * 1.5), valu_per_line=4, cus=cus, tag="fp8_quant_unfused")
+                self._glue_stream(arch, act_bytes * 2, valu_per_line=4, cus=cus, tag="rmsnorm_unfused")
+                + self._glue_stream(arch, int(act_bytes * 1.5), valu_per_line=4, cus=cus, tag="fp8_quant_unfused")
             )
         else:
-            nq_us = rmsnorm_mult * self.cache.run_glue_stream(arch, act_bytes, valu_per_line=6, cus=cus, tag="rmsnorm_qnt")
-        glue_us = unfused_mla_glue_us + nq_us + self.cache.run_glue_stream(arch, kv_append_bytes + act_bytes // 4, valu_per_line=8, cus=cus, tag="rope_kv")
+            nq_us = rmsnorm_mult * self._glue_stream(arch, act_bytes, valu_per_line=6, cus=cus, tag="rmsnorm_qnt")
+        glue_us = unfused_mla_glue_us + nq_us + self._glue_stream(arch, kv_append_bytes + act_bytes // 4, valu_per_line=8, cus=cus, tag="rope_kv")
         if layer_type == "moe" and m["n_routed"] > 0:
-            glue_us += self.cache.run_glue_stream(arch, M_a * m["topk"] * H, valu_per_line=3, cus=cus, tag="moe_align")
-            glue_us += self.cache.run_glue_stream(arch, M_a * m["topk"] * H * 2, valu_per_line=1, cus=cus, tag="aten_copy_layout")
+            glue_us += self._glue_stream(arch, M_a * m["topk"] * H, valu_per_line=3, cus=cus, tag="moe_align")
+            glue_us += self._glue_stream(arch, M_a * m["topk"] * H * 2, valu_per_line=1, cus=cus, tag="aten_copy_layout")
             if self.is_ep:
                 if mori_quant == "fp8-blockwise":
-                    glue_us += self.cache.run_glue_stream(arch, M_a * m["topk"] * H * 2, valu_per_line=12, cus=cus, tag="mori_fp8_blockwise")
+                    glue_us += self._glue_stream(arch, M_a * m["topk"] * H * 2, valu_per_line=12, cus=cus, tag="mori_fp8_blockwise")
                 elif mori_quant == "fp8-direct-cast":
-                    glue_us += self.cache.run_glue_stream(arch, M_a * m["topk"] * H * 2, valu_per_line=3, cus=cus, tag="mori_fp8_direct_cast")
+                    glue_us += self._glue_stream(arch, M_a * m["topk"] * H * 2, valu_per_line=3, cus=cus, tag="mori_fp8_direct_cast")
 
         # E. Intra-Node xGMI3 / QuickReduce / MoRI-EP Communication (3D topology-aware)
         comm_us = 0.0
@@ -1159,7 +1305,7 @@ class HeteroSimStepOracle:
                     )
                     f_lm = pool.submit(self._sim_gemm, lm_tok_rank, vocab_local, H)
                     f_samp = pool.submit(
-                        self.cache.run_glue_stream, g["single_arch"], lm_tok_rank * vocab_local * 2, 4, cus, "sample_verify"
+                        self._glue_stream, g["single_arch"], lm_tok_rank * vocab_local * 2, 4, cus, "sample_verify"
                     )
                     d_layer = f_d.result() if f_d is not None else empty_layer
                     m_layer = f_m.result() if f_m is not None else d_layer
@@ -1177,7 +1323,7 @@ class HeteroSimStepOracle:
                     if m["moe_layers"] > 0 else d_layer
                 )
                 lm_head_us = self._sim_gemm(lm_tok_rank, vocab_local, H)
-                sample_us = self.cache.run_glue_stream(g["single_arch"], lm_tok_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="sample_verify")
+                sample_us = self._glue_stream(g["single_arch"], lm_tok_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="sample_verify")
 
             n_d = m["dense_layers"]
             n_m = m["moe_layers"]
@@ -1208,9 +1354,9 @@ class HeteroSimStepOracle:
                 )
                 seqs_rank = (q_dec * draft_tok_per_seq) if self.dp_size <= 1 else max(1, q_dec_max * draft_tok_per_seq)
                 eh_proj_us = self._sim_gemm(seqs_rank, H, 2 * H) if m.get("mtp_has_eh_proj") else 0.0
-                eh_norm_us = self.cache.run_glue_stream(g["single_arch"], seqs_rank * 2 * H * 2, valu_per_line=6, cus=cus, tag="mtp_eh_norm")
+                eh_norm_us = self._glue_stream(g["single_arch"], seqs_rank * 2 * H * 2, valu_per_line=6, cus=cus, tag="mtp_eh_norm")
                 draft_lm_us = self._sim_gemm(seqs_rank, vocab_local, H)
-                draft_sample_us = self.cache.run_glue_stream(g["single_arch"], seqs_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="mtp_sample")
+                draft_sample_us = self._glue_stream(g["single_arch"], seqs_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="mtp_sample")
                 draft_in_graph = (graph_mode == "full_graph" and p.get("spec_draft_graph_enabled", True))
                 draft_disp_us = p["draft_kernels"] * (p["host_hip_graph_us_per_kernel"] if draft_in_graph else p["host_eager_us_per_kernel"])
                 one_draft_us = (

@@ -6,6 +6,7 @@
 
 - **负责**：
   - SGLang / vLLM / AITER / MoRI Docker 镜像或 rootfs 源码 AST 静态提取，及完整启动命令 CLI / 环境变量解析（`image_extractor.py`）；
+  - 算子供给链探测（`extract_backend_plugins_from_tree` / `apply_env_overlay`）：SGLang-ATOM 插件层、TileLang 自定义 kernel、hipBLASLt / FlashAttention-ROCm / Triton-AMD 可用性及环境变量开关（`SGLANG_USE_ATOM`、`SGLANG_USE_TILELANG`、`SGLANG_TILELANG_KERNELS`、`OPERATOR_BACKENDS` 等），输出 `use_atom/use_tilelang/tilelang_kernels/prefer_tilelang_roles/disabled_backends/operator_backends` 与 provenance；
   - HuggingFace `config.json` 与内置大模型规格解析（MLA / GQA / DSA / MoE / MTP）、物理 HBM 权重切分与 KV Cache 容量预算（TP2/TP4/TP8 vs DP8+EP8、EPLB 冗余专家显存、FP8 KV Scale 开销）、HIP Graph 分桶与 `rocprofv3` Host/Glue 开销拟合（`adapter.py`）；
   - 计算图 DAG 构建与 `.co` 算子角色绑定：主体始终是 HF Config 规则合成 DAG；PyTorch `meta` 算子探测与 `rocprofv3` kernel summary 仅提供附加元数据（输出标记 `graph_structure=rule_spec_dag`、`trace_metadata_only=true`，不宣称捕获真实框架算子序列）（`dryrun_tracer.py`）；
   - 双模式统一入口（`pipeline.py`）与 7 份标准化实测 Profile 审计（`analyzer.py`）。

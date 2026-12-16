@@ -206,7 +206,7 @@ class MicroarchMetrics(_JsonMixin):
 class OperatorCostRecord(_JsonMixin):
     """Single operator or collective communication timing record."""
     name: str
-    op_type: str  # gemm | bmm | mla_decode | fmha_prefill | paged_attn | fmoe | glue | allreduce | alltoall
+    op_type: str  # gemm | bmm | mla_decode | fmha_prefill | paged_attn | fmoe | glue | activation | norm | rope | kv_cache | quant | dequant | dsa_indexer | sampling | moe_align | embedding | allreduce | alltoall
     arch: str
     mode: str  # "cycle" | "fast"
     latency_us: float

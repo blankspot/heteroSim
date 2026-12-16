@@ -54,8 +54,24 @@ class OperatorOracle(Protocol):
         valu_per_line: int = 4,
         cus: int = 304,
         tag: str = "glue",
+        backend: str = "",
+        op_meta: Optional[Dict[str, Any]] = None,
     ) -> float:
         """Return latency in microseconds for a memory-bound glue kernel (RMSNorm/RoPE/Quant)."""
+        ...
+
+    def run_operator(
+        self,
+        arch: str,
+        op_type: str,
+        params: Optional[Dict[str, Any]] = None,
+        backend: str = "",
+        cus: int = 304,
+    ) -> Dict[str, Any]:
+        """Evaluate a catalog operator (activation/norm/rope/kv_cache/quant/indexer/sampling/...).
+
+        Returns dict containing at least {'us': float}; implementations may include 'cycles'.
+        """
         ...
 
     def run_xgmi_comm(

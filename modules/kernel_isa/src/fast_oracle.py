@@ -19,6 +19,8 @@ import math
 import os
 from typing import Any, Dict, Optional, Tuple
 
+from .op_catalog import estimate_operator_work, get_backend_traits, normalize_backend
+
 
 # Published AMD Instinct CDNA3 / CDNA4 hardware parameters (matched 1:1 with hsim_arch.h).
 GPU_HW_SPECS: Dict[str, Dict[str, Any]] = {
@@ -370,6 +372,16 @@ class CalibratedAnalyticCache:
     # First-Principles Hardware Sub-Models
     # ------------------------------------------------------------------
     @staticmethod
+    def _backend_eta_scale(meta: Dict[str, Any]) -> float:
+        """Relative pipeline efficiency of non-AITER backends vs hand-tuned AITER ASM baseline."""
+        b = normalize_backend((meta or {}).get("backend", ""))
+        if not b or b in ("aiter", "mori", "rccl", "atom"):
+            return 1.0
+        tr = get_backend_traits(b)
+        base = 0.85
+        return max(0.4, min(1.0, float(tr.get("isa_eta", base)) / base))
+
+    @staticmethod
     def _mfma_flops_clk_cu(hw: Dict[str, Any], prec: str) -> float:
         p = str(prec).lower()
         if p in ("fp4", "fp6"):
@@ -572,6 +584,7 @@ class CalibratedAnalyticCache:
         meta: Dict[str, Any],
         isa_eta: float = 1.0,
     ) -> float:
+        isa_eta = float(isa_eta) * self._backend_eta_scale(meta)
         B = max(1, int(meta.get("B_heads", 1)))
         M = max(1, int(meta.get("M", 1)))
         N = max(1, int(meta.get("N", 128)))
@@ -659,6 +672,7 @@ class CalibratedAnalyticCache:
         meta: Dict[str, Any],
         isa_eta: float = 1.0,
     ) -> float:
+        isa_eta = float(isa_eta) * self._backend_eta_scale(meta)
         active_exp = max(1, int(meta.get("active_exp", 1)))
         eff_tok = max(1, int(meta.get("eff_tok_per_exp", 1)))
         inter_l = max(1, int(meta.get("moe_inter_local", 2048)))
@@ -820,6 +834,7 @@ class CalibratedAnalyticCache:
         reduce_bytes: int = 0,
         isa_eta: float = 1.0,
     ) -> float:
+        isa_eta = float(isa_eta) * self._backend_eta_scale(meta)
         seqs = max(1, int(meta.get("seqs", 1)))
         q_len = max(1, int(meta.get("q_len", 1)))
         hl = max(1, int(meta.get("heads_local", 16)))
@@ -877,6 +892,7 @@ class CalibratedAnalyticCache:
         meta: Dict[str, Any],
         isa_eta: float = 1.0,
     ) -> float:
+        isa_eta = float(isa_eta) * self._backend_eta_scale(meta)
         seqs = max(1, int(meta.get("seqs", 1)))
         q_len = max(1, int(meta.get("q_len", 1)))
         hl = max(1, int(meta.get("heads_local", 8)))
@@ -913,6 +929,7 @@ class CalibratedAnalyticCache:
         meta: Dict[str, Any],
         isa_eta: float = 1.0,
     ) -> float:
+        isa_eta = float(isa_eta) * self._backend_eta_scale(meta)
         pf_tok = max(1, int(meta.get("pf_tokens", 512)))
         pf_kv = max(pf_tok, int(meta.get("pf_kv_len", pf_tok)))
         hl = max(1, int(meta.get("heads_local", 16)))
@@ -1124,20 +1141,188 @@ class CalibratedAnalyticCache:
         )
         return round(us, 3)
 
-    def run_glue_stream(self, arch, total_bytes, valu_per_line=4, cus=304, tag="glue"):
-        self.sim_calls += 1
+    def _glue_stream_latency(self, arch, total_bytes, valu_per_line=4, cus=304, backend="", sfu_per_line=0):
         hw = self._hw(arch)
         nbytes = max(128.0, float(total_bytes))
         cap = min(max(1, int(cus)), int(hw["cus"]))
-        # A glue kernel launches ~1 WG per 4 KB of streaming tensor (bounded by GPU CUs)
+        b = normalize_backend(backend)
+        if b in ("", "aiter", "mori", "rccl", "atom") and int(sfu_per_line) == 0:
+            # Exact legacy AITER/neutral formula (keeps bit-compatible results for existing flows)
+            active_cus = max(1, min(cap, int(math.ceil(nbytes / 4096.0))))
+            bw = self._effective_hbm_bw_gbps(hw, active_cus, waves_per_cu=4, scattered=False)
+            t_mem_us = nbytes / (bw * 1e3)
+            valu_ops = (nbytes / float(hw["line_bytes"])) * float(valu_per_line) * 64.0
+            t_valu_us = valu_ops / (active_cus * float(hw["valu_ops_clk_cu"]) * float(hw["freq_boost_ghz"]) * 1e3)
+            return 0.75 * float(hw["launch_lat_us"]) + math.sqrt(t_mem_us * t_mem_us + t_valu_us * t_valu_us)
+        traits = get_backend_traits(b or "aiter")
         active_cus = max(1, min(cap, int(math.ceil(nbytes / 4096.0))))
-        bw = self._effective_hbm_bw_gbps(hw, active_cus, waves_per_cu=4, scattered=False)
+        bw = self._effective_hbm_bw_gbps(
+            hw, active_cus, waves_per_cu=max(1, int(traits.get("waves_per_cu", 4))), scattered=False,
+        )
         t_mem_us = nbytes / (bw * 1e3)
-        valu_ops = (nbytes / float(hw["line_bytes"])) * float(valu_per_line) * 64.0
+        lines = nbytes / float(hw["line_bytes"])
+        vscale = float(traits.get("valu_scale", 1.0))
+        valu_ops = lines * float(valu_per_line) * 64.0 * vscale
         t_valu_us = valu_ops / (active_cus * float(hw["valu_ops_clk_cu"]) * float(hw["freq_boost_ghz"]) * 1e3)
-        # Small glue kernels still incur hardware launch + wavefront drain latency
-        us = 0.75 * float(hw["launch_lat_us"]) + math.sqrt(t_mem_us * t_mem_us + t_valu_us * t_valu_us)
+        sfu_ops = lines * float(sfu_per_line) * 64.0 * vscale
+        t_sfu_us = (
+            sfu_ops / (active_cus * float(hw["sfu_ops_clk_cu"]) * float(hw["freq_boost_ghz"]) * 1e3)
+            if sfu_ops > 0.0 else 0.0
+        )
+        t_comp_us = math.sqrt(t_valu_us * t_valu_us + t_sfu_us * t_sfu_us)
+        launch = 0.75 * float(hw["launch_lat_us"]) * float(traits.get("launch_multiplier", 1.0))
+        return launch + math.sqrt(t_mem_us * t_mem_us + t_comp_us * t_comp_us)
+
+    def run_glue_stream(self, arch, total_bytes, valu_per_line=4, cus=304, tag="glue", backend="", op_meta=None):
+        self.sim_calls += 1
+        sfu_per_line = int((op_meta or {}).get("sfu_per_line", 0) or 0)
+        us = self._glue_stream_latency(
+            arch, total_bytes, valu_per_line=valu_per_line, cus=cus,
+            backend=backend, sfu_per_line=sfu_per_line,
+        )
         return round(us, 3)
+
+    def run_operator(self, arch, op_type, params=None, backend="", cus=304):
+        """
+        Evaluate a catalog operator (including new glue/activation/norm/rope/quant/KV/sampling/
+        indexer ops) with backend-aware first-principles cost modelling.
+        """
+        from .op_catalog import infer_role, resolve_operator_backend
+
+        self.sim_calls += 1
+        hw = self._hw(arch)
+        cap = min(max(1, int(cus)), int(hw["cus"]))
+        p = dict(params or {})
+        ot = str(op_type or "glue").lower().strip()
+        b_raw = normalize_backend(backend)
+        prec = str(p.get("precision") or p.get("in_precision") or "bf16")
+        role = infer_role(ot, prec, p)
+        res = resolve_operator_backend(role, arch=arch, precision=prec, backend=b_raw, params=p)
+        if not b_raw or b_raw == "atom" or b_raw.startswith("atom:"):
+            eff_backend = res.get("backend") or "aiter"
+        else:
+            eff_backend = b_raw
+        traits = get_backend_traits(eff_backend)
+        if res.get("tile") and not p.get("tile") and not p.get("tile_bm"):
+            p["tile"] = list(res["tile"])
+        b_meta = {"backend": eff_backend}
+
+        # Existing real-.co operator families keep their dedicated physical models.
+        if ot in ("gemm", "bmm"):
+            w = estimate_operator_work(ot, p)
+            tile = w["tile"] or (128, 128, 128)
+            meta = dict(p)
+            meta.setdefault("tile_bm", tile[0])
+            meta.setdefault("tile_bn", tile[1])
+            meta.setdefault("tile_bk", tile[2])
+            meta.setdefault("precision", w["precision"])
+            meta.setdefault("weight_bpe", w["weight_bpe"])
+            meta.setdefault("act_bpe", w["act_bpe"])
+            meta.setdefault("out_bpe", w["out_bpe"])
+            meta.update(b_meta)
+            ctas = max(1, int(p.get("ctas") or w.get("ctas_hint") or 1))
+            waves = max(1, int(p.get("waves", 4)))
+            us = self._eval_gemm_like(hw, ctas, waves, cap, meta, isa_eta=1.0)
+            return {"us": round(us, 3)}
+        if ot in ("mla_decode", "mla_attn"):
+            w = estimate_operator_work("mla_decode", p)
+            meta = dict(p)
+            meta.update(b_meta)
+            ctas = max(1, int(p.get("ctas") or w.get("ctas_hint") or 1))
+            waves = max(1, int(p.get("waves", 4)))
+            us = self._eval_mla_decode(
+                hw, ctas, waves, cap, meta,
+                reduce_bytes=int(p.get("reduce_bytes", 0) or 0), isa_eta=1.0,
+            )
+            return {"us": round(us, 3)}
+        if ot in ("fmha_prefill", "attention", "flash_attention", "sparse_attention", "sliding_attention"):
+            w = estimate_operator_work(ot, p)
+            meta = dict(p)
+            meta.setdefault("pf_tokens", int(p.get("pf_tokens", p.get("M", 512))))
+            meta.setdefault("pf_kv_len", int(p.get("pf_kv_len", p.get("kv_len", 4096))))
+            meta.setdefault("heads_local", int(p.get("heads_local", p.get("n_heads", 16))))
+            meta.setdefault("kv_heads_local", int(p.get("kv_heads_local", meta["heads_local"])))
+            meta.setdefault("qk_dim", int(p.get("qk_dim", p.get("head_dim", 128))))
+            meta.setdefault("v_dim", int(p.get("v_dim", meta["qk_dim"])))
+            meta.setdefault("kv_bpe", float(p.get("kv_bpe", 2.0)))
+            meta.update(b_meta)
+            ctas = max(1, int(p.get("ctas") or w.get("ctas_hint") or 1))
+            waves = max(1, int(p.get("waves", 4)))
+            us = self._eval_fmha_prefill(hw, ctas, waves, cap, meta, isa_eta=1.0)
+            return {"us": round(us, 3)}
+        if ot in ("gqa_decode", "gqa_attn", "paged_attn"):
+            w = estimate_operator_work("gqa_decode", p)
+            meta = dict(p)
+            meta.setdefault("seqs", int(p.get("seqs", 1)))
+            meta.setdefault("q_len", int(p.get("q_len", 1)))
+            meta.setdefault("heads_local", int(p.get("heads_local", 8)))
+            meta.setdefault("kv_heads_local", int(p.get("kv_heads_local", 1)))
+            meta.setdefault("head_dim", int(p.get("head_dim", 128)))
+            meta.setdefault("kv_len", int(p.get("kv_len", 1024)))
+            meta.setdefault("kv_bpe", float(p.get("kv_bpe", 2.0)))
+            meta.update(b_meta)
+            ctas = max(1, int(p.get("ctas") or w.get("ctas_hint") or 1))
+            waves = max(1, int(p.get("waves", 4)))
+            us = self._eval_gqa_decode(hw, ctas, waves, cap, meta, isa_eta=1.0)
+            return {"us": round(us, 3)}
+        if ot in ("fmoe", "fmoe_s1", "fmoe_s2"):
+            w = estimate_operator_work(ot, p)
+            meta = dict(p)
+            meta.setdefault("stage", int(p.get("stage", 2 if ot == "fmoe_s2" else 1)))
+            meta.setdefault("active_exp", int(p.get("active_exp", 1)))
+            meta.setdefault("eff_tok_per_exp", int(p.get("eff_tok_per_exp", 1)))
+            meta.setdefault("moe_inter_local", int(p.get("moe_inter_local", p.get("n_local", 2048))))
+            meta.setdefault("H", int(p.get("H", p.get("K", 7168))))
+            meta.setdefault("tile_bm", int(p.get("tile_bm", 32)))
+            meta.setdefault("precision", w["precision"])
+            meta.setdefault("weight_bpe", w["weight_bpe"])
+            meta.setdefault("act_bpe", w["act_bpe"])
+            meta.update(b_meta)
+            ctas = max(1, int(p.get("ctas") or w.get("ctas_hint") or 1))
+            waves = max(1, int(p.get("waves", 4)))
+            us = self._eval_fmoe(hw, ctas, waves, cap, meta, isa_eta=1.0)
+            return {"us": round(us, 3)}
+        if ot == "topk":
+            w = estimate_operator_work("topk", p)
+            meta = dict(p)
+            meta.update(b_meta)
+            ctas = max(1, int(p.get("ctas") or w.get("ctas_hint") or 1))
+            waves = max(1, int(p.get("waves", 4)))
+            us = self._eval_topk(hw, ctas, waves, cap, meta)
+            return {"us": round(us, 3)}
+
+        if ot == "glue":
+            g = estimate_operator_work("glue", p)
+            us = self._glue_stream_latency(
+                arch, g["hbm_bytes"], valu_per_line=int(g["valu_per_line"]),
+                cus=cus, backend=eff_backend, sfu_per_line=int(g["sfu_per_line"]),
+            )
+            return {"us": round(us, 3)}
+
+        # New catalog operators (activation / norm / rope / kv_cache / quant / dequant /
+        # sampling / dsa_indexer / moe_align / embedding / etc.)
+        w = estimate_operator_work(ot, p)
+        nbytes = float(w["hbm_bytes"])
+        flops = float(w["flops"])
+        valu_scale = float(traits.get("valu_scale", 1.0))
+        valu_ops = float(w["valu_ops"]) * valu_scale
+        sfu_ops = float(w["sfu_ops"]) * valu_scale
+        scattered = bool(w.get("scattered", False))
+        ctas = int(p.get("ctas") or w.get("ctas_hint") or min(cap, max(8, int(math.ceil(nbytes / 4096.0)))))
+        ctas = max(1, min(ctas, max(cap * 8, 1)))
+        waves = max(1, int(p.get("waves", traits.get("waves_per_cu", 4))))
+        isa_eta = float(traits.get("isa_eta", 0.85)) if flops > 0.0 else 1.0
+        exec_us = self._eval_quantized_waves(
+            hw, ctas=ctas, cap=cap, waves_per_cu=waves,
+            total_flops=flops, total_hbm_bytes=nbytes, total_cache_bytes=0.0,
+            prec=str(w.get("precision", "bf16")),
+            total_valu_ops=valu_ops, total_sfu_ops=sfu_ops,
+            scattered=scattered,
+            overlap_p=float(traits.get("overlap_p", 3.0)),
+            isa_eta=isa_eta,
+        )
+        launch = float(hw["launch_lat_us"]) * float(traits.get("launch_multiplier", 1.0))
+        return {"us": round(launch + exec_us, 3)}
 
     def _eval_rdma_fabric(
         self,

@@ -1,0 +1,677 @@
+{
+  "schema_version": "1.0",
+  "description": "Operator supply-chain catalog for Layer 2 / L1 simulation. Covers SGLang-ATOM plugin dispatch (aiter + MORI + RCCL), TileLang custom AMD kernels, and ROCm base libraries (hipBLASLt / FlashAttention-ROCm / Triton-AMD).",
+  "atom_plugins": {
+    "aiter": {
+      "backend": "aiter",
+      "description": "ATOM integrated AITER ASM/HIP tuned kernels (Attention, KV cache, GEMM, FMoE, MLA)."
+    },
+    "mori": {
+      "backend": "mori",
+      "description": "ATOM integrated MORI memory/operator optimized kernels and MoE EP communication."
+    },
+    "rccl": {
+      "backend": "rccl",
+      "description": "ATOM integrated RCCL collective communication library."
+    },
+    "hip_dispatch": {
+      "backend": "hip",
+      "description": "ATOM dispatch path for optimized HIP kernels when AITER lacks a variant."
+    },
+    "triton_dispatch": {
+      "backend": "triton_amd",
+      "description": "ATOM dispatch path for Triton-AMD kernels when AITER lacks a variant."
+    }
+  },
+  "backends": {
+    "atom": {
+      "kind": "plugin_layer",
+      "family": "atom_plugin_dispatch",
+      "description": "SGLang-ATOM ROCm native acceleration layer; routes to registered backend paths instead of calling AITER directly.",
+      "plugins": ["aiter", "mori", "rccl", "hip_dispatch", "triton_dispatch"]
+    },
+    "aiter": {
+      "kind": "atom_plugin",
+      "family": "vendor_tuned_asm",
+      "description": "AMD AITER hand-tuned ASM/HIP kernels registered through ATOM.",
+      "wavefront": 64,
+      "isa_eta": 0.85,
+      "valu_scale": 1.0,
+      "overlap_p": 3.0,
+      "waves_per_cu": 4,
+      "use_lds": false,
+      "lds_bytes": 0,
+      "launch_multiplier": 1.0,
+      "atom_plugin": true
+    },
+    "mori": {
+      "kind": "atom_plugin",
+      "family": "memory_operator_optimized",
+      "description": "MORI memory/operator optimized kernels (fused quantization, MoE dispatch/combine).",
+      "wavefront": 64,
+      "isa_eta": 0.82,
+      "valu_scale": 0.8,
+      "overlap_p": 2.8,
+      "waves_per_cu": 4,
+      "use_lds": false,
+      "lds_bytes": 0,
+      "launch_multiplier": 1.0,
+      "atom_plugin": true,
+      "comm_optimized": true
+    },
+    "rccl": {
+      "kind": "atom_plugin",
+      "family": "collective_library",
+      "description": "RCCL collective communication library registered through ATOM.",
+      "wavefront": 64,
+      "isa_eta": 0.80,
+      "valu_scale": 1.0,
+      "overlap_p": 2.6,
+      "waves_per_cu": 4,
+      "use_lds": false,
+      "lds_bytes": 0,
+      "launch_multiplier": 1.0,
+      "atom_plugin": true,
+      "comm_library": true
+    },
+    "hip": {
+      "kind": "atom_hip_kernel",
+      "family": "custom_hip",
+      "description": "Optimized custom HIP kernels dispatched by ATOM when AITER has no matching variant.",
+      "wavefront": 64,
+      "isa_eta": 0.80,
+      "valu_scale": 0.95,
+      "overlap_p": 2.8,
+      "waves_per_cu": 4,
+      "use_lds": true,
+      "lds_bytes": 32768,
+      "launch_multiplier": 1.0,
+      "atom_dispatch": true
+    },
+    "tilelang": {
+      "kind": "custom_dsl",
+      "family": "tilelang_hip",
+      "description": "TileLang DSL kernels generating AMD Wave64 / LDS-swizzled HIP code for non-standard precision and activations.",
+      "wavefront": 64,
+      "isa_eta": 0.90,
+      "valu_scale": 0.85,
+      "overlap_p": 3.0,
+      "waves_per_cu": 4,
+      "use_lds": true,
+      "lds_bytes": 65536,
+      "lds_swizzle": true,
+      "launch_multiplier": 1.0
+    },
+    "hipblaslt": {
+      "kind": "fallback_library",
+      "family": "rocm_hipblaslt",
+      "description": "ROCm hipBLASLt matrix-multiplication library fallback with broad precision/tile coverage.",
+      "wavefront": 64,
+      "isa_eta": 0.84,
+      "valu_scale": 1.0,
+      "overlap_p": 3.0,
+      "waves_per_cu": 4,
+      "use_lds": true,
+      "lds_bytes": 32768,
+      "launch_multiplier": 1.0
+    },
+    "flash_attn_rocm": {
+      "kind": "fallback_library",
+      "family": "rocm_flash_attention",
+      "description": "FlashAttention for ROCm library fallback (BF16/FP16/FP8 attention kernels).",
+      "wavefront": 64,
+      "isa_eta": 0.78,
+      "valu_scale": 1.0,
+      "overlap_p": 2.6,
+      "waves_per_cu": 4,
+      "use_lds": true,
+      "lds_bytes": 16384,
+      "launch_multiplier": 1.0
+    },
+    "triton_amd": {
+      "kind": "fallback_library",
+      "family": "triton_amd_generic",
+      "description": "Triton on AMD generic kernels (compiler-scheduled, fixed BLOCK sizes, lower hand-tuning).",
+      "wavefront": 64,
+      "isa_eta": 0.65,
+      "valu_scale": 1.0,
+      "overlap_p": 2.2,
+      "waves_per_cu": 2,
+      "use_lds": true,
+      "lds_bytes": 16384,
+      "launch_multiplier": 1.0,
+      "atom_dispatch": true
+    },
+    "pytorch": {
+      "kind": "framework_eager",
+      "family": "aten_generic",
+      "description": "Framework eager ATen multi-kernel fallback (highest launch overhead, lowest efficiency).",
+      "wavefront": 64,
+      "isa_eta": 0.55,
+      "valu_scale": 1.1,
+      "overlap_p": 1.8,
+      "waves_per_cu": 1,
+      "use_lds": false,
+      "lds_bytes": 0,
+      "launch_multiplier": 2.0
+    }
+  },
+  "operators": [
+    {
+      "role": "gemm_fp8",
+      "op_type": "gemm",
+      "category": "compute",
+      "display_name": "FP8 blockscale GEMM",
+      "gpu_role": "gemm_fp8",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["fp8"],
+      "defaults": {"M": 2048, "N": 4096, "K": 4096, "precision": "fp8"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_fp8gemm_blockscale_128x128", "tile": [128, 128, 128], "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_gemm_fp8_blockscale", "tile": [128, 256, 64], "priority": 75},
+        {"backend": "hipblaslt", "kernel": "hipblaslt_gemm_fp8", "tile": [128, 128, 64], "priority": 70},
+        {"backend": "triton_amd", "kernel": "triton_amd_matmul_fp8", "tile": [64, 64, 64], "priority": 50},
+        {"backend": "pytorch", "kernel": "aten_fp8_gemm", "priority": 20}
+      ]
+    },
+    {
+      "role": "gemm_fp8_skinny",
+      "op_type": "gemm",
+      "category": "compute",
+      "display_name": "FP8 skinny-M split-K GEMM",
+      "gpu_role": "gemm_fp8_skinny",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["fp8"],
+      "defaults": {"M": 16, "N": 1536, "K": 7168, "precision": "fp8"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_gemm_a8w8_m128_splitk", "tile": [80, 128, 128], "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_gemm_skinny_fp8", "tile": [16, 128, 128], "priority": 78, "gap_fill": true},
+        {"backend": "hipblaslt", "kernel": "hipblaslt_gemm_skinny_fp8", "tile": [16, 128, 64], "priority": 70},
+        {"backend": "triton_amd", "kernel": "triton_amd_matmul_skinny", "tile": [16, 64, 64], "priority": 50},
+        {"backend": "pytorch", "kernel": "aten_fp8_gemm_skinny", "priority": 20}
+      ]
+    },
+    {
+      "role": "gemm_bf16",
+      "op_type": "gemm",
+      "category": "compute",
+      "display_name": "BF16/FP16 GEMM",
+      "gpu_role": "gemm_bf16",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16"],
+      "defaults": {"M": 2048, "N": 8192, "K": 8192, "precision": "bf16"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_bf16gemm_splitk", "tile": [80, 64, 128], "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_gemm_bf16", "tile": [128, 128, 64], "priority": 78},
+        {"backend": "hipblaslt", "kernel": "hipblaslt_gemm_bf16", "tile": [128, 128, 64], "priority": 72},
+        {"backend": "triton_amd", "kernel": "triton_amd_matmul_bf16", "tile": [64, 64, 32], "priority": 50},
+        {"backend": "pytorch", "kernel": "aten_mm", "priority": 20}
+      ]
+    },
+    {
+      "role": "gemm_int8",
+      "op_type": "gemm",
+      "category": "compute",
+      "display_name": "INT8 per-token GEMM",
+      "gpu_role": "gemm_int8",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["int8"],
+      "defaults": {"M": 2048, "N": 8192, "K": 8192, "precision": "int8"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_i8gemm_pertoken", "tile": [80, 128, 128], "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_gemm_int8", "tile": [128, 128, 64], "priority": 75},
+        {"backend": "hipblaslt", "kernel": "hipblaslt_gemm_int8", "tile": [128, 128, 64], "priority": 70},
+        {"backend": "triton_amd", "kernel": "triton_amd_matmul_int8", "tile": [64, 64, 64], "priority": 50},
+        {"backend": "pytorch", "kernel": "aten_int8_mm", "priority": 20}
+      ]
+    },
+    {
+      "role": "gemm_fp4",
+      "op_type": "gemm",
+      "category": "compute",
+      "display_name": "MXFP4/FP4 GEMM",
+      "gpu_role": "gemm_fp4",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["fp4", "mxfp4"],
+      "defaults": {"M": 2048, "N": 4096, "K": 7168, "precision": "fp4"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_f4gemm_128x128", "tile": [128, 128, 128], "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_gemm_mxfp4", "tile": [128, 128, 128], "priority": 80, "arches": ["gfx950"], "gap_fill": true},
+        {"backend": "hipblaslt", "kernel": "hipblaslt_gemm_mxfp4", "tile": [128, 128, 128], "priority": 70, "arches": ["gfx950"]},
+        {"backend": "triton_amd", "kernel": "triton_amd_matmul_fp4", "tile": [64, 64, 64], "priority": 50},
+        {"backend": "pytorch", "kernel": "aten_fp4_gemm_dequant", "priority": 20}
+      ]
+    },
+    {
+      "role": "gemm_fp6",
+      "op_type": "gemm",
+      "category": "compute",
+      "display_name": "FP6 GEMM",
+      "gpu_role": "gemm_bf16",
+      "arches": ["gfx950"],
+      "precisions": ["fp6"],
+      "defaults": {"M": 2048, "N": 4096, "K": 7168, "precision": "fp6"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_f6f4gemm_mixed", "tile": [128, 128, 128], "priority": 95},
+        {"backend": "tilelang", "kernel": "tilelang_gemm_fp6", "tile": [128, 128, 128], "priority": 80, "gap_fill": true},
+        {"backend": "hipblaslt", "kernel": "hipblaslt_gemm_fp6", "tile": [128, 128, 128], "priority": 65},
+        {"backend": "triton_amd", "kernel": "triton_amd_matmul_fp6", "tile": [64, 64, 64], "priority": 45},
+        {"backend": "pytorch", "kernel": "aten_fp6_gemm_dequant", "priority": 20}
+      ]
+    },
+    {
+      "role": "bmm",
+      "op_type": "bmm",
+      "category": "compute",
+      "display_name": "Batched GEMM (MLA absorb / attention projections)",
+      "gpu_role": "gemm_fp8",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["fp8", "bf16", "fp16"],
+      "defaults": {"B_heads": 16, "M": 16, "N": 512, "K": 128, "precision": "fp8"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_bmm_fp8", "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_bmm_amd", "priority": 78, "gap_fill": true},
+        {"backend": "hipblaslt", "kernel": "hipblaslt_gemm_batched", "priority": 72},
+        {"backend": "triton_amd", "kernel": "triton_amd_bmm", "priority": 50},
+        {"backend": "pytorch", "kernel": "aten_bmm", "priority": 20}
+      ]
+    },
+    {
+      "role": "mla_decode",
+      "op_type": "mla_decode",
+      "category": "attention",
+      "display_name": "MLA decode (q_seqlen=1)",
+      "gpu_role": "mla_decode",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["fp8", "bf16"],
+      "defaults": {"seqs": 16, "kv_len": 8192, "n_heads": 128},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_mla_a8w8_qh16_qseqlen1_ps", "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_mla_decode_amd", "priority": 76, "gap_fill": true},
+        {"backend": "triton_amd", "kernel": "triton_amd_mla_decode_splitkv", "priority": 55},
+        {"backend": "pytorch", "kernel": "aten_mla_decode_naive", "priority": 20}
+      ]
+    },
+    {
+      "role": "mla_decode_mtp",
+      "op_type": "mla_decode",
+      "category": "attention",
+      "display_name": "MLA decode MTP (q_seqlen=4)",
+      "gpu_role": "mla_decode_mtp",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["fp8", "bf16"],
+      "defaults": {"seqs": 16, "q_len": 4, "kv_len": 8192, "n_heads": 128},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_mla_a8w8_qh16_qseqlen4_ps", "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_mla_decode_mtp_amd", "priority": 78, "gap_fill": true},
+        {"backend": "triton_amd", "kernel": "triton_amd_mla_decode_mtp", "priority": 55},
+        {"backend": "pytorch", "kernel": "aten_mla_decode_mtp_naive", "priority": 20}
+      ]
+    },
+    {
+      "role": "fmha_prefill",
+      "op_type": "fmha_prefill",
+      "category": "attention",
+      "display_name": "FlashAttention prefill / chunked prefill",
+      "gpu_role": "fmha_prefill",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["fp8", "bf16", "fp16"],
+      "defaults": {"pf_tokens": 512, "pf_kv_len": 4096, "heads_local": 64, "head_dim": 128, "precision": "bf16"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_fmha_fwd", "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_flash_attn_amd_bf16", "priority": 84, "gap_fill": true},
+        {"backend": "flash_attn_rocm", "kernel": "flash_attn_rocm_fwd", "priority": 78},
+        {"backend": "triton_amd", "kernel": "triton_amd_flash_attention", "priority": 60},
+        {"backend": "pytorch", "kernel": "aten_sdpa_naive", "priority": 20}
+      ]
+    },
+    {
+      "role": "paged_attn",
+      "op_type": "gqa_decode",
+      "category": "attention",
+      "display_name": "GQA paged-attention decode",
+      "gpu_role": "paged_attn",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp8", "int8"],
+      "defaults": {"seqs": 16, "q_len": 1, "heads_local": 64, "kv_heads_local": 8, "head_dim": 128, "kv_len": 4096, "precision": "bf16"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_paged_attention", "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_paged_attn_amd", "priority": 80, "gap_fill": true},
+        {"backend": "flash_attn_rocm", "kernel": "flash_attn_rocm_paged_decode", "priority": 76},
+        {"backend": "triton_amd", "kernel": "triton_amd_paged_attention", "priority": 58},
+        {"backend": "pytorch", "kernel": "aten_paged_attn_eager", "priority": 20}
+      ]
+    },
+    {
+      "role": "fmoe_fp8",
+      "op_type": "fmoe",
+      "category": "moe",
+      "display_name": "Fused MoE FP8 blockscale stage 1",
+      "gpu_role": "fmoe_fp8",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["fp8"],
+      "defaults": {"active_exp": 24, "m_tiles": 2, "n_local": 2048, "K": 7168, "precision": "fp8"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_fmoe_fp8_blockscale_g1u1", "tile": [32, 256, 128], "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_fmoe_fp8_blockscale", "tile": [64, 128, 128], "priority": 80},
+        {"backend": "triton_amd", "kernel": "triton_amd_fused_moe_fp8", "tile": [64, 64, 64], "priority": 58},
+        {"backend": "pytorch", "kernel": "aten_fmoe_per_expert", "priority": 20}
+      ]
+    },
+    {
+      "role": "fmoe_fp8_s2",
+      "op_type": "fmoe_s2",
+      "category": "moe",
+      "display_name": "Fused MoE FP8 stage 2 down-proj",
+      "gpu_role": "fmoe_fp8_s2",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["fp8"],
+      "defaults": {"active_exp": 24, "eff_tok_per_exp": 32, "moe_inter_local": 2048, "H": 7168, "stage": 2, "precision": "fp8"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_fmoe_fp8_blockscale_stage2", "tile": [32, 128, 128], "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_fmoe_stage2_fp8", "tile": [64, 128, 128], "priority": 78},
+        {"backend": "triton_amd", "kernel": "triton_amd_fused_moe_stage2", "tile": [64, 64, 64], "priority": 58},
+        {"backend": "pytorch", "kernel": "aten_fmoe_stage2", "priority": 20}
+      ]
+    },
+    {
+      "role": "fmoe_bf16",
+      "op_type": "fmoe",
+      "category": "moe",
+      "display_name": "Fused MoE BF16",
+      "gpu_role": "fmoe_bf16",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16"],
+      "defaults": {"active_exp": 24, "m_tiles": 2, "n_local": 2048, "K": 7168, "precision": "bf16"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_fmoe_bf16", "tile": [32, 256, 128], "priority": 100, "arches": ["gfx942"]},
+        {"backend": "tilelang", "kernel": "tilelang_fmoe_bf16", "tile": [64, 128, 64], "priority": 84, "gap_fill": true},
+        {"backend": "triton_amd", "kernel": "triton_amd_fused_moe_bf16", "tile": [64, 64, 32], "priority": 62},
+        {"backend": "pytorch", "kernel": "aten_fmoe_bf16", "priority": 20}
+      ]
+    },
+    {
+      "role": "fmoe_int4",
+      "op_type": "fmoe",
+      "category": "moe",
+      "display_name": "Fused MoE W4A16 INT4",
+      "gpu_role": "fmoe_int4",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["int4"],
+      "defaults": {"active_exp": 24, "m_tiles": 2, "n_local": 2048, "K": 7168, "precision": "int4"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_fmoe_int4fp8_gelu", "tile": [32, 256, 128], "priority": 95},
+        {"backend": "tilelang", "kernel": "tilelang_fmoe_w4a16", "tile": [64, 128, 64], "priority": 86, "gap_fill": true},
+        {"backend": "triton_amd", "kernel": "triton_amd_fused_moe_w4a16", "tile": [64, 64, 64], "priority": 70},
+        {"backend": "pytorch", "kernel": "aten_fmoe_int4_dequant", "priority": 20}
+      ]
+    },
+    {
+      "role": "fmoe_int8",
+      "op_type": "fmoe",
+      "category": "moe",
+      "display_name": "Fused MoE INT8",
+      "gpu_role": "fmoe_int8",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["int8"],
+      "defaults": {"active_exp": 24, "m_tiles": 2, "n_local": 2048, "K": 7168, "precision": "int8"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_fmoe_int8", "tile": [32, 256, 128], "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_fmoe_int8", "tile": [64, 128, 64], "priority": 82, "gap_fill": true},
+        {"backend": "triton_amd", "kernel": "triton_amd_fused_moe_int8", "tile": [64, 64, 64], "priority": 60},
+        {"backend": "pytorch", "kernel": "aten_fmoe_int8", "priority": 20}
+      ]
+    },
+    {
+      "role": "topk",
+      "op_type": "topk",
+      "category": "moe",
+      "display_name": "MoE top-k router softmax",
+      "gpu_role": "topk",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16", "fp8"],
+      "defaults": {"M": 64, "n_routed": 256, "topk": 8},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_topk_per_row", "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_topk_softmax", "priority": 80, "gap_fill": true},
+        {"backend": "triton_amd", "kernel": "triton_amd_topk_softmax", "priority": 60},
+        {"backend": "pytorch", "kernel": "aten_topk_softmax", "priority": 20}
+      ]
+    },
+    {
+      "role": "glue_rmsnorm",
+      "op_type": "norm",
+      "category": "elementwise_reduction",
+      "display_name": "RMSNorm (fused quant variant supported)",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16", "fp8"],
+      "defaults": {"M": 512, "H": 7168, "kind": "rmsnorm", "precision": "bf16"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_rmsnorm", "priority": 95},
+        {"backend": "tilelang", "kernel": "tilelang_rmsnorm_amd", "priority": 88, "gap_fill": true},
+        {"backend": "hip", "kernel": "hip_rmsnorm_wave64", "priority": 80},
+        {"backend": "triton_amd", "kernel": "triton_amd_rmsnorm", "priority": 62},
+        {"backend": "pytorch", "kernel": "aten_rms_norm", "priority": 20}
+      ]
+    },
+    {
+      "role": "glue_layernorm",
+      "op_type": "norm",
+      "category": "elementwise_reduction",
+      "display_name": "LayerNorm",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16", "fp8"],
+      "defaults": {"M": 512, "H": 7168, "kind": "layernorm", "precision": "bf16"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_layernorm", "priority": 95},
+        {"backend": "tilelang", "kernel": "tilelang_layernorm_amd", "priority": 88, "gap_fill": true},
+        {"backend": "hip", "kernel": "hip_layernorm_wave64", "priority": 80},
+        {"backend": "triton_amd", "kernel": "triton_amd_layernorm", "priority": 62},
+        {"backend": "pytorch", "kernel": "aten_layer_norm", "priority": 20}
+      ]
+    },
+    {
+      "role": "activation",
+      "op_type": "activation",
+      "category": "elementwise",
+      "display_name": "Activation (SiLU / GeGLU / SwiGLU / GeLU)",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16", "fp8"],
+      "defaults": {"M": 512, "H": 7168, "kind": "silu", "precision": "bf16"},
+      "backends": [
+        {"backend": "tilelang", "kernel": "tilelang_activation_amd", "priority": 92, "gap_fill": true},
+        {"backend": "hip", "kernel": "hip_swiglu_wave64", "priority": 84},
+        {"backend": "triton_amd", "kernel": "triton_amd_activation", "priority": 65},
+        {"backend": "pytorch", "kernel": "aten_silu_mul", "priority": 20}
+      ]
+    },
+    {
+      "role": "glue_rope_kv",
+      "op_type": "rope",
+      "category": "elementwise",
+      "display_name": "RoPE rotary embedding + KV append",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16", "fp8"],
+      "defaults": {"tokens": 512, "n_heads": 128, "head_dim": 128, "precision": "bf16"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_triton_rope", "priority": 95},
+        {"backend": "tilelang", "kernel": "tilelang_rope_kv_append", "priority": 86, "gap_fill": true},
+        {"backend": "hip", "kernel": "hip_rope_fused_kv", "priority": 82},
+        {"backend": "triton_amd", "kernel": "triton_amd_rope", "priority": 60},
+        {"backend": "pytorch", "kernel": "aten_rope", "priority": 20}
+      ]
+    },
+    {
+      "role": "kv_cache",
+      "op_type": "kv_cache",
+      "category": "memory_move",
+      "display_name": "KV cache paged append / gather / swap",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["fp8", "bf16", "fp16", "int8"],
+      "defaults": {"seqs": 16, "q_len": 1, "kv_heads": 8, "head_dim": 128, "kv_len": 4096, "kv_bpe": 2.0, "mode": "append"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_paged_kv_cache", "priority": 95},
+        {"backend": "tilelang", "kernel": "tilelang_kv_cache_amd", "priority": 86, "gap_fill": true},
+        {"backend": "hip", "kernel": "hip_paged_kv_append", "priority": 82},
+        {"backend": "triton_amd", "kernel": "triton_amd_kv_cache", "priority": 62},
+        {"backend": "pytorch", "kernel": "aten_cache_copy", "priority": 20}
+      ]
+    },
+    {
+      "role": "quant_fp8",
+      "op_type": "quant",
+      "category": "memory_move",
+      "display_name": "FP8 quantization (blockwise / direct-cast / per-token)",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16", "fp8"],
+      "defaults": {"M": 512, "K": 7168, "in_precision": "bf16", "out_precision": "fp8", "scheme": "blockwise"},
+      "backends": [
+        {"backend": "mori", "kernel": "mori_fp8_blockwise", "priority": 95},
+        {"backend": "aiter", "kernel": "aiter_fp8_quant", "priority": 90},
+        {"backend": "tilelang", "kernel": "tilelang_quant_fp8_amd", "priority": 85, "gap_fill": true},
+        {"backend": "hip", "kernel": "hip_fp8_quant_direct", "priority": 80},
+        {"backend": "triton_amd", "kernel": "triton_amd_fp8_quant", "priority": 62},
+        {"backend": "pytorch", "kernel": "aten_quantize_fp8", "priority": 20}
+      ]
+    },
+    {
+      "role": "dequant",
+      "op_type": "dequant",
+      "category": "memory_move",
+      "display_name": "Dequantization (FP8/FP4/INT4 to BF16/FP16)",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["fp8", "fp4", "int4", "int8"],
+      "defaults": {"M": 512, "K": 7168, "in_precision": "fp8", "out_precision": "bf16", "scheme": "blockwise"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_dequant", "priority": 90},
+        {"backend": "tilelang", "kernel": "tilelang_dequant_amd", "priority": 85, "gap_fill": true},
+        {"backend": "hip", "kernel": "hip_dequant_wave64", "priority": 80},
+        {"backend": "triton_amd", "kernel": "triton_amd_dequant", "priority": 62},
+        {"backend": "pytorch", "kernel": "aten_dequantize", "priority": 20}
+      ]
+    },
+    {
+      "role": "glue_moe_align",
+      "op_type": "moe_align",
+      "category": "memory_move",
+      "display_name": "MoE align / token gather-scatter / layout copy",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16", "fp8"],
+      "defaults": {"M": 512, "topk": 8, "H": 7168, "precision": "bf16"},
+      "backends": [
+        {"backend": "mori", "kernel": "mori_moe_align", "priority": 95},
+        {"backend": "aiter", "kernel": "aiter_moe_align_block_size", "priority": 90},
+        {"backend": "tilelang", "kernel": "tilelang_moe_permute", "priority": 84, "gap_fill": true},
+        {"backend": "hip", "kernel": "hip_moe_gather_scatter", "priority": 78},
+        {"backend": "triton_amd", "kernel": "triton_amd_moe_align", "priority": 62},
+        {"backend": "pytorch", "kernel": "aten_index_select_copy", "priority": 20}
+      ]
+    },
+    {
+      "role": "dsa_indexer",
+      "op_type": "dsa_indexer",
+      "category": "attention",
+      "display_name": "DeepSeek Sparse Attention indexer + top-k selection",
+      "gpu_role": "topk",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["fp8", "bf16"],
+      "defaults": {"M": 512, "H": 7168, "indexer_dim": 128, "n_heads": 64, "topk": 2048, "precision": "fp8"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_dsa_topk_per_row", "priority": 100},
+        {"backend": "tilelang", "kernel": "tilelang_dsa_indexer", "priority": 84, "gap_fill": true},
+        {"backend": "hip", "kernel": "hip_dsa_indexer", "priority": 78},
+        {"backend": "triton_amd", "kernel": "triton_amd_dsa_indexer", "priority": 60},
+        {"backend": "pytorch", "kernel": "aten_dsa_indexer_eager", "priority": 20}
+      ]
+    },
+    {
+      "role": "sampling",
+      "op_type": "sampling",
+      "category": "elementwise_reduction",
+      "display_name": "Sampler softmax / top-p / top-k / verify",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16", "fp32"],
+      "defaults": {"M": 16, "vocab": 129280, "kind": "top_p", "precision": "fp32"},
+      "backends": [
+        {"backend": "aiter", "kernel": "aiter_sampling", "priority": 95},
+        {"backend": "tilelang", "kernel": "tilelang_topk_softmax_sampling", "priority": 84, "gap_fill": true},
+        {"backend": "hip", "kernel": "hip_sampler_wave64", "priority": 80},
+        {"backend": "triton_amd", "kernel": "triton_amd_sampling", "priority": 62},
+        {"backend": "pytorch", "kernel": "aten_softmax_multinomial", "priority": 20}
+      ]
+    },
+    {
+      "role": "embedding",
+      "op_type": "embedding",
+      "category": "memory_move",
+      "display_name": "Token embedding gather",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16", "fp8"],
+      "defaults": {"tokens": 512, "vocab": 129280, "H": 7168, "precision": "bf16"},
+      "backends": [
+        {"backend": "hip", "kernel": "hip_embedding_gather", "priority": 80},
+        {"backend": "tilelang", "kernel": "tilelang_embedding", "priority": 82, "gap_fill": true},
+        {"backend": "triton_amd", "kernel": "triton_amd_embedding", "priority": 60},
+        {"backend": "pytorch", "kernel": "aten_embedding", "priority": 20}
+      ]
+    },
+    {
+      "role": "allreduce",
+      "op_type": "allreduce",
+      "category": "communication",
+      "display_name": "AllReduce collective (xGMI3 / multi-node RDMA)",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16", "fp8", "fp32"],
+      "defaults": {"nbytes": 2097152, "num_gpus": 8},
+      "backends": [
+        {"backend": "rccl", "kernel": "rccl_allreduce", "priority": 100},
+        {"backend": "mori", "kernel": "mori_allreduce", "priority": 85},
+        {"backend": "triton_amd", "kernel": "triton_amd_oneshot_allreduce", "priority": 60},
+        {"backend": "pytorch", "kernel": "c10d_allreduce", "priority": 20}
+      ]
+    },
+    {
+      "role": "alltoall",
+      "op_type": "alltoall",
+      "category": "communication",
+      "display_name": "AllToAll / MoE EP dispatch-combine collective",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16", "fp8", "fp32"],
+      "defaults": {"nbytes": 4194304, "num_gpus": 8, "topk": 8},
+      "backends": [
+        {"backend": "mori", "kernel": "mori_ep_alltoall", "priority": 100},
+        {"backend": "rccl", "kernel": "rccl_alltoall", "priority": 85},
+        {"backend": "triton_amd", "kernel": "triton_amd_direct_alltoall", "priority": 60},
+        {"backend": "pytorch", "kernel": "c10d_alltoall", "priority": 20}
+      ]
+    },
+    {
+      "role": "glue_stream",
+      "op_type": "glue",
+      "category": "elementwise",
+      "display_name": "Generic memory-bound glue kernel",
+      "gpu_role": "",
+      "arches": ["gfx942", "gfx950"],
+      "precisions": ["bf16", "fp16", "fp8"],
+      "defaults": {"nbytes": 65536, "valu_per_line": 4},
+      "backends": [
+        {"backend": "hip", "kernel": "hip_glue_stream", "priority": 80},
+        {"backend": "tilelang", "kernel": "tilelang_glue_stream", "priority": 82, "gap_fill": true},
+        {"backend": "triton_amd", "kernel": "triton_amd_glue_stream", "priority": 60},
+        {"backend": "pytorch", "kernel": "aten_elementwise", "priority": 20}
+      ]
+    }
+  ]
+}

@@ -90,3 +90,9 @@ Layer 1 与 Layer 2 已在保持既有 C++ 周期级引擎与标量 `OperatorOra
 - **QCN/PFC/共享缓冲**：QCN 状态机（active / fast_recovery / hyper_increase）、PFC 8 优先级隔离与 wait-for 环死锁检测、交换机共享缓冲池与 XOFF/XON 触发（Python/C++ 对拍一致）。
 
 详细设计/数据见 [IO_NETWORK_DESIGN.md](IO_NETWORK_DESIGN.md) 与 [IO_CALIBRATION_RUNBOOK.md](IO_CALIBRATION_RUNBOOK.md)。
+
+## 8. 算子供给链与后端分发（ATOM / TileLang / ROCm 底层库）
+
+- Layer 2 新增 `modules/kernel_isa/src/op_catalog.py` + `assets/operator_catalog.json`：覆盖 SGLang-ATOM 插件分发（aiter/mori/rccl + 优化 HIP/Triton 补位）、TileLang 自定义 AMD Wave64/LDS kernel、hipBLASLt / FlashAttention-ROCm / Triton-AMD / PyTorch 兜底链，并新增 activation/norm/rope/kv_cache/quant/dequant/dsa_indexer/sampling/moe_align/embedding 等算子。
+- Layer 2 fast/cycle 双模式新增 `run_operator()`：fast 用后端 traits 修正 Roofline/Wave/DVFS 模型；cycle 按算子工作负载与后端特性合成 `.htr` 并在 Layer 1 执行；`OperatorOracle` 协议已同步。
+- Layer 3 从镜像/rootfs/环境变量提取 `use_atom/use_tilelang/tilelang_kernels/prefer_tilelang_roles/operator_backends` 等开关；Layer 4 `HeteroSimStepOracle` 按 profile 解析逐算子后端并写入执行元数据，未显式覆盖时保持既有 AITER/MORI 中性结果。

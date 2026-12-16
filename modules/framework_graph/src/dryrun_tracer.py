@@ -323,6 +323,7 @@ def _annotate_dag_ops(ops, prefix, prof):
     Upgrade an ordered op list into an explicit DAG with `op_id`, `deps`,
     framework-authentic `graph_capture` (SGLang Full Decode Graph vs vLLM V1 Piecewise Graph
     splitting at Attention ops), and `stream`/`overlap_group` (SGLang TBO vs vLLM DBO).
+    Also attaches operator supply-chain backend policy metadata (ATOM/TileLang/ROCm libs).
     """
     gmode = str(prof.get("hip_graph_mode", "full_decode_only") or "full_decode_only").lower()
     tbo_on = bool(prof.get("tbo_enabled", False)) and (prof.get("mori_overlap_mode", "serial") == "tbo-sdma")
@@ -371,6 +372,18 @@ def _annotate_dag_ops(ops, prefix, prof):
             post_attn_id = oid
         if not op["name"].startswith("shared_expert_"):
             prev_main_id = oid
+        # Supply-chain hints: explicit per-role/per-op backend overrides win; otherwise
+        # downstream L2/L4 resolution applies ATOM -> TileLang -> ROCm base library policy.
+        role = op.get("co_role", "")
+        ob_map = prof.get("operator_backends") or {}
+        hint = ""
+        if isinstance(ob_map, dict):
+            hint = ob_map.get(role) or ob_map.get(op["name"]) or ob_map.get(otype) or ""
+        if hint:
+            op["kernel_backend_hint"] = hint
+        if otype in ("mla_attn", "gqa_attn") and prof.get("prefer_tilelang_roles"):
+            if role in set(prof.get("prefer_tilelang_roles") or []) or otype in set(prof.get("prefer_tilelang_roles") or []):
+                op["kernel_backend_hint"] = "tilelang"
         annotated.append(op)
     return annotated
 
@@ -700,6 +713,18 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
             "aiter_fp8bmm": aiter_fp8bmm,
             "disabled_custom_ops": sorted(disabled_ops),
             "aiter_fmoe_2stage": fmoe_2stage,
+            "operator_supply_chain": {
+                "use_atom": bool(prof.get("use_atom", False)),
+                "atom_plugins": list(prof.get("atom_plugins") or []),
+                "use_tilelang": prof.get("use_tilelang", None),
+                "tilelang_kernels": list(prof.get("tilelang_kernels") or []),
+                "prefer_tilelang_roles": list(prof.get("prefer_tilelang_roles") or []),
+                "use_hipblaslt": bool(prof.get("use_hipblaslt", True)),
+                "use_flash_attn_rocm": bool(prof.get("use_flash_attn_rocm", True)),
+                "use_triton_amd": bool(prof.get("use_triton_amd", True)),
+                "disabled_backends": list(prof.get("disabled_backends") or []),
+                "operator_backends": dict(prof.get("operator_backends") or {}),
+            },
         },
         "dense_layers": model["dense_layers"],
         "moe_layers": model["moe_layers"],

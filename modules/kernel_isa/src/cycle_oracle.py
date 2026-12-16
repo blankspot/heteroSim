@@ -32,6 +32,7 @@ from .gpu_registry import (
     resolve_co_path,
 )
 from .resource_planner import plan_simulation_resources
+from .op_catalog import estimate_operator_work, get_backend_traits, infer_role, normalize_arch, normalize_backend, resolve_operator_backend
 
 
 def _ensure_executable(path: str) -> bool:
@@ -747,7 +748,20 @@ class KernelSimCache:
             )
         return s1_res["us"] + pers["s2_us"]
 
-    def run_glue_stream(self, arch, total_bytes, valu_per_line=4, cus=304, tag="glue"):
+    def run_glue_stream(self, arch, total_bytes, valu_per_line=4, cus=304, tag="glue", backend="", op_meta=None):
+        b = normalize_backend(backend)
+        sfu_per_line = int((op_meta or {}).get("sfu_per_line", 0) or 0)
+        if b not in ("", "aiter", "mori", "rccl", "atom") or sfu_per_line > 0:
+            return self.run_operator(
+                arch, "glue",
+                params={
+                    "nbytes": max(128, int(total_bytes)),
+                    "valu_per_line": int(valu_per_line),
+                    "sfu_per_line": sfu_per_line,
+                    "precision": str((op_meta or {}).get("precision", "bf16")),
+                },
+                backend=b, cus=cus,
+            )["us"]
         total_lines = max(8, int(math.ceil(total_bytes / LINE_BYTES)))
         ctas = min(cus, max(8, total_lines // 64))
         waves = 4
@@ -787,6 +801,131 @@ class KernelSimCache:
 
         base = self._singleflight_eval(key, _compute_glue)
         return base["us"] * iter_scale
+
+    def run_operator(self, arch, op_type, params=None, backend="", cus=304, co_name=""):
+        """
+        Synthesize a Layer-1 `.htr` trace for a catalog operator/backend and execute it on the
+        microarchitecture model.  Trace instruction mix reflects backend traits (Wave64,
+        TileLang/HIP LDS staging, AITER vs Triton VALU/SFU mix) and the operator workload.
+        """
+        p = dict(params or {})
+        ot = str(op_type or "glue").lower().strip()
+        b_raw = normalize_backend(backend)
+        prec = str(p.get("precision") or p.get("in_precision") or "bf16")
+        role = infer_role(ot, prec, p)
+        res = resolve_operator_backend(role, arch=arch, precision=prec, backend=b_raw, params=p)
+        if not b_raw or b_raw == "atom" or b_raw.startswith("atom:"):
+            eff_backend = res.get("backend") or "aiter"
+        else:
+            eff_backend = b_raw
+        traits = get_backend_traits(eff_backend)
+        if res.get("tile") and not p.get("tile") and not p.get("tile_bm"):
+            p["tile"] = list(res["tile"])
+
+        # If caller supplied a real compiled .co for an established family, run real ISA path.
+        if co_name and os.path.exists(resolve_co_path(co_name, co_dir=self.co_dir, repo_root=self.repo_root)):
+            if ot in ("gemm", "bmm"):
+                w = estimate_operator_work(ot if ot != "bmm" else "gemm", p)
+                tile = w["tile"] or (128, 128, 128)
+                meta = {
+                    "op_type": "gemm" if ot == "gemm" else "bmm",
+                    "B_heads": int(p.get("B_heads", 1)),
+                    "M": int(p.get("M", 1)), "N": int(p.get("N", 128)), "K": int(p.get("K", 128)),
+                    "tile_bm": int(p.get("tile_bm", tile[0])),
+                    "tile_bn": int(p.get("tile_bn", tile[1])),
+                    "precision": prec,
+                    "backend": eff_backend,
+                    "weight_bpe": w["weight_bpe"], "act_bpe": w["act_bpe"], "out_bpe": w["out_bpe"],
+                }
+                ctas = max(1, int(p.get("ctas") or w.get("ctas_hint") or 1))
+                k_iters = max(1, int(math.ceil(int(p.get("K", 128)) / float(max(1, int(p.get("tile_bk", tile[2])))))))
+                return self.run_real_co(arch, co_name, ctas, max(1, int(p.get("waves", 4))), k_iters,
+                                        scale_ctas_cap=int(cus), sharing_mode="gemm-2d", op_meta=meta)
+
+        w = estimate_operator_work(ot, p)
+        nbytes = max(128.0, float(w["hbm_bytes"]))
+        total_lines = max(8, int(math.ceil(nbytes / LINE_BYTES)))
+        cap = max(1, int(cus))
+        if p.get("ctas") is not None:
+            ctas = max(1, min(cap, int(p["ctas"])))
+        else:
+            ctas = max(1, min(cap, max(8, total_lines // 64)))
+        waves = max(1, int(p.get("waves", traits.get("waves_per_cu", 4))))
+        lines_per_wave = max(1, total_lines // (ctas * waves))
+        sim_iters = max(1, min(lines_per_wave, 16))
+        iter_scale = float(lines_per_wave) / float(sim_iters)
+
+        waves_total = ctas * waves
+        vscale = float(traits.get("valu_scale", 1.0))
+        denom = float(max(1, waves_total * lines_per_wave * 64))
+        valu_per_iter = int(round(float(w["valu_ops"]) * vscale / denom))
+        sfu_per_iter = int(round(float(w["sfu_ops"]) * vscale / denom))
+        valu_per_iter = max(0, min(32, valu_per_iter))
+        sfu_per_iter = max(0, min(16, sfu_per_iter))
+
+        flops = float(w["flops"])
+        mfma_per_iter = 0
+        mfma_aux = 3
+        if flops > 0.0:
+            pnorm = str(w.get("precision", prec)).lower()
+            if pnorm in ("fp8", "int8"):
+                mfma_aux, mfma_ops = 5, 2.0 * 16 * 16 * 32
+            elif pnorm in ("fp4", "fp6") and normalize_arch(arch) == "gfx950":
+                mfma_aux, mfma_ops = 9, 2.0 * 16 * 16 * 64
+            else:
+                mfma_aux, mfma_ops = 3, 2.0 * 16 * 16 * 16
+            mfma_per_iter = int(round(flops / float(max(1, waves_total * lines_per_wave)) / mfma_ops))
+            mfma_per_iter = max(0, min(16, mfma_per_iter))
+
+        use_lds = bool(traits.get("use_lds", False))
+        lds_bytes = int(traits.get("lds_bytes", 0) or 0) if use_lds else 0
+        vgprs = 128 if mfma_per_iter > 0 else 48
+        key = (
+            "op_v1", arch, ot, eff_backend, ctas, waves, sim_iters,
+            valu_per_iter, sfu_per_iter, mfma_per_iter, mfma_aux,
+            use_lds, lds_bytes, round(iter_scale, 6),
+            self.fidelity, self.no_cal, self._cal_sig,
+        )
+
+        def _compute_op():
+            tid = threading.get_ident()
+            tag = hashlib.md5(str(key).encode()).hexdigest()[:10]
+            htr_path = os.path.join(self.tmp_dir, f"op_{tag}_{tid}.htr")
+            with open(htr_path, "w", encoding="utf-8") as f:
+                f.write(f"# Synthetic {eff_backend} {ot} kernel ({w.get('precision', prec)})\n")
+                for c in range(ctas):
+                    f.write(f"WG gpu=0 xcd={c % 8} vgprs={vgprs} lds={lds_bytes}\n")
+                    for wv in range(waves):
+                        f.write("WAVE\n")
+                        base_in = 0x10000000 + (c * waves + wv) * sim_iters * LINE_BYTES
+                        base_out = 0x50000000 + (c * waves + wv) * sim_iters * LINE_BYTES
+                        f.write(f"LOOP {sim_iters} {LINE_BYTES}\n")
+                        f.write(f"LD 0x{base_in:x} 1 0\n")
+                        f.write("WAITCNT 0 -1\n")
+                        if use_lds:
+                            f.write("LDS 4 0 -1 -1 r128\n")
+                        for v in range(valu_per_iter):
+                            f.write(f"ALU {1 + (v & 3)} 0 {v & 1}\n")
+                        for s in range(sfu_per_iter):
+                            f.write(f"SFU {6 + (s & 3)} 1 -1\n")
+                        for m in range(mfma_per_iter):
+                            f.write(f"MFMA {mfma_aux} {8 + (m & 3)} 0 1\n")
+                        f.write(f"ST 0x{base_out:x} 1 0\n")
+                        f.write("ENDLOOP\nWAITCNT 0 -1\nEXIT\nENDWAVE\n")
+                    f.write("ENDWG\n")
+            try:
+                return self.run_htr(arch, htr_path, progress_label=f"{ot}:{eff_backend}")
+            finally:
+                try:
+                    os.remove(htr_path)
+                except OSError:
+                    pass
+
+        base = self._singleflight_eval(key, _compute_op)
+        return {
+            "us": round(float(base["us"]) * iter_scale, 3),
+            "cycles": int(float(base.get("cycles", 0)) * iter_scale),
+        }
 
     def run_xgmi_comm(
         self,

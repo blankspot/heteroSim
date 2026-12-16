@@ -1409,6 +1409,112 @@ def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqc
           "shared buffer with C++ parity")
 
 
+def test_operator_supply_chain_atom_tilelang_rocm_libs():
+    """Operator catalog: SGLang-ATOM plugin dispatch, TileLang gap-fill, hipBLASLt/FlashAttention/Triton fallback."""
+    from modules.kernel_isa import (
+        CalibratedAnalyticCache,
+        evaluate_extended_operator_suite,
+        estimate_operator_work,
+        list_atom_plugins,
+        list_available_operators,
+        list_backends,
+        register_atom_plugin,
+        clear_custom_atom_plugins,
+        resolve_operator_backend,
+    )
+
+    # 1) Catalog surface: ATOM plugins + TileLang + ROCm base libraries + new operator roles
+    backend_ids = {b["backend"] for b in list_backends()}
+    assert {"aiter", "mori", "rccl", "hip", "tilelang", "hipblaslt", "flash_attn_rocm", "triton_amd"}.issubset(backend_ids)
+    atom_plugin_names = {p["name"] for p in list_atom_plugins()}
+    assert {"aiter", "mori", "rccl", "hip_dispatch", "triton_dispatch"}.issubset(atom_plugin_names)
+    roles = {op["role"] for op in list_available_operators()}
+    assert {
+        "gemm_fp8", "gemm_bf16", "fmha_prefill", "paged_attn", "mla_decode", "fmoe_fp8",
+        "activation", "glue_rmsnorm", "glue_layernorm", "glue_rope_kv", "kv_cache",
+        "quant_fp8", "dequant", "dsa_indexer", "sampling", "glue_moe_align", "embedding",
+        "allreduce", "alltoall",
+    }.issubset(roles)
+
+    # 2) ATOM dispatch: integrated AITER path wins; metadata marks via_atom/provider=atom
+    r_gemm = resolve_operator_backend("gemm_fp8", arch="mi300x", precision="fp8", profile={"use_atom": True})
+    assert r_gemm["supported"] and r_gemm["backend"] == "aiter"
+    assert r_gemm["provider"] == "atom" and r_gemm["via_atom"] is True and r_gemm["plugin"] == "aiter"
+
+    # 3) AITER lacks BF16 FMoE variant on gfx950 -> ATOM/custom TileLang gap-fill
+    r_bf16_moe = resolve_operator_backend("fmoe_bf16", arch="mi355x", precision="bf16", profile={"use_atom": True})
+    assert r_bf16_moe["supported"] and r_bf16_moe["backend"] in ("tilelang", "triton_amd")
+    assert "aiter" not in r_bf16_moe["fallback_chain"]
+
+    # 4) TileLang custom kernels fill activation gap and can be profiled-preferred for BF16 FA
+    r_act = resolve_operator_backend("activation", arch="mi300x", precision="bf16", profile={"use_atom": True})
+    assert r_act["backend"] == "tilelang" and "tilelang_activation_amd" in r_act["kernel_name"]
+    r_fa_tl = resolve_operator_backend(
+        "fmha_prefill", arch="mi300x", precision="bf16",
+        profile={"use_atom": True, "prefer_tilelang_roles": ["fmha_prefill"]},
+    )
+    assert r_fa_tl["backend"] == "tilelang" and r_fa_tl["selected_by"] == "profile_preference"
+    # Disabling TileLang falls back to ROCm libraries / ATOM dispatch
+    r_act_hip = resolve_operator_backend(
+        "activation", arch="mi300x", precision="bf16",
+        profile={"use_atom": True, "use_tilelang": False},
+    )
+    assert r_act_hip["backend"] in ("hip", "triton_amd", "pytorch")
+
+    # 5) Underlying library fallback: disable custom/ATOM paths -> hipBLASLt / FlashAttention-ROCm
+    r_blas = resolve_operator_backend(
+        "gemm_fp8", arch="mi300x", precision="fp8",
+        profile={"use_atom": False, "use_tilelang": False, "disabled_backends": ["aiter", "mori", "triton_amd"]},
+    )
+    assert r_blas["supported"] and r_blas["backend"] == "hipblaslt"
+    r_fa = resolve_operator_backend(
+        "fmha_prefill", arch="mi300x", precision="bf16",
+        profile={"use_atom": False, "use_tilelang": False, "disabled_backends": ["aiter", "triton_amd"]},
+    )
+    assert r_fa["supported"] and r_fa["backend"] == "flash_attn_rocm"
+
+    # 6) Runtime-extensible ATOM plugin registry takes priority inside ATOM dispatch
+    register_atom_plugin(
+        "custom_hip_gemm_v2", "hip", roles=["gemm_fp8"], arches=["gfx942"],
+        precisions=["fp8"], kernel="atom_custom_hip_gemm_v2", priority=200,
+    )
+    try:
+        r_custom = resolve_operator_backend("gemm_fp8", arch="mi300x", precision="fp8", profile={"use_atom": True})
+        assert r_custom["backend"] == "hip" and r_custom["kernel_name"] == "atom_custom_hip_gemm_v2"
+        assert r_custom["via_atom"] is True
+    finally:
+        clear_custom_atom_plugins()
+
+    # 7) Extended operator workload + fast-mode backend-aware latency
+    w = estimate_operator_work("activation", {"M": 512, "H": 7168, "kind": "swiglu", "precision": "bf16"})
+    assert w["hbm_bytes"] > 0 and w["valu_ops"] > 0 and w["sfu_ops"] > 0
+    fast = CalibratedAnalyticCache()
+    t_tl = fast.run_operator("mi300x-hf", "activation", params={"M": 64, "H": 1024, "kind": "swiglu", "precision": "bf16"}, backend="tilelang")["us"]
+    t_pt = fast.run_operator("mi300x-hf", "activation", params={"M": 64, "H": 1024, "kind": "swiglu", "precision": "bf16"}, backend="pytorch")["us"]
+    assert 0.0 < t_tl <= t_pt
+
+    # 8) Extended suite emits positive latencies + backend metadata for all new op types
+    rep = evaluate_extended_operator_suite(gpu_key="mi300x", mode="fast")
+    assert len(rep.records) == len(evaluate_extended_operator_suite(gpu_key="mi300x", mode="fast").records) >= 9
+    op_types = {r["op_type"] for r in rep.records}
+    assert {"activation", "norm", "rope", "kv_cache", "quant", "dsa_indexer", "sampling", "moe_align", "embedding"}.issubset(op_types)
+    assert all(r["latency_us"] > 0.0 for r in rep.records)
+    assert all(r["metadata"].get("selected_backend") for r in rep.records)
+
+    # 9) Cycle mode synthesizes L1 .htr trace for new catalog operator
+    cyc = KernelSimCache(fidelity="fast", threads=2, workers=1)
+    rc = cyc.run_operator(
+        "mi300x-hf", "norm",
+        params={"M": 16, "H": 1024, "kind": "rmsnorm", "precision": "bf16"},
+        backend="tilelang", cus=32,
+    )
+    assert rc["us"] > 0.0 and rc["cycles"] > 0
+    print(
+        f"PASS [operator_supply_chain]: backends={sorted(backend_ids)}, roles={len(roles)}, "
+        f"act_tilelang={t_tl:.2f}us < pytorch={t_pt:.2f}us, cycle_norm={rc['us']:.2f}us/{rc['cycles']}cyc"
+    )
+
+
 if __name__ == "__main__":
     test_fast_mode_all_operators()
     test_cycle_mode_real_co_and_compare()
@@ -1421,4 +1527,5 @@ if __name__ == "__main__":
     test_io_followup_coherence_dcqcn_collectives_calibration_and_cpp()
     test_io_followup_round2_coherence_cosim_autotune_dcqcn_calibration()
     test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqcn_pfc()
+    test_operator_supply_chain_atom_tilelang_rocm_libs()
     print("ALL kernel_isa standalone tests PASSED")

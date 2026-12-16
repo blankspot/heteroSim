@@ -639,6 +639,124 @@ def extract_aiter_configs_from_tree(root_dir):
     return out, prov
 
 
+def extract_backend_plugins_from_tree(root_dir):
+    """
+    Detect operator supply-chain plugins in a rootfs/image: SGLang-ATOM plugin layer,
+    TileLang custom kernels, hipBLASLt / FlashAttention-ROCm / Triton-AMD base libraries.
+    """
+    out = {}
+    prov = {}
+    if not root_dir or not os.path.isdir(root_dir):
+        return out, prov
+
+    detected = set()
+    tilelang_roles = set()
+    tilelang_files = []
+    atom_files = []
+    _kw_roles = [
+        (("flash", "fmha"), "fmha_prefill"),
+        (("rmsnorm", "rms_norm"), "glue_rmsnorm"),
+        (("layernorm", "layer_norm"), "glue_layernorm"),
+        (("swiglu", "silu", "geglu", "gelu", "activation", "act"), "activation"),
+        (("rope", "rotary"), "glue_rope_kv"),
+        (("kv_cache", "kvcache", "paged_kv"), "kv_cache"),
+        (("quant", "fp8"), "quant_fp8"),
+        (("dequant",), "dequant"),
+        (("mla",), "mla_decode"),
+        (("fmoe", "moe"), "fmoe_fp8"),
+        (("topk", "top_k"), "topk"),
+        (("sampler", "sampling"), "sampling"),
+        (("indexer", "dsa"), "dsa_indexer"),
+        (("attention", "attention"), "paged_attn"),
+    ]
+    _pkg_markers = {
+        "atom": ("atom", "atom_plugin", "atom_plugins"),
+        "tilelang": ("tilelang",),
+        "hipblaslt": ("hipblaslt",),
+        "flash_attn_rocm": ("flash_attn", "flash-attn", "flash_attn_rocm"),
+        "triton_amd": ("triton",),
+        "aiter": ("aiter",),
+        "mori": ("mori",),
+        "rccl": ("rccl",),
+    }
+    scanned = 0
+    max_files = 20000
+    for dirpath, dirnames, fnames in os.walk(root_dir):
+        if scanned >= max_files:
+            break
+        dir_low = dirpath.lower().replace("\\", "/")
+        base_dir = os.path.basename(dir_low)
+        for pkg, markers in _pkg_markers.items():
+            for mk in markers:
+                if base_dir == mk or base_dir.startswith(mk + "_") or base_dir.startswith(mk + "-") or base_dir.startswith(mk + "."):
+                    if pkg == "atom":
+                        atom_files.append(dirpath)
+                    detected.add(pkg)
+                    break
+                if pkg in ("hipblaslt", "flash_attn_rocm", "aiter", "mori", "rccl") and ("/" + mk + "/" in "/" + dir_low + "/" or mk + "-" in base_dir):
+                    detected.add(pkg)
+                    break
+        for fn in sorted(fnames):
+            scanned += 1
+            low = fn.lower()
+            full = os.path.join(dirpath, fn)
+            if low.endswith((".dist-info",)) or low == "metadata":
+                for pkg, markers in _pkg_markers.items():
+                    if any(low.startswith(mk.replace("-", "_")) for mk in markers):
+                        detected.add(pkg)
+            if low.endswith((".so", ".a", ".h", ".hpp")) and "hipblaslt" in low:
+                detected.add("hipblaslt")
+            if low.endswith((".so",)) and ("rccl" in low):
+                detected.add("rccl")
+            if low.endswith(".py") and scanned < max_files:
+                is_candidate = ("tilelang" in dir_low) or ("tilelang" in low) or ("atom" in dir_low)
+                if not is_candidate:
+                    continue
+                try:
+                    if os.path.getsize(full) > 2 * 1024 * 1024:
+                        continue
+                    with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                        src = f.read()
+                except OSError:
+                    continue
+                if "tilelang" in src.lower() and any(
+                    k in src for k in ("@tilelang.jit", "import tilelang", "tilelang.language", "T.prim_func", "@tl.jit")
+                ):
+                    detected.add("tilelang")
+                    tilelang_files.append(os.path.basename(full))
+                    hint = (low + " " + dir_low).lower()
+                    for kws, role in _kw_roles:
+                        if any(kw in hint for kw in kws):
+                            tilelang_roles.add(role)
+                            break
+                if "atom" in dir_low and ("register" in src.lower() or "backend" in src.lower()):
+                    detected.add("atom")
+
+    src_tag = "rootfs_backend_scan"
+    if detected:
+        _record(out, prov, "detected_operator_backends", sorted(detected), src_tag)
+        if "atom" in detected:
+            _record(out, prov, "use_atom", True, src_tag)
+        if "tilelang" in detected:
+            _record(out, prov, "use_tilelang", True, src_tag)
+            if tilelang_roles:
+                _record(out, prov, "tilelang_kernels", sorted(tilelang_roles), src_tag)
+            _record(out, prov, "tilelang_kernel_files", sorted(set(tilelang_files))[:64], src_tag)
+        if "hipblaslt" in detected:
+            _record(out, prov, "use_hipblaslt", True, src_tag)
+        if "flash_attn_rocm" in detected:
+            _record(out, prov, "use_flash_attn_rocm", True, src_tag)
+        if "triton_amd" in detected:
+            _record(out, prov, "use_triton_amd", True, src_tag)
+        if "mori" in detected:
+            _record(out, prov, "use_mori", True, src_tag)
+        if "rccl" in detected:
+            _record(out, prov, "use_rccl", True, src_tag)
+        if atom_files:
+            _record(out, prov, "atom_plugin_files", sorted({os.path.basename(x) for x in atom_files})[:32], src_tag)
+    return out, prov
+
+
 # ---------------------------------------------------------------------------
 # 3. Environment Variable & Launch Command Overlays
 # ---------------------------------------------------------------------------
@@ -695,6 +813,42 @@ def apply_env_overlay(out, prov, env_map, source_tag="image_env"):
         _record(out, prov, "vllm_model_runner", "v2" if _truthy(env_map["VLLM_USE_V2_MODEL_RUNNER"]) else "v1", f"{source_tag}:VLLM_USE_V2_MODEL_RUNNER")
     if "SGLANG_DISABLE_CUDAGRAPH" in env_map and _truthy(env_map["SGLANG_DISABLE_CUDAGRAPH"]):
         _record(out, prov, "hip_graph_mode", "none", f"{source_tag}:SGLANG_DISABLE_CUDAGRAPH")
+    # Operator supply-chain backend switches: SGLang-ATOM / TileLang / ROCm base libraries
+    for env_k, prof_k in [
+        ("SGLANG_USE_ATOM", "use_atom"),
+        ("SGLANG_ROCM_USE_ATOM", "use_atom"),
+        ("ATOM_ENABLED", "use_atom"),
+        ("SGLANG_USE_TILELANG", "use_tilelang"),
+        ("VLLM_ROCM_USE_TILELANG", "use_tilelang"),
+        ("TILELANG_ENABLED", "use_tilelang"),
+        ("VLLM_ROCM_USE_HIPBLASLT", "use_hipblaslt"),
+        ("HIPBLASLT_ENABLED", "use_hipblaslt"),
+        ("VLLM_ROCM_USE_FLASH_ATTN", "use_flash_attn_rocm"),
+        ("FLASH_ATTN_ROCM_ENABLED", "use_flash_attn_rocm"),
+        ("VLLM_USE_TRITON_FLASH_ATTN", "use_triton_amd"),
+        ("SGLANG_USE_TRITON", "use_triton_amd"),
+        ("VLLM_USE_TRITON", "use_triton_amd"),
+    ]:
+        if env_k in env_map:
+            _record(out, prov, prof_k, _truthy(env_map[env_k]), f"{source_tag}:{env_k}")
+    for env_k, prof_k in [
+        ("ATOM_PLUGINS", "atom_plugins"),
+        ("SGLANG_TILELANG_KERNELS", "tilelang_kernels"),
+        ("TILELANG_KERNELS", "tilelang_kernels"),
+        ("PREFER_TILELANG_ROLES", "prefer_tilelang_roles"),
+        ("DISABLED_BACKENDS", "disabled_backends"),
+    ]:
+        if env_k in env_map:
+            vals = [x.strip().lower().replace("-", "_") for x in env_map[env_k].split(",") if x.strip()]
+            _record(out, prov, prof_k, vals, f"{source_tag}:{env_k}")
+    if "OPERATOR_BACKENDS" in env_map:
+        try:
+            import json as _json
+            ob = _json.loads(env_map["OPERATOR_BACKENDS"])
+            if isinstance(ob, dict):
+                _record(out, prov, "operator_backends", ob, f"{source_tag}:OPERATOR_BACKENDS")
+        except Exception:
+            pass
 
 
 def parse_launch_command(launch_cmd):
@@ -1160,11 +1314,23 @@ def extract_framework_profile(
             extracted.update(aiter_vals)
             prov.update(aiter_prov)
 
+            backend_vals, backend_prov = extract_backend_plugins_from_tree(scan_dir)
+            extracted.update(backend_vals)
+            prov.update(backend_prov)
+
             fw_ver = _detect_pkg_version(scan_dir, fw)
             aiter_ver = _detect_pkg_version(scan_dir, "aiter")
+            atom_ver = _detect_pkg_version(scan_dir, "atom")
+            tilelang_ver = _detect_pkg_version(scan_dir, "tilelang")
+            triton_ver = _detect_pkg_version(scan_dir, "triton")
+            hipblaslt_ver = _detect_pkg_version(scan_dir, "hipblaslt")
         else:
             fw_ver = None
             aiter_ver = None
+            atom_ver = None
+            tilelang_ver = None
+            triton_ver = None
+            hipblaslt_ver = None
 
         # Layer 2: Live CPU Python probe (if enabled & succeeded)
         if probe_data:
@@ -1223,6 +1389,10 @@ def extract_framework_profile(
             "mori_overlap_mode", "mori_quant", "use_aiter", "aiter_mla", "aiter_moe",
             "aiter_fmoe_2stage", "fused_allreduce_rmsnorm",
             "quick_reduce_quant", "fused_decode_mla", "aiter_fp8bmm", "aiter_unified_attention",
+            "use_atom", "atom_plugins", "use_tilelang", "tilelang_kernels",
+            "prefer_tilelang_roles", "use_mori", "use_rccl", "use_hip",
+            "use_hipblaslt", "use_flash_attn_rocm", "use_triton_amd", "disabled_backends",
+            "operator_backends", "detected_operator_backends",
             "tp_size", "dp_size", "enable_expert_parallel",
         ]
         full_prov = {}
@@ -1238,6 +1408,10 @@ def extract_framework_profile(
         profile["extracted_versions"] = {
             fw: fw_ver or "unknown",
             "aiter": aiter_ver or "unknown",
+            "atom": (atom_ver or ("detected" if "atom" in (extracted.get("detected_operator_backends") or []) else "unknown")),
+            "tilelang": (tilelang_ver or ("detected" if "tilelang" in (extracted.get("detected_operator_backends") or []) else "unknown")),
+            "triton": (triton_ver or ("detected" if "triton_amd" in (extracted.get("detected_operator_backends") or []) else "unknown")),
+            "hipblaslt": (hipblaslt_ver or ("detected" if "hipblaslt" in (extracted.get("detected_operator_backends") or []) else "unknown")),
         }
         profile["extraction_metadata"] = {
             "source_docker_image": from_docker or None,
@@ -1246,7 +1420,7 @@ def extract_framework_profile(
             "docker_meta": docker_meta or None,
             "detected_env": {
                 k: v for k, v in {**env_map, **inline_env}.items()
-                if any(p in k for p in ("AITER", "MORI", "VLLM", "SGLANG", "ROCM", "HIP", "DEEPEP"))
+                if any(p in k for p in ("AITER", "MORI", "VLLM", "SGLANG", "ROCM", "HIP", "DEEPEP", "ATOM", "TILELANG", "TRITON", "HIPBLAS", "FLASH"))
             },
             "extracted_fields": extracted_count,
             "total_tracked_fields": len(tracked_keys),

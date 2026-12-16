@@ -30,6 +30,14 @@ def main(argv=None) -> int:
     ap.add_argument("--microarch-mode", default="fast", choices=["cycle", "fast"], help="Layer 1 mode (used when --mode cycle)")
     ap.add_argument("--gpu", default="mi300x", choices=["mi300x", "mi325x", "mi350x", "mi355x"])
     ap.add_argument("--ops-json", default="", help="Optional JSON file listing operators to evaluate")
+    ap.add_argument("--suite", default="default", choices=["default", "extended"],
+                    help="Operator suite to evaluate (extended adds activation/norm/rope/KV/quant/indexer/sampling/...)")
+    ap.add_argument("--operator-backend", default="",
+                    help="Preferred operator backend: auto | atom | aiter | mori | rccl | tilelang | hipblaslt | flash_attn_rocm | triton_amd | pytorch")
+    ap.add_argument("--profile-json", default="", help="Optional framework profile JSON supplying ATOM/TileLang/library backend switches")
+    ap.add_argument("--catalog", default="", help="Optional operator_catalog.json path")
+    ap.add_argument("--list-operators", action="store_true", help="List available catalog operators and backends, then exit")
+    ap.add_argument("--list-backends", action="store_true", help="List catalog operator backends, then exit")
     ap.add_argument("--manifest", default="", help="Optional kernel_manifest.json path")
     ap.add_argument("--backend", default="cpu", choices=["cpu", "gpu"], help="Layer 1 backend (used when --mode cycle)")
     ap.add_argument("--bin", default="", help="Optional explicit path to heterosim_cpu/heterosim_gpu")
@@ -48,6 +56,21 @@ def main(argv=None) -> int:
     if args.ops_json:
         with open(args.ops_json, "r", encoding="utf-8") as f:
             ops = json.load(f)
+    profile = None
+    if args.profile_json:
+        with open(args.profile_json, "r", encoding="utf-8") as f:
+            profile = json.load(f)
+
+    if args.list_operators or args.list_backends:
+        try:
+            from .src.op_catalog import list_available_operators, list_backends
+        except ImportError:
+            from modules.kernel_isa.src.op_catalog import list_available_operators, list_backends
+        if args.list_operators:
+            print(json.dumps(list_available_operators(arch=None, catalog_path=args.catalog), indent=2))
+        if args.list_backends:
+            print(json.dumps(list_backends(catalog_path=args.catalog), indent=2))
+        return 0
 
     report = evaluate_operator_suite(
         gpu_key=args.gpu,
@@ -62,6 +85,10 @@ def main(argv=None) -> int:
         workers=args.workers,
         cal_file=args.cal_file,
         no_cal=args.no_cal,
+        suite=args.suite,
+        operator_backend=args.operator_backend,
+        profile=profile,
+        catalog_path=args.catalog,
     )
     if args.out:
         report.to_json(args.out)
@@ -82,6 +109,10 @@ def main(argv=None) -> int:
             workers=args.workers,
             cal_file=args.cal_file,
             no_cal=args.no_cal,
+            suite=args.suite,
+            operator_backend=args.operator_backend,
+            profile=profile,
+            catalog_path=args.catalog,
         )
         cycle_r = report if args.mode == "cycle" else other_rep
         fast_r = other_rep if args.mode == "cycle" else report
