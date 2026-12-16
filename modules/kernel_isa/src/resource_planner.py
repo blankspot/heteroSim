@@ -128,7 +128,47 @@ def _detect_host_mem_gb() -> Tuple[float, float]:
                 avail_gb = free_kb / (1024.0 * 1024.0)
             return max(0.5, total_gb), max(0.25, min(total_gb, avail_gb))
 
-    # 2. macOS sysctl + vm_stat
+    # 2. Windows GlobalMemoryStatusEx (kernel32) — no /proc, no os.sysconf on Windows
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", wintypes.DWORD),
+                    ("dwMemoryLoad", wintypes.DWORD),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                total_gb = st.ullTotalPhys / float(1024 ** 3)
+                avail_gb = st.ullAvailPhys / float(1024 ** 3)
+                if total_gb > 0.0:
+                    return max(0.5, total_gb), max(0.25, min(total_gb, avail_gb))
+        except Exception:
+            pass
+
+    # 3. Optional psutil (works on any platform)
+    try:
+        import psutil  # type: ignore
+        vm = psutil.virtual_memory()
+        total_gb = float(vm.total) / float(1024 ** 3)
+        avail_gb = float(vm.available) / float(1024 ** 3)
+        if total_gb > 0.0:
+            return max(0.5, total_gb), max(0.25, min(total_gb, avail_gb))
+    except Exception:
+        pass
+
+    # 4. macOS sysctl + vm_stat
     if sys.platform == "darwin":
         try:
             out_tot = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip()
@@ -152,7 +192,7 @@ def _detect_host_mem_gb() -> Tuple[float, float]:
         except Exception:
             pass
 
-    # 3. Generic POSIX sysconf fallback
+    # 5. Generic POSIX sysconf fallback
     try:
         pages = os.sysconf("SC_PHYS_PAGES")
         page_sz = os.sysconf("SC_PAGE_SIZE")
@@ -162,7 +202,8 @@ def _detect_host_mem_gb() -> Tuple[float, float]:
     except Exception:
         pass
 
-    return 4.0, 2.5
+    # Unknown memory: distinguish from a real 4.0/2.5 GB host (Review M-08).
+    return 0.0, 0.0
 
 
 def detect_host_resources() -> Dict[str, Any]:
@@ -183,15 +224,23 @@ def detect_host_resources() -> Dict[str, Any]:
 
     host_total_gb, host_avail_gb = _detect_host_mem_gb()
     cg_lim_gb, cg_avail_gb = _detect_cgroup_mem_gb()
-    total_mem_gb = min(host_total_gb, cg_lim_gb) if cg_lim_gb is not None else host_total_gb
-    avail_mem_gb = min(host_avail_gb, cg_avail_gb) if cg_avail_gb is not None else host_avail_gb
-    avail_mem_gb = max(0.25, min(total_mem_gb, avail_mem_gb))
+    mem_known = host_total_gb > 0.0 and host_avail_gb > 0.0
+    if not mem_known and cg_lim_gb is not None and cg_avail_gb is not None:
+        host_total_gb, host_avail_gb, mem_known = cg_lim_gb, cg_avail_gb, True
+    if mem_known:
+        total_mem_gb = min(host_total_gb, cg_lim_gb) if cg_lim_gb is not None else host_total_gb
+        avail_mem_gb = min(host_avail_gb, cg_avail_gb) if cg_avail_gb is not None else host_avail_gb
+        avail_mem_gb = max(0.25, min(total_mem_gb, avail_mem_gb))
+    else:
+        total_mem_gb = 0.0
+        avail_mem_gb = 0.0
 
     return {
         "detected_cpus": detected_cpus,
         "effective_cpus": effective_cpus,
         "total_mem_gb": round(total_mem_gb, 2),
         "available_mem_gb": round(avail_mem_gb, 2),
+        "mem_known": bool(mem_known),
     }
 
 
@@ -234,18 +283,23 @@ class ResourcePlan:
     parallel_large_l1_l2: bool
     fidelity: str = "fast"
     mode: str = "auto"
+    mem_known: bool = True
 
     @property
     def target_total_threads(self) -> int:
         return self.worker_concurrency * self.threads_per_sim
 
     def summary_str(self) -> str:
+        mem_txt = (
+            f"{self.available_mem_gb:.1f}/{self.total_mem_gb:.1f} GB RAM, budget {self.mem_budget_gb:.1f} GB"
+            if self.mem_known
+            else f"mem unknown, conservative budget {self.mem_budget_gb:.1f} GB"
+        )
+        suffix = "" if self.mem_known else " (mem unknown)"
         return (
             f"{self.worker_concurrency}w×{self.threads_per_sim}t "
             f"(xGMI {self.comm_threads_per_sim}t, "
-            f"{self.effective_cpus} CPUs, "
-            f"{self.available_mem_gb:.1f}/{self.total_mem_gb:.1f} GB RAM, "
-            f"budget {self.mem_budget_gb:.1f} GB)"
+            f"{self.effective_cpus} CPUs, {mem_txt}){suffix}"
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -274,6 +328,9 @@ def plan_simulation_resources(
       3. Automatic sizing from detected effective CPUs and available RAM.
     """
     host = detect_host_resources()
+    mem_known = bool(host.get("mem_known", True))
+    if total_mem_gb_override is not None or avail_mem_gb_override is not None:
+        mem_known = True
     detected_cpus = int(cpus_override) if cpus_override is not None else int(host["detected_cpus"])
     effective_cpus = max(1, int(cpus_override) if cpus_override is not None else int(host["effective_cpus"]))
     total_mem_gb = float(total_mem_gb_override) if total_mem_gb_override is not None else float(host["total_mem_gb"])
@@ -291,6 +348,9 @@ def plan_simulation_resources(
 
     if req_mem_gb > 0.0:
         mem_budget_gb = max(1.0, req_mem_gb)
+    elif not mem_known:
+        # Unknown memory must not be mistaken for a measured 2.5 GB host: use conservative budget (Review M-08)
+        mem_budget_gb = 1.0
     else:
         headroom_gb = 1.2 if available_mem_gb >= 2.5 else max(0.4, available_mem_gb * 0.30)
         mem_budget_gb = max(1.0, min(available_mem_gb - headroom_gb, available_mem_gb * 0.72))
@@ -298,7 +358,11 @@ def plan_simulation_resources(
     max_mem_workers = max(1, int(math.floor(mem_budget_gb / HEAVY_WORKER_MEM_GB)))
     override_active = (req_threads > 0 or req_workers > 0 or req_mem_gb > 0.0)
 
-    if req_threads > 0 and req_workers > 0:
+    if not mem_known and req_threads <= 0 and req_workers <= 0:
+        # Conservative default when RAM cannot be probed: 1 worker x min(4, CPUs) threads.
+        worker_concurrency = 1
+        threads_per_sim = max(1, min(4, effective_cpus))
+    elif req_threads > 0 and req_workers > 0:
         threads_per_sim = max(1, min(SINGLE_GPU_XCD_CAP, req_threads))
         worker_concurrency = max(1, min(MAX_AUTO_WORKERS, req_workers))
     elif req_threads > 0:
@@ -362,4 +426,5 @@ def plan_simulation_resources(
         parallel_large_l1_l2=parallel_large_l1_l2,
         fidelity=str(fidelity or "fast"),
         mode="override" if override_active else "auto",
+        mem_known=bool(mem_known),
     )

@@ -114,6 +114,16 @@ class KernelSimCache:
         self.comm_threads = int(self.resource_plan.comm_threads_per_sim)
         self.max_concurrent_sims = int(self.resource_plan.worker_concurrency)
         self.cache_json = cache_json
+        # Resolve the canonical calibration file explicitly (absolute path) instead of relying on
+        # the C++ binary's cwd-relative auto-search (Review M-03).
+        if not cal_file and not no_cal:
+            for _cand in (
+                os.path.join(REPO_ROOT, "modules", "microarch", "config", "calibration.json"),
+                os.path.join(REPO_ROOT, "calibration.json"),
+            ):
+                if os.path.isfile(_cand):
+                    cal_file = _cand
+                    break
         self.cal_file = cal_file
         self.no_cal = bool(no_cal)
         self.all_loops = bool(all_loops)

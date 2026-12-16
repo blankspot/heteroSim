@@ -951,13 +951,15 @@ def pad_to_hip_graph_bucket(batch_tokens, buckets):
     return None
 
 
-def calibrate_profile_from_rocprofv3(profile, kernel_trace_csv):
+def calibrate_profile_from_rocprofv3_with_diag(profile, kernel_trace_csv):
     """
-    Calibrate framework dispatch gap (`host_hip_graph_us_per_kernel` / `host_eager_us_per_kernel`)
-    directly from a real ROCm `rocprofv3` `*_kernel_trace.csv` file by measuring inter-kernel gaps.
+    Same as `calibrate_profile_from_rocprofv3`, but returns `(profile, diag)` so callers can
+    record whether calibration was actually applied and why it was skipped.
     """
-    if not os.path.exists(kernel_trace_csv):
-        return profile
+    diag = {"source": os.path.basename(kernel_trace_csv) if kernel_trace_csv else "", "applied": False}
+    if not kernel_trace_csv or not os.path.exists(kernel_trace_csv):
+        diag["reason"] = "file not found"
+        return profile, diag
     intervals = []
     with open(kernel_trace_csv, "r", newline="") as f:
         reader = csv.DictReader(f)
@@ -969,25 +971,43 @@ def calibrate_profile_from_rocprofv3(profile, kernel_trace_csv):
                     intervals.append((int(s), int(e)))
                 except ValueError:
                     pass
+    diag["samples"] = len(intervals)
     if len(intervals) < 4:
-        return profile
+        diag["reason"] = f"insufficient samples ({len(intervals)} < 4)"
+        return profile, diag
     intervals.sort()
     gaps_us = []
     for i in range(1, len(intervals)):
         gap_ns = intervals[i][0] - intervals[i - 1][1]
         if 0 < gap_ns < 50_000:  # ignore step-level idle gaps (> 50 us)
             gaps_us.append(gap_ns / 1000.0)
-    if gaps_us:
-        gaps_us.sort()
-        med_gap = gaps_us[len(gaps_us) // 2]
-        out = dict(profile)
-        if med_gap < 1.5:
-            out["host_hip_graph_us_per_kernel"] = round(med_gap, 3)
-        else:
-            out["host_eager_us_per_kernel"] = round(med_gap, 3)
-        out["calibrated_from_rocprofv3"] = os.path.basename(kernel_trace_csv)
-        return out
-    return profile
+    if not gaps_us:
+        diag["reason"] = "no usable inter-kernel gaps (< 50 us)"
+        return profile, diag
+    gaps_us.sort()
+    med_gap = gaps_us[len(gaps_us) // 2]
+    out = dict(profile)
+    if med_gap < 1.5:
+        out["host_hip_graph_us_per_kernel"] = round(med_gap, 3)
+        diag["field"] = "host_hip_graph_us_per_kernel"
+    else:
+        out["host_eager_us_per_kernel"] = round(med_gap, 3)
+        diag["field"] = "host_eager_us_per_kernel"
+    out["calibrated_from_rocprofv3"] = os.path.basename(kernel_trace_csv)
+    diag.update({
+        "applied": True,
+        "samples": len(intervals),
+        "gaps": len(gaps_us),
+        "median_gap_us": round(med_gap, 3),
+        "value_us": round(med_gap, 3),
+    })
+    return out, diag
+
+
+def calibrate_profile_from_rocprofv3(profile, kernel_trace_csv):
+    """Backward-compatible wrapper returning only the (possibly updated) profile."""
+    out, _ = calibrate_profile_from_rocprofv3_with_diag(profile, kernel_trace_csv)
+    return out
 
 
 def inspect_docker_framework_metadata(image, launch_cmd="", probe_python=False):

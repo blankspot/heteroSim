@@ -419,7 +419,8 @@ class HeteroSimStepOracle:
         return (dec_seqs_rank + (1 if pf_tok_rank > 0 else 0)) >= min_bs
 
     def _eval_graph_layer(self, ops, total_tokens_padded, dec_seqs, dec_seqs_max_rank, dec_q_len, dec_kv_len,
-                          pf_tokens, pf_tok_max_rank, pf_kv_len, skew_factor):
+                          pf_tokens, pf_tok_max_rank, pf_kv_len, skew_factor,
+                          total_tokens_padded_rank=None):
         """
         Execute a layer's traced operator DAG (schema v1.1/v1.2) node by node, honoring
         orthogonal 3D parallelism (attn_tp x dp x ep x moe_tp), exact `.co` bindings (decode + prefill),
@@ -443,7 +444,12 @@ class HeteroSimStepOracle:
         else:
             dec_seqs_rank = dec_seqs_max_rank if dec_seqs_max_rank > 0 else (max(1, int(math.ceil(dec_seqs / float(dp_ranks)))) if dec_seqs > 0 else 0)
             pf_tok_rank = pf_tok_max_rank
-            M_a = max(1, dec_seqs_rank * dec_q_len + pf_tok_rank)
+            # DP>1: use the per-rank HIP Graph bucket-padded token count when provided
+            # (Review M-01); fall back to unpadded per-rank tokens otherwise.
+            if total_tokens_padded_rank is not None:
+                M_a = max(1, int(total_tokens_padded_rank))
+            else:
+                M_a = max(1, dec_seqs_rank * dec_q_len + pf_tok_rank)
 
         proj_us = attn_us = ffn_us = glue_us = comm_us = 0.0
         disp_us = comb_us = shared_ffn_us = routed_us = 0.0
@@ -756,7 +762,8 @@ class HeteroSimStepOracle:
         }
 
     def _sim_layer_mixed(self, layer_type, total_tokens_padded, dec_seqs, dec_seqs_max_rank, dec_q_len, dec_kv_len,
-                         pf_tokens, pf_tok_max_rank, pf_kv_len, skew_factor):
+                         pf_tokens, pf_tok_max_rank, pf_kv_len, skew_factor,
+                         total_tokens_padded_rank=None):
         """
         Simulate 1 Transformer layer for a potentially mixed (Prefill + Decode) step:
           - Projections, FFN/MoE, Glue, MoRI-EP/AllReduce run on `total_tokens_padded`
@@ -765,7 +772,8 @@ class HeteroSimStepOracle:
         if self.exec_graph is not None:
             ops = self.exec_graph["dense_layer_ops"] if layer_type == "dense" else self.exec_graph["moe_layer_ops"]
             return self._eval_graph_layer(ops, total_tokens_padded, dec_seqs, dec_seqs_max_rank, dec_q_len, dec_kv_len,
-                                          pf_tokens, pf_tok_max_rank, pf_kv_len, skew_factor)
+                                          pf_tokens, pf_tok_max_rank, pf_kv_len, skew_factor,
+                                          total_tokens_padded_rank=total_tokens_padded_rank)
         m = self.model
         g = self.gpu
         arch = g["single_arch"]
@@ -787,7 +795,11 @@ class HeteroSimStepOracle:
         else:
             dec_seqs_rank = dec_seqs_max_rank if dec_seqs_max_rank > 0 else (max(1, int(math.ceil(dec_seqs / float(dp_ranks)))) if dec_seqs > 0 else 0)
             pf_tok_rank = pf_tok_max_rank
-            M_a = max(1, dec_seqs_rank * dec_q_len + pf_tok_rank)
+            # DP>1: honor per-rank bucket padding from HIP Graph capture (Review M-01).
+            if total_tokens_padded_rank is not None:
+                M_a = max(1, int(total_tokens_padded_rank))
+            else:
+                M_a = max(1, dec_seqs_rank * dec_q_len + pf_tok_rank)
         experts_per_gpu = max(1, eff_routed // ep_size) if (eff_routed and self.is_ep) else eff_routed
         moe_inter_local = max(1, m["moe_inter"] // moe_tp) if m["moe_inter"] else 0
         shared_inter_local = (m["n_shared"] * m["moe_inter"] // attn_tp) if m["moe_inter"] else 0
@@ -1043,10 +1055,13 @@ class HeteroSimStepOracle:
             and (is_pure_decode or (is_mixed and p.get("mtp_on_mixed_step", False)))
         )
 
-        spec_steps = max(self.mtp_k, int(p.get("spec_num_steps", self.mtp_k))) if use_mtp else 0
+        # Explicit user override contract (Review M-02): when `mtp_k > 0` it dictates both
+        # `spec_steps = mtp_k` and `dec_q_len = 1 + mtp_k`; Profile spec_num_steps /
+        # spec_num_draft_tokens never silently override an explicit --mtp-k.
+        spec_steps = int(self.mtp_k) if use_mtp else 0
         spec_topk = max(1, int(p.get("spec_eagle_topk", 1)))
-        spec_draft_toks = int(p.get("spec_num_draft_tokens", 1 + self.mtp_k))
-        dec_q_len = max(1 + self.mtp_k, spec_draft_toks) if use_mtp else 1
+        spec_draft_toks = (1 + int(self.mtp_k)) if use_mtp else 1
+        dec_q_len = (1 + int(self.mtp_k)) if use_mtp else 1
 
         raw_tokens = dec_seqs * dec_q_len + pf_tokens
         raw_tokens_rank = (dec_bs_local * dec_q_len + pf_tok_max_rank) if self.dp_size > 1 else raw_tokens
@@ -1056,6 +1071,8 @@ class HeteroSimStepOracle:
         no_graph_pad = bool(p.get("disable_cuda_graph_padding", False))
         graph_mode = "eager"
         padded_tokens = raw_tokens
+        # Per-rank padded token count (DP>1: HIP Graph bucket per rank; DP=1: same as padded_tokens)
+        padded_tokens_rank = raw_tokens_rank
         if cfg_gmode not in ("none", "eager", ""):
             if is_pure_decode:
                 buckets = p.get("hip_graph_buckets", [])
@@ -1065,6 +1082,7 @@ class HeteroSimStepOracle:
                     pb_rank = pad_to_hip_graph_bucket(raw_tokens_rank, buckets)
                 if pb_rank is not None:
                     graph_mode = "full_graph" if cfg_gmode in ("full_decode_only", "full_and_piecewise") else "piecewise"
+                    padded_tokens_rank = pb_rank
                     if self.dp_size > 1:
                         pad_ratio = pb_rank / float(max(1, raw_tokens_rank))
                         padded_tokens = max(raw_tokens, int(math.ceil(raw_tokens * pad_ratio)))
@@ -1075,6 +1093,7 @@ class HeteroSimStepOracle:
                 padded_tokens = raw_tokens
 
         q_tot = padded_tokens if padded_tokens <= 64 else _snap_grid(padded_tokens, _TOKEN_GRID)
+        q_tot_rank = padded_tokens_rank if padded_tokens_rank <= 64 else _snap_grid(padded_tokens_rank, _TOKEN_GRID)
         q_dec = dec_seqs if dec_seqs <= 32 else _snap_grid(dec_seqs, _TOKEN_GRID)
         q_dec_max = dec_seqs_max_rank if dec_seqs_max_rank <= 32 else _snap_grid(dec_seqs_max_rank, _TOKEN_GRID)
         q_pf = 0 if pf_tokens == 0 else _snap_grid(pf_tokens, _PF_GRID)
@@ -1087,7 +1106,7 @@ class HeteroSimStepOracle:
             sf = float(skew_factor)
             q_skew = 1.05 if sf < 1.12 else (1.15 if sf < 1.22 else (1.25 if sf < 1.35 else 1.45))
 
-        memo_key = (q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew, graph_mode, use_mtp)
+        memo_key = (q_tot, q_tot_rank, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew, graph_mode, use_mtp)
         with self._memo_lock:
             if memo_key in self.step_memo:
                 self.oracle_hits += 1
@@ -1115,6 +1134,9 @@ class HeteroSimStepOracle:
             empty_layer = {"proj": 0, "attn": 0, "ffn": 0, "glue": 0, "comm": 0, "active_exp_local": 0, "moe_straggler_skew": 1.0}
             lm_tokens = max(1, q_dec * dec_q_len + (1 if q_pf > 0 else 0))
             lm_tok_rank = lm_tokens if self.dp_size <= 1 else max(1, q_dec_max * dec_q_len + (1 if q_pf_rank > 0 else 0))
+            if is_pure_decode and graph_mode == "full_graph":
+                # Full HIP Graph captures LM-head/sampling on the bucket-padded batch as well.
+                lm_tok_rank = max(1, q_tot if self.dp_size <= 1 else q_tot_rank)
             vocab_local = max(1, m["vocab"] // self.attn_tp)
 
             plan = getattr(self.cache, "resource_plan", None)
@@ -1125,13 +1147,15 @@ class HeteroSimStepOracle:
                 with ThreadPoolExecutor(max_workers=min(4, op_workers)) as pool:
                     f_d = (
                         pool.submit(
-                            self._sim_layer_mixed, "dense", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew
+                            self._sim_layer_mixed, "dense", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
+                            total_tokens_padded_rank=q_tot_rank,
                         )
                         if m["dense_layers"] > 0 else None
                     )
                     f_m = (
                         pool.submit(
-                            self._sim_layer_mixed, "moe", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew
+                            self._sim_layer_mixed, "moe", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
+                            total_tokens_padded_rank=q_tot_rank,
                         )
                         if m["moe_layers"] > 0 else None
                     )
@@ -1145,11 +1169,13 @@ class HeteroSimStepOracle:
                     sample_us = f_samp.result()
             else:
                 d_layer = (
-                    self._sim_layer_mixed("dense", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew)
+                    self._sim_layer_mixed("dense", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
+                                          total_tokens_padded_rank=q_tot_rank)
                     if m["dense_layers"] > 0 else empty_layer
                 )
                 m_layer = (
-                    self._sim_layer_mixed("moe", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew)
+                    self._sim_layer_mixed("moe", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
+                                          total_tokens_padded_rank=q_tot_rank)
                     if m["moe_layers"] > 0 else d_layer
                 )
                 lm_head_us = self._sim_gemm(lm_tok_rank, vocab_local, H)

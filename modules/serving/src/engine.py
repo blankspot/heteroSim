@@ -81,9 +81,11 @@ def run_serving_simulation(
             topology=topology,
         )
 
-    def _eval_concurrency(conc: int):
+    def _eval_point(conc: int):
         eng = _make_engine()
-        if workload.num_requests > 0:
+        if is_open_loop and workload.num_requests <= 0:
+            n_req = max(64, min(1024, int(round(max(1.0, float(workload.qps)) * 16))))
+        elif workload.num_requests > 0:
             n_req = workload.num_requests
         elif workload.workload_dist == "inferencex":
             n_req = max(conc * 4, min(conc * 5, 160))
@@ -105,16 +107,22 @@ def run_serving_simulation(
         res["serving_mode"] = m
         return res, eng.hbm_budget
 
+    is_open_loop = str(workload.workload_mode).lower() == "open-loop"
     concurrencies = workload.concurrencies if workload.concurrencies else [16]
     oracle_mode = getattr(oracle, "oracle_mode", "fast")
     plan = getattr(oracle, "resource_plan", None)
     sweep_workers = int(getattr(plan, "sweep_workers", getattr(oracle, "max_concurrent_sims", 1)))
 
-    if oracle_mode == "cycle" and len(concurrencies) > 1 and sweep_workers > 1:
+    # Open-loop evaluates a single offered-load point (qps); `concurrencies` is NOT a sweep axis
+    # in open-loop mode (Review H-04).
+    if is_open_loop:
+        qps_hint = max(1, int(round(max(1.0, float(workload.qps)) * 8)))
+        pairs = [_eval_point(qps_hint)]
+    elif oracle_mode == "cycle" and len(concurrencies) > 1 and sweep_workers > 1:
         with ThreadPoolExecutor(max_workers=min(sweep_workers, len(concurrencies))) as pool:
-            pairs = list(pool.map(_eval_concurrency, concurrencies))
+            pairs = list(pool.map(_eval_point, concurrencies))
     else:
-        pairs = [_eval_concurrency(conc) for conc in concurrencies]
+        pairs = [_eval_point(conc) for conc in concurrencies]
 
     results: List[Dict[str, Any]] = [p[0] for p in pairs]
     hbm_budget = pairs[0][1] if pairs else _make_engine().hbm_budget

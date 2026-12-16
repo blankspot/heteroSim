@@ -106,7 +106,8 @@ class SteadyStateServingModel:
     def _expected_mtp_accepted(self, use_mtp: bool) -> float:
         if not use_mtp or self.oracle.mtp_k <= 0:
             return 1.0
-        steps = max(self.oracle.mtp_k, int(self.profile.get("spec_num_steps", self.oracle.mtp_k)))
+        # Explicit --mtp-k overrides profile spec_num_steps (Review M-02).
+        steps = max(1, int(self.oracle.mtp_k))
         topk = max(1, int(self.profile.get("spec_eagle_topk", 1)))
         eff_alpha = min(0.97, 1.0 - math.pow(1.0 - self.oracle.mtp_alpha, math.sqrt(topk)))
         if eff_alpha >= 0.9999:
@@ -298,7 +299,10 @@ class SteadyStateServingModel:
 
         return {
             "framework": p["framework"],
+            "workload_mode": "closed-loop",
+            "point_label": f"C={target_conc}",
             "concurrency": target_conc,
+            "qps": None,
             "eff_concurrency": float(eff_conc),
             "measured_reqs": num_requests if num_requests > 0 else target_conc * 2,
             "steps": int(round(pure_dec_steps + cohort_pf_steps)),
@@ -360,10 +364,13 @@ class SteadyStateServingModel:
         max_cap = max(1, int(self.profile.get("max_running_requests", 256))) * dp_ranks
         est_conc = max(1, min(max_cap, int(round(max(1e-4, qps) * max(0.5, osl / 40.0)))))
         res = None
-        for _ in range(4):
+        converged = False
+        iterations = 0
+        for iterations in range(1, 5):
             res = self._eval_cohort(est_conc, isl, osl, prefix_hit_rate, num_requests, workload_dist=workload_dist)
             next_conc = max(1, min(max_cap * 2, int(round(max(1e-4, qps) * max(0.05, res["e2e_p50_s"])))))
             if next_conc == est_conc:
+                converged = True
                 break
             est_conc = next_conc
         assert res is not None
@@ -376,4 +383,15 @@ class SteadyStateServingModel:
             res["ttft_p90_ms"] = round(res["ttft_p90_ms"] + q_extra_ms * 1.4, 3)
             res["ttft_p99_ms"] = round(res["ttft_p99_ms"] + q_extra_ms * 2.0, 3)
             res["e2e_p50_s"] = round(res["e2e_p50_s"] + q_extra_ms / 1000.0, 3)
+        # Open-loop point identity is QPS; solved internal concurrency is reported separately
+        # (Review H-04): never substitute the fixed-point concurrency for the requested point.
+        res["workload_mode"] = "open-loop"
+        res["qps"] = float(qps)
+        res["point_label"] = f"QPS={float(qps):g}"
+        res["requested_concurrency"] = int(concurrency)
+        res["fixed_point_concurrency"] = float(res.get("eff_concurrency", res.get("concurrency", 0.0)))
+        res["fixed_point_iterations"] = iterations
+        res["fixed_point_converged"] = bool(converged)
+        res["queue_rho"] = round(rho, 4)
+        res["concurrency"] = None
         return res

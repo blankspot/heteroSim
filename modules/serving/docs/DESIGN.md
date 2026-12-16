@@ -2,7 +2,7 @@
 
 ## 1. 模块职责与技术栈边界
 
-`modules/serving` 负责**单节点多 GPU 服务级调度、KV Cache 块管理、投机解码与端到端推理指标（TTFT / TPOT / ITL / Interactivity / Throughput）仿真**，并承载面向 SGLang / vLLM 实测数据的 5 轴对齐回归套件。
+`modules/serving` 负责**单节点多 GPU 服务级调度、KV Cache 块管理、投机解码与端到端推理指标（TTFT / TPOT / ITL / Interactivity / Throughput）仿真**，并承载面向 SGLang / vLLM 实测数据的 8 轴对齐回归套件。
 
 - **负责**：
   - 请求生命周期状态机与分 DP Rank KV Cache 块池管理（`kv_cache.py`：`Request`, `KVCachePool`, `DPClusterKVCache`，支持 Radix/APC 块对齐前缀命中与 `retract_batch` / `recompute_lifo` 抢占）；
@@ -11,7 +11,7 @@
     - `cycle` 模式（`des_engine.py`：`SingleNodeServingDES`）— 严格事件驱动离散事件仿真；
     - `fast` 模式（`fast_engine.py`：`SteadyStateServingModel`）— 稳态平均场解析服务模型；
   - 统一契约入口（`engine.py`：`FrameworkBundle` + `WorkloadSpec` + `OperatorOracle` → `ServingMetricsReport`）；
-  - 独立分析器（`analyzer.py`：容量/抢占/Host 瓶颈告警、InferenceX 实测误差与 `cycle` vs `fast` 偏差分析）及 5 轴对齐套件（`alignment_suite.py`）。
+  - 独立分析器（`analyzer.py`：容量/抢占/Host 瓶颈告警、InferenceX 实测误差与 `cycle` vs `fast` 偏差分析）及 8 轴对齐套件（`alignment_suite.py`，Axis 0–7）。
 - **不负责**：
   - 底层 GPU 指令流水线、`.co` 反汇编与 xGMI3 微架构仿真（全部经由 `contracts.OperatorOracle` 抽象注入）；
   - 框架镜像与启动参数提取（由上游 `FrameworkBundle` 契约提供）。
@@ -28,7 +28,7 @@ modules/serving/
 │   ├── des_engine.py       # cycle 模式：SingleNodeServingDES 事件驱动仿真器
 │   ├── fast_engine.py      # fast 模式：SteadyStateServingModel 稳态快速服务模型
 │   ├── engine.py           # run_serving_simulation 统一契约驱动
-│   ├── alignment_suite.py  # 5 轴全维度对齐回归套件（支持自由切换 serving/kernel/microarch 模式）
+│   ├── alignment_suite.py  # 8 轴全维度对齐回归套件（Axis 0–7；支持自由切换 serving/kernel/microarch 模式）
 │   ├── legacy_des_cli.py   # 兼容旧 tools/serving_des.py 的 CLI 适配
 │   └── legacy_e2e_sim.py   # 兼容旧 tools/deepseek_r1_e2e_sim.py 的稳态单步评测
 ├── cli.py                  # 独立 CLI 入口（消费 FrameworkBundle JSON）

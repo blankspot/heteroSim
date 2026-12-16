@@ -9,13 +9,29 @@ from contracts import E2EPipelineReport
 
 
 def _extract_result_key(row: Dict[str, Any], idx: int) -> Tuple[str, Any]:
-    """Build a stable join key supporting both closed-loop (concurrency) and open-loop (qps) results."""
-    if "qps" in row and row.get("qps") is not None and "concurrency" not in row:
-        return ("qps", float(row["qps"]))
-    if "concurrency" in row and row.get("concurrency") is not None:
-        if "qps" in row and row.get("qps") is not None:
-            return ("qps_conc", (float(row["qps"]), int(row["concurrency"])))
-        return ("concurrency", int(row["concurrency"]))
+    """Build a stable join key.
+
+    - Open-loop points are joined by offered load `qps` only (never by internal concurrency).
+    - Closed-loop points are joined by requested `concurrency`.
+    """
+    mode = str(row.get("workload_mode") or "").lower()
+    qps = row.get("qps")
+    conc = row.get("concurrency")
+    if mode == "open-loop":
+        if qps is not None:
+            return ("qps", round(float(qps), 6))
+        return ("index", idx)
+    if mode == "closed-loop":
+        if conc is not None:
+            return ("concurrency", int(conc))
+        return ("index", idx)
+    # Legacy rows without `workload_mode`
+    if qps is not None and conc is None:
+        return ("qps", round(float(qps), 6))
+    if conc is not None:
+        return ("concurrency", int(conc))
+    if qps is not None:
+        return ("qps", round(float(qps), 6))
     return ("index", idx)
 
 
@@ -24,6 +40,8 @@ def _format_key_label(key_kind: str, key_val: Any) -> str:
         return f"QPS={key_val:g}"
     if key_kind == "qps_conc":
         return f"QPS={key_val[0]:g}, C={key_val[1]}"
+    if key_kind == "index":
+        return f"idx={key_val}"
     return str(key_val)
 
 
@@ -73,8 +91,10 @@ def compare_pipeline_runs(
 
         rows.append({
             "point_label": _format_key_label(k[0], k[1]),
+            "workload_mode": ra.get("workload_mode", rb.get("workload_mode")),
             "concurrency": ra.get("concurrency", rb.get("concurrency")),
             "qps": ra.get("qps", rb.get("qps")),
+            "eff_concurrency": ra.get("eff_concurrency", rb.get("eff_concurrency")),
             "a_interactivity": round(a_inter, 2),
             "b_interactivity": round(b_inter, 2),
             "inter_diff_pct": round(ie_raw, 2) if ie_raw is not None else None,

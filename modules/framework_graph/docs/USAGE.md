@@ -43,7 +43,7 @@ python3 -m modules.framework_graph.cli --audit-profiles
 | `--parallel` | `ep8` | 并行拓扑（`ep8` / `tp8` / `tp4` / `tp2` / `tp1`） |
 | `--from-docker` / `--from-rootfs` | 空 | `cycle` 模式下用于零 GPU AST 提取的镜像 tag 或解压目录 |
 | `--launch-cmd` | 空 | 框架启动命令（支持前置环境变量 + CLI flags） |
-| `--rocprofv3-csv` | 空 | 可选 `rocprofv3` kernel trace CSV，用于轨迹建图或 Host 开销拟合 |
+| `--rocprofv3-csv` | 空 | 可选 `rocprofv3` kernel trace CSV：为规则 DAG 标注 kernel 调用/耗时 summary，并标定 Host/Glue 间隔（结果写回 `framework_profile`，`provenance.rocprofv3_calibrated` 记录是否生效及跳过原因；不改变 DAG 拓扑） |
 | `--out` | 空 | 落盘 `FrameworkBundle` JSON（可直接作为 Layer 4 `--bundle` 输入） |
 
 ---

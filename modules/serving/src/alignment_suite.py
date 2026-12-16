@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-alignment_benchmark_suite.py — 5-Axis Comprehensive Simulator Alignment & Regression Suite
+alignment_benchmark_suite.py — 8-Axis Comprehensive Simulator Alignment & Regression Suite
 for HeteroSim-GPU (v2.9).
 
 Validates end-to-end serving simulation and zero-GPU framework parameter extraction against
@@ -11,6 +11,16 @@ published AMD MI300X / MI350X / MI355X ground-truth benchmarks for SGLang and vL
   Axis 3: QuickReduce Comm Compression Ablation (vLLM v0.20.2rc1, 2x MI355X, NONE/INT4/INT3)
   Axis 4: Speculative Decoding NEXTN/MTP Ablation (SGLang v0.5.0rc0, 8x MI300X, DeepSeek-V3, 3200/800)
   Axis 5: Unfused MLA & Concurrency Scaling (SGLang v0.5.9, 4x MI350X, Kimi-K2.5, TP=4, C=1 vs C=16)
+  Axis 6: Blind Validation — InferenceX Llama-3.3-70B (MI300X/MI355X, FP8/FP4, 8K/1K)
+  Axis 7: Blind Validation — MI355X DeepSeek-R1 FP4/FP8, 72-GPU PD Disaggregation, FlyDSL W4A16
+
+Gate semantics (v2.9 review H-05):
+  - `accuracy_ok` now enforces worst-point error ceilings in addition to MAPE/trend gates.
+  - Axis 2 runs the measured workload (C=128, ISL/OSL taken from `measured_reference`); the
+    `--fast-axis2` truncation is labelled SMOKE and can never report accuracy PASS.
+  - Unselected axes are reported as `SKIPPED`, never as PASS with 0.0% error.
+  - Markdown/JSON report worst-point errors and `overall_accuracy_ok` (true only when all 8 axes
+    are selected and every axis passes accuracy).
 
 Usage:
   python3 tools/alignment_benchmark_suite.py --mode analytic --out-dir tools/alignment_out
@@ -39,7 +49,7 @@ from modules.framework_graph import (
     load_model_spec,
     parse_launch_command,
 )
-from modules.framework_graph.src.adapter import resolve_parallel_topology
+from modules.framework_graph.src.adapter import BUILTIN_MODELS, resolve_parallel_topology
 from modules.serving.src.des_engine import SingleNodeServingDES
 from modules.serving.src.fast_engine import SteadyStateServingModel
 from modules.serving.src.pd_disagg import DisaggregatedPDServingModel
@@ -59,7 +69,8 @@ def _gpu_cfg(name_key, eff_gpus=8):
 
 
 def _run_des(cache, model_key, gpu_key, profile, parallel, concurrency, isl, osl,
-             num_reqs=None, mtp_k=0, mtp_alpha=0.80, precision=None, kv_dtype=None):
+             num_reqs=None, mtp_k=0, mtp_alpha=0.80, precision=None, kv_dtype=None,
+             exact_reqs=False):
     model = load_model_spec(model_key, precision=precision, kv_dtype=kv_dtype)
     eff_gpus = int(parallel[2:]) if (parallel.startswith("tp") and parallel[2:].isdigit()) else 8
     gpu = _gpu_cfg(gpu_key, eff_gpus=eff_gpus)
@@ -86,7 +97,7 @@ def _run_des(cache, model_key, gpu_key, profile, parallel, concurrency, isl, osl
     # 2*C warmup phase before opening the stationary steady-state measurement window.
     base_reqs = num_reqs if num_reqs is not None else max(concurrency * 4, 24)
     mult = 5 if concurrency <= 48 else 4
-    n_req = max(base_reqs, concurrency * mult)
+    n_req = base_reqs if (exact_reqs and num_reqs is not None) else max(base_reqs, concurrency * mult)
     res = des.run(mode="closed-loop", concurrency=concurrency, num_requests=n_req, isl=isl, osl=osl, warmup_reqs=None)
     res["output_tok_s"] = res["out_tok_s_gpu"] * eff_gpus
     res["interactivity_tok_s"] = res["interactivity"]
@@ -174,38 +185,79 @@ def run_axis1_inferencex(cache):
     )
     inter_mape = round(sum(abs(x["interactivity_err_pct"]) for x in cases) / len(cases), 2)
     tot_mape = round(sum(abs(x["tot_per_chip_err_pct"]) for x in cases) / len(cases), 2)
-    accuracy_ok = mono_ok and inter_mape <= 25.0 and tot_mape <= 25.0
+    worst_inter = round(max(abs(x["interactivity_err_pct"]) for x in cases), 2)
+    worst_tot = round(max(abs(x["tot_per_chip_err_pct"]) for x in cases), 2)
+    worst_point = max(worst_inter, worst_tot)
+    point_limit = 25.0
+    point_errors_ok = worst_point <= point_limit
+    for x in cases:
+        x["worst_point_err_pct"] = round(max(abs(x["interactivity_err_pct"]), abs(x["tot_per_chip_err_pct"])), 2)
+        x["point_ok"] = x["worst_point_err_pct"] <= point_limit
+    accuracy_ok = mono_ok and inter_mape <= 25.0 and tot_mape <= 25.0 and point_errors_ok
     return {
         "axis": "Axis 1: InferenceX DeepSeek-R1 (MI300X/MI355X)",
         "monotonic_scaling_ok": mono_ok,
         "interactivity_mape_pct": inter_mape,
         "tot_per_chip_mape_pct": tot_mape,
+        "worst_interactivity_err_pct": worst_inter,
+        "worst_tot_err_pct": worst_tot,
+        "worst_point_err_pct": worst_point,
+        "point_error_limit_pct": point_limit,
+        "point_errors_ok": point_errors_ok,
         "accuracy_ok": accuracy_ok,
         "cases": cases,
     }
 
 
-def run_axis2_glm53_topology(cache):
-    """Axis 2: GLM-5.3-FP8 DP8+EP8 vs TP=8 Crossover on 8x MI300X (vLLM v0.28.0)."""
+def run_axis2_glm53_topology(cache, fast_smoke=False):
+    """Axis 2: GLM-5.3-FP8 DP8+EP8 vs TP=8 Crossover on 8x MI300X (vLLM v0.28.0).
+
+    Runs the measured workload from `measured_reference` (C=128, ISL=98304/8192,
+    OSL=32768/1024). `fast_smoke=True` truncates C/OSL for quick smoke checks only and is
+    explicitly labelled SMOKE; it never claims accuracy alignment.
+    """
     prof = load_framework_profile(os.path.join(PROFILES_DIR, "vllm_mi300x_glm53_dp8ep8_v028.json"))
     ref_map = prof["measured_reference"]
     cases = []
-    for label, isl, osl, ref_key in [
-        ("96K/32K (Long Context)", 98304, 4096, "96k_32k_c128"),
-        ("8K/1K (Short Context)", 8192, 1024, "8k_1k_c128"),
+    for label, ref_key in [
+        ("96K/32K (Long Context)", "96k_32k_c128"),
+        ("8K/1K (Short Context)", "8k_1k_c128"),
     ]:
-        c = 64
-        res_tp8, hbm_tp8 = _run_des(cache, "glm-5.3-fp8", "mi300x", prof, "tp8", concurrency=c, isl=isl, osl=osl, num_reqs=c, kv_dtype="fp8")
-        res_dep, hbm_dep = _run_des(cache, "glm-5.3-fp8", "mi300x", prof, "ep8", concurrency=c, isl=isl, osl=osl, num_reqs=c, kv_dtype="fp8")
+        ref = ref_map[ref_key]
+        if fast_smoke:
+            c, isl, osl = 64, int(ref["isl"]), 4096
+            workload_matches_reference = False
+            run_label = f"SMOKE (truncated OSL=4096, C=64) {label}"
+        else:
+            c, isl, osl = int(ref["concurrency"]), int(ref["isl"]), int(ref["osl"])
+            workload_matches_reference = True
+            run_label = label
+        res_tp8, hbm_tp8 = _run_des(
+            cache, "glm-5.3-fp8", "mi300x", prof, "tp8", concurrency=c, isl=isl, osl=osl,
+            num_reqs=c, kv_dtype="fp8", exact_reqs=True,
+        )
+        res_dep, hbm_dep = _run_des(
+            cache, "glm-5.3-fp8", "mi300x", prof, "ep8", concurrency=c, isl=isl, osl=osl,
+            num_reqs=c, kv_dtype="fp8", exact_reqs=True,
+        )
         tp8_out = round(res_tp8["output_tok_s"], 1)
         dep_out = round(res_dep["output_tok_s"], 1)
         sim_delta_pct = round(((dep_out - tp8_out) / max(1e-6, tp8_out)) * 100.0, 1)
-        ref = ref_map[ref_key]
+        ref_pct = float(ref["dp8ep8_vs_tp8_pct"])
+        abs_err_pp = round(abs(sim_delta_pct - ref_pct), 1) if workload_matches_reference else None
         cases.append({
-            "workload": label,
-            "ref_dp8ep8_vs_tp8_pct": ref["dp8ep8_vs_tp8_pct"],
+            "workload": run_label,
+            "run_concurrency": c,
+            "run_isl": isl,
+            "run_osl": osl,
+            "ref_concurrency": int(ref["concurrency"]),
+            "ref_isl": int(ref["isl"]),
+            "ref_osl": int(ref["osl"]),
+            "workload_matches_reference": workload_matches_reference,
+            "ref_dp8ep8_vs_tp8_pct": ref_pct,
             "sim_dp8ep8_vs_tp8_pct": sim_delta_pct,
-            "sign_match": (sim_delta_pct > 0.0) == (ref["dp8ep8_vs_tp8_pct"] > 0.0),
+            "abs_err_pp": abs_err_pp,
+            "sign_match": (sim_delta_pct > 0.0) == (ref_pct > 0.0),
             "sim_tp8_output_tok_s": tp8_out,
             "sim_dp8ep8_output_tok_s": dep_out,
             "hbm_tp8_cluster_kv_toks": hbm_tp8["total_cluster_kv_tokens"],
@@ -215,11 +267,35 @@ def run_axis2_glm53_topology(cache):
         })
     long_better = cases[0]["sim_dp8ep8_vs_tp8_pct"] > cases[1]["sim_dp8ep8_vs_tp8_pct"]
     sign_ok = all(x["sign_match"] for x in cases)
+    if fast_smoke:
+        return {
+            "axis": "Axis 2: GLM-5.3-FP8 DP8+EP8 vs TP=8 Crossover (MI300X)",
+            "status": "SMOKE",
+            "smoke_only": True,
+            "crossover_trend_ok": long_better,
+            "sign_match_ok": sign_ok,
+            "worst_abs_err_pp": None,
+            "abs_err_limit_pp": 50.0,
+            "point_errors_ok": None,
+            "accuracy_ok": False,
+            "accuracy_note": "SMOKE run truncated OSL/C; not comparable to measured_reference",
+            "cases": cases,
+        }
+    worst_abs_err_pp = round(max(x["abs_err_pp"] for x in cases), 1)
+    abs_limit_pp = 50.0
+    point_errors_ok = worst_abs_err_pp <= abs_limit_pp
+    for x in cases:
+        x["point_ok"] = bool(x["sign_match"] and x["abs_err_pp"] <= abs_limit_pp)
     return {
         "axis": "Axis 2: GLM-5.3-FP8 DP8+EP8 vs TP=8 Crossover (MI300X)",
+        "status": "PASS" if (long_better and sign_ok and point_errors_ok) else "FAIL",
+        "smoke_only": False,
         "crossover_trend_ok": long_better,
         "sign_match_ok": sign_ok,
-        "accuracy_ok": long_better and sign_ok,
+        "worst_abs_err_pp": worst_abs_err_pp,
+        "abs_err_limit_pp": abs_limit_pp,
+        "point_errors_ok": point_errors_ok,
+        "accuracy_ok": long_better and sign_ok and point_errors_ok,
         "cases": cases,
     }
 
@@ -229,13 +305,24 @@ def run_axis3_quickreduce(cache):
     base_prof = load_framework_profile(os.path.join(PROFILES_DIR, "vllm_mi355x_quickreduce_v0202.json"))
     ref_map = base_prof["measured_reference"]
     cases = []
-    for model_key, prec in [("qwen3-235b-a22b", "bf16"), ("qwen2.5-72b", "bf16"), ("qwen3-32b", "bf16")]:
+    tested_models = []
+    skipped_models = []
+    # Measured workload: vllm bench serve, random 4096-in / 10-out, num-prompts=500,
+    # max-concurrency=128 (from profile provenance.workload).
+    run_c, run_isl, run_osl, run_prompts = 128, 4096, 10, 500
+    for model_key in ref_map:
+        if model_key not in BUILTIN_MODELS:
+            skipped_models.append(model_key)
+            continue
+        tested_models.append(model_key)
+        prec = "bf16"
         out_by_mode = {}
         for mode in ["NONE", "INT4", "INT3"]:
             p = copy.deepcopy(base_prof)
             p["quick_reduce_quant"] = mode.lower()
             res, _ = _run_des(cache, model_key, "mi355x", p, "tp2",
-                              concurrency=32, isl=4096, osl=10, num_reqs=32, precision=prec, kv_dtype="bf16")
+                              concurrency=run_c, isl=run_isl, osl=run_osl,
+                              num_reqs=run_prompts, precision=prec, kv_dtype="bf16", exact_reqs=True)
             out_by_mode[mode] = res["output_tok_s"]
         sim_int4_sp = round(out_by_mode["INT4"] / max(1e-6, out_by_mode["NONE"]), 3)
         sim_int3_sp = round(out_by_mode["INT3"] / max(1e-6, out_by_mode["NONE"]), 3)
@@ -252,13 +339,22 @@ def run_axis3_quickreduce(cache):
     mono_ok = all(c["monotonic_ok"] for c in cases)
     int4_mape = round(sum(abs(c["int4_err_pct"]) for c in cases) / len(cases), 2)
     int3_mape = round(sum(abs(c["int3_err_pct"]) for c in cases) / len(cases), 2)
-    max_err = max(max(abs(c["int4_err_pct"]), abs(c["int3_err_pct"])) for c in cases)
+    max_err = max((max(abs(c["int4_err_pct"]), abs(c["int3_err_pct"])) for c in cases), default=0.0)
+    total_ref_models = len(ref_map)
+    coverage_pct = round(100.0 * len(tested_models) / max(1, total_ref_models), 1)
     return {
         "axis": "Axis 3: QuickReduce Comm Compression (2x MI355X, TP=2)",
         "all_monotonic_ok": mono_ok,
         "int4_mape_pct": int4_mape,
         "int3_mape_pct": int3_mape,
-        "accuracy_ok": mono_ok and max_err <= 20.0,
+        "worst_point_err_pct": round(max_err, 2),
+        "tested_models": tested_models,
+        "skipped_models": skipped_models,
+        "total_reference_models": total_ref_models,
+        "coverage_pct": coverage_pct,
+        "workload": {"concurrency": run_c, "isl": run_isl, "osl": run_osl, "num_requests": run_prompts},
+        "accuracy_ok": bool(cases) and mono_ok and max_err <= 20.0,
+        "full_coverage": len(skipped_models) == 0,
         "cases": cases,
     }
 
@@ -268,6 +364,8 @@ def run_axis4_mtp_speculative(cache):
     prof_mtp = load_framework_profile(os.path.join(PROFILES_DIR, "sglang_mi300x_dsv3_mtp_v050.json"))
     prof_base = copy.deepcopy(prof_mtp)
     prof_base["spec_algorithm"] = "none"
+    ref_band = list(prof_mtp.get("measured_reference", {}).get("3200_800_mtp_speedup_range", [1.2, 2.1]))
+    band_lo, band_hi = float(ref_band[0]), float(ref_band[1])
     cases = []
     for c in [1, 8, 32]:
         r_base, _ = _run_des(cache, "deepseek-r1-671b", "mi300x", prof_base, "tp8", concurrency=c, isl=3200, osl=256, num_reqs=max(c, 8), mtp_k=0)
@@ -278,13 +376,14 @@ def run_axis4_mtp_speculative(cache):
             "base_output_tok_s": round(r_base["output_tok_s"], 1),
             "mtp_output_tok_s": round(r_mtp["output_tok_s"], 1),
             "sim_speedup": sp,
-            "ref_speedup_band": [1.2, 2.1],
-            "in_band": 1.15 <= sp <= 2.3,
+            "ref_speedup_band": [band_lo, band_hi],
+            "in_band": band_lo <= sp <= band_hi,
         })
     in_band = all(c["in_band"] for c in cases)
     return {
         "axis": "Axis 4: DeepSeek-V3 NEXTN MTP Speculative Ablation (8x MI300X)",
         "all_in_band": in_band,
+        "ref_speedup_band": [band_lo, band_hi],
         "accuracy_ok": in_band,
         "cases": cases,
     }
@@ -297,11 +396,17 @@ def run_axis5_kimi_mi350x(cache):
     prof_fused["fused_decode_mla"] = True
     ref = prof_unfused["measured_reference"]
 
-    r_c1, _ = _run_des(cache, "kimi-k2.5", "mi350x", prof_unfused, "tp4", concurrency=1, isl=1000, osl=1000, num_reqs=5)
-    r_c16, _ = _run_des(cache, "kimi-k2.5", "mi350x", prof_unfused, "tp4", concurrency=16, isl=1000, osl=1000, num_reqs=64)
-    r_c1_fused, _ = _run_des(cache, "kimi-k2.5", "mi350x", prof_fused, "tp4", concurrency=1, isl=1000, osl=1000, num_reqs=5)
+    c1_ref, c16_ref = ref["1k_1k_c1"], ref["1k_1k_c16"]
+    c1_prompts = int(c1_ref.get("num_prompts", 10))
+    c16_prompts = int(c16_ref.get("num_prompts", 80))
+    r_c1, _ = _run_des(cache, "kimi-k2.5", "mi350x", prof_unfused, "tp4", concurrency=int(c1_ref["concurrency"]),
+                       isl=int(c1_ref["isl"]), osl=int(c1_ref["osl"]), num_reqs=c1_prompts, exact_reqs=True)
+    r_c16, _ = _run_des(cache, "kimi-k2.5", "mi350x", prof_unfused, "tp4", concurrency=int(c16_ref["concurrency"]),
+                        isl=int(c16_ref["isl"]), osl=int(c16_ref["osl"]), num_reqs=c16_prompts, exact_reqs=True)
+    r_c1_fused, _ = _run_des(cache, "kimi-k2.5", "mi350x", prof_fused, "tp4", concurrency=int(c1_ref["concurrency"]),
+                             isl=int(c1_ref["isl"]), osl=int(c1_ref["osl"]), num_reqs=c1_prompts, exact_reqs=True)
 
-    ref_scale = round(ref["1k_1k_c16"]["output_tok_s"] / ref["1k_1k_c1"]["output_tok_s"], 2)
+    ref_scale = round(c16_ref["output_tok_s"] / c1_ref["output_tok_s"], 2)
     sim_scale = round(r_c16["output_tok_s"] / max(1e-6, r_c1["output_tok_s"]), 2)
     unfused_penalty_pct = round(((r_c1_fused["output_tok_s"] - r_c1["output_tok_s"]) / max(1e-6, r_c1["output_tok_s"])) * 100.0, 1)
     c1_err = _pct_err(r_c1["output_tok_s"], ref["1k_1k_c1"]["output_tok_s"])
@@ -523,97 +628,192 @@ def run_axis7_mi355x_fp4_pd_flydsl(cache):
 
 
 def write_markdown_report(report, out_md):
+    def _skipped(rep):
+        return (not rep) or rep.get("status") == "SKIPPED"
+
+    def _status(rep):
+        if _skipped(rep):
+            return "SKIPPED"
+        if rep.get("status") == "SMOKE":
+            return "SMOKE"
+        return "PASS" if rep.get("accuracy_ok") else "FAIL"
+
+    def _trend(rep, key):
+        if _skipped(rep):
+            return "SKIPPED"
+        if rep.get("status") == "SMOKE":
+            return "SMOKE"
+        v = rep.get(key)
+        return "PASS" if v else ("FAIL" if v is False else "WARN")
+
+    a0 = report.get("axis0")
+    a1 = report.get("axis1")
+    a2 = report.get("axis2")
+    a3 = report.get("axis3")
+    a4 = report.get("axis4")
+    a5 = report.get("axis5")
+    a6 = report.get("axis6")
+    a7 = report.get("axis7")
+
+    selected = report.get("selected_axes")
+    all_selected = bool(selected is not None and sorted(selected) == list(range(8)))
+    overall = "ALL PASS" if (all_selected and report.get("overall_accuracy_ok")) else (
+        "FAIL" if any(_status(x) == "FAIL" for x in (a0, a1, a2, a3, a4, a5, a6, a7)) else
+        ("SKIPPED AXES" if not all_selected else "INCOMPLETE")
+    )
+
+    def d0(x):
+        if _skipped(x): return "—"
+        return "7 份实测 Profile CLI/Env 提取与字段一致"
+
+    def d1(x):
+        if _skipped(x): return "—"
+        return (f"MI300X/MI355X 单调性 & MAPE<=25% (Inter={x['interactivity_mape_pct']}%, Tot={x['tot_per_chip_mape_pct']}%), "
+                f"单点上限±{x.get('point_error_limit_pct', 25)}% (worst={x.get('worst_point_err_pct')}%)")
+
+    def d2(x):
+        if _skipped(x): return "—"
+        w = x.get("worst_abs_err_pp")
+        note = f"最差绝对偏差={w}pp (上限 {x.get('abs_err_limit_pp', 50)}pp)" if w is not None else "SMOKE 截断负载，不做精度结论"
+        if x.get("smoke_only"):
+            c = x["cases"][0]
+            note += f" (run C={c['run_concurrency']}, OSL={c['run_osl']})"
+        return f"按实测口径 C=128/96K-32K vs 8K-1K 反转与符号一致; {note}"
+
+    def d3(x):
+        if _skipped(x): return "—"
+        tested = len(x.get("tested_models", []))
+        total = x.get("total_reference_models", tested)
+        skipped = x.get("skipped_models", [])
+        extra = f", skipped={skipped}" if skipped else ""
+        return (f"INT3 > INT4 > NONE & 每点误差<=20% (coverage {tested}/{total} models{extra}; "
+                f"INT4 MAPE={x['int4_mape_pct']}%, INT3 MAPE={x['int3_mape_pct']}%)")
+
+    def d4(x):
+        if _skipped(x): return "—"
+        band = x.get("ref_speedup_band", [1.2, 2.1])
+        return f"3200/800 加速比落入实测 {band[0]}x-{band[1]}x 区间"
+
+    def d5(x):
+        if _skipped(x): return "—"
+        return f"C=1->C=16 扩展性 & 精度门控 (C1 err={x['c1_err_pct']:+.1f}%, scale err={x['scale_err_pct']:+.1f}%)"
+
+    def d6(x):
+        if _skipped(x): return "—"
+        return f"MI300X/MI355X FP8/FP4 8K/1K 帕累托盲测 (MAPE={x.get('mape_pct', 0.0)}%)"
+
+    def d7(x):
+        if _skipped(x): return "—"
+        return f"DeepSeek-R1 FP4/FP8 (MAPE={x.get('fp4_fp8_mape_pct', 0.0)}%), 72卡 PD分离 & FlyDSL 加速"
+
     lines = [
         "# HeteroSim-GPU v2.9 全维度对齐回归报告",
         "",
         f"- 运行模式: `{report['mode']}`",
         f"- 总耗时: `{report['elapsed_s']:.2f} s`",
         f"- 物理 Oracle 调用: `{report['oracle_sim_calls']}` 次",
+        f"- 已选轴: `{selected if selected is not None else '0..7'}` | **总体精度结论: `{overall}`**",
         "",
         "## 汇总状态",
         "",
         "| 对齐维度 | 校验指标 | 趋势/烟雾测试 | 精度对齐门控 |",
         "| :--- | :--- | :--- | :--- |",
-        f"| Axis 0: 启动命令解析审计 | 7 份实测 Profile CLI/Env 提取与字段一致 | {'PASS' if report['axis0']['all_passed'] else 'FAIL'} | {'PASS' if report['axis0']['accuracy_ok'] else 'FAIL'} |",
-        f"| Axis 1: InferenceX DeepSeek-R1 | MI300X/MI355X 单调性 & MAPE<=25% (Inter={report['axis1']['interactivity_mape_pct']}%, Tot={report['axis1']['tot_per_chip_mape_pct']}%) | {'PASS' if report['axis1']['monotonic_scaling_ok'] else 'WARN'} | {'PASS' if report['axis1']['accuracy_ok'] else 'FAIL'} |",
-        f"| Axis 2: GLM-5.3 拓扑拐点 | DP8+EP8 vs TP=8 长/短上下文反转与符号一致 | {'PASS' if report['axis2']['crossover_trend_ok'] else 'WARN'} | {'PASS' if report['axis2']['accuracy_ok'] else 'FAIL'} |",
-        f"| Axis 3: QuickReduce 通信压缩 | INT3 > INT4 > NONE & 误差<=20% (INT4 MAPE={report['axis3']['int4_mape_pct']}%, INT3 MAPE={report['axis3']['int3_mape_pct']}%) | {'PASS' if report['axis3']['all_monotonic_ok'] else 'WARN'} | {'PASS' if report['axis3']['accuracy_ok'] else 'FAIL'} |",
-        f"| Axis 4: NEXTN MTP 投机解码 | 3200/800 加速比落入实测 1.2x-2.1x 区间 | {'PASS' if report['axis4']['all_in_band'] else 'WARN'} | {'PASS' if report['axis4']['accuracy_ok'] else 'FAIL'} |",
-        f"| Axis 5: Kimi-K2.5 MI350X TP=4 | C=1->C=16 扩展性 & 精度门控 (C1 err={report['axis5']['c1_err_pct']:+.1f}%, scale err={report['axis5']['scale_err_pct']:+.1f}%) | {'PASS' if report['axis5']['scaling_ok'] else 'WARN'} | {'PASS' if report['axis5']['accuracy_ok'] else 'FAIL'} |",
-        f"| Axis 6: 盲测 Llama-3.3-70B (InferenceX) | MI300X/MI355X FP8/FP4 8K/1K 帕累托盲测 (MAPE={report.get('axis6', {}).get('mape_pct', 0.0)}%) | {'PASS' if report.get('axis6', {}).get('trend_ok', True) else 'WARN'} | {'PASS' if report.get('axis6', {}).get('accuracy_ok', True) else 'FAIL'} |",
-        f"| Axis 7: 盲测 MI355X FP4/PD分离/FlyDSL | DeepSeek-R1 FP4/FP8 (MAPE={report.get('axis7', {}).get('fp4_fp8_mape_pct', 0.0)}%), 72卡 PD分离 & FlyDSL 加速 | {'PASS' if report.get('axis7', {}).get('trend_ok', True) else 'WARN'} | {'PASS' if report.get('axis7', {}).get('accuracy_ok', True) else 'FAIL'} |",
+        f"| Axis 0: 启动命令解析审计 | {d0(a0)} | {_trend(a0, 'all_passed') if not _skipped(a0) else 'SKIPPED'} | {_status(a0)} |",
+        f"| Axis 1: InferenceX DeepSeek-R1 | {d1(a1)} | {_trend(a1, 'monotonic_scaling_ok')} | {_status(a1)} |",
+        f"| Axis 2: GLM-5.3 拓扑拐点 | {d2(a2)} | {_trend(a2, 'crossover_trend_ok')} | {_status(a2)} |",
+        f"| Axis 3: QuickReduce 通信压缩 | {d3(a3)} | {_trend(a3, 'all_monotonic_ok')} | {_status(a3)} |",
+        f"| Axis 4: NEXTN MTP 投机解码 | {d4(a4)} | {_trend(a4, 'all_in_band')} | {_status(a4)} |",
+        f"| Axis 5: Kimi-K2.5 MI350X TP=4 | {d5(a5)} | {_trend(a5, 'scaling_ok')} | {_status(a5)} |",
+        f"| Axis 6: 盲测 Llama-3.3-70B (InferenceX) | {d6(a6)} | {_trend(a6, 'trend_ok')} | {_status(a6)} |",
+        f"| Axis 7: 盲测 MI355X FP4/PD分离/FlyDSL | {d7(a7)} | {_trend(a7, 'trend_ok')} | {_status(a7)} |",
         "",
-        "## 详细数值对比",
-        "",
-        "### Axis 1: InferenceX DeepSeek-R1 (SGLang v0.5.19, 8K/1K)",
-        "| GPU | 并发 | 实测 Interactivity | 仿真 Interactivity | 误差% | 实测 Tot/Chip | 仿真 Tot/Chip | 误差% |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "> 说明：`精度对齐门控` 同时检查逐点误差上限与 MAPE/趋势；`SKIPPED` 表示该轴未选中运行，不代表通过。"
+        "仅当 8 轴全部选中且全部 PASS 时，总体结论才可能为 `ALL PASS`。",
     ]
-    for c in report["axis1"]["cases"]:
-        lines.append(
-            f"| {c['gpu'].upper()} | {c['concurrency']} | {c['ref_interactivity']} | {c['sim_interactivity']} | {c['interactivity_err_pct']:+.1f}% | {c['ref_tot_per_chip']} | {c['sim_tot_per_chip']} | {c['tot_per_chip_err_pct']:+.1f}% |"
-        )
-    lines += [
-        "",
-        "### Axis 2: GLM-5.3-FP8 DP8+EP8 vs TP=8 (vLLM v0.28.0, 8x MI300X)",
-        "| 负载 | 实测 DP8+EP8 vs TP=8 | 仿真 DP8+EP8 vs TP=8 | 符号一致 | TP=8 KV容量(tok) | DP8+EP8 KV容量(tok) |",
-        "| :--- | ---: | ---: | :---: | ---: | ---: |",
-    ]
-    for c in report["axis2"]["cases"]:
-        lines.append(
-            f"| {c['workload']} | {c['ref_dp8ep8_vs_tp8_pct']:+.1f}% | {c['sim_dp8ep8_vs_tp8_pct']:+.1f}% | {'YES' if c['sign_match'] else 'NO'} | {c['hbm_tp8_cluster_kv_toks']:,} | {c['hbm_dep_cluster_kv_toks']:,} |"
-        )
-    lines += [
-        "",
-        "### Axis 3: QuickReduce NONE / INT4 / INT3 (vLLM 0.20.2rc1, 2x MI355X, TP=2)",
-        "| 模型 | 实测 INT4 加速 | 仿真 INT4 加速 | 误差% | 实测 INT3 加速 | 仿真 INT3 加速 | 误差% |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ]
-    for c in report["axis3"]["cases"]:
-        lines.append(
-            f"| {c['model']} | {c['ref_int4_speedup']:.3f}x | {c['sim_int4_speedup']:.3f}x | {c['int4_err_pct']:+.1f}% | {c['ref_int3_speedup']:.3f}x | {c['sim_int3_speedup']:.3f}x | {c['int3_err_pct']:+.1f}% |"
-        )
-    lines += [
-        "",
-        "### Axis 4: DeepSeek-V3 NEXTN MTP (SGLang v0.5.0rc0, 8x MI300X, 3200/800)",
-        "| 并发 | 基线吞吐 (tok/s) | MTP 吞吐 (tok/s) | 仿真加速比 | 实测加速区间 |",
-        "| ---: | ---: | ---: | ---: | :--- |",
-    ]
-    for c in report["axis4"]["cases"]:
-        lines.append(
-            f"| {c['concurrency']} | {c['base_output_tok_s']} | {c['mtp_output_tok_s']} | {c['sim_speedup']:.2f}x | {c['ref_speedup_band'][0]}x - {c['ref_speedup_band'][1]}x |"
-        )
-    lines += [
-        "",
-        "### Axis 5: Kimi-K2.5 TP=4 (SGLang v0.5.9, 4x MI350X)",
-    ]
-    c0, c1 = report["axis5"]["cases"]
-    lines.append(
-        f"- C=1 -> C=16 输出吞吐扩展倍率: 实测 `{c0['ref_ratio']}x` vs 仿真 `{c0['sim_ratio']}x` "
-        f"(误差 `{c0['scale_err_pct']:+.1f}%`; 仿真 C=1 `{c0['sim_c1_out']}` [ref `{c0['ref_c1_out']}`, `{c0['c1_err_pct']:+.1f}%`] "
-        f"-> C=16 `{c0['sim_c16_out']}` [ref `{c0['ref_c16_out']}`, `{c0['c16_err_pct']:+.1f}%`] tok/s)"
-    )
-    lines.append(
-        f"- `SGLANG_ROCM_FUSED_DECODE_MLA=0` 关闭融合 MLA Decode 导致的单请求性能损失: `{c1['fused_gain_pct']}%` "
-        f"（Unfused `{c1['sim_unfused_out']}` vs Fused `{c1['sim_fused_out']}` tok/s）"
-    )
 
-    if report.get("axis6", {}).get("cases"):
+    if a1 and a1.get("cases"):
+        lines += [
+            "",
+            "### Axis 1: InferenceX DeepSeek-R1 (SGLang v0.5.19, 8K/1K)",
+            "| GPU | 并发 | 实测 Interactivity | 仿真 Interactivity | 误差% | 实测 Tot/Chip | 仿真 Tot/Chip | 误差% | 单点最差误差% |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for c in a1["cases"]:
+            lines.append(
+                f"| {c['gpu'].upper()} | {c['concurrency']} | {c['ref_interactivity']} | {c['sim_interactivity']} | {c['interactivity_err_pct']:+.1f}% | {c['ref_tot_per_chip']} | {c['sim_tot_per_chip']} | {c['tot_per_chip_err_pct']:+.1f}% | {c.get('worst_point_err_pct', 0.0):.1f}% |"
+            )
+    if a2 and a2.get("cases"):
+        lines += [
+            "",
+            "### Axis 2: GLM-5.3-FP8 DP8+EP8 vs TP=8 (vLLM v0.28.0, 8x MI300X)",
+            "| 负载 | 运行口径 (C/ISL/OSL) | 参考口径 (C/ISL/OSL) | 实测 DP8+EP8 vs TP=8 | 仿真 DP8+EP8 vs TP=8 | 绝对偏差pp | 符号一致 | TP=8 KV容量(tok) | DP8+EP8 KV容量(tok) |",
+            "| :--- | :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: |",
+        ]
+        for c in a2["cases"]:
+            err = f"{c['abs_err_pp']:.1f}" if c.get("abs_err_pp") is not None else "N/A"
+            lines.append(
+                f"| {c['workload']} | C={c['run_concurrency']}/{c['run_isl']}/{c['run_osl']} | C={c['ref_concurrency']}/{c['ref_isl']}/{c['ref_osl']} | {c['ref_dp8ep8_vs_tp8_pct']:+.1f}% | {c['sim_dp8ep8_vs_tp8_pct']:+.1f}% | {err} | {'YES' if c['sign_match'] else 'NO'} | {c['hbm_tp8_cluster_kv_toks']:,} | {c['hbm_dep_cluster_kv_toks']:,} |"
+            )
+        if a2.get("smoke_only"):
+            lines.append("")
+            lines.append(f"> `SMOKE`：{a2.get('accuracy_note', '')}")
+    if a3 and a3.get("cases"):
+        lines += [
+            "",
+            "### Axis 3: QuickReduce NONE / INT4 / INT3 (vLLM 0.20.2rc1, 2x MI355X, TP=2)",
+            f"运行口径: concurrency={a3.get('workload', {}).get('concurrency', 128)}, isl={a3.get('workload', {}).get('isl', 4096)}, osl={a3.get('workload', {}).get('osl', 10)}, prompts={a3.get('workload', {}).get('num_requests', 500)}; "
+            f"覆盖模型 {len(a3.get('tested_models', []))}/{a3.get('total_reference_models', len(a3.get('tested_models', [])))}"
+            + (f"，未覆盖（无内置模型规格）: {a3.get('skipped_models')}" if a3.get("skipped_models") else ""),
+            "| 模型 | 实测 INT4 加速 | 仿真 INT4 加速 | 误差% | 实测 INT3 加速 | 仿真 INT3 加速 | 误差% |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for c in a3["cases"]:
+            lines.append(
+                f"| {c['model']} | {c['ref_int4_speedup']:.3f}x | {c['sim_int4_speedup']:.3f}x | {c['int4_err_pct']:+.1f}% | {c['ref_int3_speedup']:.3f}x | {c['sim_int3_speedup']:.3f}x | {c['int3_err_pct']:+.1f}% |"
+            )
+    if a4 and a4.get("cases"):
+        lines += [
+            "",
+            "### Axis 4: DeepSeek-V3 NEXTN MTP (SGLang v0.5.0rc0, 8x MI300X, 3200/800)",
+            "| 并发 | 基线吞吐 (tok/s) | MTP 吞吐 (tok/s) | 仿真加速比 | 实测加速区间 |",
+            "| ---: | ---: | ---: | ---: | :--- |",
+        ]
+        for c in a4["cases"]:
+            lines.append(
+                f"| {c['concurrency']} | {c['base_output_tok_s']} | {c['mtp_output_tok_s']} | {c['sim_speedup']:.2f}x | {c['ref_speedup_band'][0]}x - {c['ref_speedup_band'][1]}x |"
+            )
+    if a5 and a5.get("cases") and len(a5["cases"]) >= 2:
+        lines += [
+            "",
+            "### Axis 5: Kimi-K2.5 TP=4 (SGLang v0.5.9, 4x MI350X)",
+        ]
+        c0, c1 = a5["cases"][0], a5["cases"][1]
+        lines.append(
+            f"- C=1 -> C=16 输出吞吐扩展倍率: 实测 `{c0['ref_ratio']}x` vs 仿真 `{c0['sim_ratio']}x` "
+            f"(误差 `{c0['scale_err_pct']:+.1f}%`; 仿真 C=1 `{c0['sim_c1_out']}` [ref `{c0['ref_c1_out']}`, `{c0['c1_err_pct']:+.1f}%`] "
+            f"-> C=16 `{c0['sim_c16_out']}` [ref `{c0['ref_c16_out']}`, `{c0['c16_err_pct']:+.1f}%`] tok/s)"
+        )
+        lines.append(
+            f"- `SGLANG_ROCM_FUSED_DECODE_MLA=0` 关闭融合 MLA Decode 导致的单请求性能损失: `{c1['fused_gain_pct']}%` "
+            f"（Unfused `{c1['sim_unfused_out']}` vs Fused `{c1['sim_fused_out']}` tok/s）"
+        )
+
+    if a6 and a6.get("cases"):
         lines += [
             "",
             "### Axis 6: 盲测 — SemiAnalysis InferenceX Llama-3.3-70B (vLLM, 8K/1K)",
             "| 配置与目标交互速度 | 实测 Tot/Chip | 仿真 Tot/Chip | 误差% |",
             "| :--- | ---: | ---: | ---: |",
         ]
-        for c in report["axis6"]["cases"]:
+        for c in a6["cases"]:
             lines.append(f"| {c['case']} | {c['ref_tot_per_chip']:.0f} | {c['sim_tot_per_chip']:.1f} | {c['err_pct']:+.1f}% |")
 
-    if report.get("axis7", {}).get("cases"):
+    if a7 and a7.get("cases"):
         lines += [
             "",
             "### Axis 7: 盲测 — MI355X DeepSeek-R1 FP4 vs FP8, 72卡 PD分离 & FlyDSL W4A16",
         ]
-        for c in report["axis7"]["cases"]:
+        for c in a7["cases"]:
             if "sim_tpot_reduction_pct" in c:
                 lines.append(
                     f"- {c['metric']}: 仿真 TPOT 降低 `{c['sim_tpot_reduction_pct']}%` (AMD实测 `{c['ref_tpot_reduction_pct']}%`), "
@@ -633,24 +833,25 @@ def write_markdown_report(report, out_md):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="HeteroSim-GPU v2.9 5-Axis Alignment Suite")
+    ap = argparse.ArgumentParser(description="HeteroSim-GPU v2.9 8-Axis Alignment Suite (Axis 0..7)")
     ap.add_argument("--mode", choices=["analytic", "heterosim"], default="analytic")
     default_bin = os.path.join(REPO_ROOT, "modules", "microarch", "heterosim_cpu")
     if not os.path.exists(default_bin):
         default_bin = os.path.join(REPO_ROOT, "heterosim_cpu")
     default_cal = os.path.join(REPO_ROOT, "modules", "microarch", "config", "calibration.json")
-    if not os.path.exists(default_cal):
-        default_cal = os.path.join(REPO_ROOT, "calibration.json")
     ap.add_argument("--bin", default=default_bin,
                     help="Path to compiled heterosim binary (used in --mode heterosim)")
     ap.add_argument("--backend", choices=["cpu", "gpu"], default="cpu")
     ap.add_argument("--fidelity", choices=["fast", "cycle"], default="fast")
-    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--threads", type=int, default=0,
+                    help="Microarch threads per sim (0=auto resource planner)")
     ap.add_argument("--cal-file", default=default_cal)
     ap.add_argument("--serving-mode", default="cycle", choices=["cycle", "fast"], help="Layer 4 serving mode (cycle=DES, fast=steady-state)")
     ap.add_argument("--no-cal", action="store_true")
+    ap.add_argument("--fast-axis2", action="store_true",
+                    help="SMOKE only: truncate Axis 2 to C=64/OSL=4096 (never reports accuracy PASS)")
     ap.add_argument("--cache-json", default="", help="Optional persistent kernel simulation cache JSON")
-    ap.add_argument("--axes", default="0,1,2,3,4,5,6,7", help="Comma-separated axes to run (default: 0,1,2,3,4,5,6,7)")
+    ap.add_argument("--axes", default="0,1,2,3,4,5,6,7", help="Comma-separated axes to run (default: 0,1,2,3,4,5,6,7 = all 8 axes)")
     ap.add_argument("--out-dir", default=os.path.join(REPO_ROOT, "tools", "alignment_out"))
     args = ap.parse_args()
     global _ACTIVE_SERVING_MODE
@@ -680,17 +881,36 @@ def main():
                 no_cal=args.no_cal,
             )
 
-        selected = {int(x.strip()) for x in args.axes.split(",") if x.strip().isdigit()}
+        selected = sorted({int(x.strip()) for x in args.axes.split(",") if x.strip().isdigit()})
+
+        def skipped():
+            return {"status": "SKIPPED", "accuracy_ok": None, "cases": []}
+
+        axis_reports = {
+            "axis0": run_axis0_launch_audit() if 0 in selected else skipped(),
+            "axis1": run_axis1_inferencex(cache) if 1 in selected else skipped(),
+            "axis2": run_axis2_glm53_topology(cache, fast_smoke=args.fast_axis2) if 2 in selected else skipped(),
+            "axis3": run_axis3_quickreduce(cache) if 3 in selected else skipped(),
+            "axis4": run_axis4_mtp_speculative(cache) if 4 in selected else skipped(),
+            "axis5": run_axis5_kimi_mi350x(cache) if 5 in selected else skipped(),
+            "axis6": run_axis6_llama33_blind(cache) if 6 in selected else skipped(),
+            "axis7": run_axis7_mi355x_fp4_pd_flydsl(cache) if 7 in selected else skipped(),
+        }
+        all_selected = selected == list(range(8))
+        overall_accuracy_ok = bool(
+            all_selected
+            and all(
+                bool(axis_reports[f"axis{i}"].get("accuracy_ok"))
+                for i in range(8)
+            )
+        )
         report = {
             "mode": args.mode,
-            "axis0": run_axis0_launch_audit() if 0 in selected else {"all_passed": True, "accuracy_ok": True, "cases": []},
-            "axis1": run_axis1_inferencex(cache) if 1 in selected else {"monotonic_scaling_ok": True, "interactivity_mape_pct": 0.0, "tot_per_chip_mape_pct": 0.0, "accuracy_ok": True, "cases": []},
-            "axis2": run_axis2_glm53_topology(cache) if 2 in selected else {"crossover_trend_ok": True, "sign_match_ok": True, "accuracy_ok": True, "cases": []},
-            "axis3": run_axis3_quickreduce(cache) if 3 in selected else {"all_monotonic_ok": True, "int4_mape_pct": 0.0, "int3_mape_pct": 0.0, "accuracy_ok": True, "cases": []},
-            "axis4": run_axis4_mtp_speculative(cache) if 4 in selected else {"all_in_band": True, "accuracy_ok": True, "cases": []},
-            "axis5": run_axis5_kimi_mi350x(cache) if 5 in selected else {"scaling_ok": True, "c1_err_pct": 0.0, "c16_err_pct": 0.0, "scale_err_pct": 0.0, "accuracy_ok": True, "cases": [{"ref_ratio": 0, "sim_ratio": 0, "scale_err_pct": 0, "sim_c1_out": 0, "sim_c16_out": 0, "ref_c1_out": 0, "ref_c16_out": 0, "c1_err_pct": 0, "c16_err_pct": 0}, {"sim_unfused_out": 0, "sim_fused_out": 0, "fused_gain_pct": 0}]},
-            "axis6": run_axis6_llama33_blind(cache) if 6 in selected else {"trend_ok": True, "mape_pct": 0.0, "accuracy_ok": True, "cases": []},
-            "axis7": run_axis7_mi355x_fp4_pd_flydsl(cache) if 7 in selected else {"trend_ok": True, "fp4_fp8_mape_pct": 0.0, "accuracy_ok": True, "cases": []},
+            **axis_reports,
+            "selected_axes": selected,
+            "all_axes_selected": all_selected,
+            "fast_axis2_smoke": bool(args.fast_axis2),
+            "overall_accuracy_ok": overall_accuracy_ok,
             "elapsed_s": round(time.time() - t0, 2),
             "oracle_sim_calls": getattr(cache, "sim_calls", 0),
         }

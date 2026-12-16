@@ -3,15 +3,18 @@
 framework_dryrun_tracer.py — Real Inference Framework Dry-Run Computation Graph & Operator Tracer
 for HeteroSim-GPU (Zero AMD GPU Required).
 
-Extracts a real, inspectable per-layer operator DAG (`execution_graph.json`) combined with
-framework execution features (KV Cache, Speculative Decoding, Batching, Load Balancing/EPLB,
-AITER fusion & tile configs) from:
+Honesty contract (see HeteroSim_CodeReview H-02):
+  Both `--mode sglang-dryrun`/`vllm-dryrun` and `--mode rocprofv3` keep the **rule-synthesized
+  spec DAG** (`build_graph_from_model_spec`) as the graph structure. The PyTorch meta pass only
+  dispatches a synthetic operator probe (not the framework's real `forward()`), and the rocprof
+  CSV only contributes per-op call/duration metadata. Outputs are labelled
+  `graph_structure="rule_spec_dag"` and `trace_metadata_only=True`; they must not be presented as
+  a captured real operator/fusion sequence.
   1. `--mode sglang-dryrun` / `--mode vllm-dryrun`:
        Runs inside the SGLang/vLLM Docker image on CPU using PyTorch `torch.device("meta")` +
        `TorchDispatchMode` AND live/AST framework feature extraction (`framework_image_extractor.py`).
   2. `--mode rocprofv3`:
-       Extracts the real executed kernel sequence & grid dimensions directly from an
-       AMD `rocprofv3` `*_kernel_trace.csv` captured on SGLang / vLLM.
+       Parses an AMD `rocprofv3` `*_kernel_trace.csv` kernel summary and annotates matching DAG ops.
   3. `--mode hf-config`:
        Synthesizes the exact same `execution_graph.json` op-DAG schema from any HuggingFace
        `config.json`, optionally enriched with `--from-docker`, `--from-rootfs`, `--launch-cmd`,
@@ -222,7 +225,10 @@ def trace_via_pytorch_meta_dryrun(framework, model_path_or_config, parallel="ep8
         gfx_arch=gfx_arch, manifest_path=manifest_path,
         profile=profile,
     )
-    graph["source"] = f"pytorch_meta_dryrun:{framework}@{fw_version}" + ("(live_pkg)" if fw_live else "(meta_mirror)")
+    graph["source"] = f"rule_dag_with_aten_probe:{framework}@{fw_version}" + ("(live_pkg)" if fw_live else "(meta_mirror)")
+    graph["graph_structure"] = "rule_spec_dag"
+    graph["trace_metadata_only"] = True
+    graph["aten_probe_scope"] = "synthetic_meta_op_probe_not_framework_forward"
     graph["raw_traced_aten_ops"] = traced_ops
     # Bind traced ATen op counts onto matching DAG nodes
     mm_cnt = sum(1 for t in traced_ops if "mm" in t["aten_op"] and "bmm" not in t["aten_op"])
@@ -274,7 +280,10 @@ def trace_from_rocprofv3_csv(csv_path, model_path_or_config, framework="sglang",
         gfx_arch=gfx_arch, manifest_path=manifest_path,
         profile=profile,
     )
-    graph["source"] = f"rocprofv3:{os.path.basename(csv_path)}"
+    graph["source"] = f"rule_dag_with_rocprof_summary:{os.path.basename(csv_path)}"
+    graph["graph_structure"] = "rule_spec_dag"
+    graph["trace_metadata_only"] = True
+    graph["rocprofv3_note"] = "kernel call/duration summary annotates rule DAG ops; graph topology is not rebuilt from trace"
     graph["rocprofv3_kernel_summary"] = [
         {"kernel": k, "calls": kernel_counts[k], "total_us": round(kernel_dur_us.get(k, 0.0), 2)}
         for k in sorted(kernel_counts, key=lambda x: -kernel_counts[x])[:30]

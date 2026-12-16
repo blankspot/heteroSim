@@ -70,7 +70,7 @@ v2.9（并在 Schema v3.0 模块化架构中重构至 `modules/`）在 `modules/
 | `--compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","custom_ops":[...]}'` | `hip_graph_mode`, `disabled_custom_ops` | `modules/serving/src/step_oracle.py: eval_step()` | 控制纯 Decode Full Graph 与 Mixed Step Piecewise Graph 覆盖率及每 kernel CPU 发射开销 |
 | `VLLM_ROCM_USE_AITER_FP8BMM=0`, `VLLM_USE_AITER_UNIFIED_ATTENTION=1` | `aiter_fp8bmm`, `aiter_unified_attention` | `modules/framework_graph/src/image_extractor.py: apply_env_overlay()` | 记录并透传 AITER 算子开关，供 dry-run 执行图算子绑定使用 |
 
-## 4. 六轴对齐回归套件（Axis 0–5）使用与实测基线结果
+## 4. 八轴对齐回归套件（Axis 0–7）使用与门控语义
 
 ### 4.1 运行方式
 
@@ -90,18 +90,20 @@ python3 tools/framework_image_extractor.py \
   --out modules/framework_graph/assets/profiles/extracted_profile.json
 ```
 
-### 4.2 本次 `analytic` 模式实测输出与逐轴诊断
+### 4.2 门控语义与当前基线说明（不要手抄历史数字）
 
-本次在仓库中执行 `alignment_benchmark_suite.py --mode analytic`（总耗时 `2.51 s`，物理 Oracle 调用 `57,216` 次）的真实输出如下：
+对齐套件把“趋势/烟雾”与“精度对齐”拆开报告，且**未选中的轴输出 `SKIPPED`，不写成 PASS 或 0.0% 误差**：
 
-| 对齐维度 | 校验结果 | 实测 vs 仿真关键数值与诊断说明 |
-| :--- | :--- | :--- |
-| Axis 0: 启动命令解析审计 | **PASS** | 全部 7 份实测 Profile 的 `launch_command` 均成功解析出对应环境变量与 CLI 覆盖项 |
-| Axis 1: InferenceX DeepSeek-R1 | **PASS** | MI300X 并发 9→17→28 单调趋势正确（Interactivity `86.0→73.2→58.5`，Tot/Chip `707.7→1002.5→1235.4`）；注：`analytic` 模式下 `iter_us` 偏乐观，绝对值标定需以 `--mode heterosim` 真实 `.co` 结果为准 |
-| Axis 2: GLM-5.3 拓扑拐点 | **WARN** | HBM KV 容量正确反映 6.3× 差距（TP=8 `1,070,837 tok` vs DP8+EP8 `6,747,312 tok`）；`96K/32K`（`osl=4096` 截断）下 DP8+EP8 已反超 TP=8（`+2.2%`），但 `8K/1K` 下 DP8+EP8 仍为 `+11.8%`（实测 `-26%`），诊断出 `analytic` 模式中 TP AllReduce 带宽略低估而 MoRI All-to-All 延迟略低估 |
-| Axis 3: QuickReduce 通信压缩 | **PASS** | 三款模型全部满足 `INT3 > INT4 > NONE` 单调性（Qwen3-235B 仿真 `1.222×/1.256×` vs 实测 `1.264×/1.307×`，误差 `<4%`；Dense 72B/32B 方向一致，可通过调小 `CalibratedAnalyticCache` 的 AllReduce 带宽进一步拉齐幅度） |
-| Axis 4: NEXTN MTP 投机解码 | **PASS** | 并发 1 / 8 / 32 仿真加速比分别为 `2.08× / 1.22× / 1.44×`，全部落入实测 `1.2×–2.1×` 区间 |
-| Axis 5: Kimi-K2.5 MI350X TP=4 | **PASS** | `C=1 → C=16` 吞吐扩展正常；`SGLANG_ROCM_FUSED_DECODE_MLA=0` 导致单请求输出吞吐下降 `2.0%`；C=1→C=16 仿真倍率 `9.3×` 高于实测 `2.86×`，说明该模型在 MI350X 上存在更显著的 MoE 专家负载偏斜或大 batch 访存争用 |
+| 门控 | 语义 |
+| :--- | :--- |
+| `accuracy_ok`（Axis 1） | 单调性 + Inter/Tot MAPE ≤ 25% + **逐点误差 ≤ 25%**（`worst_point_err_pct` 超限即 FAIL） |
+| `accuracy_ok`（Axis 2） | 长上下文拐点成立 + 符号一致 + **每点 \|仿真Δ − 实测Δ\| ≤ 50pp**；负载严格取 `measured_reference` 的 C/ISL/OSL（C=128、96K/32K 与 8K/1K）。`--fast-axis2` 的截断运行标记为 `SMOKE` 且 `accuracy_ok=False` |
+| Axis 3 | `INT3 > INT4 > NONE` 单调性 + 每点误差 ≤ 20%，并报告 `coverage_pct` 与 `skipped_models`（当前覆盖 3/5：缺少 `deepseek-v4-flash`、`minimax-m2.5` 的内置规格） |
+| Axis 4 | 加速比严格落在实测区间 `[1.2x, 2.1x]`（与报告列标题一致） |
+| Axis 5 | 按 `measured_reference` 的 `num_prompts`（10 / 80）运行 |
+| 总体结论 | 仅当 8 轴全部选中且全部 `accuracy_ok=True` 时 `overall_accuracy_ok=True`（报告中显示 `ALL PASS`）；否则为 `FAIL` 或 `SKIPPED AXES` |
+
+当前（v2.9 修复后）`python3 -m orchestrator benchmark --kernel-mode fast --serving-mode cycle` 约 22 s，输出 `alignment_report.json/.md`；最新一次基线中 **Axis 1 与 Axis 2 因逐点误差超限被判 FAIL**（这是修复 H-05 后刻意保留的真实结论，而非回归失败），其余轴 PASS。请始终以新生成的 `alignment_report.json` 为准，不要在本指南中固化历史数值。
 
 ## 5. 后期误差诊断与调参手册（Tuning Playbook）
 
@@ -111,7 +113,7 @@ python3 tools/framework_image_extractor.py \
 - **优先检查**：是否运行在 `--mode analytic` 而非 `--mode heterosim`。`analytic` 仅用于趋势与逻辑回归，真实周期精度必须通过 `KernelSimCache` 跑实际 AMDGPU `.co` 二进制。
 - **若在 `heterosim` 模式下仍偏快**：
   - 检查 `modules/serving/src/step_oracle.py`（兼容入口 `tools/serving_des.py`）中 `host_prep_base_us`、`host_prep_per_seq_us`、`host_hip_graph_us_per_kernel`、`host_eager_us_per_kernel`（参考 Profile 中 SGLang 默认 `320 / 10 / 0.35 / 6.0 us`）。
-  - 若有目标机器的 `rocprofv3` CSV 采样，直接调用 `calibrate_profile_from_rocprofv3()` 自动拟合 Host 与 Glue 开销。
+  - 若有目标机器的 `rocprofv3` CSV 采样，`build_framework_bundle(..., rocprofv3_csv=...)` 会调用 `calibrate_profile_from_rocprofv3_with_diag()` 并把标定结果写回 `framework_profile`（`provenance.rocprofv3_calibrated=true/false` 及样本数/跳过原因可供审计）。
 
 ### 5.2 QuickReduce（INT4 / INT3）加速比偏小或偏大（Axis 3）
 - **定位位置**：`modules/serving/src/step_oracle.py` 中的 `HeteroSimStepOracle._sim_tp_allreduce()`。
@@ -125,7 +127,7 @@ python3 tools/framework_image_extractor.py \
 - **根因定位**：
   1. **DP 负载不均（Straggler）**：DP8+EP8 每步以 8 个 DP rank 中负载最重的 rank 为准（`dec_seqs_max_rank`、`pf_tok_max_rank`），检查 `dp_lb_policy` 与 `skew_decode_mean`（默认 `1.25`，高稀疏 MoE 可调至 `1.30–1.40`）。
   2. **All-to-All vs AllReduce 相对代价**：检查 `mori_overlap_mode`（是否误开了 `tbo-sdma`，实际 vLLM v0.28.0 默认为 `serial`）以及 `mori_quant`（`bf16` vs `fp8-blockwise` 决定 combine 字节数相差 2×）。
-  3. **长上下文测试长度**：验证 `96K/32K` 时，如果为了跑快而大幅截断 `osl`（如截成 512），会导致 Prefill 占比过高、掩盖 TP=8 在 Decode 阶段撞上 KV 容量墙的真实瓶颈；建议至少保持 `osl >= 4096` 或 `concurrency >= 64`。
+  3. **长上下文测试长度**：验证 `96K/32K` 必须按实测口径（C=128、`osl=32768`）；若仅为快速烟雾检查使用 `--fast-axis2`（C=64、`osl=4096`），报告会标记 `SMOKE` 且不得据此给出精度 PASS 结论，避免 Prefill 占比过高掩盖 TP=8 在 Decode 阶段撞上 KV 容量墙的真实瓶颈。
 
 ### 5.4 投机解码（NEXTN / EAGLE3）加速比偏差（Axis 4）
 - **定位位置**：`modules/serving/src/step_oracle.py` / `des_engine.py` 中的 `eval_step()`（Draft 步进与 `spec_disable_by_batch_size`）与 `_sample_mtp_accepted()`。

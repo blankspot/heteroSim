@@ -381,6 +381,168 @@ def test_kv_lru_eviction_prefix_miss():
     print("PASS [kv_lru_eviction_prefix_miss]: LRU eviction triggers authentic prefix miss on next arrival")
 
 
+def test_review_serving_fixes():
+    """H-03 deadlock error, H-04 open-loop identity, M-01 DP bucket padding, M-02 MTP override, M-07 vLLM new_token_ratio."""
+    import copy as _copy
+    from modules.framework_graph import (
+        build_graph_from_model_spec,
+        load_framework_profile,
+        load_model_spec,
+    )
+    from modules.kernel_isa import get_gpu_config
+    from modules.serving.analyzer import format_markdown_report
+    from modules.serving.src.step_oracle import HeteroSimStepOracle
+
+    bundle = build_framework_bundle(
+        mode="fast", profile="inferencex_dsr1_mi300x_sglang_v0519",
+        model="deepseek-r1-671b", gpu="mi300x", parallel="ep8",
+    )
+    oracle = create_operator_oracle(mode="fast")
+
+    # H-03: request larger than per-rank KV capacity must fail fast with ValueError, never hang
+    try:
+        run_serving_simulation(
+            bundle,
+            WorkloadSpec(concurrencies=[1], isl=3_000_000, osl=16, num_requests=1, warmup_reqs=0),
+            oracle,
+            mode="cycle",
+        )
+        raise AssertionError("H-03: oversized ISL should raise ValueError in DES")
+    except ValueError as exc:
+        assert "KV" in str(exc) and "capacity" in str(exc)
+
+    # H-04: open-loop evaluates one QPS point; concurrencies is not a sweep axis, qps is the identity
+    wl_ol = WorkloadSpec(workload_mode="open-loop", qps=4.0, concurrencies=[16, 32], isl=1024, osl=128, num_requests=24)
+    rep_ol_f = run_serving_simulation(bundle, wl_ol, oracle, mode="fast")
+    rep_ol_c = run_serving_simulation(bundle, wl_ol, oracle, mode="cycle")
+    for rep in (rep_ol_f, rep_ol_c):
+        assert len(rep.results) == 1, f"open-loop must not sweep concurrencies: {rep.results}"
+        r = rep.results[0]
+        assert r["workload_mode"] == "open-loop" and r["qps"] == 4.0
+        assert r["concurrency"] is None and r["point_label"] == "QPS=4"
+        assert r["requested_concurrency"] >= 1 and r["eff_concurrency"] > 0
+        rep.strict_validate()
+    comp_ol = compare_serving_modes(rep_ol_c, rep_ol_f)
+    assert comp_ol["matched_points"] == 1 and comp_ol["rows"][0]["point_label"] == "QPS=4"
+    analysis = analyze_serving_report(rep_ol_f)
+    assert analysis["table"][0]["point_label"] == "QPS=4"
+    assert "QPS=4" in format_markdown_report(analysis)
+
+    # M-01: DP>1 decode graph padding reaches operator M (per-rank bucket 4, not unpadded 3)
+    class _Rec:
+        oracle_mode = "fast"
+        def __init__(self):
+            self.Ms = []
+        def run_real_co(self, arch, co, ctas, waves, loop_iters, scale_ctas_cap=304, sharing_mode="private", grid_dim=None, op_meta=None):
+            if op_meta and op_meta.get("op_type") in ("gemm", "bmm"):
+                self.Ms.append(op_meta.get("M"))
+            return {"us": 1.0}
+        def run_mla_stage1_stage2_persistent(self, *a, **k):
+            return 1.0
+        def run_glue_stream(self, *a, **k):
+            return 1.0
+        def run_xgmi_comm(self, *a, **k):
+            return 1.0
+
+    dense_model = load_model_spec("llama-3.3-70b", precision="fp8", kv_dtype="bf16")
+    dense_prof = _copy.deepcopy(load_framework_profile("vllm"))
+    dense_prof.update({"hip_graph_mode": "full_decode_only", "hip_graph_buckets": [4, 8], "enable_mixed_chunk": False, "max_running_requests": 256})
+    for par, c, maxr, expected_m in [("tp1", 6, 6, 8), ("dp2_tp4", 6, 3, 4)]:
+        gpu_cfg = get_gpu_config("mi355x", eff_gpus=6 if par == "tp1" else 8)
+        g = build_graph_from_model_spec(dense_model, framework="vllm", parallel=par, gfx_arch="gfx950", profile=dense_prof)
+        cache_probe = _Rec()
+        so = HeteroSimStepOracle(cache_probe, dense_model, gpu_cfg, dense_prof, parallel=par, mtp_k=0, exec_graph=g, topology=g["topology"])
+        res = so.eval_step(c, maxr, 0, 0, 256, 0)
+        assert res["graph_mode"] == "full_graph"
+        assert set(cache_probe.Ms) == {expected_m}, f"M-01 {par}: expected only bucket {expected_m}, got {sorted(set(cache_probe.Ms))}"
+
+    # M-02: explicit --mtp-k overrides profile spec_num_steps=2/draft_tokens=3 (k=1 must differ from k=2)
+    mtp_bundle = build_framework_bundle(
+        mode="fast", profile="sglang_mi300x_dsv3_mtp_v050",
+        model="deepseek-r1-671b", gpu="mi300x", parallel="tp8",
+    )
+    gpu8 = get_gpu_config("mi300x", eff_gpus=8)
+    step_ms = {}
+    for k in (0, 1, 2):
+        so = HeteroSimStepOracle(
+            oracle, mtp_bundle.model_spec, gpu8, mtp_bundle.framework_profile,
+            parallel="tp8", mtp_k=k, mtp_alpha=0.8,
+            exec_graph=mtp_bundle.execution_graph, topology=mtp_bundle.execution_graph["topology"],
+        )
+        r = so.eval_step(16, 16, 0, 0, 4096, 0)
+        assert r["use_mtp"] is (k > 0)
+        step_ms[k] = r["step_ms"]
+    assert step_ms[0] < step_ms[1] < step_ms[2], f"M-02 mtp_k steps not distinct: {step_ms}"
+
+    # M-07: vLLM V1 unified_chunked keeps fixed new_token_ratio; SGLang prefill-prioritized decays
+    vllm_bundle = build_framework_bundle(
+        mode="fast", profile="vllm_mi300x_glm53_dp8ep8_v028",
+        model="glm-5.3-fp8", gpu="mi300x", parallel="tp8",
+    )
+    wl_small = WorkloadSpec(concurrencies=[4], isl=256, osl=64, num_requests=8, warmup_reqs=0)
+    rep_vllm = run_serving_simulation(vllm_bundle, wl_small, oracle, mode="cycle")
+    assert rep_vllm.results[0]["new_token_ratio_final"] == 1.0, "vLLM unified_chunked must not decay new_token_ratio"
+    rep_sg = run_serving_simulation(bundle, wl_small, oracle, mode="cycle")
+    assert rep_sg.results[0]["new_token_ratio_final"] < 0.70, "SGLang prefill-prioritized should decay new_token_ratio"
+    print(
+        f"PASS [review_serving_fixes]: H-03 fast-fail, H-04 open-loop QPS point, M-01 DP M={expected_m}, "
+        f"M-02 step_ms={step_ms}, M-07 vLLM ratio=1.0/SGLang={rep_sg.results[0]['new_token_ratio_final']}"
+    )
+
+
+def test_review_alignment_gates():
+    """H-05/M-06: per-point ceilings, exact Axis2 workload, SMOKE flag, SKIPPED axes never PASS."""
+    import modules.serving.src.alignment_suite as suite
+
+    orig_run_des = suite._run_des
+    try:
+        def fake_fail(cache, model_key, gpu_key, profile, parallel, concurrency, isl, osl, **kw):
+            if parallel == "tp8":
+                out = 100.0
+            else:
+                out = 600.0 if osl > 4096 else 74.0
+            return ({"output_tok_s": out, "preemptions": 0}, {"total_cluster_kv_tokens": 1000})
+        suite._run_des = fake_fail
+        r_fail = suite.run_axis2_glm53_topology(None)
+        assert r_fail["accuracy_ok"] is False, f"+353pp error must fail Axis 2 gate: {r_fail}"
+        assert r_fail["worst_abs_err_pp"] > 50.0
+        r_smoke = suite.run_axis2_glm53_topology(None, fast_smoke=True)
+        assert r_smoke["accuracy_ok"] is False and r_smoke["status"] == "SMOKE"
+        assert r_smoke["cases"][0]["workload_matches_reference"] is False
+        # Exact measured workload must be used in normal mode
+        assert (r_fail["cases"][0]["run_concurrency"], r_fail["cases"][0]["run_osl"]) == (128, 32768)
+
+        def fake_ok(cache, model_key, gpu_key, profile, parallel, concurrency, isl, osl, **kw):
+            if parallel == "tp8":
+                out = 100.0
+            else:
+                out = 247.0 if osl > 4096 else 74.0
+            return ({"output_tok_s": out, "preemptions": 0}, {"total_cluster_kv_tokens": 1000})
+        suite._run_des = fake_ok
+        r_ok = suite.run_axis2_glm53_topology(None)
+        assert r_ok["accuracy_ok"] is True and r_ok["status"] == "PASS"
+    finally:
+        suite._run_des = orig_run_des
+
+    # Unselected axes must render as SKIPPED, never PASS / 0.0%
+    with tempfile.TemporaryDirectory() as td:
+        md = os.path.join(td, "report.md")
+        report = {
+            "mode": "analytic", "elapsed_s": 0.1, "oracle_sim_calls": 1,
+            "selected_axes": [0],
+            "axis0": {"all_passed": True, "accuracy_ok": True, "cases": []},
+        }
+        for i in range(1, 8):
+            report[f"axis{i}"] = {"status": "SKIPPED", "accuracy_ok": None, "cases": []}
+        suite.write_markdown_report(report, md)
+        text = open(md, encoding="utf-8").read()
+        assert "SKIPPED AXES" in text
+        for i in range(1, 8):
+            row = next(l for l in text.splitlines() if l.startswith(f"| Axis {i}:"))
+            assert "| SKIPPED | SKIPPED |" in row and "PASS" not in row, f"Axis {i} skipped row leaked PASS: {row}"
+    print("PASS [review_alignment_gates]: Axis2 per-point 50pp ceiling, exact C=128/OSL=32768, SMOKE & SKIPPED semantics")
+
+
 if __name__ == "__main__":
     test_cycle_and_fast_serving_consistency()
     test_mtp_and_quickreduce_in_both_modes()
@@ -391,4 +553,6 @@ if __name__ == "__main__":
     test_triton_w4a16_vs_flydsl_kimi_k25()
     test_pd_disaggregation_multinode()
     test_kv_lru_eviction_prefix_miss()
+    test_review_serving_fixes()
+    test_review_alignment_gates()
     print("ALL serving standalone tests PASSED")

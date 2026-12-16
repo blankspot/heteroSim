@@ -8,7 +8,7 @@ HeteroSim-GPU 按物理与软件边界重构为 **4 个完全解耦的技术栈�
 
 ```mermaid
 flowchart TD
-    ORCH["orchestrator/ 总体调度框架\n单模块 cycle/fast 模式配置 | 产物持久化 | 跨模式对比 | 6轴对齐(Axis 0-5)"]
+    ORCH["orchestrator/ 总体调度框架\n单模块 cycle/fast 模式配置 | 产物持久化 | 跨模式对比 | 8轴对齐(Axis 0-7)"]
 
     L3["Layer 3: modules/framework_graph\n推理框架 AST/CLI 提取 | HBM/KV 预算 | 计算图 DAG"]
     L2["Layer 2: modules/kernel_isa\n.co 收集/反汇编 | 算子成本 Oracle | xGMI3 通信"]
@@ -33,7 +33,7 @@ flowchart TD
 | **Layer 2** | `modules/kernel_isa/` | Python + AMDGPU `.co` | 真实 `.co` CFG 反汇编 + 两点差分调用 Layer 1 | 校准 Roofline + QuickReduce/MoRI 解析模型 | [DESIGN.md](../modules/kernel_isa/docs/DESIGN.md) | [USAGE.md](../modules/kernel_isa/docs/USAGE.md) |
 | **Layer 3** | `modules/framework_graph/` | Python | Docker/rootfs AST 提取 + 严格 CLI 解析 + Dry-Run/Trace | 标准化实测 Profile + HF Config 规则合成 DAG | [DESIGN.md](../modules/framework_graph/docs/DESIGN.md) | [USAGE.md](../modules/framework_graph/docs/USAGE.md) |
 | **Layer 4** | `modules/serving/` | Python | `SingleNodeServingDES` 事件驱动离散事件仿真 | `SteadyStateServingModel` 稳态平均场快速模型 | [DESIGN.md](../modules/serving/docs/DESIGN.md) | [USAGE.md](../modules/serving/docs/USAGE.md) |
-| **Top** | `orchestrator/` | Python | 任意单模块混合模式编排、跨模式对比与 6 轴对齐基准（Axis 0–5） | — | 本文档 | [ORCHESTRATOR_USAGE.md](ORCHESTRATOR_USAGE.md) |
+| **Top** | `orchestrator/` | Python | 任意单模块混合模式编排、跨模式对比与 8 轴对齐基准（Axis 0–7） | — | 本文档 | [ORCHESTRATOR_USAGE.md](ORCHESTRATOR_USAGE.md) |
 
 ---
 

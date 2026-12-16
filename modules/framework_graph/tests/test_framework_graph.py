@@ -56,7 +56,13 @@ def test_dual_mode_bundle_and_hbm_topology():
     analysis = analyze_framework_bundle(b_cycle)
     assert analysis["graph_summary"]["bound_co_ops"] > 0
     comp = compare_framework_modes(b_cycle, b_fast)
-    assert comp["cycle_graph_ops"] == comp["fast_graph_ops"]
+    # Do NOT assert that cycle/fast op counts are identical by design (Review H-02). Instead assert
+    # the shared rule-DAG topology/contract and that provenance honestly labels the graph structure.
+    assert comp["cycle_graph_ops"] > 0 and comp["fast_graph_ops"] > 0
+    assert b_cycle.execution_graph["topology"] == b_fast.execution_graph["topology"]
+    assert b_cycle.provenance.get("graph_structure") == "rule_spec_dag"
+    assert b_fast.provenance.get("graph_structure") == "rule_spec_dag"
+    assert not comp["profile_field_diffs"], f"H-01 profile drift between cycle/fast: {comp['profile_field_diffs']}"
 
     with tempfile.TemporaryDirectory() as td:
         p = os.path.join(td, "bundle.json")
@@ -170,9 +176,79 @@ def test_review_regression_fixes():
     print("PASS [review_regression_fixes]: SGLang vs vLLM mechanisms, 3D topology, DAG IR, unfused custom_ops, MTP draft HBM")
 
 
+def test_review_h01_h02_h06_fixes():
+    """H-01 fast/cycle launch_command materialization equivalence; H-02 honest graph labels; H-06 calibration write-back."""
+    import tempfile
+    from modules.framework_graph import build_framework_bundle, load_framework_profile
+
+    profiles = {
+        "inferencex_dsr1_mi300x_sglang_v0519": ("deepseek-r1-671b", "mi300x", None),
+        "vllm_mi300x_glm53_dp8ep8_v028": ("glm-5.3-fp8", "mi300x", None),
+        "vllm_mi355x_quickreduce_v0202": ("qwen3-235b-a22b", "mi355x", None),
+        "vllm_mi355x_dsr1_fp8_v0101": ("deepseek-r1-671b", "mi355x", None),
+        "vllm_mi355x_qwen3_235b_v0101": ("qwen3-235b-a22b", "mi355x", None),
+        "sglang_mi350x_kimi_k25_v059": ("kimi-k2.5", "mi350x", None),
+        "sglang_mi300x_dsv3_mtp_v050": ("deepseek-r1-671b", "mi300x", "fp8"),
+    }
+    # H-01: parallel=auto must resolve IDENTICALLY for fast & cycle across all 7 measured profiles
+    for prof, (model, gpu, prec) in profiles.items():
+        kw = dict(profile=prof, model=model, gpu=gpu, parallel="auto")
+        if prec:
+            kw["precision"] = prec
+        bf = build_framework_bundle(mode="fast", **kw)
+        bc = build_framework_bundle(mode="cycle", **kw)
+        assert bf.execution_graph["topology"] == bc.execution_graph["topology"], f"H-01 topology drift on {prof}"
+        assert bf.hbm_budget["total_cluster_kv_tokens"] == bc.hbm_budget["total_cluster_kv_tokens"], f"H-01 KV drift on {prof}"
+        keys = ("tp_size", "dp_size", "ep_size", "enable_dp_attention", "enable_expert_parallel", "quantization")
+        for k in keys:
+            assert bf.framework_profile.get(k) == bc.framework_profile.get(k), f"H-01 profile field {k} drift on {prof}"
+        assert bc.provenance.get("parsed_launch_overrides"), f"profile {prof} should parse launch_command"
+    # H-06: rocprofv3 calibration must be written back, and failures must not claim calibration
+    with tempfile.TemporaryDirectory() as td:
+        good = os.path.join(td, "k.csv")
+        with open(good, "w", encoding="utf-8") as f:
+            f.write("Kernel_Name,Start_Timestamp,End_Timestamp\n")
+            t = 0
+            for i in range(8):
+                f.write(f"k{i},{t},{t + 1000}\n")
+                t += 2500
+        b_cal = build_framework_bundle(
+            mode="fast", profile="vllm_mi355x_qwen3_235b_v0101", model="qwen3-235b-a22b",
+            gpu="mi355x", parallel="tp8", rocprofv3_csv=good,
+        )
+        assert b_cal.framework_profile.get("host_eager_us_per_kernel") == 1.5
+        assert b_cal.framework_profile.get("calibrated_from_rocprofv3") == "k.csv"
+        assert b_cal.provenance.get("rocprofv3_calibrated") is True
+        assert b_cal.provenance.get("rocprofv3_calibration", {}).get("applied") is True
+
+        bad = os.path.join(td, "bad.csv")
+        with open(bad, "w", encoding="utf-8") as f:
+            f.write("Kernel_Name,Start_Timestamp,End_Timestamp\nk0,0,1000\n")
+        b_bad = build_framework_bundle(
+            mode="fast", profile="vllm_mi355x_qwen3_235b_v0101", model="qwen3-235b-a22b",
+            gpu="mi355x", parallel="tp8", rocprofv3_csv=bad,
+        )
+        assert "calibrated_from_rocprofv3" not in b_bad.framework_profile
+        assert b_bad.provenance.get("rocprofv3_calibrated") is False
+        assert "insufficient" in b_bad.provenance.get("rocprofv3_calibration_skipped_reason", "")
+
+        # H-02: cycle with rocprof CSV keeps rule DAG but labels provenance honestly
+        b_cyc = build_framework_bundle(
+            mode="cycle", profile="vllm_mi355x_qwen3_235b_v0101", model="qwen3-235b-a22b",
+            gpu="mi355x", parallel="tp8", rocprofv3_csv=good,
+        )
+        assert b_cyc.provenance["graph_method"] == "rule_dag_with_rocprof_summary"
+        assert b_cyc.provenance["graph_structure"] == "rule_spec_dag"
+        assert b_cyc.provenance["trace_metadata_only"] is True
+        assert b_cyc.execution_graph["trace_metadata_only"] is True
+        assert b_cyc.execution_graph["source"].startswith("rule_dag_with_rocprof_summary:")
+    print("PASS [review_h01_h02_h06]: fast/cycle auto topology & KV identical on 7 profiles; honest graph labels; rocprof calibration written back")
+
+
 if __name__ == "__main__":
     test_profile_launch_audit()
     test_dual_mode_bundle_and_hbm_topology()
     test_rootfs_ast_extraction_cycle_mode()
     test_review_regression_fixes()
+    test_review_h01_h02_h06_fixes()
     print("ALL framework_graph standalone tests PASSED")

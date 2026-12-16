@@ -108,8 +108,56 @@ def test_validation_and_comparator_edge_cases():
     print("PASS [validation_and_comparator_edge_cases]")
 
 
+def test_open_loop_qps_comparator_keys():
+    """H-04: open-loop results join by QPS only; same-QPS cross-mode compare matches, different QPS stays unmatched."""
+    ra = E2EPipelineReport(
+        modes={"serving": "cycle"}, config={}, total_elapsed_s=2.0,
+        serving_report={"results": [
+            {"workload_mode": "open-loop", "qps": 4.0, "concurrency": None, "point_label": "QPS=4",
+             "eff_concurrency": 18.0, "interactivity": 100.0, "tot_tok_s_gpu": 500.0, "ttft_p50_ms": 10.0},
+        ]},
+    )
+    rb = E2EPipelineReport(
+        modes={"serving": "fast"}, config={}, total_elapsed_s=0.2,
+        serving_report={"results": [
+            {"workload_mode": "open-loop", "qps": 4.0, "concurrency": None, "point_label": "QPS=4",
+             "eff_concurrency": 17.0, "interactivity": 90.0, "tot_tok_s_gpu": 450.0, "ttft_p50_ms": 11.0},
+        ]},
+    )
+    rc = E2EPipelineReport(
+        modes={"serving": "fast"}, config={}, total_elapsed_s=0.2,
+        serving_report={"results": [
+            {"workload_mode": "open-loop", "qps": 2.0, "concurrency": None, "point_label": "QPS=2",
+             "eff_concurrency": 6.0, "interactivity": 140.0, "tot_tok_s_gpu": 300.0, "ttft_p50_ms": 9.0},
+        ]},
+    )
+    same = compare_pipeline_runs(ra, rb, "cycle@4qps", "fast@4qps")
+    assert same["matched_points"] == 1 and same["unmatched_a"] == [] and same["unmatched_b"] == []
+    assert same["rows"][0]["point_label"] == "QPS=4"
+    diff = compare_pipeline_runs(ra, rc, "4qps", "2qps")
+    assert diff["matched_points"] == 0
+    assert diff["unmatched_a"] == ["QPS=4"] and diff["unmatched_b"] == ["QPS=2"]
+    # Duplicate concurrency inputs in open-loop mode must not create duplicate points
+    cfg = resolve_pipeline_config(
+        preset="full-fast",
+        overrides={"profile": "inferencex_dsr1_mi300x_sglang_v0519", "model": "deepseek-r1-671b",
+                   "gpu": "mi300x", "parallel": "ep8"},
+    )
+    cfg.workload.workload_mode = "open-loop"
+    cfg.workload.qps = 4.0
+    cfg.workload.concurrencies = [16, 32]
+    cfg.workload.isl = 512
+    cfg.workload.osl = 32
+    cfg.workload.num_requests = 12
+    out = HeteroSimOrchestrator(cfg).run()
+    rows = out.serving_report["results"]
+    assert len(rows) == 1 and rows[0]["qps"] == 4.0 and rows[0]["point_label"] == "QPS=4"
+    print("PASS [open_loop_qps_comparator_keys]: same-QPS matched=1, diff-QPS unmatched by QPS, no duplicate sweep points")
+
+
 if __name__ == "__main__":
     test_per_module_mode_routing_and_artifacts()
     test_config_json_loading()
     test_validation_and_comparator_edge_cases()
+    test_open_loop_qps_comparator_keys()
     print("ALL orchestrator end-to-end tests PASSED")

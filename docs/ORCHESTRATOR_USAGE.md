@@ -5,7 +5,7 @@
 `orchestrator` 位于 4 个独立技术栈模块之上，负责：
 1. 按契约依次调度 **Layer 3 (`framework_graph`) → Layer 2 (`kernel_isa`) + Layer 1 (`microarch`) → Layer 4 (`serving`)**，输出统一端到端报告（`e2e_report.json` + `e2e_report.md`）并持久化每层中间产物；
 2. 支持**对单个模块独立设置 `cycle` 或 `fast` 运行模式**（CLI 参数、逗号字符串、`--preset` 预设或 JSON 配置文件）；
-3. 支持任意两种模式组合的**自动跨模式对比（`compare`）**与 **6 轴全维度对齐回归（`benchmark`，含 Axis 0 启动解析审计 + Axis 1–5 物理对齐）**。
+3. 支持任意两种模式组合的**自动跨模式对比（`compare`）**与 **8 轴全维度对齐回归（`benchmark`，含 Axis 0 启动解析审计 + Axis 1–5 物理对齐 + Axis 6–7 盲测验证）**。
 
 ---
 
@@ -14,7 +14,7 @@
 | 预设名 (`--preset`) | `framework_graph` | `kernel_isa` | `microarch` | `serving` | 典型耗时与适用场景 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | `full-fast` | `fast` | `fast` | `fast` | `fast` | **< 10 ms**；大规模并发/模型/硬件超参扫描 |
-| `fast-des` | `fast` | `fast` | `fast` | `cycle` | **~0.2–2 s**；验证调度策略、KV 抢占、P99 尾延迟与 6 轴趋势回归 |
+| `fast-des` | `fast` | `fast` | `fast` | `cycle` | **~0.2–2 s**；验证调度策略、KV 抢占、P99 尾延迟与 8 轴趋势回归 |
 | `hybrid-co-fast-serving` | `fast` | `cycle` | `fast` | `fast` | **数秒~十余秒**；用真实 `.co` 指令级仿真单步延迟 + 稳态快速外推 |
 | `hybrid-co` | `fast` | `cycle` | `fast` | `cycle` | **分钟级**；真实 `.co` + 标定微架构 + 完整 DES，高精度对齐常用组合 |
 | `full-cycle` | `cycle` | `cycle` | `cycle` | `cycle` | **最高机理保真度**；全栈严格工作机制仿真 |
@@ -78,7 +78,7 @@ python3 -m orchestrator compare \
   --out-dir runs/compare_serving
 ```
 
-### 3.3 6 轴全维度对齐基准（`benchmark`，Axis 0–5）
+### 3.3 8 轴全维度对齐基准（`benchmark`，Axis 0–7）
 
 ```bash
 # 快速对齐（kernel=fast + serving=cycle）
@@ -110,5 +110,8 @@ python3 -m orchestrator inspect runs/mi300x_mixed/e2e_report.json
 
 ```bash
 # 运行微架构不变量 & Golden 回归 + 全部 4 个模块独立测试（含镜像提取器测试） + 总体调度框架测试
+# 提示：--threads/--workers 默认 0 表示由资源规划器按主机 CPU/RAM 自动选择；
+# 对齐基准默认跑全部 8 轴（Axis 0–7），使用真实实测口径（Axis 2 为 C=128/96K-32K 与 8K-1K）；
+# 若仅做快速烟雾检查可加 --fast-axis2（结果标记 SMOKE，不参与精度 PASS）。
 make test-all
 ```

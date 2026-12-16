@@ -162,7 +162,8 @@ class DisaggregatedPDServingModel:
     def _expected_accepted_tokens(self, use_mtp: bool) -> float:
         if not use_mtp or self.mtp_k <= 0:
             return 1.0
-        steps = max(self.mtp_k, int(self.profile.get("spec_num_steps", self.mtp_k)))
+        # Explicit --mtp-k overrides profile spec_num_steps (Review M-02).
+        steps = max(1, int(self.mtp_k))
         topk = max(1, int(self.profile.get("spec_eagle_topk", 1)))
         eff_alpha = min(0.97, 1.0 - math.pow(1.0 - self.mtp_alpha, math.sqrt(topk)))
         acc = 1.0

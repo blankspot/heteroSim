@@ -41,21 +41,43 @@ def _validate_choice(value: str, valid: tuple, field_name: str) -> str:
     return v
 
 
+def _parse_schema_version(raw: Any) -> tuple:
+    sv = str(raw).strip()
+    parts = sv.split(".")
+    if len(parts) < 2 or not all(p.isdigit() for p in parts[:2]):
+        raise ValueError(f"Malformed schema_version {raw!r}; expected '<major>.<minor>'")
+    return int(parts[0]), int(parts[1])
+
+
 def _check_schema_version(cls_name: str, data: Dict[str, Any]) -> None:
-    sv = data.get("schema_version")
-    if not sv:
+    """Enforce schema version policy (Review M-04).
+
+    - missing schema_version: compatible, but emit a warning;
+    - different major: hard failure (ValueError);
+    - same major / different minor: DeprecationWarning;
+    - malformed version string: hard failure (ValueError).
+    """
+    if "schema_version" not in data or data.get("schema_version") in (None, ""):
+        warnings.warn(
+            f"{cls_name}: missing schema_version; assuming current {SCHEMA_VERSION}",
+            UserWarning,
+            stacklevel=3,
+        )
         return
-    try:
-        in_major = str(sv).split(".", 1)[0]
-        cur_major = SCHEMA_VERSION.split(".", 1)[0]
-        if in_major != cur_major:
-            warnings.warn(
-                f"{cls_name}: loading schema_version={sv!r} with current SCHEMA_VERSION={SCHEMA_VERSION!r}",
-                RuntimeWarning,
-                stacklevel=3,
-            )
-    except Exception:
-        pass
+    in_major, in_minor = _parse_schema_version(data.get("schema_version"))
+    cur_major, cur_minor = _parse_schema_version(SCHEMA_VERSION)
+    if in_major != cur_major:
+        raise ValueError(
+            f"{cls_name}: incompatible major schema_version={data.get('schema_version')!r} "
+            f"(current SCHEMA_VERSION={SCHEMA_VERSION!r})"
+        )
+    if in_minor != cur_minor:
+        warnings.warn(
+            f"{cls_name}: schema_version={data.get('schema_version')!r} differs in minor version "
+            f"from current {SCHEMA_VERSION!r}",
+            DeprecationWarning,
+            stacklevel=3,
+        )
 
 
 class _JsonMixin:
@@ -71,18 +93,41 @@ class _JsonMixin:
             f.write("\n")
         return path
 
-    @classmethod
-    def from_json(cls, path: str):
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return cls.from_dict(data)
+    def validate(self):
+        """Optional semantic validation hook; overridden by contracts with invariants."""
+        return self
+
+    def strict_validate(self):
+        """Validate semantic invariants and return self (for boundary entrypoints / tests)."""
+        self.validate()
+        return self
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]):
+    def from_json(cls, path: str, *, strict: bool = False):
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return cls.from_dict(data, strict=strict)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any], *, strict: bool = False):
+        if not isinstance(data, dict):
+            raise TypeError(f"{cls.__name__}.from_dict expected a JSON object, got {type(data).__name__}")
         _check_schema_version(cls.__name__, data)
         fields = cls.__dataclass_fields__.keys()
+        unknown = sorted(k for k in data.keys() if k not in fields)
+        if unknown:
+            if strict:
+                raise ValueError(f"{cls.__name__}.from_dict: unknown field(s) {unknown}")
+            warnings.warn(
+                f"{cls.__name__}.from_dict: ignoring unknown field(s) {unknown}",
+                UserWarning,
+                stacklevel=3,
+            )
         filtered = {k: v for k, v in data.items() if k in fields}
-        return cls(**filtered)
+        obj = cls(**filtered)
+        if strict:
+            obj.validate()
+        return obj
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +261,33 @@ class FrameworkBundle(_JsonMixin):
     def __post_init__(self):
         self.mode = validate_mode(self.mode, "framework_graph")
 
+    def validate(self):
+        if not isinstance(self.model_spec, dict) or not self.model_spec:
+            raise ValueError("FrameworkBundle.model_spec must be a non-empty dict")
+        if not isinstance(self.framework_profile, dict):
+            raise ValueError("FrameworkBundle.framework_profile must be a dict")
+        if not isinstance(self.hbm_budget, dict) or not self.hbm_budget:
+            raise ValueError("FrameworkBundle.hbm_budget must be a non-empty dict")
+        mt = self.hbm_budget.get("max_tokens_per_gpu")
+        if isinstance(mt, bool) or not isinstance(mt, (int, float)) or float(mt) <= 0.0:
+            raise ValueError(f"FrameworkBundle.hbm_budget.max_tokens_per_gpu must be > 0, got {mt!r}")
+        if not isinstance(self.execution_graph, dict) or not self.execution_graph:
+            raise ValueError("FrameworkBundle.execution_graph must be a non-empty dict")
+        topo = self.execution_graph.get("topology")
+        if not isinstance(topo, dict):
+            raise ValueError("FrameworkBundle.execution_graph.topology must be a dict")
+        ws = topo.get("world_size")
+        if isinstance(ws, bool) or not isinstance(ws, (int, float)) or int(ws) < 1:
+            raise ValueError(f"FrameworkBundle.execution_graph.topology.world_size must be >= 1, got {ws!r}")
+        if not topo.get("parallel"):
+            raise ValueError("FrameworkBundle.execution_graph.topology.parallel must be non-empty")
+        for key in ("dense_layer_ops", "moe_layer_ops"):
+            if key in self.execution_graph and not isinstance(self.execution_graph[key], list):
+                raise ValueError(f"FrameworkBundle.execution_graph.{key} must be a list")
+        if not isinstance(self.provenance, dict):
+            raise ValueError("FrameworkBundle.provenance must be a dict")
+        return self
+
 
 # ---------------------------------------------------------------------------
 # Contract 4 (Orchestrator -> L4 -> Orchestrator): WorkloadSpec & ServingMetricsReport
@@ -287,6 +359,37 @@ class ServingMetricsReport(_JsonMixin):
     def __post_init__(self):
         self.mode = validate_mode(self.mode, "serving")
 
+    def validate(self):
+        if not isinstance(self.results, list):
+            raise ValueError("ServingMetricsReport.results must be a list")
+        for i, row in enumerate(self.results):
+            if not isinstance(row, dict):
+                raise ValueError(f"ServingMetricsReport.results[{i}] must be a dict")
+            wm = row.get("workload_mode")
+            if wm is not None and wm not in VALID_WORKLOAD_MODES:
+                raise ValueError(f"ServingMetricsReport.results[{i}].workload_mode invalid: {wm!r}")
+            if wm == "open-loop":
+                if row.get("qps") is None or isinstance(row.get("qps"), bool) or not isinstance(row.get("qps"), (int, float)) or float(row["qps"]) <= 0.0:
+                    raise ValueError(f"ServingMetricsReport.results[{i}].qps must be > 0 in open-loop mode")
+            elif wm == "closed-loop":
+                if row.get("concurrency") is None or isinstance(row.get("concurrency"), bool) or int(row.get("concurrency", 0)) < 1:
+                    raise ValueError(f"ServingMetricsReport.results[{i}].concurrency must be >= 1 in closed-loop mode")
+            for key in (
+                "interactivity", "tot_tok_s_gpu", "out_tok_s_gpu", "ttft_p50_ms",
+                "itl_mean_ms", "eff_concurrency", "preemptions", "peak_kv_pct",
+            ):
+                if key in row and row[key] is not None:
+                    v = row[key]
+                    if isinstance(v, bool) or not isinstance(v, (int, float)):
+                        raise ValueError(f"ServingMetricsReport.results[{i}].{key} must be numeric, got {v!r}")
+        if self.hbm_budget:
+            if not isinstance(self.hbm_budget, dict):
+                raise ValueError("ServingMetricsReport.hbm_budget must be a dict")
+            mt = self.hbm_budget.get("max_tokens_per_gpu")
+            if mt is not None and (isinstance(mt, bool) or not isinstance(mt, (int, float)) or float(mt) <= 0.0):
+                raise ValueError(f"ServingMetricsReport.hbm_budget.max_tokens_per_gpu must be > 0, got {mt!r}")
+        return self
+
 
 # ---------------------------------------------------------------------------
 # Contract 5 (Top-Level Orchestrator): ModuleModes, PipelineConfig, E2EPipelineReport
@@ -353,15 +456,29 @@ class PipelineConfig(_JsonMixin):
         self.workers = int(self.workers)
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]):
+    def from_dict(cls, data: Dict[str, Any], *, strict: bool = False):
+        if not isinstance(data, dict):
+            raise TypeError(f"PipelineConfig.from_dict expected a JSON object, got {type(data).__name__}")
         _check_schema_version(cls.__name__, data)
         d = dict(data)
-        if isinstance(d.get("modes"), dict):
-            d["modes"] = ModuleModes.from_dict(d["modes"])
-        if isinstance(d.get("workload"), dict):
-            d["workload"] = WorkloadSpec.from_dict(d["workload"])
         fields = cls.__dataclass_fields__.keys()
-        return cls(**{k: v for k, v in d.items() if k in fields})
+        unknown = sorted(k for k in d.keys() if k not in fields)
+        if unknown:
+            if strict:
+                raise ValueError(f"PipelineConfig.from_dict: unknown field(s) {unknown}")
+            warnings.warn(
+                f"PipelineConfig.from_dict: ignoring unknown field(s) {unknown}",
+                UserWarning,
+                stacklevel=3,
+            )
+        if isinstance(d.get("modes"), dict):
+            d["modes"] = ModuleModes.from_dict(d["modes"], strict=strict)
+        if isinstance(d.get("workload"), dict):
+            d["workload"] = WorkloadSpec.from_dict(d["workload"], strict=strict)
+        obj = cls(**{k: v for k, v in d.items() if k in fields})
+        if strict:
+            obj.validate()
+        return obj
 
 
 @dataclass

@@ -227,14 +227,36 @@ inline bool load_calibration_json(const std::string& path, CalibrationConfig& ca
     }
   };
 
+  // Structural validation (Review M-03): a calibration file must be a single top-level JSON
+  // object containing at least one recognized microarch/power_dvfs key. Pointer text or
+  // unrelated JSON must fail loudly instead of silently falling back to built-in defaults.
+  {
+    size_t first = txt.find_first_not_of(" \t\r\n");
+    size_t last = txt.find_last_not_of(" \t\r\n");
+    if (first == std::string::npos || last == std::string::npos || txt[first] != '{' || txt[last] != '}') {
+      std::fprintf(stderr, "ERROR: calibration %s is not a JSON object (got: %.80s)\n", path.c_str(), txt.c_str());
+      return false;
+    }
+  }
+
   const std::string sec_micro = extract_section("microarch");
   const std::string sec_pwr   = extract_section("power_dvfs");
+  if (txt.find("\"microarch\"") != std::string::npos && sec_micro.empty()) {
+    std::fprintf(stderr, "ERROR: calibration %s has a malformed or non-object 'microarch' section\n", path.c_str());
+    return false;
+  }
+  if (txt.find("\"power_dvfs\"") != std::string::npos && sec_pwr.empty()) {
+    std::fprintf(stderr, "ERROR: calibration %s has a malformed or non-object 'power_dvfs' section\n", path.c_str());
+    return false;
+  }
   const std::string& micro_src = sec_micro.empty() ? txt : sec_micro;
   const std::string& pwr_src   = sec_pwr.empty() ? txt : sec_pwr;
 
+  int recognized = 0;
   auto grab_i = [&](const std::string& src, const char* key, int& dst, int min_v = 0) {
     double v = 0.0;
     if (parse_num_in(src, key, v)) {
+      ++recognized;
       int iv = (int)(v >= 0.0 ? (v + 0.5) : (v - 0.5));
       if (iv < min_v) {
         std::fprintf(stderr, "WARN: calibration %s: clamping '%s'=%d to min %d\n", path.c_str(), key, iv, min_v);
@@ -246,6 +268,7 @@ inline bool load_calibration_json(const std::string& path, CalibrationConfig& ca
   auto grab_d = [&](const std::string& src, const char* key, double& dst, double min_v = 0.0) {
     double v = 0.0;
     if (parse_num_in(src, key, v)) {
+      ++recognized;
       if (v < min_v) {
         std::fprintf(stderr, "WARN: calibration %s: clamping '%s'=%.4g to min %.4g\n", path.c_str(), key, v, min_v);
         v = min_v;
@@ -306,6 +329,11 @@ inline bool load_calibration_json(const std::string& path, CalibrationConfig& ca
       "ref_freq_ghz", "dvfs_exp"
     };
     warn_unknown_keys(sec_pwr, "power_dvfs", kPwr);
+  }
+
+  if (recognized == 0) {
+    std::fprintf(stderr, "ERROR: calibration %s contains no recognized microarch/power_dvfs keys\n", path.c_str());
+    return false;
   }
 
   if (!cal.enabled) disable_calibration(cal);

@@ -68,7 +68,8 @@ class SingleNodeServingDES:
     def _sample_mtp_accepted(self, use_mtp):
         if not use_mtp or self.oracle.mtp_k <= 0:
             return 1
-        steps = max(self.oracle.mtp_k, int(self.profile.get("spec_num_steps", self.oracle.mtp_k)))
+        # Explicit --mtp-k overrides profile spec_num_steps (Review M-02).
+        steps = max(1, int(self.oracle.mtp_k))
         topk = max(1, int(self.profile.get("spec_eagle_topk", 1)))
         eff_alpha = min(0.97, 1.0 - math.pow(1.0 - self.oracle.mtp_alpha, math.sqrt(topk)))
         acc = 1
@@ -150,12 +151,31 @@ class SingleNodeServingDES:
         """
         dp_ranks = max(1, int(self.hbm_budget["dp_ranks"]))
         block_size = max(1, int(self.profile.get("kv_block_size", 1)))
+        high_watermark = float(self.profile.get("kv_high_watermark", 0.95))
+        max_tokens_per_gpu = int(self.hbm_budget["max_tokens_per_gpu"])
+        extra_spec_slots_base = 1 + int(self.oracle.mtp_k)
+        extra_spec_slots_base += int(self.profile.get("spec_extra_kv_slots", 0))
+
+        # Entry capacity validation (Review H-03): fail fast with a clear error instead of spinning
+        # forever when even the smallest request can never fit into a single rank's KV capacity.
+        min_req_isl = max(64, int(isl * (0.80 if workload_dist == "inferencex" else 0.92)))
+        effective_kv_cap = int(max_tokens_per_gpu * high_watermark)
+        min_req_kv = min_req_isl + 1 + extra_spec_slots_base
+        if min_req_kv > effective_kv_cap:
+            raise ValueError(
+                "DES cannot admit any request: minimum request needs ~"
+                f"{min_req_kv:,} KV tokens (isl>={min_req_isl:,} + 1 output token + "
+                f"{extra_spec_slots_base} speculative slot(s)), but per-rank effective KV capacity is "
+                f"{effective_kv_cap:,} tokens (max_tokens_per_gpu={max_tokens_per_gpu:,}, "
+                f"high_watermark={high_watermark}). Reduce isl or increase KV budget / DP ranks."
+            )
+
         prefix_cache_enabled = bool(self.profile.get("prefix_cache_enabled", True))
         kv_cluster = DPClusterKVCache(
             dp_ranks=dp_ranks,
-            max_tokens_per_rank=self.hbm_budget["max_tokens_per_gpu"],
+            max_tokens_per_rank=max_tokens_per_gpu,
             block_size=block_size,
-            high_watermark=self.profile.get("kv_high_watermark", 0.95),
+            high_watermark=high_watermark,
             enable_prefix_sharing=prefix_cache_enabled,
         )
         chunk_budget = max(64, int(self.profile.get("chunked_prefill_size", 4096)))
@@ -226,6 +246,12 @@ class SingleNodeServingDES:
                 heapq.heappush(future_arrivals, (req.arrival_ms, req.req_id, req))
             total_to_spawn = num_requests
 
+        # SGLang dynamic `new_token_ratio` is only authentic for prefill-prioritized scheduling;
+        # vLLM V1 unified chunked keeps a fixed ratio unless the profile explicitly opts in (Review M-07).
+        dynamic_new_tok_ratio = (policy != "unified_chunked") or bool(
+            self.profile.get("dynamic_new_token_ratio", False)
+        )
+
         t_now = 0.0
         steps = 0
         graph_steps = 0
@@ -251,9 +277,8 @@ class SingleNodeServingDES:
         steady_conc_time_sum = 0.0
         steady_time_sum = 0.0
         total_recomputed_tokens = 0
-
-        extra_spec_slots_base = max(1, 1 + self.oracle.mtp_k, int(self.profile.get("spec_num_draft_tokens", 1 + self.oracle.mtp_k)))
-        extra_spec_slots_base += int(self.profile.get("spec_extra_kv_slots", 0))
+        no_progress_steps = 0
+        max_no_progress_steps = 100
 
         while len(completed) < num_requests:
             # 1. Admit newly arrived requests up to t_now and assign DP rank via dp_lb_policy
@@ -414,11 +439,13 @@ class SingleNodeServingDES:
                             else:
                                 self._preempt_request(req, kv_cluster, running, waiting)
 
-            # SGLang dynamic `new_token_ratio` control: decay when healthy, snap up on retraction
-            if any_retract_this_step:
-                cur_new_tok_ratio = min(1.0, max(init_new_tok_ratio, cur_new_tok_ratio + 0.15))
-            else:
-                cur_new_tok_ratio = max(min_new_tok_ratio, cur_new_tok_ratio - 0.005)
+            # SGLang dynamic `new_token_ratio` control: decay when healthy, snap up on retraction.
+            # vLLM V1 unified chunked does not use this heuristic (Review M-07).
+            if dynamic_new_tok_ratio:
+                if any_retract_this_step:
+                    cur_new_tok_ratio = min(1.0, max(init_new_tok_ratio, cur_new_tok_ratio + 0.15))
+                else:
+                    cur_new_tok_ratio = max(min_new_tok_ratio, cur_new_tok_ratio - 0.005)
 
             scheduled_prefills = [item for d in range(dp_ranks) for item in rank_scheduled_prefills[d]]
             active_decodes = [r for d in range(dp_ranks) for r in rank_active_decodes[d]]
@@ -431,10 +458,35 @@ class SingleNodeServingDES:
             dec_seqs_max_rank = max(rank_dec) if active_decodes else 0
 
             if pf_tokens_step == 0 and dec_seqs_step == 0:
+                # No schedulable work this iteration (Review H-03). Preempt a running request
+                # if possible; otherwise either jump to the next arrival or fail loudly instead
+                # of spinning forever with a frozen event clock.
+                no_progress_steps += 1
                 if running:
                     victim = running.pop()
                     self._preempt_request(victim, kv_cluster, running, waiting)
-                continue
+                    if no_progress_steps <= max_no_progress_steps:
+                        continue
+                    raise RuntimeError(
+                        f"DES made no progress for {max_no_progress_steps} consecutive iterations after "
+                        f"preempting running requests (waiting={len(waiting)}, running={len(running)}, "
+                        f"isl={isl}, osl={osl}, max_tokens_per_gpu={max_tokens_per_gpu}, "
+                        f"high_watermark={high_watermark})."
+                    )
+                if waiting:
+                    # Nothing is running, yet waiting requests cannot be admitted. With no
+                    # executable step the KV pool can never change -> genuine deadlock.
+                    raise RuntimeError(
+                        "DES deadlock: no request can be admitted and no step can run "
+                        f"(waiting={len(waiting)}, running=0, isl={isl}, osl={osl}, "
+                        f"prefix_hit_rate={prefix_hit_rate}, max_tokens_per_gpu={max_tokens_per_gpu}, "
+                        f"high_watermark={high_watermark}, "
+                        f"kv_pool_used_blocks={sum(p.used_blocks for p in kv_cluster.pools)})."
+                    )
+                if future_arrivals:
+                    t_now = max(t_now, future_arrivals[0][0])
+                    continue
+                break
 
             if dp_ranks > 1:
                 rank_tot = [rank_pf[d] + rank_dec[d] for d in range(dp_ranks)]
@@ -468,6 +520,7 @@ class SingleNodeServingDES:
                 eplb_rebalances += 1
 
             t_now += dt_ms
+            no_progress_steps = 0
             in_steady_window = (win_start_ms is not None and win_end_ms is None)
             if in_steady_window:
                 steady_conc_time_sum += len(running) * dt_ms
@@ -594,9 +647,17 @@ class SingleNodeServingDES:
         tot_tok_s_gpu = ((win_in_tokens + win_out_tokens) / wall_s) / float(ngpu)
         goodput_req_s = len(meas) / wall_s
 
+        workload_mode = "open-loop" if str(mode).lower() == "open-loop" else "closed-loop"
+        point_label = f"QPS={float(qps):g}" if workload_mode == "open-loop" else f"C={int(concurrency)}"
         return {
             "framework": self.profile["framework"],
-            "concurrency": concurrency,
+            "workload_mode": workload_mode,
+            "point_label": point_label,
+            # Closed-loop: requested request concurrency. Open-loop: not applicable (None);
+            # the solved internal concurrency is reported separately as eff_concurrency.
+            "concurrency": None if workload_mode == "open-loop" else int(concurrency),
+            "qps": float(qps) if workload_mode == "open-loop" else None,
+            "requested_concurrency": int(concurrency) if workload_mode == "open-loop" else int(concurrency),
             "eff_concurrency": round(eff_conc, 3),
             "measured_reqs": len(meas),
             "steps": steps,

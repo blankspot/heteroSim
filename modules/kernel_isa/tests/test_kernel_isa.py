@@ -295,6 +295,110 @@ def test_dynamic_resource_planner_and_parallel_bit_exactness():
         )
 
 
+def test_review_contracts_calibration_and_resource_planner_fixes():
+    """M-04 contract strictness/validation, M-03 absolute calibration path, M-08 Windows/unknown-memory handling."""
+    import tempfile
+    import warnings
+    import modules.kernel_isa.src.resource_planner as rp
+    from contracts import FrameworkBundle, ServingMetricsReport
+    from modules.framework_graph import build_framework_bundle
+
+    bundle = build_framework_bundle(
+        mode="fast", profile="vllm_mi355x_qwen3_235b_v0101",
+        model="qwen3-235b-a22b", gpu="mi355x", parallel="tp8",
+    )
+    bundle.strict_validate()
+    valid = bundle.to_dict()
+
+    # M-04: unknown top-level fields warn by default, raise in strict mode
+    with_unknown = dict(valid)
+    with_unknown["unknown_extra_field"] = 123
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        FrameworkBundle.from_dict(with_unknown)
+    assert any("unknown" in str(w.message).lower() for w in caught), "expected unknown-field warning"
+    try:
+        FrameworkBundle.from_dict(with_unknown, strict=True)
+        raise AssertionError("strict from_dict should reject unknown fields")
+    except ValueError:
+        pass
+
+    # M-04: schema version policy (missing warns, different major raises, minor deprecation, malformed raises)
+    no_ver = dict(valid)
+    no_ver.pop("schema_version", None)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        FrameworkBundle.from_dict(no_ver)
+    assert any("missing schema_version" in str(w.message) for w in caught)
+    for bad_ver in ("2.0", "not-a-version"):
+        bad = dict(valid)
+        bad["schema_version"] = bad_ver
+        try:
+            FrameworkBundle.from_dict(bad)
+            raise AssertionError(f"schema_version={bad_ver!r} should be rejected")
+        except ValueError:
+            pass
+    minor = dict(valid)
+    minor["schema_version"] = "3.1"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        FrameworkBundle.from_dict(minor)
+    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
+
+    # M-04: FrameworkBundle.validate rejects invalid HBM budget
+    bad_budget = dict(valid)
+    bad_budget["hbm_budget"] = dict(valid["hbm_budget"])
+    bad_budget["hbm_budget"]["max_tokens_per_gpu"] = 0
+    try:
+        FrameworkBundle.from_dict(bad_budget, strict=True)
+        raise AssertionError("strict validate should reject max_tokens_per_gpu <= 0")
+    except ValueError:
+        pass
+
+    # M-04: ServingMetricsReport row validation (open-loop requires qps; closed-loop requires concurrency)
+    rep_ok = ServingMetricsReport(
+        mode="fast", framework="vllm", model="m", gpu="mi300x", parallel="tp8",
+        results=[{"workload_mode": "open-loop", "qps": 2.0, "concurrency": None, "interactivity": 1.0, "tot_tok_s_gpu": 100.0}],
+    )
+    rep_ok.strict_validate()
+    for bad_row in (
+        {"workload_mode": "open-loop", "qps": None, "interactivity": 1.0},
+        {"workload_mode": "closed-loop", "concurrency": None, "interactivity": 1.0},
+    ):
+        rep_bad = ServingMetricsReport(mode="fast", framework="vllm", model="m", gpu="mi300x", parallel="tp8", results=[bad_row])
+        try:
+            rep_bad.strict_validate()
+            raise AssertionError(f"invalid serving row should be rejected: {bad_row}")
+        except ValueError:
+            pass
+
+    # M-03: KernelSimCache resolves an absolute calibration path instead of relying on cwd auto-search
+    with tempfile.TemporaryDirectory() as td:
+        cache_obj = KernelSimCache(threads=1, workers=1, tmp_dir=td)
+        assert cache_obj.no_cal is False
+        assert os.path.isabs(cache_obj.cal_file) and os.path.isfile(cache_obj.cal_file)
+        assert cache_obj._cal_sig not in ("default", "nocal")
+
+    # M-08: unknown host memory is distinguished from a real 4.0/2.5 GB host
+    orig_host, orig_cg = rp._detect_host_mem_gb, rp._detect_cgroup_mem_gb
+    try:
+        rp._detect_host_mem_gb = lambda: (0.0, 0.0)
+        rp._detect_cgroup_mem_gb = lambda: (None, None)
+        h_unknown = rp.detect_host_resources()
+        assert h_unknown["mem_known"] is False
+        p_unknown = rp.plan_simulation_resources(cpus_override=16)
+        assert p_unknown.worker_concurrency == 1 and p_unknown.threads_per_sim == 4
+        assert p_unknown.mem_known is False and "mem unknown" in p_unknown.summary_str()
+        rp._detect_host_mem_gb = lambda: (64.0, 40.0)
+        h_known = rp.detect_host_resources()
+        assert h_known["mem_known"] is True and h_known["total_mem_gb"] == 64.0
+        p_known = rp.plan_simulation_resources(cpus_override=16)
+        assert p_known.worker_concurrency == 4 and p_known.mem_known is True
+    finally:
+        rp._detect_host_mem_gb, rp._detect_cgroup_mem_gb = orig_host, orig_cg
+    print("PASS [review_m03_m04_m08]: strict contracts, absolute cal path, unknown-memory conservative plan")
+
+
 if __name__ == "__main__":
     test_fast_mode_all_operators()
     test_cycle_mode_real_co_and_compare()
@@ -302,4 +406,5 @@ if __name__ == "__main__":
     test_first_principles_hardware_physics()
     test_cycle_vs_fast_parity_and_multinode_rdma()
     test_dynamic_resource_planner_and_parallel_bit_exactness()
+    test_review_contracts_calibration_and_resource_planner_fixes()
     print("ALL kernel_isa standalone tests PASSED")

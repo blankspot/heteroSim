@@ -7,7 +7,7 @@
 - **负责**：
   - SGLang / vLLM / AITER / MoRI Docker 镜像或 rootfs 源码 AST 静态提取，及完整启动命令 CLI / 环境变量解析（`image_extractor.py`）；
   - HuggingFace `config.json` 与内置大模型规格解析（MLA / GQA / DSA / MoE / MTP）、物理 HBM 权重切分与 KV Cache 容量预算（TP2/TP4/TP8 vs DP8+EP8、EPLB 冗余专家显存、FP8 KV Scale 开销）、HIP Graph 分桶与 `rocprofv3` Host/Glue 开销拟合（`adapter.py`）；
-  - 计算图 DAG 构建与 `.co` 算子角色绑定：支持 PyTorch `meta` tensor dry-run、`rocprofv3` kernel trace 解析以及 HF Config 规则合成（`dryrun_tracer.py`）；
+  - 计算图 DAG 构建与 `.co` 算子角色绑定：主体始终是 HF Config 规则合成 DAG；PyTorch `meta` 算子探测与 `rocprofv3` kernel summary 仅提供附加元数据（输出标记 `graph_structure=rule_spec_dag`、`trace_metadata_only=true`，不宣称捕获真实框架算子序列）（`dryrun_tracer.py`）；
   - 双模式统一入口（`pipeline.py`）与 7 份标准化实测 Profile 审计（`analyzer.py`）。
 - **不负责**：
   - `.co` 指令级反汇编与算子耗时仿真（属于 Layer 2 `kernel_isa`）；
@@ -38,8 +38,8 @@ modules/framework_graph/
 
 | 维度 | `cycle` 模式（严格基于框架工作机制） | `fast` 模式（标准化实测 Profile 快速合成） |
 | :--- | :--- | :--- |
-| **框架配置提取** | 直接对 Docker 镜像或 rootfs 执行 Python AST 源码抽取（`extract_framework_profile`）并严格解析 `launch_cmd`（或重解析 Profile 内 `provenance.launch_command`），按真实框架默认值与覆盖链构造特征 | 直接加载预提取并经实测对齐的标准化 Profile（`assets/profiles/*.json`）及显式覆写参数，可选叠加 `rocprofv3` 经验拟合 Host/Glue 开销 |
-| **计算图 DAG 构建** | 优先通过真实 `rocprofv3` kernel trace CSV 或 PyTorch `TorchDispatchMode` meta-tensor dry-run 捕获真实算子序列与融合；无环境时记录明确 `provenance` 并回退严格规则 DAG | 按 HF 模型配置 + 框架融合开关毫秒级合成每层算子模板并绑定 `kernel_manifest.json` |
+| **框架配置提取** | 直接对 Docker 镜像或 rootfs 执行 Python AST 源码抽取（`extract_framework_profile`）并严格解析 `launch_cmd`（或重解析 Profile 内 `provenance.launch_command`），按真实框架默认值与覆盖链构造特征 | 加载标准化 Profile（`assets/profiles/*.json`）后**同样解析并物化** `provenance.launch_command` 的覆盖项（与 cycle 拓扑/关键字段一致），可选叠加 `rocprofv3` Host/Glue 标定并写回 `framework_profile`（`provenance.rocprofv3_calibrated` 记录是否生效） |
+| **计算图 DAG 构建** | 主体为规则 DAG；`--enable-pytorch-dryrun` 执行合成 meta 算子探测、`--rocprofv3-csv` 解析 kernel 调用/耗时汇总并标注到匹配节点，`provenance.graph_method` 诚实标注为 `rule_dag_with_aten_probe` / `rule_dag_with_rocprof_summary` | 按 HF 模型配置 + 框架融合开关毫秒级合成每层算子模板并绑定 `kernel_manifest.json` |
 | **适用场景** | 接入新版本 SGLang/vLLM 镜像、验证 CLI/Env 开关语义、审计算子融合与 `.co` 绑定 | 快速批量扫描多模型/多并行拓扑/多 Profile 组合 |
 
 ---

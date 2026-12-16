@@ -2,17 +2,19 @@
 modules/framework_graph/src/pipeline.py — Dual-mode Layer 3 builder producing FrameworkBundle.
 
 Modes:
-  - cycle : Mechanism-strict framework extraction & graph tracing:
+  - cycle : Mechanism-strict framework extraction:
             1) Extracts framework behavior via AST inspection of Docker image / rootfs
                (or validates & applies `launch_cmd` / provenance launch_command via full
                CLI/Env parser).
-            2) Builds execution DAG via PyTorch meta-tensor dry-run (`sglang-dryrun` /
-               `vllm-dryrun`) or real `rocprofv3` kernel trace CSV ingestion when provided;
-               gracefully falls back to strict spec graph while tagging exact provenance.
+            2) Builds the rule-synthesized spec DAG from HF config. Optional PyTorch meta
+               operator probe or `rocprofv3` kernel-summary CSV only annotate metadata on that
+               DAG (provenance: `graph_structure=rule_spec_dag`, `trace_metadata_only=true`);
+               they are NOT claimed to capture the framework's real operator/fusion sequence.
   - fast  : Measurement-aligned rapid synthesis:
             Loads pre-extracted standardized profile (`assets/profiles/*.json` or preset),
-            applies CLI/Env overrides, computes HBM budget, synthesizes DAG from HF config,
-            and applies optional `rocprofv3` empirical host/glue calibration.
+            materializes `provenance.launch_command` overrides identically to cycle mode,
+            computes HBM budget, synthesizes DAG from HF config, and applies optional
+            `rocprofv3` empirical host/glue calibration (written back into framework_profile).
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ from typing import Any, Dict, Optional
 
 from contracts import FrameworkBundle, validate_mode
 from .adapter import (
-    calibrate_profile_from_rocprofv3,
+    calibrate_profile_from_rocprofv3_with_diag,
     compute_model_hbm_budget,
     estimate_hip_graph_workspace_gb,
     estimate_spec_draft_weight_gb,
@@ -109,24 +111,23 @@ def build_framework_bundle(
         prov["extraction_method"] = "docker_ast" if from_docker else "rootfs_ast"
     else:
         fw_profile = load_framework_profile(profile)
-        effective_cmd = launch_cmd or (
-            fw_profile.get("provenance", {}).get("launch_command", "") if m == "cycle" else ""
-        )
+        # Both modes must materialize the same canonical profile: the JSON top-level
+        # fields are not exhaustive, `provenance.launch_command` carries topology /
+        # quantization / attention overrides. Materializing it is pure string parsing
+        # (sub-millisecond) and keeps fast/cycle results comparable.
+        effective_cmd = launch_cmd or fw_profile.get("provenance", {}).get("launch_command", "")
         if effective_cmd:
             overrides, cmd_prov, env_map = parse_launch_command(effective_cmd)
-            if m == "cycle":
-                for k, v in overrides.items():
-                    if k != "framework":
-                        fw_profile[k] = v
-                prov["parsed_launch_overrides"] = overrides
-                prov["parsed_env_count"] = len(env_map)
-                prov["extraction_method"] = "profile_plus_strict_launch_parse"
-            else:
-                if launch_cmd:
-                    for k, v in overrides.items():
-                        if k != "framework":
-                            fw_profile[k] = v
-                prov["extraction_method"] = "standardized_profile"
+            for k, v in overrides.items():
+                if k != "framework":
+                    fw_profile[k] = v
+            prov["parsed_launch_overrides"] = overrides
+            prov["parsed_env_count"] = len(env_map)
+            prov["extraction_method"] = (
+                "profile_plus_strict_launch_parse"
+                if m == "cycle"
+                else "standardized_profile_plus_launch_parse"
+            )
         else:
             prov["extraction_method"] = "standardized_profile"
     
@@ -145,10 +146,21 @@ def build_framework_bundle(
 
     framework_name = str(fw_profile.get("framework", "sglang")).lower()
 
-    # Optional empirical rocprofv3 host/glue calibration
-    if rocprofv3_csv and os.path.isfile(rocprofv3_csv):
-        calibrate_profile_from_rocprofv3(fw_profile, rocprofv3_csv)
-        prov["rocprofv3_calibrated"] = rocprofv3_csv
+    # Optional empirical rocprofv3 host/glue calibration (result MUST be written back)
+    if rocprofv3_csv:
+        if os.path.isfile(rocprofv3_csv):
+            fw_profile, cal_diag = calibrate_profile_from_rocprofv3_with_diag(fw_profile, rocprofv3_csv)
+            if cal_diag.get("applied"):
+                prov["rocprofv3_calibrated"] = True
+                prov["rocprofv3_calibrated_from"] = os.path.basename(rocprofv3_csv)
+                prov["rocprofv3_calibration"] = cal_diag
+            else:
+                prov["rocprofv3_calibrated"] = False
+                prov["rocprofv3_calibration_skipped_reason"] = cal_diag.get("reason", "unknown")
+                prov["rocprofv3_calibration"] = cal_diag
+        else:
+            prov["rocprofv3_calibrated"] = False
+            prov["rocprofv3_calibration_skipped_reason"] = f"file not found: {rocprofv3_csv}"
 
     # --- 2. Resolve 3D Topology & Compute Framework-Aware HBM Budget ---
     topology = resolve_parallel_topology(
@@ -198,7 +210,11 @@ def build_framework_bundle(
                 manifest_path=mpath,
                 profile=fw_profile,
             )
-            prov["graph_method"] = "rocprofv3_trace"
+            # Honest provenance: the DAG structure is still the rule-synthesized spec DAG;
+            # the rocprof CSV only contributes per-op call/duration metadata annotations.
+            prov["graph_method"] = "rule_dag_with_rocprof_summary"
+            prov["graph_structure"] = "rule_spec_dag"
+            prov["trace_metadata_only"] = True
         elif enable_pytorch_dryrun:
             try:
                 exec_graph = trace_via_pytorch_meta_dryrun(
@@ -210,7 +226,9 @@ def build_framework_bundle(
                     profile=fw_profile,
                     launch_cmd=launch_cmd,
                 )
-                prov["graph_method"] = "pytorch_meta_dryrun"
+                prov["graph_method"] = "rule_dag_with_aten_probe"
+                prov["graph_structure"] = "rule_spec_dag"
+                prov["trace_metadata_only"] = True
             except Exception as exc:
                 prov["graph_fallback_reason"] = str(exc)
                 exec_graph = build_graph_from_model_spec(
@@ -222,7 +240,8 @@ def build_framework_bundle(
                     profile=fw_profile,
                     topology=topology,
                 )
-                prov["graph_method"] = "model_spec_fallback_after_dryrun_unavail"
+                prov["graph_method"] = "rule_dag_from_model_spec_dryrun_unavailable"
+                prov["graph_structure"] = "rule_spec_dag"
         else:
             exec_graph = build_graph_from_model_spec(
                 model_spec,
@@ -233,7 +252,8 @@ def build_framework_bundle(
                 profile=fw_profile,
                 topology=topology,
             )
-            prov["graph_method"] = "mechanism_spec_dag_with_strict_cli_binding"
+            prov["graph_method"] = "rule_dag_from_model_spec"
+            prov["graph_structure"] = "rule_spec_dag"
     else:
         exec_graph = build_graph_from_model_spec(
             model_spec,
@@ -245,6 +265,7 @@ def build_framework_bundle(
             topology=topology,
         )
         prov["graph_method"] = "fast_hf_config_synthesis"
+        prov["graph_structure"] = "rule_spec_dag"
 
     elapsed = time.perf_counter() - t0
     return FrameworkBundle(

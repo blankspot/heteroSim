@@ -5,7 +5,7 @@ orchestrator/cli.py — Top-level CLI for HeteroSim-GPU 4-Layer Orchestrator.
 Subcommands:
   - run       : Execute 4-layer E2E pipeline with per-module cycle/fast mode control
   - compare   : Compare two per-module mode combinations side-by-side
-  - benchmark : Run 6-axis alignment benchmark suite (Axis 0 audit + Axis 1-5 physics)
+  - benchmark : Run 8-axis alignment benchmark suite (Axis 0 audit + Axis 1-5 physics + Axis 6-7 blind validation)
   - inspect   : Summarize an existing e2e_report.json
 """
 from __future__ import annotations

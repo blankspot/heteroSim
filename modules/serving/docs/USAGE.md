@@ -50,15 +50,20 @@ python3 -m modules.serving.cli \
 
 ---
 
-## 2. 5 轴全维度对齐回归套件
+## 2. 8 轴全维度对齐回归套件（Axis 0–7）
 
 ```bash
-# 快速回归（serving=cycle + kernel=fast，约 2 秒）
+# 快速回归（serving=cycle + kernel=fast，约 22 秒；默认运行全部 8 轴实测口径）
 python3 modules/serving/src/alignment_suite.py --mode analytic --serving-mode cycle --out-dir runs/align_des
 
-# 极速稳态回归（serving=fast + kernel=fast，< 0.2 秒）
+# 极速稳态回归（serving=fast + kernel=fast，约 1–2 秒）
 python3 modules/serving/src/alignment_suite.py --mode analytic --serving-mode fast --out-dir runs/align_fast
+
+# 仅做快速烟雾检查（Axis 2 截断为 C=64/OSL=4096，报告标记 SMOKE，不给出精度 PASS）
+python3 modules/serving/src/alignment_suite.py --mode analytic --fast-axis2 --out-dir runs/align_smoke
 ```
+
+> 门控说明：未选中的轴在 JSON/Markdown 中为 `SKIPPED`；`overall_accuracy_ok` 仅在 8 轴全选且全部通过时为 `true`。逐点误差上限与 MAPE 同时生效。
 
 ---
 

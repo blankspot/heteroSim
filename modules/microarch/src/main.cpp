@@ -1103,27 +1103,40 @@ int main(int argc, char** argv) {
   }
   const bool explicit_cal = !cal_file.empty();
   if (!no_cal && !explicit_cal && c.tdp_watts > 0.0) {
-    // Auto-load calibration.json for calibrated arch presets so JSON is the single source of truth
-    std::string auto_cal = "calibration.json";
-    if (FILE* fchk = std::fopen(auto_cal.c_str(), "r")) {
-      std::fclose(fchk);
-      cal_file = auto_cal;
-    } else if (argc > 0 && argv[0]) {
-      std::string exe_path(argv[0]);
-      size_t sl = exe_path.find_last_of("/\\");
-      if (sl != std::string::npos) {
-        std::string exe_dir = exe_path.substr(0, sl + 1);
-        const char* cands[] = {
-          "calibration.json",
-          "config/calibration.json",
-          "../config/calibration.json"
-        };
-        for (const char* rel : cands) {
-          std::string beside = exe_dir + rel;
-          if (FILE* fchk2 = std::fopen(beside.c_str(), "r")) {
-            std::fclose(fchk2);
-            cal_file = beside;
-            break;
+    // Auto-load calibration.json for calibrated arch presets so JSON is the single source of truth.
+    // Search order (Review M-03): canonical module config first, then cwd/exe-relative fallbacks.
+    // The repo root no longer holds a pointer-text `calibration.json`.
+    {
+      const char* cwd_cands[] = {
+        "modules/microarch/config/calibration.json",
+        "config/calibration.json",
+        "calibration.json"
+      };
+      for (const char* rel : cwd_cands) {
+        if (FILE* fchk = std::fopen(rel, "r")) {
+          std::fclose(fchk);
+          cal_file = rel;
+          break;
+        }
+      }
+      if (cal_file.empty() && argc > 0 && argv[0]) {
+        std::string exe_path(argv[0]);
+        size_t sl = exe_path.find_last_of("/\\");
+        if (sl != std::string::npos) {
+          std::string exe_dir = exe_path.substr(0, sl + 1);
+          const char* cands[] = {
+            "modules/microarch/config/calibration.json",
+            "config/calibration.json",
+            "../config/calibration.json",
+            "calibration.json"
+          };
+          for (const char* rel : cands) {
+            std::string beside = exe_dir + rel;
+            if (FILE* fchk2 = std::fopen(beside.c_str(), "r")) {
+              std::fclose(fchk2);
+              cal_file = beside;
+              break;
+            }
           }
         }
       }
