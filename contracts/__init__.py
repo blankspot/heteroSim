@@ -40,7 +40,10 @@ from .system import (
     FabricMessageStream,
     IoPerfReport,
 )
-from .topology import GPU_ARCH_SPECS, get_arch_spec, build_system_topology
+from .topology import (
+    GPU_ARCH_SPECS, get_arch_spec, build_system_topology,
+    load_io_calibration, default_io_cal_path,
+)
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -77,4 +80,6 @@ __all__ = [
     "GPU_ARCH_SPECS",
     "get_arch_spec",
     "build_system_topology",
+    "load_io_calibration",
+    "default_io_cal_path",
 ]

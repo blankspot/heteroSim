@@ -18,7 +18,10 @@ and labelled in the preset metadata so they can be re-calibrated independently.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
 from typing import Any, Dict, List, Optional
 
 from .system import DieSpec, LinkSpec, SystemTopology
@@ -210,11 +213,104 @@ GPU_ARCH_SPECS: Dict[str, Dict[str, Any]] = {
 }
 
 
-def get_arch_spec(arch: str) -> Dict[str, Any]:
+_IO_CAL_CACHE: Dict[tuple, Dict[str, Any]] = {}
+
+# Arch keys that calibration_io.json may override (kept explicit for auditability).
+IO_CAL_OVERRIDABLE_KEYS = (
+    "sdf_lanes", "sdf_wire_eff", "sdf_bandwidth_gbps", "sdf_credit_bytes", "iod_hop_lat_us",
+    "xgmi_raw_gbs", "xgmi_wire_eff", "xgmi_prop_us", "xgmi_credit_bytes",
+    "nic_raw_gbs", "nic_wire_eff", "nic_hop_lat_us", "nic_mtu_bytes", "nic_credit_bytes",
+    "pcie_gbps", "pcie_lat_us", "pcie_wire_eff", "switch_lat_us",
+    "hbm_stream_eff", "hbm_lat_ns", "l2_bw_gbps",
+)
+
+
+def default_io_cal_path() -> str:
+    env = os.environ.get("HSIM_IO_CAL_FILE", "").strip()
+    if env:
+        return os.path.abspath(env)
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    return os.path.join(repo_root, "modules", "microarch", "config", "calibration_io.json")
+
+
+def load_io_calibration(path: Optional[str] = None, enabled: bool = True) -> Dict[str, Any]:
+    """Load and validate `calibration_io.json` (independent IO/fabric calibration).
+
+    Returns a dict with `enabled`, `arch`, `defaults` (coherence/DCQCN), `provenance`
+    and a `_meta` block carrying the resolved path and SHA-256 digest.  An explicitly
+    supplied missing/invalid file raises; a missing default installation file degrades
+    to built-in architecture values with `_meta.status == "missing_default"`.
+    """
+    if not enabled:
+        return {
+            "enabled": False, "arch": {}, "defaults": {}, "provenance": {},
+            "_meta": {"status": "disabled", "path": "", "sha256": ""},
+        }
+    explicit = bool(path)
+    resolved = os.path.abspath(path) if path else default_io_cal_path()
+    if not os.path.isfile(resolved):
+        if explicit:
+            raise FileNotFoundError(f"calibration_io file not found: {resolved}")
+        return {
+            "enabled": False, "arch": {}, "defaults": {}, "provenance": {},
+            "_meta": {"status": "missing_default", "path": resolved, "sha256": ""},
+        }
+    with open(resolved, "rb") as f:
+        raw = f.read()
+    digest = hashlib.sha256(raw).hexdigest()
+    cache_key = (resolved, digest)
+    if cache_key in _IO_CAL_CACHE:
+        return _IO_CAL_CACHE[cache_key]
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"calibration_io {resolved}: invalid JSON ({exc})") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"calibration_io {resolved}: top-level value must be an object")
+    arch_tbl = data.get("arch", {})
+    if not isinstance(arch_tbl, dict):
+        raise ValueError(f"calibration_io {resolved}: 'arch' must be an object")
+    defaults = data.get("defaults", {})
+    if not isinstance(defaults, dict):
+        raise ValueError(f"calibration_io {resolved}: 'defaults' must be an object")
+    for arch_key, ov in arch_tbl.items():
+        if arch_key not in GPU_ARCH_SPECS:
+            raise ValueError(f"calibration_io {resolved}: unknown arch {arch_key!r}")
+        if not isinstance(ov, dict):
+            raise ValueError(f"calibration_io {resolved}: arch.{arch_key} must be an object")
+        for k, v in ov.items():
+            if k not in IO_CAL_OVERRIDABLE_KEYS:
+                raise ValueError(f"calibration_io {resolved}: unsupported override arch.{arch_key}.{k}")
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+                raise ValueError(f"calibration_io {resolved}: arch.{arch_key}.{k} must be a positive number")
+    out = {
+        "enabled": 1 if data.get("enabled", 1) else 0,
+        "arch": arch_tbl,
+        "defaults": defaults,
+        "provenance": data.get("provenance", {}) if isinstance(data.get("provenance"), dict) else {},
+        "_meta": {"status": "loaded", "path": resolved, "sha256": digest},
+    }
+    _IO_CAL_CACHE[cache_key] = out
+    return out
+
+
+def _calibrated_spec(key: str, io_cal: Optional[Dict[str, Any]]) -> tuple:
+    spec = dict(GPU_ARCH_SPECS[key])
+    applied: List[str] = []
+    if io_cal and io_cal.get("enabled", 0):
+        for k, v in (io_cal.get("arch", {}).get(key, {}) or {}).items():
+            spec[k] = v
+            applied.append(k)
+    return spec, applied
+
+
+def get_arch_spec(arch: str, io_cal_path: Optional[str] = None, no_io_cal: bool = False) -> Dict[str, Any]:
     key = str(arch or "").strip().lower()
     if key not in GPU_ARCH_SPECS:
         raise ValueError(f"Unknown GPU arch {arch!r}; expected one of {sorted(GPU_ARCH_SPECS)}")
-    return dict(GPU_ARCH_SPECS[key])
+    cal = load_io_calibration(io_cal_path, enabled=not no_io_cal)
+    spec, _ = _calibrated_spec(key, cal)
+    return spec
 
 
 def build_system_topology(
@@ -225,10 +321,19 @@ def build_system_topology(
     nics_per_gpu: Optional[int] = None,
     rail_nic_gbps: Optional[float] = None,
     include_scale_out: bool = True,
+    io_cal_path: Optional[str] = None,
+    no_io_cal: bool = False,
 ) -> SystemTopology:
-    """Build a die-aware topology for `arch` with intra-package / xGMI / RDMA-rail links."""
+    """Build a die-aware topology for `arch` with intra-package / xGMI / RDMA-rail links.
+
+    IO/fabric parameters are calibrated through `modules/microarch/config/calibration_io.json`
+    unless `no_io_cal=True` or `io_cal_path` points at an alternative file.
+    """
     key = str(arch or "").strip().lower()
-    spec = get_arch_spec(key)
+    if key not in GPU_ARCH_SPECS:
+        raise ValueError(f"Unknown GPU arch {arch!r}; expected one of {sorted(GPU_ARCH_SPECS)}")
+    io_cal = load_io_calibration(io_cal_path, enabled=not no_io_cal)
+    spec, cal_applied = _calibrated_spec(key, io_cal)
     gpus = int(gpus)
     if gpus < 1:
         raise ValueError("gpus must be >= 1")
@@ -243,7 +348,10 @@ def build_system_topology(
     cus_per_xcd = int(spec["cu_per_xcd"])
     xcds_per_iod = int(spec["xcds_per_iod"])
     clock = float(spec["clock_ghz"])
-    sdf_bw = float(spec["sdf_lanes"]) * 128.0 * clock  # GB/s per XCD->IOD direction
+    if "sdf_bandwidth_gbps" in spec:
+        sdf_bw = float(spec["sdf_bandwidth_gbps"])
+    else:
+        sdf_bw = float(spec["sdf_lanes"]) * 128.0 * clock * float(spec.get("sdf_wire_eff", 1.0))
     nics = int(nics_per_gpu if nics_per_gpu is not None else spec["nics_per_gpu"])
     nics = max(1, min(8, nics))
     nic_raw = float(rail_nic_gbps if rail_nic_gbps is not None else spec["nic_raw_gbs"])
@@ -372,9 +480,31 @@ def build_system_topology(
             "xgmi_raw_gbs": float(spec["xgmi_raw_gbs"]),
             "xgmi_wire_eff": float(spec["xgmi_wire_eff"]),
             "xgmi_prop_us": float(spec["xgmi_prop_us"]),
+            "xgmi_credit_bytes": int(spec["xgmi_credit_bytes"]),
+            "sdf_lanes": int(spec["sdf_lanes"]),
+            "sdf_wire_eff": float(spec.get("sdf_wire_eff", 1.0)),
+            "sdf_bandwidth_gbps": sdf_bw,
+            "iod_hop_lat_us": float(spec["iod_hop_lat_us"]),
+            "nic_hop_lat_us": float(spec["nic_hop_lat_us"]),
+            "nic_mtu_bytes": int(spec["nic_mtu_bytes"]),
+            "nic_credit_bytes": int(spec["nic_credit_bytes"]),
+            "pcie_gbps": float(spec["pcie_gbps"]),
+            "pcie_lat_us": float(spec["pcie_lat_us"]),
+            "pcie_wire_eff": float(spec["pcie_wire_eff"]),
+            "switch_lat_us": float(spec["switch_lat_us"]),
             "compute_peak_tflops": dict(spec["compute_peak_tflops"]),
             "nics_per_gpu": nics, "nic_raw_gbs": nic_raw, "nic_wire_eff": nic_wire_eff,
             "source": spec["source"],
+        },
+        "io_calibration": {
+            "enabled": bool(io_cal.get("enabled", 0)),
+            "status": io_cal["_meta"]["status"],
+            "path": io_cal["_meta"]["path"],
+            "sha256": io_cal["_meta"]["sha256"],
+            "arch_overrides": cal_applied,
+            "coherence": dict((io_cal.get("defaults", {}) or {}).get("coherence", {}) or {}),
+            "dcqcn": dict((io_cal.get("defaults", {}) or {}).get("dcqcn", {}) or {}),
+            "provenance": dict(io_cal.get("provenance", {}) or {}),
         },
         "topology": {
             "name": f"{key}-{gpus}g-n{nodes}",
@@ -398,4 +528,11 @@ def build_system_topology(
     return topo
 
 
-__all__ = ["GPU_ARCH_SPECS", "get_arch_spec", "build_system_topology"]
+__all__ = [
+    "GPU_ARCH_SPECS",
+    "IO_CAL_OVERRIDABLE_KEYS",
+    "default_io_cal_path",
+    "load_io_calibration",
+    "get_arch_spec",
+    "build_system_topology",
+]

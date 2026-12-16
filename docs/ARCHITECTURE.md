@@ -61,3 +61,15 @@ Layer 1 与 Layer 2 已在保持既有 C++ 周期级引擎与标量 `OperatorOra
 - **L2-io**（`modules/kernel_isa/src/l2_io/`）：AllReduce / AllToAll / AllGather / ReduceScatter / PD KV 传输的算法与 phase 规划，驱动 L1-memio 输出 `IoPerfReport`；`CalibratedAnalyticCache.run_system_comm()` 提供集成入口，独立 CLI 为 `python3 -m modules.kernel_isa.io_cli`。
 
 详细设计、参数来源、验证结果与已知限制见 [IO_NETWORK_DESIGN.md](IO_NETWORK_DESIGN.md)。
+
+## 5. 第二轮 IO 能力增强（2026-12-16）
+
+在 P0–P3 拆分基础上补齐 5 项能力：
+
+- **C++ IO trace 引擎**：`modules/microarch/src/hsim_io_engine.h` + `heterosim_cpu --io-stream`，消费契约解析后的 routed flow，执行 flow/packet/credit/ECN/PFC/DCQCN 并输出链路与流级结果；Python `simulate_memio(..., backend="cpp"|"auto")` 可无缝切换。
+- **一致性与远端原子**：`MemRequest` 新增 `coherence/line_bytes/atomic_op`；memio 实现 `directory` / `snoop` 目录与失效/脏召回/远端原子 RMW 计费，默认 `none` 保持兼容。
+- **集合算法细化**：AllReduce 支持 ring/tree/RHD 逐步 phase；多节点 hierarchical 使用真实跨节点 RHD（非 2 的幂回退 ring step）；新增 SHARP 类 leaf/spine 网内归约；多 rail 大 RDMA 消息按 rail 条带化。
+- **DCQCN**：packet 档 ECN→CNP→发送端降速/降窗与加性恢复、packet pacing，输出 `rate_reductions/cnp_received/avg_rate_drop_pct` 等指标。
+- **IO 标定**：新增 `modules/microarch/config/calibration_io.json`，带字段级 `provenance`（source/unit/status）与 SHA-256；`build_system_topology` / `L2IoEngine` / `io_cli` 支持 `io_cal_path` 与 `no_io_cal`。
+
+详细说明见 [IO_NETWORK_DESIGN.md](IO_NETWORK_DESIGN.md)。

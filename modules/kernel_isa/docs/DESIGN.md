@@ -83,3 +83,14 @@ Layer 2 在既有算子 Oracle 路径（`fast_oracle.py` / `cycle_oracle.py` / `
 - 兼容接入：`CalibratedAnalyticCache.run_system_comm()` 保留原有 `run_xgmi_comm()` 标量接口不变；独立 CLI 为 `python3 -m modules.kernel_isa.io_cli`。
 
 拓扑/物理参数与契约见 `contracts/system.py`、`contracts/topology.py` 与 `docs/IO_NETWORK_DESIGN.md`。
+
+## 7. 第二轮集合算法与网络能力（2026-12-16）
+
+- `l2_io/collectives.py`：
+  - AllReduce 单节点新增 `ring`（RS/AG 各 N-1 个 step phase）、`tree`（逐层 reduce/broadcast phase）、`rhd`（log2(N) 步 RS + AG phase）；
+  - 多节点 `hierarchical` 的跨节点部分改为真正的逐步 RHD（节点数非 2 的幂时回退逐步 ring），不再使用全对全 RDMA 近似；
+  - 新增 `sharp`：intra xGMI RS → GPU→leaf（多 leaf 时 leaf→spine→leaf）网内归约 → leaf 广播回 GPU → intra AG；消息通过 `FabricMessage.src_die/dst_die` 直达 switch Die，并带 `in_network_reduce` 标记，memio 追加 switch 归约延迟；
+  - 多 rail：`_split_msg` 为 RDMA 大消息按 `n_rails` 条带化（`metadata.rail` / `stripe_index`），route 优先消费 `rail_hint`；
+  - AllGather/ReduceScatter 新增 `ring` 逐步 phase；Broadcast 支持 `tree`。
+- `l2_io/engine.py`：支持 `backend=python|cpp|auto`、`dcqcn`、`coherence`、`max_packets`；报告 metadata 增加 `engine`、`cpp_fallback_reason`、`dcqcn`、`coherence`、`in_network_reduce_msgs`；`plan_metadata` 透传 `inter_algo/rhd_mode/in_network_reduction/n_rails/sharp_*`。
+- `CalibratedAnalyticCache.run_system_comm()` 继续作为既有标量 Oracle 的桥接入口，返回完整 `IoPerfReport`。

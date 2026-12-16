@@ -1,0 +1,150 @@
+{
+  "schema_version": "1.0",
+  "description": "Independent IO/fabric calibration for L1-memio and L2-io. Values cover SDF/die-to-die bandwidth, PCIe/NIC effective efficiency, switch/NIC hop latency, coherence protocol costs and DCQCN response. Architectural specs live in hsim_arch.h / contracts/topology.py; this file is the single place to override or re-calibrate platform IO parameters.",
+  "enabled": 1,
+  "provenance_policy": "Every calibrated quantity carries value, unit, source and status. status=uncalibrated_estimate means an analytical/architecture initial value pending a silicon microbenchmark; status=microbenchmark means measured on hardware.",
+  "provenance": {
+    "sdf_bandwidth_gbps": {
+      "unit": "GB/s per XCD->IOD direction",
+      "formula": "sdf_lanes * 128 B/clk * clock_ghz",
+      "source": "CDNA3/4 SDF lane count (4/8) x 128B/clk, clock from AMD product pages",
+      "status": "uncalibrated_estimate",
+      "notes": "Replace sdf_lanes or add sdf_bandwidth_gbps override after an on-device SDF STREAM microbenchmark."
+    },
+    "pcie_wire_eff": {
+      "unit": "fraction",
+      "source": "PCIe Gen5 x16 128b/130b encoding + TLP/DLL overhead, initial 0.92",
+      "status": "uncalibrated_estimate",
+      "notes": "Measure with a host-to-device copy microbenchmark (e.g. 32-64MB pinned buffer, both directions)."
+    },
+    "nic_wire_eff": {
+      "unit": "fraction",
+      "source": "RoCEv2/IB framing, CRC and congestion-header overhead, initial 0.88",
+      "status": "uncalibrated_estimate",
+      "notes": "Measure with perftest/ib_write_bw or rdma_write_bw at 4KB-1MB message sizes."
+    },
+    "switch_lat_us": {
+      "unit": "us",
+      "source": "cut-through leaf/spine switch forwarding latency, initial 0.7-0.8 us",
+      "status": "uncalibrated_estimate",
+      "notes": "Derive from empty-message RDMA latency minus NIC/PCIe/wire latency."
+    },
+    "nic_hop_lat_us": {
+      "unit": "us",
+      "source": "NIC + one leaf switch hop, initial 1.2-1.4 us",
+      "status": "uncalibrated_estimate",
+      "notes": "Derive from small-message RDMA round-trip microbenchmark across two nodes."
+    },
+    "coherence": {
+      "unit": "us",
+      "source": "anchored to modules/microarch/config/calibration.json coh_probe_lat_cal/dir_inval_pen and CDNA3/4 IF latency assumptions",
+      "status": "uncalibrated_estimate",
+      "notes": "Probe latency scales with MI300X/MI355X clock; validate with pointer-chase/atomic microbenchmarks."
+    },
+    "dcqcn": {
+      "unit": "mixed",
+      "source": "DCQCN paper (Zhu et al., SIGCOMM 2015) alpha=0.5 multiplicative decrease + additive increase parameters",
+      "status": "uncalibrated_estimate",
+      "notes": "Alpha/min-rate/cwnd are protocol defaults; tune against ECN-marked incast microbenchmarks."
+    }
+  },
+  "defaults": {
+    "coherence": {
+      "line_bytes": 128,
+      "dir_lookup_lat_us": 0.030,
+      "snoop_lat_us": 0.45,
+      "inval_lat_us": 0.100,
+      "dirty_recall_lat_us": 0.550,
+      "atomic_local_lat_us": 0.120,
+      "atomic_remote_lat_us": 0.650,
+      "max_tracked_lines": 4096
+    },
+    "dcqcn": {
+      "enabled": 1,
+      "alpha": 0.5,
+      "min_rate_frac": 0.15,
+      "cwnd_init_bytes": 262144,
+      "min_cwnd_bytes": 16384,
+      "ai_rate_frac": 0.02,
+      "cnp_interval_us": 1.0
+    }
+  },
+  "arch": {
+    "mi300x": {
+      "sdf_lanes": 4,
+      "sdf_wire_eff": 1.0,
+      "iod_hop_lat_us": 0.026,
+      "xgmi_raw_gbs": 64.0,
+      "xgmi_wire_eff": 0.7529411764705882,
+      "xgmi_prop_us": 0.45,
+      "xgmi_credit_bytes": 65536,
+      "nic_raw_gbs": 50.0,
+      "nic_wire_eff": 0.88,
+      "nic_hop_lat_us": 1.4,
+      "switch_lat_us": 0.8,
+      "nic_mtu_bytes": 4096,
+      "nic_credit_bytes": 1048576,
+      "pcie_gbps": 64.0,
+      "pcie_wire_eff": 0.92,
+      "hbm_stream_eff": 0.85,
+      "l2_bw_gbps": 34406.0
+    },
+    "mi325x": {
+      "sdf_lanes": 4,
+      "sdf_wire_eff": 1.0,
+      "iod_hop_lat_us": 0.026,
+      "xgmi_raw_gbs": 64.0,
+      "xgmi_wire_eff": 0.7529411764705882,
+      "xgmi_prop_us": 0.45,
+      "xgmi_credit_bytes": 65536,
+      "nic_raw_gbs": 50.0,
+      "nic_wire_eff": 0.88,
+      "nic_hop_lat_us": 1.4,
+      "switch_lat_us": 0.8,
+      "nic_mtu_bytes": 4096,
+      "nic_credit_bytes": 1048576,
+      "pcie_gbps": 64.0,
+      "pcie_wire_eff": 0.92,
+      "hbm_stream_eff": 0.85,
+      "l2_bw_gbps": 34406.0
+    },
+    "mi350x": {
+      "sdf_lanes": 8,
+      "sdf_wire_eff": 1.0,
+      "iod_hop_lat_us": 0.022,
+      "xgmi_raw_gbs": 76.8,
+      "xgmi_wire_eff": 0.7529411764705882,
+      "xgmi_prop_us": 0.45,
+      "xgmi_credit_bytes": 65536,
+      "nic_raw_gbs": 100.0,
+      "nic_wire_eff": 0.88,
+      "nic_hop_lat_us": 1.2,
+      "switch_lat_us": 0.7,
+      "nic_mtu_bytes": 4096,
+      "nic_credit_bytes": 1048576,
+      "pcie_gbps": 64.0,
+      "pcie_wire_eff": 0.92,
+      "hbm_stream_eff": 0.85,
+      "l2_bw_gbps": 36045.0
+    },
+    "mi355x": {
+      "sdf_lanes": 8,
+      "sdf_wire_eff": 1.0,
+      "iod_hop_lat_us": 0.020,
+      "xgmi_raw_gbs": 76.8,
+      "xgmi_wire_eff": 0.7529411764705882,
+      "xgmi_prop_us": 0.45,
+      "xgmi_credit_bytes": 65536,
+      "nic_raw_gbs": 100.0,
+      "nic_wire_eff": 0.88,
+      "nic_hop_lat_us": 1.2,
+      "switch_lat_us": 0.7,
+      "nic_mtu_bytes": 4096,
+      "nic_credit_bytes": 1048576,
+      "pcie_gbps": 64.0,
+      "pcie_wire_eff": 0.92,
+      "hbm_stream_eff": 0.85,
+      "l2_bw_gbps": 39322.0
+    }
+  }
+}

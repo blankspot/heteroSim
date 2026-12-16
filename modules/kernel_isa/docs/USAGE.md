@@ -86,3 +86,36 @@ python3 -m modules.kernel_isa.io_cli --arch mi300x --gpus 16 --nodes 2 --collect
 ```
 
 Python 接口：`from modules.kernel_isa import L2IoEngine` 或 `CalibratedAnalyticCache().run_system_comm("mi355x-8g", 16*1024*1024, mode="alltoall", num_gpus=64, gpus_per_node=8, topk=8)`。
+
+## 5. 第二轮算法、C++ 引擎、DCQCN 与标定（2026-12-16）
+
+```bash
+# 逐步 ring / tree / RHD / 多节点 SHARP
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 8  --collective allreduce --bytes 16M --algo ring
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 8  --collective allreduce --bytes 16M --algo tree
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 8  --collective allreduce --bytes 16M --algo rhd
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 --collective allreduce --bytes 16M --algo hierarchical
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 --collective allreduce --bytes 16M --algo sharp
+
+# 4 rail 条带化 + C++ packet 引擎 + DCQCN
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 --nics-per-gpu 4 \
+  --collective alltoall --bytes 4M --topk 8 --fidelity packet --backend cpp --dcqcn --ecn-delay-us 0.05
+
+# 指定/禁用 IO 标定文件
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 8 --collective allreduce --io-cal-file my_cal_io.json
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 8 --collective allreduce --no-io-cal
+```
+
+Python：
+
+```python
+from modules.kernel_isa import L2IoEngine
+eng = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8, nics_per_gpu=4, fidelity="packet")
+r = eng.evaluate("allreduce", 16 * 1024 * 1024, algo="sharp", backend="cpp", dcqcn=True)
+print(r["metadata"]["engine"], r["metadata"]["plan_metadata"], r["metadata"]["dcqcn"])
+```
+
+- 默认 `calibration_io.json` 位于 `modules/microarch/config/calibration_io.json`，可用环境变量 `HSIM_IO_CAL_FILE` 或 CLI 参数覆盖。
+- C++ 引擎要求本地可执行的 `heterosim_cpu`（Linux/WSL 下 `make heterosim_cpu`；`HSIM_IO_BIN` 可指定路径）。`backend="auto"` 在 packet 档自动选择 C++，失败回退 Python 并在 `metadata.cpp_fallback_reason` 记录。
+- 多 rail 条带条件：`protocol="rdma"`、拓扑 `rails>1`、消息 `>= max(4096, rails*1024)` 字节；其余消息按 `metadata.rail` 轮转。
+- SHARP 通过 `FabricMessage.src_die/dst_die` 路由到 `leaf-r*/spine-r*` 交换机 Die；拓扑节点 >8 时自动经过 spine（`sharp_leaf_to_spine_reduce` / `sharp_spine_broadcast`）。

@@ -35,6 +35,7 @@ def _empty_report(topology: SystemTopology, fidelity: str, compute_us: float, ov
         metadata={
             **meta, "io_makespan_us": 0.0, "num_flows": 0, "overlap": bool(overlap),
             "phase_completion_us": {}, "flow_summary": [], "topology": topology.name,
+            "engine": "python", "cpp_fallback_reason": "",
         },
     )
     rep.validate()
@@ -62,6 +63,7 @@ def _merge_link_metrics(acc: Dict[str, Dict[str, Any]], rows: List[Dict[str, Any
         cur["credit_stalls"] = int(cur.get("credit_stalls", 0)) + int(r.get("credit_stalls", 0))
         cur["credit_stall_us"] = round(float(cur.get("credit_stall_us", 0.0)) + float(r.get("credit_stall_us", 0.0)), 6)
         cur["ecn_marks"] = int(cur.get("ecn_marks", 0)) + int(r.get("ecn_marks", 0))
+        cur["cnp_sent"] = int(cur.get("cnp_sent", 0)) + int(r.get("cnp_sent", 0))
         cur["pfc_pause_us"] = round(float(cur.get("pfc_pause_us", 0.0)) + float(r.get("pfc_pause_us", 0.0)), 6)
         cur["max_queue_bytes"] = int(max(int(cur.get("max_queue_bytes", 0)), int(r.get("max_queue_bytes", 0))))
 
@@ -91,6 +93,8 @@ class L2IoEngine:
         fidelity: str = "flow",
         nics_per_gpu: Optional[int] = None,
         include_scale_out: bool = True,
+        io_cal_path: Optional[str] = None,
+        no_io_cal: bool = False,
     ):
         if fidelity not in ("flow", "packet"):
             raise ValueError(f"fidelity must be 'flow' or 'packet', got {fidelity!r}")
@@ -98,6 +102,7 @@ class L2IoEngine:
         self.topology = topology or build_system_topology(
             arch=arch, gpus=gpus, nodes=nodes, gpus_per_node=gpus_per_node,
             nics_per_gpu=nics_per_gpu, include_scale_out=include_scale_out,
+            io_cal_path=io_cal_path, no_io_cal=no_io_cal,
         )
 
     def plan(self, collective: str, msg_bytes: int, **kwargs):
@@ -114,6 +119,10 @@ class L2IoEngine:
         ecn_delay_us: float = 5.0,
         pfc_delay_us: float = 50.0,
         max_packets: int = 200000,
+        dcqcn: Optional[bool] = None,
+        coherence: Optional[str] = None,
+        backend: str = "python",
+        cpp_bin: Optional[str] = None,
         **plan_kwargs,
     ) -> Dict[str, Any]:
         fid = fidelity or self.fidelity
@@ -135,7 +144,11 @@ class L2IoEngine:
             "total_wire_bytes": int(comm_op.metadata.get("total_wire_bytes", 0)),
             "plan_metadata": {
                 k: v for k, v in comm_op.metadata.items()
-                if k in ("dedup_gamma", "f_intra", "f_inter", "kv_chunk_bytes")
+                if k in (
+                    "dedup_gamma", "f_intra", "f_inter", "kv_chunk_bytes",
+                    "inter_algo", "in_network_reduction", "rhd_mode", "n_rails",
+                    "sharp_slots", "sharp_single_leaf",
+                )
             },
             "topology": self.topology.name,
         }
@@ -151,6 +164,30 @@ class L2IoEngine:
         cursor = 0.0
         fallback_any = False
         packets_total = 0
+        in_network_msgs_total = 0
+        engines_used = set()
+        cpp_fallback_reasons: List[str] = []
+        dcqcn_acc: Dict[str, Any] = {}
+        coherence_acc: Dict[str, Any] = {}
+
+        def _accum_meta(acc: Dict[str, Any], row: Dict[str, Any]):
+            for k, v in row.items():
+                if isinstance(v, bool) or isinstance(v, (int, float)):
+                    if k in ("alpha", "min_rate_frac", "cwnd_init_bytes", "cnp_interval_us", "line_bytes"):
+                        acc.setdefault(k, v)
+                    elif k in ("avg_rate_drop_pct", "max_rate_drop_pct"):
+                        acc[k] = round(max(float(acc.get(k, 0.0)), float(v)), 3)
+                    elif k == "min_final_rate_gbps":
+                        prev = acc.get(k)
+                        acc[k] = round(min(float(prev), float(v)), 3) if prev is not None else round(float(v), 3)
+                    elif k == "enabled":
+                        acc[k] = bool(acc.get(k, False) or bool(v))
+                    else:
+                        acc[k] = int(acc.get(k, 0)) + int(v)
+                elif isinstance(v, dict):
+                    acc.setdefault(k, {}).update(v)
+                else:
+                    acc.setdefault(k, v)
 
         for ph in plan:
             stream = FabricMessageStream(
@@ -162,6 +199,7 @@ class L2IoEngine:
                 self.topology, fabric_stream=stream, fidelity=fid,
                 compute_us=0.0, overlap=False,
                 ecn_delay_us=ecn_delay_us, pfc_delay_us=pfc_delay_us, max_packets=max_packets,
+                dcqcn=dcqcn, coherence=coherence, backend=backend, cpp_bin=cpp_bin,
             )
             ph_us = float(res.get("metadata", {}).get("io_makespan_us", res["total_us"]))
             phases_us.append(round(ph_us, 6))
@@ -177,6 +215,14 @@ class L2IoEngine:
                 flow_latencies.append(float(fe.get("latency_us", 0.0)))
             fallback_any = fallback_any or bool(res.get("metadata", {}).get("packet_mode_fallback"))
             packets_total += int(res.get("metadata", {}).get("num_packets", 0))
+            in_network_msgs_total += int(res.get("metadata", {}).get("in_network_reduce_msgs", 0))
+            engines_used.add(str(res.get("metadata", {}).get("engine", "python")))
+            if res.get("metadata", {}).get("cpp_fallback_reason"):
+                cpp_fallback_reasons.append(str(res["metadata"]["cpp_fallback_reason"]))
+            if isinstance(res.get("metadata", {}).get("dcqcn"), dict):
+                _accum_meta(dcqcn_acc, res["metadata"]["dcqcn"])
+            if isinstance(res.get("metadata", {}).get("coherence"), dict):
+                _accum_meta(coherence_acc, res["metadata"]["coherence"])
             cursor += ph_us
 
         io_total = cursor
@@ -224,9 +270,14 @@ class L2IoEngine:
                 "num_flows": len(flow_summary),
                 "overlap": bool(overlap),
                 "num_packets": int(packets_total),
+                "in_network_reduce_msgs": int(in_network_msgs_total),
                 "packet_mode_fallback": bool(fallback_any),
                 "phase_completion_us": phase_done,
                 "flow_summary": flow_summary,
+                "dcqcn": dcqcn_acc or {"enabled": False},
+                "coherence": coherence_acc or {"enabled": False},
+                "engine": (next(iter(engines_used)) if len(engines_used) == 1 else ("mixed" if engines_used else "python")),
+                "cpp_fallback_reason": "; ".join(cpp_fallback_reasons),
                 "topology": self.topology.name,
             },
         )
@@ -239,6 +290,9 @@ class L2IoEngine:
         compute_us: float = 0.0,
         overlap: bool = True,
         fidelity: Optional[str] = None,
+        dcqcn: Optional[bool] = None,
+        backend: str = "python",
+        cpp_bin: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Evaluate an arbitrary explicit `FabricMessageStream` (already phase-ordered)."""
         fid = fidelity or self.fidelity
@@ -246,6 +300,7 @@ class L2IoEngine:
         res = simulate_memio(
             self.topology, fabric_stream=fabric_stream, fidelity=fid,
             compute_us=compute_us, overlap=overlap,
+            dcqcn=dcqcn, backend=backend, cpp_bin=cpp_bin,
         )
         res.setdefault("metadata", {})["topology"] = self.topology.name
         return res
@@ -262,7 +317,25 @@ def format_io_report_markdown(res: Dict[str, Any], title: str = "L2-io / L1-memi
         f"**Exposed IO**: `{res.get('exposed_io_us', 0.0):.2f} us`",
         f"- **Latency P50 / P99**: `{res.get('latency_p50_us', 0.0):.2f} / {res.get('latency_p99_us', 0.0):.2f} us` | "
         f"**Flows**: `{meta.get('num_flows', 0)}` | **Wire bytes**: `{meta.get('total_wire_bytes', 0)}`",
+        f"- **Engine**: `{meta.get('engine', 'python')}` | **Packets**: `{meta.get('num_packets', 0)}` | "
+        f"**In-network reduce msgs**: `{meta.get('in_network_reduce_msgs', 0)}`",
     ]
+    if meta.get("packet_mode_fallback"):
+        lines.append("- **Packet fallback**: at least one phase exceeded `max_packets` and ran the flow-level model (see metadata.packet_mode_fallback_info per phase)")
+    dc = meta.get("dcqcn") or {}
+    if isinstance(dc, dict) and dc.get("enabled"):
+        lines.append(
+            f"- **DCQCN**: rate reductions `{dc.get('rate_reductions', 0)}`, CNP received `{dc.get('cnp_received', 0)}`, "
+            f"recoveries `{dc.get('rate_recoveries', 0)}`, avg rate drop `{dc.get('avg_rate_drop_pct', 0.0):.1f}%`, "
+            f"max drop `{dc.get('max_rate_drop_pct', 0.0):.1f}%`"
+        )
+    coh = meta.get("coherence") or {}
+    if isinstance(coh, dict) and coh.get("enabled"):
+        lines.append(
+            f"- **Coherence**: protocols `{coh.get('protocols', [])}`, lookups `{coh.get('directory_lookups', 0)}`, "
+            f"snoops `{coh.get('snoops', 0)}`, invalidations `{coh.get('invalidations', 0)}`, "
+            f"dirty recalls `{coh.get('dirty_recalls', 0)}`, remote atomics `{coh.get('remote_atomics', 0)}`"
+        )
     phases = res.get("phases_us") or []
     names = meta.get("phase_names") or []
     if phases:

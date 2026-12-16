@@ -524,7 +524,9 @@ def test_p0_p3_die_system_io_and_network():
 
     eng64 = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8)
     r_ar64 = eng64.evaluate("allreduce", 16 * 1024 * 1024)
-    assert r_ar64["metadata"]["algo"] == "hierarchical" and len(r_ar64["phases_us"]) == 4
+    # Hierarchical now runs true step-wise RHD across the 8 nodes: 1 intra RS + 3 RS + 3 AG + 1 intra AG.
+    assert r_ar64["metadata"]["algo"] == "hierarchical" and len(r_ar64["phases_us"]) == 8
+    assert r_ar64["metadata"]["plan_metadata"].get("inter_algo") == "rhd"
     kinds64 = {lm["kind"] for lm in r_ar64["link_metrics"] if lm["tx_bytes"] > 0}
     assert "rdma" in kinds64 and "xgmi" in kinds64 and "pcie" in kinds64
 
@@ -563,6 +565,185 @@ def test_p0_p3_die_system_io_and_network():
         f"64g AR/A2A={r_ar64['total_us']:.1f}/{r_a2a64['total_us']:.1f}us; 4-rail A2A MI355X/MI300X={r355['total_us']:.1f}/{r300['total_us']:.1f}us"
     )
 
+def test_io_followup_coherence_dcqcn_collectives_calibration_and_cpp():
+    """Follow-up #1-#5: C++ IO engine, coherence/atomics, collective detail, DCQCN, calibration_io."""
+    import copy
+    import json
+    import os
+    import tempfile
+    from contracts import (
+        build_system_topology, FabricMessageStream, FabricMessage,
+        MemRequestStream, MemRequest, IoPerfReport,
+    )
+    from contracts.topology import load_io_calibration
+    from modules.microarch.python.memio import simulate_memio, find_cpp_io_binary
+    from modules.kernel_isa import L2IoEngine
+    from modules.kernel_isa.src.l2_io import plan_collective
+
+    # ---- #5 calibration_io.json: provenance + overrides + strict validation ----
+    cal = load_io_calibration()
+    assert cal["enabled"] == 1 and cal["_meta"]["status"] == "loaded" and len(cal["_meta"]["sha256"]) == 64
+    for key in ("sdf_bandwidth_gbps", "pcie_wire_eff", "nic_wire_eff", "switch_lat_us", "nic_hop_lat_us", "coherence", "dcqcn"):
+        prov = cal["provenance"].get(key)
+        assert isinstance(prov, dict) and prov.get("source") and prov.get("status") == "uncalibrated_estimate", key
+    t_cal = build_system_topology("mi355x", gpus=8)
+    ic = t_cal.metadata["io_calibration"]
+    assert ic["enabled"] is True and ic["sha256"] == cal["_meta"]["sha256"]
+    assert "sdf_lanes" in ic["arch_overrides"] and "switch_lat_us" in ic["arch_overrides"]
+    assert abs(t_cal.metadata["arch_spec"]["sdf_bandwidth_gbps"] - 8 * 128 * 2.4) < 1e-6
+    with tempfile.TemporaryDirectory() as td:
+        p_cal = os.path.join(td, "cal_io.json")
+        with open(p_cal, "w", encoding="utf-8") as f:
+            json.dump({
+                "schema_version": "1.0", "enabled": 1,
+                "defaults": {"coherence": {"line_bytes": 64}},
+                "arch": {"mi355x": {"switch_lat_us": 1.23, "pcie_wire_eff": 0.5, "sdf_lanes": 4}},
+                "provenance": {"switch_lat_us": {"source": "unit-test-microbench", "status": "microbenchmark"}},
+            }, f)
+        t_ov = build_system_topology("mi355x", gpus=8, io_cal_path=p_cal)
+        assert abs(t_ov.metadata["arch_spec"]["switch_lat_us"] - 1.23) < 1e-9
+        assert abs(t_ov.metadata["arch_spec"]["pcie_wire_eff"] - 0.5) < 1e-9
+        assert abs(t_ov.metadata["arch_spec"]["sdf_bandwidth_gbps"] - 4 * 128 * 2.4) < 1e-6
+        assert all(abs(ln.wire_efficiency - 0.5) < 1e-9 for ln in t_ov.links if ln.kind == "pcie")
+        assert t_ov.metadata["io_calibration"]["sha256"] != t_cal.metadata["io_calibration"]["sha256"]
+        t_nocal = build_system_topology("mi355x", gpus=8, no_io_cal=True)
+        assert t_nocal.metadata["io_calibration"]["status"] == "disabled"
+        assert abs(t_nocal.metadata["arch_spec"]["switch_lat_us"] - 0.7) < 1e-9
+        bad_cal = os.path.join(td, "bad.json")
+        with open(bad_cal, "w", encoding="utf-8") as f:
+            json.dump({"arch": {"mi355x": {"not_a_real_io_knob": 1}}}, f)
+        try:
+            build_system_topology("mi355x", gpus=8, io_cal_path=bad_cal)
+            raise AssertionError("unknown calibration_io override must be rejected")
+        except ValueError:
+            pass
+
+    # ---- #2 coherence / remote atomics ----
+    t8 = build_system_topology("mi300x", gpus=8)
+    mem = MemRequestStream(requests=[
+        MemRequest(req_id="r0", bytes=256, target="hbm", kind="read", source_gpu=0, source_die="gpu0-xcd0", metadata={"address": 0x10000}),
+        MemRequest(req_id="w1", bytes=256, target="remote_gpu", target_gpu=0, kind="write", source_gpu=1, source_die="gpu1-xcd0", metadata={"address": 0x10000}),
+        MemRequest(req_id="r2", bytes=128, target="remote_gpu", target_gpu=0, kind="read", source_gpu=2, source_die="gpu2-xcd0", metadata={"address": 0x10000}),
+        MemRequest(req_id="a3", bytes=8, target="remote_gpu", target_gpu=3, kind="atomic", atomic_op="add", source_gpu=2, source_die="gpu2-xcd0", metadata={"address": 0x20000}),
+    ], metadata={"coherence_protocol": "directory"})
+    coh = simulate_memio(t8, mem_stream=mem, fidelity="flow", backend="python")
+    cs = coh["metadata"]["coherence"]
+    assert cs["enabled"] and cs["protocols"] == ["directory"]
+    assert cs["directory_lookups"] == 6 and cs["invalidations"] == 2 and cs["dirty_recalls"] == 1 and cs["snoops"] == 1
+    assert cs["remote_atomics"] == 1 and cs["local_atomics"] == 0 and cs["atomic_ops"] == 1
+    assert abs(cs["coherence_penalty_us"] - 1.83) < 1e-6 and abs(cs["atomic_penalty_us"] - 0.77) < 1e-6
+    flow_by_id = {fe["flow_id"]: fe for fe in coh["metadata"]["flow_summary"]}
+    assert flow_by_id["mem:r2"]["latency_us"] > flow_by_id["mem:r2"]["coherence_us"] > 0.0
+    assert flow_by_id["mem:a3"]["extra_us"] >= 0.8
+    IoPerfReport.from_dict(coh, strict=True)
+    # snoop protocol broadcasts writes to all peers and invalidates the sharer
+    mem_snoop = MemRequestStream(requests=[
+        MemRequest(req_id="sr0", bytes=128, target="hbm", kind="read", source_gpu=0, source_die="gpu0-xcd0", metadata={"address": 0x20000}),
+        MemRequest(req_id="sw1", bytes=128, target="remote_gpu", target_gpu=0, kind="write", source_gpu=1, source_die="gpu1-xcd0", metadata={"address": 0x20000}),
+    ], metadata={"coherence_protocol": "snoop"})
+    sn = simulate_memio(t8, mem_stream=mem_snoop, fidelity="flow")
+    cs2 = sn["metadata"]["coherence"]
+    assert cs2["protocols"] == ["snoop"] and cs2["snoop_broadcasts"] == 7 and cs2["invalidations"] == 1 and cs2["directory_lookups"] == 0
+    # opt-in: default remains coherence-free
+    plain = simulate_memio(t8, mem_stream=MemRequestStream(requests=[
+        MemRequest(req_id="p0", bytes=128, target="hbm", kind="read", source_gpu=0, source_die="gpu0-xcd0", metadata={"address": 0x30000}),
+    ]), fidelity="flow")
+    assert plain["metadata"]["coherence"]["enabled"] is False and plain["metadata"]["coherence"]["coherence_penalty_us"] == 0.0
+
+    # ---- #3 collective detail: ring/tree/RHD step phases, SHARP, multi-rail stripes ----
+    e8 = L2IoEngine(arch="mi355x", gpus=8, gpus_per_node=8)
+    r_ring = e8.evaluate("allreduce", 16 * 1024 * 1024, algo="ring")
+    assert len(r_ring["phases_us"]) == 14 and r_ring["metadata"]["phase_names"][0].endswith("rs_step0")
+    r_tree = e8.evaluate("allreduce", 16 * 1024 * 1024, algo="tree")
+    assert len(r_tree["phases_us"]) == 6 and any("broadcast_level" in x for x in r_tree["metadata"]["phase_names"])
+    r_rhd = e8.evaluate("allreduce", 16 * 1024 * 1024, algo="rhd")
+    assert len(r_rhd["phases_us"]) == 6 and any("rhd_ag_step" in x for x in r_rhd["metadata"]["phase_names"])
+    assert r_rhd["total_us"] < r_ring["total_us"] < r_tree["total_us"]
+
+    e64 = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8)
+    r_hier = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="hierarchical")
+    assert r_hier["metadata"]["plan_metadata"]["inter_algo"] == "rhd" and len(r_hier["phases_us"]) == 8
+    r_sharp = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="sharp")
+    assert r_sharp["metadata"]["plan_metadata"]["in_network_reduction"] == "sharp"
+    assert r_sharp["metadata"]["in_network_reduce_msgs"] > 0
+    assert r_sharp["total_us"] < r_hier["total_us"], f"SHARP should beat inter-node RHD: {r_sharp['total_us']} vs {r_hier['total_us']}"
+    assert any(lm["kind"] == "rdma" for lm in r_sharp["link_metrics"] if lm["tx_bytes"] > 0)
+    assert len(r_sharp["phases_us"]) == 4  # intra RS, sharp leaf reduce, sharp leaf broadcast, intra AG
+
+    e128 = L2IoEngine(arch="mi355x", gpus=128, nodes=16, gpus_per_node=8)
+    r_sharp128 = e128.evaluate("allreduce", 16 * 1024 * 1024, algo="sharp")
+    names128 = r_sharp128["metadata"]["phase_names"]
+    assert any("leaf_to_spine" in n for n in names128) and any("spine_broadcast" in n for n in names128)
+    assert len(r_sharp128["phases_us"]) == 6 and r_sharp128["metadata"]["in_network_reduce_msgs"] > 0
+
+    # multi-rail fine-grained striping (4 x 800G NICs per GPU)
+    op_plan, plan64 = plan_collective(e64.topology, "allreduce", 16 * 1024 * 1024, algo="hierarchical")
+    e64r = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8, nics_per_gpu=4)
+    op_plan_r, plan64r = plan_collective(e64r.topology, "allreduce", 16 * 1024 * 1024, algo="hierarchical")
+    rdma_msgs = [m for ph in plan64r for m in ph["messages"] if m.protocol == "rdma"]
+    rail_counts = {r: sum(1 for m in rdma_msgs if m.metadata.get("rail") == r) for r in range(4)}
+    assert all(v > 0 for v in rail_counts.values()), f"RDMA messages must spread across rails: {rail_counts}"
+    # large RDMA messages are striped across all 4 rails
+    big_msgs = [m for m in rdma_msgs if m.metadata.get("phase_name") == "inter_rhd_rs_step0"]
+    assert any("stripe_index" in m.metadata for m in big_msgs)
+    r_hier_r = e64r.evaluate("allreduce", 16 * 1024 * 1024, algo="hierarchical")
+    assert r_hier_r["total_us"] < r_hier["total_us"] * 0.8, f"4-rail striping should cut time: {r_hier_r['total_us']} vs {r_hier['total_us']}"
+
+    # ---- #4 DCQCN ECN-driven sender rate reduction ----
+    incast = FabricMessageStream(messages=[
+        FabricMessage(msg_id=f"inc-{g}", src_gpu=g, dst_gpu=0, size_bytes=256 * 1024, protocol="rdma")
+        for g in range(1, 8)
+    ])
+    r_on = simulate_memio(t8, fabric_stream=incast, fidelity="packet", ecn_delay_us=0.001, pfc_delay_us=0.002,
+                          dcqcn=True, backend="python")
+    r_off = simulate_memio(t8, fabric_stream=incast, fidelity="packet", ecn_delay_us=0.001, pfc_delay_us=0.002,
+                           dcqcn=False, backend="python")
+    d_on, d_off = r_on["metadata"]["dcqcn"], r_off["metadata"]["dcqcn"]
+    assert d_on["enabled"] and d_on["rate_reductions"] > 0 and d_on["cnp_received"] > 0
+    assert d_on["flows_congested"] == 7 and 0.0 < d_on["avg_rate_drop_pct"] <= 100.0
+    assert d_on["min_final_rate_gbps"] < 44.0 and d_on["total_cnp_sent"] > 0
+    assert d_off["enabled"] is False and d_off["rate_reductions"] == 0 and d_off["cnp_received"] == 0
+    assert r_on["total_us"] > r_off["total_us"], "sender throttling should not make congested flow faster than unthrottled"
+    # no congestion => no rate reduction
+    quiet = FabricMessageStream(messages=[FabricMessage(msg_id="q", src_gpu=0, dst_gpu=1, size_bytes=64 * 1024, protocol="xgmi")])
+    rq = simulate_memio(t8, fabric_stream=quiet, fidelity="packet", dcqcn=True, backend="python")
+    assert rq["metadata"]["dcqcn"]["rate_reductions"] == 0 and rq["metadata"]["dcqcn"]["avg_rate_drop_pct"] == 0.0
+
+    # ---- #1 C++ IO trace engine parity (runs when a native binary is available) ----
+    cpp_bin = find_cpp_io_binary()
+    if cpp_bin:
+        cases = [
+            ("flow", t8, incast, False),
+            ("packet", t8, incast, False),
+            ("packet", t8, incast, True),
+            ("packet", t8, quiet, True),
+        ]
+        for fid, topo, stream, dc in cases:
+            py = simulate_memio(topo, fabric_stream=stream, fidelity=fid, ecn_delay_us=0.001, pfc_delay_us=0.002,
+                                dcqcn=dc, backend="python")
+            cp = simulate_memio(topo, fabric_stream=stream, fidelity=fid, ecn_delay_us=0.001, pfc_delay_us=0.002,
+                                dcqcn=dc, backend="cpp", cpp_bin=cpp_bin)
+            assert cp["metadata"]["engine"] == "cpp" and cp["metadata"]["cpp_fallback_reason"] == ""
+            assert abs(cp["metadata"]["io_makespan_us"] - py["metadata"]["io_makespan_us"]) < 1e-4, (fid, dc)
+            assert cp["metadata"]["num_packets"] == py["metadata"]["num_packets"]
+            assert cp["metadata"]["dcqcn"].get("rate_reductions") == py["metadata"]["dcqcn"].get("rate_reductions")
+            assert cp["metadata"]["dcqcn"].get("cnp_received", 0) == py["metadata"]["dcqcn"].get("cnp_received", 0)
+            lcp = {x["link_id"]: (x["tx_bytes"], x["ecn_marks"], x["credit_stalls"]) for x in cp["link_metrics"]}
+            lpy = {x["link_id"]: (x["tx_bytes"], x["ecn_marks"], x["credit_stalls"]) for x in py["link_metrics"]}
+            assert lcp == lpy, f"C++/Python link telemetry mismatch on {fid}/{dc}"
+        # coherence + atomic flows also execute through the C++ trace engine
+        cp_coh = simulate_memio(t8, mem_stream=mem, fidelity="packet", backend="cpp", cpp_bin=cpp_bin, dcqcn=False)
+        py_coh = simulate_memio(t8, mem_stream=mem, fidelity="packet", backend="python", dcqcn=False)
+        assert cp_coh["metadata"]["engine"] == "cpp"
+        assert cp_coh["metadata"]["coherence"] == py_coh["metadata"]["coherence"]
+        assert abs(cp_coh["metadata"]["io_makespan_us"] - py_coh["metadata"]["io_makespan_us"]) < 1e-4
+        # auto mode uses the C++ engine for packet fidelity
+        auto = simulate_memio(t8, fabric_stream=quiet, fidelity="packet", backend="auto", dcqcn=True)
+        assert auto["metadata"]["engine"] == "cpp"
+    print("PASS [io_followup]: calibration_io provenance/override, directory/snoop coherence + remote atomics, "
+          "ring/tree/RHD/SHARP phases + multi-rail striping, DCQCN rate control"
+          + (", C++ IO engine parity" if cpp_bin else ", C++ engine skipped on this platform"))
+
 
 if __name__ == "__main__":
     test_fast_mode_all_operators()
@@ -573,4 +754,5 @@ if __name__ == "__main__":
     test_dynamic_resource_planner_and_parallel_bit_exactness()
     test_review_contracts_calibration_and_resource_planner_fixes()
     test_p0_p3_die_system_io_and_network()
+    test_io_followup_coherence_dcqcn_collectives_calibration_and_cpp()
     print("ALL kernel_isa standalone tests PASSED")

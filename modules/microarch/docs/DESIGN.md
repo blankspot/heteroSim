@@ -83,3 +83,9 @@ modules/microarch/
 - `python/memio.py`（**L1-memio**）：消费 `contracts.SystemTopology`、`MemRequestStream`、`FabricMessageStream`，实现 per-XCD L2 slice / per-IOD HBM 通道、XCD↔IOD SDF、PCIe、xGMI3、RDMA leaf/spine 路由；支持 flow 级 FIFO 与 packet 级 store-and-forward（MTU 分包、credit 流控、ECN/PFC 指标），输出 `IoPerfReport`。
 
 详细契约与参数见 `docs/IO_NETWORK_DESIGN.md`。
+
+## 7. C++ IO Trace 引擎与标定（第二轮）
+
+- `src/hsim_io_engine.h`：C++ 加速的 die-aware flow/packet IO 引擎，输入由 `SystemTopology + MemRequestStream/FabricMessageStream` 经 Python 桥解析路由后的 JSON trace（`flows[].edges[]`、MTU/credit/带宽/延迟、`extra_us`），输出 `makespan_us / flow_latencies / flow_ends / links / dcqcn`。事件语义与 `modules/microarch/python/memio.py` 对齐（含 CREDIT 窗口、ECN/PFC、DCQCN 的 FLOW_SEND/CNP/ACK 事件）。入口：`heterosim_cpu --io-stream <trace.json> --io-fidelity flow|packet --io-out <out.json>`。
+- `config/calibration_io.json`：独立 IO/网络标定文件，覆盖 SDF lane/带宽、xGMI、PCIe/NIC 有效效率、NIC/switch 延迟、一致性协议延迟与 DCQCN 参数，并为每项记录 `provenance`；由 `contracts/topology.py` 加载并写入 `SystemTopology.metadata.io_calibration`（SHA-256 可审计）。
+- 边界：C++ 周期级 kernel 引擎（`hsim_model.h` / `hsim_backend.h`）仍按指令/grid 运行；IO trace 引擎用于系统级大规模 packet trace，二者尚未在同一周期时间轴联合调度。

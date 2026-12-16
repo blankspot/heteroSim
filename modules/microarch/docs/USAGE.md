@@ -99,3 +99,34 @@ mem = simulate_memio(topo, mem_stream=MemRequestStream(requests=[
 
 - `fidelity="flow"` 为默认快速流级模型；`fidelity="packet"` 启用 MTU 分包、credit 流控与 ECN/PFC 指标（包数超限自动回退 flow 并在 metadata 标注）。
 - 集合通信/网络评测统一使用 `python3 -m modules.kernel_isa.io_cli`（见 Layer 2 使用文档）。
+
+## 5. C++ IO Trace 引擎、标定与一致性/DCQCN（第二轮）
+
+```bash
+# 由 Python 契约桥自动选择 C++ 引擎（需先 make heterosim_cpu 或设置 HSIM_IO_BIN）
+python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 --nics-per-gpu 4 \
+  --collective alltoall --bytes 4M --topk 8 --fidelity packet --backend cpp --dcqcn
+
+# 直接运行 C++ IO trace 引擎（trace 由 memio 的 export 逻辑生成）
+./modules/microarch/heterosim_cpu --io-stream trace.json --io-fidelity packet --io-out io_out.json
+```
+
+```python
+from contracts import build_system_topology, MemRequestStream, MemRequest
+from modules.microarch.python import simulate_memio
+
+topo = build_system_topology("mi300x", gpus=8)  # 自动加载 calibration_io.json；no_io_cal=True 可关闭
+mem = MemRequestStream(requests=[
+    MemRequest(req_id="r0", bytes=256, target="hbm", kind="read", source_gpu=0,
+               source_die="gpu0-xcd0", coherence="directory", metadata={"address": 0x10000}),
+    MemRequest(req_id="w1", bytes=256, target="remote_gpu", target_gpu=0, kind="write",
+               source_gpu=1, source_die="gpu1-xcd0", coherence="directory", metadata={"address": 0x10000}),
+], metadata={"coherence_protocol": "directory"})
+r = simulate_memio(topo, mem_stream=mem, fidelity="packet", backend="auto")
+print(r["metadata"]["coherence"], r["metadata"]["engine"])
+```
+
+- 一致性协议默认 `none`（保持旧结果）；可用 `MemRequest.coherence`、流级 `metadata["coherence_protocol"]` 或 `simulate_memio(..., coherence="directory"|"snoop")` 开启。
+- `MemRequest(kind="atomic", atomic_op="add")` 会按本地/远端原子 RMW 计费，并输出 `remote_atomics/local_atomics/atomic_penalty_us`。
+- `dcqcn=True/False` 控制 packet 档 DCQCN，默认取 `calibration_io.json` 的 `defaults.dcqcn.enabled`。
+- `calibration_io.json` 支持按架构覆盖 `sdf_lanes/sdf_wire_eff/sdf_bandwidth_gbps/pcie_wire_eff/nic_wire_eff/nic_hop_lat_us/switch_lat_us/...`；未知键或非正数会报错。

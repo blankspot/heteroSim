@@ -44,11 +44,19 @@ def main(argv=None) -> int:
     ap.add_argument("--collective", default="allreduce",
                     choices=["allreduce", "alltoall", "allgather", "reducescatter", "sendrecv", "broadcast", "barrier", "pd_kv_transfer"])
     ap.add_argument("--bytes", dest="msg_bytes", default="16M", help="Per-GPU payload size (K/M/G suffix supported)")
-    ap.add_argument("--algo", default="auto", help="auto|oneshot|twoshot|ring|hierarchical|direct|pairwise")
+    ap.add_argument("--algo", default="auto",
+                    help="auto|oneshot|twoshot|ring|tree|rhd|hierarchical|sharp|direct|pairwise")
     ap.add_argument("--protocol", default="auto", choices=["auto", "xgmi", "rdma", "hybrid"])
     ap.add_argument("--topk", type=int, default=8)
     ap.add_argument("--chunk-bytes", type=int, default=0)
     ap.add_argument("--fidelity", default="flow", choices=["flow", "packet"])
+    ap.add_argument("--backend", default="python", choices=["python", "cpp", "auto"],
+                    help="IO timing engine: python, C++ trace engine, or auto (cpp for packet when built)")
+    ap.add_argument("--cpp-bin", default="", help="Path to heterosim_cpu for --backend cpp/auto")
+    ap.add_argument("--dcqcn", dest="dcqcn", action="store_true", default=None, help="Force DCQCN on (packet)")
+    ap.add_argument("--no-dcqcn", dest="dcqcn", action="store_false", help="Force DCQCN off (packet)")
+    ap.add_argument("--io-cal-file", default="", help="Override calibration_io.json path")
+    ap.add_argument("--no-io-cal", action="store_true", help="Disable calibration_io.json overrides")
     ap.add_argument("--compute-us", type=float, default=0.0, help="Overlap window compute time in us")
     ap.add_argument("--no-overlap", action="store_true")
     ap.add_argument("--ecn-delay-us", type=float, default=5.0)
@@ -63,6 +71,7 @@ def main(argv=None) -> int:
     topo = build_system_topology(
         arch=args.arch, gpus=args.gpus, nodes=nodes, gpus_per_node=gpn,
         nics_per_gpu=(args.nics_per_gpu or None),
+        io_cal_path=(args.io_cal_file or None), no_io_cal=bool(args.no_io_cal),
     )
     eng = L2IoEngine(topology=topo, fidelity=args.fidelity)
     res = eng.evaluate(
@@ -70,6 +79,7 @@ def main(argv=None) -> int:
         compute_us=args.compute_us, overlap=not args.no_overlap,
         algo=args.algo, protocol=args.protocol, topk=args.topk,
         chunk_bytes=args.chunk_bytes, ecn_delay_us=args.ecn_delay_us, pfc_delay_us=args.pfc_delay_us,
+        dcqcn=args.dcqcn, backend=args.backend, cpp_bin=(args.cpp_bin or None),
     )
     md = format_io_report_markdown(res, title=f"L2-io / L1-memio — {args.collective} on {topo.name}")
     if args.out_dir:

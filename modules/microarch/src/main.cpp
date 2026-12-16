@@ -12,6 +12,7 @@
 #endif
 #include "hsim_arch.h"
 #include "hsim_core.h"
+#include "hsim_io_engine.h"
 #include "hsim_trace.h"
 
 using namespace hsim;
@@ -1051,6 +1052,8 @@ int main(int argc, char** argv) {
   Config c;
   int kv = 16, remote = 4, threads = 0, mfma = -1, ctas = 0;
   std::string backend = "both", bench, workload = "attn", trace_path, addr_trace_path, cal_file;
+  std::string io_stream_path, io_out_path, io_fidelity = "flow";
+  long long io_max_packets = -1;
   bool est_4060 = false, no_cal = false;
   SchedPolicy pol = SchedPolicy::GTO;
   MoeParams mp;
@@ -1074,6 +1077,10 @@ int main(int argc, char** argv) {
       "  --trace <file.htr>        Load static/ISA trace file (comma-separated for multi-kernel)\n"
       "  --addr-trace <file.csv>   Load dynamic rocprofv3 address trace\n"
       "  --bench <name>            chase|stream|tlb|lds|io|xgmi\n"
+      "  --io-stream <json>        Run C++ flow/packet IO trace engine (contracts-derived trace)\n"
+      "  --io-fidelity <flow|packet>  IO trace fidelity (default: flow)\n"
+      "  --io-out <json>           Output path for IO trace result JSON\n"
+      "  --io-max-packets <N>      Packet budget override (default: trace params)\n"
       "  --cal-file <file.json>    Load empirical calibration JSON\n"
       "  --no-cal                  Disable empirical calibration (pure arch specs)\n"
       "  --estimate-4060           Print VRAM & Host RAM resource budget\n"
@@ -1232,12 +1239,23 @@ int main(int argc, char** argv) {
     else if (k == "--oc-units") c.oc_units = v;
     else if (k == "--ibuf") c.ibuf_entries = v;
     else if (k == "--branch-flush") c.branch_flush_lat = v;
+    else if (k == "--io-stream") io_stream_path = vs;
+    else if (k == "--io-out") io_out_path = vs;
+    else if (k == "--io-fidelity") io_fidelity = vs;
+    else if (k == "--io-max-packets") io_max_packets = std::atoll(vs.c_str());
     else if (k == "--bench") bench = vs;
     else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); return 1; }
   }
 #ifdef _OPENMP
   if (threads > 0) omp_set_num_threads(threads);
 #endif
+  if (!io_stream_path.empty()) {
+    if (io_fidelity != "flow" && io_fidelity != "packet") {
+      std::fprintf(stderr, "unknown --io-fidelity '%s' (expected flow|packet)\n", io_fidelity.c_str());
+      return 1;
+    }
+    return hsim_io::run_io_trace_file(io_stream_path, io_fidelity, io_out_path, io_max_packets);
+  }
   if (!c.validate()) return 1;
   if (c.nps_mode > c.n_iod() && c.n_iod() > 1) {
     std::fprintf(stderr, "warning: --nps %d exceeds arch IOD count (%d); applying per-IOD NPS%d locality\n",

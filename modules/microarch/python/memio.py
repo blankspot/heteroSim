@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import zlib
 from collections import defaultdict, deque
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -24,6 +25,7 @@ from contracts import (
     MemRequestStream,
     SystemTopology,
 )
+from contracts.schemas import SCHEMA_VERSION
 
 _ALL_KINDS = ("noc", "die", "xgmi", "pcie", "rdma")
 _XGMI_KINDS = ("die", "noc", "xgmi")
@@ -127,6 +129,7 @@ class _RouteCache:
         msg_id: str = "",
         src_die: str = "",
         dst_die: str = "",
+        rail_hint: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         if src_die and dst_die:
             allowed = _ALL_KINDS if protocol in ("auto", "hybrid") else (
@@ -149,9 +152,9 @@ class _RouteCache:
         nics_src = self.nics_by_gpu.get(int(src_gpu), [])
         nics_dst = self.nics_by_gpu.get(int(dst_gpu), [])
         if nics_src and nics_dst:
-            rail = self._rail_for(msg_id, nics_src)
-            if rail not in nics_dst and len(nics_dst) == 1:
-                rail = nics_dst[0]
+            rail = int(rail_hint) if (rail_hint is not None and int(rail_hint) in nics_src) else self._rail_for(msg_id, nics_src)
+            if rail not in nics_dst:
+                rail = nics_dst[0] if len(nics_dst) == 1 else self._rail_for(msg_id, nics_src)
             try:
                 src_nic = self.topology.gpu_nic_die(int(src_gpu), rail)
                 dst_nic = self.topology.gpu_nic_die(int(dst_gpu), rail)
@@ -217,18 +220,26 @@ def _build_flows(
                 continue
             if int(m.src_gpu) == int(m.dst_gpu) and not m.src_die and not m.dst_die:
                 continue
+            rail_hint = m.metadata.get("rail")
             edges = rc.route(
                 int(m.src_gpu), int(m.dst_gpu), protocol=m.protocol or "auto",
                 msg_id=m.msg_id, src_die=m.src_die, dst_die=m.dst_die,
+                rail_hint=int(rail_hint) if rail_hint is not None else None,
             )
             if not edges:
                 continue
+            extra_us = 0.0
+            if m.metadata.get("in_network_reduce"):
+                arch = (topology.metadata or {}).get("arch_spec", {}) or {}
+                extra_us += float(arch.get("switch_lat_us", 0.7) or 0.7)
             flows.append({
                 "flow_id": f"msg:{m.msg_id}", "kind": "fabric", "msg_kind": m.kind,
                 "size_bytes": int(m.size_bytes), "ready_us": float(m.ready_us),
                 "edges": edges, "src_gpu": int(m.src_gpu), "dst_gpu": int(m.dst_gpu),
                 "protocol": m.protocol, "phase": int(m.phase), "comm_id": m.comm_id,
-                "metadata": dict(m.metadata),
+                "metadata": dict(m.metadata), "extra_us": extra_us,
+                "in_network_reduce": bool(m.metadata.get("in_network_reduce")),
+                "rail": int(m.metadata.get("rail")) if m.metadata.get("rail") is not None else None,
             })
 
     if mem_stream is not None:
@@ -296,10 +307,219 @@ def _build_flows(
                 "dst_gpu": int(r.target_gpu) if r.target_gpu >= 0 else src_gpu,
                 "protocol": r.target, "phase": 0, "comm_id": r.op_id,
                 "op_id": r.op_id, "virt_die_id": virt_die_id,
-                "metadata": dict(r.metadata),
+                "metadata": dict(r.metadata), "extra_us": 0.0,
             })
     flows.sort(key=lambda f: (f["ready_us"], f["flow_id"]))
     return flows
+
+
+# ---------------------------------------------------------------------------
+# Coherence & remote-atomic semantics (directory / snoop)
+# ---------------------------------------------------------------------------
+_COH_DEFAULTS = {
+    "line_bytes": 128,
+    "dir_lookup_lat_us": 0.030,
+    "snoop_lat_us": 0.45,
+    "inval_lat_us": 0.100,
+    "dirty_recall_lat_us": 0.550,
+    "atomic_local_lat_us": 0.120,
+    "atomic_remote_lat_us": 0.650,
+    "max_tracked_lines": 4096,
+}
+
+
+def _coherence_params(topology: SystemTopology) -> Dict[str, Any]:
+    raw = ((topology.metadata or {}).get("io_calibration", {}) or {}).get("coherence", {}) or {}
+    out = dict(_COH_DEFAULTS)
+    for k, v in raw.items():
+        if k in out and isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[k] = v
+    return out
+
+
+def _apply_coherence(
+    topology: SystemTopology,
+    mem_stream: Optional[MemRequestStream],
+    flows: List[Dict[str, Any]],
+    override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Model directory/snoop coherence and remote atomic transactions for MemRequestStream.
+
+    Directory state is keyed by (home_gpu, cache line).  Read/write/atomic requests
+    generate directory lookups, snoop probes, invalidations, dirty owner recalls and
+    atomic RMW serialization; the resulting per-request penalty is added as flow
+    `extra_us` and surfaced in report metadata under `coherence`.
+    """
+    cal = _coherence_params(topology)
+    line_bytes = int(cal["line_bytes"])
+    if override is not None and override not in ("auto", "none", "directory", "snoop"):
+        raise ValueError(f"coherence protocol must be auto|none|directory|snoop, got {override!r}")
+    stream_proto = str((mem_stream.metadata or {}).get("coherence_protocol", "auto") if mem_stream else "auto")
+    if stream_proto == "auto":
+        # Opt-in: default remains "none" unless calibration explicitly sets a default_protocol.
+        _coh_cfg = ((topology.metadata or {}).get("io_calibration", {}) or {}).get("coherence", {}) or {}
+        stream_proto = str(_coh_cfg.get("default_protocol", "none"))
+    summary: Dict[str, Any] = {
+        "enabled": False, "protocols": [], "line_bytes": line_bytes,
+        "directory_lookups": 0, "snoops": 0, "snoop_broadcasts": 0,
+        "invalidations": 0, "dirty_recalls": 0, "cache_line_accesses": 0,
+        "remote_atomics": 0, "local_atomics": 0, "atomic_ops": 0,
+        "coherence_penalty_us": 0.0, "atomic_penalty_us": 0.0,
+        "tracked_lines": 0, "total_lines": 0,
+    }
+    if mem_stream is None or not mem_stream.requests:
+        return summary
+    flow_by_id = {f["flow_id"]: f for f in flows}
+    state: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    max_lines = max(1, int(cal.get("max_tracked_lines", 4096)))
+    n_gpus = max(1, int(topology.gpus))
+    protocols_seen = set()
+
+    def _line_penalty(proto: str, entry: Dict[str, Any], requester: str, is_write: bool) -> Tuple[float, Dict[str, int]]:
+        ev = {"dir_lookup": 0, "snoops": 0, "snoop_bcast": 0, "inval": 0, "dirty": 0}
+        pen = 0.0
+        if proto == "directory":
+            ev["dir_lookup"] = 1
+            pen += float(cal["dir_lookup_lat_us"])
+            if is_write:
+                victims = set(entry["sharers"]) - {requester}
+                if entry["owner"] and entry["owner"] != requester:
+                    victims.add(entry["owner"])
+                if victims:
+                    ev["inval"] = len(victims)
+                    pen += len(victims) * float(cal["inval_lat_us"])
+                if entry["dirty"] and entry["owner"] and entry["owner"] != requester:
+                    ev["dirty"] = 1
+                    pen += float(cal["dirty_recall_lat_us"]) + float(cal["snoop_lat_us"])
+                entry["sharers"] = {requester}
+                entry["owner"] = requester
+                entry["dirty"] = True
+            else:
+                if entry["dirty"] and entry["owner"] and entry["owner"] != requester:
+                    ev["dirty"] = 1
+                    pen += float(cal["dirty_recall_lat_us"]) + float(cal["snoop_lat_us"])
+                    entry["dirty"] = False
+                if entry["sharers"] and requester not in entry["sharers"]:
+                    if entry["owner"] and entry["owner"] != requester:
+                        ev["snoops"] = 1
+                        pen += float(cal["snoop_lat_us"])
+                entry["sharers"].add(requester)
+                if entry["owner"] is None:
+                    entry["owner"] = requester
+        elif proto == "snoop":
+            if is_write:
+                b = max(0, n_gpus - 1)
+                ev["snoop_bcast"] = b
+                ev["snoops"] = b
+                pen += b * float(cal["snoop_lat_us"])
+                victims = set(entry["sharers"]) - {requester}
+                if entry["owner"] and entry["owner"] != requester:
+                    victims.add(entry["owner"])
+                if victims:
+                    ev["inval"] = len(victims)
+                    pen += len(victims) * float(cal["inval_lat_us"])
+                if entry["dirty"] and entry["owner"] and entry["owner"] != requester:
+                    ev["dirty"] = 1
+                    pen += float(cal["dirty_recall_lat_us"])
+                entry["sharers"] = {requester}
+                entry["owner"] = requester
+                entry["dirty"] = True
+            else:
+                peers = set(entry["sharers"]) - {requester}
+                if entry["owner"] and entry["owner"] != requester:
+                    peers.add(entry["owner"])
+                if peers or (entry["dirty"] and entry["owner"] and entry["owner"] != requester):
+                    ev["snoops"] = max(1, len(peers))
+                    pen += ev["snoops"] * float(cal["snoop_lat_us"])
+                if entry["dirty"] and entry["owner"] and entry["owner"] != requester:
+                    ev["dirty"] = 1
+                    pen += float(cal["dirty_recall_lat_us"])
+                    entry["dirty"] = False
+                entry["sharers"].add(requester)
+                if entry["owner"] is None:
+                    entry["owner"] = requester
+        return pen, ev
+
+    for idx, r in enumerate(mem_stream.requests):
+        flow = flow_by_id.get(f"mem:{r.req_id}")
+        proto = override if override is not None else (r.coherence if r.coherence != "auto" else stream_proto)
+        if proto == "auto":
+            proto = "none"
+        if proto not in ("none", "directory", "snoop"):
+            raise ValueError(f"MemRequest {r.req_id}: unresolved coherence protocol {proto!r}")
+        if flow is None:
+            continue
+        lb = int(r.line_bytes or line_bytes)
+        total_bytes = int(r.bytes) * int(r.count)
+        total_lines = max(1, int(math.ceil(total_bytes / float(lb))))
+        tracked = min(total_lines, max_lines)
+        scale = float(total_lines) / float(tracked)
+        summary["total_lines"] += total_lines
+        summary["tracked_lines"] += tracked
+        summary["cache_line_accesses"] += total_lines
+        is_write = r.kind in ("write", "atomic")
+        src_gpu = int(r.source_gpu)
+        if r.target in ("remote_gpu", "remote_node"):
+            home_gpu = int(r.target_gpu)
+        else:
+            home_gpu = int(r.metadata.get("home_gpu", src_gpu))
+        requester = r.source_die or f"gpu{src_gpu}-xcd0"
+        addr = int(r.metadata.get("address", -1))
+        if addr >= 0:
+            base_line = addr // lb
+        else:
+            base_line = (zlib.crc32(f"{r.req_id}:{src_gpu}".encode("utf-8")) & 0xFFFFFF) * 64
+
+        pen = 0.0
+        ev_tot = {"dir_lookup": 0, "snoops": 0, "snoop_bcast": 0, "inval": 0, "dirty": 0}
+        if proto != "none":
+            protocols_seen.add(proto)
+            summary["enabled"] = True
+            for i in range(tracked):
+                key = (home_gpu, int((base_line + i) & 0x7FFFFFFFFFFFFFFF))
+                entry = state.get(key)
+                if entry is None:
+                    entry = {"sharers": set(), "owner": None, "dirty": False}
+                    state[key] = entry
+                p, ev = _line_penalty(proto, entry, requester, is_write)
+                pen += p
+                for k in ev_tot:
+                    ev_tot[k] += ev[k]
+        coh_pen = pen * scale
+        summary["directory_lookups"] += int(round(ev_tot["dir_lookup"] * scale))
+        summary["snoops"] += int(round(ev_tot["snoops"] * scale))
+        summary["snoop_broadcasts"] += int(round(ev_tot["snoop_bcast"] * scale))
+        summary["invalidations"] += int(round(ev_tot["inval"] * scale))
+        summary["dirty_recalls"] += int(round(ev_tot["dirty"] * scale))
+
+        atomic_pen = 0.0
+        if r.kind == "atomic":
+            n_ops = max(1, int(r.metadata.get("atomic_ops", r.count)))
+            summary["atomic_ops"] += n_ops
+            if src_gpu != home_gpu:
+                summary["remote_atomics"] += n_ops
+                atomic_pen = n_ops * (float(cal["atomic_local_lat_us"]) + float(cal["atomic_remote_lat_us"]))
+            else:
+                summary["local_atomics"] += n_ops
+                atomic_pen = n_ops * float(cal["atomic_local_lat_us"])
+            summary["atomic_penalty_us"] += atomic_pen
+
+        extra = coh_pen + atomic_pen
+        if extra > 0.0:
+            flow["extra_us"] = float(flow.get("extra_us", 0.0)) + extra
+            flow["coherence_us"] = round(coh_pen, 6)
+            flow["atomic_us"] = round(atomic_pen, 6)
+            flow["coherence_protocol"] = proto
+            summary["coherence_penalty_us"] += coh_pen
+        if proto in ("directory", "snoop"):
+            flow["coherence_protocol"] = proto
+        if r.kind == "atomic":
+            flow["atomic_op"] = r.atomic_op
+
+    summary["protocols"] = sorted(protocols_seen) or (["atomic_only"] if summary["atomic_ops"] else ["none"])
+    for k in ("coherence_penalty_us", "atomic_penalty_us"):
+        summary[k] = round(float(summary[k]), 6)
+    return summary
 
 
 class _LinkState:
@@ -307,7 +527,7 @@ class _LinkState:
         "edge", "free_at", "busy_us", "tx_bytes", "num_flows", "num_packets",
         "queue_delay_sum", "max_queue_delay_us", "credit_stalls", "credit_stall_us",
         "ecn_marks", "pfc_pause_us", "max_queue_bytes", "packets", "inflight_bytes",
-        "serving", "queue", "queue_bytes", "credit_block_start",
+        "serving", "queue", "queue_bytes", "credit_block_start", "cnp_sent",
     )
 
     def __init__(self, edge: Dict[str, Any]):
@@ -330,6 +550,7 @@ class _LinkState:
         self.queue = deque()
         self.queue_bytes = 0
         self.credit_block_start: Optional[float] = None
+        self.cnp_sent = 0
 
 
 def _effective_bw(edge: Dict[str, Any]) -> Tuple[float, bool]:
@@ -356,7 +577,7 @@ def _simulate_flow_mode(
     flow_ends: List[Dict[str, Any]] = []
     makespan = 0.0
     for f in flows:
-        cursor = float(f["ready_us"])
+        cursor = float(f["ready_us"]) + float(f.get("extra_us", 0.0))
         size = float(f["size_bytes"])
         for e in f["edges"]:
             lid = e["link_id"]
@@ -396,6 +617,8 @@ def _simulate_flow_mode(
             "kind": f.get("kind"), "phase": int(f.get("phase", 0)),
             "src_gpu": f.get("src_gpu"), "dst_gpu": f.get("dst_gpu"),
             "size_bytes": int(f["size_bytes"]), "protocol": f.get("protocol"),
+            "coherence_us": round(float(f.get("coherence_us", 0.0)), 6),
+            "extra_us": round(float(f.get("extra_us", 0.0)), 6),
         })
         if end > makespan:
             makespan = end
@@ -406,7 +629,30 @@ def _simulate_flow_mode(
         "flow_ends": flow_ends,
         "num_packets": sum(st.num_packets for st in link_states.values()),
         "packet_mode_fallback": False,
+        "dcqcn": {"enabled": False, "rate_reductions": 0},
     }
+
+
+_DCQCN_DEFAULTS = {
+    "enabled": 1,
+    "alpha": 0.5,
+    "min_rate_frac": 0.15,
+    "cwnd_init_bytes": 262144,
+    "min_cwnd_bytes": 16384,
+    "ai_rate_frac": 0.02,
+    "cnp_interval_us": 1.0,
+}
+
+
+def _dcqcn_params(topology: Optional[SystemTopology], enabled: Optional[bool]) -> Tuple[bool, Dict[str, Any]]:
+    cal = dict(_DCQCN_DEFAULTS)
+    if topology is not None:
+        raw = ((topology.metadata or {}).get("io_calibration", {}) or {}).get("dcqcn", {}) or {}
+        for k, v in raw.items():
+            if k in cal and isinstance(v, (int, float)) and not isinstance(v, bool):
+                cal[k] = v
+    use = bool(cal.get("enabled", 1)) if enabled is None else bool(enabled)
+    return use, cal
 
 
 def _simulate_packet_mode(
@@ -414,7 +660,11 @@ def _simulate_packet_mode(
     ecn_delay_us: float,
     pfc_delay_us: float,
     max_packets: int = 200000,
+    dcqcn: Optional[bool] = None,
+    topology: Optional[SystemTopology] = None,
+    mem_stream: Optional[MemRequestStream] = None,
 ) -> Dict[str, Any]:
+    use_dcqcn, dcqcn_cfg = _dcqcn_params(topology, dcqcn)
     # Compute packet count first; fall back to flow mode if too large.
     plan: List[Tuple[Dict[str, Any], int, int]] = []
     total_pkts = 0
@@ -431,6 +681,7 @@ def _simulate_packet_mode(
         res = _simulate_flow_mode(flows, ecn_delay_us, pfc_delay_us)
         res["packet_mode_fallback"] = True
         res["metadata_extra"] = {"requested_packets": total_pkts, "max_packets": max_packets}
+        res["dcqcn"] = {"enabled": False, "fallback_to_flow": True, "rate_reductions": 0}
         return res
 
     link_states: Dict[str, _LinkState] = {}
@@ -440,29 +691,38 @@ def _simulate_packet_mode(
     flow_ends: List[Dict[str, Any]] = []
     flow_pkt_ends: Dict[str, List[float]] = defaultdict(list)
     flow_meta: Dict[str, Dict[str, Any]] = {}
+    states: Dict[str, Dict[str, Any]] = {}
+
+    def _push(t: float, etype: str, a: int, b: Any):
+        nonlocal seq
+        seq += 1
+        heapq.heappush(heap, (t, seq, etype, a, b))
 
     for f, mtu, n in plan:
-        flow_meta[f["flow_id"]] = f
+        fid = f["flow_id"]
+        flow_meta[fid] = f
         if n == 0:
-            flow_latencies.append(0.0)
-            flow_ends.append({
-                "flow_id": f["flow_id"], "end_us": float(f["ready_us"]), "latency_us": 0.0,
-                "kind": f.get("kind"), "phase": int(f.get("phase", 0)),
-                "src_gpu": f.get("src_gpu"), "dst_gpu": f.get("dst_gpu"),
-                "size_bytes": int(f["size_bytes"]), "protocol": f.get("protocol"),
-            })
             continue
-        remaining = int(f["size_bytes"])
-        for p in range(n):
-            psz = min(mtu, remaining)
-            remaining -= psz
-            pkt = {
-                "flow_id": f["flow_id"], "pkt_idx": p, "size": psz,
-                "ready_us": float(f["ready_us"]), "route": f["edges"],
-                "hop_arrival": {},
-            }
-            seq += 1
-            heapq.heappush(heap, (float(f["ready_us"]), seq, "ARRIVE", 0, pkt))
+        flow_ready = float(f["ready_us"]) + float(f.get("extra_us", 0.0))
+        path_bw = min(_effective_bw(e)[0] for e in f["edges"])
+        path_bw = max(1e-6, float(path_bw))
+        cwnd0 = max(mtu, int(dcqcn_cfg["cwnd_init_bytes"]))
+        cwnd0 = max(mtu, min(cwnd0, max(mtu, int(f["size_bytes"]))))
+        min_cwnd = max(mtu, int(dcqcn_cfg["min_cwnd_bytes"]))
+        rtt_us = max(1e-3, 2.0 * sum(float(e.get("latency_us", 0.0)) for e in f["edges"]))
+        states[fid] = {
+            "f": f, "mtu": mtu, "n": n, "size": int(f["size_bytes"]),
+            "ready": flow_ready, "next_pkt": 0, "sent_bytes": 0,
+            "rate": path_bw, "max_rate": path_bw,
+            "min_rate": max(1e-6, path_bw * float(dcqcn_cfg["min_rate_frac"])),
+            "cwnd": float(cwnd0), "max_cwnd": float(max(mtu, int(f["size_bytes"]))),
+            "min_cwnd": float(min_cwnd),
+            "inflight": 0, "next_send": flow_ready, "waiting": False,
+            "rate_reductions": 0, "cnp_received": 0, "recoveries": 0,
+            "last_reduce_us": -1e18, "last_ai_us": -1e18, "rtt_us": rtt_us,
+            "final_rate": path_bw, "ecn_feedback": 0,
+        }
+        _push(flow_ready, "FLOW_SEND", 0, fid)
 
     def _link(edge: Dict[str, Any]) -> _LinkState:
         lid = edge["link_id"]
@@ -472,8 +732,47 @@ def _simulate_packet_mode(
             link_states[lid] = st
         return st
 
+    def _flow_send(fid: str, now: float):
+        st = states.get(fid)
+        if st is None or st["next_pkt"] >= st["n"]:
+            return
+        if now < st["next_send"] - 1e-12:
+            _push(st["next_send"], "FLOW_SEND", 0, fid)
+            return
+        remaining = st["size"] - st["sent_bytes"]
+        if remaining <= 0:
+            return
+        psz = min(st["mtu"], remaining)
+        if use_dcqcn and st["inflight"] > 0 and st["inflight"] + psz > st["cwnd"]:
+            st["waiting"] = True
+            return
+        st["waiting"] = False
+        pkt = {
+            "flow_id": fid, "pkt_idx": st["next_pkt"], "size": int(psz),
+            "ready_us": st["ready"], "route": st["f"]["edges"],
+            "hop_arrival": {}, "hop_idx": 0, "send_t": now,
+            "ecn": False, "cnp_sent": False,
+        }
+        st["next_pkt"] += 1
+        st["sent_bytes"] += int(psz)
+        if use_dcqcn:
+            st["inflight"] += int(psz)
+            spacing = psz / (max(1e-9, st["rate"]) * 1000.0)
+            st["next_send"] = now + max(0.0, spacing)
+        else:
+            st["next_send"] = now
+        _push(now, "ARRIVE", 0, pkt)
+        if st["next_pkt"] < st["n"]:
+            _push(st["next_send"], "FLOW_SEND", 0, fid)
+
+    def _wake(fid: str, now: float):
+        st = states.get(fid)
+        if st is None or not st["waiting"] or st["next_pkt"] >= st["n"]:
+            return
+        st["waiting"] = False
+        _push(max(now, st["next_send"]), "FLOW_SEND", 0, fid)
+
     def _try_start(st: _LinkState, now: float):
-        nonlocal seq
         while st.serving is None and st.queue:
             pkt = st.queue[0]
             psz = pkt["size"]
@@ -498,6 +797,12 @@ def _simulate_packet_mode(
                 st.max_queue_delay_us = delay
             if delay > ecn_delay_us:
                 st.ecn_marks += 1
+                if use_dcqcn and not pkt["cnp_sent"]:
+                    pkt["cnp_sent"] = True
+                    pkt["ecn"] = True
+                    st.cnp_sent += 1
+                    cnp_delay = max(1e-3, float(st.edge.get("latency_us", 1e-3) or 1e-3))
+                    _push(now + cnp_delay, "CNP", 0, pkt)
             if delay > pfc_delay_us:
                 st.pfc_pause_us += delay
             bw, _ = _effective_bw(st.edge)
@@ -507,25 +812,63 @@ def _simulate_packet_mode(
             st.busy_us += service
             st.tx_bytes += psz
             st.packets += 1
-            seq += 1
-            heapq.heappush(heap, (now + service, seq, "DEPART", hop, pkt))
+            _push(now + service, "DEPART", hop, pkt)
             return
 
     while heap:
-        t, _, etype, hop, pkt = heapq.heappop(heap)
+        t, _, etype, a, b = heapq.heappop(heap)
+        if etype == "FLOW_SEND":
+            _flow_send(b, t)
+            continue
+        if etype == "CNP":
+            pkt = b
+            st = states.get(pkt["flow_id"])
+            if st is None:
+                continue
+            st["cnp_received"] += 1
+            st["ecn_feedback"] += 1
+            if t - st["last_reduce_us"] >= float(dcqcn_cfg["cnp_interval_us"]):
+                alpha = float(dcqcn_cfg["alpha"])
+                factor = max(0.05, 1.0 - alpha * 0.5)
+                old_rate = st["rate"]
+                st["rate"] = max(st["min_rate"], st["rate"] * factor)
+                min_cwnd = st["min_cwnd"]
+                st["cwnd"] = max(min_cwnd, st["cwnd"] * factor)
+                st["last_reduce_us"] = t
+                st["rate_reductions"] += 1
+                st["final_rate"] = st["rate"]
+            continue
+        if etype == "ACK":
+            pkt = b
+            st = states.get(pkt["flow_id"])
+            if st is not None:
+                st["inflight"] = max(0, st["inflight"] - int(pkt["size"]))
+                if use_dcqcn and t - st["last_ai_us"] >= st["rtt_us"]:
+                    st["last_ai_us"] = t
+                    ai_step = st["max_rate"] * float(dcqcn_cfg["ai_rate_frac"]) * 0.25
+                    before = (st["cwnd"], st["rate"])
+                    st["cwnd"] = min(st["max_cwnd"], st["cwnd"] + st["mtu"])
+                    st["rate"] = min(st["max_rate"], st["rate"] + ai_step)
+                    st["final_rate"] = st["rate"]
+                    if (st["cwnd"], st["rate"]) != before:
+                        st["recoveries"] += 1
+                if st["waiting"]:
+                    _wake(pkt["flow_id"], t)
+            continue
         if etype == "CREDIT":
-            lid, psz = pkt
+            lid, psz = b
             lst = link_states.get(lid)
             if lst is not None:
                 lst.inflight_bytes = max(0, lst.inflight_bytes - int(psz))
                 _try_start(lst, t)
             continue
+        pkt = b
         route = pkt["route"]
-        edge = route[hop]
+        edge = route[a]
         st = _link(edge)
         if etype == "ARRIVE":
-            pkt["hop_idx"] = hop
-            pkt["hop_arrival"][hop] = t
+            pkt["hop_idx"] = a
+            pkt["hop_arrival"][a] = t
             st.queue.append(pkt)
             st.queue_bytes += pkt["size"]
             if st.queue_bytes > st.max_queue_bytes:
@@ -537,22 +880,22 @@ def _simulate_packet_mode(
             st.serving = None
             psz = pkt["size"]
             # Release credit after propagation latency (returns to sender link layer).
-            seq += 1
-            heapq.heappush(heap, (t + lat, seq, "CREDIT", hop, (edge["link_id"], psz)))
+            _push(t + lat, "CREDIT", 0, (edge["link_id"], psz))
             next_t = t + lat
-            if hop + 1 < len(route):
-                seq += 1
-                heapq.heappush(heap, (next_t, seq, "ARRIVE", hop + 1, pkt))
+            if a + 1 < len(route):
+                _push(next_t, "ARRIVE", a + 1, pkt)
             else:
                 flow_pkt_ends[pkt["flow_id"]].append(next_t)
+                if use_dcqcn:
+                    _push(next_t, "ACK", 0, pkt)
             _try_start(st, t)
-        # CREDIT events are handled above before route lookup.
 
+    # Fill any unused FLOW_SEND guards (none expected) and finalize per-flow metrics.
     makespan = 0.0
-    for f in flows:
+    for f, mtu, n in plan:
         fid = f["flow_id"]
         ends = flow_pkt_ends.get(fid, [])
-        end = max(ends) if ends else float(f["ready_us"])
+        end = max(ends) if ends else (float(f["ready_us"]) + (float(f.get("extra_us", 0.0)) if n == 0 else 0.0))
         lat = max(0.0, end - float(f["ready_us"])) if f["edges"] else 0.0
         flow_latencies.append(lat)
         flow_ends.append({
@@ -560,9 +903,30 @@ def _simulate_packet_mode(
             "kind": f.get("kind"), "phase": int(f.get("phase", 0)),
             "src_gpu": f.get("src_gpu"), "dst_gpu": f.get("dst_gpu"),
             "size_bytes": int(f["size_bytes"]), "protocol": f.get("protocol"),
+            "coherence_us": round(float(f.get("coherence_us", 0.0)), 6),
+            "extra_us": round(float(f.get("extra_us", 0.0)), 6),
         })
         if end > makespan:
             makespan = end
+
+    active_states = [st for st in states.values() if st["n"] > 0]
+    drops = [100.0 * (1.0 - st["final_rate"] / max(1e-12, st["max_rate"])) for st in active_states]
+    dcqcn_meta = {
+        "enabled": bool(use_dcqcn),
+        "alpha": float(dcqcn_cfg["alpha"]),
+        "min_rate_frac": float(dcqcn_cfg["min_rate_frac"]),
+        "cwnd_init_bytes": int(dcqcn_cfg["cwnd_init_bytes"]),
+        "cnp_interval_us": float(dcqcn_cfg["cnp_interval_us"]),
+        "rate_reductions": int(sum(st["rate_reductions"] for st in active_states)),
+        "cnp_received": int(sum(st["cnp_received"] for st in active_states)),
+        "rate_recoveries": int(sum(st["recoveries"] for st in active_states)),
+        "flows_congested": int(sum(1 for st in active_states if st["rate_reductions"] > 0)),
+        "total_cnp_sent": int(sum(lst.cnp_sent for lst in link_states.values())),
+        "avg_rate_drop_pct": round(sum(drops) / len(drops), 3) if drops else 0.0,
+        "max_rate_drop_pct": round(max(drops), 3) if drops else 0.0,
+        "min_final_rate_gbps": round(min((st["final_rate"] for st in active_states), default=0.0), 3),
+        "final_rate_gbps": {fid: round(st["final_rate"], 3) for fid, st in states.items()},
+    }
     return {
         "makespan_us": makespan,
         "link_states": link_states,
@@ -570,6 +934,145 @@ def _simulate_packet_mode(
         "flow_ends": flow_ends,
         "num_packets": total_pkts,
         "packet_mode_fallback": False,
+        "dcqcn": dcqcn_meta,
+    }
+
+
+class _CppLinkState:
+    """Adapter exposing C++ IO engine link telemetry with the Python _LinkState attributes."""
+    __slots__ = (
+        "edge", "busy_us", "tx_bytes", "num_flows", "packets", "queue_delay_sum",
+        "max_queue_delay_us", "credit_stalls", "credit_stall_us", "ecn_marks",
+        "cnp_sent", "pfc_pause_us", "max_queue_bytes",
+    )
+
+    def __init__(self, row: Dict[str, Any]):
+        self.edge = dict(row.get("edge", {}))
+        self.busy_us = float(row.get("busy_us", 0.0))
+        self.tx_bytes = int(row.get("tx_bytes", 0))
+        self.num_flows = int(row.get("num_flows", 0))
+        self.packets = int(row.get("packets", 0))
+        self.queue_delay_sum = float(row.get("queue_delay_sum", 0.0))
+        self.max_queue_delay_us = float(row.get("max_queue_delay_us", 0.0))
+        self.credit_stalls = int(row.get("credit_stalls", 0))
+        self.credit_stall_us = float(row.get("credit_stall_us", 0.0))
+        self.ecn_marks = int(row.get("ecn_marks", 0))
+        self.cnp_sent = int(row.get("cnp_sent", 0))
+        self.pfc_pause_us = float(row.get("pfc_pause_us", 0.0))
+        self.max_queue_bytes = int(row.get("max_queue_bytes", 0))
+
+
+def find_cpp_io_binary(explicit: Optional[str] = None) -> str:
+    """Locate the compiled heterosim_cpu binary for the C++ IO trace engine."""
+    import os
+    import shutil
+    candidates: List[str] = []
+    for env_key in ("HSIM_IO_BIN", "HSIM_BINARY"):
+        if os.environ.get(env_key):
+            candidates.append(os.environ[env_key])
+    if explicit:
+        candidates.append(explicit)
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    candidates.extend([
+        os.path.join(repo_root, "modules", "microarch", "heterosim_cpu"),
+        os.path.join(repo_root, "heterosim_cpu"),
+    ])
+    w = shutil.which("heterosim_cpu")
+    if w:
+        candidates.append(w)
+    for c in candidates:
+        if c and os.path.isfile(c):
+            # The checked-in/built simulator binary is a Linux ELF; Windows cannot exec it.
+            if os.name == "nt" and not c.lower().endswith(".exe"):
+                continue
+            return c
+    return ""
+
+
+def _export_io_flows(flows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for f in flows:
+        out.append({
+            "flow_id": f["flow_id"], "kind": f.get("kind"), "protocol": f.get("protocol"),
+            "size_bytes": int(f["size_bytes"]), "ready_us": float(f["ready_us"]),
+            "extra_us": float(f.get("extra_us", 0.0)),
+            "coherence_us": float(f.get("coherence_us", 0.0)),
+            "phase": int(f.get("phase", 0)), "src_gpu": int(f.get("src_gpu", 0)),
+            "dst_gpu": int(f.get("dst_gpu", 0)),
+            "edges": [
+                {
+                    "link_id": e["link_id"], "kind": e.get("kind"), "src": e.get("src"), "dst": e.get("dst"),
+                    "bandwidth_gbps": float(e.get("bandwidth_gbps", 0.0)),
+                    "latency_us": float(e.get("latency_us", 0.0)),
+                    "mtu_bytes": int(e.get("mtu_bytes", 4096)),
+                    "credit_bytes": int(e.get("credit_bytes", 0)),
+                    "wire_efficiency": float(e.get("wire_efficiency", 1.0)),
+                }
+                for e in f.get("edges", [])
+            ],
+        })
+    return out
+
+
+def _simulate_via_cpp(
+    flows: List[Dict[str, Any]], fidelity: str, ecn_delay_us: float, pfc_delay_us: float,
+    max_packets: int, use_dcqcn: bool, dcqcn_cfg: Dict[str, Any], cpp_bin: Optional[str] = None,
+) -> Dict[str, Any]:
+    import json
+    import os
+    import subprocess
+    import tempfile
+
+    binary = find_cpp_io_binary(cpp_bin)
+    if not binary:
+        raise FileNotFoundError("heterosim_cpu binary not found (build with `make cpu` or set HSIM_IO_BIN)")
+    envelope = {
+        "schema_version": SCHEMA_VERSION,
+        "params": {
+            "ecn_delay_us": float(ecn_delay_us), "pfc_delay_us": float(pfc_delay_us),
+            "max_packets": int(max_packets),
+            "dcqcn": {
+                "enabled": bool(use_dcqcn),
+                "alpha": float(dcqcn_cfg.get("alpha", 0.5)),
+                "min_rate_frac": float(dcqcn_cfg.get("min_rate_frac", 0.15)),
+                "ai_rate_frac": float(dcqcn_cfg.get("ai_rate_frac", 0.02)),
+                "cnp_interval_us": float(dcqcn_cfg.get("cnp_interval_us", 1.0)),
+                "cwnd_init_bytes": int(dcqcn_cfg.get("cwnd_init_bytes", 262144)),
+                "min_cwnd_bytes": int(dcqcn_cfg.get("min_cwnd_bytes", 16384)),
+            },
+        },
+        "flows": _export_io_flows(flows),
+    }
+    with tempfile.TemporaryDirectory(prefix="hsim_io_cpp_") as td:
+        in_path = os.path.join(td, "trace.json")
+        out_path = os.path.join(td, "out.json")
+        with open(in_path, "w", encoding="utf-8") as f:
+            json.dump(envelope, f)
+        proc = subprocess.run(
+            [binary, "--io-stream", in_path, "--io-fidelity", fidelity, "--io-out", out_path],
+            capture_output=True, text=True, timeout=600,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"heterosim_cpu --io-stream failed (rc={proc.returncode}): "
+                f"{(proc.stderr or proc.stdout or '').strip()[-400:]}"
+            )
+        with open(out_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    links = {}
+    for row in raw.get("links", []):
+        lid = row.get("edge", {}).get("link_id")
+        if lid is not None:
+            links[lid] = _CppLinkState(row)
+    return {
+        "makespan_us": float(raw.get("makespan_us", 0.0)),
+        "link_states": links,
+        "flow_latencies": [float(x) for x in raw.get("flow_latencies", [])],
+        "flow_ends": raw.get("flow_ends", []),
+        "num_packets": int(raw.get("num_packets", 0)),
+        "packet_mode_fallback": bool(raw.get("packet_mode_fallback", False)),
+        "dcqcn": raw.get("dcqcn", {"enabled": False}),
+        "metadata_extra": {},
     }
 
 
@@ -583,10 +1086,21 @@ def simulate_memio(
     ecn_delay_us: float = 5.0,
     pfc_delay_us: float = 50.0,
     max_packets: int = 200000,
+    coherence: Optional[str] = None,
+    dcqcn: Optional[bool] = None,
+    backend: str = "python",
+    cpp_bin: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Evaluate a memory+fabric workload stream on the die-aware L1-memio model."""
+    """Evaluate a memory+fabric workload stream on the die-aware L1-memio model.
+
+    - `coherence`: override `none|directory|snoop` for MemRequestStream (default: stream/request/calibration).
+    - `dcqcn`: enable/disable ECN-driven sender rate control in packet mode.
+    - `backend`: "python" (default), "cpp" (compiled `heterosim_cpu --io-stream` engine) or "auto".
+    """
     if fidelity not in ("flow", "packet"):
         raise ValueError(f"fidelity must be 'flow' or 'packet', got {fidelity!r}")
+    if backend not in ("python", "cpp", "auto"):
+        raise ValueError(f"backend must be 'python'|'cpp'|'auto', got {backend!r}")
     topology.validate()
     if mem_stream is not None:
         mem_stream.validate()
@@ -594,10 +1108,34 @@ def simulate_memio(
         fabric_stream.validate()
     rc = _RouteCache(topology)
     flows = _build_flows(topology, mem_stream, fabric_stream, rc)
-    if fidelity == "packet":
-        sim = _simulate_packet_mode(flows, ecn_delay_us=ecn_delay_us, pfc_delay_us=pfc_delay_us, max_packets=max_packets)
-    else:
-        sim = _simulate_flow_mode(flows, ecn_delay_us=ecn_delay_us, pfc_delay_us=pfc_delay_us)
+    coherence_summary = _apply_coherence(topology, mem_stream, flows, override=coherence)
+    use_dcqcn, dcqcn_cfg = _dcqcn_params(topology, dcqcn)
+    engine_used = "python"
+    cpp_fallback_reason = ""
+    sim = None
+    if backend in ("cpp", "auto"):
+        binary = find_cpp_io_binary(cpp_bin)
+        try_cpp = (backend == "cpp") or (backend == "auto" and fidelity == "packet" and bool(binary))
+        if try_cpp:
+            try:
+                sim = _simulate_via_cpp(
+                    flows, fidelity, ecn_delay_us, pfc_delay_us, max_packets,
+                    use_dcqcn, dcqcn_cfg, cpp_bin=cpp_bin,
+                )
+                engine_used = "cpp"
+            except Exception as exc:
+                if backend == "cpp":
+                    raise
+                cpp_fallback_reason = f"{type(exc).__name__}: {exc}"
+                sim = None
+    if sim is None:
+        if fidelity == "packet":
+            sim = _simulate_packet_mode(
+                flows, ecn_delay_us=ecn_delay_us, pfc_delay_us=pfc_delay_us,
+                max_packets=max_packets, dcqcn=use_dcqcn, topology=topology, mem_stream=mem_stream,
+            )
+        else:
+            sim = _simulate_flow_mode(flows, ecn_delay_us=ecn_delay_us, pfc_delay_us=pfc_delay_us)
 
     makespan = float(sim["makespan_us"])
     compute_us = max(0.0, float(compute_us or 0.0))
@@ -628,6 +1166,7 @@ def simulate_memio(
             "credit_stalls": int(st.credit_stalls),
             "credit_stall_us": round(st.credit_stall_us, 6),
             "ecn_marks": int(st.ecn_marks),
+            "cnp_sent": int(getattr(st, "cnp_sent", 0)),
             "pfc_pause_us": round(st.pfc_pause_us, 6),
             "max_queue_bytes": int(st.max_queue_bytes),
             "bandwidth_gbps": round(float(st.edge.get("bandwidth_gbps", 0.0)), 3),
@@ -711,12 +1250,17 @@ def simulate_memio(
             "num_flows": len(flows),
             "num_messages": len(fabric_stream.messages) if fabric_stream else 0,
             "num_mem_requests": len(mem_stream.requests) if mem_stream else 0,
+            "in_network_reduce_msgs": int(sum(1 for f in flows if f.get("in_network_reduce"))),
             "num_packets": int(sim["num_packets"]),
             "overlap": bool(overlap),
             "packet_mode_fallback": bool(sim.get("packet_mode_fallback")),
             "packet_mode_fallback_info": sim.get("metadata_extra", {}),
             "phase_completion_us": {str(k): round(v, 6) for k, v in sorted(phase_end.items())},
             "flow_summary": sim["flow_ends"],
+            "coherence": coherence_summary,
+            "dcqcn": sim.get("dcqcn", {"enabled": False}),
+            "engine": engine_used,
+            "cpp_fallback_reason": cpp_fallback_reason,
             "topology": topology.name,
         },
     )
