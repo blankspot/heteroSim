@@ -29,13 +29,16 @@ modules/kernel_isa/
 │   ├── trace_gen.py        # 汇编/参数化 .htr 轨迹生成器
 │   ├── cycle_oracle.py     # KernelSimCache（cycle 模式 OperatorOracle）
 │   ├── fast_oracle.py      # CalibratedAnalyticCache（fast 模式 OperatorOracle）
+│   ├── op_catalog.py       # 算子目录与后端解析器（ATOM / TileLang / ROCm 底层库兜底链）
 │   ├── operator_engine.py  # create_operator_oracle 工厂 + evaluate_operator_suite 评测器
+│   ├── layer_probe.py      # L2/L1 诊断探针（消费 L3 FrameworkBundle，输出逐算子 Roofline 与可选 L1 采样）
 │   ├── resource_planner.py # 主机 CPU/RAM 感知的并发 worker 与 OpenMP 线程规划器
 │   └── l2_io/              # L2-io 集合规划与网络评测子包（collectives.py, engine.py）
 ├── assets/
 │   ├── real_aiter_co/      # 50 份真实 gfx942 / gfx950 AITER .co 二进制
 │   ├── isa_kernels/        # 汇编 kernel 样本
 │   ├── kernel_manifest.json
+│   ├── operator_catalog.json # 算子角色、精度、后端候选与 traits 目录
 │   └── sample_rocprofv3/   # rocprofv3 CSV/JSON/DB/ATT 样本
 ├── cli.py                  # 独立算子 CLI 入口
 ├── io_cli.py               # 独立 L2-io 集合与网络评测 CLI 入口
@@ -61,7 +64,8 @@ modules/kernel_isa/
 - **协议接口：`contracts.OperatorOracle`**（属性 `oracle_mode`, `sim_calls`, `cache_hits`）
   - `run_real_co(arch, co_name, ctas, waves, loop_iters, scale_ctas_cap=304, sharing_mode="private", grid_dim=None, op_meta=None) -> {"us": float, ...}`
   - `run_mla_stage1_stage2_persistent(arch, co_name, mla_ctas, waves, kv_iters, reduce_bytes, cus=304, grid_dim=None, op_meta=None) -> float`
-  - `run_glue_stream(arch, total_bytes, valu_per_line=4, cus=304, tag="glue") -> float`
+  - `run_glue_stream(arch, total_bytes, valu_per_line=4, cus=304, tag="glue", backend="", op_meta=None) -> float`
+  - `run_operator(arch, op_type, params=None, backend="", cus=304, ...) -> {"us": float, ...}`
   - `run_xgmi_comm(multi_arch, msg_bytes, mode="allreduce", num_gpus=8, gpus_per_node=8, rdma_bw_gbps=None, rdma_lat_us=None, topk=8) -> float`
   - （注：`system_topology()` 与 `run_system_comm()` 为 `CalibratedAnalyticCache` 提供的 L2-io 桥接辅助方法，不属于标量 `OperatorOracle` 协议。）
 - **落盘契约：`KernelCostReport` / `OperatorCostRecord`**
@@ -119,4 +123,5 @@ Layer 2 在既有算子 Oracle 路径（`fast_oracle.py` / `cycle_oracle.py` / `
   - `fast_oracle.py::run_operator()` 使用后端 traits + Roofline/Wave/DVFS 物理模型评估新算子，并让现有 GEMM/FMoE/Attention 等按后端效率修正；
   - `cycle_oracle.py::run_operator()` 根据算子工作负载与后端 traits（Wave64、LDS staging、VALU/SFU/MFMA 指令配比）合成 `.htr` 并在 Layer 1 微架构上执行；
   - `contracts/oracle.py` 的 `OperatorOracle` 协议同步新增 `run_operator()`，`run_glue_stream()` 新增可选 `backend` / `op_meta` 参数（默认保持向后兼容）。
-- **CLI 与套件**：`evaluate_operator_suite(..., suite="extended")` / `evaluate_extended_operator_suite()` 可评测新增算子；CLI 支持 `--suite extended`、`--operator-backend`、`--profile-json`、`--catalog`、`--list-operators`、`--list-backends`。
+- **CLI 与套件**：`evaluate_operator_suite(..., suite="extended"|"full")` / `evaluate_extended_operator_suite()` 可评测新增算子（`extended` 为 9 个供给链算子，`full` 为默认 7 算子 + 9 扩展算子）；CLI 支持 `--suite default|extended|full`、`--operator-backend`（含 `hip`）、`--profile-json`、`--catalog`、`--list-operators`（可配合 `--gpu` 过滤）、`--list-backends`。
+- **自定义硬件覆写与诊断探针**：`fast_oracle.py` 与 `layer_probe.py` 支持通过环境变量 `HSIM_CUSTOM_HW_JSON` 注入自定义 GPU 微架构与互联参数（schema `heterosim_custom_hw_v1`，顶层键 `"gpu"` / `"io"`）。`layer_probe.py` 为跨层诊断工具，消费 L3 `FrameworkBundle` 并借助 L2/L4 Oracle（及 `--l2-mode cycle` 时的可选 L1 `heterosim_cpu` 采样）生成逐算子 Roofline 与微架构遥测摘要。

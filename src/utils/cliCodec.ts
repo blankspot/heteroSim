@@ -10,6 +10,7 @@ import type {
   WorkloadDist,
   WorkloadMode,
 } from '../types';
+import { buildIoConfigForGpu, getGpuPresetSpec } from './hwPresets';
 
 function shellQuote(val: string): string {
   if (!val) return '""';
@@ -298,10 +299,17 @@ export function parseOrchestratorCli(
         next.model = val;
         appliedFlags.push(flag);
         break;
-      case '--gpu':
-        next.gpu = val.toLowerCase();
+      case '--gpu': {
+        const g = val.toLowerCase();
+        next.gpu = g;
+        const preset = getGpuPresetSpec(g);
+        next.gpu_preset_id = preset.id;
+        next.gpu_arch_mode = 'preset';
+        next.custom_gpu = { ...preset.spec };
+        next.io_fabric = buildIoConfigForGpu(preset.id);
         appliedFlags.push(flag);
         break;
+      }
       case '--parallel':
         next.parallel = val.toLowerCase();
         appliedFlags.push(flag);
@@ -335,10 +343,10 @@ export function parseOrchestratorCli(
           const [k, mVal] = pair.split('=').map((s) => s.trim());
           const m = toMode(mVal ?? null);
           if (!m) continue;
-          if (k === 'framework_graph' || k === 'framework') next.modes.framework_graph = m;
-          if (k === 'kernel_isa' || k === 'kernel') next.modes.kernel_isa = m;
-          if (k === 'microarch') next.modes.microarch = m;
-          if (k === 'serving') next.modes.serving = m;
+          if (k === 'framework_graph' || k === 'framework' || k === 'fg') next.modes.framework_graph = m;
+          if (k === 'kernel_isa' || k === 'kernel' || k === 'ki') next.modes.kernel_isa = m;
+          if (k === 'microarch' || k === 'ma') next.modes.microarch = m;
+          if (k === 'serving' || k === 'sv') next.modes.serving = m;
         }
         appliedFlags.push(flag);
         break;
@@ -379,6 +387,13 @@ export function parseOrchestratorCli(
         const n = Number.parseInt(val, 10);
         if (Number.isFinite(n)) {
           next.isl = n;
+          if (next.workload_buckets && next.workload_buckets.length > 0) {
+            next.workload_buckets = next.workload_buckets.map((b, idx) =>
+              idx === 0 ? { ...b, isl: n, label: `${n} / ${b.osl}` } : { ...b }
+            );
+          } else {
+            next.workload_buckets = [{ id: 'primary', label: `${n} / ${next.osl}`, isl: n, osl: next.osl }];
+          }
           appliedFlags.push(flag);
         }
         break;
@@ -387,6 +402,13 @@ export function parseOrchestratorCli(
         const n = Number.parseInt(val, 10);
         if (Number.isFinite(n)) {
           next.osl = n;
+          if (next.workload_buckets && next.workload_buckets.length > 0) {
+            next.workload_buckets = next.workload_buckets.map((b, idx) =>
+              idx === 0 ? { ...b, osl: n, label: `${b.isl} / ${n}` } : { ...b }
+            );
+          } else {
+            next.workload_buckets = [{ id: 'primary', label: `${next.isl} / ${n}`, isl: next.isl, osl: n }];
+          }
           appliedFlags.push(flag);
         }
         break;
@@ -427,6 +449,7 @@ export function parseOrchestratorCli(
         const n = Number.parseFloat(val);
         if (Number.isFinite(n) && n > 0) {
           next.qps = n;
+          next.qps_points = [n];
           appliedFlags.push(flag);
         }
         break;

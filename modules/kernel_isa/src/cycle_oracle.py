@@ -621,6 +621,13 @@ class KernelSimCache:
             )
             total_us += tw_us
             total_cycles += tw_cyc
+        b = normalize_backend((op_meta or {}).get("backend", ""))
+        if b and b not in ("aiter", "mori", "rccl", "atom"):
+            tr = get_backend_traits(b)
+            eta_scale = max(0.4, min(1.0, float(tr.get("isa_eta", 0.85)) / 0.85))
+            if eta_scale < 1.0:
+                total_us = total_us / eta_scale
+                total_cycles = int(round(total_cycles / eta_scale))
         return {"us": total_us, "freq_ghz": freq_ghz, "cycles": total_cycles}
 
     def run_mla_stage1_stage2_persistent(
@@ -802,7 +809,7 @@ class KernelSimCache:
         base = self._singleflight_eval(key, _compute_glue)
         return base["us"] * iter_scale
 
-    def run_operator(self, arch, op_type, params=None, backend="", cus=304, co_name=""):
+    def run_operator(self, arch, op_type, params=None, backend="", cus=304, co_name="", catalog_path=""):
         """
         Synthesize a Layer-1 `.htr` trace for a catalog operator/backend and execute it on the
         microarchitecture model.  Trace instruction mix reflects backend traits (Wave64,
@@ -813,7 +820,9 @@ class KernelSimCache:
         b_raw = normalize_backend(backend)
         prec = str(p.get("precision") or p.get("in_precision") or "bf16")
         role = infer_role(ot, prec, p)
-        res = resolve_operator_backend(role, arch=arch, precision=prec, backend=b_raw, params=p)
+        res = resolve_operator_backend(
+            role, arch=arch, precision=prec, backend=b_raw, params=p, catalog_path=catalog_path,
+        )
         if not b_raw or b_raw == "atom" or b_raw.startswith("atom:"):
             eff_backend = res.get("backend") or "aiter"
         else:

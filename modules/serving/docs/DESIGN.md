@@ -6,7 +6,7 @@
 
 - **负责**：
   - 请求生命周期状态机与分 DP Rank KV Cache 块池管理（`kv_cache.py`：`Request`, `KVCachePool`, `DPClusterKVCache`，支持 Radix/APC 块对齐前缀命中与 `retract_batch` / `recompute_lifo` 抢占）；
-  - 单步前向时延评估（`step_oracle.py`：`HeteroSimStepOracle`，支持按 `ExecutionGraph` 逐节点执行或解析层模型、QuickReduce 1 MB 阈值压缩、MoRI TBO 重叠、HIP Graph 分桶与 Host CPU Overlap Scheduler）；
+  - 单步前向时延评估（`step_oracle.py`：`HeteroSimStepOracle`，支持按 `ExecutionGraph` 逐节点执行或解析层模型、QuickReduce 1 MB 阈值压缩、MoRI TBO 重叠、HIP Graph 分桶、Host CPU Overlap Scheduler，以及按 Profile 解析 ATOM / TileLang / ROCm 算子后端并透传至 `OperatorOracle`）；
   - 双模式服务仿真引擎：
     - `cycle` 模式（`des_engine.py`：`SingleNodeServingDES`）— 严格事件驱动离散事件仿真；
     - `fast` 模式（`fast_engine.py`：`SteadyStateServingModel`）— 稳态平均场解析服务模型；

@@ -81,9 +81,13 @@ const L1_ARCHS = [
   'mi300x-hf',
   'mi300x-8g',
   'mi325x-hf',
+  'mi325x-8g',
   'mi350x-hf',
+  'mi350x-8g',
   'mi355x-hf',
+  'mi355x-8g',
   'mi300x',
+  'mi325x',
   'mi350x',
   'mi355x',
   'toy',
@@ -105,6 +109,7 @@ const L2_OPERATOR_BACKENDS = [
   'aiter',
   'mori',
   'rccl',
+  'hip',
   'tilelang',
   'hipblaslt',
   'flash_attn_rocm',
@@ -123,7 +128,19 @@ const IO_COLLECTIVES = [
   'pd_kv_transfer',
 ];
 
-const IO_ALGOS = ['auto', 'ring', 'tree', 'direct', 'quickreduce', 'rccl', 'mori', 'hierarchical'];
+const IO_ALGOS = [
+  'auto',
+  'oneshot',
+  'twoshot',
+  'ring',
+  'tree',
+  'rhd',
+  'hierarchical',
+  'sharp',
+  'direct',
+  'pairwise',
+  'flat',
+];
 
 function formatBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return '0 B';
@@ -609,7 +626,7 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                     className="mt-1 w-full h-9 px-2.5 text-xs font-mono border border-slate-300 rounded-md bg-white"
                   >
                     <option value="cpu">cpu (OpenMP)</option>
-                    <option value="gpu">gpu (HIP/ROCm)</option>
+                    <option value="gpu">gpu (CUDA)</option>
                   </select>
                 </label>
               </div>
@@ -1481,23 +1498,54 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                   {(() => {
                     const io = (l2Job.data.io_report ?? {}) as Record<string, unknown>;
                     const primary = (io.result ?? io.evaluation ?? io) as Record<string, unknown>;
+                    const meta = (
+                      primary.metadata && typeof primary.metadata === 'object'
+                        ? primary.metadata
+                        : io.metadata && typeof io.metadata === 'object'
+                          ? io.metadata
+                          : {}
+                    ) as Record<string, unknown>;
                     const latUs = Number(
-                      primary.total_us ?? primary.latency_us ?? primary.wall_us ?? io.total_us ?? 0
+                      primary.total_us ??
+                        meta.io_makespan_us ??
+                        primary.latency_us ??
+                        primary.wall_us ??
+                        io.total_us ??
+                        0
                     );
-                    const effBw = Number(
+                    let effBw = Number(
                       primary.effective_bw_gb_s ??
                         primary.busbw_gb_s ??
                         primary.algbw_gb_s ??
                         io.effective_bw_gb_s ??
                         0
                     );
+                    if (!(effBw > 0)) {
+                      const msgBytes = Number(meta.msg_bytes ?? 0);
+                      const makespanUs = Number(meta.io_makespan_us ?? latUs);
+                      const nGpus = Math.max(1, Number(meta.n_gpus ?? l2Req.io_gpus ?? 1));
+                      const coll = String(meta.collective ?? l2Req.io_collective ?? '');
+                      if (msgBytes > 0 && makespanUs > 0) {
+                        const algBw = msgBytes / (makespanUs * 1e3);
+                        if (coll === 'allreduce' && nGpus > 1) {
+                          effBw = (algBw * (2 * (nGpus - 1))) / nGpus;
+                        } else if (
+                          (coll === 'alltoall' || coll === 'allgather' || coll === 'reducescatter') &&
+                          nGpus > 1
+                        ) {
+                          effBw = (algBw * (nGpus - 1)) / nGpus;
+                        } else {
+                          effBw = algBw;
+                        }
+                      }
+                    }
                     const exposedUs = Number(primary.exposed_io_us ?? io.exposed_io_us ?? 0);
                     const p99Us = Number(primary.latency_p99_us ?? io.latency_p99_us ?? 0);
                     const chosenAlgo = String(
-                      primary.algo ?? primary.algorithm ?? io.algo ?? l2Req.io_algo
+                      meta.algo ?? primary.algo ?? primary.algorithm ?? io.algo ?? l2Req.io_algo
                     );
                     const chosenProto = String(
-                      primary.protocol ?? io.protocol ?? l2Req.io_protocol
+                      meta.protocol ?? primary.protocol ?? io.protocol ?? l2Req.io_protocol
                     );
                     return (
                       <>
@@ -1901,6 +1949,8 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                   </div>
 
                   {/* L3 KPIs */}
+                  {l3Job.data.bundle ? (
+                    <>
                   <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                     <div className="bg-white border border-slate-200 rounded-lg p-3.5">
                       <div className="text-xs text-slate-500">Execution DAG Ops</div>
@@ -2032,7 +2082,7 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                                 {op.graph_capture || '—'}
                               </td>
                               <td className="py-2 px-3 text-slate-700 max-w-xs truncate">
-                                {op.co_kernel || 'analytical'}
+                                {op.co_kernel || op.co_role || 'analytical'}
                               </td>
                             </tr>
                           ))}
@@ -2040,6 +2090,12 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                       </table>
                     </div>
                   </div>
+                    </>
+                  ) : (
+                    <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-xs text-amber-800">
+                      Bundle preview unavailable; inspect the generated artifacts below.
+                    </div>
+                  )}
 
                   <ArtifactsStrip
                     artifactDir={l3Job.data.artifact_dir}

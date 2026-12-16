@@ -39,6 +39,8 @@ export interface ModelSpec {
   total_params_b: number;
   n_routed: number;
   topk: number;
+  weight_bytes_per_param?: number;
+  weight_precision?: string;
 }
 
 export interface GpuSpec {
@@ -854,7 +856,7 @@ export interface L3StandaloneResponse {
   bundle_rel_path: string;
   artifacts: ArtifactEntry[];
   cli_command: string;
-  bundle: FrameworkBundlePreview;
+  bundle: FrameworkBundlePreview | null;
   analysis?: Record<string, unknown>;
   mode_comparison?: Record<string, unknown> | null;
   markdown: string;

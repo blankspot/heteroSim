@@ -26,12 +26,14 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from contracts import FrameworkBundle
+from contracts.topology import GPU_ARCH_SPECS
 from modules.kernel_isa import (
     apply_manifest_to_gpu,
     create_operator_oracle,
     default_manifest_path,
     get_gpu_config,
 )
+from modules.kernel_isa.src.fast_oracle import GPU_HW_SPECS
 from modules.serving.src.step_oracle import HeteroSimStepOracle
 
 
@@ -46,33 +48,52 @@ def _load_custom_hw_spec() -> Dict[str, Any]:
     return {}
 
 
-def _resolve_gpu_hw_metrics(gpu_cfg: Dict[str, Any], custom_hw: Dict[str, Any], precision: str) -> Dict[str, float]:
-    spec = (custom_hw.get("gpu_spec") or {}) if isinstance(custom_hw, dict) else {}
-    cus = float(spec.get("cus") or gpu_cfg.get("cus", 304))
-    clock_ghz = float(spec.get("clock_ghz") or gpu_cfg.get("clock_ghz", 2.1))
-    tdp_w = float(spec.get("tdp_watts") or 750.0)
-    hbm_peak_gbs = float(spec.get("hbm_peak_gbps") or gpu_cfg.get("hbm_bw_gbs", 5300.0))
-    hbm_eff = float(spec.get("hbm_stream_eff") or 0.85)
+def _resolve_gpu_hw_metrics(
+    eff_gpu: str,
+    gpu_cfg: Dict[str, Any],
+    custom_hw: Dict[str, Any],
+    precision: str,
+) -> Dict[str, float]:
+    gkey = str(eff_gpu or "mi300x").lower().strip()
+    arch_spec = GPU_ARCH_SPECS.get(gkey, GPU_ARCH_SPECS["mi300x"])
+    hw_key = "mi350x" if "350" in gkey else ("gfx950" if ("355" in gkey or "950" in gkey) else ("mi325x" if "325" in gkey else "gfx942"))
+    hw_spec = GPU_HW_SPECS.get(hw_key, GPU_HW_SPECS["gfx942"])
+    comp_peaks = arch_spec.get("compute_peak_tflops") or {}
+
+    spec = {}
+    if isinstance(custom_hw, dict):
+        spec = custom_hw.get("gpu") or custom_hw.get("gpu_spec") or {}
+        if not isinstance(spec, dict):
+            spec = {}
+
+    cus = float(spec.get("cus") or gpu_cfg.get("cus") or arch_spec.get("cus", 304))
+    clock_ghz = float(spec.get("clock_ghz") or arch_spec.get("clock_ghz", 2.1))
+    tdp_w = float(spec.get("tdp_watts") or arch_spec.get("tdp_w", 750.0))
+    hbm_peak_gbs = float(spec.get("hbm_peak_gbps") or arch_spec.get("hbm_peak_gbps", 5300.0))
+    hbm_eff = float(spec.get("hbm_stream_eff") or arch_spec.get("hbm_stream_eff", 0.85))
     eff_hbm_gbs = max(100.0, hbm_peak_gbs * hbm_eff)
 
     prec = (precision or "fp8").lower()
-    bf16_tf = float(spec.get("bf16_tflops") or gpu_cfg.get("bf16_tflops", 1307.4))
-    fp8_tf = float(spec.get("fp8_tflops") or gpu_cfg.get("fp8_tflops", bf16_tf * 2.0))
-    fp4_tf = float(spec.get("fp4_tflops") or gpu_cfg.get("fp4_tflops", fp8_tf * 2.0))
-    if prec in ("fp4", "mxfp4", "int4"):
+    bf16_tf = float(spec.get("bf16_tflops") or comp_peaks.get("bf16", 1307.4))
+    fp8_tf = float(spec.get("fp8_tflops") or comp_peaks.get("fp8", bf16_tf * 2.0))
+    fp4_tf = float(spec.get("fp4_tflops") or comp_peaks.get("fp4", fp8_tf * 2.0))
+    if prec in ("fp4", "mxfp4"):
         peak_tf = fp4_tf
-    elif prec in ("bf16", "fp16"):
+    elif prec in ("bf16", "fp16", "int4"):
         peak_tf = bf16_tf
     else:
         peak_tf = fp8_tf
 
     ridge_flop_per_byte = (peak_tf * 1000.0) / eff_hbm_gbs if eff_hbm_gbs > 0 else 250.0
-    max_waves_cu = float(spec.get("max_waves_per_cu") or 32.0)
-    lds_kb_cu = float(spec.get("lds_kb_per_cu") or 64.0)
+    cdna_gen = int(arch_spec.get("cdna_gen", 3))
+    default_lds_kb = 160.0 if cdna_gen >= 4 else 64.0
+    default_l2_mb = float(arch_spec.get("xcds", 8)) * float(arch_spec.get("l2_mb_per_xcd", 4.0))
+    max_waves_cu = float(spec.get("waves_per_cu") or spec.get("max_waves_per_cu") or 32.0)
+    lds_kb_cu = float(spec.get("lds_kb_per_cu") or default_lds_kb)
     vgprs_simd = float(spec.get("vgprs_per_simd") or 512.0)
-    l2_mb = float(spec.get("l2_mb_total") or 32.0)
-    mall_mb = float(spec.get("mall_mb") or 256.0)
-    launch_us = float(spec.get("launch_lat_us") or 3.2)
+    l2_mb = float(spec.get("l2_mb_total") or default_l2_mb)
+    mall_mb = float(spec.get("mall_mb") or arch_spec.get("mall_mb", 256.0))
+    launch_us = float(spec.get("launch_lat_us") if spec.get("launch_lat_us") is not None else hw_spec.get("launch_lat_us", 3.2))
 
     return {
         "cus": cus,
@@ -201,14 +222,15 @@ def _run_optional_l1_cycle_sample(
         job = TraceJob(
             arch=arch_id,
             mode=microarch_mode if microarch_mode in ("cycle", "fast") else "fast",
+            htr_path="",
             workload="moe-decode",
-            trace_file="",
-            ctas=128,
-            waves_per_cta=4,
-            iters=2,
-            sharing_mode="moe-decode",
+            backend=backend,
+            threads=max(1, threads or 4),
+            cal_file=cal_file,
+            no_cal=no_cal,
+            extra_args=["--ctas", "128", "--waves", "4"],
         )
-        metrics = runner.run_job(job)
+        metrics = runner.run(job)
         return metrics.to_dict()
     except Exception:
         return None
@@ -272,7 +294,7 @@ def run_layer_probe(
 
     m = bundle.model_spec
     prec = str(m.get("weight_precision") or "fp8").lower()
-    hw = _resolve_gpu_hw_metrics(gpu_cfg, custom_hw, prec)
+    hw = _resolve_gpu_hw_metrics(eff_gpu, gpu_cfg, custom_hw, prec)
 
     H = int(m.get("H", 7168))
     n_heads = int(m.get("n_heads", 128))
@@ -395,22 +417,34 @@ def run_layer_probe(
 
     operators: List[Dict[str, Any]] = []
 
+    def _gemm_co_key(p: str) -> str:
+        pl = p.lower()
+        if pl in ("fp4", "mxfp4"):
+            return "gemm_fp4"
+        if pl == "int8":
+            return "gemm_int8"
+        if pl == "fp8":
+            return "gemm_fp8"
+        return "gemm_bf16"
+
+    gemm_co_name = str(gpu_cfg.get(_gemm_co_key(prec), gpu_cfg.get("gemm_bf16", "gemm")))
+
     # Projections (Decode & Prefill)
-    proj_N_eff = (q_lora + kv_lora + qk_rope + heads_local * head_dim) if is_mla else ((heads_local + 2 * kv_heads_local) * head_dim + H)
+    proj_N_eff = (q_lora + kv_lora + qk_rope + heads_local * head_dim) if is_mla else ((2 * heads_local + 2 * kv_heads_local) * head_dim)
     proj_flops_dec = 2.0 * M_dec * proj_N_eff * H
     proj_bytes_dec = proj_N_eff * H * w_bpe + M_dec * (H + proj_N_eff) * act_bpe
     operators.append(_classify_operator(
-        "qkv_o_proj_decode", "decode", "gemm", "gemm_fp8" if prec == "fp8" else f"gemm_{prec}",
+        "qkv_o_proj_decode", "decode", "gemm", _gemm_co_key(prec),
         dec_layer["proj"], proj_flops_dec, proj_bytes_dec, hw,
-        co_kernel=str(gpu_cfg.get("gemm_fp8" if prec == "fp8" else "gemm_bf16", "gemm")),
+        co_kernel=gemm_co_name,
     ))
 
     proj_flops_pf = 2.0 * M_pf * proj_N_eff * H
     proj_bytes_pf = proj_N_eff * H * w_bpe + M_pf * (H + proj_N_eff) * act_bpe
     operators.append(_classify_operator(
-        "qkv_o_proj_prefill", "prefill", "gemm", "gemm_fp8" if prec == "fp8" else f"gemm_{prec}",
+        "qkv_o_proj_prefill", "prefill", "gemm", _gemm_co_key(prec),
         pf_layer["proj"], proj_flops_pf, proj_bytes_pf, hw,
-        co_kernel=str(gpu_cfg.get("gemm_fp8" if prec == "fp8" else "gemm_bf16", "gemm")),
+        co_kernel=gemm_co_name,
     ))
 
     # Attention (Decode & Prefill)
@@ -427,7 +461,7 @@ def run_layer_probe(
         attn_flops_pf = 4.0 * M_pf * heads_local * max(M_pf, int(isl // 2)) * head_dim
         attn_bytes_pf = 2.0 * max(M_pf, int(isl // 2)) * kv_heads_local * head_dim * kv_bpe + M_pf * heads_local * head_dim * 4.0
         attn_role = "paged_attn"
-        attn_co = str(gpu_cfg.get("pa_decode", "pa_decode"))
+        attn_co = str(gpu_cfg.get("paged_attn", "paged_attn"))
 
     operators.append(_classify_operator(
         "mla_decode" if is_mla else "paged_attn_decode", "decode", "attn", attn_role,
@@ -443,8 +477,8 @@ def run_layer_probe(
     if is_moe:
         act_exp_dec = max(1, int(dec_layer.get("active_exp_local", 1)))
         act_exp_pf = max(1, int(pf_layer.get("active_exp_local", n_routed_local)))
-        toks_routed_dec = max(1, int(math.ceil(M_dec * topk / float(max(1, ep_size)))))
-        toks_routed_pf = max(1, int(math.ceil(M_pf * topk / float(max(1, ep_size)))))
+        toks_routed_dec = max(1, int(math.ceil(M_dec * dp_ranks * topk / float(max(1, ep_size)))))
+        toks_routed_pf = max(1, int(math.ceil(M_pf * dp_ranks * topk / float(max(1, ep_size)))))
         s1_us_dec = float(dec_layer.get("fmoe_s1", 0.0)) or (dec_layer["ffn"] * 0.55)
         s2_us_dec = float(dec_layer.get("fmoe_s2", 0.0)) or (dec_layer["ffn"] * 0.45)
         s1_flops_dec = 2.0 * toks_routed_dec * (2 * moe_inter) * H
@@ -459,7 +493,7 @@ def run_layer_probe(
         operators.append(_classify_operator(
             "fmoe_stage2_decode", "decode", "fmoe", "fmoe_s2",
             s2_us_dec, s2_flops_dec, s2_bytes_dec, hw,
-            co_kernel=str(gpu_cfg.get("fmoe_s2_fp8", gpu_cfg.get("fmoe_fp8", "fmoe_stage2"))),
+            co_kernel=str(gpu_cfg.get("fmoe_fp8_s2", gpu_cfg.get("fmoe_fp8", "fmoe_stage2"))),
         ))
         pf_moe_flops = 2.0 * toks_routed_pf * (3 * moe_inter) * H
         pf_moe_bytes = act_exp_pf * (3 * moe_inter) * H * w_bpe + toks_routed_pf * (H + 2 * moe_inter) * act_bpe
@@ -476,12 +510,12 @@ def run_layer_probe(
         operators.append(_classify_operator(
             "dense_mlp_decode", "decode", "gemm", "dense_ffn",
             dec_layer["ffn"], ffn_flops_dec, ffn_bytes_dec, hw,
-            co_kernel=str(gpu_cfg.get("gemm_fp8" if prec == "fp8" else "gemm_bf16", "dense_mlp")),
+            co_kernel=gemm_co_name,
         ))
         operators.append(_classify_operator(
             "dense_mlp_prefill", "prefill", "gemm", "dense_ffn",
             pf_layer["ffn"], ffn_flops_pf, ffn_bytes_pf, hw,
-            co_kernel=str(gpu_cfg.get("gemm_fp8" if prec == "fp8" else "gemm_bf16", "dense_mlp")),
+            co_kernel=gemm_co_name,
         ))
 
     # Glue / Norm / RoPE / Quant (Decode & Prefill)

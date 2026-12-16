@@ -161,14 +161,17 @@ export function validateHardwareAndIoFeasibility(
       title: 'Compute chiplet (XCD/die) count invalid',
       detail: `Configured XCDs = ${gpu.xcds}. Must be an integer in [1, 32].`,
     });
-  } else if (gpu.cus >= gpu.xcds && gpu.cus % gpu.xcds !== 0) {
+  } else if (gpu.cus < gpu.xcds || gpu.cus % gpu.xcds !== 0) {
     issues.push({
       id: 'phys-gpu-cus-xcds-indivisible',
       severity: 'error',
       category: 'physical',
       layer: 'l1',
       title: 'CU count is not evenly divisible across XCD chiplets',
-      detail: `${gpu.cus} CUs cannot be symmetrically partitioned across ${gpu.xcds} XCDs (remainder ${gpu.cus % gpu.xcds}). Adjust CUs or XCDs so CUs % XCDs === 0.`,
+      detail:
+        gpu.cus < gpu.xcds
+          ? `${gpu.cus} CUs is fewer than ${gpu.xcds} XCDs (each XCD requires at least 1 CU). Increase CUs or reduce XCDs so CUs >= XCDs and CUs % XCDs === 0.`
+          : `${gpu.cus} CUs cannot be symmetrically partitioned across ${gpu.xcds} XCDs (remainder ${gpu.cus % gpu.xcds}). Adjust CUs or XCDs so CUs % XCDs === 0.`,
     });
   }
 
@@ -337,7 +340,7 @@ export function validateHardwareAndIoFeasibility(
       });
     }
 
-    if (io.scale_up_bw_per_link_gbs <= 0 || io.scale_up_bw_per_link_gbs > 400) {
+    if (!Number.isFinite(io.scale_up_bw_per_link_gbs) || io.scale_up_bw_per_link_gbs <= 0 || io.scale_up_bw_per_link_gbs > 400) {
       issues.push({
         id: 'phys-io-su-bw',
         severity: 'error',
@@ -345,6 +348,17 @@ export function validateHardwareAndIoFeasibility(
         layer: 'l1',
         title: 'Scale-up per-link bandwidth out of physical SerDes range',
         detail: `Configured ${io.scale_up_bw_per_link_gbs} GB/s/dir per link. Valid physical range is (0, 400] GB/s/dir.`,
+      });
+    }
+
+    if (Number.isFinite(io.gpus_per_node) && io.gpus_per_node > 8) {
+      issues.push({
+        id: 'sim-limit-io-gpn-gt8',
+        severity: 'warning',
+        category: 'simulator_limit',
+        layer: 'l1',
+        title: 'GPUs per node > 8 exceeds native 8-GPU OAM mesh model',
+        detail: `Configured ${io.gpus_per_node} GPUs/node. L2-IO topology.py models up to 8 GPUs per intra-node mesh and clamps gpus_per_node to 8 for fabric traces; fast oracle honors the larger intra-node domain.`,
       });
     }
 
@@ -370,7 +384,7 @@ export function validateHardwareAndIoFeasibility(
       });
     }
 
-    if (io.scale_up_wire_eff <= 0.1 || io.scale_up_wire_eff > 0.995) {
+    if (!Number.isFinite(io.scale_up_wire_eff) || io.scale_up_wire_eff <= 0.1 || io.scale_up_wire_eff > 0.995) {
       issues.push({
         id: 'phys-io-su-eff',
         severity: 'error',
@@ -381,7 +395,7 @@ export function validateHardwareAndIoFeasibility(
       });
     }
 
-    if (io.scale_up_link_lat_ns < 40 || io.scale_up_link_lat_ns > 100000) {
+    if (!Number.isFinite(io.scale_up_link_lat_ns) || io.scale_up_link_lat_ns < 40 || io.scale_up_link_lat_ns > 100000) {
       issues.push({
         id: 'phys-io-su-lat',
         severity: 'error',
@@ -392,7 +406,7 @@ export function validateHardwareAndIoFeasibility(
       });
     }
 
-    if (io.scale_up_flit_bytes < 32 || io.scale_up_flit_bytes > 16384) {
+    if (!Number.isFinite(io.scale_up_flit_bytes) || io.scale_up_flit_bytes < 32 || io.scale_up_flit_bytes > 16384) {
       issues.push({
         id: 'phys-io-su-flit',
         severity: 'error',
@@ -417,7 +431,7 @@ export function validateHardwareAndIoFeasibility(
       });
     }
 
-    if (io.scale_up_packet_loss_rate < 0 || io.scale_up_packet_loss_rate > 0.25) {
+    if (!Number.isFinite(io.scale_up_packet_loss_rate) || io.scale_up_packet_loss_rate < 0 || io.scale_up_packet_loss_rate > 0.25) {
       issues.push({
         id: 'phys-io-su-loss-bounds',
         severity: 'error',
@@ -449,7 +463,7 @@ export function validateHardwareAndIoFeasibility(
       });
     }
 
-    if (io.scale_out_bw_per_nic_gbs <= 0 || io.scale_out_bw_per_nic_gbs > 400) {
+    if (!Number.isFinite(io.scale_out_bw_per_nic_gbs) || io.scale_out_bw_per_nic_gbs <= 0 || io.scale_out_bw_per_nic_gbs > 400) {
       issues.push({
         id: 'phys-io-so-bw',
         severity: 'error',
@@ -460,7 +474,7 @@ export function validateHardwareAndIoFeasibility(
       });
     }
 
-    if (io.scale_out_packet_loss_rate < 0 || io.scale_out_packet_loss_rate > 0.05) {
+    if (!Number.isFinite(io.scale_out_packet_loss_rate) || io.scale_out_packet_loss_rate < 0 || io.scale_out_packet_loss_rate > 0.05) {
       issues.push({
         id: 'phys-io-so-loss',
         severity: 'error',
@@ -471,7 +485,7 @@ export function validateHardwareAndIoFeasibility(
       });
     }
 
-    if (io.scale_out_buffer_mb <= 0 || io.scale_out_buffer_mb > 2048) {
+    if (!Number.isFinite(io.scale_out_buffer_mb) || io.scale_out_buffer_mb < 4 || io.scale_out_buffer_mb > 2048) {
       issues.push({
         id: 'phys-io-so-buf',
         severity: 'error',
@@ -482,7 +496,7 @@ export function validateHardwareAndIoFeasibility(
       });
     }
 
-    if (io.in_network_reduction && io.sharp_reduce_gbps <= 0) {
+    if (io.in_network_reduction && (!Number.isFinite(io.sharp_reduce_gbps) || io.sharp_reduce_gbps <= 0)) {
       issues.push({
         id: 'phys-io-sharp-bw-zero',
         severity: 'error',
@@ -696,7 +710,15 @@ export function validateSimulationConfig(
     const bytesPerParam =
       cfg.precision !== 'auto' && PRECISION_BYTES[cfg.precision]
         ? PRECISION_BYTES[cfg.precision]
-        : 1.0; // Conservative FP8 baseline when auto
+        : modelSpec.weight_bytes_per_param && modelSpec.weight_bytes_per_param > 0
+          ? modelSpec.weight_bytes_per_param
+          : 1.0; // Conservative FP8 baseline when model metadata omits weight_bytes_per_param
+    const precLabel =
+      cfg.precision !== 'auto'
+        ? cfg.precision.toUpperCase()
+        : modelSpec.weight_precision
+          ? `${modelSpec.weight_precision.toUpperCase()} native`
+          : 'FP8 est.';
     const totalWeightGb = modelSpec.total_params_b * bytesPerParam;
     const weightsPerGpuGb = totalWeightGb / topo.gpus;
     const memUtil =
@@ -711,7 +733,7 @@ export function validateSimulationConfig(
         category: 'physical',
         layer: 'overall',
         title: 'Estimated model weights exceed per-GPU HBM capacity',
-        detail: `${modelSpec.name} (~${totalWeightGb.toFixed(0)} GB @ ${cfg.precision === 'auto' ? 'FP8 est.' : cfg.precision.toUpperCase()}) across ${topo.gpus}× ${activeGpu.spec.name} (${activeGpu.spec.hbm_gb} GB) needs ~${weightsPerGpuGb.toFixed(1)} GB/GPU, exceeding ~${usableHbmGb.toFixed(1)} GB usable HBM.`,
+        detail: `${modelSpec.name} (~${totalWeightGb.toFixed(0)} GB @ ${precLabel}) across ${topo.gpus}× ${activeGpu.spec.name} (${activeGpu.spec.hbm_gb} GB) needs ~${weightsPerGpuGb.toFixed(1)} GB/GPU, exceeding ~${usableHbmGb.toFixed(1)} GB usable HBM.`,
         fixLabel: modelSpec.n_routed > 0 ? 'Use ep8' : 'Use tp8',
         fixPatch: { parallel: modelSpec.n_routed > 0 ? 'ep8' : 'tp8' },
       });
@@ -770,14 +792,14 @@ export function validateSimulationConfig(
         detail: 'Chunked prefill size must be between 256 and 131,072 tokens.',
       });
     }
-    if (cp.kv_high_watermark <= 0.5 || cp.kv_high_watermark > 0.995) {
+    if (cp.kv_high_watermark < 0.5 || cp.kv_high_watermark > 0.995) {
       issues.push({
         id: 'l3-kv-watermark',
         severity: 'error',
         category: 'conflict',
         layer: 'l3',
         title: 'KV high watermark out of range',
-        detail: 'KV high watermark must be in (0.50, 0.995].',
+        detail: 'KV high watermark must be in [0.50, 0.995].',
       });
     }
   }

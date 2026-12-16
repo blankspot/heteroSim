@@ -44,9 +44,13 @@ class FastAnalyticCache:
         waves_eff = max(1.0, ctas / float(max(1, cus)))
         return round(18.0 + waves_eff * max(1, kv_iters) * 2.1 + reduce_bytes / 1e7, 3)
 
-    def run_glue_stream(self, arch, nbytes, valu_per_line=4, cus=304, tag="glue"):
+    def run_glue_stream(self, arch, nbytes, valu_per_line=4, cus=304, tag="glue", backend="", op_meta=None):
         self.sim_calls += 1
         return round(4.0 + (nbytes / 3.5e6) * (1.0 + 0.05 * valu_per_line), 3)
+
+    def run_operator(self, arch, op_type, params=None, backend="", cus=304, **kwargs):
+        self.sim_calls += 1
+        return {"us": 5.0}
 
     def run_xgmi_comm(self, multi_arch, nbytes, mode="alltoall", num_gpus=8, **kwargs):
         self.sim_calls += 1

@@ -96,3 +96,8 @@ Layer 1 与 Layer 2 已在保持既有 C++ 周期级引擎与标量 `OperatorOra
 - Layer 2 新增 `modules/kernel_isa/src/op_catalog.py` + `assets/operator_catalog.json`：覆盖 SGLang-ATOM 插件分发（aiter/mori/rccl + 优化 HIP/Triton 补位）、TileLang 自定义 AMD Wave64/LDS kernel、hipBLASLt / FlashAttention-ROCm / Triton-AMD / PyTorch 兜底链，并新增 activation/norm/rope/kv_cache/quant/dequant/dsa_indexer/sampling/moe_align/embedding 等算子。
 - Layer 2 fast/cycle 双模式新增 `run_operator()`：fast 用后端 traits 修正 Roofline/Wave/DVFS 模型；cycle 按算子工作负载与后端特性合成 `.htr` 并在 Layer 1 执行；`OperatorOracle` 协议已同步。
 - Layer 3 从镜像/rootfs/环境变量提取 `use_atom/use_tilelang/tilelang_kernels/prefer_tilelang_roles/operator_backends` 等开关；Layer 4 `HeteroSimStepOracle` 按 profile 解析逐算子后端并写入执行元数据，未显式覆盖时保持既有 AITER/MORI 中性结果。
+
+## 9. 自定义硬件覆写与 UI 跨层诊断探针
+
+- **自定义硬件与互联覆写**：Web 工作台（`server.ts`）在用户自定义 GPU 微架构或 IO 互联参数（或选择非原生 CDNA 预设）时，生成 `00_custom_hw_spec.json`（`HSIM_CUSTOM_HW_JSON`，含 `"gpu"` 与 `"io"` 字段）及基于 `calibration_io.json` 合并的 `00_custom_io_cal.json`（`HSIM_IO_CAL_FILE`），分别被 Layer 3 `adapter.py`（HBM 容量）、Layer 2 `fast_oracle.py`（算力/带宽/互联/CU 上限）与 `contracts/topology.py`（L2-io/L1-memio 链路参数）消费；未修改原生预设时不注入覆写，保持与 CLI 校准结果完全一致。
+- **跨层诊断探针**：`modules/kernel_isa/src/layer_probe.py` 是面向 Web UI 的诊断分析工具（非核心仿真依赖链路），消费 L3 `FrameworkBundle`，调用 L2 `OperatorOracle`、L4 `HeteroSimStepOracle` 与（当 `--l2-mode cycle` 时）L1 `MicroarchRunner` 采样，输出 L2 逐算子 Roofline 分解与 L1 微架构遥测摘要。

@@ -455,15 +455,24 @@ def test_review_serving_fixes():
         oracle_mode = "fast"
         def __init__(self):
             self.Ms = []
+            self.sim_calls = 0
+            self.cache_hits = 0
         def run_real_co(self, arch, co, ctas, waves, loop_iters, scale_ctas_cap=304, sharing_mode="private", grid_dim=None, op_meta=None):
+            self.sim_calls += 1
             if op_meta and op_meta.get("op_type") in ("gemm", "bmm"):
                 self.Ms.append(op_meta.get("M"))
             return {"us": 1.0}
         def run_mla_stage1_stage2_persistent(self, *a, **k):
+            self.sim_calls += 1
             return 1.0
         def run_glue_stream(self, *a, **k):
+            self.sim_calls += 1
             return 1.0
+        def run_operator(self, *a, **k):
+            self.sim_calls += 1
+            return {"us": 1.0}
         def run_xgmi_comm(self, *a, **k):
+            self.sim_calls += 1
             return 1.0
 
     dense_model = load_model_spec("llama-3.3-70b", precision="fp8", kv_dtype="bf16")

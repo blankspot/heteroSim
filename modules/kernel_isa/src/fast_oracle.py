@@ -363,6 +363,8 @@ class CalibratedAnalyticCache:
                 _io = _chw.get("io") if isinstance(_chw.get("io"), dict) else {}
                 for _spec in self.params.values():
                     if _gpu:
+                        _spec["_base_cus"] = int(_spec["cus"])
+                        _spec["_custom_hw_active"] = True
                         _cus = max(1, int(_gpu.get("cus", _spec["cus"])))
                         _clk = max(0.2, float(_gpu.get("clock_ghz", _spec["freq_boost_ghz"])))
                         _spec["cus"] = _cus
@@ -372,7 +374,14 @@ class CalibratedAnalyticCache:
                         _spec["tdp_watts"] = max(75.0, float(_gpu.get("tdp_watts", _spec["tdp_watts"])))
                         _spec["l1_mshr"] = max(16, int(_gpu.get("l1_mshr", _spec["l1_mshr"])))
                         _spec["hbm_peak_gbps"] = max(100.0, float(_gpu.get("hbm_peak_gbps", _spec["hbm_peak_gbps"])))
-                        _spec["hbm_stream_eff"] = max(0.1, min(0.99, float(_gpu.get("hbm_stream_eff", _spec["hbm_stream_eff"]))))
+                        _orig_stream_eff = max(0.1, float(_spec["hbm_stream_eff"]))
+                        _new_stream_eff = max(0.1, min(0.99, float(_gpu.get("hbm_stream_eff", _orig_stream_eff))))
+                        _spec["hbm_stream_eff"] = _new_stream_eff
+                        if "hbm_scatter_eff" in _gpu and float(_gpu["hbm_scatter_eff"]) > 0:
+                            _spec["hbm_scatter_eff"] = max(0.1, min(_new_stream_eff, float(_gpu["hbm_scatter_eff"])))
+                        else:
+                            _scatter_ratio = float(_spec["hbm_scatter_eff"]) / _orig_stream_eff
+                            _spec["hbm_scatter_eff"] = max(0.1, min(_new_stream_eff, _new_stream_eff * _scatter_ratio))
                         _spec["hbm_lat_ns"] = max(50.0, float(_gpu.get("hbm_lat_ns", _spec["hbm_lat_ns"])))
                         if "l2_mb_total" in _gpu and float(_gpu["l2_mb_total"]) > 0:
                             _spec["l2_bytes"] = int(float(_gpu["l2_mb_total"]) * 1024 * 1024)
@@ -419,7 +428,7 @@ class CalibratedAnalyticCache:
                         _spec["rdma_raw_gbs"] = _so_nics * _so_bw_nic * max(0.2, 1.0 - _so_loss * 4.0)
                         _spec["rdma_wire_eff"] = max(0.1, min(0.995, float(_io.get("scale_out_wire_eff", _spec["rdma_wire_eff"]))))
                         _so_lat = float(_io.get("scale_out_hop_lat_us", 1.4)) + float(_io.get("scale_out_switch_lat_us", 0.8))
-                        _spec["rdma_hop_lat_us"] = max(0.2, _so_lat + _so_loss * 12.0)
+                        _spec["rdma_hop_lat_us"] = max(0.2, _so_lat + _so_loss * 10.0)
             except Exception:
                 pass
 
@@ -439,6 +448,16 @@ class CalibratedAnalyticCache:
     # ------------------------------------------------------------------
     # First-Principles Hardware Sub-Models
     # ------------------------------------------------------------------
+    @staticmethod
+    def _effective_cap(hw: Dict[str, Any], requested_cap: int) -> int:
+        req = max(1, int(requested_cap))
+        hw_cus = max(1, int(hw["cus"]))
+        # When custom hardware overrides CU count above a native preset (e.g. 512 CUs on an
+        # MI355X base whose registry still passes 256/304), do not silently truncate to preset CUs.
+        if hw.get("_custom_hw_active") and req in (int(hw.get("_base_cus", 0)), 256, 304):
+            return hw_cus
+        return min(req, hw_cus)
+
     @staticmethod
     def _backend_eta_scale(meta: Dict[str, Any]) -> float:
         """Relative pipeline efficiency of non-AITER backends vs hand-tuned AITER ASM baseline."""
@@ -1051,9 +1070,16 @@ class CalibratedAnalyticCache:
         M = max(1, int(meta.get("M", 1)))
         n_routed = max(2, int(meta.get("n_routed", 256)))
         topk = max(1, int(meta.get("topk", 8)))
+        b = normalize_backend((meta or {}).get("backend", ""))
+        vscale = 1.0
+        launch_mult = 1.0
+        if b and b not in ("aiter", "mori", "rccl", "atom"):
+            tr = get_backend_traits(b)
+            vscale = float(tr.get("valu_scale", 1.0))
+            launch_mult = float(tr.get("launch_multiplier", 1.0))
         hbm_bytes = M * n_routed * 4.0 + M * topk * 8.0
-        valu_ops = M * n_routed * (6.0 + math.log2(max(2, n_routed)))
-        sfu_ops = M * n_routed * 2.0
+        valu_ops = M * n_routed * (6.0 + math.log2(max(2, n_routed))) * vscale
+        sfu_ops = M * n_routed * 2.0 * vscale
         exec_us = self._eval_quantized_waves(
             hw, ctas=ctas, cap=cap, waves_per_cu=waves,
             total_flops=0.0,
@@ -1065,7 +1091,7 @@ class CalibratedAnalyticCache:
             scattered=False,
             overlap_p=2.0,
         )
-        return float(hw["launch_lat_us"]) + exec_us
+        return float(hw["launch_lat_us"]) * launch_mult + exec_us
 
     def _infer_legacy_meta(
         self,
@@ -1156,7 +1182,7 @@ class CalibratedAnalyticCache:
     ):
         self.sim_calls += 1
         hw = self._hw(arch)
-        cap = min(max(1, int(scale_ctas_cap)), int(hw["cus"]))
+        cap = self._effective_cap(hw, scale_ctas_cap)
         ctas_i = max(1, int(ctas))
         waves_i = max(1, int(waves))
 
@@ -1197,7 +1223,7 @@ class CalibratedAnalyticCache:
     ):
         self.sim_calls += 1
         hw = self._hw(arch)
-        cap = min(max(1, int(cus)), int(hw["cus"]))
+        cap = self._effective_cap(hw, cus)
         if op_meta:
             meta = op_meta
         else:
@@ -1212,7 +1238,7 @@ class CalibratedAnalyticCache:
     def _glue_stream_latency(self, arch, total_bytes, valu_per_line=4, cus=304, backend="", sfu_per_line=0):
         hw = self._hw(arch)
         nbytes = max(128.0, float(total_bytes))
-        cap = min(max(1, int(cus)), int(hw["cus"]))
+        cap = self._effective_cap(hw, cus)
         b = normalize_backend(backend)
         if b in ("", "aiter", "mori", "rccl", "atom") and int(sfu_per_line) == 0:
             # Exact legacy AITER/neutral formula (keeps bit-compatible results for existing flows)
@@ -1250,7 +1276,7 @@ class CalibratedAnalyticCache:
         )
         return round(us, 3)
 
-    def run_operator(self, arch, op_type, params=None, backend="", cus=304):
+    def run_operator(self, arch, op_type, params=None, backend="", cus=304, catalog_path=""):
         """
         Evaluate a catalog operator (including new glue/activation/norm/rope/quant/KV/sampling/
         indexer ops) with backend-aware first-principles cost modelling.
@@ -1259,13 +1285,15 @@ class CalibratedAnalyticCache:
 
         self.sim_calls += 1
         hw = self._hw(arch)
-        cap = min(max(1, int(cus)), int(hw["cus"]))
+        cap = self._effective_cap(hw, cus)
         p = dict(params or {})
         ot = str(op_type or "glue").lower().strip()
         b_raw = normalize_backend(backend)
         prec = str(p.get("precision") or p.get("in_precision") or "bf16")
         role = infer_role(ot, prec, p)
-        res = resolve_operator_backend(role, arch=arch, precision=prec, backend=b_raw, params=p)
+        res = resolve_operator_backend(
+            role, arch=arch, precision=prec, backend=b_raw, params=p, catalog_path=catalog_path,
+        )
         if not b_raw or b_raw == "atom" or b_raw.startswith("atom:"):
             eff_backend = res.get("backend") or "aiter"
         else:

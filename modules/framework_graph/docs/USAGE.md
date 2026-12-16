@@ -54,6 +54,11 @@ python3 -m modules.framework_graph.cli --audit-profiles
 | `--audit-profiles` | `False` | 一键审计 `assets/profiles/` 下全部标准化实测 Profile 的启动命令往返一致性 |
 | `--report-md` | 空 | 保存 Markdown 分析/对比报告路径 |
 
+### 算子供给链与自定义硬件环境变量
+
+- **算子供给链提取**（`--launch-cmd` 前置环境变量或容器环境）：支持 `SGLANG_USE_ATOM`、`SGLANG_USE_TILELANG`、`SGLANG_TILELANG_KERNELS`、`PREFER_TILELANG_ROLES`、`DISABLED_BACKENDS`、`OPERATOR_BACKENDS`（以及 `USE_HIPBLASLT` / `USE_FLASH_ATTN_ROCM` / `USE_TRITON_AMD`），自动映射到 Profile 的 `use_atom` / `use_tilelang` / `tilelang_kernels` / `prefer_tilelang_roles` / `disabled_backends` / `operator_backends` 与 DAG 节点 `kernel_backend_hint`。
+- **自定义硬件 HBM 覆写**：当设置 `HSIM_CUSTOM_HW_JSON`（含 `"gpu": {"hbm_gb": ...}`）时，`compute_model_hbm_budget()` 自动采用自定义 HBM 容量计算权重与 KV 池预算。
+
 ---
 
 ## 2. 独立测试与验证

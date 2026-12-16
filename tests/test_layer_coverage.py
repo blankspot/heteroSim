@@ -320,7 +320,7 @@ def test_layer2_kernel_isa():
     assert bc_a["metadata"]["autotune"]["cache_key"] != bc_b["metadata"]["autotune"]["cache_key"]
     assert isinstance(at_a.get("errors"), list) and at_a.get("cache_write_error", "") == ""
 
-    # kernel_isa standalone CLI (fast analytic)
+    # kernel_isa standalone CLI (fast analytic + extended/full + listing flags)
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, "kernel.json")
         md = os.path.join(td, "kernel.md")
@@ -328,6 +328,35 @@ def test_layer2_kernel_isa():
                                              "--analyze", "--report-md", md])
         assert rc == 0 and os.path.isfile(out) and os.path.isfile(md)
         assert os.path.isfile(os.path.splitext(out)[0] + "_analysis.json")
+        rc_ext, txt_ext = _capture(kernel_cli.main, ["--mode", "fast", "--gpu", "mi300x", "--suite", "extended"])
+        assert rc_ext == 0 and len(json.loads(txt_ext)["records"]) == 9
+        rc_both, txt_both = _capture(kernel_cli.main, ["--list-operators", "--list-backends", "--gpu", "mi355x"])
+        both_obj = json.loads(txt_both)
+        assert rc_both == 0 and isinstance(both_obj.get("operators"), list) and isinstance(both_obj.get("backends"), list)
+
+    # layer_probe end-to-end (fast + optional L1 heterosim_cpu sample when binary exists)
+    from modules.framework_graph import build_framework_bundle
+    from modules.kernel_isa.src.layer_probe import run_layer_probe
+    with tempfile.TemporaryDirectory() as td:
+        bpath = os.path.join(td, "bundle.json")
+        bundle = build_framework_bundle(
+            profile="sglang",
+            model="deepseek-r1-671b",
+            gpu="mi355x",
+            parallel="ep8",
+            mode="fast",
+        )
+        bundle.to_json(bpath)
+        probe_fast = run_layer_probe(bpath, l2_mode="fast", l1_mode="fast", isl=2048, osl=512, concurrency=8)
+        assert probe_fast["l1_summary"]["peak_tflops"] >= 5000.0
+        assert probe_fast["l1_summary"]["eff_hbm_gbs"] >= 6000.0
+        assert len(probe_fast["l2_summary"]["operators"]) >= 6
+        from modules.microarch.python.runner import find_binary
+        if find_binary(backend="cpu") and os.path.isfile(find_binary(backend="cpu")):
+            probe_cyc = run_layer_probe(bpath, l2_mode="cycle", l1_mode="fast", isl=2048, osl=512, concurrency=8, threads=2)
+            assert probe_cyc["l1_summary"]["telemetry_source"] == "heterosim_cpu"
+            assert probe_cyc["l1_summary"]["cycle_hw_counters"] is not None
+            assert probe_cyc["l1_summary"]["cycle_hw_counters"]["cycles"] > 0
 
     # gpu_registry
     g = gpu_registry.get_gpu_config("mi300x", 4)
@@ -795,7 +824,8 @@ def test_layer_frontend_server_guards():
     assert "app.get('*'" not in src and 'app.get("*")' not in src, "Express 5 rejects the bare '*' wildcard route"
     assert "process.env.PORT" in src and "HETEROSIM_HOST" in src
     assert "res.sendFile(path.join(distDir, 'index.html'))" in src
-    print("PASS [layer_frontend_server]: Express 5 SPA fallback + PORT/HOST/REPO_ROOT env overrides")
+    assert "calibration_io.json" in src and "sanitizeParallel" in src and "weight_bytes_per_param" in src
+    print("PASS [layer_frontend_server]: Express 5 SPA fallback + PORT/HOST/REPO_ROOT + custom IO cal merge + parallel/model metadata guards")
 
 
 if __name__ == "__main__":

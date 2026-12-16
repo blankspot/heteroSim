@@ -484,8 +484,9 @@ class OperatorBackendCatalog:
     def _candidate_enabled(backend: str, role: str, op_type: str, precision: str, cand: Dict[str, Any], profile: Dict[str, Any]) -> Tuple[bool, str]:
         b = normalize_backend(backend)
         prof = profile or {}
-        disabled = {str(x).lower().strip() for x in (prof.get("disabled_backends") or [])}
-        if b in disabled or "atom" in disabled and b in ALL_ATOM_BACKENDS:
+        raw_disabled = {str(x).lower().strip() for x in (prof.get("disabled_backends") or []) if str(x).strip()}
+        disabled = {normalize_backend(x) for x in raw_disabled} | raw_disabled
+        if b in disabled or ("atom" in disabled and b in ATOM_INTEGRATED_BACKENDS):
             return False, "disabled_backends"
         use_atom = prof.get("use_atom", None)
         if use_atom is False and b in ATOM_DISPATCH_BACKENDS:
@@ -509,11 +510,24 @@ class OperatorBackendCatalog:
                 eligible = bool(cand.get("gap_fill")) or role.lower() in pref_roles or role.lower() in tuned or op_type.lower() in pref_roles
                 if not eligible:
                     return False, "tilelang_not_enabled_for_role"
-        # Explicitly disabled custom op keywords (e.g. -rms_norm)
-        disabled_ops = {str(x).lower().strip() for x in (prof.get("disabled_custom_ops") or [])}
+        # Explicitly disabled custom op keywords (e.g. -rms_norm, -quant_fp8, rms_norm)
+        disabled_ops = set()
+        for x in (prof.get("disabled_custom_ops") or []):
+            s = str(x).lower().strip().lstrip("-")
+            if s:
+                disabled_ops.add(s)
+                disabled_ops.add(s.replace("_", ""))
         if disabled_ops and b in ("aiter", "hip", "tilelang", "mori"):
-            tokens = {role.lower(), op_type.lower(), str(cand.get("kernel", "")).lower()}
-            if tokens & disabled_ops:
+            raw_tokens = {role.lower(), op_type.lower(), str(cand.get("kernel", "")).lower()}
+            tokens = set(raw_tokens)
+            for t in raw_tokens:
+                tokens.add(t.replace("_", ""))
+            if (tokens & disabled_ops) or any(
+                d in t or d in t.replace("_", "")
+                for d in disabled_ops
+                for t in raw_tokens
+                if len(d) >= 4
+            ):
                 return False, "disabled_custom_ops"
         return True, ""
 
@@ -603,6 +617,15 @@ class OperatorBackendCatalog:
         params: Optional[Dict[str, Any]] = None,
         catalog_path: str = "",
     ) -> Dict[str, Any]:
+        if catalog_path and os.path.abspath(catalog_path) != os.path.abspath(self.catalog_path):
+            return get_operator_catalog(catalog_path).resolve(
+                role_or_op_type,
+                arch=arch,
+                precision=precision,
+                profile=profile,
+                backend=backend,
+                params=params,
+            )
         prof = profile or {}
         arch_n = normalize_arch(arch)
         prec_n = normalize_precision(precision, "fp8")
@@ -643,11 +666,12 @@ class OperatorBackendCatalog:
                 explicit_raw = op_map.get(role) or op_map.get(str(role_or_op_type)) or ""
             if not explicit_raw:
                 explicit_raw = prof.get("operator_backend", "") or ""
+        explicit_low = str(explicit_raw or "").lower().strip()
         explicit = normalize_backend(explicit_raw)
-        if explicit_raw and str(explicit_raw).lower().startswith("atom"):
-            explicit = "atom" if explicit == "atom" or not explicit.startswith("atom") else explicit
-            if str(explicit_raw).lower().startswith("atom:") and ":" in str(explicit_raw):
-                explicit = "atom:" + normalize_backend(str(explicit_raw).split(":", 1)[1])
+        if explicit_low in ("atom", "sglang-atom", "sglang_atom"):
+            explicit = "atom"
+        elif explicit_low.startswith("atom:") and ":" in explicit_low:
+            explicit = "atom:" + normalize_backend(explicit_low.split(":", 1)[1])
 
         evaluated = []
         eligible = []
@@ -716,13 +740,27 @@ class OperatorBackendCatalog:
             b = normalize_backend(pdesc["backend"])
             enabled, why = self._candidate_enabled(b, role, entries[0].get("op_type", ""), prec_n, pdesc, prof)
             if not enabled:
+                evaluated.append({
+                    "backend": b, "kernel": pdesc.get("kernel", ""), "eligible": False,
+                    "reason": why, "priority": int(pdesc.get("priority", 50)),
+                })
                 continue
             cand = {
                 "backend": b, "kernel": pdesc.get("kernel", ""),
                 "priority": pdesc.get("priority", 50),
                 "source": "custom_atom_plugin",
             }
-            if prof.get("use_atom") or explicit.startswith("atom"):
+            pname_low = str(pdesc.get("name", "")).lower()
+            is_explicit = bool(
+                explicit and (
+                    explicit == "atom"
+                    or explicit == b
+                    or (explicit.startswith("atom:") and explicit.split(":", 1)[1] in (b, pname_low))
+                )
+            )
+            if is_explicit:
+                score = (0, -int(cand["priority"]))
+            elif prof.get("use_atom") or explicit.startswith("atom"):
                 score = (1, -int(cand["priority"]))
             else:
                 score = (2, -int(cand["priority"]))
@@ -730,10 +768,11 @@ class OperatorBackendCatalog:
                 "backend": b, "kernel": cand["kernel"], "tile": None,
                 "priority": cand["priority"], "score": score, "eligible": True,
                 "reason": "", "cand": cand, "entry": entries[0],
-                "explicit_match": explicit == b or explicit == "atom",
+                "explicit_match": is_explicit,
                 "custom_plugin": pdesc,
             }
             eligible.append(item)
+            evaluated.append({k: v for k, v in item.items() if k in ("backend", "kernel", "eligible", "reason", "priority", "explicit_match")})
 
         if not eligible:
             return {
@@ -1106,7 +1145,8 @@ def estimate_operator_work(op_type: str, params: Optional[Dict[str, Any]] = None
         mode = str(p.get("mode", "append")).lower()
         if mode in ("gather", "paged_read", "read", "swap", "copy"):
             elems = float(seqs * kv_len * kv_heads * head_dim)
-            hbm = elems * kv_bpe * (2.0 if mode in ("read", "gather", "paged_read") else 2.0)
+            # read/gather reads K+V (2x); swap/copy reads K+V and writes K+V (4x)
+            hbm = elems * kv_bpe * (2.0 if mode in ("read", "gather", "paged_read") else 4.0)
         else:  # append writes new K/V tokens + page-table lookup
             elems = float(seqs * q_len * kv_heads * head_dim)
             hbm = elems * kv_bpe * 2.0 + seqs * q_len * 8.0

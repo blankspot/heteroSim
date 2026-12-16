@@ -432,11 +432,19 @@ export function App() {
   const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? 'Simulator';
 
   const handleSelectProfileFromCatalog = (profileId: string) => {
+    const defaults = PROFILE_DEFAULTS[profileId] ?? {};
+    const targetGpu = defaults.gpu ?? simConfig.gpu;
+    const preset = getGpuPresetSpec(targetGpu);
     const next: SimulationRequest = {
       ...simConfig,
       input_source: 'public',
-      ...(PROFILE_DEFAULTS[profileId] ?? {}),
+      ...defaults,
       profile: profileId,
+      gpu: targetGpu,
+      gpu_preset_id: preset.id,
+      gpu_arch_mode: 'preset',
+      custom_gpu: { ...preset.spec },
+      io_fabric: buildIoConfigForGpu(preset.id),
     };
     setSimConfig(next);
     setActiveTab('simulator');

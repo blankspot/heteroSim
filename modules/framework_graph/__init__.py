@@ -12,6 +12,7 @@ from .src.adapter import (
     pad_to_hip_graph_bucket,
 )
 from .src.image_extractor import (
+    extract_backend_plugins_from_tree,
     extract_framework_profile,
     parse_launch_command,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "load_hf_config",
     "load_model_spec",
     "pad_to_hip_graph_bucket",
+    "extract_backend_plugins_from_tree",
     "extract_framework_profile",
     "parse_launch_command",
     "build_graph_from_model_spec",

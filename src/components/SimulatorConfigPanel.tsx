@@ -880,6 +880,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   className="w-full h-9 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
                 >
                   <option value="prefill_prioritized_chunked">prefill_prioritized_chunked</option>
+                  <option value="unified_chunked">unified_chunked</option>
                   <option value="fcfs_chunked">fcfs_chunked</option>
                   <option value="decode_prioritized">decode_prioritized</option>
                   <option value="lpm">lpm (longest prefix match)</option>
@@ -896,6 +897,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   className="w-full h-9 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
                 >
                   <option value="full_decode_only">full_decode_only</option>
+                  <option value="full_and_piecewise">full_and_piecewise</option>
                   <option value="piecewise">piecewise</option>
                   <option value="eager">eager (no graph)</option>
                 </select>
@@ -1279,9 +1281,17 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   min={64}
                   max={131072}
                   value={config.isl}
-                  onChange={(e) =>
-                    onConfigChange({ ...config, isl: safeParseInt(e.target.value, 8192) })
-                  }
+                  onChange={(e) => {
+                    const nextIsl = safeParseInt(e.target.value, 8192);
+                    const prevBuckets = config.workload_buckets ?? [];
+                    const nextBuckets =
+                      prevBuckets.length > 0
+                        ? prevBuckets.map((b, idx) =>
+                            idx === 0 ? { ...b, isl: nextIsl, label: `${nextIsl} / ${b.osl}` } : b
+                          )
+                        : [{ id: 'primary', label: `${nextIsl} / ${config.osl}`, isl: nextIsl, osl: config.osl }];
+                    onConfigChange({ ...config, isl: nextIsl, workload_buckets: nextBuckets });
+                  }}
                   className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
                 />
               </div>
@@ -1295,9 +1305,17 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   min={16}
                   max={32768}
                   value={config.osl}
-                  onChange={(e) =>
-                    onConfigChange({ ...config, osl: safeParseInt(e.target.value, 1024) })
-                  }
+                  onChange={(e) => {
+                    const nextOsl = safeParseInt(e.target.value, 1024);
+                    const prevBuckets = config.workload_buckets ?? [];
+                    const nextBuckets =
+                      prevBuckets.length > 0
+                        ? prevBuckets.map((b, idx) =>
+                            idx === 0 ? { ...b, osl: nextOsl, label: `${b.isl} / ${nextOsl}` } : b
+                          )
+                        : [{ id: 'primary', label: `${config.isl} / ${nextOsl}`, isl: config.isl, osl: nextOsl }];
+                    onConfigChange({ ...config, osl: nextOsl, workload_buckets: nextBuckets });
+                  }}
                   className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
                 />
               </div>

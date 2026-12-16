@@ -140,7 +140,7 @@ GPU_ARCH_SPECS: Dict[str, Dict[str, Any]] = {
         "hbm_channels": 128,
         "hbm_peak_gbps": 8000.0,
         "hbm_stream_eff": 0.85,
-        "hbm_lat_ns": 330.0,
+        "hbm_lat_ns": 340.0,
         "sdf_lanes": 8,
         "iod_hop_lat_us": 0.022,          # 48 clk @ 2.2 GHz
         "xgmi_links_per_gpu": 7,

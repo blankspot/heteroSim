@@ -13,7 +13,6 @@ from .cycle_oracle import KernelSimCache
 from .fast_oracle import CalibratedAnalyticCache
 from .gpu_registry import apply_manifest_to_gpu, default_manifest_path, get_gpu_config
 from .op_catalog import (
-    get_operator_catalog,
     infer_role,
     normalize_precision,
     resolve_operator_backend,
@@ -65,9 +64,9 @@ def default_operator_benchmark_spec(gpu: Dict[str, Any]) -> List[Dict[str, Any]]
 
 def extended_operator_benchmark_spec(gpu: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """
-    Extended operator suite covering the operator supply chain added for L1/L2:
+    Extended 9-operator benchmark suite covering the L1/L2 operator supply chain:
     activations, norms, RoPE, paged KV cache, quant/dequant, DSA indexer, sampling,
-    MoE align/permute and embedding gather (in addition to the default 7-op suite).
+    MoE align/permute, and embedding gather (use suite='full' to combine with the default 7-op suite).
     """
     return [
         {"name": "activation_swiglu_bf16", "op_type": "activation", "M": 512, "H": 7168, "kind": "swiglu", "precision": "bf16"},
@@ -157,9 +156,12 @@ def evaluate_operator_suite(
     if oracle is None:
         oracle = create_operator_oracle(mode=m, microarch_mode=ma_mode, **oracle_kwargs)
 
+    suite_low = str(suite).lower()
     if ops is not None:
         op_list = ops
-    elif str(suite).lower() in ("extended", "catalog", "full"):
+    elif suite_low == "full":
+        op_list = default_operator_benchmark_spec(gpu) + extended_operator_benchmark_spec(gpu)
+    elif suite_low in ("extended", "catalog"):
         op_list = extended_operator_benchmark_spec(gpu)
     else:
         op_list = default_operator_benchmark_spec(gpu)
@@ -288,7 +290,12 @@ def evaluate_operator_suite(
             # Catalog/JIT/glue-style operators (activation, norm, rope, kv_cache, quant,
             # dequant, dsa_indexer, sampling, moe_align, embedding, attention variants...)
             if hasattr(oracle, "run_operator"):
-                res_op = oracle.run_operator(arch, op_type, params=spec, backend=eff_backend, cus=cus)
+                try:
+                    res_op = oracle.run_operator(
+                        arch, op_type, params=spec, backend=eff_backend, cus=cus, catalog_path=catalog_path,
+                    )
+                except TypeError:
+                    res_op = oracle.run_operator(arch, op_type, params=spec, backend=eff_backend, cus=cus)
                 us = float(res_op.get("us", 0.0))
                 cycles = int(res_op.get("cycles", 0))
             else:

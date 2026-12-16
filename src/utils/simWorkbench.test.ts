@@ -287,3 +287,93 @@ test('validateSimulationConfig detects impossible IO fabric parameters and proto
   assert.ok(issues.some((i) => i.id === 'conflict-nvls-without-sharp'));
 });
 
+test('validateSimulationConfig respects model native weight_bytes_per_param (e.g. kimi-k2.5 INT4 on 4x MI350X)', () => {
+  const kimiCatalog: CatalogResponse = {
+    ...MOCK_CATALOG,
+    models: [
+      ...MOCK_CATALOG.models,
+      {
+        id: 'kimi-k2.5',
+        name: 'Kimi-K2.5 (1T MoE INT4)',
+        attn_type: 'mla',
+        num_layers: 61,
+        total_params_b: 1000,
+        n_routed: 384,
+        topk: 8,
+        weight_bytes_per_param: 0.5625,
+        weight_precision: 'int4',
+      },
+    ],
+  };
+  const kimiCfg: SimulationRequest = {
+    ...BASE_SIM,
+    model: 'kimi-k2.5',
+    gpu: 'mi350x',
+    gpu_preset_id: 'mi350x',
+    parallel: 'tp4',
+    precision: 'auto',
+  };
+  const issues = validateSimulationConfig(kimiCfg, kimiCatalog);
+  assert.equal(issues.some((i) => i.id === 'overall-hbm-oom'), false);
+});
+
+test('parseOrchestratorCli syncs gpu_preset_id, workload_buckets, qps_points, and short --modes aliases', () => {
+  const parsed = parseOrchestratorCli(
+    'python3 -m orchestrator run --gpu mi355x --isl 4096 --osl 512 --qps 6.5 --modes fg=fast,ki=cycle,ma=fast,sv=cycle',
+    BASE_SIM
+  );
+  assert.equal(parsed.config.gpu, 'mi355x');
+  assert.equal(parsed.config.gpu_preset_id, 'mi355x');
+  assert.equal(parsed.config.gpu_arch_mode, 'preset');
+  assert.equal(parsed.config.workload_buckets?.[0]?.isl, 4096);
+  assert.equal(parsed.config.workload_buckets?.[0]?.osl, 512);
+  assert.deepEqual(parsed.config.qps_points, [6.5]);
+  assert.deepEqual(parsed.config.modes, {
+    framework_graph: 'fast',
+    kernel_isa: 'cycle',
+    microarch: 'fast',
+    serving: 'cycle',
+  });
+});
+
+test('buildIoConfigForGpu preserves NVLS SHARP bandwidth and validation catches cus < xcds & allows kv_high_watermark=0.5', async () => {
+  const { buildIoConfigForGpu, getGpuPresetSpec } = await import('./hwPresets');
+  assert.equal(buildIoConfigForGpu('h100_sxm').sharp_reduce_gbps, 450);
+  assert.equal(buildIoConfigForGpu('b200_sxm').sharp_reduce_gbps, 900);
+  assert.equal(buildIoConfigForGpu('mi300x').in_network_reduction, false);
+
+  const badCusLtXcds: SimulationRequest = {
+    ...BASE_SIM,
+    gpu_arch_mode: 'custom',
+    gpu_preset_id: 'mi300x',
+    custom_gpu: { ...getGpuPresetSpec('mi300x').spec, cus: 4, xcds: 8 },
+  };
+  const cusIssues = validateSimulationConfig(badCusLtXcds, MOCK_CATALOG);
+  assert.ok(cusIssues.some((i) => i.id === 'phys-gpu-cus-xcds-indivisible'));
+
+  const boundaryWm: SimulationRequest = {
+    ...BASE_SIM,
+    input_source: 'custom',
+    custom_profile: {
+      base_framework: 'sglang',
+      scheduler_policy: 'prefill_prioritized_chunked',
+      chunked_prefill_size: 8192,
+      max_running_requests: 1280,
+      hip_graph_mode: 'full_decode_only',
+      kv_block_size: 1,
+      gpu_mem_utilization: 0.85,
+      kv_high_watermark: 0.5,
+      overlap_scheduler: true,
+      activation_headroom_gb: 14,
+      eplb_enabled: false,
+      eplb_num_redundant_experts: 0,
+      spec_algorithm: 'nextn',
+      mori_overlap_mode: 'serial',
+      host_prep_base_us: 320,
+      host_hip_graph_us_per_kernel: 0.35,
+    },
+  };
+  const wmIssues = validateSimulationConfig(boundaryWm, MOCK_CATALOG);
+  assert.equal(wmIssues.some((i) => i.id === 'l3-kv-watermark'), false);
+});
+

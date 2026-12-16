@@ -25,7 +25,7 @@ import type {
   SloTargets,
   WorkloadBucket,
 } from './src/types';
-import { DEFAULT_IO_FABRIC, getGpuPresetSpec } from './src/utils/hwPresets';
+import { buildIoConfigForGpu, getGpuPresetSpec } from './src/utils/hwPresets';
 import { resolveParallelGpuCount, validateHardwareAndIoFeasibility } from './src/utils/simValidation';
 
 const execFileAsync = promisify(execFile);
@@ -63,6 +63,7 @@ const ALLOWED_L2_BACKENDS = new Set([
   'aiter',
   'mori',
   'rccl',
+  'hip',
   'tilelang',
   'hipblaslt',
   'flash_attn_rocm',
@@ -92,7 +93,17 @@ const ALLOWED_PARALLELS = [
   'ep128',
   'tp8_pp8',
 ];
+const COMPOSITE_PARALLEL_RE = /^(?:dp\d+|tp\d+|ep\d+|pp\d+)(?:_?(?:dp\d+|tp\d+|ep\d+|pp\d+))*$/i;
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
+function sanitizeParallel(value: unknown, fallback = 'ep8'): string {
+  const s = String(value ?? '').trim().toLowerCase();
+  if (!s) return fallback;
+  if (ALLOWED_PARALLELS.includes(s) || (s.length <= 32 && COMPOSITE_PARALLEL_RE.test(s))) {
+    return s;
+  }
+  return fallback;
+}
 
 function sanitizeMode(value: unknown, fallback: LayerMode = 'fast'): LayerMode {
   return value === 'cycle' || value === 'fast' ? value : fallback;
@@ -298,6 +309,23 @@ async function writeCustomIoCalJson(
   gpuSpec: CustomGpuMicroarch,
   ioFabric: IoFabricConfig
 ): Promise<string> {
+  // Load base calibration_io.json so defaults.coherence, defaults.energy, full DCQCN parameters,
+  // and per-architecture iod_hop_lat_us are preserved instead of wiped out.
+  let baseCal: Record<string, unknown> = {};
+  try {
+    const basePath = path.join(REPO_ROOT, 'modules', 'microarch', 'config', 'calibration_io.json');
+    const raw = await fs.readFile(basePath, 'utf-8');
+    baseCal = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    baseCal = {};
+  }
+  const baseDefaults = (baseCal.defaults && typeof baseCal.defaults === 'object'
+    ? baseCal.defaults
+    : {}) as Record<string, Record<string, unknown>>;
+  const baseArchMap = (baseCal.arch && typeof baseCal.arch === 'object'
+    ? baseCal.arch
+    : {}) as Record<string, Record<string, unknown>>;
+
   const suLoss = Math.max(0, Math.min(0.25, Number(ioFabric.scale_up_packet_loss_rate) || 0));
   const soLoss = Math.max(0, Math.min(0.25, Number(ioFabric.scale_out_packet_loss_rate) || 0));
   const suRetry = Math.max(0, Number(ioFabric.scale_up_retry_lat_us) || 1.2);
@@ -316,59 +344,74 @@ async function writeCustomIoCalJson(
   const nicLatUs =
     Math.max(0.1, Number(ioFabric.scale_out_hop_lat_us) || 1.4) + soLoss * 10.0;
   const switchLatUs = Math.max(0.05, Number(ioFabric.scale_out_switch_lat_us) || 0.8);
+  const isPcieGen6 =
+    ioFabric.scale_up_preset === 'pcie_gen6' ||
+    String(ioFabric.scale_up_tech || '').toLowerCase().includes('pcie-gen6') ||
+    String(ioFabric.scale_up_tech || '').toLowerCase() === 'pcie_gen6';
 
-  const archEntry = {
-    sdf_lanes: Math.max(1, Math.round(gpuSpec.sdf_lanes || 4)),
-    sdf_wire_eff: 1.0,
-    iod_hop_lat_us: 0.022,
-    xgmi_raw_gbs: Number(Math.max(1, normalizedXgmiBw).toFixed(3)),
-    xgmi_wire_eff: Number(Math.max(0.1, Math.min(0.995, ioFabric.scale_up_wire_eff)).toFixed(4)),
-    xgmi_prop_us: Number(Math.max(0.01, xgmiLatUs).toFixed(4)),
-    xgmi_credit_bytes: Math.max(1024, Math.round((ioFabric.scale_up_credit_kb || 64) * 1024)),
-    nic_raw_gbs: Number(Math.max(1, nicBw).toFixed(3)),
-    nic_wire_eff: Number(Math.max(0.1, Math.min(0.995, ioFabric.scale_out_wire_eff)).toFixed(4)),
-    nic_hop_lat_us: Number(Math.max(0.05, nicLatUs).toFixed(4)),
-    switch_lat_us: Number(Math.max(0.05, switchLatUs).toFixed(4)),
-    nic_mtu_bytes: Math.max(256, Math.round(ioFabric.scale_out_mtu_bytes || 4096)),
-    nic_credit_bytes: Math.max(4096, Math.round((ioFabric.scale_out_credit_kb || 1024) * 1024)),
-    pcie_gbps: ioFabric.scale_up_tech === 'pcie_gen6' ? 128.0 : 64.0,
-    pcie_wire_eff: 0.92,
-    hbm_stream_eff: Number(Math.max(0.1, Math.min(0.99, gpuSpec.hbm_stream_eff)).toFixed(4)),
-    l2_bw_gbps: Number(Math.max(1000, gpuSpec.l2_bw_gbps || 34406).toFixed(1)),
+  const makeArchEntry = (archKey: string) => {
+    const baseEntry = baseArchMap[archKey] ?? {};
+    return {
+      ...baseEntry,
+      sdf_lanes: Math.max(1, Math.round(gpuSpec.sdf_lanes || 4)),
+      sdf_wire_eff: typeof baseEntry.sdf_wire_eff === 'number' ? baseEntry.sdf_wire_eff : 1.0,
+      iod_hop_lat_us: typeof baseEntry.iod_hop_lat_us === 'number' ? baseEntry.iod_hop_lat_us : 0.022,
+      xgmi_raw_gbs: Number(Math.max(1, normalizedXgmiBw).toFixed(3)),
+      xgmi_wire_eff: Number(Math.max(0.1, Math.min(0.995, ioFabric.scale_up_wire_eff)).toFixed(4)),
+      xgmi_prop_us: Number(Math.max(0.01, xgmiLatUs).toFixed(4)),
+      xgmi_credit_bytes: Math.max(1024, Math.round((ioFabric.scale_up_credit_kb || 64) * 1024)),
+      nic_raw_gbs: Number(Math.max(1, nicBw).toFixed(3)),
+      nic_wire_eff: Number(Math.max(0.1, Math.min(0.995, ioFabric.scale_out_wire_eff)).toFixed(4)),
+      nic_hop_lat_us: Number(Math.max(0.05, nicLatUs).toFixed(4)),
+      switch_lat_us: Number(Math.max(0.05, switchLatUs).toFixed(4)),
+      nic_mtu_bytes: Math.max(256, Math.round(ioFabric.scale_out_mtu_bytes || 4096)),
+      nic_credit_bytes: Math.max(4096, Math.round((ioFabric.scale_out_credit_kb || 1024) * 1024)),
+      pcie_gbps: isPcieGen6 ? 128.0 : 64.0,
+      pcie_wire_eff: typeof baseEntry.pcie_wire_eff === 'number' ? baseEntry.pcie_wire_eff : 0.92,
+      hbm_stream_eff: Number(Math.max(0.1, Math.min(0.99, gpuSpec.hbm_stream_eff)).toFixed(4)),
+      hbm_lat_ns: Number(Math.max(50, gpuSpec.hbm_lat_ns || 350).toFixed(1)),
+      l2_bw_gbps: Number(Math.max(1000, gpuSpec.l2_bw_gbps || 34406).toFixed(1)),
+    };
   };
 
   const payload: Record<string, unknown> = {
+    ...baseCal,
     schema_version: '1.0',
     enabled: 1,
     provenance: {
+      ...(baseCal.provenance && typeof baseCal.provenance === 'object' ? baseCal.provenance : {}),
       source: 'HeteroSim-GPU UI Custom IO Fabric',
       scale_up_tech: ioFabric.scale_up_tech,
       scale_up_transport: ioFabric.scale_up_transport_format,
       scale_out_tech: ioFabric.scale_out_tech,
     },
     defaults: {
+      ...baseDefaults,
       dcqcn: {
+        ...(baseDefaults.dcqcn ?? {}),
         enabled: ioFabric.dcqcn_enabled ? 1 : 0,
         ecn_max_prob: Number(Math.max(0, Math.min(1, ioFabric.ecn_max_prob ?? 0.5)).toFixed(3)),
         pfc_enable: ioFabric.pfc_enabled ? 1 : 0,
         shared_buffer_pool_bytes: Math.max(1024 * 1024, Math.round((ioFabric.scale_out_buffer_mb || 64) * 1024 * 1024)),
       },
       sharp: {
+        ...(baseDefaults.sharp ?? {}),
         reduce_gbps: Number(
           Math.max(50, ioFabric.in_network_reduction ? ioFabric.sharp_reduce_gbps || 800 : 800).toFixed(1)
         ),
-        units_per_switch: 8,
-        buffer_bytes: 4194304,
-        latency_us: 0.7,
-        mtu_bytes: 65536,
+        units_per_switch: Number(baseDefaults.sharp?.units_per_switch ?? 8),
+        buffer_bytes: Number(baseDefaults.sharp?.buffer_bytes ?? 4194304),
+        latency_us: Number(baseDefaults.sharp?.latency_us ?? 0.7),
+        mtu_bytes: Number(baseDefaults.sharp?.mtu_bytes ?? 65536),
       },
     },
     arch: {
-      mi300x: archEntry,
-      mi325x: archEntry,
-      mi350x: archEntry,
-      mi355x: archEntry,
-      [nativeGpu]: archEntry,
+      ...baseArchMap,
+      mi300x: makeArchEntry('mi300x'),
+      mi325x: makeArchEntry('mi325x'),
+      mi350x: makeArchEntry('mi350x'),
+      mi355x: makeArchEntry('mi355x'),
+      [nativeGpu]: makeArchEntry(nativeGpu),
     },
   };
   const outPath = path.join(runDir, '00_custom_io_cal.json');
@@ -1034,6 +1077,8 @@ for k, v in BUILTIN_MODELS.items():
         "total_params_b": float(v.get("total_params_b", 0.0)),
         "n_routed": int(v.get("n_routed", 0)),
         "topk": int(v.get("topk", 0)),
+        "weight_bytes_per_param": float(v.get("weight_bytes_per_param", 1.0)),
+        "weight_precision": str(v.get("weight_precision", "fp8")),
     })
 gpus = []
 for k, v in GPU_REGISTRY.items():
@@ -1357,12 +1402,13 @@ async function createServer() {
       gpuArchMode === 'custom' && body.custom_gpu && typeof body.custom_gpu === 'object'
         ? { ...gpuPreset.spec, ...(body.custom_gpu as Partial<CustomGpuMicroarch>) }
         : gpuPreset.spec;
+    const defaultIoForPreset = buildIoConfigForGpu(gpuPresetId);
     const activeIoFabric: IoFabricConfig =
       body.io_fabric && typeof body.io_fabric === 'object'
-        ? { ...DEFAULT_IO_FABRIC, ...(body.io_fabric as Partial<IoFabricConfig>) }
-        : DEFAULT_IO_FABRIC;
+        ? { ...defaultIoForPreset, ...(body.io_fabric as Partial<IoFabricConfig>) }
+        : defaultIoForPreset;
 
-    const parallel = ALLOWED_PARALLELS.includes(String(body.parallel)) ? String(body.parallel) : 'ep8';
+    const parallel = sanitizeParallel(body.parallel, 'ep8');
     const precision = ALLOWED_PRECISIONS.has(String(body.precision)) ? String(body.precision) : '';
     const kvDtype = ALLOWED_KV_DTYPES.has(String(body.kv_dtype)) ? String(body.kv_dtype) : '';
     const modes = sanitizeModes(body.modes, {
@@ -1501,13 +1547,17 @@ async function createServer() {
         effectiveProfileArg = customProfilePath;
       }
 
-      // Always write resolved microarch & IO fabric specs for full transparency & custom overrides
+      // Always write resolved microarch & IO fabric specs for full transparency; only inject
+      // env overrides when the user actually customized GPU/IO or selected a non-native preset.
       const customHwPath = await writeCustomHwSpecJson(absDir, activeGpuSpec, activeIoFabric);
       const customIoCalPath = await writeCustomIoCalJson(absDir, nativeGpu, activeGpuSpec, activeIoFabric);
+      const hasIoOverride =
+        Boolean(body.io_fabric) &&
+        JSON.stringify(activeIoFabric) !== JSON.stringify(defaultIoForPreset);
       const isCustomHwOrIo =
         gpuArchMode === 'custom' ||
         !gpuPreset.supports_cycle_co ||
-        Boolean(body.io_fabric);
+        hasIoOverride;
       const childEnv: Record<string, string> = {};
       if (isCustomHwOrIo) {
         childEnv.HSIM_CUSTOM_HW_JSON = customHwPath;
@@ -2020,8 +2070,10 @@ async function createServer() {
       onProgress?: (patch: Partial<JobProgress>) => void;
     }) => {
       const { runId, absDir, relDir } = await createRunArtifactDir('l1');
-      ctx.onProgress?.({ stage: 'Preparing heterosim_cpu binary' });
-      await ensureHeterosimCpu();
+      if (backend === 'cpu') {
+        ctx.onProgress?.({ stage: 'Preparing heterosim_cpu binary' });
+        await ensureHeterosimCpu();
+      }
 
       const outJson = path.join(absDir, 'l1_metrics.json');
       const outMd = path.join(absDir, 'l1_report.md');
@@ -2315,7 +2367,7 @@ async function createServer() {
     const profile = sanitizeId(body.profile, 'inferencex_dsr1_mi300x_sglang_v0519');
     const model = sanitizeId(body.model, 'deepseek-r1-671b');
     const gpu = ALLOWED_GPUS.has(String(body.gpu)) ? String(body.gpu) : 'mi300x';
-    const parallel = ALLOWED_PARALLELS.includes(String(body.parallel)) ? String(body.parallel) : 'ep8';
+    const parallel = sanitizeParallel(body.parallel, 'ep8');
     const precision = ALLOWED_PRECISIONS.has(String(body.precision)) ? String(body.precision) : '';
     const kvDtype = ALLOWED_KV_DTYPES.has(String(body.kv_dtype)) ? String(body.kv_dtype) : '';
     const launchCmd = sanitizeSafeText(body.launch_cmd, 1500);
@@ -2441,7 +2493,7 @@ async function createServer() {
     const profile = sanitizeId(body.profile, 'inferencex_dsr1_mi300x_sglang_v0519');
     const model = sanitizeId(body.model, 'deepseek-r1-671b');
     const gpu = ALLOWED_GPUS.has(String(body.gpu)) ? String(body.gpu) : 'mi300x';
-    const parallel = ALLOWED_PARALLELS.includes(String(body.parallel)) ? String(body.parallel) : 'ep8';
+    const parallel = sanitizeParallel(body.parallel, 'ep8');
     const workloadMode = body.workload_mode === 'open-loop' ? 'open-loop' : 'closed-loop';
     const concurrencies = sanitizeConcurrencies(body.concurrencies);
     const qps = sanitizeFloat(body.qps, 0.05, 1000, 2.0);
@@ -2579,7 +2631,7 @@ async function createServer() {
     const profile = sanitizeId(body.profile, 'inferencex_dsr1_mi300x_sglang_v0519');
     const model = sanitizeId(body.model, 'deepseek-r1-671b');
     const gpu = ALLOWED_GPUS.has(String(body.gpu)) ? String(body.gpu) : 'mi300x';
-    const parallel = ALLOWED_PARALLELS.includes(String(body.parallel)) ? String(body.parallel) : 'ep8';
+    const parallel = sanitizeParallel(body.parallel, 'ep8');
     const concurrencies = sanitizeConcurrencies(body.concurrencies);
     const isl = sanitizeInt(body.isl, 64, 131072, 8192);
     const osl = sanitizeInt(body.osl, 16, 32768, 1024);

@@ -700,7 +700,7 @@ def compute_model_hbm_budget(
     graph_ws_bytes = max(0.0, float(hip_graph_workspace_gb)) * (1024 ** 3)
     if fw_low == "sglang":
         # Avoid double-subtracting full dynamic activation headroom on top of (1 - mem_fraction_static)
-        unreserved_gb = GPU_HBM_GB[gkey] * max(0.0, 1.0 - float(gpu_mem_util))
+        unreserved_gb = hbm_gb_eff * max(0.0, 1.0 - float(gpu_mem_util))
         eff_act_gb = max(4.0, float(activation_headroom_gb) - min(8.0, unreserved_gb * 0.35))
         activation_headroom_bytes = eff_act_gb * (1024 ** 3)
     else:

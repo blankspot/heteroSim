@@ -116,15 +116,6 @@ class HeteroSimStepOracle:
         self._backend_resolution_cache[key] = res
         return res
 
-    def _backend_meta(self, role, op_type="", precision="bf16", params=None):
-        res = self._resolve_operator_backend(role, op_type, precision, params)
-        if not res.get("supported"):
-            return {}
-        b = res.get("backend", "")
-        if not b:
-            return {}
-        return {"backend": b}
-
     def _glue_stream(self, arch, total_bytes, valu_per_line=4, cus=304, tag="glue"):
         """
         Profile-aware wrapper around oracle.run_glue_stream.  Legacy neutral AITER/MORI/RCCL
@@ -1015,6 +1006,9 @@ class HeteroSimStepOracle:
                     "kv_bpe": kv_bpe,
                     "precision": "fp8" if kv_bpe <= 1.05 else "bf16",
                 }
+                _res_pa = self._resolve_operator_backend("paged_attn", "gqa_decode", pa_meta["precision"], pa_meta)
+                if _res_pa.get("supported") and _res_pa.get("backend"):
+                    pa_meta["backend"] = _res_pa["backend"]
                 attn_us += self.cache.run_real_co(
                     arch, g["paged_attn"], pa_ctas, 4, kv_iters, scale_ctas_cap=cus, op_meta=pa_meta
                 )["us"]
@@ -1045,6 +1039,9 @@ class HeteroSimStepOracle:
             router_gemm_us = self._sim_gemm(M_a, m["n_routed"], H)
             topk_ctas = max(1, int(math.ceil(M_a / 12.0)))
             topk_meta = {"op_type": "topk", "M": int(M_a), "n_routed": int(m["n_routed"]), "topk": int(m["topk"])}
+            _res_tk = self._resolve_operator_backend("topk", "topk", "bf16", topk_meta)
+            if _res_tk.get("supported") and _res_tk.get("backend"):
+                topk_meta["backend"] = _res_tk["backend"]
             topk_us = self.cache.run_real_co(arch, g["topk"], topk_ctas, 4, 1, scale_ctas_cap=cus, op_meta=topk_meta)["us"]
 
             active_exp_local, eff_tok_per_exp, moe_straggler_skew = self._resolve_moe_routing(
@@ -1078,6 +1075,9 @@ class HeteroSimStepOracle:
                 "weight_bpe": moe_wb,
                 "act_bpe": 1.0 if moe_prec in ("fp8", "int8") else 2.0,
             }
+            _res_moe1 = self._resolve_operator_backend("", "fmoe", moe_prec, s1_meta)
+            if _res_moe1.get("supported") and _res_moe1.get("backend"):
+                s1_meta["backend"] = _res_moe1["backend"]
             fmoe_s1_us = self.cache.run_real_co(
                 arch, fmoe_co, fmoe_ctas_s1, 4, fmoe_k_s1, scale_ctas_cap=cus,
                 sharing_mode="moe-decode", grid_dim=(m_tiles_exp, active_exp_local, 1), op_meta=s1_meta
@@ -1103,6 +1103,9 @@ class HeteroSimStepOracle:
                     "weight_bpe": moe_wb,
                     "act_bpe": 1.0 if moe_prec in ("fp8", "int8") else 2.0,
                 }
+                _res_moe2 = self._resolve_operator_backend("", "fmoe", moe_prec, s2_meta)
+                if _res_moe2.get("supported") and _res_moe2.get("backend"):
+                    s2_meta["backend"] = _res_moe2["backend"]
                 fmoe_s2_us = self.cache.run_real_co(
                     arch, s2_co, fmoe_ctas_s2, 4, fmoe_k_s2, scale_ctas_cap=cus,
                     sharing_mode="moe-decode", grid_dim=(m_tiles_s2, active_exp_local, 1), op_meta=s2_meta

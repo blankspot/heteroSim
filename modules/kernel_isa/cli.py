@@ -30,10 +30,10 @@ def main(argv=None) -> int:
     ap.add_argument("--microarch-mode", default="fast", choices=["cycle", "fast"], help="Layer 1 mode (used when --mode cycle)")
     ap.add_argument("--gpu", default="mi300x", choices=["mi300x", "mi325x", "mi350x", "mi355x"])
     ap.add_argument("--ops-json", default="", help="Optional JSON file listing operators to evaluate")
-    ap.add_argument("--suite", default="default", choices=["default", "extended"],
-                    help="Operator suite to evaluate (extended adds activation/norm/rope/KV/quant/indexer/sampling/...)")
+    ap.add_argument("--suite", default="default", choices=["default", "extended", "full"],
+                    help="Operator suite to evaluate: default (7 core ops), extended (9 supply-chain ops), or full (default + extended)")
     ap.add_argument("--operator-backend", default="",
-                    help="Preferred operator backend: auto | atom | aiter | mori | rccl | tilelang | hipblaslt | flash_attn_rocm | triton_amd | pytorch")
+                    help="Preferred operator backend: auto | atom | aiter | mori | rccl | hip | tilelang | hipblaslt | flash_attn_rocm | triton_amd | pytorch")
     ap.add_argument("--profile-json", default="", help="Optional framework profile JSON supplying ATOM/TileLang/library backend switches")
     ap.add_argument("--catalog", default="", help="Optional operator_catalog.json path")
     ap.add_argument("--list-operators", action="store_true", help="List available catalog operators and backends, then exit")
@@ -66,9 +66,17 @@ def main(argv=None) -> int:
             from .src.op_catalog import list_available_operators, list_backends
         except ImportError:
             from modules.kernel_isa.src.op_catalog import list_available_operators, list_backends
-        if args.list_operators:
-            print(json.dumps(list_available_operators(arch=None, catalog_path=args.catalog), indent=2))
-        if args.list_backends:
+        raw_argv = argv if argv is not None else sys.argv[1:]
+        explicit_gpu = any(tok == "--gpu" or tok.startswith("--gpu=") for tok in raw_argv)
+        arch_filter = args.gpu if explicit_gpu else None
+        if args.list_operators and args.list_backends:
+            print(json.dumps({
+                "operators": list_available_operators(arch=arch_filter, catalog_path=args.catalog),
+                "backends": list_backends(catalog_path=args.catalog),
+            }, indent=2))
+        elif args.list_operators:
+            print(json.dumps(list_available_operators(arch=arch_filter, catalog_path=args.catalog), indent=2))
+        else:
             print(json.dumps(list_backends(catalog_path=args.catalog), indent=2))
         return 0
 

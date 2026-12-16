@@ -381,7 +381,7 @@ def _annotate_dag_ops(ops, prefix, prof):
             hint = ob_map.get(role) or ob_map.get(op["name"]) or ob_map.get(otype) or ""
         if hint:
             op["kernel_backend_hint"] = hint
-        if otype in ("mla_attn", "gqa_attn") and prof.get("prefer_tilelang_roles"):
+        elif otype in ("mla_attn", "gqa_attn") and prof.get("prefer_tilelang_roles"):
             if role in set(prof.get("prefer_tilelang_roles") or []) or otype in set(prof.get("prefer_tilelang_roles") or []):
                 op["kernel_backend_hint"] = "tilelang"
         annotated.append(op)

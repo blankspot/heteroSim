@@ -1495,13 +1495,64 @@ def test_operator_supply_chain_atom_tilelang_rocm_libs():
 
     # 8) Extended suite emits positive latencies + backend metadata for all new op types
     rep = evaluate_extended_operator_suite(gpu_key="mi300x", mode="fast")
-    assert len(rep.records) == len(evaluate_extended_operator_suite(gpu_key="mi300x", mode="fast").records) >= 9
+    assert len(rep.records) == 9
     op_types = {r["op_type"] for r in rep.records}
     assert {"activation", "norm", "rope", "kv_cache", "quant", "dsa_indexer", "sampling", "moe_align", "embedding"}.issubset(op_types)
     assert all(r["latency_us"] > 0.0 for r in rep.records)
     assert all(r["metadata"].get("selected_backend") for r in rep.records)
 
-    # 9) Cycle mode synthesizes L1 .htr trace for new catalog operator
+    # 8b) Regression: suite="full" combines default (7) + extended (9) = 16 ops
+    rep_full = evaluate_operator_suite(gpu_key="mi300x", mode="fast", suite="full")
+    assert len(rep_full.records) == 16
+
+    # 8c) Regression: atom_hip alias -> hip (not clobbered to atom), disabled_custom_ops "-rms_norm",
+    # disabled_backends alias normalization ("triton" -> triton_amd) & "atom" leaving standalone hip intact,
+    # custom ATOM plugin explicit match + attempts recording, kv_cache swap 2x read bytes
+    r_atom_hip = resolve_operator_backend("activation", arch="mi300x", precision="bf16", backend="atom_hip")
+    assert r_atom_hip["supported"] and r_atom_hip["backend"] == "hip" and r_atom_hip["selected_by"] == "explicit"
+
+    r_dis_norm = resolve_operator_backend(
+        "glue_rmsnorm", arch="mi300x", precision="bf16",
+        profile={"use_atom": True, "use_tilelang": True, "disabled_custom_ops": ["-rms_norm"]},
+    )
+    assert r_dis_norm["supported"] and r_dis_norm["backend"] not in ("aiter", "hip", "tilelang", "mori")
+
+    r_dis_triton = resolve_operator_backend(
+        "activation", arch="mi300x", precision="bf16",
+        profile={"use_atom": False, "use_tilelang": False, "disabled_backends": ["triton", "hip"]},
+    )
+    assert r_dis_triton["supported"] and r_dis_triton["backend"] == "pytorch"
+
+    r_dis_atom = resolve_operator_backend(
+        "activation", arch="mi300x", precision="bf16",
+        profile={"use_atom": False, "use_tilelang": False, "disabled_backends": ["atom"]},
+    )
+    assert r_dis_atom["supported"] and r_dis_atom["backend"] == "hip"
+
+    register_atom_plugin(
+        "custom_hip_gemm_v2", "hip", roles=["gemm_fp8"], arches=["gfx942"],
+        precisions=["fp8"], kernel="atom_custom_hip_gemm_v2", priority=200,
+    )
+    try:
+        r_exp = resolve_operator_backend("gemm_fp8", arch="mi300x", precision="fp8", backend="atom:custom_hip_gemm_v2")
+        assert r_exp["supported"] and r_exp["kernel_name"] == "atom_custom_hip_gemm_v2"
+        assert r_exp["selected_by"] == "explicit"
+        assert any(a.get("kernel") == "atom_custom_hip_gemm_v2" for a in r_exp["attempts"])
+    finally:
+        clear_custom_atom_plugins()
+
+    w_kv_read = estimate_operator_work("kv_cache", {"seqs": 4, "kv_len": 1024, "kv_heads": 8, "head_dim": 128, "kv_bpe": 2.0, "mode": "read"})
+    w_kv_swap = estimate_operator_work("kv_cache", {"seqs": 4, "kv_len": 1024, "kv_heads": 8, "head_dim": 128, "kv_bpe": 2.0, "mode": "swap"})
+    assert abs(w_kv_swap["hbm_bytes"] - 2.0 * w_kv_read["hbm_bytes"]) < 1e-6
+
+    # 8d) Regression: _eval_topk honors backend traits
+    t_tk_aiter = fast.run_real_co("mi300x-hf", "gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co", 32, 4, 1,
+                                  op_meta={"op_type": "topk", "M": 512, "n_routed": 256, "topk": 8, "backend": "aiter"})["us"]
+    t_tk_pt = fast.run_real_co("mi300x-hf", "gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co", 32, 4, 1,
+                               op_meta={"op_type": "topk", "M": 512, "n_routed": 256, "topk": 8, "backend": "pytorch"})["us"]
+    assert t_tk_pt > t_tk_aiter
+
+    # 9) Cycle mode synthesizes L1 .htr trace for new catalog operator & scales non-AITER real_co backend
     cyc = KernelSimCache(fidelity="fast", threads=2, workers=1)
     rc = cyc.run_operator(
         "mi300x-hf", "norm",
@@ -1509,6 +1560,40 @@ def test_operator_supply_chain_atom_tilelang_rocm_libs():
         backend="tilelang", cus=32,
     )
     assert rc["us"] > 0.0 and rc["cycles"] > 0
+    import json
+    from modules.kernel_isa import get_gpu_config
+    g300 = get_gpu_config("mi300x")
+    rc_aiter = cyc.run_real_co("mi300x-hf", g300["gemm_fp8"], 8, 4, 2, scale_ctas_cap=304,
+                               op_meta={"op_type": "gemm", "M": 128, "N": 1024, "K": 256, "backend": "aiter"})
+    rc_pt = cyc.run_real_co("mi300x-hf", g300["gemm_fp8"], 8, 4, 2, scale_ctas_cap=304,
+                            op_meta={"op_type": "gemm", "M": 128, "N": 1024, "K": 256, "backend": "pytorch"})
+    assert rc_pt["us"] > rc_aiter["us"] and rc_pt["cycles"] > rc_aiter["cycles"]
+
+    # 10) Custom HW JSON regression (fast_oracle + layer_probe)
+    from modules.kernel_isa.src.layer_probe import _resolve_gpu_hw_metrics
+    g355 = get_gpu_config("mi355x")
+    hw_native = _resolve_gpu_hw_metrics("mi355x", g355, {}, "fp8")
+    assert hw_native["hbm_peak_gbs"] >= 7999.0 and hw_native["fp8_tflops"] >= 5000.0 and hw_native["tdp_watts"] == 1400.0
+    hw_custom = _resolve_gpu_hw_metrics("mi355x", g355, {"gpu": {"cus": 512, "clock_ghz": 2.5, "hbm_peak_gbps": 10000.0, "waves_per_cu": 40, "tdp_watts": 1600.0}}, "fp8")
+    assert hw_custom["cus"] == 512.0 and hw_custom["hbm_peak_gbs"] == 10000.0 and hw_custom["max_waves_cu"] == 40.0
+
+    with tempfile.TemporaryDirectory() as td:
+        chw_path = os.path.join(td, "custom_hw.json")
+        with open(chw_path, "w", encoding="utf-8") as f:
+            json.dump({"schema": "heterosim_custom_hw_v1", "gpu": {"cus": 512, "hbm_stream_eff": 0.50, "hbm_gb": 512.0}}, f)
+        old_env = os.environ.get("HSIM_CUSTOM_HW_JSON")
+        os.environ["HSIM_CUSTOM_HW_JSON"] = chw_path
+        try:
+            f_custom = CalibratedAnalyticCache()
+            hw355 = f_custom._hw("mi355x-hf")
+            assert hw355["cus"] == 512
+            assert f_custom._effective_cap(hw355, 256) == 512
+            assert hw355["hbm_scatter_eff"] <= hw355["hbm_stream_eff"]
+        finally:
+            if old_env is None:
+                os.environ.pop("HSIM_CUSTOM_HW_JSON", None)
+            else:
+                os.environ["HSIM_CUSTOM_HW_JSON"] = old_env
     print(
         f"PASS [operator_supply_chain]: backends={sorted(backend_ids)}, roles={len(roles)}, "
         f"act_tilelang={t_tl:.2f}us < pytorch={t_pt:.2f}us, cycle_norm={rc['us']:.2f}us/{rc['cycles']}cyc"

@@ -709,9 +709,11 @@ export function buildIoConfigForGpu(gpuPresetId: string): IoFabricConfig {
     IO_SCALE_UP_PRESETS.find((p) => p.id === gpu.default_scale_up_preset)?.defaults ?? {};
   const so =
     IO_SCALE_OUT_PRESETS.find((p) => p.id === gpu.default_scale_out_preset)?.defaults ?? {};
+  // Apply scale-out before scale-up so scale-up in-network reduction (NVLS SHARP 450/900 GB/s
+  // or xGMI in_network_reduction=false) is not clobbered by scale-out IB presets.
   return {
     ...DEFAULT_IO_FABRIC,
-    ...su,
     ...so,
+    ...su,
   };
 }

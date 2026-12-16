@@ -344,7 +344,7 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
             <div className="bg-white border border-slate-200 rounded-lg p-3.5">
               <div className="text-[11px] font-medium text-slate-500">L3 Compilation Time</div>
               <div className="mt-1 text-xl font-bold font-mono text-slate-900 tabular-nums">
-                {formatFixed((report.stage_timings_s?.framework_graph ?? fw.elapsed_s) * 1000, 1)} ms
+                {formatFixed((report.stage_timings_s?.framework_graph ?? fw.elapsed_s ?? 0) * 1000, 1)} ms
               </div>
               <div className="mt-0.5 text-[11px] font-mono text-slate-500 truncate">
                 mode {fw.mode} · {prov?.graph_method ?? 'rule_spec_dag'}
@@ -1367,7 +1367,7 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
                             Inspect
                           </button>
                           <a
-                            href={`/api/artifacts/download?path=${encodeURIComponent(art.rel_path)}`}
+                            href={`/api/artifacts/read?path=${encodeURIComponent(art.rel_path)}&download=1`}
                             download={art.name}
                             className="px-2 py-1 text-[11px] font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded inline-flex items-center gap-1"
                           >

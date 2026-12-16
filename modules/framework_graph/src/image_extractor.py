@@ -667,7 +667,7 @@ def extract_backend_plugins_from_tree(root_dir):
         (("topk", "top_k"), "topk"),
         (("sampler", "sampling"), "sampling"),
         (("indexer", "dsa"), "dsa_indexer"),
-        (("attention", "attention"), "paged_attn"),
+        (("attention", "paged_attn"), "paged_attn"),
     ]
     _pkg_markers = {
         "atom": ("atom", "atom_plugin", "atom_plugins"),
@@ -700,9 +700,9 @@ def extract_backend_plugins_from_tree(root_dir):
             scanned += 1
             low = fn.lower()
             full = os.path.join(dirpath, fn)
-            if low.endswith((".dist-info",)) or low == "metadata":
+            if low == "metadata" and base_dir.endswith(".dist-info"):
                 for pkg, markers in _pkg_markers.items():
-                    if any(low.startswith(mk.replace("-", "_")) for mk in markers):
+                    if any(base_dir.startswith(mk.replace("-", "_")) or base_dir.startswith(mk) for mk in markers):
                         detected.add(pkg)
             if low.endswith((".so", ".a", ".h", ".hpp")) and "hipblaslt" in low:
                 detected.add("hipblaslt")
@@ -1420,7 +1420,7 @@ def extract_framework_profile(
             "docker_meta": docker_meta or None,
             "detected_env": {
                 k: v for k, v in {**env_map, **inline_env}.items()
-                if any(p in k for p in ("AITER", "MORI", "VLLM", "SGLANG", "ROCM", "HIP", "DEEPEP", "ATOM", "TILELANG", "TRITON", "HIPBLAS", "FLASH"))
+                if any(p in k for p in ("AITER", "MORI", "VLLM", "SGLANG", "ROCM", "HIP", "DEEPEP", "ATOM", "TILELANG", "TRITON", "HIPBLAS", "FLASH", "OPERATOR_BACKENDS", "DISABLED_BACKENDS"))
             },
             "extracted_fields": extracted_count,
             "total_tracked_fields": len(tracked_keys),
