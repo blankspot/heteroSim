@@ -1,4 +1,5 @@
 {
+  "schema_version": "3.0",
   "modes": {
     "framework_graph": "cycle",
     "kernel_isa": "cycle",
@@ -19,6 +20,7 @@
     "num_requests": 18,
     "mtp_k": 1,
     "mtp_alpha": 0.80,
-    "seed": 42
+    "seed": 42,
+    "schema_version": "3.0"
   }
 }

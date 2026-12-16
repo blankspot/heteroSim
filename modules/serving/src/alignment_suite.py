@@ -384,6 +384,7 @@ def run_axis4_mtp_speculative(cache):
         "axis": "Axis 4: DeepSeek-V3 NEXTN MTP Speculative Ablation (8x MI300X)",
         "all_in_band": in_band,
         "ref_speedup_band": [band_lo, band_hi],
+        "workload": {"isl": 3200, "osl": 256, "ref_isl": 3200, "ref_osl": 800, "concurrencies": [1, 8, 32]},
         "accuracy_ok": in_band,
         "cases": cases,
     }
@@ -664,7 +665,7 @@ def write_markdown_report(report, out_md):
 
     def d0(x):
         if _skipped(x): return "—"
-        return "7 份实测 Profile CLI/Env 提取与字段一致"
+        return f"{len(x.get('cases', []))} 份实测 Profile CLI/Env 提取与字段一致"
 
     def d1(x):
         if _skipped(x): return "—"
@@ -692,7 +693,9 @@ def write_markdown_report(report, out_md):
     def d4(x):
         if _skipped(x): return "—"
         band = x.get("ref_speedup_band", [1.2, 2.1])
-        return f"3200/800 加速比落入实测 {band[0]}x-{band[1]}x 区间"
+        wl = x.get("workload") or {}
+        run_isl, run_osl = wl.get("isl", 3200), wl.get("osl", 256)
+        return f"{run_isl}/{run_osl} 加速比落入实测 3200/800 {band[0]}x-{band[1]}x 区间"
 
     def d5(x):
         if _skipped(x): return "—"
@@ -772,9 +775,10 @@ def write_markdown_report(report, out_md):
                 f"| {c['model']} | {c['ref_int4_speedup']:.3f}x | {c['sim_int4_speedup']:.3f}x | {c['int4_err_pct']:+.1f}% | {c['ref_int3_speedup']:.3f}x | {c['sim_int3_speedup']:.3f}x | {c['int3_err_pct']:+.1f}% |"
             )
     if a4 and a4.get("cases"):
+        wl4 = a4.get("workload") or {}
         lines += [
             "",
-            "### Axis 4: DeepSeek-V3 NEXTN MTP (SGLang v0.5.0rc0, 8x MI300X, 3200/800)",
+            f"### Axis 4: DeepSeek-V3 NEXTN MTP (SGLang v0.5.0rc0, 8x MI300X, 运行 {wl4.get('isl', 3200)}/{wl4.get('osl', 256)} vs 实测 3200/800)",
             "| 并发 | 基线吞吐 (tok/s) | MTP 吞吐 (tok/s) | 仿真加速比 | 实测加速区间 |",
             "| ---: | ---: | ---: | ---: | :--- |",
         ]
@@ -846,7 +850,8 @@ def main():
     ap.add_argument("--threads", type=int, default=0,
                     help="Microarch threads per sim (0=auto resource planner)")
     ap.add_argument("--cal-file", default=default_cal)
-    ap.add_argument("--serving-mode", default="cycle", choices=["cycle", "fast"], help="Layer 4 serving mode (cycle=DES, fast=steady-state)")
+    ap.add_argument("--serving-mode", default="cycle", choices=["cycle", "fast"],
+                    help="Layer 4 serving mode for Axes 1-5 (cycle=DES, fast=steady-state; Axes 6-7 use steady-state/PD/step models)")
     ap.add_argument("--no-cal", action="store_true")
     ap.add_argument("--fast-axis2", action="store_true",
                     help="SMOKE only: truncate Axis 2 to C=64/OSL=4096 (never reports accuracy PASS)")

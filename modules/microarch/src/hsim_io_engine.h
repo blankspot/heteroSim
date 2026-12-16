@@ -198,6 +198,7 @@ struct Edge {
   double bw = 0.0, latency = 0.0, wire_eff = 1.0;
   int mtu = 4096;
   long long credit = 0;
+  long long buffer_bytes = 0;
 };
 
 struct Flow {
@@ -316,7 +317,8 @@ struct SimResult {
   int pfc_xoff_frames = 0, pfc_xon_frames = 0;
   int pfc_deadlock_events = 0, pfc_deadlock_watchdog_breaks = 0;
   double pfc_deadlock_cycles = 0.0;
-  int switch_count = 0, switch_buffer_peak_bytes = 0;
+  int switch_count = 0;
+  long long switch_buffer_peak_bytes = 0;
   int switch_buffer_headroom_hits = 0, switch_buffer_pool_hits = 0;
   std::map<int, int> pfc_pause_frames_by_priority;
   std::set<int> pfc_priorities_seen;
@@ -999,7 +1001,7 @@ inline void run_packet_mode(const std::vector<Flow>& flows, const Params& P, Sim
   R.switch_buffer_headroom_hits = 0;
   R.switch_buffer_pool_hits = 0;
   for (const auto& kv : sw_state) {
-    R.switch_buffer_peak_bytes = std::max(R.switch_buffer_peak_bytes, (int)kv.second.peak);
+    R.switch_buffer_peak_bytes = std::max(R.switch_buffer_peak_bytes, kv.second.peak);
     R.switch_buffer_headroom_hits += kv.second.headroom_hits;
     R.switch_buffer_pool_hits += kv.second.pool_hits;
   }
@@ -1044,7 +1046,8 @@ inline void write_result_json(const std::string& path, const std::vector<Flow>& 
     o << "    {\"edge\": {\"link_id\": \"" << jesc(e.link_id) << "\", \"kind\": \"" << jesc(e.kind)
       << "\", \"src\": \"" << jesc(e.src) << "\", \"dst\": \"" << jesc(e.dst)
       << "\", \"bandwidth_gbps\": " << e.bw << ", \"latency_us\": " << e.latency
-      << ", \"mtu_bytes\": " << e.mtu << ", \"credit_bytes\": " << e.credit << "}"
+      << ", \"mtu_bytes\": " << e.mtu << ", \"credit_bytes\": " << e.credit
+      << ", \"buffer_bytes\": " << e.buffer_bytes << "}"
       << ", \"busy_us\": " << st.busy_us << ", \"tx_bytes\": " << st.tx_bytes
       << ", \"num_flows\": " << st.num_flows << ", \"packets\": " << st.packets
       << ", \"queue_delay_sum\": " << st.queue_delay_sum
@@ -1061,6 +1064,7 @@ inline void write_result_json(const std::string& path, const std::vector<Flow>& 
     o << "\n";
   }
   o << "  ],\n  \"dcqcn\": {\"enabled\": " << (R.dcqcn_enabled ? "true" : "false")
+    << (R.packet_mode_fallback ? ", \"fallback_to_flow\": true" : "")
     << ", \"alpha\": " << P.dcqcn.alpha
     << ", \"alpha_init\": " << P.dcqcn.alpha_init << ", \"alpha_g\": " << P.dcqcn.alpha_g
     << ", \"ecn_mode\": \"" << jesc(P.dcqcn.ecn_mode) << "\""
@@ -1161,7 +1165,7 @@ inline bool load_trace(const std::string& path, std::vector<Flow>& flows, Params
       P.dcqcn.ecn_min_us = jnum(dj->get("ecn_min_us"), P.dcqcn.ecn_min_us);
       P.dcqcn.ecn_max_us = jnum(dj->get("ecn_max_us"), P.dcqcn.ecn_max_us);
       P.dcqcn.ecn_max_prob = jnum(dj->get("ecn_max_prob"), P.dcqcn.ecn_max_prob);
-      P.dcqcn.pfc_enable = (int)jnum(dj->get("pfc_enable"), P.dcqcn.pfc_enable);
+      P.dcqcn.pfc_enable = jbool(dj->get("pfc_enable"), P.dcqcn.pfc_enable != 0) ? 1 : 0;
       P.dcqcn.pfc_quantum_us = jnum(dj->get("pfc_quantum_us"), P.dcqcn.pfc_quantum_us);
       P.dcqcn.pfc_watchdog_us = jnum(dj->get("pfc_watchdog_us"), P.dcqcn.pfc_watchdog_us);
       P.dcqcn.qcn_state_machine = jbool(dj->get("qcn_state_machine"), P.dcqcn.qcn_state_machine);
@@ -1205,6 +1209,7 @@ inline bool load_trace(const std::string& path, std::vector<Flow>& flows, Params
         ed.wire_eff = jnum(e.get("wire_efficiency"), 1.0);
         ed.mtu = (int)jnum(e.get("mtu_bytes"), 4096.0);
         ed.credit = (long long)jnum(e.get("credit_bytes"), 0.0);
+        ed.buffer_bytes = (long long)jnum(e.get("buffer_bytes"), 0.0);
         f.edges.push_back(ed);
       }
     }

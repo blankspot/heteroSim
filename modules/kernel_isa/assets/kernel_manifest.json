@@ -2,12 +2,12 @@
   "version": "1.7+",
   "total_kernels": 50,
   "decode_ok": 50,
-  "role_ok": 44,
+  "role_ok": 42,
   "best_by_arch": {
     "gfx942": {
       "allreduce": {
         "filename": "all_reduce.co",
-        "path": "tools/real_aiter_co/all_reduce.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/all_reduce.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "allreduce",
@@ -37,7 +37,7 @@
       },
       "allreduce_rmsnorm": {
         "filename": "allreduce_rmsnorm_N8192.co",
-        "path": "tools/real_aiter_co/allreduce_rmsnorm_N8192.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/allreduce_rmsnorm_N8192.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "allreduce_rmsnorm",
@@ -67,7 +67,7 @@
       },
       "fmha_bwd": {
         "filename": "gfx942_fmha_v3_bwd_bwd_hd192_128_bf16_rtna_pssk_group.co",
-        "path": "tools/real_aiter_co/gfx942_fmha_v3_bwd_bwd_hd192_128_bf16_rtna_pssk_group.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_fmha_v3_bwd_bwd_hd192_128_bf16_rtna_pssk_group.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "fmha_bwd",
@@ -97,7 +97,7 @@
       },
       "fmha_prefill": {
         "filename": "gfx942_fmha_v4_fwd_fwd_hd128_i8fp8.co",
-        "path": "tools/real_aiter_co/gfx942_fmha_v4_fwd_fwd_hd128_i8fp8.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_fmha_v4_fwd_fwd_hd128_i8fp8.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "fmha_prefill",
@@ -127,7 +127,7 @@
       },
       "fmoe_fp8": {
         "filename": "fmoe_fp8_blockscale_g1u1_subGU_256.co",
-        "path": "tools/real_aiter_co/fmoe_fp8_blockscale_g1u1_subGU_256.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/fmoe_fp8_blockscale_g1u1_subGU_256.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "fmoe_fp8",
@@ -157,7 +157,7 @@
       },
       "fmoe_other": {
         "filename": "gfx942_fmoe_b16.co",
-        "path": "tools/real_aiter_co/gfx942_fmoe_b16.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_fmoe_b16.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "fmoe_other",
@@ -187,7 +187,7 @@
       },
       "gemm_bf16": {
         "filename": "gfx942_bf16gemm_bf16gemm_fp32bf16_tn_80x64_bshuffle_splitk_clean.co",
-        "path": "tools/real_aiter_co/gfx942_bf16gemm_bf16gemm_fp32bf16_tn_80x64_bshuffle_splitk_clean.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_bf16gemm_bf16gemm_fp32bf16_tn_80x64_bshuffle_splitk_clean.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "gemm_bf16",
@@ -217,7 +217,7 @@
       },
       "gemm_fp8": {
         "filename": "fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
-        "path": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "gemm_fp8",
@@ -247,7 +247,7 @@
       },
       "gemm_fp8_skinny": {
         "filename": "gfx942_gemm_a8w8_m128_splitK.co",
-        "path": "tools/real_aiter_co/gfx942_gemm_a8w8_m128_splitK.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_gemm_a8w8_m128_splitK.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "gemm_fp8_skinny",
@@ -277,7 +277,7 @@
       },
       "gemm_int8": {
         "filename": "gfx942_i8gemm_I8gemm_bf16_perTokenI8_BpreShuffle_80x128.co",
-        "path": "tools/real_aiter_co/gfx942_i8gemm_I8gemm_bf16_perTokenI8_BpreShuffle_80x128.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_i8gemm_I8gemm_bf16_perTokenI8_BpreShuffle_80x128.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "gemm_int8",
@@ -307,7 +307,7 @@
       },
       "mla_decode": {
         "filename": "gfx942_mla_a8w8_qh16_qseqlen1_gqaratio16_ps.co",
-        "path": "tools/real_aiter_co/gfx942_mla_a8w8_qh16_qseqlen1_gqaratio16_ps.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_mla_a8w8_qh16_qseqlen1_gqaratio16_ps.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "mla_decode",
@@ -337,7 +337,7 @@
       },
       "mla_decode_mtp": {
         "filename": "gfx942_mla_a8w8_qh16_qseqlen4_gqaratio16_ps.co",
-        "path": "tools/real_aiter_co/gfx942_mla_a8w8_qh16_qseqlen4_gqaratio16_ps.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_mla_a8w8_qh16_qseqlen4_gqaratio16_ps.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "mla_decode_mtp",
@@ -367,7 +367,7 @@
       },
       "other": {
         "filename": "gfx942_mhc_seam_mhc_seam_v3_b2.co",
-        "path": "tools/real_aiter_co/gfx942_mhc_seam_mhc_seam_v3_b2.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_mhc_seam_mhc_seam_v3_b2.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "other",
@@ -397,7 +397,7 @@
       },
       "paged_attn": {
         "filename": "pa_bf16_gqa8_mtp_msk1.co",
-        "path": "tools/real_aiter_co/pa_bf16_gqa8_mtp_msk1.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/pa_bf16_gqa8_mtp_msk1.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "paged_attn",
@@ -427,7 +427,7 @@
       },
       "topk": {
         "filename": "gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co",
-        "path": "tools/real_aiter_co/gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co",
         "arch": "gfx942",
         "source": "local_scan",
         "role": "topk",
@@ -459,7 +459,7 @@
     "gfx950": {
       "fmha_bwd": {
         "filename": "gfx950_fmha_v3_bwd_bwd_hd64_fp16_causal_a32_pssk.co",
-        "path": "tools/real_aiter_co/gfx950_fmha_v3_bwd_bwd_hd64_fp16_causal_a32_pssk.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_fmha_v3_bwd_bwd_hd64_fp16_causal_a32_pssk.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "fmha_bwd",
@@ -489,7 +489,7 @@
       },
       "fmha_prefill": {
         "filename": "gfx950_fmha_v3_fwd_fwd_hd256_fp8_causal_group.co",
-        "path": "tools/real_aiter_co/gfx950_fmha_v3_fwd_fwd_hd256_fp8_causal_group.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_fmha_v3_fwd_fwd_hd256_fp8_causal_group.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "fmha_prefill",
@@ -519,7 +519,7 @@
       },
       "fmoe_fp8": {
         "filename": "gfx950_fmoe_fp8_blockscale_g1u1_subGU_256.co",
-        "path": "tools/real_aiter_co/gfx950_fmoe_fp8_blockscale_g1u1_subGU_256.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_fmoe_fp8_blockscale_g1u1_subGU_256.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "fmoe_fp8",
@@ -549,7 +549,7 @@
       },
       "gemm_bf16": {
         "filename": "gfx950_bf16gemm_bf16gemm_fp32bf16_tn_64x64_splitk_clean.co",
-        "path": "tools/real_aiter_co/gfx950_bf16gemm_bf16gemm_fp32bf16_tn_64x64_splitk_clean.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_bf16gemm_bf16gemm_fp32bf16_tn_64x64_splitk_clean.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "gemm_bf16",
@@ -578,13 +578,13 @@
         "role_match": true
       },
       "gemm_fp4": {
-        "filename": "gfx950_f4f6gemm_f4f6gemm_bf16_per1x32Fp4Fp6_m3072_n12288_k16384_m44.co",
-        "path": "tools/real_aiter_co/gfx950_f4f6gemm_f4f6gemm_bf16_per1x32Fp4Fp6_m3072_n12288_k16384_m44.co",
+        "filename": "f4gemm_bf16_per1x32Fp4_BpreShuffle_128x128.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/f4gemm_bf16_per1x32Fp4_BpreShuffle_128x128.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "gemm_fp4",
-        "tile_bm": null,
-        "tile_bn": null,
+        "tile_bm": 128,
+        "tile_bn": 128,
         "tile_bk": 128,
         "mla_qh": null,
         "head_dim": null,
@@ -596,20 +596,20 @@
         "precision": "fp4",
         "audit": {
           "ok": true,
-          "vgprs": 256,
-          "lds_bytes": 122880,
-          "cfg_blocks": 4,
-          "cfg_loops": 1,
+          "vgprs": 512,
+          "lds_bytes": 163840,
+          "cfg_blocks": 10,
+          "cfg_loops": 3,
           "decoded_pct": 100.0,
           "unk_opcodes": 0,
-          "mfma_static": 1280,
-          "vmem_static": 292
+          "mfma_static": 256,
+          "vmem_static": 126
         },
         "role_match": true
       },
       "gemm_fp6": {
         "filename": "gfx950_f6gemm_f6gemm_bf16_per1x32Fp6_m3072_n12288_k32768_m82b12.co",
-        "path": "tools/real_aiter_co/gfx950_f6gemm_f6gemm_bf16_per1x32Fp6_m3072_n12288_k32768_m82b12.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_f6gemm_f6gemm_bf16_per1x32Fp6_m3072_n12288_k32768_m82b12.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "gemm_fp6",
@@ -639,7 +639,7 @@
       },
       "gemm_fp8": {
         "filename": "gfx950_fp8gemm_blockscale_fp8gemm_bf16_blockscale_BpreShuffle_80x128.co",
-        "path": "tools/real_aiter_co/gfx950_fp8gemm_blockscale_fp8gemm_bf16_blockscale_BpreShuffle_80x128.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_fp8gemm_blockscale_fp8gemm_bf16_blockscale_BpreShuffle_80x128.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "gemm_fp8",
@@ -669,7 +669,7 @@
       },
       "gemm_fp8_skinny": {
         "filename": "gfx950_a16w8gemm_a16w8gemm_bf16_fp8_n8192_k2048_m7.co",
-        "path": "tools/real_aiter_co/gfx950_a16w8gemm_a16w8gemm_bf16_fp8_n8192_k2048_m7.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_a16w8gemm_a16w8gemm_bf16_fp8_n8192_k2048_m7.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "gemm_fp8_skinny",
@@ -699,7 +699,7 @@
       },
       "gemm_int8": {
         "filename": "gfx950_i8gemm_I8gemm_bf16_perTokenI8_BpreShuffle_80x128.co",
-        "path": "tools/real_aiter_co/gfx950_i8gemm_I8gemm_bf16_perTokenI8_BpreShuffle_80x128.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_i8gemm_I8gemm_bf16_perTokenI8_BpreShuffle_80x128.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "gemm_int8",
@@ -729,7 +729,7 @@
       },
       "mla_decode": {
         "filename": "mla_v4_a8w8_qh64_ps_gfx950.co",
-        "path": "tools/real_aiter_co/mla_v4_a8w8_qh64_ps_gfx950.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/mla_v4_a8w8_qh64_ps_gfx950.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "mla_decode",
@@ -759,7 +759,7 @@
       },
       "mla_decode_mtp": {
         "filename": "gfx950_mla_mla_a8w8_qh16_qseqlen4_gqaratio16_lse_v3_ps.co",
-        "path": "tools/real_aiter_co/gfx950_mla_mla_a8w8_qh16_qseqlen4_gqaratio16_lse_v3_ps.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_mla_mla_a8w8_qh16_qseqlen4_gqaratio16_lse_v3_ps.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "mla_decode_mtp",
@@ -789,7 +789,7 @@
       },
       "pa_reduce": {
         "filename": "gfx950_reduce_pa_p16_d128_8w_reduce_ps_auto_bf16.co",
-        "path": "tools/real_aiter_co/gfx950_reduce_pa_p16_d128_8w_reduce_ps_auto_bf16.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_reduce_pa_p16_d128_8w_reduce_ps_auto_bf16.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "pa_reduce",
@@ -819,7 +819,7 @@
       },
       "paged_attn": {
         "filename": "gfx950_pa_pa_bf16_pertokenInt8_gqa16_1tg_4w_mtp_msk1_ps.co",
-        "path": "tools/real_aiter_co/gfx950_pa_pa_bf16_pertokenInt8_gqa16_1tg_4w_mtp_msk1_ps.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_pa_pa_bf16_pertokenInt8_gqa16_1tg_4w_mtp_msk1_ps.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "paged_attn",
@@ -849,7 +849,7 @@
       },
       "topk": {
         "filename": "gfx950_topksoftmax_topksoftmax_4x384x8.co",
-        "path": "tools/real_aiter_co/gfx950_topksoftmax_topksoftmax_4x384x8.co",
+        "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_topksoftmax_topksoftmax_4x384x8.co",
         "arch": "gfx950",
         "source": "local_scan",
         "role": "topk",
@@ -882,7 +882,7 @@
   "kernels": [
     {
       "filename": "MLA_A16W16_64mx1_16nx1_QH16.co",
-      "path": "tools/real_aiter_co/MLA_A16W16_64mx1_16nx1_QH16.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/MLA_A16W16_64mx1_16nx1_QH16.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "mla_decode",
@@ -915,7 +915,7 @@
     },
     {
       "filename": "all_reduce.co",
-      "path": "tools/real_aiter_co/all_reduce.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/all_reduce.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "allreduce",
@@ -945,7 +945,7 @@
     },
     {
       "filename": "allreduce_rmsnorm_N8192.co",
-      "path": "tools/real_aiter_co/allreduce_rmsnorm_N8192.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/allreduce_rmsnorm_N8192.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "allreduce_rmsnorm",
@@ -975,7 +975,7 @@
     },
     {
       "filename": "allreduce_rmsnorm_qnt_N8192.co",
-      "path": "tools/real_aiter_co/allreduce_rmsnorm_qnt_N8192.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/allreduce_rmsnorm_qnt_N8192.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "allreduce_rmsnorm",
@@ -1005,7 +1005,7 @@
     },
     {
       "filename": "f4gemm_bf16_per1x32Fp4_BpreShuffle_128x128.co",
-      "path": "tools/real_aiter_co/f4gemm_bf16_per1x32Fp4_BpreShuffle_128x128.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/f4gemm_bf16_per1x32Fp4_BpreShuffle_128x128.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "gemm_fp4",
@@ -1035,7 +1035,7 @@
     },
     {
       "filename": "fmoe_fp8_blockscale_g1u1_subGU_256.co",
-      "path": "tools/real_aiter_co/fmoe_fp8_blockscale_g1u1_subGU_256.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/fmoe_fp8_blockscale_g1u1_subGU_256.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "fmoe_fp8",
@@ -1065,7 +1065,7 @@
     },
     {
       "filename": "fmoe_int4fp8_subGU_256_gelu.co",
-      "path": "tools/real_aiter_co/fmoe_int4fp8_subGU_256_gelu.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/fmoe_int4fp8_subGU_256_gelu.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "fmoe_fp8",
@@ -1095,7 +1095,7 @@
     },
     {
       "filename": "fmoe_stage1_fp8_128x128_pf3.co",
-      "path": "tools/real_aiter_co/fmoe_stage1_fp8_128x128_pf3.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/fmoe_stage1_fp8_128x128_pf3.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "fmoe_fp8",
@@ -1128,7 +1128,7 @@
     },
     {
       "filename": "fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
-      "path": "tools/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/fp8gemm_bf16_blockscale_BpreShuffle_128x128.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "gemm_fp8",
@@ -1158,7 +1158,7 @@
     },
     {
       "filename": "fwd_hd128_bf16_causal_rtna.co",
-      "path": "tools/real_aiter_co/fwd_hd128_bf16_causal_rtna.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/fwd_hd128_bf16_causal_rtna.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "fmha_prefill",
@@ -1188,7 +1188,7 @@
     },
     {
       "filename": "gfx942_allreduce_layernorm_N8192.co",
-      "path": "tools/real_aiter_co/gfx942_allreduce_layernorm_N8192.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_allreduce_layernorm_N8192.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "allreduce_rmsnorm",
@@ -1218,7 +1218,7 @@
     },
     {
       "filename": "gfx942_bf16gemm_bf16gemm_fp32bf16_tn_80x64_bshuffle_splitk_clean.co",
-      "path": "tools/real_aiter_co/gfx942_bf16gemm_bf16gemm_fp32bf16_tn_80x64_bshuffle_splitk_clean.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_bf16gemm_bf16gemm_fp32bf16_tn_80x64_bshuffle_splitk_clean.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "gemm_bf16",
@@ -1248,7 +1248,7 @@
     },
     {
       "filename": "gfx942_flatmm_uk_gfx9_f16f8_128x256x128_1x4x1_16x16x32.co",
-      "path": "tools/real_aiter_co/gfx942_flatmm_uk_gfx9_f16f8_128x256x128_1x4x1_16x16x32.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_flatmm_uk_gfx9_f16f8_128x256x128_1x4x1_16x16x32.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "gemm_fp8",
@@ -1278,7 +1278,7 @@
     },
     {
       "filename": "gfx942_fmha_v3_bwd_bwd_hd192_128_bf16_rtna_pssk_group.co",
-      "path": "tools/real_aiter_co/gfx942_fmha_v3_bwd_bwd_hd192_128_bf16_rtna_pssk_group.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_fmha_v3_bwd_bwd_hd192_128_bf16_rtna_pssk_group.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "fmha_bwd",
@@ -1308,7 +1308,7 @@
     },
     {
       "filename": "gfx942_fmha_v4_fwd_fwd_hd128_i8fp8.co",
-      "path": "tools/real_aiter_co/gfx942_fmha_v4_fwd_fwd_hd128_i8fp8.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_fmha_v4_fwd_fwd_hd128_i8fp8.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "fmha_prefill",
@@ -1338,7 +1338,7 @@
     },
     {
       "filename": "gfx942_fmoe_b16.co",
-      "path": "tools/real_aiter_co/gfx942_fmoe_b16.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_fmoe_b16.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "fmoe_other",
@@ -1368,7 +1368,7 @@
     },
     {
       "filename": "gfx942_fmoe_int8_g1u0.co",
-      "path": "tools/real_aiter_co/gfx942_fmoe_int8_g1u0.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_fmoe_int8_g1u0.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "fmoe_other",
@@ -1398,7 +1398,7 @@
     },
     {
       "filename": "gfx942_gemm_a8w8_m128_splitK.co",
-      "path": "tools/real_aiter_co/gfx942_gemm_a8w8_m128_splitK.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_gemm_a8w8_m128_splitK.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "gemm_fp8_skinny",
@@ -1428,7 +1428,7 @@
     },
     {
       "filename": "gfx942_i8gemm_I8gemm_bf16_perTokenI8_BpreShuffle_80x128.co",
-      "path": "tools/real_aiter_co/gfx942_i8gemm_I8gemm_bf16_perTokenI8_BpreShuffle_80x128.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_i8gemm_I8gemm_bf16_perTokenI8_BpreShuffle_80x128.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "gemm_int8",
@@ -1458,7 +1458,7 @@
     },
     {
       "filename": "gfx942_mhc_seam_mhc_seam_v3_b2.co",
-      "path": "tools/real_aiter_co/gfx942_mhc_seam_mhc_seam_v3_b2.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_mhc_seam_mhc_seam_v3_b2.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "other",
@@ -1488,7 +1488,7 @@
     },
     {
       "filename": "gfx942_mla_a8w8_qh16_qseqlen1_gqaratio16_ps.co",
-      "path": "tools/real_aiter_co/gfx942_mla_a8w8_qh16_qseqlen1_gqaratio16_ps.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_mla_a8w8_qh16_qseqlen1_gqaratio16_ps.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "mla_decode",
@@ -1518,7 +1518,7 @@
     },
     {
       "filename": "gfx942_mla_a8w8_qh16_qseqlen4_gqaratio16_ps.co",
-      "path": "tools/real_aiter_co/gfx942_mla_a8w8_qh16_qseqlen4_gqaratio16_ps.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_mla_a8w8_qh16_qseqlen4_gqaratio16_ps.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "mla_decode_mtp",
@@ -1548,7 +1548,7 @@
     },
     {
       "filename": "gfx942_mla_a8w8_qh64_qseqlen1_gqaratio64_v3_ps.co",
-      "path": "tools/real_aiter_co/gfx942_mla_a8w8_qh64_qseqlen1_gqaratio64_v3_ps.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_mla_a8w8_qh64_qseqlen1_gqaratio64_v3_ps.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "mla_decode",
@@ -1581,7 +1581,7 @@
     },
     {
       "filename": "gfx942_pa_a16w8_b16_2tg_g8_f8.co",
-      "path": "tools/real_aiter_co/gfx942_pa_a16w8_b16_2tg_g8_f8.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_pa_a16w8_b16_2tg_g8_f8.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "paged_attn",
@@ -1611,7 +1611,7 @@
     },
     {
       "filename": "gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co",
-      "path": "tools/real_aiter_co/gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "topk",
@@ -1641,7 +1641,7 @@
     },
     {
       "filename": "gfx942_topk_per_row_prefill_asm_top_k_per_row_prefill.co",
-      "path": "tools/real_aiter_co/gfx942_topk_per_row_prefill_asm_top_k_per_row_prefill.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx942_topk_per_row_prefill_asm_top_k_per_row_prefill.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "topk",
@@ -1671,7 +1671,7 @@
     },
     {
       "filename": "gfx950_a16w8gemm_a16w8gemm_bf16_fp8_n8192_k2048_m7.co",
-      "path": "tools/real_aiter_co/gfx950_a16w8gemm_a16w8gemm_bf16_fp8_n8192_k2048_m7.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_a16w8gemm_a16w8gemm_bf16_fp8_n8192_k2048_m7.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "gemm_fp8_skinny",
@@ -1701,7 +1701,7 @@
     },
     {
       "filename": "gfx950_bf16gemm_bf16gemm_fp32bf16_tn_64x64_splitk_clean.co",
-      "path": "tools/real_aiter_co/gfx950_bf16gemm_bf16gemm_fp32bf16_tn_64x64_splitk_clean.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_bf16gemm_bf16gemm_fp32bf16_tn_64x64_splitk_clean.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "gemm_bf16",
@@ -1731,7 +1731,7 @@
     },
     {
       "filename": "gfx950_f4f6gemm_f4f6gemm_bf16_per1x32Fp4Fp6_m3072_n12288_k16384_m44.co",
-      "path": "tools/real_aiter_co/gfx950_f4f6gemm_f4f6gemm_bf16_per1x32Fp4Fp6_m3072_n12288_k16384_m44.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_f4f6gemm_f4f6gemm_bf16_per1x32Fp4Fp6_m3072_n12288_k16384_m44.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "gemm_fp4",
@@ -1757,11 +1757,14 @@
         "mfma_static": 1280,
         "vmem_static": 292
       },
-      "role_match": true
+      "role_match": false,
+      "role_reject_reasons": [
+        "mixed fp4/fp6 kernel excluded from pure gemm_fp4 role"
+      ]
     },
     {
       "filename": "gfx950_f4gemm_bf16_per1x32Fp4_BpreShuffle_128x128.co",
-      "path": "tools/real_aiter_co/gfx950_f4gemm_bf16_per1x32Fp4_BpreShuffle_128x128.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_f4gemm_bf16_per1x32Fp4_BpreShuffle_128x128.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "gemm_fp4",
@@ -1791,7 +1794,7 @@
     },
     {
       "filename": "gfx950_f6f4gemm_f6f4gemm_bf16_per1x32Fp6Fp4_dmabig_m82_s3_nt.co",
-      "path": "tools/real_aiter_co/gfx950_f6f4gemm_f6f4gemm_bf16_per1x32Fp6Fp4_dmabig_m82_s3_nt.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_f6f4gemm_f6f4gemm_bf16_per1x32Fp6Fp4_dmabig_m82_s3_nt.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "gemm_fp4",
@@ -1817,11 +1820,14 @@
         "mfma_static": 1152,
         "vmem_static": 464
       },
-      "role_match": true
+      "role_match": false,
+      "role_reject_reasons": [
+        "mixed fp4/fp6 kernel excluded from pure gemm_fp4 role"
+      ]
     },
     {
       "filename": "gfx950_f6gemm_f6gemm_bf16_per1x32Fp6_m3072_n12288_k32768_m82b12.co",
-      "path": "tools/real_aiter_co/gfx950_f6gemm_f6gemm_bf16_per1x32Fp6_m3072_n12288_k32768_m82b12.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_f6gemm_f6gemm_bf16_per1x32Fp6_m3072_n12288_k32768_m82b12.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "gemm_fp6",
@@ -1851,7 +1857,7 @@
     },
     {
       "filename": "gfx950_f8_block_scale_mi350_x128.co",
-      "path": "tools/real_aiter_co/gfx950_f8_block_scale_mi350_x128.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_f8_block_scale_mi350_x128.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "gemm_fp8",
@@ -1881,7 +1887,7 @@
     },
     {
       "filename": "gfx950_fmha_v3_bwd_bwd_hd64_fp16_causal_a32_pssk.co",
-      "path": "tools/real_aiter_co/gfx950_fmha_v3_bwd_bwd_hd64_fp16_causal_a32_pssk.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_fmha_v3_bwd_bwd_hd64_fp16_causal_a32_pssk.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "fmha_bwd",
@@ -1911,7 +1917,7 @@
     },
     {
       "filename": "gfx950_fmha_v3_fwd_fwd_hd256_fp8_causal_group.co",
-      "path": "tools/real_aiter_co/gfx950_fmha_v3_fwd_fwd_hd256_fp8_causal_group.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_fmha_v3_fwd_fwd_hd256_fp8_causal_group.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "fmha_prefill",
@@ -1941,7 +1947,7 @@
     },
     {
       "filename": "gfx950_fmha_v4_fwd_fwd_hd128_i8fp8_sparse_256x128.co",
-      "path": "tools/real_aiter_co/gfx950_fmha_v4_fwd_fwd_hd128_i8fp8_sparse_256x128.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_fmha_v4_fwd_fwd_hd128_i8fp8_sparse_256x128.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "fmha_prefill",
@@ -1975,7 +1981,7 @@
     },
     {
       "filename": "gfx950_fmoe_2stages_tokenFp8_doweight_g1u1_96x128_pf2.co",
-      "path": "tools/real_aiter_co/gfx950_fmoe_2stages_tokenFp8_doweight_g1u1_96x128_pf2.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_fmoe_2stages_tokenFp8_doweight_g1u1_96x128_pf2.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "fmoe_fp8",
@@ -2005,7 +2011,7 @@
     },
     {
       "filename": "gfx950_fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_ps_64x256.co",
-      "path": "tools/real_aiter_co/gfx950_fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_ps_64x256.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_ps_64x256.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "fmoe_fp8",
@@ -2035,7 +2041,7 @@
     },
     {
       "filename": "gfx950_fmoe_fp8_blockscale_g1u1_subGU_256.co",
-      "path": "tools/real_aiter_co/gfx950_fmoe_fp8_blockscale_g1u1_subGU_256.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_fmoe_fp8_blockscale_g1u1_subGU_256.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "fmoe_fp8",
@@ -2065,7 +2071,7 @@
     },
     {
       "filename": "gfx950_fmoe_stage1_fp8_blockscale_128x128_pf3.co",
-      "path": "tools/real_aiter_co/gfx950_fmoe_stage1_fp8_blockscale_128x128_pf3.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_fmoe_stage1_fp8_blockscale_128x128_pf3.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "fmoe_fp8",
@@ -2098,7 +2104,7 @@
     },
     {
       "filename": "gfx950_fp8gemm_blockscale_fp8gemm_bf16_blockscale_BpreShuffle_80x128.co",
-      "path": "tools/real_aiter_co/gfx950_fp8gemm_blockscale_fp8gemm_bf16_blockscale_BpreShuffle_80x128.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_fp8gemm_blockscale_fp8gemm_bf16_blockscale_BpreShuffle_80x128.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "gemm_fp8",
@@ -2128,7 +2134,7 @@
     },
     {
       "filename": "gfx950_i8gemm_I8gemm_bf16_perTokenI8_BpreShuffle_80x128.co",
-      "path": "tools/real_aiter_co/gfx950_i8gemm_I8gemm_bf16_perTokenI8_BpreShuffle_80x128.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_i8gemm_I8gemm_bf16_perTokenI8_BpreShuffle_80x128.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "gemm_int8",
@@ -2158,7 +2164,7 @@
     },
     {
       "filename": "gfx950_mla_mla_a8w8_qh16_qseqlen4_gqaratio16_lse_v3_ps.co",
-      "path": "tools/real_aiter_co/gfx950_mla_mla_a8w8_qh16_qseqlen4_gqaratio16_lse_v3_ps.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_mla_mla_a8w8_qh16_qseqlen4_gqaratio16_lse_v3_ps.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "mla_decode_mtp",
@@ -2188,7 +2194,7 @@
     },
     {
       "filename": "gfx950_mla_opus_opus_mla_decode_a16w16_32mxt_32nx1.co",
-      "path": "tools/real_aiter_co/gfx950_mla_opus_opus_mla_decode_a16w16_32mxt_32nx1.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_mla_opus_opus_mla_decode_a16w16_32mxt_32nx1.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "mla_decode",
@@ -2222,7 +2228,7 @@
     },
     {
       "filename": "gfx950_pa_pa_bf16_pertokenInt8_gqa16_1tg_4w_mtp_msk1_ps.co",
-      "path": "tools/real_aiter_co/gfx950_pa_pa_bf16_pertokenInt8_gqa16_1tg_4w_mtp_msk1_ps.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_pa_pa_bf16_pertokenInt8_gqa16_1tg_4w_mtp_msk1_ps.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "paged_attn",
@@ -2252,7 +2258,7 @@
     },
     {
       "filename": "gfx950_reduce_pa_p16_d128_8w_reduce_ps_auto_bf16.co",
-      "path": "tools/real_aiter_co/gfx950_reduce_pa_p16_d128_8w_reduce_ps_auto_bf16.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_reduce_pa_p16_d128_8w_reduce_ps_auto_bf16.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "pa_reduce",
@@ -2282,7 +2288,7 @@
     },
     {
       "filename": "gfx950_topksoftmax_topksoftmax_4x384x8.co",
-      "path": "tools/real_aiter_co/gfx950_topksoftmax_topksoftmax_4x384x8.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/gfx950_topksoftmax_topksoftmax_4x384x8.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "topk",
@@ -2312,7 +2318,7 @@
     },
     {
       "filename": "mla_v4_a8w8_qh64_ps_gfx950.co",
-      "path": "tools/real_aiter_co/mla_v4_a8w8_qh64_ps_gfx950.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/mla_v4_a8w8_qh64_ps_gfx950.co",
       "arch": "gfx950",
       "source": "local_scan",
       "role": "mla_decode",
@@ -2342,7 +2348,7 @@
     },
     {
       "filename": "pa_bf16_gqa8_mtp_msk1.co",
-      "path": "tools/real_aiter_co/pa_bf16_gqa8_mtp_msk1.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/pa_bf16_gqa8_mtp_msk1.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "paged_attn",
@@ -2372,7 +2378,7 @@
     },
     {
       "filename": "topksoftmax_12x128x6_bf16.co",
-      "path": "tools/real_aiter_co/topksoftmax_12x128x6_bf16.co",
+      "path": "modules/kernel_isa/assets/real_aiter_co/topksoftmax_12x128x6_bf16.co",
       "arch": "gfx942",
       "source": "local_scan",
       "role": "topk",

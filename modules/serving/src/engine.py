@@ -100,7 +100,7 @@ def run_serving_simulation(
             isl=workload.isl,
             osl=workload.osl,
             prefix_hit_rate=workload.prefix_hit_rate,
-            warmup_reqs=workload.warmup_reqs if workload.warmup_reqs >= 0 else None,
+            warmup_reqs=workload.warmup_reqs,
             workload_dist=workload.workload_dist,
         )
         res["output_tok_s"] = round(res["out_tok_s_gpu"] * eff_gpus, 3)

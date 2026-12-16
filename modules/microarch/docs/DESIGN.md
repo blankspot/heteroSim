@@ -24,17 +24,24 @@ modules/microarch/
 ├── Makefile                    # 独立构建与不变量/黄金基线回归
 ├── src/
 │   ├── hsim_model.h            # 核心数据结构、指令与数据平面状态定义
-│   ├── hsim_arch.h             # 硬件架构预设（toy / mi300x* / mi325x / mi355x*）
+│   ├── hsim_arch.h             # 硬件架构预设（toy / mi300x* / mi325x* / mi350x* / mi355x*，共 13 档）
 │   ├── hsim_calibration.h      # 经验标定参数结构体与 JSON 加载器（与纯架构常量隔离）
-│   ├── hsim_backend.h          # CPU Data-Plane 后端（与 GPU 后端语义/结果位级一致）
+│   ├── hsim_backend.h          # CPU Data-Plane 后端、SharedCycleClock 与 CycleFabric/FabricFeedbackBackend
 │   ├── hsim_gpu.cu             # CUDA Data-Plane 后端
 │   ├── hsim_core.h             # 窗口并行时间步进调度与流水线核心循环
 │   ├── hsim_trace.h            # .htr 指令流与 rocprofv3 动态地址流加载器
+│   ├── hsim_io_engine.h        # C++ Die 级 flow/packet IO 仿真与 DCQCN/QCN/PFC/共享缓冲引擎
+│   ├── hsim_cosim.h            # C++ 联合 compute/comm 时间轴与 scoreboard/cycle-clock 引擎
 │   └── main.cpp                # CLI 驱动、内置合成微基准与指标输出
-├── config/calibration.json     # 硬件机理级标定参数（非按算子拟合）
+├── config/
+│   ├── calibration.json        # 硬件机理级标定参数（非按算子拟合）
+│   └── calibration_io.json     # 独立 IO / 网络 / 一致性 / DCQCN / SHARP / 能耗标定参数（含 provenance）
 ├── python/
 │   ├── runner.py               # MicroarchRunner：TraceJob -> MicroarchMetrics
 │   ├── analyzer.py             # 独立瓶颈分析与 cycle vs fast 对比器
+│   ├── compute.py              # L1-compute：按 Die 评估 ComputeTrace
+│   ├── memio.py                # L1-memio：Die 级内存/互联/网络仿真、一致性协议与 C++ 桥接
+│   ├── cosim.py                # L1-cosim：联合计算/通信时间轴、scoreboard 与 packet 固定点反馈
 │   └── cli.py                  # 独立 CLI 入口
 └── tests/                      # regress.sh, baseline.json, test_microarch.py 等
 ```
@@ -61,8 +68,8 @@ modules/microarch/
   - `backend` (`"cpu" | "gpu"`), `threads`, `cal_file`, `no_cal`, `extra_args`
 - **输出：`MicroarchMetrics`**
   - `cycles`, `wall_us`, `dvfs_freq_ghz`, `power_w`, `insts`, `ctas`, `reqs`, `ipc`
-  - 缓存层次计数器：`l1_hit/merge/miss/bypass`, `l2_hit/merge/wb`, `ic_hit`, `hbm`
-  - 停顿与指令构成：`stalls`, `inst_mix`, `roofline`, `elapsed_host_s`
+  - 缓存层次与微架构计数器：`l1_hit/merge/miss/bypass`, `l2_hit/merge/wb`, `ic_hit`, `hbm`, `remote`, `utcl1_hit_pct`, `utcl2_hit_pct`, `sqc_hit_pct`, `sl1_hit_pct`, `simt_div`, `oc_dispatched`, `rf_rd_bank_conflicts`, `rf_wb_bank_conflicts`
+  - 停顿、指令构成与宿主机指标：`stalls`, `inst_mix`, `roofline`, `host_engine_ms`, `elapsed_host_s`, `raw_stdout`
 
 ---
 
@@ -87,13 +94,18 @@ modules/microarch/
 ## 7. C++ IO Trace 引擎与标定（第二轮）
 
 - `src/hsim_io_engine.h`：C++ 加速的 die-aware flow/packet IO 引擎，输入由 `SystemTopology + MemRequestStream/FabricMessageStream` 经 Python 桥解析路由后的 JSON trace（`flows[].edges[]`、MTU/credit/带宽/延迟、`extra_us`），输出 `makespan_us / flow_latencies / flow_ends / links / dcqcn`。事件语义与 `modules/microarch/python/memio.py` 对齐（含 CREDIT 窗口、ECN/PFC、DCQCN 的 FLOW_SEND/CNP/ACK 事件）。入口：`heterosim_cpu --io-stream <trace.json> --io-fidelity flow|packet --io-out <out.json>`。
-- `config/calibration_io.json`：独立 IO/网络标定文件，覆盖 SDF lane/带宽、xGMI、PCIe/NIC 有效效率、NIC/switch 延迟、一致性协议延迟与 DCQCN 参数，并为每项记录 `provenance`；由 `contracts/topology.py` 加载并写入 `SystemTopology.metadata.io_calibration`（SHA-256 可审计）。
-- 边界：C++ 周期级 kernel 引擎（`hsim_model.h` / `hsim_backend.h`）仍按指令/grid 运行；IO trace 引擎用于系统级大规模 packet trace，二者尚未在同一周期时间轴联合调度。
+- `config/calibration_io.json`：独立 IO/网络标定文件，覆盖 SDF lane/带宽、xGMI、PCIe/NIC 有效效率、NIC/switch 延迟、一致性协议延迟、DCQCN、SHARP 与链路能耗参数，并为每项记录 `provenance`；由 `contracts/topology.py` 加载并写入 `SystemTopology.metadata.io_calibration`（SHA-256 可审计）。
 
 ## 8. 第三轮深化子模块（2026-12-16）
 
 - `src/hsim_cosim.h`：联合 compute/comm co-sim 引擎，输入 `compute_tasks`（支持 `duration_us` 或 `cycles`/`freq_ghz`）与 `flows`（`attached`/`depends_on`/任务 `flows_start`/`flows_end`），在单一事件时间轴执行任务与 flow-level 链路时序，输出 overlap/exposed/serial/speedup 与任务/flow 时间线。CLI：`heterosim_cpu --cosim-stream <json> --cosim-out <json>`。
 - `python/cosim.py`：`tasks_from_compute_trace()`（支持 `cycles_by_gpu`）、`build_cosim_trace()`（`flow_launch=after_compute|concurrent|manual`、`sync_after_comm`、`flow_deps`）、`simulate_cosim(..., backend=python|cpp|auto)`、`format_cosim_markdown()`。
 - `python/memio.py`：MESI/MOESI 状态机、目录分片/溢出、Probe Filter、原子内存序/竞争/回滚、大块流水折算；概率 ECN/动态 α/CNP 抑制/PFC pause 帧与 watchdog；SHARP `switch_reduce` 虚拟归约单元；自适应 rail 负载选择与故障回退。
-- `config/calibration_io.json`：新增 coherence/dcqcn/sharp 细项；`tools/calibrate_io.py` 可把硬件微基准写入 provenance=`microbenchmark`。
-- 边界：co-sim 使用 cycle 级任务时长 + flow 级链路模型；packet 事件尚未反压到指令级 scoreboard。
+- `config/calibration_io.json`：新增 coherence/dcqcn/sharp/energy 细项；`tools/calibrate_io.py` 可把硬件微基准写入 provenance=`microbenchmark`。
+
+## 9. 第四轮深化子模块（2026-12-16）
+
+- **Cycle 级 Fabric→Scoreboard 反馈**：`src/hsim_backend.h` 新增 `SharedCycleClock`、`CycleFabric` 与 `FabricFeedbackBackend`（CLI：`--fabric-feedback <bw_gbps>,<lat_us>,<credit_bytes>,<mtu>`），将远程内存请求的 packet/credit 延迟直接反馈至内核 wave scoreboard。
+- **Co-sim 周期时钟、Scoreboard 与 Packet 固定点反馈**：`python/cosim.py` + `src/hsim_cosim.h` 支持 `clock="us"|"cycle"`、`wait_flows`/`load_issue_us` 任务停顿统计以及 `fabric_fidelity="packet"` 迭代收敛反馈。
+- **一致性完整性**：`python/memio.py` 新增有界目录硬件队列与背压、L0 region + L1 line 多级 Probe Filter 以及 `sc|tso|rcpc|relaxed` 内存一致性模型与观测违例检查。
+- **QCN/PFC/交换机共享缓冲**：`python/memio.py` + `src/hsim_io_engine.h` 同步实现 QCN 状态机（active/fast_recovery/hyper_increase）、PFC 8 优先级隔离与 wait-for 环死锁检测、权威 `switch_dies` 共享缓冲池与 XOFF/XON 触发。

@@ -397,7 +397,12 @@ def _coherence_params(topology: SystemTopology) -> Dict[str, Any]:
     raw = ((topology.metadata or {}).get("io_calibration", {}) or {}).get("coherence", {}) or {}
     out = dict(_COH_DEFAULTS)
     for k, v in raw.items():
-        if k in out and isinstance(v, (int, float)) and not isinstance(v, bool):
+        if k not in out:
+            continue
+        if k == "memory_model":
+            if isinstance(v, str) and v.strip():
+                out[k] = v.strip().lower()
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
             out[k] = v
     return out
 
@@ -646,7 +651,6 @@ def _apply_coherence(
                 if entry["state"] in ("M", "O") and entry["owner"] and entry["owner"] != requester:
                     ev["dirty"] = 1
                     pen += float(cal["snoop_lat_us"]) + float(cal["dirty_recall_lat_us"])
-                    summary["dirty_recalls"] += 1
                     if entry["state"] == "M":
                         summary["writebacks"] += 1
                     entry["dirty"] = False
@@ -1102,6 +1106,7 @@ _DCQCN_DEFAULTS = {
 
 def _dcqcn_params(topology: Optional[SystemTopology], enabled: Optional[bool]) -> Tuple[bool, Dict[str, Any]]:
     cal = dict(_DCQCN_DEFAULTS)
+    _BOOL_FLAG_KEYS = {"enabled", "pfc_enable", "qcn_state_machine", "pfc_priority_aware", "pfc_deadlock_detect"}
     if topology is not None:
         raw = ((topology.metadata or {}).get("io_calibration", {}) or {}).get("dcqcn", {}) or {}
         for k, v in raw.items():
@@ -1109,6 +1114,8 @@ def _dcqcn_params(topology: Optional[SystemTopology], enabled: Optional[bool]) -
                 continue
             if k == "ecn_mode":
                 cal[k] = str(v)
+            elif k in _BOOL_FLAG_KEYS and isinstance(v, bool):
+                cal[k] = 1 if v else 0
             elif isinstance(v, (int, float)) and not isinstance(v, bool):
                 cal[k] = v
     use = bool(cal.get("enabled", 1)) if enabled is None else bool(enabled)
@@ -1768,6 +1775,7 @@ def _export_io_flows(flows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     "latency_us": float(e.get("latency_us", 0.0)),
                     "mtu_bytes": int(e.get("mtu_bytes", 4096)),
                     "credit_bytes": int(e.get("credit_bytes", 0)),
+                    "buffer_bytes": int(e.get("buffer_bytes", 0)),
                     "wire_efficiency": float(e.get("wire_efficiency", 1.0)),
                 }
                 for e in f.get("edges", [])
@@ -1848,15 +1856,17 @@ def _simulate_via_cpp(
         lid = row.get("edge", {}).get("link_id")
         if lid is not None:
             links[lid] = _CppLinkState(row)
+    fb = bool(raw.get("packet_mode_fallback", False))
+    req_pkts = int(raw.get("num_packets", 0))
     return {
         "makespan_us": float(raw.get("makespan_us", 0.0)),
         "link_states": links,
         "flow_latencies": [float(x) for x in raw.get("flow_latencies", [])],
         "flow_ends": raw.get("flow_ends", []),
-        "num_packets": int(raw.get("num_packets", 0)),
-        "packet_mode_fallback": bool(raw.get("packet_mode_fallback", False)),
+        "num_packets": 0 if fb else req_pkts,
+        "packet_mode_fallback": fb,
         "dcqcn": raw.get("dcqcn", {"enabled": False}),
-        "metadata_extra": {},
+        "metadata_extra": {"requested_packets": req_pkts, "max_packets": int(max_packets)} if fb else {},
     }
 
 
@@ -1877,7 +1887,7 @@ def simulate_memio(
 ) -> Dict[str, Any]:
     """Evaluate a memory+fabric workload stream on the die-aware L1-memio model.
 
-    - `coherence`: override `none|directory|snoop` for MemRequestStream (default: stream/request/calibration).
+    - `coherence`: override `auto|none|directory|snoop|mesi|moesi` for MemRequestStream (default: stream/request/calibration).
     - `dcqcn`: enable/disable ECN-driven sender rate control in packet mode.
     - `backend`: "python" (default), "cpp" (compiled `heterosim_cpu --io-stream` engine) or "auto".
     """

@@ -15,7 +15,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     catalog.profiles[0]?.profile_id ?? ''
   );
   const [kernelQuery, setKernelQuery] = useState('');
-  const [archFilter, setArchFilter] = useState<'all' | 'gfx942' | 'gfx950'>('all');
+  const [archFilter, setArchFilter] = useState<'all' | 'gfx942' | 'gfx950' | 'shared'>('all');
 
   const selectedProfile = useMemo(
     () => catalog.profiles.find((p) => p.profile_id === selectedProfileId) ?? catalog.profiles[0],
@@ -25,8 +25,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const filteredKernels = useMemo(() => {
     const q = kernelQuery.trim().toLowerCase();
     return catalog.kernels.sample_files.filter((name) => {
-      if (archFilter !== 'all' && !name.toLowerCase().includes(archFilter)) return false;
-      if (q && !name.toLowerCase().includes(q)) return false;
+      const lower = name.toLowerCase();
+      if (archFilter === 'shared') {
+        if (lower.includes('gfx942') || lower.includes('gfx950')) return false;
+      } else if (archFilter !== 'all' && !lower.includes(archFilter)) {
+        return false;
+      }
+      if (q && !lower.includes(q)) return false;
       return true;
     });
   }, [catalog.kernels.sample_files, kernelQuery, archFilter]);
@@ -165,7 +170,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             </h3>
             <p className="text-xs text-slate-500 mt-0.5 font-mono">
               {catalog.kernels.total_co_files} total · {catalog.kernels.gfx942_count} gfx942 ·{' '}
-              {catalog.kernels.gfx950_count} gfx950 · heterosim_cpu{' '}
+              {catalog.kernels.gfx950_count} gfx950 · {catalog.kernels.other_count} shared · heterosim_cpu{' '}
               {catalog.has_heterosim_cpu ? 'compiled' : 'not built'}
             </p>
           </div>
@@ -184,7 +189,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             </div>
 
             <div className="flex items-center bg-slate-100 p-0.5 rounded-md">
-              {(['all', 'gfx942', 'gfx950'] as const).map((arch) => (
+              {(['all', 'gfx942', 'gfx950', 'shared'] as const).map((arch) => (
                 <button
                   key={arch}
                   type="button"

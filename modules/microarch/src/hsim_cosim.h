@@ -78,8 +78,9 @@ struct CosimResult {
   double serial_us = 0.0, speedup = 0.0;
   std::vector<double> task_start, task_end, task_base_end;
   std::vector<char> task_stalled;
-  std::vector<double> flow_start, flow_end, flow_latency;
+  std::vector<double> flow_start, flow_end, flow_latency, flow_release;
   std::vector<LinkState> links;
+  double timeline_origin_us = 0.0, timeline_end_us = 0.0;
   int scoreboard_stalls = 0;
   double scoreboard_stall_us = 0.0;
   bool cycle_clock = false;
@@ -237,7 +238,7 @@ inline bool run_cosim(const std::vector<CosimTask>& tasks, const std::vector<Cos
   std::vector<char> t_waiting(nt, 0), t_stalled(nt, 0);
   R.task_start.assign(nt, 0.0); R.task_end.assign(nt, 0.0); R.task_base_end.assign(nt, 0.0);
   R.task_stalled.assign(nt, 0);
-  R.flow_start.assign(nf, 0.0); R.flow_end.assign(nf, 0.0); R.flow_latency.assign(nf, 0.0);
+  R.flow_start.assign(nf, 0.0); R.flow_end.assign(nf, 0.0); R.flow_latency.assign(nf, 0.0); R.flow_release.assign(nf, 0.0);
   std::unordered_map<int, int> gpu_busy;
   std::unordered_set<std::string> done_ids, release_req;
   std::unordered_map<int, double> release_at;
@@ -306,6 +307,7 @@ inline bool run_cosim(const std::vector<CosimTask>& tasks, const std::vector<Cos
       R.scoreboard_stalls++;
       R.scoreboard_stall_us += stall;
     }
+    for (const auto& fid : tasks[i].flows_end) schedule_release(fid, t);
     try_start_tasks(t);
     try_release_flows(t);
   };
@@ -330,7 +332,6 @@ inline bool run_cosim(const std::vector<CosimTask>& tasks, const std::vector<Cos
         gpu_busy[t.gpu] = i;
         push(R.task_base_end[i], 2, i);
         for (const auto& fid : t.flows_start) schedule_release(fid, now);
-        for (const auto& fid : t.flows_end) schedule_release(fid, now);
         for (const auto& fid : t.wait_flows) schedule_release(fid, now + t.load_issue_us);
         changed = true;
       }
@@ -372,6 +373,7 @@ inline bool run_cosim(const std::vector<CosimTask>& tasks, const std::vector<Cos
       f_state[ev.idx] = 2;
       const double ready = f.ready_us;
       double cursor = std::max(t, ready + f.extra_us);
+      R.flow_release[ev.idx] = Q(std::max(t, ready));
       const double size = (double)f.size_bytes;
       bool has_first = false;
       double first_start = t;
@@ -465,6 +467,16 @@ inline bool run_cosim(const std::vector<CosimTask>& tasks, const std::vector<Cos
   R.compute_only_us = std::max(0.0, comp_len - overlap);
   R.serial_us = compute_busy + serial_comm;
   R.speedup = total > 0.0 ? R.serial_us / total : 0.0;
+  double origin = 0.0;
+  if (nt > 0 || nf > 0) {
+    origin = std::min(0.0, std::min(t_start_min, f_start_min));
+  }
+  R.timeline_origin_us = origin;
+  R.timeline_end_us = total;
+  std::sort(links.begin(), links.end(), [](const LinkState& a, const LinkState& b) {
+    if (a.busy_us != b.busy_us) return a.busy_us > b.busy_us;
+    return a.edge.link_id < b.edge.link_id;
+  });
   R.links = links;
   return true;
 }
@@ -505,7 +517,7 @@ inline void write_cosim_json(const std::string& path, const std::vector<CosimTas
     o << "    {\"flow_id\": \"" << jesc(flows[i].flow_id) << "\", \"start_us\": " << R.flow_start[i]
       << ", \"end_us\": " << R.flow_end[i] << ", \"latency_us\": " << R.flow_latency[i]
       << ", \"size_bytes\": " << flows[i].size_bytes << ", \"src_gpu\": " << flows[i].src_gpu
-      << ", \"dst_gpu\": " << flows[i].dst_gpu << "}";
+      << ", \"dst_gpu\": " << flows[i].dst_gpu << ", \"release_us\": " << R.flow_release[i] << "}";
     if (i + 1 < flows.size()) o << ",";
     o << "\n";
   }
@@ -520,7 +532,12 @@ inline void write_cosim_json(const std::string& path, const std::vector<CosimTas
       << ", \"num_flows\": " << st.num_flows << ", \"num_packets\": " << st.packets
       << ", \"avg_queue_delay_us\": " << (st.num_flows > 0 ? st.queue_delay_sum / st.num_flows : 0.0)
       << ", \"max_queue_delay_us\": " << st.max_queue_delay_us
-      << ", \"ecn_marks\": " << st.ecn_marks << ", \"bandwidth_gbps\": " << e.bw << "}";
+      << ", \"credit_stalls\": 0, \"credit_stall_us\": 0.0"
+      << ", \"ecn_marks\": " << st.ecn_marks
+      << ", \"cnp_sent\": 0, \"cnp_suppressed\": 0, \"pfc_pause_us\": 0.0"
+      << ", \"pfc_pause_frames\": 0, \"pfc_watchdog_hits\": 0"
+      << ", \"max_queue_bytes\": " << st.max_queue_bytes
+      << ", \"bandwidth_gbps\": " << e.bw << ", \"buffer_bytes\": " << e.buffer_bytes << "}";
     if (i + 1 < R.links.size()) o << ",";
     o << "\n";
   }
@@ -536,12 +553,15 @@ inline void write_cosim_json(const std::string& path, const std::vector<CosimTas
   const long long total_cycles = R.cycle_clock ? (long long)std::llround(R.total_us * R.freq_ghz * 1000.0) : -1;
   o << "\n  ],\n  \"metadata\": {\"engine\": \"cpp\", \"compute_tasks\": " << tasks.size()
     << ", \"flows\": " << flows.size()
+    << ", \"timeline_origin_us\": " << R.timeline_origin_us
+    << ", \"timeline_end_us\": " << R.timeline_end_us
     << ", \"clock\": \"" << (R.cycle_clock ? "cycle" : "us") << "\""
     << ", \"freq_ghz\": " << R.freq_ghz
     << ", \"total_cycles\": " << (R.cycle_clock ? std::to_string(total_cycles) : "null")
     << ", \"scoreboard_stall_us\": " << R.scoreboard_stall_us
     << ", \"scoreboard_stalls\": " << R.scoreboard_stalls
     << ", \"stalled_tasks\": " << (int)std::count(R.task_stalled.begin(), R.task_stalled.end(), (char)1)
+    << ", \"flow_end_override\": false"
     << ", \"overlap_definition\": \"union(compute active) intersect union(flow active)\"}\n}\n";
 }
 

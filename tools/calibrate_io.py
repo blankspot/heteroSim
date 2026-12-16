@@ -95,8 +95,7 @@ def sharp_microbenchmark_template(arch: str = "mi355x") -> Dict[str, Any]:
     }
 
 
-SHARP_INT_KEYS = {"sharp.units_per_switch", "sharp.buffer_bytes", "sharp.mtu_bytes",
-                  "sharp.reduce_gbps"}
+SHARP_INT_KEYS = {"sharp.units_per_switch", "sharp.buffer_bytes", "sharp.mtu_bytes"}
 
 
 def _validate_positive(key: str, val: Any) -> float:
@@ -210,15 +209,15 @@ def calibrate_file(
 
 
 def axis2_axis7_io_regression(cal_path: Optional[str] = None, no_io_cal: bool = False) -> Dict[str, Any]:
-    """Compact IO-level Axis 2 / Axis 7 regression using the new L1/L2 IO engine.
+    """Compact IO-level Axis 2 / Axis 7 regression using the L1/L2 IO engine.
 
-    - Axis 2: MI300X 8-GPU GLM-style topology crossover proxy: TP AllReduce vs DP/EP
-      hierarchical AllToAll (topk=8) under the selected IO calibration.
-    - Axis 7: MI355X 72-GPU PD-disaggregated KV transfer over the scale-out fabric.
+    - Axis 2: MI300X 8-GPU single-node GLM-style topology crossover proxy: TP AllReduce
+      (twoshot) vs DP/EP direct AllToAll under the selected IO calibration.
+    - Axis 7: MI355X 72-GPU PD-disaggregated KV transfer & SHARP AllReduce over scale-out fabric.
     """
     from modules.kernel_isa import L2IoEngine
     e2 = L2IoEngine(arch="mi300x", gpus=8, nodes=1, gpus_per_node=8, io_cal_path=cal_path, no_io_cal=no_io_cal)
-    ar = e2.evaluate("allreduce", 16 * 1024 * 1024, algo="hierarchical")
+    ar = e2.evaluate("allreduce", 16 * 1024 * 1024, algo="twoshot")
     a2a = e2.evaluate("alltoall", 16 * 1024 * 1024, topk=8)
     e7 = L2IoEngine(arch="mi355x", gpus=72, nodes=9, gpus_per_node=8, io_cal_path=cal_path, no_io_cal=no_io_cal)
     kv = e7.evaluate("pd_kv_transfer", 32 * 1024 * 1024, participants=[0, 71],
@@ -253,7 +252,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Import IO microbenchmarks into calibration_io.json")
     ap.add_argument("--base", default=DEFAULT_CAL)
     ap.add_argument("--measurements", default="", help="Measurements JSON (see --template)")
-    ap.add_argument("--out", default="", help="Output calibration file (default: overwrite base only with --in-place)")
+    ap.add_argument("--out", default="", help="Output calibration JSON file (required unless --dry-run)")
     ap.add_argument("--arch", default="", help="Target arch (default: measurements.arch or mi355x)")
     ap.add_argument("--host", default="", help="Target host label")
     ap.add_argument("--status", default="microbenchmark")
@@ -276,7 +275,7 @@ def main(argv=None) -> int:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
     if not args.measurements:
-        ap.error("--measurements is required unless --template/--regress-axis2-axis7 is used")
+        ap.error("--measurements is required unless --template/--sharp-template/--regress-axis2-axis7 is used")
     if not args.out and not args.dry_run:
         ap.error("--out is required (or pass --dry-run)")
     with open(args.base, "r", encoding="utf-8") as f:
@@ -288,6 +287,9 @@ def main(argv=None) -> int:
                              host=args.host or m.get("host", ""), measured_at=m.get("measured_at"),
                              commands=m.get("commands", []), status=args.status)
     if not args.dry_run:
+        parent = os.path.dirname(os.path.abspath(args.out))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(args.out, "w", encoding="utf-8") as f:
             json.dump(out, f, indent=2, ensure_ascii=False)
             f.write("\n")

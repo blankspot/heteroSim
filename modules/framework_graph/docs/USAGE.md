@@ -40,11 +40,19 @@ python3 -m modules.framework_graph.cli --audit-profiles
 | `--profile` | `inferencex_dsr1_mi300x_sglang_v0519` | Profile 名称（自动在 `assets/profiles/` 查找）、内置名（`sglang`/`vllm`）或 JSON 路径 |
 | `--model` | `deepseek-r1-671b` | 内置模型预设或 HuggingFace `config.json` 路径 |
 | `--gpu` | `mi300x` | 目标 GPU（`mi300x` / `mi325x` / `mi350x` / `mi355x`） |
-| `--parallel` | `ep8` | 并行拓扑（`ep8` / `tp8` / `tp4` / `tp2` / `tp1`） |
+| `--parallel` | `ep8` | 并行拓扑（`ep8` / `tp8` / `tp4` / `tp2` / `tp1` / `dp8ep8` / `tp8_ep8` / `dp2_tp4_ep8` / `dp64_ep64` / `tp8_pp8` / `auto` 等） |
+| `--precision` | `None` | 覆盖模型权重精度（如 `fp8` / `bf16` / `fp4`） |
+| `--kv-dtype` | `None` | 覆盖 KV Cache 精度（如 `fp8` / `bf16`） |
 | `--from-docker` / `--from-rootfs` | 空 | `cycle` 模式下用于零 GPU AST 提取的镜像 tag 或解压目录 |
 | `--launch-cmd` | 空 | 框架启动命令（支持前置环境变量 + CLI flags） |
+| `--enable-pytorch-dryrun` | `False` | `cycle` 模式下运行 PyTorch meta 算子探测元数据（不改变规则 DAG 拓扑） |
+| `--manifest` | 自动定位 `kernel_manifest.json` | 用于算子 `.co` 绑定的 manifest JSON 路径 |
 | `--rocprofv3-csv` | 空 | 可选 `rocprofv3` kernel trace CSV：为规则 DAG 标注 kernel 调用/耗时 summary，并标定 Host/Glue 间隔（结果写回 `framework_profile`，`provenance.rocprofv3_calibrated` 记录是否生效及跳过原因；不改变 DAG 拓扑） |
 | `--out` | 空 | 落盘 `FrameworkBundle` JSON（可直接作为 Layer 4 `--bundle` 输入） |
+| `--analyze` | `False` | 输出 HBM 预算分解、DAG `.co` 覆盖率与关键框架特性报告 |
+| `--compare-modes` | `False` | 同时运行 `cycle` 与 `fast` 模式并对比 Profile 字段与 DAG 差异 |
+| `--audit-profiles` | `False` | 一键审计 `assets/profiles/` 下全部标准化实测 Profile 的启动命令往返一致性 |
+| `--report-md` | 空 | 保存 Markdown 分析/对比报告路径 |
 
 ---
 

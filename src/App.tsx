@@ -39,12 +39,12 @@ export const PROFILE_DEFAULTS: Record<string, Partial<SimulationRequest>> = {
     model: 'deepseek-r1-671b',
     gpu: 'mi300x',
     parallel: 'ep8',
-    mtp_k: 0,
+    mtp_k: 1,
   },
   sglang_mi300x_dsv3_mtp_v050: {
     model: 'deepseek-r1-671b',
     gpu: 'mi300x',
-    parallel: 'ep8',
+    parallel: 'tp8',
     mtp_k: 2,
   },
   sglang_mi350x_kimi_k25_v059: {
@@ -93,7 +93,7 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
   concurrencies: [9, 17, 28],
   isl: 8192,
   osl: 1024,
-  mtp_k: 0,
+  mtp_k: 1,
   mtp_alpha: 0.8,
   prefix_hit_rate: 0.0,
 };

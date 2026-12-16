@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-tools/cal_sensitivity.py — Calibration parameter ±10% sensitivity ranking for HeteroSim-GPU.
+modules/microarch/tests/cal_sensitivity.py — Calibration parameter ±10% sensitivity ranking for HeteroSim-GPU.
 Perturbs each C++-consumed microarch AND power_dvfs calibration coefficient by ±10% and ranks
 its impact on simulated wall-clock time (us, including SMU DVFS throttling) and cycles.
 """

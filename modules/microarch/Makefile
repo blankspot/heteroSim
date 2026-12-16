@@ -4,7 +4,7 @@ ARCH ?= sm_89
 
 CXXFLAGS = -O3 -std=c++17 -Wall -Wextra -fopenmp -Isrc
 NVCCFLAGS = -O2 -std=c++17 -arch=$(ARCH) -Xcompiler -fopenmp -Isrc
-DEPS = src/hsim_calibration.h src/hsim_model.h src/hsim_arch.h src/hsim_backend.h src/hsim_core.h src/hsim_trace.h
+DEPS = src/hsim_calibration.h src/hsim_model.h src/hsim_arch.h src/hsim_backend.h src/hsim_core.h src/hsim_trace.h src/hsim_io_engine.h src/hsim_cosim.h
 
 .PHONY: all cpu gpu check check-invariance check-golden check-order check-order-gpu check-gpu-bitexact asan ubsan sensitivity test clean
 

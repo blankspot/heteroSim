@@ -54,14 +54,19 @@ python3 -m modules.microarch.python.cli \
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `--mode` | `fast` | 仿真模式：`cycle`（严格微架构机理）或 `fast`（实测校准快速模式） |
-| `--arch` | `mi300x-hf` | 架构预设（`toy`, `mi300x`, `mi300x-hf`, `mi300x-8g`, `mi325x`, `mi355x-hf`, `mi355x-8g`） |
+| `--arch` | `mi300x-hf` | 架构预设（`toy`, `mi300x[-hf|-8g]`, `mi325x[-hf|-8g]`, `mi350x[-hf|-8g]`, `mi355x[-hf|-8g]`） |
 | `--workload` | `moe-decode` | 内置合成工作负载（`attn`, `fmha`, `mla`, `gemm`, `moe`, `moe-decode`, `moe-prefill`） |
 | `--trace` | 空 | 外部 `.htr` 指令轨迹文件路径（设置后覆盖 `--workload`） |
-| `--cal-file` | 自动定位 `config/calibration.json` | 经验标定 JSON 路径 |
+| `--backend` | `cpu` | 数据平面后端：`cpu` 或 `gpu`（CUDA） |
+| `--threads` | `4` | OpenMP 线程数 |
+| `--bin` | 自动查找 | 显式指定 `heterosim_cpu` / `heterosim_gpu` 路径 |
+| `--cal-file` | 校准预设自动定位 `config/calibration.json` | 经验标定 JSON 路径（非校准基础预设如 `toy`/`mi300x` 默认不强制施加标定） |
 | `--no-cal` | `False` | 关闭经验标定，使用纯硬件架构规格 |
-| `--out` | 空 | 落盘 `MicroarchMetrics` JSON（若带 `--analyze` 同步生成 `*_analysis.json`） |
+| `--extra` | 空 | 透传给底层二进制的额外参数（也支持在 `--` 之后传递） |
+| `--out` | 空 | 落盘 `MicroarchMetrics` JSON（带 `--analyze` 或 `--compare-modes` 时同步生成 `*_analysis.json`） |
 | `--analyze` | `False` | 运行 `analyzer.py` 输出缓存命中率、主导 Stall 与瓶颈类型诊断 |
 | `--compare-modes` | `False` | 同时跑 `cycle` 与 `fast` 模式并输出偏差与宿主机加速比 |
+| `--report-md` | 空 | 输出 Markdown 诊断/对比报告路径 |
 
 ---
 
@@ -126,7 +131,7 @@ r = simulate_memio(topo, mem_stream=mem, fidelity="packet", backend="auto")
 print(r["metadata"]["coherence"], r["metadata"]["engine"])
 ```
 
-- 一致性协议默认 `none`（保持旧结果）；可用 `MemRequest.coherence`、流级 `metadata["coherence_protocol"]` 或 `simulate_memio(..., coherence="directory"|"snoop")` 开启。
+- 一致性协议默认 `none`（保持旧结果）；可用 `MemRequest.coherence`、流级 `metadata["coherence_protocol"]` 或 `simulate_memio(..., coherence="auto"|"none"|"directory"|"snoop"|"mesi"|"moesi")` 开启。
 - `MemRequest(kind="atomic", atomic_op="add")` 会按本地/远端原子 RMW 计费，并输出 `remote_atomics/local_atomics/atomic_penalty_us`。
 - `dcqcn=True/False` 控制 packet 档 DCQCN，默认取 `calibration_io.json` 的 `defaults.dcqcn.enabled`。
 - `calibration_io.json` 支持按架构覆盖 `sdf_lanes/sdf_wire_eff/sdf_bandwidth_gbps/pcie_wire_eff/nic_wire_eff/nic_hop_lat_us/switch_lat_us/...`；未知键或非正数会报错。
@@ -161,5 +166,31 @@ r2 = simulate_cosim(topo, compute_trace=tr, cycles_by_gpu={0: 18030, 1: 18030}, 
 
 - `flow_launch`: `after_compute`（附到源 GPU 最后一个任务结束后）、`concurrent`（附到首个任务开始，真实重叠）、`manual`（用 `flow_deps` 与任务 `depends_on`/`flows_*` 手控）；`sync_after_comm=True` 让后续任务等待前序任务产生的通信。
 - 一致性：`MemRequest.coherence` 支持 `directory|snoop|mesi|moesi`；新增 `memory_order`（relaxed/acquire/release/acq_rel/seq_cst）与 `fence`；`metadata.atomic_ops/cas_attempts/cas_contended_fail` 可控制原子传输规模/CAS 重试。
-- 标定导入：`python3 tools/calibrate_io.py --template --template-arch mi355x > meas.json`，填写实测值后 `python3 tools/calibrate_io.py --measurements meas.json --out measured_cal.json`，再用 `--io-cal-file measured_cal.json`；详见 `docs/IO_CALIBRATION_RUNBOOK.md`。
+- 标定导入：`python3 tools/calibrate_io.py --template --template-arch mi355x > meas.json`（SHARP 专项用 `--sharp-template`），填写实测值后 `python3 tools/calibrate_io.py --measurements meas.json --out measured_cal.json`，再用 `--io-cal-file measured_cal.json`；详见 `docs/IO_CALIBRATION_RUNBOOK.md`。
 - 链路故障：`from contracts import set_link_failures`，标记后 `L2IoEngine`/`simulate_memio` 自动绕行健康 rail。
+
+## 7. Cycle 级 Fabric 反馈、Co-sim Scoreboard 与一致性/PFC 扩展（第四轮）
+
+```bash
+# C++ 内核级远程访存 Fabric→Scoreboard 反馈（bw_gbps,lat_us,credit_bytes,mtu）
+./modules/microarch/heterosim_cpu --arch mi300x-hf --gpus 2 --xcds 1 --cus 2 \
+  --workload gemm --kv 4 --ctas 4 --fabric-feedback "5,2.0,512,128"
+```
+
+```python
+from contracts import build_system_topology, FabricMessageStream, FabricMessage
+from modules.microarch import simulate_cosim
+
+topo = build_system_topology("mi355x", gpus=2)
+fs = FabricMessageStream(messages=[
+    FabricMessage(msg_id="m0", src_gpu=0, dst_gpu=1, size_bytes=2 * 1024 * 1024,
+                  protocol="xgmi", metadata={"pfc_priority": 3}),
+])
+tasks = [{"task_id": "t0", "gpu": 0, "duration_us": 40.0, "wait_flows": ["msg:m0"], "load_issue_us": 5.0}]
+res = simulate_cosim(topo, compute_tasks=tasks, fabric_stream=fs,
+                     flow_launch="manual", clock="cycle", fabric_fidelity="packet")
+print(res["metadata"]["total_cycles"], res["metadata"]["scoreboard_stall_us"], res["metadata"]["packet_feedback"])
+```
+
+- 内存一致性模型可通过 `MemRequestStream.metadata["memory_model"]` 或 `calibration_io.json` 的 `defaults.coherence.memory_model` 配置（`none|relaxed|sc|tso|rcpc`）；`MemRequest.metadata["observed_after"]` 用于违例检测。
+- PFC 优先级通过 `FabricMessage.metadata["pfc_priority"]`（0..7）指定，配合 `calibration_io.json` 的 `defaults.dcqcn` 控制 QCN 状态机、死锁检测与交换机共享缓冲池。

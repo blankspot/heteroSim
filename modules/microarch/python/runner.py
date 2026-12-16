@@ -176,8 +176,10 @@ class MicroarchRunner:
         no_cal: bool = False,
     ):
         self.backend = backend
+        self._explicit_bin = bin_path
         self.bin_path = find_binary(backend=backend, explicit_bin=bin_path)
         self.threads = int(threads)
+        self._explicit_cal_file = cal_file
         self.cal_file = cal_file or find_default_cal_file()
         self.no_cal = bool(no_cal)
 
@@ -185,7 +187,7 @@ class MicroarchRunner:
         mode = validate_mode(job.mode, "microarch")
         backend = job.backend or self.backend
         threads = job.threads or self.threads
-        bin_path = find_binary(backend=backend, explicit_bin=self.bin_path)
+        bin_path = find_binary(backend=backend, explicit_bin=self._explicit_bin)
         if not os.path.exists(bin_path):
             raise FileNotFoundError(
                 f"Microarch binary not found at {bin_path}. Build it with: make -C modules/microarch heterosim_cpu"
@@ -204,7 +206,9 @@ class MicroarchRunner:
             cmd += ["--workload", job.workload]
 
         use_no_cal = self.no_cal if job.no_cal is None else bool(job.no_cal)
-        cal_file = job.cal_file or self.cal_file
+        is_calibrated_preset = str(job.arch).strip().lower().endswith(("-hf", "-8g"))
+        explicit_cal = job.cal_file or self._explicit_cal_file
+        cal_file = explicit_cal or (self.cal_file if is_calibrated_preset else "")
         if use_no_cal:
             cmd.append("--no-cal")
         elif cal_file and os.path.exists(cal_file):

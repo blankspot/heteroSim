@@ -76,7 +76,11 @@ export interface ResourcePlanInfo {
   comm_threads_per_sim: number;
   op_workers: number;
   sweep_workers: number;
+  parallel_small_l1_l2?: number;
+  parallel_large_l1_l2?: number;
   target_total_threads?: number;
+  fidelity?: string;
+  mem_known?: boolean;
   mode?: string;
   summary: string;
 }
@@ -110,7 +114,11 @@ export interface HbmBudget {
 
 export interface SweepPoint {
   framework: string;
-  concurrency: number;
+  workload_mode?: 'closed-loop' | 'open-loop';
+  point_label?: string;
+  concurrency: number | null;
+  qps?: number | null;
+  requested_concurrency?: number;
   eff_concurrency: number;
   measured_reqs: number;
   steps: number;
@@ -119,6 +127,7 @@ export interface SweepPoint {
   ttft_p99_ms: number;
   itl_mean_ms: number;
   itl_p50_ms: number;
+  itl_p90_ms?: number;
   itl_p99_ms: number;
   e2e_p50_s: number;
   e2e_p99_s: number;
@@ -133,10 +142,12 @@ export interface SweepPoint {
   host_bound_pct: number;
   preemptions: number;
   recomputed_tokens: number;
+  prefix_eviction_misses?: number;
   peak_kv_pct: number;
   dp_imbalance_ratio: number;
   avg_comm_share_pct: number;
   serving_mode: string;
+  exp_mtp_accepted?: number;
 }
 
 export interface ReferencePoint {
@@ -187,6 +198,7 @@ export interface AsyncJobState<T = unknown> {
 export interface E2EPipelineReport {
   modes: ModuleModes;
   config: Record<string, unknown>;
+  artifacts?: Record<string, string>;
   stage_timings_s: Record<string, number>;
   framework_summary: {
     mode: string;
@@ -195,6 +207,7 @@ export interface E2EPipelineReport {
     gpu: string;
     gfx_arch: string;
     parallel: string;
+    elapsed_s?: number;
     provenance?: {
       layer_mode?: string;
       profile_source?: string;
@@ -213,6 +226,10 @@ export interface E2EPipelineReport {
       bound_co_ops: number;
       bound_co_coverage_pct: number;
       op_type_counts: Record<string, number>;
+      graph_capture_counts?: Record<string, number>;
+      overlap_ops?: number;
+      topology?: Record<string, unknown>;
+      topology_warnings?: string[];
       dag_valid: boolean;
       dag_issues: string[];
     };
@@ -228,6 +245,14 @@ export interface E2EPipelineReport {
     manifest_path: string;
     manifest_error?: string;
     resource_plan?: ResourcePlanInfo;
+    io_topology?: {
+      name: string;
+      summary: string;
+      dies: Record<string, number>;
+      links: Record<string, number>;
+      source?: string;
+    };
+    io_topology_error?: string;
   };
   serving_report: {
     mode: string;
@@ -242,8 +267,10 @@ export interface E2EPipelineReport {
     oracle_hits: number;
     elapsed_s: number;
     reference_comparison?: ReferenceComparison | null;
+    schema_version?: string;
   };
   total_elapsed_s: number;
+  schema_version?: string;
 }
 
 export interface SimulationRequest {
@@ -268,6 +295,11 @@ export interface CompareRequest {
   concurrencies: number[];
   isl: number;
   osl: number;
+  mtp_k?: number;
+  mtp_alpha?: number;
+  prefix_hit_rate?: number;
+  threads?: number;
+  workers?: number;
   modes_a: ModuleModes;
   modes_b: ModuleModes;
   label_a: string;
@@ -309,6 +341,10 @@ export interface AlignmentReport {
   mode: string;
   elapsed_s: number;
   oracle_sim_calls: number;
+  selected_axes?: number[];
+  all_axes_selected?: boolean;
+  fast_axis2_smoke?: boolean;
+  overall_accuracy_ok?: boolean;
   axis0?: {
     axis: string;
     all_passed: boolean;
@@ -319,7 +355,7 @@ export interface AlignmentReport {
       parsed_env_count: number;
       parsed_override_count: number;
       matched_profile_fields: number;
-      mismatches: string[];
+      mismatches: Array<{ field: string; extracted: unknown; profile: unknown }>;
       passed: boolean;
     }>;
   };
@@ -328,6 +364,9 @@ export interface AlignmentReport {
     monotonic_scaling_ok: boolean;
     interactivity_mape_pct: number;
     tot_per_chip_mape_pct: number;
+    worst_point_err_pct?: number;
+    point_error_limit_pct?: number;
+    point_errors_ok?: boolean;
     accuracy_ok: boolean;
     cases: Array<{
       gpu: string;
@@ -338,17 +377,31 @@ export interface AlignmentReport {
       ref_tot_per_chip: number;
       sim_tot_per_chip: number;
       tot_per_chip_err_pct: number;
+      worst_point_err_pct?: number;
     }>;
   };
   axis2?: {
     axis: string;
+    status?: string;
+    smoke_only?: boolean;
     crossover_trend_ok: boolean;
     sign_match_ok: boolean;
+    worst_abs_err_pp?: number | null;
+    abs_err_limit_pp?: number;
+    point_errors_ok?: boolean;
+    accuracy_note?: string;
     accuracy_ok: boolean;
     cases: Array<{
       workload: string;
       ref_dp8ep8_vs_tp8_pct: number;
       sim_dp8ep8_vs_tp8_pct: number;
+      abs_err_pp?: number | null;
+      run_concurrency?: number;
+      run_isl?: number;
+      run_osl?: number;
+      ref_concurrency?: number;
+      ref_isl?: number;
+      ref_osl?: number;
       sign_match: boolean;
       sim_tp8_output_tok_s: number;
       sim_dp8ep8_output_tok_s: number;
@@ -361,6 +414,12 @@ export interface AlignmentReport {
     all_monotonic_ok: boolean;
     int4_mape_pct: number;
     int3_mape_pct: number;
+    worst_point_err_pct?: number;
+    tested_models?: string[];
+    skipped_models?: string[];
+    total_reference_models?: number;
+    coverage_pct?: number;
+    full_coverage?: boolean;
     accuracy_ok: boolean;
     cases: Array<{
       model: string;
@@ -376,6 +435,8 @@ export interface AlignmentReport {
   axis4?: {
     axis: string;
     all_in_band: boolean;
+    ref_speedup_band?: [number, number];
+    workload?: { isl: number; osl: number; ref_isl: number; ref_osl: number; concurrencies: number[] };
     accuracy_ok: boolean;
     cases: Array<{
       concurrency: number;

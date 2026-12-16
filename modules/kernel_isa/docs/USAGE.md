@@ -66,8 +66,11 @@ python3 modules/kernel_isa/src/isa_extractor.py \
 # 1. Layer 2 独立单元测试（覆盖 fast 模式、cycle 真实 .co 模式及对比分析器）
 python3 modules/kernel_isa/tests/test_kernel_isa.py
 
-# 2. CFG 多分支与 rocprofv3 多格式轨迹验证
+# 2. CFG 多分支与 rocprofv3 多格式轨迹验证（优先使用 heterosim_cpu_chk，未构建时自动回退 heterosim_cpu）
 python3 modules/kernel_isa/tests/cfg_rocprofv3_eval.py
+
+# 3. 真实外部 RCV ATT / Omniprobe / DeepSeek 2-Stage FMoE 物理验证
+python3 modules/kernel_isa/tests/p2_profile_validation.py
 ```
 
 ---
@@ -120,27 +123,29 @@ print(r["metadata"]["engine"], r["metadata"]["plan_metadata"], r["metadata"]["dc
 - 多 rail 条带条件：`protocol="rdma"`、拓扑 `rails>1`、消息 `>= max(4096, rails*1024)` 字节；其余消息按 `metadata.rail` 轮转。
 - SHARP 通过 `FabricMessage.src_die/dst_die` 路由到 `leaf-r*/spine-r*` 交换机 Die；拓扑节点 >8 时自动经过 spine（`sharp_leaf_to_spine_reduce` / `sharp_spine_broadcast`）。
 
-## 6. 第三轮深化用法（auto-tuning / co-sim / 标定）
+## 6. 第三、四轮深化用法（多目标 auto-tuning / 缓存 / co-sim / 标定）
 
 ```bash
 # 运行时算法 auto-tuning（多节点会评估 hierarchical/sharp/rhd/ring）
 python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 \
   --collective allreduce --bytes 16M --algo autotune
 
-# 等价写法
+# 多目标调优（latency | throughput | tail | energy | balanced）+ shortlist_packet 复算 + 持久化缓存
 python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 \
-  --collective allreduce --bytes 16M --autotune
+  --collective allreduce --bytes 16M --autotune \
+  --objective energy --autotune-fidelity shortlist_packet --autotune-topk 3 \
+  --autotune-cache runs/autotune_cache.json
 
-# SHARP 归约单元指标（meta.sharp）与 buffer 争用可通过 --io-cal-file 调整
-python3 tools/calibrate_io.py --template --template-arch mi355x > meas.json
-python3 tools/calibrate_io.py --measurements meas.json --out measured_io.json
+# SHARP / 能耗标定导入（通用模板 --template，SHARP 专项 --sharp-template）
+python3 tools/calibrate_io.py --sharp-template --template-arch mi355x > meas_sharp.json
+python3 tools/calibrate_io.py --measurements meas_sharp.json --out measured_io.json
 python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 \
   --collective allreduce --bytes 16M --algo sharp --io-cal-file measured_io.json
 
-# Axis 2 / Axis 7 IO 回归代理
+# Axis 2 / Axis 7 IO 回归代理（含 SHARP 16MB 与 provenance 状态）
 python3 tools/calibrate_io.py --regress-axis2-axis7 --io-cal-file measured_io.json
 ```
 
-- 自动调优目标为 flow 档 `total_us`；选定算法后会按请求的 fidelity/backend/DCQCN 重新评估并返回 `metadata.autotune.selected` 与候选耗时。
+- 自动调优支持 `--objective latency|throughput|tail|energy|balanced` 与 `--autotune-fidelity flow|packet|shortlist_packet`（默认 `latency` + `flow`）；同时输出三维 `pareto_frontier` 与候选指标（`total_us`/`latency_p99_us`/`throughput_gbps`/`energy_uj`），选定算法后仍按请求的 `--fidelity`/`--backend`/`--dcqcn` 复算并返回最终报告。可通过 `--no-autotune-cache` 禁用缓存。
 - 链路故障降级：`set_link_failures(topology, ["rdma-nic-gpu0-r2-leaf0", ...])` 后重新创建 `L2IoEngine(topology=...)` 即可。
-- 标定导入会把相关 provenance 的 `status` 改为 `microbenchmark`；默认文件仍为 `uncalibrated_estimate`，避免把估计值误当实测值。
+- 标定导入会把相关 provenance 的 `status` 改为 `microbenchmark`（支持 `sharp.*` 与 `energy.pj_per_byte.<kind>`）；默认文件仍为 `uncalibrated_estimate`，避免把估计值误当实测值。

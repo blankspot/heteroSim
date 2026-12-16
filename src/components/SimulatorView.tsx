@@ -789,7 +789,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
               <div className="flex items-baseline justify-between">
-                <h3 className="text-sm font-semibold text-slate-900">HBM3 & KV Cache Budget</h3>
+                <h3 className="text-sm font-semibold text-slate-900">HBM & KV Cache Budget</h3>
                 <span className="text-xs font-mono text-slate-500 tabular-nums">
                   {formatFixed(hbm.hbm_usable_gb, 1)} GB usable / GPU
                 </span>

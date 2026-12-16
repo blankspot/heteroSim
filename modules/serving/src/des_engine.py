@@ -158,7 +158,13 @@ class SingleNodeServingDES:
 
         # Entry capacity validation (Review H-03): fail fast with a clear error instead of spinning
         # forever when even the smallest request can never fit into a single rank's KV capacity.
-        min_req_isl = max(64, int(isl * (0.80 if workload_dist == "inferencex" else 0.92)))
+        dist_key = str(workload_dist or "inferencex").strip().lower()
+        if dist_key == "inferencex":
+            min_req_isl = max(64, int(isl * 0.80))
+        elif dist_key == "gamma":
+            min_req_isl = max(64, int(isl * 0.25))
+        else:
+            min_req_isl = max(64, int(isl * 0.92))
         effective_kv_cap = int(max_tokens_per_gpu * high_watermark)
         min_req_kv = min_req_isl + 1 + extra_spec_slots_base
         if min_req_kv > effective_kv_cap:
@@ -209,10 +215,15 @@ class SingleNodeServingDES:
             nonlocal next_req_id
             rid = next_req_id
             next_req_id += 1
-            if workload_dist == "inferencex":
+            if dist_key == "inferencex":
                 r_isl = max(64, int(isl * self.rng.uniform(0.80, 1.00)))
                 r_osl = max(1, int(round(osl * self.rng.uniform(0.80, 1.00))))
+            elif dist_key == "gamma":
+                shape = 4.0
+                r_isl = max(64, min(int(isl * 2.5), int(round(self.rng.gammavariate(shape, max(1.0, isl / shape))))))
+                r_osl = max(1, min(int(osl * 2.5), int(round(self.rng.gammavariate(shape, max(0.25, osl / shape))))))
             else:
+                # "fixed" / "uniform10": mean 1.0*isl / 1.0*osl with mild anti-convoy jitter
                 r_isl = max(64, int(isl * self.rng.uniform(0.92, 1.08)))
                 r_osl = max(1, int(round(osl * self.rng.uniform(0.90, 1.10))))
             if prefix_cache_enabled and prefix_hit_rate > 0.0:
@@ -649,6 +660,15 @@ class SingleNodeServingDES:
 
         workload_mode = "open-loop" if str(mode).lower() == "open-loop" else "closed-loop"
         point_label = f"QPS={float(qps):g}" if workload_mode == "open-loop" else f"C={int(concurrency)}"
+        exp_mtp = 1.0
+        if self.oracle.mtp_k > 0:
+            steps_mtp = max(1, int(self.oracle.mtp_k))
+            topk_mtp = max(1, int(self.profile.get("spec_eagle_topk", 1)))
+            eff_a = min(0.97, 1.0 - math.pow(1.0 - self.oracle.mtp_alpha, math.sqrt(topk_mtp)))
+            p_stay = 1.0
+            for _ in range(steps_mtp):
+                p_stay *= eff_a
+                exp_mtp += p_stay
         return {
             "framework": self.profile["framework"],
             "workload_mode": workload_mode,
@@ -657,7 +677,7 @@ class SingleNodeServingDES:
             # the solved internal concurrency is reported separately as eff_concurrency.
             "concurrency": None if workload_mode == "open-loop" else int(concurrency),
             "qps": float(qps) if workload_mode == "open-loop" else None,
-            "requested_concurrency": int(concurrency) if workload_mode == "open-loop" else int(concurrency),
+            "requested_concurrency": int(concurrency),
             "eff_concurrency": round(eff_conc, 3),
             "measured_reqs": len(meas),
             "steps": steps,
@@ -695,4 +715,6 @@ class SingleNodeServingDES:
             "moe_straggler_skew": round(moe_skew_sum / max(1, steps), 4),
             "avg_comm_share_pct": 100.0 * total_step_comm_ms / max(1e-6, total_step_gpu_ms),
             "hbm_budget": self.hbm_budget,
+            "serving_mode": "cycle",
+            "exp_mtp_accepted": round(exp_mtp, 3),
         }

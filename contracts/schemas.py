@@ -112,8 +112,9 @@ class _JsonMixin:
     def from_dict(cls, data: Dict[str, Any], *, strict: bool = False):
         if not isinstance(data, dict):
             raise TypeError(f"{cls.__name__}.from_dict expected a JSON object, got {type(data).__name__}")
-        _check_schema_version(cls.__name__, data)
         fields = cls.__dataclass_fields__.keys()
+        if "schema_version" in fields:
+            _check_schema_version(cls.__name__, data)
         unknown = sorted(k for k in data.keys() if k not in fields)
         if unknown:
             if strict:
@@ -301,8 +302,8 @@ class WorkloadSpec(_JsonMixin):
     isl: int = 8192
     osl: int = 1024
     num_requests: int = 0  # 0 => auto (e.g. 2*C or inferencex rule)
-    warmup_reqs: int = 0
-    workload_dist: str = "fixed"  # "fixed" | "inferencex" | "gamma"
+    warmup_reqs: Optional[int] = 0  # None => DES auto warmup; 0 => disabled; >0 => explicit count
+    workload_dist: str = "fixed"  # "fixed" (mean 1.0 w/ anti-convoy jitter) | "inferencex" (U[0.8,1.0]) | "gamma"
     prefix_hit_rate: float = 0.0
     mtp_k: int = 0
     mtp_alpha: float = 0.80
@@ -326,9 +327,9 @@ class WorkloadSpec(_JsonMixin):
             raise ValueError(f"WorkloadSpec.qps must be > 0 in open-loop mode, got {self.qps!r}")
         if int(self.isl) <= 0 or int(self.osl) <= 0:
             raise ValueError(f"WorkloadSpec.isl and osl must be > 0, got isl={self.isl!r}, osl={self.osl!r}")
-        if int(self.num_requests) < 0 or int(self.warmup_reqs) < 0:
+        if int(self.num_requests) < 0 or (self.warmup_reqs is not None and int(self.warmup_reqs) < 0):
             raise ValueError(
-                f"WorkloadSpec.num_requests and warmup_reqs must be >= 0, "
+                f"WorkloadSpec.num_requests must be >= 0 and warmup_reqs must be None or >= 0, "
                 f"got num_requests={self.num_requests!r}, warmup_reqs={self.warmup_reqs!r}"
             )
         if not (0.0 <= float(self.prefix_hit_rate) <= 1.0):
@@ -358,6 +359,7 @@ class ServingMetricsReport(_JsonMixin):
 
     def __post_init__(self):
         self.mode = validate_mode(self.mode, "serving")
+        self.oracle_mode = validate_mode(self.oracle_mode, "kernel_isa")
 
     def validate(self):
         if not isinstance(self.results, list):

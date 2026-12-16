@@ -2,15 +2,15 @@
 
 ## 1. 模块职责与技术栈边界
 
-`modules/kernel_isa` 负责 **AMDGPU 二进制（`.co` / HSACO）与指令级抽取、单算子延迟建模以及节点内 xGMI3 集合通信建模**，向上层提供统一的 `OperatorOracle` 协议。
+`modules/kernel_isa` 负责 **AMDGPU 二进制（`.co` / HSACO）与指令级抽取、单算子延迟建模以及单节点 xGMI3 / 多节点 xGMI3+RDMA 集合通信建模**，向上层提供统一的 `OperatorOracle` 协议。
 
 - **负责**：
   - 离线收集、架构识别（ELF64 `EF_AMDGPU_MACH`）、算子角色分类与 100% 指令解码审计（`co_collector.py` → `assets/kernel_manifest.json`）；
   - AMDGPU `.co` 反汇编、多分支 CFG 与主循环分析、`rocprofv3` / ATT / OmniProbe 动态地址注入，输出 `.htr` 轨迹（`isa_extractor.py`、`trace_gen.py`）；
-  - GPU 硬件与默认 `.co` 映射表（`gpu_registry.py`：`mi300x` / `mi350x` / `mi355x`）；
+  - GPU 硬件与默认 `.co` 映射表（`gpu_registry.py`：`mi300x` / `mi325x` / `mi350x` / `mi355x`）；
   - 统一 `OperatorOracle` 双模式实现：
     - `cycle` 模式：`KernelSimCache`（真实 `.co` + 两点有限差分 + 下发 Layer 1 `microarch` 执行）；
-    - `fast` 模式：`CalibratedAnalyticCache`（面向实测基准校准的算子与 xGMI3 快速剖析模型）；
+    - `fast` 模式：`CalibratedAnalyticCache`（基于第一性原理 Roofline、`.co` 主循环占空比、Little's Law MLP 与 CMOS DVFS 的 4 SKU 快速物理模型）；
   - 独立算子评测套件与 `KernelCostReport` 契约输出（`operator_engine.py`、`analyzer.py`）。
 - **不负责**：
   - GPU 微架构时钟级流水线内部逻辑（委托 Layer 1 `microarch`）；
@@ -29,13 +29,16 @@ modules/kernel_isa/
 │   ├── trace_gen.py        # 汇编/参数化 .htr 轨迹生成器
 │   ├── cycle_oracle.py     # KernelSimCache（cycle 模式 OperatorOracle）
 │   ├── fast_oracle.py      # CalibratedAnalyticCache（fast 模式 OperatorOracle）
-│   └── operator_engine.py  # create_operator_oracle 工厂 + evaluate_operator_suite 评测器
+│   ├── operator_engine.py  # create_operator_oracle 工厂 + evaluate_operator_suite 评测器
+│   ├── resource_planner.py # 主机 CPU/RAM 感知的并发 worker 与 OpenMP 线程规划器
+│   └── l2_io/              # L2-io 集合规划与网络评测子包（collectives.py, engine.py）
 ├── assets/
-│   ├── real_aiter_co/      # 50+ 真实 gfx942 / gfx950 AITER .co 二进制
+│   ├── real_aiter_co/      # 50 份真实 gfx942 / gfx950 AITER .co 二进制
 │   ├── isa_kernels/        # 汇编 kernel 样本
 │   ├── kernel_manifest.json
 │   └── sample_rocprofv3/   # rocprofv3 CSV/JSON/DB/ATT 样本
-├── cli.py                  # 独立 CLI 入口
+├── cli.py                  # 独立算子 CLI 入口
+├── io_cli.py               # 独立 L2-io 集合与网络评测 CLI 入口
 ├── analyzer.py             # 独立算子分布分析与 cycle vs fast MAPE 对比
 └── tests/                  # test_kernel_isa.py, cfg_rocprofv3_eval.py, p2_profile_validation.py
 ```
@@ -46,22 +49,24 @@ modules/kernel_isa/
 
 | 维度 | `cycle` 模式 (`KernelSimCache`) | `fast` 模式 (`CalibratedAnalyticCache`) |
 | :--- | :--- | :--- |
-| **算子执行机理** | 对真实 `.co` 执行 `isa_extractor.py --cfg --primary-loop-only`，采用精确两点差分（`L1=2, L2=4`）分离固定序言/尾声与单次归约斜率，结合 Wave 量化调用 Layer 1 `microarch` | 按硬件代数（`gfx942` vs `gfx950`）参数化建模：保留 Partial-Wave 缩放、算子类型权重（FusedMoE / MLA / PagedAttn / GEMM）与 HBM 有效带宽 |
-| **MLA Decode** | 真实 Stage 1 `.co` + Stage 2 Reduce 在同一持久化 L2 仿真会话中串联执行 | 两阶段解析公式（Stage 1 Wave×KV 迭代 + Stage 2 HBM Reduce） |
-| **集合通信（xGMI3）** | 合成 8-GPU xGMI3 `.htr`（OneShot P2P / Ring / Direct-Push / System-Scope Atomic Barrier），下发 Layer 1 `mi300x-8g` / `mi355x-8g` 仿真 | 区分 AllReduce 与 All-to-All 的有效带宽与同步延迟，支持外部 JSON 标定参数覆写 |
+| **算子执行机理** | 对真实 `.co` 执行 `isa_extractor.py --cfg --primary-loop-only`，采用精确两点差分（`L1=2, L2=4`）分离固定序言/尾声与单次归约斜率，结合 Wave 量化调用 Layer 1 `microarch` | 第一性原理物理模型（覆盖 MI300X / MI325X / MI350X / MI355X 4 款 SKU）：基于 `.co` 主循环 ISA 占空比、Roofline（计算/L2/MALL/HBM）、Partial-Wave 缩放、Little's Law MLP 与 CMOS DVFS（零经验拟合乘子） |
+| **MLA Decode** | 真实 Stage 1 `.co` + Stage 2 Reduce 在同一持久化 L2 仿真会话中串联执行 | 两阶段物理公式（Stage 1 Wave×KV 迭代 + Stage 2 HBM Reduce） |
+| **集合通信（xGMI3 / RDMA）** | 合成 8-GPU xGMI3 `.htr`（OneShot P2P / Ring / Direct-Push / System-Scope Atomic Barrier），下发 Layer 1 `mi300x-8g` / `mi325x-8g` / `mi350x-8g` / `mi355x-8g` 仿真；多节点（>8 GPU）叠加分层 RDMA 阶段 | 区分单节点 xGMI3 与多节点分层 xGMI3+RDMA（AllReduce / AllToAll 含 topk 去重 gamma / P2P / Barrier）；另提供 `run_system_comm()` / `system_topology()` 桥接至 L2-io |
 | **对 Layer 1 的依赖** | 依赖 Layer 1，并支持独立设置 Layer 1 为 `cycle` 或 `fast` | **零依赖 Layer 1**，纯 Python 微秒级执行（宿主机加速 >1000×） |
 
 ---
 
 ## 4. 数据契约
 
-- **协议接口：`contracts.OperatorOracle`**
-  - `run_real_co(arch, co_name, ctas, waves, loop_iters, scale_ctas_cap, sharing_mode, grid_dim) -> {"us": float, ...}`
-  - `run_mla_stage1_stage2_persistent(...) -> float`
-  - `run_glue_stream(...) -> float`
-  - `run_xgmi_comm(multi_arch, msg_bytes, mode) -> float`
-- **落盘契约：`KernelCostReport`**
-  - 包含 `gpu`, `gfx_arch`, `mode`, `microarch_mode`, `records[]`（每算子 `name`, `op_type`, `latency_us`, `co_name`, `microarch_cycles`）, `sim_calls`, `cache_hits`, `elapsed_s`。
+- **协议接口：`contracts.OperatorOracle`**（属性 `oracle_mode`, `sim_calls`, `cache_hits`）
+  - `run_real_co(arch, co_name, ctas, waves, loop_iters, scale_ctas_cap=304, sharing_mode="private", grid_dim=None, op_meta=None) -> {"us": float, ...}`
+  - `run_mla_stage1_stage2_persistent(arch, co_name, mla_ctas, waves, kv_iters, reduce_bytes, cus=304, grid_dim=None, op_meta=None) -> float`
+  - `run_glue_stream(arch, total_bytes, valu_per_line=4, cus=304, tag="glue") -> float`
+  - `run_xgmi_comm(multi_arch, msg_bytes, mode="allreduce", num_gpus=8, gpus_per_node=8, rdma_bw_gbps=None, rdma_lat_us=None, topk=8) -> float`
+  - （注：`system_topology()` 与 `run_system_comm()` 为 `CalibratedAnalyticCache` 提供的 L2-io 桥接辅助方法，不属于标量 `OperatorOracle` 协议。）
+- **落盘契约：`KernelCostReport` / `OperatorCostRecord`**
+  - `KernelCostReport` 包含 `gpu`, `gfx_arch`, `mode`, `microarch_mode`, `records[]`, `sim_calls`, `cache_hits`, `elapsed_s`, `manifest_path`, `schema_version`；
+  - 每条 `OperatorCostRecord` 包含 `name`, `op_type`, `arch`, `mode`, `latency_us`, `co_name`, `params`, `microarch_cycles`, `microarch_mode`, `metadata`。
 
 ---
 
@@ -95,9 +100,9 @@ Layer 2 在既有算子 Oracle 路径（`fast_oracle.py` / `cycle_oracle.py` / `
 - `l2_io/engine.py`：支持 `backend=python|cpp|auto`、`dcqcn`、`coherence`、`max_packets`；报告 metadata 增加 `engine`、`cpp_fallback_reason`、`dcqcn`、`coherence`、`in_network_reduce_msgs`；`plan_metadata` 透传 `inter_algo/rhd_mode/in_network_reduction/n_rails/sharp_*`。
 - `CalibratedAnalyticCache.run_system_comm()` 继续作为既有标量 Oracle 的桥接入口，返回完整 `IoPerfReport`。
 
-## 8. 第三轮深化（2026-12-16）
+## 8. 第三、四轮深化（2026-12-16）
 
-- `l2_io/engine.py`：`evaluate(..., algo="autotune"|autotune=True)` 运行时评估候选集合并选择 flow 档最快算法，metadata 输出 `autotune`；报告汇总 `sharp` 交换归约单元指标。
-- `l2_io/collectives.py`：SHARP 消息经 `FabricMessage.src_die/dst_die` 路由到 leaf/spine；`_build_flows` 按 `(switch_die, slot % units_per_switch)` 插入 `switch_reduce` 虚拟链路。
-- `io_cli.py`：新增 `--autotune`；`--algo autotune` 同义；保留 `--backend cpp|auto`、`--dcqcn`、`--io-cal-file` 等。
-- `modules/microarch/python/cosim.py` 提供联合时间轴 co-sim，可与 `L2IoEngine.plan()` 生成的 `FabricMessageStream` 组合使用。
+- `l2_io/engine.py`：`evaluate(..., algo="autotune"|autotune=True)` 支持多目标优化（`objective="latency"|"throughput"|"tail"|"energy"|"balanced"`、`weights`）、多档评估保真度（`autotune_fidelity="flow"|"packet"|"shortlist_packet"`、`autotune_topk`）、三维 Pareto 前沿（`(total_us, latency_p99_us, energy_uj)`）以及进程内/JSON 持久化缓存（`use_autotune_cache`、`autotune_cache_path`，key 含拓扑/校准 SHA/故障链路/能耗表/`plan_digest`/`topk`）；报告汇总 `sharp` 交换归约单元指标与 `autotune` 告警。
+- `l2_io/collectives.py`：SHARP 上行归约消息经 `FabricMessage.src_die/dst_die` 路由到 leaf/spine 并插入 `switch_reduce` 虚拟链路（下行广播不重复计入归约）；跨节点 `hierarchical` RHD 为双向步进交换；`broadcast(algo="tree")` 按树层并发 phase 组织。
+- `io_cli.py`：支持 `--autotune`、`--objective`、`--autotune-fidelity`、`--autotune-topk`、`--autotune-cache`、`--no-autotune-cache`、`--algo ...|flat|autotune`、`--backend cpp|auto`、`--dcqcn`、`--io-cal-file` 等。
+- `modules/microarch/python/cosim.py` 提供联合时间轴 co-sim（含 `clock="cycle"` 与 `fabric_fidelity="packet"`），可与 `L2IoEngine.plan()` 生成的 `FabricMessageStream` 组合使用。

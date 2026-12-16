@@ -25,6 +25,7 @@ if [[ ! -f "${GRAPH_JSON}" ]]; then
   python3 tools/framework_dryrun_tracer.py \
     --mode hf-config \
     --framework sglang \
+    --framework-profile tools/profiles/inferencex_dsr1_mi300x_sglang_v0519.json \
     --model deepseek-r1-671b \
     --parallel ep8 \
     --arch gfx942 \

@@ -82,4 +82,11 @@ Layer 1 与 Layer 2 已在保持既有 C++ 周期级引擎与标量 `OperatorOra
 - **DCQCN/PFC**：概率 ECN、动态 α、CNP 抑制、PFC pause 帧与 watchdog。
 - **标定工作流**：`tools/calibrate_io.py` + `docs/IO_CALIBRATION_RUNBOOK.md`，把硬件微基准导入 `calibration_io.json` 并更新 provenance 为 `microbenchmark`。
 
+## 7. 第四轮深化（2026-12-16）
+
+- **Cycle 级联合与 Fabric 反馈**：`hsim_backend.h` 新增 `SharedCycleClock` + `CycleFabric` + `FabricFeedbackBackend`（`--fabric-feedback`），远程内存请求延迟直接反馈至 kernel scoreboard；`cosim.py`/`hsim_cosim.h` 支持 `clock="cycle"`、`wait_flows`/`load_issue_us` scoreboard 停顿及 `fabric_fidelity="packet"` 固定点迭代反馈。
+- **一致性完整性**：有界目录硬件队列与背压、L0 region + L1 line 多级 Probe Filter、SC/TSO/RCpc 内存一致性模型与观测违例检查。
+- **多目标 Autotune 与缓存**：`L2IoEngine.evaluate()` / `io_cli.py` 支持 `objective="latency"|"throughput"|"tail"|"energy"|"balanced"`、`autotune_fidelity="flow"|"packet"|"shortlist_packet"`、三维 Pareto 前沿与持久化缓存；`tools/calibrate_io.py` 新增 `--sharp-template` 与 `energy.pj_per_byte.<kind>` 标定。
+- **QCN/PFC/共享缓冲**：QCN 状态机（active / fast_recovery / hyper_increase）、PFC 8 优先级隔离与 wait-for 环死锁检测、交换机共享缓冲池与 XOFF/XON 触发（Python/C++ 对拍一致）。
+
 详细设计/数据见 [IO_NETWORK_DESIGN.md](IO_NETWORK_DESIGN.md) 与 [IO_CALIBRATION_RUNBOOK.md](IO_CALIBRATION_RUNBOOK.md)。

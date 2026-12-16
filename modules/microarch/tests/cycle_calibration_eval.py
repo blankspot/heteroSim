@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-tools/cycle_calibration_eval.py — HeteroSim-GPU v2.0 (Cycle Mode) Calibration & Microbenchmark Suite.
+modules/microarch/tests/cycle_calibration_eval.py — HeteroSim-GPU (Cycle Mode) Calibration & Microbenchmark Suite.
 Validates:
   1. VGPR 4-Bank Conflict Microbenchmark (same-bank vs spread-bank 3-src VALU/MFMA)
   2. SQC Hardware Next-Line Prefetcher (sqc_pf=0 vs sqc_pf=2)
@@ -17,8 +17,15 @@ import tempfile
 MODULE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO_ROOT = os.path.dirname(os.path.dirname(MODULE_DIR))
 BIN = os.path.join(MODULE_DIR, "heterosim_cpu_chk")
-if not os.path.exists(BIN):
-    BIN = os.path.join(REPO_ROOT, "heterosim_cpu_chk")
+for _cand in (
+    os.path.join(MODULE_DIR, "heterosim_cpu_chk"),
+    os.path.join(REPO_ROOT, "heterosim_cpu_chk"),
+    os.path.join(MODULE_DIR, "heterosim_cpu"),
+    os.path.join(REPO_ROOT, "heterosim_cpu"),
+):
+    if os.path.exists(_cand):
+        BIN = _cand
+        break
 
 
 def run_cmd(args):

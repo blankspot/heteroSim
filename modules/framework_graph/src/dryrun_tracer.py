@@ -720,11 +720,12 @@ def main():
     ap.add_argument("--from-rootfs", default="", help="Optional local rootfs/site-packages dir to extract framework features from")
     ap.add_argument("--launch-cmd", default="", help="Optional launch command to overlay CLI flags & inline env")
     ap.add_argument("--model", default="deepseek-r1-671b", help="Model preset or path to HuggingFace config.json")
-    ap.add_argument("--parallel", default="ep8", choices=["ep8", "tp8", "tp4", "tp2", "tp1"])
+    ap.add_argument("--parallel", default="ep8", help="Parallel topology (e.g. ep8, tp8, tp4, tp2, tp1, dp8ep8, tp8_ep8, tp8_pp8)")
     ap.add_argument("--arch", default="gfx942", help="Target AMD gfx arch (gfx942 | gfx950)")
-    ap.add_argument("--manifest", default="tools/kernel_manifest.json", help="Path to kernel_manifest.json")
+    ap.add_argument("--manifest", default=os.path.join("modules", "kernel_isa", "assets", "kernel_manifest.json"),
+                    help="Path to kernel_manifest.json")
     ap.add_argument("--rocprofv3-csv", default="", help="Path to rocprofv3 *_kernel_trace.csv (for --mode rocprofv3)")
-    ap.add_argument("--out", default="tools/execution_graph.json", help="Output execution_graph.json path")
+    ap.add_argument("--out", default=os.path.join("runs", "execution_graph.json"), help="Output execution_graph.json path")
     args = ap.parse_args()
 
     prof = _resolve_profile(

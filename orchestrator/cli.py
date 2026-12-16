@@ -179,20 +179,18 @@ def cmd_compare(args) -> int:
 def cmd_benchmark(args) -> int:
     from modules.serving.src import alignment_suite
 
-    eff_threads = args.threads
-    if eff_threads <= 0:
-        from modules.kernel_isa.src.resource_planner import plan_simulation_resources
-        eff_threads = plan_simulation_resources(fidelity=args.microarch_mode).threads_per_sim
     suite_argv = [
         "--mode", "heterosim" if args.kernel_mode == "cycle" else "analytic",
         "--fidelity", args.microarch_mode,
         "--serving-mode", args.serving_mode,
         "--axes", args.axes,
-        "--threads", str(eff_threads),
+        "--threads", str(max(0, int(args.threads))),
         "--out-dir", args.out_dir,
     ]
     if args.no_cal:
         suite_argv.append("--no-cal")
+    if args.fast_axis2:
+        suite_argv.append("--fast-axis2")
     if args.cache_json:
         suite_argv += ["--cache-json", args.cache_json]
     old_argv = sys.argv
@@ -243,6 +241,7 @@ def main(argv=None) -> int:
     p_bm.add_argument("--axes", default="0,1,2,3,4,5,6,7")
     p_bm.add_argument("--threads", type=int, default=0, help="OpenMP threads per worker (0=auto)")
     p_bm.add_argument("--no-cal", action="store_true")
+    p_bm.add_argument("--fast-axis2", action="store_true", help="Truncated Axis 2 smoke check (C=64, OSL=4096; marks Axis 2 SMOKE)")
     p_bm.add_argument("--cache-json", default="")
     p_bm.add_argument("--out-dir", default="runs/alignment_out")
     p_bm.set_defaults(func=cmd_benchmark)

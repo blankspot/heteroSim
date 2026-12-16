@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/check_golden.py — Golden baseline numerical regression checker for HeteroSim-GPU.
-Verifies key metrics (cycles, insts, L1/L2/IC/HBM) against tests/golden/baseline.json so
+modules/microarch/tests/check_golden.py — Golden baseline numerical regression checker for HeteroSim-GPU.
+Verifies key metrics (cycles, insts, L1/L2/IC/HBM) against modules/microarch/tests/golden/baseline.json so
 modeling regressions that preserve window invariance are still caught immediately.
 """
 import argparse

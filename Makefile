@@ -6,7 +6,7 @@ MICROARCH_DIR = modules/microarch
 .PHONY: all cpu gpu heterosim_cpu heterosim_cpu_chk heterosim_gpu heterosim_gpu_chk \
         check check-invariance check-golden check-order check-order-gpu \
         asan ubsan sensitivity test-microarch test-kernel test-framework test-serving \
-        test-orchestrator test-layers test-all clean
+        test-orchestrator test-layers test-frontend test-all clean
 
 all: heterosim_cpu
 cpu: heterosim_cpu
@@ -20,15 +20,21 @@ heterosim_cpu:
 
 heterosim_cpu_chk:
 	$(MAKE) -C $(MICROARCH_DIR) heterosim_cpu_chk
+	chmod +x $(MICROARCH_DIR)/heterosim_cpu_chk
 	cp -f $(MICROARCH_DIR)/heterosim_cpu_chk ./heterosim_cpu_chk
+	chmod +x ./heterosim_cpu_chk
 
 heterosim_gpu:
 	$(MAKE) -C $(MICROARCH_DIR) heterosim_gpu
+	chmod +x $(MICROARCH_DIR)/heterosim_gpu
 	cp -f $(MICROARCH_DIR)/heterosim_gpu ./heterosim_gpu
+	chmod +x ./heterosim_gpu
 
 heterosim_gpu_chk:
 	$(MAKE) -C $(MICROARCH_DIR) heterosim_gpu_chk
+	chmod +x $(MICROARCH_DIR)/heterosim_gpu_chk
 	cp -f $(MICROARCH_DIR)/heterosim_gpu_chk ./heterosim_gpu_chk
+	chmod +x ./heterosim_gpu_chk
 
 check: check-invariance check-golden
 
@@ -73,6 +79,10 @@ test-orchestrator: heterosim_cpu
 # Layer-by-layer coverage suite (contracts -> L1 -> L2 -> L3 -> L4 -> orchestrator -> tools)
 test-layers: heterosim_cpu
 	PYTHONPATH=. python3 tests/test_layer_coverage.py
+
+# Optional frontend TypeScript check + unit tests (when node_modules is installed)
+test-frontend:
+	@if [ -d node_modules ]; then npm run lint && npm test; else echo "SKIP [test-frontend]: node_modules not installed"; fi
 
 test-all: check-invariance check-golden test-microarch test-kernel test-framework test-serving test-orchestrator test-layers
 

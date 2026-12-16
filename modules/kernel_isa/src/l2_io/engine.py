@@ -641,7 +641,16 @@ def format_io_report_markdown(res: Dict[str, Any], title: str = "L2-io / L1-memi
     ]
     at = meta.get("autotune") or {}
     if isinstance(at, dict) and at.get("enabled"):
-        cand_txt = ", ".join(f"{c['algo']}={c['total_us']:.1f}us" for c in at.get("candidates", []))
+        obj = at.get("objective", "latency")
+        def _fmt_cand(c: Dict[str, Any]) -> str:
+            if obj == "energy":
+                return f"{c['algo']}={c.get('energy_uj', 0.0):.1f}uJ"
+            if obj == "tail":
+                return f"{c['algo']}={c.get('latency_p99_us', 0.0):.1f}us(p99)"
+            if obj == "throughput":
+                return f"{c['algo']}={c.get('throughput_gbps', 0.0):.1f}GB/s"
+            return f"{c['algo']}={c['total_us']:.1f}us"
+        cand_txt = ", ".join(_fmt_cand(c) for c in at.get("candidates", []))
         extra = ""
         if at.get("objective"):
             extra = f" | objective `{at.get('objective')}` | fidelity `{at.get('autotune_fidelity', 'flow')}`"
@@ -650,6 +659,18 @@ def format_io_report_markdown(res: Dict[str, Any], title: str = "L2-io / L1-memi
         if at.get("cache_hit"):
             extra += " | cache hit"
         lines.append(f"- **Autotune**: selected `{at.get('selected')}` (best `{at.get('best_us', 0.0):.2f} us`) from [{cand_txt}]{extra}")
+        if at.get("errors"):
+            lines.append(f"- **Autotune Warnings**: `{at['errors']}`")
+        if at.get("cache_write_error"):
+            lines.append(f"- **Autotune Cache Warning**: `{at['cache_write_error']}`")
+    sh = meta.get("sharp") or {}
+    if isinstance(sh, dict) and sh.get("enabled"):
+        lines.append(
+            f"- **SHARP Switch-Reduce**: `{sh.get('reduce_links', 0)}` unit links "
+            f"(`{sh.get('units_per_switch', 0)}` units/switch @ `{sh.get('switch_reduce_gbps', 0.0):.1f} GB/s`), "
+            f"bytes `{sh.get('total_reduce_bytes', 0)}`, credit stalls `{sh.get('reduce_credit_stalls', 0)}`, "
+            f"max util `{sh.get('max_utilization_pct', 0.0):.1f}%`"
+        )
     if meta.get("packet_mode_fallback"):
         lines.append("- **Packet fallback**: at least one phase exceeded `max_packets` and ran the flow-level model (see metadata.packet_mode_fallback_info per phase)")
     dc = meta.get("dcqcn") or {}

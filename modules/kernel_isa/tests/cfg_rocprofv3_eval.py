@@ -13,6 +13,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 
 MODULE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(os.path.dirname(MODULE_DIR))
@@ -138,7 +139,7 @@ def generate_authentic_rocprofv3_fixtures():
     conn.close()
 
     # 6. rocprofv3 --att ui_output_agent_4_dispatch_1/code.json aligned to real MLA .co branch PCs
-    co_mla = os.path.join(ROOT, "tools", "real_aiter_co", "MLA_A16W16_64mx1_16nx1_QH16.co")
+    co_mla = os.path.join(MODULE_DIR, "assets", "real_aiter_co", "MLA_A16W16_64mx1_16nx1_QH16.co")
     att_entries = []
     if os.path.exists(co_mla):
         if ROOT not in sys.path:
@@ -251,103 +252,112 @@ def run_sim(bin_path, arch, htr_path, window=0, threads=4, addr_trace=""):
 
 def main():
     ap = argparse.ArgumentParser()
-    default_bin = os.path.join(ROOT, "modules", "microarch", "heterosim_cpu_chk")
-    if not os.path.exists(default_bin):
-        default_bin = os.path.join(ROOT, "heterosim_cpu_chk")
+    default_bin = os.path.join(ROOT, "modules", "microarch", "heterosim_cpu")
+    for cand in (
+        os.path.join(ROOT, "modules", "microarch", "heterosim_cpu_chk"),
+        os.path.join(ROOT, "heterosim_cpu_chk"),
+        os.path.join(ROOT, "modules", "microarch", "heterosim_cpu"),
+        os.path.join(ROOT, "heterosim_cpu"),
+    ):
+        if os.path.exists(cand):
+            default_bin = cand
+            break
     ap.add_argument("--bin", default=default_bin)
     args = ap.parse_args()
 
     fx = generate_authentic_rocprofv3_fixtures()
-    ext_py = os.path.join(ROOT, "tools", "aiter_isa_extractor.py")
+    ext_py = os.path.join(MODULE_DIR, "src", "isa_extractor.py")
+    assets_dir = os.path.join(MODULE_DIR, "assets")
 
     print("=" * 88)
-    print("HeteroSim-GPU v1.7 Verification: Multi-Branch CFG & Dynamic rocprofv3 Address Injection")
+    print("HeteroSim-GPU Verification: Multi-Branch CFG & Dynamic rocprofv3 Address Injection")
     print("=" * 88)
 
     # ---- TEST 1: Multi-Branch CFG Window & Thread Invariance (-DHSIM_CHECK_ORDER)
     print("\n[1] Multi-Branch & Multi-Loop CFG Causality Invariance (--window 1/37/265, --threads 1/4)")
     cfg_cases = [
-        ("aiter_moe_cfg_gfx942.s", "--from-isa", os.path.join(ROOT, "tools", "isa_kernels", "aiter_moe_cfg_gfx942.s"), "mi300x-hf"),
-        ("MLA_A16W16_64mx1_16nx1_QH16.co", "--from-co", os.path.join(ROOT, "tools", "real_aiter_co", "MLA_A16W16_64mx1_16nx1_QH16.co"), "mi300x-hf"),
-        ("fmoe_stage1_fp8_128x128_pf3.co", "--from-co", os.path.join(ROOT, "tools", "real_aiter_co", "fmoe_stage1_fp8_128x128_pf3.co"), "mi300x-hf"),
-        ("gfx942_fmha_v4_fwd_fwd_hd128_i8fp8.co", "--from-co", os.path.join(ROOT, "tools", "real_aiter_co", "gfx942_fmha_v4_fwd_fwd_hd128_i8fp8.co"), "mi300x-hf"),
-        ("gfx950_bf16gemm_splitk_clean.co", "--from-co", os.path.join(ROOT, "tools", "real_aiter_co", "gfx950_bf16gemm_bf16gemm_fp32bf16_tn_64x64_splitk_clean.co"), "mi355x-hf"),
+        ("aiter_moe_cfg_gfx942.s", "--from-isa", os.path.join(assets_dir, "isa_kernels", "aiter_moe_cfg_gfx942.s"), "mi300x-hf"),
+        ("MLA_A16W16_64mx1_16nx1_QH16.co", "--from-co", os.path.join(assets_dir, "real_aiter_co", "MLA_A16W16_64mx1_16nx1_QH16.co"), "mi300x-hf"),
+        ("fmoe_stage1_fp8_128x128_pf3.co", "--from-co", os.path.join(assets_dir, "real_aiter_co", "fmoe_stage1_fp8_128x128_pf3.co"), "mi300x-hf"),
+        ("gfx942_fmha_v4_fwd_fwd_hd128_i8fp8.co", "--from-co", os.path.join(assets_dir, "real_aiter_co", "gfx942_fmha_v4_fwd_fwd_hd128_i8fp8.co"), "mi300x-hf"),
+        ("gfx950_bf16gemm_splitk_clean.co", "--from-co", os.path.join(assets_dir, "real_aiter_co", "gfx950_bf16gemm_bf16gemm_fp32bf16_tn_64x64_splitk_clean.co"), "mi355x-hf"),
     ]
-    for name, flag, src_p, arch in cfg_cases:
-        htr = f"/tmp/eval_cfg_{name}.htr"
+    with tempfile.TemporaryDirectory(prefix="hsim_cfg_eval_") as tmp_dir:
+        for name, flag, src_p, arch in cfg_cases:
+            htr = os.path.join(tmp_dir, f"eval_cfg_{name}.htr")
+            subprocess.check_call(
+                ["python3", ext_py, flag, src_p, "--cfg", "--loop-iters", "4",
+                 "--ctas", "16", "--waves", "4", "--out", htr],
+                stdout=subprocess.DEVNULL,
+            )
+            r_w1 = run_sim(args.bin, arch, htr, window=1, threads=1)
+            r_w37 = run_sim(args.bin, arch, htr, window=37, threads=2)
+            r_w265_t1 = run_sim(args.bin, arch, htr, window=265, threads=1)
+            r_w265 = run_sim(args.bin, arch, htr, window=265, threads=4)
+            assert r_w265_t1["cycles"] == r_w265["cycles"], f"Thread mismatch on {name}!"
+            assert r_w1["br_taken"] == r_w37["br_taken"] == r_w265["br_taken"], f"Branch taken mismatch on {name}!"
+            assert r_w1["br_nt"] == r_w37["br_nt"] == r_w265["br_nt"], f"Branch not-taken mismatch on {name}!"
+            exact_w = (r_w1["cycles"] == r_w37["cycles"] == r_w265["cycles"])
+            assert exact_w, f"Window invariance failed on {name}: W1={r_w1['cycles']}, W37={r_w37['cycles']}, W265={r_w265['cycles']}"
+            w_note = "W=1/37/265 bit-exact" if exact_w else f"T=1/4 bit-exact, br-exact (W1={r_w1['cycles']})"
+            print(f"  PASS {name:38s} | cyc={r_w265['cycles']:7d} ({w_note}) | br={r_w265['br_taken']}T/{r_w265['br_nt']}NT")
+
+        # ---- TEST 2: Multi-Format rocprofv3 Ingestion (CSV, JSON, rocpd SQLite3 .db, ATT code.json)
+        print("\n[2] Multi-Format AMD rocprofv3 Ingestion (CSV dir, JSON, rocpd .db, ATT code.json)")
+        mla_co = os.path.join(assets_dir, "real_aiter_co", "MLA_A16W16_64mx1_16nx1_QH16.co")
+        fmt_cases = [
+            ("rocprofv3 CSV (kernel+alloc+copy)", SAMPLE_DIR),
+            ("rocprofv3 JSON (results.json)",    fx["results_json"]),
+            ("rocprofv3 rocpd SQLite (.db)",     fx["rocpd_db"]),
+            ("rocprofv3 ATT (code.json)",        fx["att_dir"]),
+        ]
+        att_cyc = None
+        def_cyc = None
+        for idx, (label, rp) in enumerate(fmt_cases):
+            htr = os.path.join(tmp_dir, f"eval_rp_{idx}.htr")
+            # Pass only single file or dir; for CSV test pass alloc_csv to avoid picking up omniprobe_addr_*.csv
+            rp_arg = fx["alloc_csv"] if "CSV" in label else rp
+            p = subprocess.check_output(
+                ["python3", ext_py, "--from-co", mla_co, "--cfg", "--loop-iters", "4",
+                 "--rocprofv3", rp_arg, "--ctas", "16", "--waves", "4", "--out", htr],
+                text=True,
+            )
+            assert "rocprofv3 Ingest:" in p, f"Failed to ingest {label}"
+            r = run_sim(args.bin, "mi300x-hf", htr, window=265, threads=4)
+            if "ATT" in label:
+                att_cyc = r["cycles"]
+            if def_cyc is None:
+                def_cyc = r["cycles"]
+            ing = [ln.strip() for ln in p.splitlines() if "rocprofv3 Ingest:" in ln][0]
+            print(f"  PASS {label:34s} | cyc={r['cycles']:7d} | br={r['br_taken']}T/{r['br_nt']}NT | {ing.replace('rocprofv3 Ingest: ', '')}")
+
+        assert att_cyc != def_cyc, "ATT code.json hitcounts should alter CFG loop trip counts / branch probs!"
+        print(f"  -> ATT hitcount calibration verified: default CFG={def_cyc} cyc vs ATT-calibrated CFG={att_cyc} cyc")
+
+        # ---- TEST 3: Dynamic Address Trace Replay (Coalesced vs MoE Scattered) + Direct C++ --addr-trace
+        print("\n[3] Dynamic rocprofv3 / AddressLogger VA Replay Impact (Coalesced vs MoE Scattered)")
+        moe_s = os.path.join(assets_dir, "isa_kernels", "aiter_moe_cfg_gfx942.s")
+        htr_base = os.path.join(tmp_dir, "eval_moe_base.htr")
         subprocess.check_call(
-            ["python3", ext_py, flag, src_p, "--cfg", "--loop-iters", "4",
-             "--ctas", "16", "--waves", "4", "--out", htr],
+            ["python3", ext_py, "--from-isa", moe_s, "--cfg", "--ctas", "16", "--waves", "4", "--out", htr_base],
             stdout=subprocess.DEVNULL,
         )
-        r_w1 = run_sim(args.bin, arch, htr, window=1, threads=1)
-        r_w37 = run_sim(args.bin, arch, htr, window=37, threads=2)
-        r_w265_t1 = run_sim(args.bin, arch, htr, window=265, threads=1)
-        r_w265 = run_sim(args.bin, arch, htr, window=265, threads=4)
-        assert r_w265_t1["cycles"] == r_w265["cycles"], f"Thread mismatch on {name}!"
-        assert r_w1["br_taken"] == r_w37["br_taken"] == r_w265["br_taken"], f"Branch taken mismatch on {name}!"
-        assert r_w1["br_nt"] == r_w37["br_nt"] == r_w265["br_nt"], f"Branch not-taken mismatch on {name}!"
-        exact_w = (r_w1["cycles"] == r_w37["cycles"] == r_w265["cycles"])
-        assert exact_w, f"Window invariance failed on {name}: W1={r_w1['cycles']}, W37={r_w37['cycles']}, W265={r_w265['cycles']}"
-        w_note = "W=1/37/265 bit-exact" if exact_w else f"T=1/4 bit-exact, br-exact (W1={r_w1['cycles']})"
-        print(f"  PASS {name:38s} | cyc={r_w265['cycles']:7d} ({w_note}) | br={r_w265['br_taken']}T/{r_w265['br_nt']}NT")
+        r_coal_w1 = run_sim(args.bin, "mi300x-hf", htr_base, window=1, threads=1, addr_trace=fx["coal_csv"])
+        r_coal = run_sim(args.bin, "mi300x-hf", htr_base, window=265, threads=4, addr_trace=fx["coal_csv"])
+        r_scat_w1 = run_sim(args.bin, "mi300x-hf", htr_base, window=1, threads=1, addr_trace=fx["scat_csv"])
+        r_scat = run_sim(args.bin, "mi300x-hf", htr_base, window=265, threads=4, addr_trace=fx["scat_csv"])
+        r_alloc = run_sim(args.bin, "mi300x-hf", htr_base, window=265, threads=4, addr_trace=fx["alloc_csv"])
 
-    # ---- TEST 2: Multi-Format rocprofv3 Ingestion (CSV, JSON, rocpd SQLite3 .db, ATT code.json)
-    print("\n[2] Multi-Format AMD rocprofv3 Ingestion (CSV dir, JSON, rocpd .db, ATT code.json)")
-    mla_co = os.path.join(ROOT, "tools", "real_aiter_co", "MLA_A16W16_64mx1_16nx1_QH16.co")
-    fmt_cases = [
-        ("rocprofv3 CSV (kernel+alloc+copy)", SAMPLE_DIR),
-        ("rocprofv3 JSON (results.json)",    fx["results_json"]),
-        ("rocprofv3 rocpd SQLite (.db)",     fx["rocpd_db"]),
-        ("rocprofv3 ATT (code.json)",        fx["att_dir"]),
-    ]
-    att_cyc = None
-    def_cyc = None
-    for label, rp in fmt_cases:
-        htr = f"/tmp/eval_rp_{abs(hash(label)) % 100000}.htr"
-        # Pass only single file or dir; for CSV test pass alloc_csv to avoid picking up omniprobe_addr_*.csv
-        rp_arg = fx["alloc_csv"] if "CSV" in label else rp
-        p = subprocess.check_output(
-            ["python3", ext_py, "--from-co", mla_co, "--cfg", "--loop-iters", "4",
-             "--rocprofv3", rp_arg, "--ctas", "16", "--waves", "4", "--out", htr],
-            text=True,
-        )
-        assert "rocprofv3 Ingest:" in p, f"Failed to ingest {label}"
-        r = run_sim(args.bin, "mi300x-hf", htr, window=265, threads=4)
-        if "ATT" in label:
-            att_cyc = r["cycles"]
-        if def_cyc is None:
-            def_cyc = r["cycles"]
-        ing = [ln.strip() for ln in p.splitlines() if "rocprofv3 Ingest:" in ln][0]
-        print(f"  PASS {label:34s} | cyc={r['cycles']:7d} | br={r['br_taken']}T/{r['br_nt']}NT | {ing.replace('rocprofv3 Ingest: ', '')}")
+        assert r_coal_w1["cycles"] == r_coal["cycles"], "Coalesced --addr-trace window invariance failed!"
+        assert r_scat_w1["cycles"] == r_scat["cycles"], "Scattered --addr-trace window invariance failed!"
+        assert r_coal["dyn_replayed"] > 0 and r_scat["dyn_replayed"] > 0, "Dynamic addresses were not replayed!"
+        assert r_scat["utcl1_pct"] < r_coal["utcl1_pct"], "Scattered VA stream should lower UTCL1 hit rate!"
 
-    assert att_cyc != def_cyc, "ATT code.json hitcounts should alter CFG loop trip counts / branch probs!"
-    print(f"  -> ATT hitcount calibration verified: default CFG={def_cyc} cyc vs ATT-calibrated CFG={att_cyc} cyc")
+        print(f"  Coalesced VA stream   : cyc={r_coal['cycles']:6d} (W=1/265 exact) | UTCL1={r_coal['utcl1_pct']:5.2f}% | UTCL2={r_coal['utcl2_pct']:6.2f}% | dyn_replayed={r_coal['dyn_replayed']}")
+        print(f"  MoE Scattered VA      : cyc={r_scat['cycles']:6d} (W=1/265 exact) | UTCL1={r_scat['utcl1_pct']:5.2f}% | UTCL2={r_scat['utcl2_pct']:6.2f}% | dyn_replayed={r_scat['dyn_replayed']}")
+        print(f"  rocprofv3 alloc rebase: cyc={r_alloc['cycles']:6d} | UTCL1={r_alloc['utcl1_pct']:5.2f}% | UTCL2={r_alloc['utcl2_pct']:6.2f}%")
 
-    # ---- TEST 3: Dynamic Address Trace Replay (Coalesced vs MoE Scattered) + Direct C++ --addr-trace
-    print("\n[3] Dynamic rocprofv3 / AddressLogger VA Replay Impact (Coalesced vs MoE Scattered)")
-    moe_s = os.path.join(ROOT, "tools", "isa_kernels", "aiter_moe_cfg_gfx942.s")
-    htr_base = "/tmp/eval_moe_base.htr"
-    subprocess.check_call(
-        ["python3", ext_py, "--from-isa", moe_s, "--cfg", "--ctas", "16", "--waves", "4", "--out", htr_base],
-        stdout=subprocess.DEVNULL,
-    )
-    r_coal_w1 = run_sim(args.bin, "mi300x-hf", htr_base, window=1, threads=1, addr_trace=fx["coal_csv"])
-    r_coal = run_sim(args.bin, "mi300x-hf", htr_base, window=265, threads=4, addr_trace=fx["coal_csv"])
-    r_scat_w1 = run_sim(args.bin, "mi300x-hf", htr_base, window=1, threads=1, addr_trace=fx["scat_csv"])
-    r_scat = run_sim(args.bin, "mi300x-hf", htr_base, window=265, threads=4, addr_trace=fx["scat_csv"])
-    r_alloc = run_sim(args.bin, "mi300x-hf", htr_base, window=265, threads=4, addr_trace=fx["alloc_csv"])
-
-    assert r_coal_w1["cycles"] == r_coal["cycles"], "Coalesced --addr-trace window invariance failed!"
-    assert r_scat_w1["cycles"] == r_scat["cycles"], "Scattered --addr-trace window invariance failed!"
-    assert r_coal["dyn_replayed"] > 0 and r_scat["dyn_replayed"] > 0, "Dynamic addresses were not replayed!"
-    assert r_scat["utcl1_pct"] < r_coal["utcl1_pct"], "Scattered VA stream should lower UTCL1 hit rate!"
-
-    print(f"  Coalesced VA stream   : cyc={r_coal['cycles']:6d} (W=1/265 exact) | UTCL1={r_coal['utcl1_pct']:5.2f}% | UTCL2={r_coal['utcl2_pct']:6.2f}% | dyn_replayed={r_coal['dyn_replayed']}")
-    print(f"  MoE Scattered VA      : cyc={r_scat['cycles']:6d} (W=1/265 exact) | UTCL1={r_scat['utcl1_pct']:5.2f}% | UTCL2={r_scat['utcl2_pct']:6.2f}% | dyn_replayed={r_scat['dyn_replayed']}")
-    print(f"  rocprofv3 alloc rebase: cyc={r_alloc['cycles']:6d} | UTCL1={r_alloc['utcl1_pct']:5.2f}% | UTCL2={r_alloc['utcl2_pct']:6.2f}%")
-
-    print("\nALL v1.7 CFG & rocprofv3 VERIFICATION TESTS PASSED (0 causality violations)!")
+    print("\nALL CFG & rocprofv3 VERIFICATION TESTS PASSED (0 causality violations)!")
 
 
 if __name__ == "__main__":

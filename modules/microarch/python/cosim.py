@@ -181,12 +181,14 @@ def build_cosim_trace(
     tasks_by_gpu: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     for t in tasks:
         tasks_by_gpu[int(t["gpu"])].append(t)
-    wait_flow_ids = {fid for t in tasks for fid in t["wait_flows"]}
+    explicit_attached_ids = {
+        fid for t in tasks for fid in (t["flows_start"] + t["flows_end"] + t["wait_flows"])
+    }
     flow_ids = {f["flow_id"] for f in flows}
 
     if flow_launch in ("after_compute", "concurrent"):
         for f in flows:
-            if f["flow_id"] in wait_flow_ids:
+            if f["flow_id"] in explicit_attached_ids:
                 continue
             if f["depends_on"] and flow_launch == "after_compute" and not tasks_by_gpu.get(int(f["src_gpu"])):
                 continue
@@ -197,9 +199,9 @@ def build_cosim_trace(
             bucket = "flows_end" if flow_launch == "after_compute" else "flows_start"
             target[bucket].append(f["flow_id"])
             f["attached"] = True
-    # Load-wait flows are released by their waiter task (start + load_issue_us).
+    # Flows explicitly referenced in task flows_start / flows_end / wait_flows wait for task release.
     for f in flows:
-        if f["flow_id"] in wait_flow_ids and f["flow_id"] in flow_ids:
+        if f["flow_id"] in explicit_attached_ids and f["flow_id"] in flow_ids:
             f["attached"] = True
     if sync_after_comm:
         flow_dep_map = {f["flow_id"]: set(f.get("depends_on", [])) for f in flows}
@@ -324,6 +326,8 @@ def _cosim_python(
             t_stalled[i] = True
             scoreboard_stalls += 1
             scoreboard_stall_us += stall
+        for fid in tasks[i].get("flows_end", []):
+            _schedule_release(fid, t)
         _try_start_tasks(t)
         _try_release_flows(t)
 
@@ -363,8 +367,6 @@ def _cosim_python(
                 _push(t_base_end[i], "TASK_DONE", i)
                 load_issue = max(0.0, float(t.get("load_issue_us", 0.0) or 0.0))
                 for fid in t.get("flows_start", []):
-                    _schedule_release(fid, now)
-                for fid in t.get("flows_end", []):
                     _schedule_release(fid, now)
                 for fid in t.get("wait_flows", []):
                     _schedule_release(fid, now + load_issue)

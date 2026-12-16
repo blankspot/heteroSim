@@ -330,7 +330,7 @@ def gen_aiter_mxfp4_gemm1(path, tokens, mode="lut5583", E=896, H=3584, I=384, to
         - 'sw_e2m1':   CDNA3 reference software E2M1->BF16 decode: 139 VALU / K32 step + 2x 16x16x16 BF16 MFMA
         - 'lut5583':   CDNA3 AITER #5583 v_perm_b32 byte LUT:       38 VALU / K32 step + 2x 16x16x16 BF16 MFMA
         - 'lut8184':   CDNA3 AITER #8184 FP8-LUT + v_cvt_pk_f32:    21 VALU / K32 step + 2x 16x16x16 BF16 MFMA
-        - 'cdna4_fp4': CDNA4 (MI355X gfx950) native MXFP4 MFMA:      0 VALU decode     + 1x 16x16x64 FP4 MFMA (K=64!)
+        - 'cdna4_fp4': CDNA4 (MI355X gfx950) native MXFP4 MFMA:      0 VALU decode     + 1x 16x16x128 FP4 MFMA (K=128)
     """
     active_experts = min(E, tokens * topk)
     sim_experts = min(active_experts, max_experts) if max_experts else active_experts
@@ -357,8 +357,8 @@ def gen_aiter_mxfp4_gemm1(path, tokens, mode="lut5583", E=896, H=3584, I=384, to
         k_step = 32
     elif mode == "cdna4_fp4":
         valu_per_k = 0    # native hardware MXFP4 MFMA on gfx950!
-        mfma_aux = 9      # v_mfma_f32_16x16x64_fp4 (16 clk, K=64)
-        k_step = 64
+        mfma_aux = 9      # v_mfma_scale_f32_16x16x128_f4 (16 clk, K=128)
+        k_step = 128
     else:
         raise ValueError(mode)
 

@@ -1,6 +1,9 @@
-// hsim_arch.h — Hardware architecture presets (toy, mi300x, mi300x-hf, mi300x-8g, mi325x, mi355x, mi355x-hf, mi355x-8g).
-//   mi325x    : AMD Instinct MI325X (256 GB HBM3E, 6.0 TB/s, 1000W TDP).
-//   mi355x    : AMD Instinct MI355X / CDNA4 preview (288 GB HBM3E, 8.0 TB/s).
+// hsim_arch.h — Hardware architecture presets:
+//   toy, mi300x, mi300x-hf, mi300x-8g, mi325x, mi325x-hf, mi325x-8g,
+//   mi350x, mi350x-hf, mi350x-8g, mi355x, mi355x-hf, mi355x-8g.
+//   mi325x*   : AMD Instinct MI325X (CDNA3, 256 GB HBM3E, 6.0 TB/s, 1000W TDP).
+//   mi350x*   : AMD Instinct MI350X (CDNA4, 288 GB HBM3E, 8.0 TB/s, 1000W TDP, 2.2 GHz).
+//   mi355x*   : AMD Instinct MI355X (CDNA4, 288 GB HBM3E, 8.0 TB/s, 1400W TDP, 2.4 GHz).
 #pragma once
 #include <cstdio>
 #include <cstring>

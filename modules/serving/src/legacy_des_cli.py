@@ -49,7 +49,7 @@ def main():
     ap.add_argument("--precision", default="fp8", choices=["fp8", "bf16", "fp4"])
     ap.add_argument("--kv-dtype", default="", help="Override KV cache dtype (fp8 | bf16)")
     ap.add_argument("--gpu", default="mi300x", choices=list(GPU_REGISTRY.keys()))
-    ap.add_argument("--parallel", default="ep8", choices=["ep8", "tp8", "tp4", "tp2", "tp1"])
+    ap.add_argument("--parallel", default="ep8", help="Parallel topology (e.g. ep8, tp8, tp4, tp2, tp1, dp8ep8)")
     ap.add_argument("--backend", default="cpu", choices=["cpu", "gpu"])
     ap.add_argument("--fidelity", default="fast", choices=["fast", "cycle"])
     ap.add_argument("--threads", type=int, default=4)
@@ -58,13 +58,14 @@ def main():
     ap.add_argument("--cache-json", default="", help="Persist/reuse HeteroSim per-kernel cache JSON")
     ap.add_argument("--cal-file", default="", help="Path to calibration.json")
     ap.add_argument("--no-cal", action="store_true", help="Disable all empirical calibration (pure architectural run)")
-    ap.add_argument("--workload-dist", default="inferencex", choices=["inferencex", "uniform10"],
-                    help="Request length distribution: inferencex (ISL 80-100%%) or uniform10 (+-10%%)")
+    ap.add_argument("--workload-dist", default="inferencex", choices=["inferencex", "uniform10", "fixed", "gamma"],
+                    help="Request length distribution: inferencex (80-100%%), uniform10 (+-10%%), fixed, or gamma")
     ap.add_argument("--rocprofv3-cal", default="", help="Optional rocprofv3 *_kernel_trace.csv to calibrate host dispatch gaps")
     ap.add_argument("--mode", default="closed-loop", choices=["closed-loop", "open-loop"])
     ap.add_argument("--concurrencies", type=int, nargs="+", default=[4, 8, 16, 32, 64])
     ap.add_argument("--qps", type=float, default=2.0, help="Arrival rate (req/s) for open-loop mode")
-    ap.add_argument("--num-requests", type=int, default=0, help="Total requests per run (0 = auto 3x concurrency, min 24)")
+    ap.add_argument("--num-requests", type=int, default=0,
+                    help="Total requests per run (0 = auto: 12x concurrency for inferencex, else max(24, 3x concurrency))")
     ap.add_argument("--isl", type=int, default=8192)
     ap.add_argument("--osl", type=int, default=1024)
     ap.add_argument("--prefix-hit-rate", type=float, default=0.0, help="Fraction of ISL hitting Radix/APC prefix cache (0.0-0.95)")
@@ -146,7 +147,7 @@ def main():
 
             print("=" * 144)
             print(f"[{prof['display_name']}] {model['name']} ({model['attn_type'].upper()}, {model['num_layers']}L) "
-                  f"| 8x {args.gpu.upper()} ({args.parallel.upper()}) | {args.isl}/{args.osl} "
+                  f"| {des.topology['world_size']}x {args.gpu.upper()} ({args.parallel.upper()}) | {args.isl}/{args.osl} "
                   f"| PrefixHit={args.prefix_hit_rate*100:.0f}% | Chunk={prof['chunked_prefill_size']} "
                   f"| Mixed={prof.get('enable_mixed_chunk')} | DP_LB={prof.get('dp_lb_policy')} "
                   f"| EPLB={prof.get('eplb_enabled')} | MoRI={prof['mori_overlap_mode']}/{prof['mori_quant']} | MTP-K={args.mtp_k}")

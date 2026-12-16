@@ -115,6 +115,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
   const [parallel, setParallel] = useState('ep8');
   const [isl, setIsl] = useState(8192);
   const [osl, setOsl] = useState(1024);
+  const [mtpK, setMtpK] = useState(1);
   const [concText, setConcText] = useState('9, 17, 28');
   const [labelA, setLabelA] = useState('Fast-DES');
   const [labelB, setLabelB] = useState('Full-Fast');
@@ -139,6 +140,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
       if (defs.model) setModel(defs.model);
       if (defs.gpu) setGpu(defs.gpu);
       if (defs.parallel) setParallel(defs.parallel);
+      if (defs.mtp_k !== undefined) setMtpK(defs.mtp_k);
     }
   };
 
@@ -174,6 +176,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
       concurrencies: parsed,
       isl,
       osl,
+      mtp_k: mtpK,
       modes_a: modesA,
       modes_b: modesB,
       label_a: labelA.trim() || 'Config-A',

@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional, Protocol, Tuple, runtime_checkable
 
 @runtime_checkable
 class OperatorOracle(Protocol):
+    oracle_mode: str
     sim_calls: int
     cache_hits: int
 

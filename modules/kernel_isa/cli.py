@@ -34,7 +34,8 @@ def main(argv=None) -> int:
     ap.add_argument("--backend", default="cpu", choices=["cpu", "gpu"], help="Layer 1 backend (used when --mode cycle)")
     ap.add_argument("--bin", default="", help="Optional explicit path to heterosim_cpu/heterosim_gpu")
     ap.add_argument("--cache-json", default="", help="Optional persistent kernel simulation cache JSON")
-    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--threads", type=int, default=0, help="OpenMP threads per worker (0 = auto-tune via resource_planner)")
+    ap.add_argument("--workers", type=int, default=0, help="Concurrent microarch workers (0 = auto-tune via resource_planner)")
     ap.add_argument("--cal-file", default="", help="Optional calibration.json")
     ap.add_argument("--no-cal", action="store_true")
     ap.add_argument("--out", default="", help="Write KernelCostReport JSON")
@@ -58,6 +59,7 @@ def main(argv=None) -> int:
         bin_path=args.bin,
         cache_json=args.cache_json,
         threads=args.threads,
+        workers=args.workers,
         cal_file=args.cal_file,
         no_cal=args.no_cal,
     )
@@ -77,6 +79,7 @@ def main(argv=None) -> int:
             bin_path=args.bin,
             cache_json=args.cache_json,
             threads=args.threads,
+            workers=args.workers,
             cal_file=args.cal_file,
             no_cal=args.no_cal,
         )

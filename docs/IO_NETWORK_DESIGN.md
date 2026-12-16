@@ -49,7 +49,7 @@ flowchart TD
 - `SystemTopology`: `name`, `gpu_arch`, `gpus`, `nodes`, `gpus_per_node`, `dies`, `links`, `metadata.arch_spec`（峰值算力/HBM/L2/xGMI/NIC 参数）；提供 `validate()`、`strict_validate()`、`from_json/to_json`、`gpu_iod_die()`、`gpu_nic_die()`、`directed_edges()`、`summary()`。
 - 负载 IR：
   - `ComputeOp` / `ComputeTrace`：`op_id`, `op_type`, `m/n/k`, `flops`, `precision`, `layers`, `repeats`, `group_id`, `duration_us`, `die_ids`, `gpu_index`。
-  - `MemRequest` / `MemRequestStream`：`req_id`, `bytes`, `target`（`l2|hbm|remote_gpu|remote_node`）, `kind`（`read|write|atomic`）, `source_die`, `source_gpu`, `target_gpu`, `op_id`, `count`, `ready_us`, `coherence`（`auto|none|directory|snoop`）, `line_bytes`, `atomic_op`。
+  - `MemRequest` / `MemRequestStream`：`req_id`, `bytes`, `target`（`l2|hbm|remote_gpu|remote_node`）, `kind`（`read|write|atomic`）, `source_die`, `source_gpu`, `target_gpu`, `op_id`, `count`, `ready_us`, `coherence`（`auto|none|directory|snoop|mesi|moesi`）, `line_bytes`, `atomic_op`, `memory_order`, `fence`, `metadata`。
   - `CommOp` / `FabricMessage` / `FabricMessageStream`：集合类型、参与者、算法、协议、`msg_bytes`、分块；每个消息带 `msg_id/comm_id/src_gpu/dst_gpu/size_bytes/protocol/phase/kind/ready_us`。
   - `IoPerfReport`：`fidelity`, `total_us`, `compute_us`, `exposed_io_us`, `phases_us`, `latency_p50/p99_us`, `link_metrics`, `die_metrics`, `bottlenecks`, `metadata`。
 
@@ -65,8 +65,8 @@ flowchart TD
 | xGMI 链路 | 7 links × 64 GB/s raw, 128/170 wire eff | 同左 | 7 × 76.8 GB/s | 7 × 76.8 GB/s（153 GB/s peak link） | `hsim_arch.h` / AMD 平台页；线效率含头/CRC/RS-FEC |
 | NIC / rail | 默认 1 × 400G（50 GB/s, 0.88 eff） | 同左 | 1 × 800G（100 GB/s） | 1 × 800G（100 GB/s） | 原 `fast_oracle.py` 参数，可 `nics_per_gpu` 覆盖 |
 | PCIe | Gen5 x16 64 GB/s/dir，0.92 eff | 同左 | 同左 | 同左 | PCIe 5.0 规格近似 |
-| SDF XCD→IOD | 4 lanes × 128 B/clk ≈ 1.075 TB/s | 同左 | 8 lanes ≈ 2.15 TB/s | 8 lanes ≈ 2.46 TB/s | `hsim_arch.h` `noc_sdf_lanes` 推导 |
-| 计算峰值（dense） | BF16 1307 / FP8 2615 TFLOPS | 同左 | BF16 2307 / FP8 4614 / FP4 9228 | 同左 | 按 `fast_oracle.py` 每 CU 每周期 FLOPs 对齐 |
+| SDF XCD→IOD | 4 lanes × 128 B/clk ≈ 1.075 TB/s | 同左 | 8 lanes × 128 B/clk ≈ 2.25 TB/s | 8 lanes × 128 B/clk ≈ 2.46 TB/s | `hsim_arch.h` `noc_sdf_lanes` 推导 |
+| 计算峰值（dense） | BF16 1307 / FP8 2615 TFLOPS | 同左 | BF16 2307 / FP8 4614 / FP4 9228 | BF16 2517 / FP8 5033 / FP4 10066 | 按 `fast_oracle.py` 每 CU 每周期 FLOPs 对齐 |
 
 > **物理 IO 参数标定（`modules/microarch/config/calibration_io.json`）**：SDF lane/wire efficiency、xGMI、PCIe/NIC 有效效率、NIC/switch 跳延迟、HBM/L2 效率以及一致性/DCQCN 参数均可在该文件中按架构覆盖，每个字段在 `provenance` 中标注 `source / unit / status`（当前均为 `uncalibrated_estimate`，待硅片微基准替换为 `microbenchmark`）。`build_system_topology(..., io_cal_path=..., no_io_cal=False)` 加载并做严格校验（未知 arch/键、非正数、非法 JSON 均报错），结果写入 `topology.metadata.io_calibration`（含文件路径、SHA-256、实际覆盖键）。
 
@@ -77,7 +77,7 @@ flowchart TD
 ### 4.1 L1-compute（`modules/microarch/python/compute.py`）
 
 - `flops` 为跨目标 Die 的总量；`die_ids` 为空时使用该 GPU 全部 XCD。
-- 时长：`flops / (peak_tflops(precision) × efficiency × 12)`，`efficiency` 默认 0.85。
+- 时长：`flops / (peak_tflops(precision) × efficiency × min(1, |target_dies|/N_xcd) × 1e6)`（等价于 `flops / (peak_effective_flops_s) × 1e6` us），`efficiency` 默认 0.85。
 - 同一非空 `group_id` 的算子并发执行（组时长取 max），其余按 trace 顺序串行。
 - 输出 per-Die `busy_us / compute_util_pct`、per-op 时间线、`achieved_tflops`。
 - 原有 C++ `heterosim_cpu` + `MicroarchRunner` 继续负责逐 kernel 周期级微架构仿真；`compute.py` 负责系统级 Die 视角的 compute trace。
@@ -86,7 +86,7 @@ flowchart TD
 
 - **路由**：在 `SystemTopology.directed_edges()` 上按协议做最短路径：
   - `xgmi`/同节点 `auto`：XCD→IOD→xGMI 直连对端 IOD；
-  - `rdma`/跨节点 `auto`：IOD→PCIe→NIC(rail)→leaf→(spine)→leaf→NIC→PCIe→IOD；显式 `metadata["rail"]` 优先，否则按消息 ID 散列；支持 `FabricMessage.src_die/dst_die` 直接路由到交换机 Die（SHARP 网内归约）；
+  - `rdma`/跨节点 `auto`：IOD→PCIe→NIC(rail)→leaf→(spine)→leaf→NIC→PCIe→IOD；显式 `metadata["rail"]` 优先，否则按健康 rail 的最低负载（`rail_load`）自适应选择；支持 `FabricMessage.src_die/dst_die` 直接路由到交换机 Die（SHARP 网内归约）；
   - 内存请求：`l2` 映射到源 XCD 虚拟 L2 端口；`hbm` 经 XCD→IOD die link + per-IOD HBM 虚拟端口（带宽 `hbm_peak × eff / IOD 数`）；`remote_*` 转成 fabric 流。
 - **flow 档**：每条消息在每跳链路按 FIFO 序列化，记录 `queue_delay`、`free_at`、`busy_us`、`tx_bytes`；credit 窗口折算为有效带宽上限（`credit_bytes / (2×latency)`）；超过 ECN/PFC 延迟阈值记 `ecn_marks / pfc_pause_us`。
 - **packet 档**：按路径最小 MTU 分包，事件堆驱动 store-and-forward；每条链路有 `deque` 队列、串行服务、`credit_bytes` 窗口与信用返还事件；统计 `max_queue_bytes`、`credit_stalls/credit_stall_us`、`ecn_marks`、`pfc_pause_us`；包数超过 `max_packets` 自动回退 flow 并在 metadata 标注。
@@ -106,8 +106,8 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | AllReduce | `oneshot`、`twoshot`、`ring`（RS/AG 各 N-1 个顺序 step phase）、`tree`（reduce-up/broadcast-down 逐层 phase）、`rhd`（递归折半倍增 log2(N) RS+AG 逐步 phase） | `hierarchical`：intra xGMI RS → inter RDMA **逐步 RHD**（节点数为 2 的幂；否则逐步 ring）→ intra xGMI AG；`sharp`：intra RS → GPU→leaf / leaf→spine 网内归约与广播 → intra AG；多 rail 大 RDMA 消息按 rail 条带化 | 自动选择：N≤2 或小消息用 oneshot，否则 twoshot；`auto` 多节点默认 hierarchical |
 | AllToAll | `direct`（每对 `S/(N-1)`） | `hierarchical`：intra dispatch → inter RDMA dispatch/combine（含 topk 去重 gamma）→ intra forward | `gamma = min(1, max(1/topk, P_hit/(topk/N_nodes)))` |
-| AllGather / ReduceScatter | `pairwise` 分片（auto 协议） | 同左，自动走 xGMI/RDMA | 每条消息带 phase |
-| SendRecv / Broadcast / Barrier | 显式消息 | 同左 | `p2p`→`sendrecv`，`xgpu_barrier`→`barrier` |
+| AllGather / ReduceScatter | `pairwise` / `ring`（逐步 phase） | 同左，自动走 xGMI/RDMA | 每条消息带 phase |
+| SendRecv / Broadcast / Barrier | `sendrecv`、`flat`/`tree`（按层 phase）、`barrier` | 同左 | `p2p`→`sendrecv`，`xgpu_barrier`→`barrier` |
 | PD KV Transfer | 按 pair 分块（默认 1 MiB chunk，`kind="kv"`，RDMA） | 同左 | 供 PD 分离 KV 传输详细网络评估 |
 
 ### 5.2 引擎（`l2_io/engine.py`）
@@ -118,7 +118,7 @@ flowchart TD
   3. 按 `overlap` 计算 `total_us / exposed_io_us`；
   4. 返回 `IoPerfReport.to_dict()`。
 - 接入既有 Layer 2：`CalibratedAnalyticCache.run_system_comm(...)`（`fast_oracle.py`）可直接按 `multi_arch / num_gpus / gpus_per_node / mode / msg_bytes` 评估并返回完整 `IoPerfReport`；旧 `run_xgmi_comm()` 保持兼容。
-- 独立 CLI：`python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 --collective alltoall --bytes 16M --out-dir runs/io_out`；支持 `--algo sharp|rhd|tree|ring`、`--backend cpp|auto`、`--dcqcn/--no-dcqcn`、`--io-cal-file`、`--no-io-cal`。
+- 独立 CLI：`python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 --collective alltoall --bytes 16M --out-dir runs/io_out`；支持 `--algo sharp|rhd|tree|ring|autotune|flat`、`--autotune`、`--objective latency|throughput|tail|energy|balanced`、`--autotune-fidelity flow|packet|shortlist_packet`、`--autotune-topk`、`--autotune-cache/--no-autotune-cache`、`--backend cpp|auto`、`--dcqcn/--no-dcqcn`、`--io-cal-file`、`--no-io-cal`。
 
 ---
 
@@ -130,7 +130,7 @@ flowchart TD
 - **集成点**：
   - `DisaggregatedPDServingModel.evaluate_kv_transfer_network()` 返回 KV 传输的 `total_us / latency_p99 / bottlenecks / top_links`，并写入 `run()["kv_network"]`；
   - `orchestrator` 的 `kernel_summary["io_topology"]` 与 `e2e_report.md` 输出 Die 拓扑摘要；
-  - `microarch/python/__init__.py` 导出 `ComputeEngine / run_compute_trace / simulate_memio`；
+  - `microarch/__init__.py` 与 `microarch/python/__init__.py` 均导出 `ComputeEngine / run_compute_trace / simulate_memio / simulate_cosim / build_cosim_trace / tasks_from_compute_trace / format_cosim_markdown`；
   - `kernel_isa/__init__.py` 导出 `L2IoEngine / plan_collective / format_io_report_markdown`。
 
 ---
@@ -139,29 +139,29 @@ flowchart TD
 
 - WSL Ubuntu-24.04：`check-golden` 7/7、`test-microarch`、`test-kernel`（含新增 `p0_p3_die_system_io`）、`test-framework`、`test-serving`、`test-orchestrator` 全部 PASS（RC=0）。
 - 代表性数值（可复现）：
-  - MI355X 8 卡，GEMM `4096×4096×7168` FP8：compute = `61.3 us`（峰值 4613.7 TFLOPS × 0.85）；
+  - MI355X 8 卡，GEMM `4096×4096×7168` FP8：compute = `56.2 us`（2.40 GHz 峰值 5033.2 TFLOPS × 0.85）；
   - MI355X 单卡 `64 MB` HBM + `16 MB` L2 内存流：`47.4 us`（XCD→IOD SDF 64 MB @2.46 TB/s + per-IOD HBM 64 MB @3.4 TB/s）；
   - 8 卡 16 MB AllReduce：twoshot `73.4 us` vs oneshot `290.6 us`（与 `2S/N / link_bw` 一致）；
-  - 64 卡 16 MB AllReduce / AllToAll：hierarchical（逐步 RHD，8 phase）`305.5 us`、SHARP（4 phase）`197.7 us`、AllToAll `343.4 us`（同时触及 xGMI/PCIe/RDMA）；
-  - 4-rail 64 卡 16 MB AllReduce：单 rail `305.5 us` → 4 rail 条带化 `149.5 us`；4-rail 4 MB AllToAll：MI355X `30.9 us` < MI300X `39.2 us`；
-  - 128 卡 16 节点 SHARP：6 phase（含 `sharp_leaf_to_spine_reduce` / `sharp_spine_broadcast`），`247.5 us`；
-  - 一致性：directory（3 个请求/5 行 + 1 远端原子）`directory_lookups=6, invalidations=2, dirty_recalls=1, snoops=1, remote_atomics=1, coherence_penalty=1.83 us, atomic_penalty=0.77 us`；snoop 写广播 7 peers；
+  - 64 卡 16 MB AllReduce / AllToAll：hierarchical（双向逐步 RHD，8 phase）与 SHARP（4 phase，含 `switch_reduce` 虚拟链路）及 AllToAll（同时触及 xGMI/PCIe/RDMA）；
+  - 4-rail 64 卡 AllToAll（4 MB）：MI355X `30.9 us` < MI300X `39.2 us`；
+  - 128 卡 16 节点 SHARP：6 phase（含 `sharp_leaf_to_spine_reduce` / `sharp_spine_broadcast`）；
+  - 一致性：directory（3 个请求/5 行 + 1 远端原子）`directory_lookups=6, invalidations=2, dirty_recalls=1, snoops=0, remote_atomics=1, coherence_penalty=1.684 us, atomic_penalty=0.77 us`；snoop 写广播 7 peers；
   - DCQCN（8 卡 7→1 incast 256KB RDMA，ecn 0.001us）：无 DCQCN `46.34 us` → 开启 `54.35 us`，`rate_reductions=201, cnp_received=387, avg_rate_drop_pct=84.5%`；
   - C++/Python 对拍：flow/packet/DCQCN/coherence+atomic 全部 `makespan` 误差 0，链路 `tx_bytes/ecn_marks/credit_stalls` 与 DCQCN 计数完全一致；16,384 packet trace Python `0.166 s` vs C++ `0.041 s`，64 卡 4-rail AllToAll packet（1.35M packets）由 C++ 引擎完成约 25 us 仿真；
   - 128 卡（16 节点）路径包含 `leaf→spine→leaf`（PCIe+RDMA×4 跳，单向传播延迟约 5.4 us）。
-- 现有微架构回归中 `--gpus 2 --window 1` 组合本身主机耗时较长（约 1 分钟级），在 10 分钟全量窗口中容易触顶；C++ 代码未变，`check-golden` 与全部 Python 模块测试已独立通过。
+- `make test-all` 全量回归（含 `check-invariance`、`check-golden`、各层独立测试与 `test-layers`）已通过。
 
 ---
 
-## 8. 已知限制与后续方向（第二轮更新）
+## 8. 历史限制演进状态（#1–#4 已在 §9–§10 落地，仅 #5 待真实硅片测量）
 
-> 2026-12-16 第二轮已落地原 #1–#5：C++ IO trace 引擎、一致性/原子语义、ring/tree/RHD/SHARP 与多 rail、DCQCN、`calibration_io.json`。以下为**更新后的剩余限制**：
+> 2026-12-16 第二轮落地了基础 C++ IO 引擎/一致性/集合/DCQCN/标定框架；随后第三轮（§9）与第四轮（§10）已解决原 #1–#4 的全部建模边界，当前**唯一待外部硬件补齐项为 #5**：
 
-1. **C++ 集成边界**：`hsim_io_engine.h` 消费由 `MemRequestStream/FabricMessageStream` 解析路由后的 flow trace，负责超大规模 flow/packet 时序与 DCQCN；`heterosim_cpu` 的周期级 kernel 仿真（`hsim_model.h` / `hsim_backend.h` 的 L2/HBM/xGMI 状态机）仍按指令/grid 驱动，尚未与 IO trace 引擎在同一周期时间轴上联合调度（例如“边算边通信”的 cycle 级精确耦合）。当前 compute/comm 重叠仍是 phase 级或 `compute_us` 窗口级。
-2. **一致性协议抽象层级**：`directory`/`snoop` 为行级 sharer/owner/dirty 抽象，未细分 MESI/MOESI 状态、目录分片/溢出、多级 probe filter 时序、远程原子内存序（relaxed/acquire/release/fence）与多原子竞争回滚；`atomic` 计费为本地/远端 RMW 延迟模型。超过 `max_tracked_lines` 的大块请求按比例折算，可能高估串行惩罚。
-3. **集合算法与 SHARP 粒度**：`ring/tree/rhd` 已逐步 phase 化，但仍是静态算法选择（无运行时拓扑感知 auto-tuning）；SHARP 以 GPU↔leaf/spine 显式消息 + switch 归约延迟计费模拟，未建模交换机内归约单元吞吐/缓冲/多租户竞争；多 rail 条带为静态均分，未模拟自适应 rail 选路与故障降级。
-4. **DCQCN 简化**：实现了 ECN→CNP→乘性降速/降窗 + 每 RTT 加性恢复与 packet pacing，但 `alpha` 固定、未实现 CNP 定时器/gamma 参数、ECN 标记概率（当前按排队延迟阈值确定性标记）及 NIC/交换机 PFC watchdog；`pfc_pause_us` 仍为排队延迟的统计量而非真实 pause 帧。
-5. **参数标定状态**：`calibration_io.json` 提供字段级 provenance 与覆盖机制，但当前值仍为 `uncalibrated_estimate`（SDF/PCIe/NIC/switch/一致性/DCQCN 初始值），需在目标 MI300X/MI355X + 实际 NIC/交换机上用 STREAM、perftest、pointer-chase/atomic 微基准替换为 `microbenchmark` 并回归 Axis 2/7。
+1. ~~C++ 集成边界~~（**已在 §9.1 & §10.1 解决**：`hsim_cosim.h`/`cosim.py`、`SharedCycleClock`、`CycleFabric`/`--fabric-feedback` 与 packet 固定点反馈已落地）。
+2. ~~一致性协议抽象层级~~（**已在 §9.2 & §10.2 解决**：MESI/MOESI、目录硬件队列与背压、L0+L1 Probe Filter、SC/TSO/RCpc 内存模型与原子竞争/回滚已落地）。
+3. ~~集合算法与 SHARP 粒度~~（**已在 §9.3 & §10.3 解决**：多目标 autotune + Pareto + 缓存、SHARP `switch_reduce` 虚拟归约单元与自适应 rail/故障降级已落地）。
+4. ~~DCQCN/PFC 简化~~（**已在 §9.4 & §10.4 解决**：概率 ECN、动态 α、QCN 状态机、CNP 抑制、PFC 优先级/死锁检测/watchdog 与交换机共享缓冲 XOFF/XON 已落地）。
+5. **参数标定状态（仍开放）**：`calibration_io.json` 提供字段级 provenance 与覆盖机制，但仓库默认值仍为 `uncalibrated_estimate`（SDF/PCIe/NIC/switch/一致性/DCQCN/SHARP/energy 初始值），需在目标 MI300X/MI355X + 实际 NIC/交换机上用 `docs/IO_CALIBRATION_RUNBOOK.md` 与 `tools/calibrate_io.py` 替换为 `microbenchmark`。
 
 ## 9. 第三轮深化（2026-12-16）
 
@@ -232,9 +232,9 @@ flowchart TD
 
 - **多目标 auto-tuning**：`L2IoEngine.evaluate(..., autotune=True, objective="latency"|"throughput"|"tail"|"energy"|"balanced", weights={...}, autotune_fidelity="flow"|"packet"|"shortlist_packet", autotune_topk=3, use_autotune_cache=True, autotune_cache_path=...)`。
   - 每个候选输出 `total_us / latency_p50_us / latency_p99_us / throughput_gbps / energy_uj / phases`；`energy_uj` 按链路 `tx_bytes × pj_per_byte[kind]` 计算（`defaults.energy.pj_per_byte` 可标定）。
-  - `balanced` 使用归一化加权代价；所有目标均输出非支配 Pareto 前沿 `pareto_frontier`（(total_us, latency_p99_us, energy_uj) 三维），例如 MI355X 64 卡 16MB AllReduce：sharp 最优时延、hierarchical 最优能耗、ring 最优 p99。
+  - `balanced` 使用归一化加权代价；所有目标均输出非支配 Pareto 前沿 `pareto_frontier`（(total_us, latency_p99_us, energy_uj) 三维），例如 MI355X 64 卡 16MB AllReduce：sharp 最优时延与能耗（网内归约减半跨节点 RDMA 跳数）、hierarchical 处于时延与 p99 折中点、ring 最优 p99。
   - `shortlist_packet`：先 flow 档筛选 top-k，再对入选者以 packet/DCQCN 复算并按 packet 指标选优；最终仍以请求的 fidelity 对选中算法复算。
-  - 缓存：进程内 `_AUTOTUNE_CACHE` + 可选 JSON 持久化路径，key 包含拓扑/校准 SHA/故障链路/能耗表/collective/消息大小/参与者/候选集/目标/权重/调优 fidelity/DCQCN/一致性/packet 参数；`metadata.autotune.cache_hit` 可观测。
+  - 缓存：进程内 `_AUTOTUNE_CACHE` + 可选 JSON 持久化路径，key 包含拓扑/校准 SHA/故障链路/能耗表/collective/消息大小/参与者/topk/plan（含 `plan_digest`）/候选集/目标/权重/调优 fidelity/DCQCN/一致性/packet 参数；`metadata.autotune.cache_hit` 与 `errors`/`cache_write_error` 可观测。
 - **SHARP/energy 标定**：`tools/calibrate_io.py` 新增 `sharp_microbenchmark_template()` 与 `--sharp-template`（`sharp.reduce_gbps/buffer_bytes/latency_us/units_per_switch/mtu_bytes`），`apply_measurements` 校验整数键与 `energy.pj_per_byte.<kind>` 嵌套键，provenance 置为 `microbenchmark`；`--regress-axis2-axis7` 输出 `sharp_allreduce_16mb_us / sharp_reduce_gbps / sharp_units_per_switch / sharp_provenance_status`。
 
 ### 10.4 QCN 状态机、PFC 优先级/死锁与交换机共享缓冲（#4）
@@ -242,7 +242,7 @@ flowchart TD
 - **QCN 定时器状态机**（`qcn_state_machine`，Python/C++ 同步）：每 flow 维护 `active / fast_recovery / hyper_increase` 状态、CNP 触发的 fast recovery（`fast_recovery_bytes` 字节计数后退出）、连续 `hyper_increase_rounds` 次加性恢复后进入 hyper increase（AI 步长 × `hyper_increase_ai_mult`）；统计 `fast_recovery_transitions / fast_recovery_exits / active_increase_steps / hyper_increase_entries / hyper_increase_steps`。
 - **PFC 优先级**：flow 支持 `metadata["pfc_priority"]`（0..7）；pause 状态、帧节奏与统计按 (flow, priority) 独立（`pfc_priority_aware`，关闭时所有帧折算到 priority 0），`pfc_pause_frames_by_priority / pfc_priorities_seen` 可观察优先级隔离。
 - **PFC 死锁检测**：在暂停事件上构建 `(priority, src_gpu) -> (priority, dst_gpu)` wait-for 图，检测到环即累计 `pfc_deadlock_events / pfc_deadlock_cycles`，watchdog 截断处于死锁环中 flow 的暂停时计 `pfc_deadlock_watchdog_breaks`。
-- **交换机共享缓冲**：按 `leaf*/spine*` 交换机聚合队列占用（`switch_count / switch_buffer_peak_bytes`），支持共享池 `shared_buffer_pool_bytes` 与每优先级 headroom `pfc_headroom_bytes` 触发 PFC XOFF（`pfc_xoff_frames / switch_buffer_headroom_hits / switch_buffer_pool_hits`），占用回落至 80% 阈值以下产生 XON（`pfc_xon_frames`）。所有新增计数与 C++ 引擎逐项对拍一致。
+- **交换机共享缓冲**：按拓扑权威交换机 Die（`topology.dies_by_kind("switch")` 透传为 `params.switch_dies`，仅在独立 C++ trace 缺失该字段时回退 `leaf*/spine*` 名称前缀）聚合队列占用（`switch_count / switch_buffer_peak_bytes`），支持共享池 `shared_buffer_pool_bytes` 与每优先级 headroom `pfc_headroom_bytes` 触发 PFC XOFF（`pfc_xoff_frames / switch_buffer_headroom_hits / switch_buffer_pool_hits`），占用回落至 80% 阈值以下产生 XON（`pfc_xon_frames`）。所有新增计数与 C++ 引擎逐项对拍一致。
 
 ### 10.5 验证
 

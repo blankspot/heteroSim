@@ -378,7 +378,7 @@ def test_layer2_kernel_isa():
     assert _env_int("HETEROSIM_MISSING", 7) == 7 and _env_float("HETEROSIM_MISSING", 1.5) == 1.5
 
     # offline .co collector (pure helpers)
-    assert co_collector.normalize_arch("  GFX942 ") in ("gfx942", "gfx942")
+    assert co_collector.normalize_arch("  GFX942 ") == "gfx942"
     assert co_collector.detect_co_arch("/nonexistent/file.co") == "gfx942"
     with tempfile.TemporaryDirectory() as td:
         p = os.path.join(td, "kernel_gfx950_fp8_128x128.co")
@@ -675,7 +675,6 @@ def test_layer4_serving():
 def test_layer_orchestrator():
     from orchestrator import cli as orch_cli
     from orchestrator.config import MODE_PRESETS, parse_modes_string, resolve_pipeline_config
-    from orchestrator.comparator import compare_pipeline_runs  # noqa: F401
 
     modes = parse_modes_string("fg=fast,ki=fast,ma=fast,sv=cycle")
     assert modes.serving == "cycle" and modes.framework_graph == "fast"
@@ -713,7 +712,7 @@ def test_layer_orchestrator():
         assert rc == 0 and os.path.isfile(os.path.join(td, "cmp", "comparison.json"))
         rc, txt = _capture(orch_cli.main, [
             "benchmark", "--kernel-mode", "fast", "--microarch-mode", "fast", "--serving-mode", "fast",
-            "--axes", "0", "--threads", "2", "--out-dir", os.path.join(td, "bench"),
+            "--axes", "0", "--threads", "0", "--fast-axis2", "--out-dir", os.path.join(td, "bench"),
         ])
         assert rc == 0
         old_argv = sys.argv

@@ -4,7 +4,7 @@ modules/microarch/python/compute.py — L1-compute submodule (per-die compute pi
 Consumes the semantic `ComputeTrace` contract and produces per-die compute timing and
 utilization from the physical die topology (`SystemTopology`).  It is deliberately
 independent from memory/IO/fabric physics: all data movement is delegated to
-`l1_memio.py`, and the two reports can be composed by `l1_system.py`.
+`memio.py`, and compute + fabric timelines can be composed via `cosim.py`.
 
 Semantics
 ---------

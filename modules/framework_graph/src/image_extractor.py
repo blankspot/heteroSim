@@ -1268,7 +1268,7 @@ def main():
     ap.add_argument("--framework", default="", choices=["", "sglang", "vllm"], help="Force framework type (auto-detected if empty)")
     ap.add_argument("--launch-cmd", default="", help="Optional real launch command string to overlay CLI flags & inline env")
     ap.add_argument("--probe-python", action="store_true", help="Also run CPU-only Python introspection inside Docker container")
-    ap.add_argument("--out", default="tools/profiles/extracted_framework_profile.json", help="Output profile JSON path")
+    ap.add_argument("--out", default="runs/extracted_framework_profile.json", help="Output profile JSON path")
     args = ap.parse_args()
 
     if not args.from_docker and not args.from_rootfs and not args.launch_cmd:

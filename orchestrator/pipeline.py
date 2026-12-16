@@ -44,11 +44,12 @@ def _emit_stage_progress(stage: str) -> None:
 
 def _resolve_eff_gpus(bundle: FrameworkBundle, fallback_parallel: str) -> int:
     """Resolve effective GPU count from Stage 1 FrameworkBundle before falling back to parallel string."""
-    topo = (bundle.provenance or {}).get("topology") if isinstance(bundle.provenance, dict) else None
-    if isinstance(topo, dict):
-        ws = topo.get("world_size")
-        if isinstance(ws, (int, float)) and int(ws) > 0:
-            return int(ws)
+    for topo_holder in (bundle.execution_graph, bundle.provenance):
+        topo = topo_holder.get("topology") if isinstance(topo_holder, dict) else None
+        if isinstance(topo, dict):
+            ws = topo.get("world_size")
+            if isinstance(ws, (int, float)) and int(ws) > 0:
+                return int(ws)
 
     for container in (bundle.hbm_budget, bundle.framework_profile):
         if not isinstance(container, dict):

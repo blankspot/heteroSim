@@ -17,6 +17,7 @@ LINE_BYTES = 128
 
 GPU_REGISTRY = {
     "mi300x": {
+        "name": "AMD Instinct MI300X",
         "gfx_arch": "gfx942",
         "single_arch": "mi300x-hf",
         "multi_arch": "mi300x-8g",
@@ -82,6 +83,7 @@ GPU_REGISTRY = {
         "paged_attn_precision": "bf16",
     },
     "mi355x": {
+        "name": "AMD Instinct MI355X",
         "gfx_arch": "gfx950",
         "single_arch": "mi355x-hf",
         "multi_arch": "mi355x-8g",
@@ -112,6 +114,7 @@ GPU_REGISTRY = {
         "paged_attn_precision": "int8",
     },
     "mi350x": {
+        "name": "AMD Instinct MI350X",
         "gfx_arch": "gfx950",
         "single_arch": "mi350x-hf",
         "multi_arch": "mi350x-8g",
@@ -211,8 +214,6 @@ def get_gpu_config(name_key: str, eff_gpus: int | None = None) -> dict:
         raise KeyError(f"Unknown GPU preset {name_key!r}; available: {sorted(GPU_REGISTRY.keys())}")
     g = copy.deepcopy(GPU_REGISTRY[key])
     g["name_key"] = key
-    if key == "mi350x":
-        g["name"] = "AMD Instinct MI350X"
     if eff_gpus is not None:
         g["num_gpus"] = int(eff_gpus)
     return g

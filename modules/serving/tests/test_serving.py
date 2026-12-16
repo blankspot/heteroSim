@@ -44,6 +44,25 @@ def test_cycle_and_fast_serving_consistency():
     assert comp["inter_mape_pct"] < 10.0, f"cycle vs fast interactivity MAPE too high: {comp['inter_mape_pct']}%"
     assert comp["tot_mape_pct"] < 15.0, f"cycle vs fast total-tok/s MAPE too high: {comp['tot_mape_pct']}%"
 
+    # Verify dual-mode return schema parity (DESIGN.md Checklist #2)
+    cyc_keys = set(rep_cycle.results[0].keys())
+    fast_keys = set(rep_fast.results[0].keys())
+    assert cyc_keys == fast_keys, f"Dual-mode metric schema drift: cycle-only={cyc_keys - fast_keys}, fast-only={fast_keys - cyc_keys}"
+
+    # Verify DSA Indexer bytes/tok matches per-layer HBM budget in adapter.py
+    from modules.framework_graph.src.adapter import compute_model_hbm_budget, load_model_spec
+    from modules.serving.src.pd_disagg import compute_kv_transfer_bytes
+    glm = load_model_spec("glm-5.3-fp8")
+    hb_glm = compute_model_hbm_budget(glm, "mi300x", parallel="ep8", kv_scale_overhead_ratio=0.0)
+    assert compute_kv_transfer_bytes(glm, 1) == hb_glm["kv_bytes_per_tok_per_gpu"], (
+        f"DSA KV transfer mismatch: {compute_kv_transfer_bytes(glm, 1)} vs {hb_glm['kv_bytes_per_tok_per_gpu']}"
+    )
+
+    # Verify WorkloadSpec(warmup_reqs=None) auto-warmup & workload_dist='gamma'
+    wl_gamma = WorkloadSpec(concurrencies=[4], isl=1024, osl=64, num_requests=16, warmup_reqs=None, workload_dist="gamma")
+    rep_gamma = run_serving_simulation(bundle, wl_gamma, oracle, mode="cycle")
+    assert rep_gamma.results[0]["interactivity"] > 0.0 and rep_gamma.results[0]["measured_reqs"] < 16
+
     with tempfile.TemporaryDirectory() as td:
         p = os.path.join(td, "serving.json")
         rep_cycle.to_json(p)
@@ -451,7 +470,7 @@ def test_review_serving_fixes():
     dense_prof = _copy.deepcopy(load_framework_profile("vllm"))
     dense_prof.update({"hip_graph_mode": "full_decode_only", "hip_graph_buckets": [4, 8], "enable_mixed_chunk": False, "max_running_requests": 256})
     for par, c, maxr, expected_m in [("tp1", 6, 6, 8), ("dp2_tp4", 6, 3, 4)]:
-        gpu_cfg = get_gpu_config("mi355x", eff_gpus=6 if par == "tp1" else 8)
+        gpu_cfg = get_gpu_config("mi355x", eff_gpus=1 if par == "tp1" else 8)
         g = build_graph_from_model_spec(dense_model, framework="vllm", parallel=par, gfx_arch="gfx950", profile=dense_prof)
         cache_probe = _Rec()
         so = HeteroSimStepOracle(cache_probe, dense_model, gpu_cfg, dense_prof, parallel=par, mtp_k=0, exec_graph=g, topology=g["topology"])

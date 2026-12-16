@@ -12,7 +12,7 @@ vLLM NIXL, AMD MI355X 4P+5D / 1P+2D / 2P+6D clusters) strictly from hardware & n
   - Physical RDMA KV-Cache Transfer (Mooncake / NIXL / HiCache):
       * Exact per-request KV bytes:
           - MLA (DeepSeek-R1/V3, GLM-5.3, Kimi-K2.5):
-            `L * (kv_lora + qk_rope) * kv_bpe + dsa_indexer_bytes` per token (~35 KB/tok FP8!)
+            `L * ((kv_lora + qk_rope) * kv_bpe + dsa_indexer_bytes)` per token (~35 KB/tok FP8!)
           - GQA (Llama-3.3-70B, Qwen3-235B):
             `L * 2 * n_kv_heads * head_dim * kv_bpe` per token (~164-328 KB/tok!)
       * Transferred over per-GPU 400G/800G RoCEv2/IB RDMA NICs (`run_xgmi_comm(..., mode="p2p")`)
@@ -28,7 +28,12 @@ import copy
 import math
 from typing import Any, Dict, List, Optional
 
-from modules.framework_graph.src.adapter import compute_model_hbm_budget, resolve_parallel_topology
+from modules.framework_graph.src.adapter import (
+    compute_model_hbm_budget,
+    estimate_hip_graph_workspace_gb,
+    estimate_spec_draft_weight_gb,
+    resolve_parallel_topology,
+)
 from modules.framework_graph.src.dryrun_tracer import build_graph_from_model_spec
 from modules.kernel_isa.src.gpu_registry import default_manifest_path
 from modules.serving.src.moe_routing import expected_normal_max
@@ -46,13 +51,13 @@ def compute_kv_transfer_bytes(model: Dict[str, Any], seq_len: int) -> int:
     kv_bpe = float(model.get("kv_dtype_bytes", 1.0 if model.get("attn_type") == "mla" else 2.0))
     if model.get("attn_type") == "mla":
         kv_dim = int(model.get("kv_compressed", int(model.get("kv_lora", 512)) + int(model.get("qk_rope", 64))))
-        per_tok_layer = kv_dim * kv_bpe
+        dsa_idx = float(model.get("dsa_indexer_bytes_per_tok", 0))
+        per_tok_layer = kv_dim * kv_bpe + dsa_idx
     else:
         n_kv_heads = max(1, int(model.get("n_kv_heads", 8)))
         head_dim = max(1, int(model.get("head_dim", 128)))
         per_tok_layer = 2.0 * n_kv_heads * head_dim * kv_bpe
-    dsa_idx = float(model.get("dsa_indexer_bytes_per_tok", 0))
-    return int(round(max(1, int(seq_len)) * (n_layers * per_tok_layer + dsa_idx)))
+    return int(round(max(1, int(seq_len)) * n_layers * per_tok_layer))
 
 
 class DisaggregatedPDServingModel:
@@ -148,16 +153,24 @@ class DisaggregatedPDServingModel:
             parallel=self.decode_parallel, mtp_k=self.mtp_k, mtp_alpha=self.mtp_alpha,
             exec_graph=d_graph, topology=self.d_topo,
         )
+        d_kv_scale_ov = float(self.profile.get("kv_scale_overhead_ratio", 0.0) or 0.0)
+        if d_kv_scale_ov == 0.0 and float(self.model.get("kv_dtype_bytes", 2.0)) <= 1.0:
+            d_kv_scale_ov = 0.03125
         self.d_hbm_budget = compute_model_hbm_budget(
             self.model,
             d_gpu.get("name_key", "mi355x"),
             parallel=self.decode_parallel,
+            num_gpus=self.d_topo["world_size"],
             gpu_mem_util=self.profile.get("gpu_mem_utilization", 0.85),
             eplb_num_redundant_experts=(
                 self.profile.get("eplb_num_redundant_experts", 0)
                 if self.profile.get("eplb_enabled", False) else 0
             ),
+            activation_headroom_gb=self.profile.get("activation_headroom_gb", 14.0),
+            kv_scale_overhead_ratio=d_kv_scale_ov,
+            spec_draft_weight_gb=estimate_spec_draft_weight_gb(self.model, self.profile, topology=self.d_topo),
             topology=self.d_topo,
+            hip_graph_workspace_gb=estimate_hip_graph_workspace_gb(self.profile),
             framework=self.profile.get("framework", ""),
         )
 

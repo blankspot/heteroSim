@@ -18,8 +18,10 @@
 | `coherence.inval_lat_us` | 单 sharer 失效确认 | 多 GPU 写共享行（每增加一个 sharer 的斜率） | 斜率/单目标失效时间 |
 | `coherence.snoop_lat_us` | probe/snoop 延迟 | 读脏行/共享行探测微基准 | 从 MESI/MOESI 状态转换延迟反推 |
 | `coherence.dirty_recall_lat_us` | 脏 owner 召回 | 跨 GPU 读写切换 RTT 差分 | 减去 snoop+inval 基础延迟 |
-| `coherence.atomic_local_lat_us` / `atomic_remote_lat_us` | 本地/远端原子 RMW | 单 GPU / 跨 GPU 原子吞吐与延迟扫描 | 远端-本地差值即 remote 增量 |
-| `sharp.reduce_gbps` / `sharp.buffer_bytes` / `sharp.latency_us` | 交换机归约单元吞吐/缓冲/延迟 | 如 fabric 支持 SHARP/网内归约：不同消息大小的 reduce 基准；否则用交换机规格并在 notes 说明 | 单 unit 有效归约 GB/s、可缓存字节、单次归约延迟 |
+| `coherence.atomic_local_lat_us` / `coherence.atomic_remote_lat_us` | 本地/远端原子 RMW | 单 GPU / 跨 GPU 原子吞吐与延迟扫描 | 远端-本地差值即 remote 增量 |
+| `sharp.reduce_gbps` / `sharp.buffer_bytes` / `sharp.latency_us` / `sharp.units_per_switch` / `sharp.mtu_bytes` | 交换机归约单元吞吐/缓冲/延迟/并发单元数/帧大小 | 如 fabric 支持 SHARP/网内归约：不同消息大小的 reduce 基准（可用 `--sharp-template` 生成模板）；否则用交换机规格并在 notes 说明 | 单 unit 有效归约 GB/s（支持浮点）、可缓存字节（整）、单次归约延迟、并发单元数（整）、MTU（整） |
+| `energy.pj_per_byte.<kind>` | 链路单位字节传输能耗（`die`/`xgmi`/`pcie`/`rdma`/`hbm`/`l2`/`switch_reduce`） | 平台功耗差分或厂商每 bit pJ 规格 | 直接按链路类型写入 pJ/byte |
+| `dcqcn.*` | 拥塞控制与 PFC/QCN 参数（`alpha_init`、`cnp_interval_us`、`ecn_mode`、`pfc_quantum_us` 等） | RoCEv2/IB 交换机配置与 incast 尾延迟微基准 | 按 `defaults.dcqcn` 键名覆盖 |
 
 > 注意：`coherence_pipeline_width`、`dir_shards`、`dir_capacity_lines`、`probe_filter_*` 属于模型架构假设，若目标平台有对应微基准也可通过 `--measurements` 的 `coherence.*` 键覆盖。
 
@@ -65,8 +67,9 @@ ib_write_lat -d <mlx5_0> -s 64 <peer_host>
 ## 3. 生成测量 JSON 并导入
 
 ```bash
-# 生成模板（按实际 arch 修改 host / measurements）
+# 生成模板（按实际 arch 修改 host / measurements；SHARP 专项可用 --sharp-template）
 python3 tools/calibrate_io.py --template --template-arch mi355x > meas_mi355x.json
+python3 tools/calibrate_io.py --sharp-template --template-arch mi355x > meas_sharp.json
 
 # 编辑 meas_mi355x.json：填真实测量值、host、commands、measured_at
 # 预检（不写文件）
@@ -81,7 +84,7 @@ python3 -m modules.kernel_isa.io_cli --arch mi355x --gpus 64 --nodes 8 \
   --collective allreduce --bytes 16M --algo autotune \
   --io-cal-file modules/microarch/config/calibration_io_mi355x_measured.json
 
-# 运行 Axis 2 / Axis 7 的 IO 回归代理
+# 运行 Axis 2 / Axis 7 的 IO 回归代理（含 SHARP 16MB AllReduce 与 provenance 状态）
 python3 tools/calibrate_io.py --regress-axis2-axis7 \
   --io-cal-file modules/microarch/config/calibration_io_mi355x_measured.json
 ```

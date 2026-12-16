@@ -47,7 +47,13 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
       id: 'axis2',
       title: report?.axis2?.axis ?? 'Axis 2: GLM-5.3 DP8+EP8 vs TP8',
       ok: report?.axis2?.accuracy_ok ?? false,
-      detail: report?.axis2?.crossover_trend_ok ? 'Crossover sign matched' : 'Crossover mismatch',
+      detail: report?.axis2?.smoke_only
+        ? 'SMOKE (truncated workload)'
+        : report?.axis2?.sign_match_ok
+          ? report?.axis2?.worst_abs_err_pp != null
+            ? `Signs matched · Worst Δ ${formatFixed(report.axis2.worst_abs_err_pp, 1)} pp`
+            : 'Crossover signs matched'
+          : 'Crossover sign mismatch',
     },
     {
       id: 'axis3',
@@ -319,7 +325,11 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                           <td className="py-2.5 px-3 text-right text-slate-600">
                             {formatSignedPct(c.ref_dp8ep8_vs_tp8_pct, 1)}
                           </td>
-                          <td className="py-2.5 px-3 text-right text-emerald-700 font-medium">
+                          <td
+                            className={`py-2.5 px-3 text-right font-medium ${
+                              c.sign_match ? 'text-emerald-700' : 'text-rose-700'
+                            }`}
+                          >
                             {formatSignedPct(c.sim_dp8ep8_vs_tp8_pct, 1)}
                           </td>
                           <td className="py-2.5 px-4 text-right text-slate-700">
@@ -408,7 +418,11 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                         <td className="py-2.5 px-3 text-right text-slate-600">
                           {c.ref_speedup_band[0]}x – {c.ref_speedup_band[1]}x
                         </td>
-                        <td className="py-2.5 px-4 text-right font-sans font-medium text-emerald-700">
+                        <td
+                          className={`py-2.5 px-4 text-right font-sans font-medium ${
+                            c.in_band ? 'text-emerald-700' : 'text-rose-700'
+                          }`}
+                        >
                           {c.in_band ? 'In Band' : 'Out of Band'}
                         </td>
                       </tr>

@@ -11,8 +11,14 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", 
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from contracts import MicroarchMetrics, TraceJob
-from modules.microarch import MicroarchRunner, analyze_microarch_metrics, compare_microarch_modes
+from contracts import (
+    ComputeOp, ComputeTrace, FabricMessage, FabricMessageStream,
+    MemRequest, MemRequestStream, MicroarchMetrics, TraceJob, build_system_topology,
+)
+from modules.microarch import (
+    MicroarchRunner, analyze_microarch_metrics, compare_microarch_modes,
+    run_compute_trace, simulate_cosim, simulate_memio,
+)
 
 
 def test_dual_mode_execution_and_analysis():
@@ -109,8 +115,50 @@ def test_review_regression_fixes():
     print("PASS [review_regression_fixes]: presets, no_cal override, fidelity guard, eff_window guard, analyzer stalls")
 
 
+def test_l1_compute_memio_cosim_consistency():
+    # 1. Uncalibrated base preset (mi300x) does not auto-force --cal-file, matching raw binary
+    runner = MicroarchRunner(threads=2)
+    cmd_base = runner.build_command(TraceJob(arch="mi300x", mode="fast", workload="attn"))
+    assert "--cal-file" not in cmd_base, f"Uncalibrated preset should not force --cal-file: {cmd_base}"
+    cmd_hf = runner.build_command(TraceJob(arch="mi300x-hf", mode="fast", workload="attn"))
+    assert "--cal-file" in cmd_hf
+
+    # 2. L1-compute uses aligned MI355X 2.40 GHz FP8 peak (5033.2 TFLOPS)
+    topo = build_system_topology("mi355x", gpus=2)
+    tr = ComputeTrace(ops=[ComputeOp(op_id="g0", m=4096, n=4096, k=7168, precision="fp8")])
+    comp = run_compute_trace(tr, topo)
+    assert abs(comp["compute_us"] - ((2 * 4096 * 4096 * 7168) / (5033.2 * 0.85 * 1e12) * 1e6)) < 1.5
+
+    # 3. Snoop dirty recall count must not double-count, and calibration_io string/bool overrides apply
+    topo.metadata["io_calibration"]["coherence"]["memory_model"] = "sc"
+    topo.metadata["io_calibration"]["dcqcn"]["qcn_state_machine"] = False
+    ms = MemRequestStream(requests=[
+        MemRequest(req_id="w0", bytes=128, target="hbm", kind="write", source_gpu=0,
+                   source_die="gpu0-xcd0", coherence="snoop", metadata={"address": 0x4000}),
+        MemRequest(req_id="r1", bytes=128, target="remote_gpu", target_gpu=0, kind="read", source_gpu=1,
+                   source_die="gpu1-xcd0", coherence="snoop", metadata={"address": 0x4000}),
+    ])
+    rep = simulate_memio(topo, mem_stream=ms, fidelity="packet", backend="python")
+    coh = rep["metadata"]["coherence"]
+    assert coh["dirty_recalls"] == 1, f"Expected single dirty_recall on snoop read, got {coh['dirty_recalls']}"
+    assert coh["memory_model"] == "sc", f"calibration_io coherence.memory_model must apply, got {coh['memory_model']}"
+    assert rep["metadata"]["dcqcn"]["qcn_state_machine"] is False
+
+    # 4. Co-sim flows_end launches at task end (not task start) identically in Python and C++
+    fs = FabricMessageStream(messages=[
+        FabricMessage(msg_id="m0", src_gpu=0, dst_gpu=1, size_bytes=2 * 1024 * 1024, protocol="xgmi")
+    ])
+    tasks = [{"task_id": "t0", "gpu": 0, "duration_us": 50.0}]
+    r_py = simulate_cosim(topo, compute_tasks=tasks, fabric_stream=fs, flow_launch="after_compute", backend="python")
+    r_cpp = simulate_cosim(topo, compute_tasks=tasks, fabric_stream=fs, flow_launch="after_compute", backend="cpp")
+    assert abs(r_py["flows"][0]["start_us"] - 50.0) < 1e-6 and abs(r_py["overlap_us"]) < 1e-6
+    assert abs(r_cpp["flows"][0]["start_us"] - 50.0) < 1e-6 and abs(r_cpp["total_us"] - r_py["total_us"]) < 1e-4
+    print("PASS [l1_compute_memio_cosim_consistency]: base preset cal, MI355X peak, snoop/cal overrides, cosim flows_end")
+
+
 if __name__ == "__main__":
     test_dual_mode_execution_and_analysis()
     test_htr_trace_execution()
     test_review_regression_fixes()
+    test_l1_compute_memio_cosim_consistency()
     print("ALL microarch standalone tests PASSED")

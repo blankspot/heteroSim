@@ -28,6 +28,7 @@ class FastAnalyticCache:
     """Fast deterministic stand-in for KernelSimCache so unit tests validate full DES logic in <1s."""
 
     def __init__(self):
+        self.oracle_mode = "fast"
         self.sim_calls = 0
         self.cache_hits = 0
 

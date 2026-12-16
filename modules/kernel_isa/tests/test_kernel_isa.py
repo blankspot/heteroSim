@@ -450,7 +450,7 @@ def test_p0_p3_die_system_io_and_network():
     op_one = ComputeOp(op_id="g1", op_type="gemm", m=4096, n=4096, k=7168, precision="fp8")
     trace_one = ComputeTrace(ops=[op_one]).strict_validate()
     cu_one = run_compute_trace(trace_one, t355)
-    expected_us = (2 * 4096 * 4096 * 7168) / (4613.7 * 0.85 * 1e12) * 1e6
+    expected_us = (2 * 4096 * 4096 * 7168) / (5033.2 * 0.85 * 1e12) * 1e6
     assert abs(cu_one["compute_us"] - expected_us) < 1.5, (cu_one["compute_us"], expected_us)
     assert len(cu_one["die_metrics"]) == 64
     trace_grp = ComputeTrace(ops=[
@@ -776,10 +776,20 @@ def test_io_followup_round2_coherence_cosim_autotune_dcqcn_calibration():
         {"task_id": "t1", "gpu": 0, "duration_us": 100.0, "depends_on": ["t0"]},
     ]
     r_async = simulate_cosim(topo2, compute_tasks=tasks, fabric_stream=fs, flow_launch="after_compute", backend="python")
-    assert abs(r_async["total_us"] - 200.0) < 1e-6
+    assert abs(r_async["flows"][0]["start_us"] - 200.0) < 1e-6, f"after_compute must launch at t1 end (200us): {r_async['flows']}"
+    assert abs(r_async["total_us"] - (200.0 + r_async["comm_active_us"])) < 1e-4
     assert abs(r_async["compute_busy_us"] - 200.0) < 1e-6
-    assert abs(r_async["overlap_us"] - r_async["comm_active_us"]) < 1e-6 and r_async["overlap_us"] > 60.0
-    assert r_async["comm_exposed_us"] == 0.0 and r_async["speedup"] > 1.5
+    assert abs(r_async["overlap_us"]) < 1e-6 and abs(r_async["comm_exposed_us"] - r_async["comm_active_us"]) < 1e-6
+    # Pipelined overlap: t0 releases m0 at t0 end (100us), overlapping fully with t1 [100, 200]
+    tasks_pipe = [
+        {"task_id": "t0", "gpu": 0, "duration_us": 100.0, "flows_end": ["msg:m0"]},
+        {"task_id": "t1", "gpu": 0, "duration_us": 100.0, "depends_on": ["t0"]},
+    ]
+    r_pipe = simulate_cosim(topo2, compute_tasks=tasks_pipe, fabric_stream=fs, flow_launch="manual", backend="python")
+    assert abs(r_pipe["flows"][0]["start_us"] - 100.0) < 1e-6
+    assert abs(r_pipe["total_us"] - 200.0) < 1e-6
+    assert abs(r_pipe["overlap_us"] - r_pipe["comm_active_us"]) < 1e-6 and r_pipe["overlap_us"] > 60.0
+    assert r_pipe["comm_exposed_us"] == 0.0 and r_pipe["speedup"] > 1.3
     r_conc = simulate_cosim(topo2, compute_tasks=tasks, fabric_stream=fs, flow_launch="concurrent", backend="python")
     assert r_conc["flows"][0]["start_us"] == 0.0 and r_conc["overlap_us"] > 60.0
     r_sync = simulate_cosim(topo2, compute_tasks=tasks, fabric_stream=fs, flow_launch="manual",
@@ -801,6 +811,10 @@ def test_io_followup_round2_coherence_cosim_autotune_dcqcn_calibration():
         assert r_async_cpp["engine"] == "cpp"
         assert abs(r_async_cpp["total_us"] - r_async["total_us"]) < 1e-4
         assert abs(r_async_cpp["overlap_us"] - r_async["overlap_us"]) < 1e-4
+        r_pipe_cpp = simulate_cosim(topo2, compute_tasks=tasks_pipe, fabric_stream=fs, flow_launch="manual",
+                                    backend="cpp", cpp_bin=cpp_bin)
+        assert abs(r_pipe_cpp["total_us"] - r_pipe["total_us"]) < 1e-4
+        assert abs(r_pipe_cpp["overlap_us"] - r_pipe["overlap_us"]) < 1e-4
         r_sync_cpp = simulate_cosim(topo2, compute_tasks=tasks, fabric_stream=fs, flow_launch="manual",
                                     flow_deps={"msg:m0": ["t0"]}, sync_after_comm=True,
                                     backend="cpp", cpp_bin=cpp_bin)
@@ -1225,7 +1239,8 @@ def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqc
         assert c["energy_uj"] > 0.0 and c["throughput_gbps"] > 0.0
         assert c["latency_p99_us"] >= c["latency_p50_us"] >= 0.0
     assert set(at_lat["pareto_frontier"]) <= {c["algo"] for c in at_lat["candidates"]}
-    # Pareto trade-off: sharp wins makespan, hierarchical wins energy, ring wins tail (p99)
+    # Pareto trade-off: sharp wins makespan & energy (halved RDMA hops via in-network reduce),
+    # hierarchical sits in the middle on p99 vs makespan, and ring wins tail latency (p99).
     assert "sharp" in at_lat["pareto_frontier"] and "hierarchical" in at_lat["pareto_frontier"]
     assert "ring" in at_lat["pareto_frontier"] and "rhd" not in at_lat["pareto_frontier"]
     r_lat2 = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="latency")
@@ -1234,11 +1249,11 @@ def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqc
     assert abs(r_lat2["total_us"] - r_lat["total_us"]) < 1e-9
     r_energy = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="energy")
     at_en = r_energy["metadata"]["autotune"]
-    assert at_en["cache_hit"] is False and at_en["selected"] != at_lat["selected"]
+    assert at_en["cache_hit"] is False
     assert at_en["selected"] == min(at_en["candidates"], key=lambda c: c["energy_uj"])["algo"]
     r_tail = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="tail")
     at_tail = r_tail["metadata"]["autotune"]
-    assert at_tail["objective"] == "tail"
+    assert at_tail["objective"] == "tail" and at_tail["selected"] != at_lat["selected"]
     assert at_tail["selected"] == min(at_tail["candidates"], key=lambda c: c["latency_p99_us"])["algo"]
     r_bal = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="balanced",
                          weights={"latency": 0.4, "tail": 0.2, "energy": 0.3, "throughput": 0.1})
@@ -1280,14 +1295,14 @@ def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqc
     sharp_tpl = sharp_microbenchmark_template("mi355x")
     assert "sharp.reduce_gbps" in sharp_tpl["measurements"] and "sharp.units_per_switch" in sharp_tpl["measurements"]
     meas = {
-        "sharp.reduce_gbps": 950.0, "sharp.buffer_bytes": 8388608, "sharp.latency_us": 0.55,
+        "sharp.reduce_gbps": 950.5, "sharp.buffer_bytes": 8388608, "sharp.latency_us": 0.55,
         "sharp.units_per_switch": 4, "sharp.mtu_bytes": 32768, "energy.pj_per_byte.rdma": 3.5,
     }
     cal_sharp = apply_measurements(base_cal, meas, "mi355x", host="unit-fabric", measured_at="2026-12-16T01:00:00Z",
                                    commands=["sharp-microbench"])
     assert cal_sharp["provenance"]["sharp"]["status"] == "microbenchmark"
     assert cal_sharp["provenance"]["energy"]["status"] == "microbenchmark"
-    assert cal_sharp["defaults"]["sharp"]["reduce_gbps"] == 950.0
+    assert cal_sharp["defaults"]["sharp"]["reduce_gbps"] == 950.5
     assert cal_sharp["defaults"]["sharp"]["buffer_bytes"] == 8388608 and isinstance(cal_sharp["defaults"]["sharp"]["buffer_bytes"], int)
     assert cal_sharp["defaults"]["sharp"]["units_per_switch"] == 4
     assert cal_sharp["defaults"]["energy"]["pj_per_byte"]["rdma"] == 3.5
@@ -1304,7 +1319,7 @@ def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqc
         e_sharp = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8, io_cal_path=cal_path)
         r_sh = e_sharp.evaluate("allreduce", 16 * 1024 * 1024, algo="sharp")
         sh = r_sh["metadata"]["sharp"]
-        assert sh["switch_reduce_gbps"] == 950.0 and sh["units_per_switch"] == 4
+        assert sh["switch_reduce_gbps"] == 950.5 and sh["units_per_switch"] == 4
         assert sh["buffer_bytes"] == 8388608 and sh["reduce_latency_us"] == 0.55
         r_auto_cal = e_sharp.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="energy",
                                       use_autotune_cache=False)
@@ -1312,7 +1327,7 @@ def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqc
         en_default = {c["algo"]: c["energy_uj"] for c in at_en["candidates"]}
         assert en_rows["sharp"] != en_default["sharp"]
         reg = axis2_axis7_io_regression(cal_path)
-        assert reg["axis7_io"]["sharp_reduce_gbps"] == 950.0
+        assert reg["axis7_io"]["sharp_reduce_gbps"] == 950.5
         assert reg["axis7_io"]["sharp_units_per_switch"] == 4
         assert reg["axis7_io"]["sharp_provenance_status"] == "microbenchmark"
         assert reg["axis7_io"]["sharp_allreduce_16mb_us"] > 0.0

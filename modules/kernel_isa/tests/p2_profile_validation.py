@@ -177,11 +177,10 @@ def test_3_omniprobe_sharing_and_l2(td):
 
 def test_4_real_external_traces_and_metadata(td):
     """Test 4: Verify real RCV code.json ingestion, Omniprobe per-lane JSON ingestion, and YAML AMDHSA metadata fix."""
-    sys.path.insert(0, os.path.join(REPO, "tools"))
-    import aiter_isa_extractor as ext
+    from modules.kernel_isa.src import isa_extractor as ext
 
     # 4a. Real ROCm/rocprof-compute-viewer code.json
-    rcv_dir = os.path.join(REPO, "tools", "sample_rocprofv3", "real_rcv_att")
+    rcv_dir = os.path.join(MODULE_DIR, "assets", "sample_rocprofv3", "real_rcv_att")
     prof = ext.load_rocprofv3_data(rcv_dir)
     n_hits = sum(prof["att_hits"].values()) // 2
     n_stalls = sum(prof.get("att_stalls", {}).values()) // 2
@@ -245,7 +244,7 @@ def test_5_operator_level_deepseek(td):
     assert 0.35 <= s2_s1_ratio <= 0.75, f"Expected S2/S1 near 0.50 MAC ratio, got {s2_s1_ratio:.2f}"
     assert r_tbo["comm"] < r_ser["comm"], "TBO+SDMA should reduce exposed comm"
     assert r_skw["ffn"] > r_tbo["ffn"], "3.5x GSM8K routing skew should increase straggler MoE latency"
-    assert 1.35 <= routed_plus_comm_ms <= 2.75, f"Expected MI355X pure-arch 2-stage routed FMoE+comm in [1.35, 2.50]ms, got {routed_plus_comm_ms:.3f}ms"
+    assert 1.35 <= routed_plus_comm_ms <= 2.75, f"Expected MI355X pure-arch 2-stage routed FMoE+comm in [1.35, 2.75]ms, got {routed_plus_comm_ms:.3f}ms"
 
 
 

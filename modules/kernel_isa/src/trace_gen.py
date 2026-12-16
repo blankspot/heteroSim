@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/aiter_trace_gen.py — HeteroSim-GPU v0.8 Trace Generator & AMD CDNA3 Disassembly Converter.
+modules/kernel_isa/src/trace_gen.py — HeteroSim-GPU Trace Generator & AMD CDNA3 Disassembly Converter.
 
 Modes:
   1. Generate parametric AITER operator traces (.htr):
-       python3 tools/aiter_trace_gen.py --op fmha --gpus 1 --ctas 24 --kv 16 --mfma 3 -o fmha.htr
-       python3 tools/aiter_trace_gen.py --op gemm --gpus 1 --ctas 24 --kv 16 --mfma 5 -o gemm_fp8.htr
-       python3 tools/aiter_trace_gen.py --op moe  --gpus 1 --ctas 32 --kv 8  --mfma 5 -o moe_fp8.htr
+       python3 modules/kernel_isa/src/trace_gen.py --op fmha --gpus 1 --ctas 24 --kv 16 --mfma 3 -o fmha.htr
+       python3 modules/kernel_isa/src/trace_gen.py --op gemm --gpus 1 --ctas 24 --kv 16 --mfma 5 -o gemm_fp8.htr
+       python3 modules/kernel_isa/src/trace_gen.py --op moe  --gpus 1 --ctas 32 --kv 8  --mfma 5 -o moe_fp8.htr
   2. Convert real AMD CDNA3 (gfx942) disassembly (`llvm-objdump -d` / `.s` from ROCm/aiter)
      into an executable .htr trace preserving sc0/sc1/nt, buffer_load..lds, ds_read_b128, and atomics:
-       python3 tools/aiter_trace_gen.py --asm kernel.s --gpus 1 --ctas 16 --waves 4 --repeat 8 -o kernel.htr
+       python3 modules/kernel_isa/src/trace_gen.py --asm kernel.s --gpus 1 --ctas 16 --waves 4 --repeat 8 -o kernel.htr
 """
 import argparse
 import re

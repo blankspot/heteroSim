@@ -109,9 +109,9 @@ python3 -m orchestrator inspect runs/mi300x_mixed/e2e_report.json
 ## 4. 一键全栈验收测试
 
 ```bash
-# 运行微架构不变量 & Golden 回归 + 全部 4 个模块独立测试（含镜像提取器测试） + 总体调度框架测试
+# 运行微架构不变量 & Golden 回归 + 全部 4 个模块独立测试 + 总体调度框架测试 + 分层覆盖测试（test-layers）
 # 提示：--threads/--workers 默认 0 表示由资源规划器按主机 CPU/RAM 自动选择；
 # 对齐基准默认跑全部 8 轴（Axis 0–7），使用真实实测口径（Axis 2 为 C=128/96K-32K 与 8K-1K）；
-# 若仅做快速烟雾检查可加 --fast-axis2（结果标记 SMOKE，不参与精度 PASS）。
+# 若仅做快速烟雾检查可在 `orchestrator benchmark` 或 `alignment_suite.py` 加 --fast-axis2（结果标记 SMOKE，不参与精度 PASS）。
 make test-all
 ```

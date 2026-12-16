@@ -41,11 +41,19 @@ python3 -m modules.serving.cli \
 | `--mode` | `cycle` | Layer 4 模式：`cycle`（事件驱动 DES）或 `fast`（稳态平均场模型） |
 | `--oracle-mode` | `fast` | 底层 Layer 2 算子 Oracle 模式（`fast` 剖析或 `cycle` 真实 `.co`） |
 | `--microarch-mode` | `fast` | 当 `--oracle-mode cycle` 时透传给 Layer 1 的模式（`fast` / `cycle`） |
-| `--bundle` | 空 | Layer 3 产出的 `FrameworkBundle` JSON 路径 |
+| `--bundle` | 空 | Layer 3 产出的 `FrameworkBundle` JSON 路径（优先于 `--profile`/`--model`） |
+| `--profile` / `--model` | `inferencex_dsr1_mi300x_sglang_v0519` / `deepseek-r1-671b` | 未传 `--bundle` 时快速构建 FrameworkBundle 所用的 Profile 与模型 |
+| `--gpu` / `--parallel` | `mi300x` / `ep8` | 目标 GPU 与并行拓扑 |
 | `--concurrencies` | `9 17 28` | 闭环并发列表 |
 | `--workload-mode` | `closed-loop` | `closed-loop`（固定并发）或 `open-loop`（Poisson `--qps`） |
+| `--qps` | `2.0` | 开环模式下的到达率（req/s） |
+| `--num-requests` | `0` | 总请求数（`0` = 自动估算） |
 | `--isl` / `--osl` | `8192` / `1024` | 输入 / 输出序列长度 |
+| `--prefix-hit-rate` | `0.0` | Radix/APC 前缀缓存命中率（0.0–0.95） |
 | `--mtp-k` / `--mtp-alpha` | `0` / `0.80` | 投机解码步数与单步接受率 |
+| `--seed` | `42` | 随机种子 |
+| `--out` / `--report-md` | 空 | 输出 `ServingMetricsReport` JSON / Markdown 报告路径 |
+| `--analyze` | `False` | 输出瓶颈告警与 InferenceX 实测对比分析 |
 | `--compare-modes` | `False` | 同时运行 `cycle` 与 `fast` 模式并输出对比表 |
 
 ---
@@ -63,7 +71,7 @@ python3 modules/serving/src/alignment_suite.py --mode analytic --serving-mode fa
 python3 modules/serving/src/alignment_suite.py --mode analytic --fast-axis2 --out-dir runs/align_smoke
 ```
 
-> 门控说明：未选中的轴在 JSON/Markdown 中为 `SKIPPED`；`overall_accuracy_ok` 仅在 8 轴全选且全部通过时为 `true`。逐点误差上限与 MAPE 同时生效。
+> 门控说明：`--serving-mode cycle/fast` 作用于 Axis 1–5（Axis 6–7 使用稳态/PD/单步物理模型）。未选中的轴在 JSON/Markdown 中为 `SKIPPED`；`overall_accuracy_ok` 仅在 8 轴全选且全部通过时为 `true`（全选且仅含 `--fast-axis2` `SMOKE` 时报告 `INCOMPLETE`）。各轴具体门控（Axis 1–4 逐点误差与区间门控、Axis 5 C1/扩展比门控、Axis 6–7 盲测 MAPE/PD 门控）详见 `docs/SIMULATOR_ALIGNMENT_GUIDE.md`。
 
 ---
 

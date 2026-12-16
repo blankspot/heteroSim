@@ -294,7 +294,7 @@ def plan_collective(
                             g = G[slot]
                             leaf_id = slot_leaf[(slot, g)]
                             _add(ph_dn, g, g, shard, "rdma", src_die=leaf_id,
-                                 dst_die=topology.gpu_iod_die(g), in_network_reduce=True,
+                                 dst_die=topology.gpu_iod_die(g), in_network_reduce=False,
                                  msg_meta={"algo_detail": "sharp", "slot": slot, "stage": "leaf_broadcast"})
                 else:
                     ph_up = _phase("sharp_leaf_reduce")
@@ -327,7 +327,7 @@ def plan_collective(
                                  dst_die=spine_id, in_network_reduce=True,
                                  msg_meta={"algo_detail": "sharp", "slot": slot, "stage": "leaf_to_spine"})
                             _add(ph_s2l, rep_gpu, rep_gpu, shard, "rdma", src_die=spine_id,
-                                 dst_die=leaf_id, in_network_reduce=True,
+                                 dst_die=leaf_id, in_network_reduce=False,
                                  msg_meta={"algo_detail": "sharp", "slot": slot, "stage": "spine_broadcast"})
                     ph_dn = _phase("sharp_leaf_broadcast")
                     for slot in range(k_max):
@@ -385,6 +385,8 @@ def plan_collective(
                                 if partner > i and partner < m:
                                     _add(ph, a, peers[partner], sz, "rdma",
                                          msg_meta={"algo_detail": "rhd", "step": s, "stage": "rs", "slot": slot})
+                                    _add(ph, peers[partner], a, sz, "rdma",
+                                         msg_meta={"algo_detail": "rhd", "step": s, "stage": "rs", "slot": slot})
                     for s in range(steps - 1, -1, -1):
                         ph = _phase(f"inter_rhd_ag_step{s}")
                         for slot, peers in slots_peers:
@@ -396,6 +398,8 @@ def plan_collective(
                                 partner = i ^ (1 << s)
                                 if partner > i and partner < m:
                                     _add(ph, a, peers[partner], sz, "rdma",
+                                         msg_meta={"algo_detail": "rhd", "step": s, "stage": "ag", "slot": slot})
+                                    _add(ph, peers[partner], a, sz, "rdma",
                                          msg_meta={"algo_detail": "rhd", "step": s, "stage": "ag", "slot": slot})
                 else:
                     for s in range(max(0, max_peers - 1)):
@@ -568,14 +572,15 @@ def plan_collective(
             while remaining:
                 nxt: List[int] = []
                 senders = active[:]
-                # Each current node sends to up to 2 new children per level.
+                # Each current node sends to up to 2 new children per level concurrently.
+                ph_lv = _phase(f"broadcast_level{lv}")
                 idx = 0
                 for snd in senders:
                     for _ in range(2):
                         if idx >= len(remaining):
                             break
                         child = remaining[idx]
-                        _add(_phase(f"broadcast_level{lv}"), snd, child, max(1, S),
+                        _add(ph_lv, snd, child, max(1, S),
                              proto_pref if proto_pref != "auto" else "auto")
                         nxt.append(child)
                         idx += 1

@@ -51,7 +51,7 @@ modules/framework_graph/
 - `model_spec`: 完整模型结构参数（`attn_type`, `num_layers`, `H`, `n_heads`, `kv_compressed`, `n_routed`, `topk`, `dsa_topk_tokens` 等）
 - `framework_profile`: 完整框架运行特性（HIP Graph、KV block size、mixed chunk、QuickReduce、MoRI、EPLB、Speculative Decoding、Host 调度开销）
 - `hbm_budget`: `hbm_usable_gb`, `weights_per_gpu_gb`, `kv_pool_per_gpu_gb`, `max_tokens_per_gpu`, `total_cluster_kv_tokens`, `dp_ranks`
-- `execution_graph`: `dense_layer_ops[]`, `moe_layer_ops[]`, `tail_ops[]` 及每个算子的 `bound_co` / `tile` / `parallel_scope`
+- `execution_graph`: `topology`, `dense_layer_ops[]`, `moe_layer_ops[]`, `tail_ops[]`, `mtp_draft_ops[]` 及每个算子的 `bound_co` / `tile` / `parallel_scope`
 - `provenance`: 记录提取方式、解析覆写项与计算图构建来源
 
 ---
@@ -61,4 +61,4 @@ modules/framework_graph/
 1. **多并行拓扑泛化**：TP2 / TP4 / TP8 与 DP8+EP8 必须在 HBM 预算与 DAG 生成（`is_tp` + `tp_size`）中保持一致，禁止硬编码 `parallel == "tp8"`。
 2. **HBM OOM 保护**：权重 + 激活保留超出可用 HBM 时必须显式抛出 `ValueError`，禁止生成负 KV 容量。
 3. **启动命令往返一致性**：新增 CLI 参数或环境变量映射后，必须运行 `--audit-profiles` 确保全部 7 份实测 Profile 100% 往返一致。
-4. **零下游依赖**：`modules/framework_graph/` 禁止 import `microarch`、`serving` 或 `orchestrator`。
+4. **零下游依赖**：`modules/framework_graph/` 的功能代码（`src/`、`cli.py`、`analyzer.py`）禁止 import `microarch`、`serving` 或 `orchestrator`（注：`tests/test_framework_image_extractor.py` 额外包含面向 Layer 2/4 的端到端集成回归校验）。

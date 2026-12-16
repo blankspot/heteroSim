@@ -1307,6 +1307,10 @@ int main(int argc, char** argv) {
   if (bench == "lds") return bench_lds(c);
   if (bench == "io") return bench_io(c);
   if (bench == "xgmi") return bench_xgmi(c);
+  if (!bench.empty()) {
+    std::fprintf(stderr, "unknown bench %s (chase|stream|tlb|lds|io|xgmi)\n", bench.c_str());
+    return 1;
+  }
 
   const bool is_moe_llm = (workload == "moe-decode" || workload == "moe-prefill");
   if (mfma < 0) mfma = is_moe_llm ? 5 : 0;  // default FP8 16x16x32 for MoE LLM, FP16 32x32x8 for others
@@ -1460,7 +1464,19 @@ int main(int argc, char** argv) {
   }
 #ifdef HSIM_WITH_CUDA
   if (backend == "gpu" || backend == "both") {
-    auto be = make_gpu_backend(c);
+    std::unique_ptr<IMemBackend> be;
+    if (!fabric_spec.empty()) {
+      static SharedCycleClock gpu_sclk;
+      gpu_sclk = SharedCycleClock{};
+      gpu_sclk.freq_ghz = c.freq_ghz;
+      g_shared_clock = &gpu_sclk;
+      auto fb = std::unique_ptr<FabricFeedbackBackend>(new FabricFeedbackBackend(
+          c, make_gpu_backend(c), g_shared_clock, fc));
+      g_fabric_backend = fb.get();
+      be = std::move(fb);
+    } else {
+      be = make_gpu_backend(c);
+    }
     gpu_s = run_backend(be.get());
     have_gpu = true;
   }

@@ -96,17 +96,29 @@ def evaluate_operator_suite(
 
         if op_type == "gemm":
             M, N, K = int(spec["M"]), int(spec["N"]), int(spec["K"])
-            m_tiles = max(1, math.ceil(M / BM))
-            n_tiles = max(1, math.ceil(N / BN))
+            prec = str(spec.get("precision", "fp8")).lower()
+            if prec in ("bf16", "fp16"):
+                g_bm, g_bn, g_bk = gpu.get("gemm_bf16_tile", (BM, BN, BK))
+                co_name = gpu.get("gemm_bf16", gpu["gemm_fp8"])
+            elif prec in ("fp4", "mxfp4"):
+                g_bm, g_bn, g_bk = (128, 128, 128)
+                co_name = gpu.get("gemm_fp4", gpu["gemm_fp8"])
+            elif prec == "int8":
+                g_bm, g_bn, g_bk = (BM, BN, BK)
+                co_name = gpu.get("gemm_int8", gpu["gemm_fp8"])
+            else:
+                g_bm, g_bn, g_bk = (BM, BN, BK)
+                co_name = gpu["gemm_fp8"]
+            m_tiles = max(1, math.ceil(M / g_bm))
+            n_tiles = max(1, math.ceil(N / g_bn))
             ctas = m_tiles * n_tiles
-            k_iters = max(1, math.ceil(K / BK))
-            co_name = gpu["gemm_fp8"]
+            k_iters = max(1, math.ceil(K / g_bk))
             res = oracle.run_real_co(
                 arch, co_name, ctas, 4, k_iters, scale_ctas_cap=cus,
                 sharing_mode="gemm-2d", grid_dim=(m_tiles, n_tiles, 1),
                 op_meta={
                     "op_type": "gemm", "B_heads": 1, "M": M, "N": N, "K": K,
-                    "tile_bm": BM, "tile_bn": BN, "precision": spec.get("precision", "fp8"),
+                    "tile_bm": g_bm, "tile_bn": g_bn, "precision": prec,
                 },
             )
             us = float(res["us"])
@@ -144,14 +156,22 @@ def evaluate_operator_suite(
             n_tiles = max(1, math.ceil(n_local / float(fbn)))
             ctas = max(1, active_exp * m_tiles * n_tiles)
             k_iters = max(1, math.ceil(K / float(fbk)))
-            co_name = gpu["fmoe_fp8"]
+            prec = str(spec.get("precision", "fp8")).lower()
+            if prec in ("bf16", "fp16"):
+                co_name = gpu.get("fmoe_bf16", gpu["fmoe_fp8"])
+            elif prec in ("int4", "fp4", "mxfp4"):
+                co_name = gpu.get("fmoe_int4", gpu["fmoe_fp8"])
+            elif prec == "int8":
+                co_name = gpu.get("fmoe_int8", gpu["fmoe_fp8"])
+            else:
+                co_name = gpu["fmoe_fp8"]
             res = oracle.run_real_co(
                 arch, co_name, ctas, 4, k_iters, scale_ctas_cap=cus,
                 sharing_mode="moe-decode", grid_dim=(m_tiles, active_exp, 1),
                 op_meta={
                     "op_type": "fmoe", "stage": 1, "active_exp": active_exp,
                     "eff_tok_per_exp": max(1, m_tiles * fbm), "moe_inter_local": n_local,
-                    "H": K, "tile_bm": fbm, "precision": spec.get("precision", "fp8"),
+                    "H": K, "tile_bm": fbm, "precision": prec,
                 },
             )
             us = float(res["us"])

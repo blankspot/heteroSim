@@ -38,8 +38,6 @@ def _extract_result_key(row: Dict[str, Any], idx: int) -> Tuple[str, Any]:
 def _format_key_label(key_kind: str, key_val: Any) -> str:
     if key_kind == "qps":
         return f"QPS={key_val:g}"
-    if key_kind == "qps_conc":
-        return f"QPS={key_val[0]:g}, C={key_val[1]}"
     if key_kind == "index":
         return f"idx={key_val}"
     return str(key_val)

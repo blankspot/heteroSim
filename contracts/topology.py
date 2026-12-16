@@ -140,7 +140,7 @@ GPU_ARCH_SPECS: Dict[str, Dict[str, Any]] = {
         "hbm_channels": 128,
         "hbm_peak_gbps": 8000.0,
         "hbm_stream_eff": 0.85,
-        "hbm_lat_ns": 340.0,
+        "hbm_lat_ns": 330.0,
         "sdf_lanes": 8,
         "iod_hop_lat_us": 0.022,          # 48 clk @ 2.2 GHz
         "xgmi_links_per_gpu": 7,
@@ -185,7 +185,7 @@ GPU_ARCH_SPECS: Dict[str, Dict[str, Any]] = {
         "hbm_channels": 128,
         "hbm_peak_gbps": 8000.0,
         "hbm_stream_eff": 0.85,
-        "hbm_lat_ns": 340.0,
+        "hbm_lat_ns": 330.0,
         "sdf_lanes": 8,
         "iod_hop_lat_us": 0.020,          # 48 clk @ 2.4 GHz
         "xgmi_links_per_gpu": 7,
@@ -205,8 +205,8 @@ GPU_ARCH_SPECS: Dict[str, Dict[str, Any]] = {
         "switch_lat_us": 0.7,
         "tdp_w": 1400.0,
         "compute_peak_tflops": {
-            "bf16": 2306.9, "fp16": 2306.9, "fp8": 4613.7, "int8": 4613.7,
-            "fp6": 9227.5, "fp4": 9227.5, "tf32": 1153.4, "fp32": 157.3, "fp64": 78.6,
+            "bf16": 2516.6, "fp16": 2516.6, "fp8": 5033.2, "int8": 5033.2,
+            "fp6": 10066.3, "fp4": 10066.3, "tf32": 1258.3, "fp32": 171.6, "fp64": 85.8,
         },
         "source": "AMD Instinct MI355X product/platform pages (8 XCD + 2 IOD, 288GB HBM3E 8.0TB/s, 153GB/s IF link); fabric aligned to hsim_arch.h",
     },
@@ -559,5 +559,6 @@ __all__ = [
     "default_io_cal_path",
     "load_io_calibration",
     "get_arch_spec",
+    "set_link_failures",
     "build_system_topology",
 ]

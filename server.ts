@@ -22,13 +22,13 @@ const PORT = Number.parseInt(process.env.PORT ?? process.env.HETEROSIM_PORT ?? '
 const HOST = process.env.HETEROSIM_HOST ?? '0.0.0.0';
 const WEB_ORACLE_CACHE_JSON = path.join(os.tmpdir(), 'heterosim_web_oracle_cache.json');
 
-const ALLOWED_MODES = new Set<LayerMode>(['fast', 'cycle']);
 const ALLOWED_GPUS = new Set(['mi300x', 'mi325x', 'mi350x', 'mi355x']);
 const ALLOWED_PARALLELS = [
   'ep8',
   'tp8',
   'tp4',
   'tp2',
+  'tp1',
   'dp8ep8',
   'ep16',
   'ep32',
@@ -568,8 +568,8 @@ print(json.dumps({"models": models, "gpus": gpus, "host_resources": host_resourc
     console.warn('Python catalog introspection failed:', err);
   }
 
-  const gfx942Count = coFiles.filter((f) => f.includes('gfx942')).length;
-  const gfx950Count = coFiles.filter((f) => f.includes('gfx950')).length;
+  const gfx942Count = coFiles.filter((f) => f.toLowerCase().includes('gfx942')).length;
+  const gfx950Count = coFiles.filter((f) => f.toLowerCase().includes('gfx950')).length;
 
   cachedCatalog = {
     version,
@@ -785,6 +785,11 @@ async function createServer() {
     const osl = sanitizeInt(body.osl, 16, 32768, 1024);
     const mtpK = sanitizeInt(body.mtp_k, 0, 8, 0);
     const mtpAlpha = sanitizeFloat(body.mtp_alpha, 0.0, 1.0, 0.8);
+    const prefixHitRate = sanitizeFloat(body.prefix_hit_rate, 0.0, 0.95, 0.0);
+    const threads = sanitizeInt(body.threads, 0, 128, 0);
+    const workers = sanitizeInt(body.workers, 0, 64, 0);
+    const mtpK = sanitizeInt(body.mtp_k, 0, 8, 0);
+    const mtpAlpha = sanitizeFloat(body.mtp_alpha, 0.0, 1.0, 0.8);
     const prefixHitRate = sanitizeFloat(body.prefix_hit_rate, 0.0, 1.0, 0.0);
     const isAsync = req.query.async === '1' || body.async === true;
 
@@ -892,6 +897,11 @@ async function createServer() {
     const concurrencies = sanitizeConcurrencies(body.concurrencies);
     const isl = sanitizeInt(body.isl, 64, 131072, 8192);
     const osl = sanitizeInt(body.osl, 16, 32768, 1024);
+    const mtpK = sanitizeInt(body.mtp_k, 0, 8, 0);
+    const mtpAlpha = sanitizeFloat(body.mtp_alpha, 0.0, 1.0, 0.8);
+    const prefixHitRate = sanitizeFloat(body.prefix_hit_rate, 0.0, 0.95, 0.0);
+    const threads = sanitizeInt(body.threads, 0, 128, 0);
+    const workers = sanitizeInt(body.workers, 0, 64, 0);
     const modesA = sanitizeModes(body.modes_a, {
       framework_graph: 'fast',
       kernel_isa: 'fast',
@@ -945,6 +955,16 @@ async function createServer() {
           String(isl),
           '--osl',
           String(osl),
+          '--mtp-k',
+          String(mtpK),
+          '--mtp-alpha',
+          String(mtpAlpha),
+          '--prefix-hit-rate',
+          String(prefixHitRate),
+          '--threads',
+          String(threads),
+          '--workers',
+          String(workers),
           '--concurrencies',
           ...concurrencies.map(String),
           '--modes-a',

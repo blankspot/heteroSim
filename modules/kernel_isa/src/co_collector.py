@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-offline_co_collector.py — Zero-AMD-GPU Offline AMDGPU `.co` / HSACO Collector & Verifier
-for HeteroSim-GPU v1.7+.
+modules/kernel_isa/src/co_collector.py — Zero-AMD-GPU Offline AMDGPU `.co` / HSACO Collector & Verifier
+for HeteroSim-GPU.
 
 Collects real compiled AMDGPU code objects (`.co` / `.hsaco`) on a CPU-only (or NVIDIA) host
 without `/dev/kfd` or an AMD GPU, classifies them by operator role & tile metadata, audits
-100% opcode decoding via `aiter_isa_extractor.py --cfg`, and writes `kernel_manifest.json`
-for direct consumption by `deepseek_r1_e2e_sim.py --manifest`.
+100% opcode decoding via `isa_extractor.py --cfg`, and writes `kernel_manifest.json`
+for consumption by Layer 2 (`modules/kernel_isa`) and the orchestrator.
 
 Supported offline sources:
   1. --scan-dir <path>      : Scan local AITER / hipBLASLt / TensileLite / custom `.co` dirs
@@ -472,15 +472,15 @@ def select_best_by_role(kernels, arch):
 def main():
     ap = argparse.ArgumentParser(description="Offline AMDGPU .co Collector & Verifier for HeteroSim-GPU v1.7+")
     ap.add_argument("--repo", default=".", help="Path to HeteroSim-GPU repo root")
-    ap.add_argument("--arch", default="all", help="Target arch: gfx942, gfx950, mi300x, mi355x, or all")
+    ap.add_argument("--arch", default="all", help="Target arch: gfx942, gfx950, mi300x, mi325x, mi350x, mi355x, or all")
     ap.add_argument("--scan-dir", action="append", default=[], help="Local directory of .co/.hsaco files to scan")
     ap.add_argument("--from-docker", default="", help="ROCm/SGLang/vLLM Docker image to extract .co from (no GPU needed)")
     ap.add_argument("--compile-hip", nargs="*", default=[], help="HIP/MoRI C++ source files to offline cross-compile")
     ap.add_argument("--compile-triton", nargs="*", default=[], help="Triton specs (file.py:fn[:sig_json]) to AOT compile")
-    ap.add_argument("--out-dir", default="tools/collected_co", help="Directory to store newly extracted/compiled .co files")
+    ap.add_argument("--out-dir", default="runs/collected_co", help="Directory to store newly extracted/compiled .co files")
     ap.add_argument("--manifest", "--out", dest="manifest", default="", help="Output manifest JSON path")
-    ap.add_argument("--no-verify", action="store_true", help="Skip ISA decode audit via aiter_isa_extractor.py")
-    ap.add_argument("--export-framework-profile", default="", help="Export detected framework_profile.json from --from-docker image")
+    ap.add_argument("--no-verify", action="store_true", help="Skip ISA decode audit via isa_extractor.py")
+    ap.add_argument("--export-framework-profile", default="", help="(Deprecated: moved to modules.framework_graph.cli)")
     args = ap.parse_args()
 
     repo_root = os.path.abspath(args.repo)
@@ -500,12 +500,12 @@ def main():
         raw_items.extend(collect_from_dir(d, out_dir, target_arch, copy_files=False))
     if args.from_docker:
         raw_items.extend(collect_from_docker(args.from_docker, out_dir, target_arch if target_arch != "all" else "gfx942"))
-        if args.export_framework_profile:
-            print(
-                "[WARN] --export-framework-profile moved to Layer 3 to keep Layer 2 decoupled. "
-                "Run: python3 -m modules.framework_graph.cli --mode cycle --from-docker <image> --out <path>",
-                file=sys.stderr,
-            )
+    if args.export_framework_profile:
+        print(
+            "[WARN] --export-framework-profile moved to Layer 3 to keep Layer 2 decoupled. "
+            "Run: python3 -m modules.framework_graph.cli --mode cycle --from-docker <image> --out <path>",
+            file=sys.stderr,
+        )
     if args.compile_hip:
         raw_items.extend(compile_hip_offline(args.compile_hip, out_dir, target_arch if target_arch != "all" else "gfx942"))
     if args.compile_triton:

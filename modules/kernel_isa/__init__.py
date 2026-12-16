@@ -14,9 +14,9 @@ from .src.gpu_registry import (
 )
 from .src.cycle_oracle import KernelSimCache
 from .src.fast_oracle import CalibratedAnalyticCache
-from .src.operator_engine import create_operator_oracle, evaluate_operator_suite
+from .src.operator_engine import create_operator_oracle, default_operator_benchmark_spec, evaluate_operator_suite
 from .src.resource_planner import ResourcePlan, detect_host_resources, plan_simulation_resources
-from .analyzer import analyze_kernel_cost_report, compare_kernel_modes
+from .analyzer import analyze_kernel_cost_report, compare_kernel_modes, format_markdown_report
 from .src.l2_io import L2IoEngine, format_io_report_markdown, plan_collective
 
 __all__ = [
@@ -37,9 +37,11 @@ __all__ = [
     "detect_host_resources",
     "plan_simulation_resources",
     "create_operator_oracle",
+    "default_operator_benchmark_spec",
     "evaluate_operator_suite",
     "analyze_kernel_cost_report",
     "compare_kernel_modes",
+    "format_markdown_report",
     "L2IoEngine",
     "format_io_report_markdown",
     "plan_collective",

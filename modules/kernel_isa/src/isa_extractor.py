@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-aiter_isa_extractor.py — HeteroSim-GPU v1.7 Native-Hardware AMDGPU ISA, Multi-Branch CFG & rocprofv3 Trace Extractor.
+modules/kernel_isa/src/isa_extractor.py — HeteroSim-GPU Native-Hardware AMDGPU ISA, Multi-Branch CFG & rocprofv3 Trace Extractor.
 
-Directly extracts instruction-level `.htr` traces from genuine AMD CDNA3 (gfx942, MI300X) and
-CDNA4 (gfx950, MI355X) assembly (.s) OR precompiled ROCm/aiter HSACO `.co` ELF binaries:
+Directly extracts instruction-level `.htr` traces from genuine AMD CDNA3 (gfx942, MI300X/MI325X) and
+CDNA4 (gfx950, MI350X/MI355X) assembly (.s) OR precompiled ROCm/aiter HSACO `.co` ELF binaries:
   1. Native 640-reg physical register mapping (ZERO modulo aliasing!):
        VGPR v0..v255 -> 0..255 | AGPR a0..a255 -> 256..511 | SGPR s0..s127 -> 512..639
-  2. Full CDNA3/CDNA4 binary opcode decoding (100% coverage on all 43 real ROCm/aiter .co files):
+  2. Full CDNA3/CDNA4 binary opcode decoding (100% coverage on all 50 bundled ROCm/aiter .co files):
        - 0xD3 (64-bit VOP3P-MAI & 128-bit CDNA4 VOP3PX2 scaled MFMA)
        - 0xD8..0xDB (64-bit CDNA3/4 DS/LDS), 0xDC/0xDD (64-bit FLAT/GLOBAL)
        - 0xD0..0xD2 (64-bit VOP3/VOP3P), 0x7E/0x7F (32-bit VOP1), 0x7C (32-bit VOPC)
@@ -2374,7 +2374,7 @@ def main():
     ap.add_argument("--rocprofv3", default="", help="Path to rocprofv3 trace dir/file (CSV, JSON, rocpd .db, ATT code.json)")
     ap.add_argument("--kernel-filter", default="", help="Substring filter for rocprofv3 kernel_trace matching")
     ap.add_argument("--kernel", default="", help="Optional target kernel symbol substring for multi-kernel .co files")
-    ap.add_argument("--addr-trace", default="", help="External dynamic VA CSV to pass to --run or inline")
+    ap.add_argument("--addr-trace", default="", help="External dynamic VA CSV forwarded to --run (requires --run)")
     ap.add_argument("--out", required=True, help="Output .htr trace path")
     ap.add_argument("--gpus", type=int, default=1)
     ap.add_argument("--ctas", type=int, default=0, help="CTAs per GPU (0 = auto from rocprofv3 or default 64)")
@@ -2382,7 +2382,7 @@ def main():
     ap.add_argument("--sharing-mode", default="private", choices=["private", "mla-stage1", "moe-decode", "gemm-2d"],
                     help="Omniprobe-grounded inter-WG memory sharing topology when no dynamic VA trace is supplied")
     ap.add_argument("--grid-dim", default="", help="Optional Gx,Gy,Gz logical grid shape for --sharing-mode")
-    ap.add_argument("--run", default="")
+    ap.add_argument("--run", default="", help="Optional path to heterosim_cpu/heterosim_gpu binary to execute the generated .htr trace")
     ap.add_argument("--arch", default="mi300x-hf")
     ap.add_argument("--backend", default="cpu", choices=["cpu", "gpu"])
     ap.add_argument("--threads", type=int, default=4)

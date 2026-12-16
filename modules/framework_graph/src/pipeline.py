@@ -140,9 +140,18 @@ def build_framework_bundle(
             model_spec["kv_dtype_bytes"] = 2.0
     if precision is None and fw_profile.get("quantization"):
         q_str = str(fw_profile["quantization"]).lower().strip()
-        _q_map = {"int4": 0.55, "fp4": 0.5, "mxfp4": 0.5, "fp6": 0.75, "fp8": 1.0, "int8": 1.0, "bf16": 2.0, "fp16": 2.0}
+        _q_map = {
+            "int4": 0.5625, "fp4": 0.53125, "mxfp4": 0.53125, "fp6": 0.78125,
+            "fp8": 1.0, "int8": 1.0, "bf16": 2.0, "fp16": 2.0,
+        }
         if q_str in _q_map:
-            model_spec["weight_bytes_per_param"] = _q_map[q_str]
+            bpe = _q_map[q_str]
+            model_spec["weight_bytes_per_param"] = bpe
+            model_spec["attn_weight_bytes_per_param"] = bpe
+            model_spec["moe_weight_bytes_per_param"] = bpe
+            model_spec["weight_precision"] = q_str
+            model_spec["attn_precision"] = q_str
+            model_spec["moe_precision"] = q_str
 
     framework_name = str(fw_profile.get("framework", "sglang")).lower()
 
