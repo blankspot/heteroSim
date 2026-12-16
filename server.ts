@@ -6,23 +6,79 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
+  ArtifactEntry,
   AsyncJobStatus,
   CatalogResponse,
+  CustomGpuMicroarch,
+  CustomProfileOverrides,
+  FrameworkBundleOpPreview,
+  FrameworkBundlePreview,
+  IoFabricConfig,
   JobProgress,
+  LayerComputeProbeResult,
+  LayerIoDieMetric,
+  LayerIoProbeResult,
   LayerMode,
   ModuleModes,
   ProfileEntry,
+  SimulationRequest,
+  SloTargets,
+  WorkloadBucket,
 } from './src/types';
+import { DEFAULT_IO_FABRIC, getGpuPresetSpec } from './src/utils/hwPresets';
+import { resolveParallelGpuCount, validateHardwareAndIoFeasibility } from './src/utils/simValidation';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = process.env.HETEROSIM_REPO_ROOT
   ? path.resolve(process.env.HETEROSIM_REPO_ROOT)
   : process.cwd();
+const RUNS_UI_ROOT = path.join(REPO_ROOT, 'runs', 'ui');
 const PORT = Number.parseInt(process.env.PORT ?? process.env.HETEROSIM_PORT ?? '3000', 10) || 3000;
 const HOST = process.env.HETEROSIM_HOST ?? '0.0.0.0';
 const WEB_ORACLE_CACHE_JSON = path.join(os.tmpdir(), 'heterosim_web_oracle_cache.json');
 
 const ALLOWED_GPUS = new Set(['mi300x', 'mi325x', 'mi350x', 'mi355x']);
+const ALLOWED_PRECISIONS = new Set(['fp8', 'fp4', 'mxfp4', 'int4', 'bf16', 'fp16']);
+const ALLOWED_KV_DTYPES = new Set(['fp8', 'bf16', 'fp16']);
+const ALLOWED_WORKLOAD_DISTS = new Set(['fixed', 'inferencex', 'gamma']);
+const ALLOWED_L1_ARCHS = new Set([
+  'toy',
+  'mi300x',
+  'mi300x-hf',
+  'mi300x-8g',
+  'mi325x',
+  'mi325x-hf',
+  'mi325x-8g',
+  'mi350x',
+  'mi350x-hf',
+  'mi350x-8g',
+  'mi355x',
+  'mi355x-hf',
+  'mi355x-8g',
+]);
+const ALLOWED_L1_WORKLOADS = new Set(['attn', 'fmha', 'mla', 'gemm', 'moe', 'moe-decode', 'moe-prefill']);
+const ALLOWED_L2_BACKENDS = new Set([
+  'auto',
+  'atom',
+  'aiter',
+  'mori',
+  'rccl',
+  'tilelang',
+  'hipblaslt',
+  'flash_attn_rocm',
+  'triton_amd',
+  'pytorch',
+]);
+const ALLOWED_COLLECTIVES = new Set([
+  'allreduce',
+  'alltoall',
+  'allgather',
+  'reducescatter',
+  'sendrecv',
+  'broadcast',
+  'barrier',
+  'pd_kv_transfer',
+]);
 const ALLOWED_PARALLELS = [
   'ep8',
   'tp8',
@@ -81,6 +137,445 @@ function sanitizeId(value: unknown, fallback: string): string {
     return value.trim();
   }
   return fallback;
+}
+
+function sanitizeSafeText(value: unknown, maxLen = 1024): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/\0/g, '').trim().slice(0, maxLen);
+}
+
+function sanitizeQpsPoints(input: unknown, fallbackQps: number): number[] {
+  if (!Array.isArray(input)) return [fallbackQps];
+  const uniq = new Set<number>();
+  for (const v of input) {
+    const num = Number(v);
+    if (Number.isFinite(num) && num > 0 && num <= 1000) {
+      uniq.add(Math.round(num * 1000) / 1000);
+    }
+  }
+  const arr = Array.from(uniq).sort((a, b) => a - b).slice(0, 8);
+  return arr.length > 0 ? arr : [fallbackQps];
+}
+
+function resolveSafeArtifactPath(rawPath: string): string | null {
+  const cleaned = sanitizeSafeText(rawPath, 512);
+  if (!cleaned) return null;
+  if (cleaned === WEB_ORACLE_CACHE_JSON || path.resolve(cleaned) === path.resolve(WEB_ORACLE_CACHE_JSON)) {
+    return path.resolve(WEB_ORACLE_CACHE_JSON);
+  }
+  const resolved = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(REPO_ROOT, cleaned);
+  const rel = path.relative(REPO_ROOT, resolved);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    return null;
+  }
+  const topSegment = rel.split(path.sep)[0];
+  if (!['runs', 'tools', 'modules', 'orchestrator'].includes(topSegment)) {
+    return null;
+  }
+  return resolved;
+}
+
+async function createRunArtifactDir(prefix: string): Promise<{
+  runId: string;
+  absDir: string;
+  relDir: string;
+}> {
+  await fs.mkdir(RUNS_UI_ROOT, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const shortId = randomUUID().slice(0, 6);
+  const runId = `${prefix}-${stamp}-${shortId}`;
+  const absDir = path.join(RUNS_UI_ROOT, runId);
+  await fs.mkdir(absDir, { recursive: true });
+
+  // Prune old UI run directories beyond 24 most recent
+  try {
+    const entries = await fs.readdir(RUNS_UI_ROOT, { withFileTypes: true });
+    const dirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+    if (dirs.length > 24) {
+      const stats = await Promise.all(
+        dirs.map(async (name) => {
+          const full = path.join(RUNS_UI_ROOT, name);
+          const st = await fs.stat(full).catch(() => null);
+          return { full, mtime: st?.mtimeMs ?? 0 };
+        })
+      );
+      stats.sort((a, b) => b.mtime - a.mtime);
+      for (const old of stats.slice(24)) {
+        await fs.rm(old.full, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+
+  return {
+    runId,
+    absDir,
+    relDir: path.relative(REPO_ROOT, absDir).split(path.sep).join('/'),
+  };
+}
+
+async function collectArtifacts(
+  specs: Array<{
+    absPath: string;
+    layer: ArtifactEntry['layer'];
+    description: string;
+    displayName?: string;
+  }>
+): Promise<ArtifactEntry[]> {
+  const out: ArtifactEntry[] = [];
+  for (const spec of specs) {
+    try {
+      const st = await fs.stat(spec.absPath);
+      if (!st.isFile()) continue;
+      const isInsideRepo = !path.relative(REPO_ROOT, spec.absPath).startsWith('..');
+      const relPath = isInsideRepo
+        ? path.relative(REPO_ROOT, spec.absPath).split(path.sep).join('/')
+        : spec.absPath;
+      out.push({
+        name: spec.displayName ?? path.basename(spec.absPath),
+        rel_path: relPath,
+        abs_path: spec.absPath,
+        size_bytes: st.size,
+        layer: spec.layer,
+        description: spec.description,
+      });
+    } catch {
+      // skip missing optional artifacts
+    }
+  }
+  return out;
+}
+
+async function writeCustomProfileJson(
+  runDir: string,
+  overrides: Partial<CustomProfileOverrides> | undefined
+): Promise<string> {
+  const baseFw = overrides?.base_framework === 'vllm' ? 'vllm' : 'sglang';
+  const payload: Record<string, unknown> = {
+    profile_id: 'custom_user_environment',
+    framework: baseFw,
+    display_name: sanitizeSafeText(overrides?.display_name, 120) || `Custom ${baseFw.toUpperCase()} Environment`,
+    scheduler_policy: sanitizeSafeText(overrides?.scheduler_policy, 64) || 'prefill_prioritized_chunked',
+    chunked_prefill_size: sanitizeInt(overrides?.chunked_prefill_size, 256, 131072, 8192),
+    max_running_requests: sanitizeInt(overrides?.max_running_requests, 1, 16384, 1280),
+    hip_graph_mode: sanitizeSafeText(overrides?.hip_graph_mode, 64) || 'full_decode_only',
+    kv_block_size: sanitizeInt(overrides?.kv_block_size, 1, 256, baseFw === 'vllm' ? 16 : 1),
+    gpu_mem_utilization: sanitizeFloat(overrides?.gpu_mem_utilization, 0.2, 0.98, 0.85),
+    kv_high_watermark: sanitizeFloat(overrides?.kv_high_watermark, 0.5, 0.995, 0.96),
+    overlap_scheduler: overrides?.overlap_scheduler !== false,
+    activation_headroom_gb: sanitizeFloat(overrides?.activation_headroom_gb, 1.0, 64.0, 14.0),
+    eplb_enabled: Boolean(overrides?.eplb_enabled),
+    eplb_num_redundant_experts: sanitizeInt(overrides?.eplb_num_redundant_experts, 0, 64, 0),
+    spec_algorithm: sanitizeSafeText(overrides?.spec_algorithm, 32) || 'nextn',
+    mori_overlap_mode: sanitizeSafeText(overrides?.mori_overlap_mode, 32) || 'serial',
+    host_prep_base_us: sanitizeFloat(overrides?.host_prep_base_us, 0, 5000, 320),
+    host_hip_graph_us_per_kernel: sanitizeFloat(overrides?.host_hip_graph_us_per_kernel, 0, 50, 0.35),
+  };
+  const outPath = path.join(runDir, '00_custom_profile.json');
+  await fs.writeFile(outPath, JSON.stringify(payload, null, 2) + '\n', 'utf-8');
+  return outPath;
+}
+
+async function writeCustomHwSpecJson(
+  runDir: string,
+  gpuSpec: CustomGpuMicroarch,
+  ioFabric: IoFabricConfig
+): Promise<string> {
+  const payload = {
+    schema: 'heterosim_custom_hw_v1',
+    gpu: gpuSpec,
+    io: ioFabric,
+  };
+  const outPath = path.join(runDir, '00_custom_hw_spec.json');
+  await fs.writeFile(outPath, JSON.stringify(payload, null, 2) + '\n', 'utf-8');
+  return outPath;
+}
+
+async function writeCustomIoCalJson(
+  runDir: string,
+  nativeGpu: string,
+  gpuSpec: CustomGpuMicroarch,
+  ioFabric: IoFabricConfig
+): Promise<string> {
+  const suLoss = Math.max(0, Math.min(0.25, Number(ioFabric.scale_up_packet_loss_rate) || 0));
+  const soLoss = Math.max(0, Math.min(0.25, Number(ioFabric.scale_out_packet_loss_rate) || 0));
+  const suRetry = Math.max(0, Number(ioFabric.scale_up_retry_lat_us) || 1.2);
+  const suLinks = Math.max(1, Number(ioFabric.scale_up_links_per_gpu) || 7);
+  const suBwLink = Math.max(1, Number(ioFabric.scale_up_bw_per_link_gbs) || 64);
+  // Normalize aggregate scale-up egress to 7-peer full-mesh equivalent for topology.py's xGMI link graph
+  const normalizedXgmiBw = ((suLinks * suBwLink) / 7.0) * Math.max(0.25, 1.0 - suLoss * 3.0);
+  const xgmiLatUs =
+    (Math.max(40, Number(ioFabric.scale_up_link_lat_ns) || 450) +
+      Math.max(0, Number(ioFabric.scale_up_switch_lat_ns) || 0)) /
+      1000.0 +
+    suLoss * suRetry * 2.0;
+  const nicBw =
+    Math.max(1, Number(ioFabric.scale_out_bw_per_nic_gbs) || 50) *
+    Math.max(0.2, 1.0 - soLoss * 4.0);
+  const nicLatUs =
+    Math.max(0.1, Number(ioFabric.scale_out_hop_lat_us) || 1.4) + soLoss * 10.0;
+  const switchLatUs = Math.max(0.05, Number(ioFabric.scale_out_switch_lat_us) || 0.8);
+
+  const archEntry = {
+    sdf_lanes: Math.max(1, Math.round(gpuSpec.sdf_lanes || 4)),
+    sdf_wire_eff: 1.0,
+    iod_hop_lat_us: 0.022,
+    xgmi_raw_gbs: Number(Math.max(1, normalizedXgmiBw).toFixed(3)),
+    xgmi_wire_eff: Number(Math.max(0.1, Math.min(0.995, ioFabric.scale_up_wire_eff)).toFixed(4)),
+    xgmi_prop_us: Number(Math.max(0.01, xgmiLatUs).toFixed(4)),
+    xgmi_credit_bytes: Math.max(1024, Math.round((ioFabric.scale_up_credit_kb || 64) * 1024)),
+    nic_raw_gbs: Number(Math.max(1, nicBw).toFixed(3)),
+    nic_wire_eff: Number(Math.max(0.1, Math.min(0.995, ioFabric.scale_out_wire_eff)).toFixed(4)),
+    nic_hop_lat_us: Number(Math.max(0.05, nicLatUs).toFixed(4)),
+    switch_lat_us: Number(Math.max(0.05, switchLatUs).toFixed(4)),
+    nic_mtu_bytes: Math.max(256, Math.round(ioFabric.scale_out_mtu_bytes || 4096)),
+    nic_credit_bytes: Math.max(4096, Math.round((ioFabric.scale_out_credit_kb || 1024) * 1024)),
+    pcie_gbps: ioFabric.scale_up_tech === 'pcie_gen6' ? 128.0 : 64.0,
+    pcie_wire_eff: 0.92,
+    hbm_stream_eff: Number(Math.max(0.1, Math.min(0.99, gpuSpec.hbm_stream_eff)).toFixed(4)),
+    l2_bw_gbps: Number(Math.max(1000, gpuSpec.l2_bw_gbps || 34406).toFixed(1)),
+  };
+
+  const payload: Record<string, unknown> = {
+    schema_version: '1.0',
+    enabled: 1,
+    provenance: {
+      source: 'HeteroSim-GPU UI Custom IO Fabric',
+      scale_up_tech: ioFabric.scale_up_tech,
+      scale_up_transport: ioFabric.scale_up_transport_format,
+      scale_out_tech: ioFabric.scale_out_tech,
+    },
+    defaults: {
+      dcqcn: {
+        enabled: ioFabric.dcqcn_enabled ? 1 : 0,
+        ecn_max_prob: Number(Math.max(0, Math.min(1, ioFabric.ecn_max_prob ?? 0.5)).toFixed(3)),
+        pfc_enable: ioFabric.pfc_enabled ? 1 : 0,
+        shared_buffer_pool_bytes: Math.max(1024 * 1024, Math.round((ioFabric.scale_out_buffer_mb || 64) * 1024 * 1024)),
+      },
+      sharp: {
+        reduce_gbps: Number(
+          Math.max(50, ioFabric.in_network_reduction ? ioFabric.sharp_reduce_gbps || 800 : 800).toFixed(1)
+        ),
+        units_per_switch: 8,
+        buffer_bytes: 4194304,
+        latency_us: 0.7,
+        mtu_bytes: 65536,
+      },
+    },
+    arch: {
+      mi300x: archEntry,
+      mi325x: archEntry,
+      mi350x: archEntry,
+      mi355x: archEntry,
+      [nativeGpu]: archEntry,
+    },
+  };
+  const outPath = path.join(runDir, '00_custom_io_cal.json');
+  await fs.writeFile(outPath, JSON.stringify(payload, null, 2) + '\n', 'utf-8');
+  return outPath;
+}
+
+function mapCollectiveAlgoForIoCli(algo: string | undefined): string {
+  switch (algo) {
+    case 'ring':
+      return 'ring';
+    case 'tree':
+      return 'tree';
+    case 'halving_doubling':
+      return 'rhd';
+    case 'nvls_sharp':
+      return 'sharp';
+    case 'alltoall_direct':
+      return 'direct';
+    case 'hierarchical':
+      return 'hierarchical';
+    default:
+      return 'auto';
+  }
+}
+
+function parseIoProbeResult(
+  raw: Record<string, unknown>,
+  fallback: { collective: string; msg_bytes: number; gpus: number; nodes: number; gpus_per_node: number; fidelity: string }
+): LayerIoProbeResult {
+  const meta = (raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {}) as Record<string, unknown>;
+  const linksRaw = Array.isArray(raw.link_metrics)
+    ? raw.link_metrics
+    : Array.isArray(raw.bottleneck_links) && typeof raw.bottleneck_links[0] === 'object'
+      ? raw.bottleneck_links
+      : Array.isArray(raw.top_links)
+        ? raw.top_links
+        : [];
+  const bottleneck_links = linksRaw
+    .filter((item) => {
+      const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      return Number(rec.busy_us ?? rec.tx_bytes ?? rec.utilization_pct ?? 0) > 0;
+    })
+    .slice(0, 6)
+    .map((item) => {
+      const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      const utilRaw = Number(rec.utilization_pct ?? rec.util_pct ?? Number(rec.utilization ?? 0) * 100);
+      const bytesRaw = Number(rec.tx_bytes ?? rec.bytes ?? rec.total_bytes ?? 0);
+      return {
+        link_id: String(rec.link_id ?? rec.id ?? rec.name ?? 'link'),
+        link_type: String(rec.kind ?? rec.link_type ?? rec.type ?? 'fabric'),
+        utilization_pct: Number.isFinite(utilRaw) ? Number(utilRaw.toFixed(1)) : 0,
+        bytes_mb: Number.isFinite(bytesRaw) ? Number((bytesRaw / (1024 * 1024)).toFixed(2)) : Number(rec.bytes_mb ?? 0),
+        ecn_marks: typeof rec.ecn_marks === 'number' ? rec.ecn_marks : undefined,
+        credit_stalls: typeof rec.credit_stalls === 'number' ? rec.credit_stalls : undefined,
+      };
+    });
+
+  const makespan = Number(meta.io_makespan_us ?? raw.makespan_us ?? raw.total_us ?? raw.latency_us ?? 0);
+  const exposed = Number(raw.exposed_io_us ?? raw.exposed_us ?? makespan);
+  const overlapPct =
+    typeof raw.overlap_pct === 'number'
+      ? raw.overlap_pct
+      : makespan > 0
+        ? Math.max(0, Math.min(100, ((makespan - exposed) / makespan) * 100))
+        : 0;
+
+  const collective = String(meta.collective ?? raw.collective ?? fallback.collective);
+  const msgBytes = Number(raw.msg_bytes ?? fallback.msg_bytes);
+  const gpus = Number(raw.gpus ?? fallback.gpus);
+  let effBw = Number(raw.eff_bw_gbs ?? raw.algbw_gbps ?? raw.busbw_gbps ?? raw.effective_bw_gbps ?? 0);
+  if ((!Number.isFinite(effBw) || effBw <= 0) && makespan > 0 && msgBytes > 0) {
+    const algBwGbs = msgBytes / (makespan * 1000.0); // bytes / (us * 1e-6) / 1e9 = bytes / (us * 1000)
+    const busFactor =
+      collective === 'allreduce' && gpus > 1
+        ? (2 * (gpus - 1)) / gpus
+        : (collective === 'alltoall' || collective === 'allgather' || collective === 'reducescatter') && gpus > 1
+          ? (gpus - 1) / gpus
+          : 1.0;
+    effBw = algBwGbs * busFactor;
+  }
+
+  const p50Val = Number(raw.latency_p50_us ?? raw.p50_us);
+  const p99Val = Number(raw.latency_p99_us ?? raw.p99_us);
+  const totalWireBytes = Number(meta.total_wire_bytes ?? raw.total_bytes_moved);
+  const numFlows = Number(meta.num_flows ?? raw.num_flows);
+  const numPackets = Number(meta.num_packets ?? raw.num_packets);
+  const phasesUs = Array.isArray(raw.phases_us)
+    ? (raw.phases_us as unknown[]).map((v) => Number(Number(v ?? 0).toFixed(2)))
+    : undefined;
+  const phaseNames = Array.isArray(meta.phase_names)
+    ? (meta.phase_names as unknown[]).map(String)
+    : undefined;
+  const dieMetricsRaw = Array.isArray(raw.die_metrics) ? raw.die_metrics : [];
+  const die_metrics: LayerIoDieMetric[] = dieMetricsRaw.slice(0, 12).map((item) => {
+    const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    return {
+      die_id: String(rec.die_id ?? 'die'),
+      kind: String(rec.kind ?? 'xcd'),
+      gpu_index: Number(rec.gpu_index ?? 0),
+      tx_bytes: Number(rec.tx_bytes ?? 0),
+      rx_bytes: Number(rec.rx_bytes ?? 0),
+      hbm_bytes: Number(rec.hbm_bytes ?? 0),
+      l2_bytes: Number(rec.l2_bytes ?? 0),
+      fabric_bytes: Number(rec.fabric_bytes ?? 0),
+    };
+  });
+
+  return {
+    collective,
+    msg_bytes: msgBytes,
+    gpus,
+    nodes: Number(raw.nodes ?? fallback.nodes),
+    gpus_per_node: Number(raw.gpus_per_node ?? fallback.gpus_per_node),
+    algo: String(meta.algo ?? raw.algo ?? raw.selected_algo ?? 'auto'),
+    fidelity: String(raw.fidelity ?? fallback.fidelity),
+    makespan_us: Number.isFinite(makespan) ? Number(makespan.toFixed(2)) : 0,
+    exposed_io_us: Number.isFinite(exposed) ? Number(exposed.toFixed(2)) : 0,
+    overlap_pct: Number.isFinite(overlapPct) ? Number(overlapPct.toFixed(1)) : 0,
+    eff_bw_gbs: Number.isFinite(effBw) ? Number(effBw.toFixed(2)) : 0,
+    p50_us: Number.isFinite(p50Val) ? Number(p50Val.toFixed(2)) : undefined,
+    p99_us: Number.isFinite(p99Val) ? Number(p99Val.toFixed(2)) : undefined,
+    total_bytes_moved: Number.isFinite(totalWireBytes) ? totalWireBytes : undefined,
+    num_flows: Number.isFinite(numFlows) ? numFlows : undefined,
+    num_packets: Number.isFinite(numPackets) ? numPackets : undefined,
+    phases_us: phasesUs,
+    phase_names: phaseNames,
+    die_metrics,
+    bottleneck_links,
+  };
+}
+
+function summarizeOpRecord(raw: unknown): FrameworkBundleOpPreview {
+  const rec = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const coRole = typeof rec.co_role === 'string' ? rec.co_role : '';
+  const coKernel =
+    typeof rec.co_kernel === 'string'
+      ? rec.co_kernel
+      : typeof rec.co_name === 'string'
+        ? rec.co_name
+        : typeof rec.bound_co === 'string'
+          ? rec.bound_co
+          : typeof rec.kernel === 'string'
+            ? rec.kernel
+            : '';
+  const boundCo = Boolean(rec.bound_co || coKernel || coRole);
+  const paramsObj = rec.params && typeof rec.params === 'object' ? rec.params : rec.dims;
+  const dims = paramsObj && typeof paramsObj === 'object' ? JSON.stringify(paramsObj) : undefined;
+  const deps = Array.isArray(rec.deps) ? (rec.deps as unknown[]).map(String) : undefined;
+  return {
+    op_id: typeof rec.op_id === 'string' ? rec.op_id : undefined,
+    name: String(rec.name ?? rec.op_name ?? 'op'),
+    op_type: String(rec.op_type ?? rec.type ?? 'unknown'),
+    co_role: coRole || undefined,
+    co_kernel: coKernel || undefined,
+    bound_co: boundCo,
+    parallel_scope: typeof rec.parallel_scope === 'string' ? rec.parallel_scope : undefined,
+    stream: typeof rec.stream === 'string' ? rec.stream : undefined,
+    graph_capture: typeof rec.graph_capture === 'string' ? rec.graph_capture : undefined,
+    deps,
+    overlap: Boolean(rec.overlap || rec.can_overlap || rec.overlap_group),
+    shape_hint: dims,
+  };
+}
+
+async function extractFrameworkBundlePreview(bundlePath: string): Promise<FrameworkBundlePreview | null> {
+  try {
+    const raw = JSON.parse(await fs.readFile(bundlePath, 'utf-8')) as Record<string, unknown>;
+    const execGraph = (raw.execution_graph && typeof raw.execution_graph === 'object'
+      ? raw.execution_graph
+      : {}) as Record<string, unknown>;
+    const denseAll = Array.isArray(execGraph.dense_layer_ops) ? execGraph.dense_layer_ops : [];
+    const moeAll = Array.isArray(execGraph.moe_layer_ops) ? execGraph.moe_layer_ops : [];
+    const tailAll = Array.isArray(execGraph.tail_ops) ? execGraph.tail_ops : [];
+    const mtpAll = Array.isArray(execGraph.mtp_draft_ops) ? execGraph.mtp_draft_ops : [];
+    return {
+      mode: String(raw.mode ?? 'fast'),
+      framework: String(raw.framework ?? 'unknown'),
+      parallel: String(raw.parallel ?? ''),
+      gpu: String(raw.gpu ?? ''),
+      gfx_arch: String(raw.gfx_arch ?? ''),
+      model_spec: (raw.model_spec as Record<string, unknown>) ?? {},
+      framework_profile: (raw.framework_profile as Record<string, unknown>) ?? {},
+      hbm_budget: (raw.hbm_budget as FrameworkBundlePreview['hbm_budget']) ?? {
+        hbm_usable_gb: 0,
+        weights_per_gpu_gb: 0,
+        kv_pool_per_gpu_gb: 0,
+        max_tokens_per_gpu: 0,
+        total_cluster_kv_tokens: 0,
+      },
+      topology:
+        ((execGraph.topology as Record<string, unknown>) ??
+          ((raw.provenance as Record<string, unknown>)?.topology as Record<string, unknown>) ??
+          {}),
+      provenance: (raw.provenance as Record<string, unknown>) ?? {},
+      dense_layer_ops: denseAll.slice(0, 60).map(summarizeOpRecord),
+      moe_layer_ops: moeAll.slice(0, 60).map(summarizeOpRecord),
+      tail_ops: tailAll.slice(0, 30).map(summarizeOpRecord),
+      mtp_draft_ops: mtpAll.slice(0, 30).map(summarizeOpRecord),
+      total_dense_ops: denseAll.length,
+      total_moe_ops: moeAll.length,
+      total_tail_ops: tailAll.length,
+      total_mtp_ops: mtpAll.length,
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function runPython(
@@ -228,6 +723,7 @@ function runPythonStreamed(
     timeoutMs: number;
     signal?: AbortSignal;
     onProgress?: (patch: Partial<JobProgress>) => void;
+    extraEnv?: Record<string, string>;
   }
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
@@ -246,6 +742,7 @@ function runPythonStreamed(
         ...process.env,
         PYTHONUNBUFFERED: '1',
         HETEROSIM_PROGRESS: '1',
+        ...(opts.extraEnv ?? {}),
       },
     });
 
@@ -353,7 +850,7 @@ function runPythonStreamed(
   });
 }
 
-type JobKind = 'simulate' | 'compare' | 'alignment';
+type JobKind = 'simulate' | 'compare' | 'alignment' | 'l1' | 'l2' | 'l3' | 'l4';
 
 interface InternalJob {
   id: string;
@@ -768,53 +1265,270 @@ async function createServer() {
     }
   });
 
+  // Safe read-only artifact inspection endpoints (strictly jailed inside REPO_ROOT)
+  app.get('/api/artifacts/read', async (req, res) => {
+    const rawPath = String(req.query.path ?? '');
+    const resolved = resolveSafeArtifactPath(rawPath);
+    if (!resolved) {
+      res.status(403).json({ error: 'Artifact path is outside allowed workspace directories.' });
+      return;
+    }
+    try {
+      const st = await fs.stat(resolved);
+      if (!st.isFile()) {
+        res.status(404).json({ error: 'Artifact file not found.' });
+        return;
+      }
+      if (req.query.download === '1') {
+        res.download(resolved, path.basename(resolved));
+        return;
+      }
+      const offset = sanitizeInt(req.query.offset, 0, Math.max(0, st.size), 0);
+      const limit = sanitizeInt(req.query.limit, 1024, 512 * 1024, 96 * 1024);
+      const fh = await fs.open(resolved, 'r');
+      try {
+        const readLen = Math.min(limit, Math.max(0, st.size - offset));
+        const buf = Buffer.alloc(readLen);
+        await fh.read(buf, 0, readLen, offset);
+        res.json({
+          path: rawPath,
+          size_bytes: st.size,
+          offset,
+          truncated: offset + readLen < st.size,
+          content: buf.toString('utf-8'),
+        });
+      } finally {
+        await fh.close();
+      }
+    } catch (err) {
+      res.status(404).json({
+        error: 'Unable to read artifact file.',
+        details: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get('/api/artifacts/list', async (req, res) => {
+    const rawDir = String(req.query.dir ?? 'runs/ui');
+    const resolved = resolveSafeArtifactPath(rawDir);
+    if (!resolved) {
+      res.status(403).json({ error: 'Directory is outside allowed workspace directories.' });
+      return;
+    }
+    try {
+      const entries = await fs.readdir(resolved, { withFileTypes: true });
+      const items = await Promise.all(
+        entries.slice(0, 100).map(async (ent) => {
+          const full = path.join(resolved, ent.name);
+          const st = await fs.stat(full).catch(() => null);
+          return {
+            name: ent.name,
+            rel_path: path.relative(REPO_ROOT, full).split(path.sep).join('/'),
+            is_dir: ent.isDirectory(),
+            size_bytes: st?.size ?? 0,
+            mtime: st?.mtime.toISOString() ?? '',
+          };
+        })
+      );
+      items.sort((a, b) => (a.is_dir === b.is_dir ? b.mtime.localeCompare(a.mtime) : a.is_dir ? -1 : 1));
+      res.json({ dir: rawDir, items });
+    } catch (err) {
+      res.status(404).json({
+        error: 'Directory not found.',
+        details: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
   app.post('/api/simulate', async (req, res) => {
     const body = req.body ?? {};
+    const inputSource = body.input_source === 'custom' ? 'custom' : 'public';
     const profile = sanitizeId(body.profile, 'inferencex_dsr1_mi300x_sglang_v0519');
     const model = sanitizeId(body.model, 'deepseek-r1-671b');
-    const gpu = ALLOWED_GPUS.has(String(body.gpu)) ? String(body.gpu) : 'mi300x';
+    const gpuArchMode: 'preset' | 'custom' = body.gpu_arch_mode === 'custom' ? 'custom' : 'preset';
+    const gpuPresetId = sanitizeId(body.gpu_preset_id || body.gpu, 'mi300x');
+    const gpuPreset = getGpuPresetSpec(gpuPresetId);
+    const nativeGpu = ALLOWED_GPUS.has(String(gpuPreset.native_simulator_gpu))
+      ? gpuPreset.native_simulator_gpu
+      : ALLOWED_GPUS.has(String(body.gpu))
+        ? String(body.gpu)
+        : 'mi300x';
+    const activeGpuSpec: CustomGpuMicroarch =
+      gpuArchMode === 'custom' && body.custom_gpu && typeof body.custom_gpu === 'object'
+        ? { ...gpuPreset.spec, ...(body.custom_gpu as Partial<CustomGpuMicroarch>) }
+        : gpuPreset.spec;
+    const activeIoFabric: IoFabricConfig =
+      body.io_fabric && typeof body.io_fabric === 'object'
+        ? { ...DEFAULT_IO_FABRIC, ...(body.io_fabric as Partial<IoFabricConfig>) }
+        : DEFAULT_IO_FABRIC;
+
     const parallel = ALLOWED_PARALLELS.includes(String(body.parallel)) ? String(body.parallel) : 'ep8';
+    const precision = ALLOWED_PRECISIONS.has(String(body.precision)) ? String(body.precision) : '';
+    const kvDtype = ALLOWED_KV_DTYPES.has(String(body.kv_dtype)) ? String(body.kv_dtype) : '';
     const modes = sanitizeModes(body.modes, {
       framework_graph: 'fast',
       kernel_isa: 'fast',
       microarch: 'fast',
       serving: 'fast',
     });
+    const workloadMode = body.workload_mode === 'open-loop' ? 'open-loop' : 'closed-loop';
     const concurrencies = sanitizeConcurrencies(body.concurrencies);
+    const qps = sanitizeFloat(body.qps, 0.05, 1000, 2.0);
+    const qpsPoints = sanitizeQpsPoints(body.qps_points, qps);
     const isl = sanitizeInt(body.isl, 64, 131072, 8192);
     const osl = sanitizeInt(body.osl, 16, 32768, 1024);
+
+    // Multi-dimensional (ISL, OSL) workload buckets
+    const rawBuckets = Array.isArray(body.workload_buckets) ? body.workload_buckets : [];
+    const workloadBuckets: WorkloadBucket[] =
+      rawBuckets.length > 0
+        ? rawBuckets.slice(0, 6).map((b: unknown, i: number) => {
+            const rec = (b && typeof b === 'object' ? b : {}) as Record<string, unknown>;
+            const bIsl = sanitizeInt(rec.isl, 64, 131072, isl);
+            const bOsl = sanitizeInt(rec.osl, 16, 32768, osl);
+            return {
+              id: sanitizeId(rec.id, `bucket_${i + 1}`),
+              label: sanitizeSafeText(rec.label, 64) || `${bIsl} / ${bOsl}`,
+              isl: bIsl,
+              osl: bOsl,
+            };
+          })
+        : [{ id: 'primary', label: `${isl} / ${osl}`, isl, osl }];
+
+    const sloTargets: SloTargets | undefined =
+      body.slo_targets && typeof body.slo_targets === 'object'
+        ? {
+            enabled: Boolean(body.slo_targets.enabled),
+            ttft_p99_ms: sanitizeFloat(body.slo_targets.ttft_p99_ms, 10, 600000, 2000),
+            itl_mean_ms: sanitizeFloat(body.slo_targets.itl_mean_ms, 1, 10000, 50),
+            min_interactivity: sanitizeFloat(body.slo_targets.min_interactivity, 0, 5000, 20),
+          }
+        : undefined;
+
+    const numRequests = sanitizeInt(body.num_requests, 0, 10000, 0);
+    const warmupReqs =
+      body.warmup_reqs === null || body.warmup_reqs === undefined
+        ? null
+        : sanitizeInt(body.warmup_reqs, 0, 5000, 0);
+    const workloadDist = ALLOWED_WORKLOAD_DISTS.has(String(body.workload_dist))
+      ? String(body.workload_dist)
+      : 'fixed';
     const mtpK = sanitizeInt(body.mtp_k, 0, 8, 0);
     const mtpAlpha = sanitizeFloat(body.mtp_alpha, 0.0, 1.0, 0.8);
     const prefixHitRate = sanitizeFloat(body.prefix_hit_rate, 0.0, 0.95, 0.0);
+    const seed = sanitizeInt(body.seed, 0, 2147483647, 42);
+    const launchCmd = sanitizeSafeText(body.launch_cmd, 1500);
+    const fromDocker = sanitizeSafeText(body.from_docker, 256);
+    const fromRootfs = sanitizeSafeText(body.from_rootfs, 256);
+    const rocprofv3Csv = sanitizeSafeText(body.rocprofv3_csv, 256);
+    const manifestPath = sanitizeSafeText(body.manifest_path, 256);
+    const cacheJsonOverride = sanitizeSafeText(body.cache_json, 256);
+    const backend = body.backend === 'gpu' ? 'gpu' : 'cpu';
+    const calFile = sanitizeSafeText(body.cal_file, 256);
+    const noCal = Boolean(body.no_cal);
     const threads = sanitizeInt(body.threads, 0, 128, 0);
     const workers = sanitizeInt(body.workers, 0, 64, 0);
-    const mtpK = sanitizeInt(body.mtp_k, 0, 8, 0);
-    const mtpAlpha = sanitizeFloat(body.mtp_alpha, 0.0, 1.0, 0.8);
-    const prefixHitRate = sanitizeFloat(body.prefix_hit_rate, 0.0, 1.0, 0.0);
+    const customProfileOverrides =
+      body.custom_profile && typeof body.custom_profile === 'object'
+        ? (body.custom_profile as Partial<CustomProfileOverrides>)
+        : undefined;
     const isAsync = req.query.async === '1' || body.async === true;
+
+    // Server-side physical realizability & simulator capability guard (never force-run impossible configs)
+    const feasibilityIssues = validateHardwareAndIoFeasibility({
+      input_source: inputSource,
+      profile,
+      model,
+      gpu: nativeGpu,
+      gpu_arch_mode: gpuArchMode,
+      gpu_preset_id: gpuPresetId,
+      custom_gpu: activeGpuSpec,
+      io_fabric: activeIoFabric,
+      parallel,
+      precision: (precision || 'auto') as SimulationRequest['precision'],
+      kv_dtype: (kvDtype || 'auto') as SimulationRequest['kv_dtype'],
+      modes,
+      launch_cmd: launchCmd,
+      from_docker: fromDocker,
+      from_rootfs: fromRootfs,
+      rocprofv3_csv: rocprofv3Csv,
+      enable_pytorch_dryrun: false,
+      manifest_path: manifestPath,
+      cache_json: cacheJsonOverride,
+      backend,
+      cal_file: calFile,
+      no_cal: noCal,
+      threads,
+      workers,
+      workload_mode: workloadMode,
+      concurrencies,
+      qps,
+      qps_points: qpsPoints,
+      isl,
+      osl,
+      num_requests: numRequests,
+      warmup_reqs: warmupReqs,
+      workload_dist: workloadDist as SimulationRequest['workload_dist'],
+      mtp_k: mtpK,
+      mtp_alpha: mtpAlpha,
+      prefix_hit_rate: prefixHitRate,
+      seed,
+    });
+    const blockingFeasibility = feasibilityIssues.filter((i) => i.severity === 'error');
+    if (blockingFeasibility.length > 0) {
+      res.status(400).json({
+        error: `Configuration cannot be simulated (${blockingFeasibility.length} blocking issue${blockingFeasibility.length > 1 ? 's' : ''}): ${blockingFeasibility[0].title}`,
+        details: blockingFeasibility.map((i) => `[${i.category ?? 'error'}] ${i.title}: ${i.detail}`).join('\n'),
+      });
+      return;
+    }
 
     const executeSimulate = async (ctx: {
       signal: AbortSignal;
       onProgress?: (patch: Partial<JobProgress>) => void;
     }) => {
-      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-run-'));
-      try {
-        const usesCycleKernel = modes.kernel_isa === 'cycle';
-        if (usesCycleKernel) {
-          ctx.onProgress?.({ stage: 'Preparing heterosim_cpu' });
-          await ensureHeterosimCpu();
-        }
-        ctx.onProgress?.({ stage: 'Starting 4-layer orchestrator' });
+      const { runId, absDir, relDir } = await createRunArtifactDir('e2e');
+      const usesCycleKernel = modes.kernel_isa === 'cycle';
+      if (usesCycleKernel) {
+        ctx.onProgress?.({ stage: 'Preparing heterosim_cpu' });
+        await ensureHeterosimCpu();
+      }
+
+      let effectiveProfileArg = profile;
+      let customProfilePath = '';
+      if (inputSource === 'custom') {
+        customProfilePath = await writeCustomProfileJson(absDir, customProfileOverrides);
+        effectiveProfileArg = customProfilePath;
+      }
+
+      // Always write resolved microarch & IO fabric specs for full transparency & custom overrides
+      const customHwPath = await writeCustomHwSpecJson(absDir, activeGpuSpec, activeIoFabric);
+      const customIoCalPath = await writeCustomIoCalJson(absDir, nativeGpu, activeGpuSpec, activeIoFabric);
+      const isCustomHwOrIo =
+        gpuArchMode === 'custom' ||
+        !gpuPreset.supports_cycle_co ||
+        Boolean(body.io_fabric);
+      const childEnv: Record<string, string> = {};
+      if (isCustomHwOrIo) {
+        childEnv.HSIM_CUSTOM_HW_JSON = customHwPath;
+        childEnv.HSIM_IO_CAL_FILE = customIoCalPath;
+      }
+
+      const effectiveCacheJson = cacheJsonOverride
+        ? resolveSafeArtifactPath(cacheJsonOverride) ?? WEB_ORACLE_CACHE_JSON
+        : WEB_ORACLE_CACHE_JSON;
+
+      const buildArgs = (pointQps: number, bIsl: number, bOsl: number, outDir: string) => {
         const args = [
           '-m',
           'orchestrator',
           'run',
           '--profile',
-          profile,
+          effectiveProfileArg,
           '--model',
           model,
           '--gpu',
-          gpu,
+          nativeGpu,
           '--parallel',
           parallel,
           '--framework-mode',
@@ -825,47 +1539,443 @@ async function createServer() {
           modes.microarch,
           '--serving-mode',
           modes.serving,
+          '--workload-mode',
+          workloadMode,
           '--isl',
-          String(isl),
+          String(bIsl),
           '--osl',
-          String(osl),
+          String(bOsl),
+          '--workload-dist',
+          workloadDist,
           '--mtp-k',
           String(mtpK),
           '--mtp-alpha',
           String(mtpAlpha),
           '--prefix-hit-rate',
           String(prefixHitRate),
-          '--concurrencies',
-          ...concurrencies.map(String),
+          '--seed',
+          String(seed),
+          '--backend',
+          backend,
           '--out-dir',
-          tmpDir,
+          outDir,
         ];
-        const threadsOpt = sanitizeInt(body.threads, 0, 16, 0);
-        const workersOpt = sanitizeInt(body.workers, 0, 32, 0);
-        if (threadsOpt > 0) {
-          args.push('--threads', String(threadsOpt));
+        if (workloadMode === 'open-loop') {
+          args.push('--qps', String(pointQps));
+        } else {
+          args.push('--concurrencies', ...concurrencies.map(String));
         }
-        if (workersOpt > 0) {
-          args.push('--workers', String(workersOpt));
+        if (precision) args.push('--precision', precision);
+        if (kvDtype) args.push('--kv-dtype', kvDtype);
+        if (numRequests > 0) args.push('--num-requests', String(numRequests));
+        if (warmupReqs !== null && warmupReqs > 0) args.push('--warmup-reqs', String(warmupReqs));
+        if (launchCmd) args.push('--launch-cmd', launchCmd);
+        if (fromDocker) args.push('--from-docker', fromDocker);
+        if (fromRootfs) args.push('--from-rootfs', fromRootfs);
+        if (rocprofv3Csv) {
+          const safeCsv = resolveSafeArtifactPath(rocprofv3Csv);
+          if (safeCsv) args.push('--rocprofv3-csv', safeCsv);
         }
-        if (usesCycleKernel) {
-          args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
+        if (manifestPath) {
+          const safeMan = resolveSafeArtifactPath(manifestPath);
+          if (safeMan) args.push('--manifest', safeMan);
+        }
+        if (calFile) {
+          const safeCal = resolveSafeArtifactPath(calFile);
+          if (safeCal) args.push('--cal-file', safeCal);
+        }
+        if (noCal) {
+          args.push('--no-cal');
+        }
+        if (threads > 0) args.push('--threads', String(threads));
+        if (workers > 0) args.push('--workers', String(workers));
+        if (usesCycleKernel || cacheJsonOverride) {
+          args.push('--cache-json', effectiveCacheJson);
+        }
+        return args;
+      };
+
+      const decoratePoint = (row: Record<string, unknown>, bucket: WorkloadBucket) => {
+        const enriched: Record<string, unknown> = {
+          ...row,
+          workload_bucket: bucket.label,
+          workload_bucket_id: bucket.id,
+          isl: bucket.isl,
+          osl: bucket.osl,
+        };
+        if (sloTargets?.enabled) {
+          const violations: string[] = [];
+          const ttft99 = Number(row.ttft_p99_ms ?? 0);
+          const itlMean = Number(row.itl_mean_ms ?? 0);
+          const inter = Number(row.interactivity ?? 0);
+          if (ttft99 > sloTargets.ttft_p99_ms) {
+            violations.push(`TTFT P99 ${ttft99.toFixed(0)}ms > ${sloTargets.ttft_p99_ms}ms`);
+          }
+          if (itlMean > sloTargets.itl_mean_ms) {
+            violations.push(`ITL ${itlMean.toFixed(1)}ms > ${sloTargets.itl_mean_ms}ms`);
+          }
+          if (sloTargets.min_interactivity > 0 && inter < sloTargets.min_interactivity) {
+            violations.push(`Interactivity ${inter.toFixed(1)} < ${sloTargets.min_interactivity} tok/s/u`);
+          }
+          enriched.slo_pass = violations.length === 0;
+          enriched.slo_violations = violations;
+        }
+        return enriched;
+      };
+
+      const primaryBucket = workloadBuckets[0];
+      ctx.onProgress?.({
+        stage:
+          workloadBuckets.length > 1
+            ? `Running 4-layer sweep: Bucket 1/${workloadBuckets.length} (${primaryBucket.label})`
+            : 'Starting 4-layer orchestrator',
+      });
+      const firstArgs = buildArgs(
+        workloadMode === 'open-loop' ? qpsPoints[0] : qps,
+        primaryBucket.isl,
+        primaryBucket.osl,
+        absDir
+      );
+      await runPythonStreamed(firstArgs, {
+        timeoutMs: usesCycleKernel ? 1_200_000 : 300_000,
+        signal: ctx.signal,
+        onProgress: ctx.onProgress,
+        extraEnv: childEnv,
+      });
+
+      const report = JSON.parse(
+        await fs.readFile(path.join(absDir, 'e2e_report.json'), 'utf-8')
+      ) as Record<string, unknown>;
+      const mdRaw = await fs.readFile(path.join(absDir, 'e2e_report.md'), 'utf-8').catch(() => '');
+
+      const sv = report.serving_report as Record<string, unknown> | undefined;
+      const mergedResults: Record<string, unknown>[] = Array.isArray(sv?.results)
+        ? (sv!.results as Record<string, unknown>[]).map((r) => decoratePoint(r, primaryBucket))
+        : [];
+
+      // Additional QPS points for primary bucket (open-loop)
+      if (workloadMode === 'open-loop' && qpsPoints.length > 1) {
+        for (let idx = 1; idx < qpsPoints.length; idx += 1) {
+          const ptQps = qpsPoints[idx];
+          ctx.onProgress?.({ stage: `L4 Open-Loop QPS Sweep (${idx + 1}/${qpsPoints.length}: ${ptQps} req/s)` });
+          const ptDir = path.join(absDir, `b0_qps_${String(ptQps).replace(/[^0-9.]/g, '_')}`);
+          await fs.mkdir(ptDir, { recursive: true });
+          await runPythonStreamed(buildArgs(ptQps, primaryBucket.isl, primaryBucket.osl, ptDir), {
+            timeoutMs: usesCycleKernel ? 1_200_000 : 300_000,
+            signal: ctx.signal,
+            onProgress: ctx.onProgress,
+            extraEnv: childEnv,
+          });
+          const ptRep = JSON.parse(
+            await fs.readFile(path.join(ptDir, 'e2e_report.json'), 'utf-8')
+          ) as Record<string, unknown>;
+          const ptSv = ptRep.serving_report as Record<string, unknown>;
+          if (Array.isArray(ptSv?.results)) {
+            mergedResults.push(
+              ...(ptSv.results as Record<string, unknown>[]).map((r) => decoratePoint(r, primaryBucket))
+            );
+          }
+        }
+      }
+
+      // Additional (ISL, OSL) workload buckets for multi-dimensional sweeps
+      for (let bIdx = 1; bIdx < workloadBuckets.length; bIdx += 1) {
+        const bucket = workloadBuckets[bIdx];
+        const bucketQpsList = workloadMode === 'open-loop' ? qpsPoints : [qps];
+        for (let qIdx = 0; qIdx < bucketQpsList.length; qIdx += 1) {
+          ctx.onProgress?.({
+            stage: `Multi-Dim Sweep: Bucket ${bIdx + 1}/${workloadBuckets.length} (${bucket.label})`,
+          });
+          const subDir = path.join(absDir, `bucket_${bIdx}_${bucket.id}_q${qIdx}`);
+          await fs.mkdir(subDir, { recursive: true });
+          await runPythonStreamed(buildArgs(bucketQpsList[qIdx], bucket.isl, bucket.osl, subDir), {
+            timeoutMs: usesCycleKernel ? 1_200_000 : 300_000,
+            signal: ctx.signal,
+            onProgress: ctx.onProgress,
+            extraEnv: childEnv,
+          });
+          const bRep = JSON.parse(
+            await fs.readFile(path.join(subDir, 'e2e_report.json'), 'utf-8')
+          ) as Record<string, unknown>;
+          const bSv = bRep.serving_report as Record<string, unknown>;
+          if (Array.isArray(bSv?.results)) {
+            mergedResults.push(
+              ...(bSv.results as Record<string, unknown>[]).map((r) => decoratePoint(r, bucket))
+            );
+          }
+        }
+      }
+
+      if (sv) {
+        sv.results = mergedResults;
+        // Suppress public reference comparison when using Custom Env, Custom GPU, non-CDNA template, or multi-bucket sweep
+        if (
+          inputSource === 'custom' ||
+          gpuArchMode === 'custom' ||
+          !gpuPreset.supports_cycle_co ||
+          workloadBuckets.length > 1
+        ) {
+          sv.reference_comparison = null;
+        }
+        await fs.writeFile(
+          path.join(absDir, 'e2e_report.json'),
+          JSON.stringify(report, null, 2) + '\n',
+          'utf-8'
+        );
+      }
+
+      // Run L2-IO Collective Fabric Probe with the active custom IO calibration
+      let layerIoProbe: LayerIoProbeResult | null = null;
+      let ioProbePath = '';
+      try {
+        ctx.onProgress?.({ stage: 'Running L2-IO Fabric Collective Probe' });
+        const topoInfo = resolveParallelGpuCount(parallel);
+        const probeGpus = Math.max(2, topoInfo.gpus);
+        const probeGpn = Math.max(1, Math.min(8, activeIoFabric.gpus_per_node || 8));
+        const probeNodes = Math.max(1, Math.ceil(probeGpus / probeGpn));
+        const ioAlgo = mapCollectiveAlgoForIoCli(activeIoFabric.collective_algo);
+        const primaryColl = topoInfo.hasEp ? 'alltoall' : 'allreduce';
+        const ioProbeArgs = [
+          '-m',
+          'modules.kernel_isa.io_cli',
+          '--arch',
+          nativeGpu,
+          '--gpus',
+          String(probeGpus),
+          '--nodes',
+          String(probeNodes),
+          '--gpus-per-node',
+          String(probeGpn),
+          '--nics-per-gpu',
+          String(Math.max(1, Math.round(activeIoFabric.scale_out_nics_per_gpu || 1))),
+          '--collective',
+          primaryColl,
+          '--bytes',
+          '16M',
+          '--algo',
+          ioAlgo,
+          '--fidelity',
+          activeIoFabric.io_fidelity === 'packet' ? 'packet' : 'flow',
+          '--compute-us',
+          '120',
+          '--io-cal-file',
+          customIoCalPath,
+          '--json',
+        ];
+        if (!activeIoFabric.comm_compute_overlap) ioProbeArgs.push('--no-overlap');
+        if (activeIoFabric.dcqcn_enabled) ioProbeArgs.push('--dcqcn');
+        else ioProbeArgs.push('--no-dcqcn');
+
+        const { stdout: ioOut } = await runPythonStreamed(ioProbeArgs, {
+          timeoutMs: 30_000,
+          signal: ctx.signal,
+          extraEnv: childEnv,
+        });
+        const ioParsed = JSON.parse(ioOut.trim()) as Record<string, unknown>;
+        layerIoProbe = parseIoProbeResult(ioParsed, {
+          collective: primaryColl,
+          msg_bytes: 16 * 1024 * 1024,
+          gpus: probeGpus,
+          nodes: probeNodes,
+          gpus_per_node: probeGpn,
+          fidelity: activeIoFabric.io_fidelity,
+        });
+
+        // Also probe AllReduce when primary was AllToAll (MoE EP) for complete collective visibility
+        if (primaryColl === 'alltoall') {
+          const arArgs = ioProbeArgs.map((tok, i) =>
+            i > 0 && ioProbeArgs[i - 1] === '--collective' ? 'allreduce' : tok
+          );
+          const { stdout: arOut } = await runPythonStreamed(arArgs, {
+            timeoutMs: 20_000,
+            signal: ctx.signal,
+            extraEnv: childEnv,
+          }).catch(() => ({ stdout: '' }));
+          if (arOut.trim()) {
+            const arParsed = JSON.parse(arOut.trim()) as Record<string, unknown>;
+            const arRes = parseIoProbeResult(arParsed, {
+              collective: 'allreduce',
+              msg_bytes: 16 * 1024 * 1024,
+              gpus: probeGpus,
+              nodes: probeNodes,
+              gpus_per_node: probeGpn,
+              fidelity: activeIoFabric.io_fidelity,
+            });
+            layerIoProbe.secondary_collective = {
+              collective: 'allreduce',
+              msg_bytes: arRes.msg_bytes,
+              algo: arRes.algo,
+              makespan_us: arRes.makespan_us,
+              eff_bw_gbs: arRes.eff_bw_gbs,
+              exposed_io_us: arRes.exposed_io_us,
+            };
+          }
         }
 
-        await runPythonStreamed(args, {
-          timeoutMs: usesCycleKernel ? 1_200_000 : 300_000,
-          signal: ctx.signal,
-          onProgress: ctx.onProgress,
-        });
-        const reportRaw = await fs.readFile(path.join(tmpDir, 'e2e_report.json'), 'utf-8');
-        const mdRaw = await fs.readFile(path.join(tmpDir, 'e2e_report.md'), 'utf-8').catch(() => '');
-        return {
-          report: JSON.parse(reportRaw),
-          markdown: mdRaw,
+        ioProbePath = path.join(absDir, '02_io_probe.json');
+        await fs.writeFile(ioProbePath, JSON.stringify(layerIoProbe, null, 2) + '\n', 'utf-8');
+      } catch (probeErr) {
+        layerIoProbe = {
+          collective: 'allreduce',
+          msg_bytes: 16 * 1024 * 1024,
+          gpus: Math.max(2, resolveParallelGpuCount(parallel).gpus),
+          nodes: 1,
+          gpus_per_node: activeIoFabric.gpus_per_node || 8,
+          algo: activeIoFabric.collective_algo,
+          fidelity: activeIoFabric.io_fidelity,
+          makespan_us: 0,
+          exposed_io_us: 0,
+          overlap_pct: 0,
+          eff_bw_gbs: 0,
+          error: probeErr instanceof Error ? probeErr.message : 'L2-IO probe unavailable',
         };
-      } finally {
-        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
       }
+
+      const bundlePath = path.join(absDir, '01_framework_bundle.json');
+      const frameworkBundle = await extractFrameworkBundlePreview(bundlePath);
+
+      // Run L2 Operator & L1 Microarch Telemetry Probe against the exact FrameworkBundle
+      let layerComputeProbe: LayerComputeProbeResult | null = null;
+      let layerProbePath = '';
+      try {
+        ctx.onProgress?.({ stage: 'Running L2 Operator & L1 Microarch Telemetry Probe' });
+        const repConc =
+          concurrencies.length > 0
+            ? concurrencies[Math.floor(concurrencies.length / 2)]
+            : 16;
+        layerProbePath = path.join(absDir, '02_layer_probe.json');
+        const layerProbeArgs = [
+          '-m',
+          'modules.kernel_isa.src.layer_probe',
+          '--bundle',
+          bundlePath,
+          '--l2-mode',
+          modes.kernel_isa,
+          '--l1-mode',
+          modes.microarch,
+          '--isl',
+          String(primaryBucket.isl),
+          '--osl',
+          String(primaryBucket.osl),
+          '--concurrency',
+          String(repConc),
+          '--mtp-k',
+          String(mtpK),
+          '--backend',
+          backend,
+          '--threads',
+          String(threads > 0 ? threads : 4),
+          '--out',
+          layerProbePath,
+        ];
+        if (calFile) {
+          const safeCal = resolveSafeArtifactPath(calFile);
+          if (safeCal) layerProbeArgs.push('--cal-file', safeCal);
+        }
+        if (noCal) layerProbeArgs.push('--no-cal');
+
+        const { stdout: probeOut } = await runPythonStreamed(layerProbeArgs, {
+          timeoutMs: usesCycleKernel ? 90_000 : 25_000,
+          signal: ctx.signal,
+          extraEnv: childEnv,
+        });
+        if (probeOut.trim()) {
+          layerComputeProbe = JSON.parse(probeOut.trim()) as LayerComputeProbeResult;
+        }
+      } catch {
+        layerProbePath = '';
+        layerComputeProbe = null;
+      }
+
+      const artifactSpecs: Array<{
+        absPath: string;
+        layer: ArtifactEntry['layer'];
+        description: string;
+        displayName?: string;
+      }> = [
+        {
+          absPath: customHwPath,
+          layer: 'l1',
+          description: 'L1 GPU Compute Microarchitecture & IO Fabric specification JSON',
+        },
+        {
+          absPath: customIoCalPath,
+          layer: 'l1',
+          description: 'L1/L2-IO Network & Link Calibration JSON (xGMI/NVLink/UALink/SUE/RoCE/IB)',
+        },
+        {
+          absPath: path.join(absDir, '01_framework_bundle.json'),
+          layer: 'l3',
+          description: 'L3 Framework Graph output -> L2/L4 input (model_spec, profile, HBM, execution DAG)',
+        },
+        {
+          absPath: path.join(absDir, '02_serving_report.json'),
+          layer: 'l4',
+          description: 'L4 Serving Engine output (per-point latency, throughput, scheduler telemetry)',
+        },
+        {
+          absPath: path.join(absDir, 'e2e_report.json'),
+          layer: 'overall',
+          description: 'Unified 4-layer E2E orchestrator report JSON',
+        },
+        {
+          absPath: path.join(absDir, 'e2e_report.md'),
+          layer: 'overall',
+          description: 'Rendered Markdown E2E analysis report',
+        },
+      ];
+      if (layerProbePath) {
+        artifactSpecs.splice(3, 0, {
+          absPath: layerProbePath,
+          layer: 'l2',
+          description: 'L2 Operator Latency Breakdown & L1 Microarch Roofline/Stall Telemetry JSON',
+        });
+      }
+      if (ioProbePath) {
+        artifactSpecs.splice(3, 0, {
+          absPath: ioProbePath,
+          layer: 'l2',
+          description: 'L2-IO Collective Fabric Probe JSON (AllToAll/AllReduce latency, BW & bottlenecks)',
+        });
+      }
+      if (customProfilePath) {
+        artifactSpecs.unshift({
+          absPath: customProfilePath,
+          layer: 'l3',
+          description: 'Custom environment framework profile JSON synthesized from user inputs',
+        });
+      }
+      if (usesCycleKernel || cacheJsonOverride) {
+        artifactSpecs.push({
+          absPath: effectiveCacheJson,
+          layer: 'l2',
+          description: 'Persistent L2/L1 .co microarch oracle cache JSON',
+        });
+      }
+
+      const artifacts = await collectArtifacts(artifactSpecs);
+
+      return {
+        report,
+        markdown: mdRaw,
+        run_id: runId,
+        artifact_dir: relDir,
+        artifacts,
+        framework_bundle: frameworkBundle,
+        layer_io_probe: layerIoProbe,
+        layer_compute_probe: layerComputeProbe,
+        resolved_hw_summary: {
+          gpu_arch_mode: gpuArchMode,
+          gpu_preset_id: gpuPresetId,
+          native_simulator_gpu: nativeGpu,
+          gpu_spec: activeGpuSpec,
+          io_fabric: activeIoFabric,
+          slo_targets: sloTargets,
+          workload_buckets: workloadBuckets,
+        },
+        cli_command: ['python3', ...firstArgs].join(' '),
+        input_source: inputSource,
+      };
     };
 
     if (isAsync) {
@@ -884,6 +1994,582 @@ async function createServer() {
     } catch (err) {
       if (res.writableEnded || abortCtrl.signal.aborted) return;
       const formatted = formatPythonError(err, 'Simulation failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Standalone Layer Execution Endpoints (L1 ~ L4)
+  // -------------------------------------------------------------------------
+
+  app.post('/api/layers/l1', async (req, res) => {
+    const body = req.body ?? {};
+    const mode = sanitizeMode(body.mode, 'cycle');
+    const arch = ALLOWED_L1_ARCHS.has(String(body.arch)) ? String(body.arch) : 'mi300x-hf';
+    const workload = ALLOWED_L1_WORKLOADS.has(String(body.workload)) ? String(body.workload) : 'moe-decode';
+    const trace = sanitizeSafeText(body.trace, 256);
+    const backend = body.backend === 'gpu' ? 'gpu' : 'cpu';
+    const threads = sanitizeInt(body.threads, 1, 128, Math.max(1, Math.min(8, os.cpus().length || 4)));
+    const calFile = sanitizeSafeText(body.cal_file, 256);
+    const noCal = Boolean(body.no_cal);
+    const compareModes = Boolean(body.compare_modes);
+    const isAsync = req.query.async === '1' || body.async === true;
+
+    const executeL1 = async (ctx: {
+      signal: AbortSignal;
+      onProgress?: (patch: Partial<JobProgress>) => void;
+    }) => {
+      const { runId, absDir, relDir } = await createRunArtifactDir('l1');
+      ctx.onProgress?.({ stage: 'Preparing heterosim_cpu binary' });
+      await ensureHeterosimCpu();
+
+      const outJson = path.join(absDir, 'l1_metrics.json');
+      const outMd = path.join(absDir, 'l1_report.md');
+      const args = [
+        '-m',
+        'modules.microarch.python.cli',
+        '--mode',
+        mode,
+        '--arch',
+        arch,
+        '--backend',
+        backend,
+        '--threads',
+        String(threads),
+        '--out',
+        outJson,
+        '--report-md',
+        outMd,
+        '--analyze',
+      ];
+      if (trace) {
+        const safeTrace = resolveSafeArtifactPath(trace);
+        if (!safeTrace) throw new Error('Invalid trace path outside workspace.');
+        args.push('--trace', safeTrace);
+      } else {
+        args.push('--workload', workload);
+      }
+      if (calFile) {
+        const safeCal = resolveSafeArtifactPath(calFile);
+        if (safeCal) args.push('--cal-file', safeCal);
+      }
+      if (noCal) args.push('--no-cal');
+      if (compareModes) args.push('--compare-modes');
+
+      ctx.onProgress?.({ stage: `Running L1 Microarch (${mode} · ${arch} · ${trace ? path.basename(trace) : workload})` });
+      await runPythonStreamed(args, {
+        timeoutMs: 300_000,
+        signal: ctx.signal,
+        onProgress: ctx.onProgress,
+      });
+
+      const metrics = JSON.parse(await fs.readFile(outJson, 'utf-8'));
+      const analysisPath = path.join(absDir, 'l1_metrics_analysis.json');
+      const analysisPayload = await fs
+        .readFile(analysisPath, 'utf-8')
+        .then((s) => JSON.parse(s))
+        .catch(() => ({}));
+      const md = await fs.readFile(outMd, 'utf-8').catch(() => '');
+      const artifacts = await collectArtifacts([
+        { absPath: outJson, layer: 'l1', description: 'L1 MicroarchMetrics output JSON (cycles, stalls, caches, roofline)' },
+        { absPath: analysisPath, layer: 'l1', description: 'L1 bottleneck analysis & optional cycle-vs-fast comparison JSON' },
+        { absPath: outMd, layer: 'l1', description: 'L1 Markdown report' },
+      ]);
+
+      return {
+        run_id: runId,
+        artifact_dir: relDir,
+        artifacts,
+        cli_command: ['python3', ...args].join(' '),
+        metrics,
+        analysis: analysisPayload.analysis ?? null,
+        mode_comparison: analysisPayload.mode_comparison ?? null,
+        markdown: md,
+      };
+    };
+
+    if (isAsync) {
+      const job = startBackgroundJob('l1', 'L1 Microarch run failed', executeL1);
+      res.status(202).json(serializeJob(job));
+      return;
+    }
+    try {
+      const result = await executeL1({ signal: new AbortController().signal });
+      res.json(result);
+    } catch (err) {
+      const formatted = formatPythonError(err, 'L1 Microarch run failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  app.post('/api/layers/l2', async (req, res) => {
+    const body = req.body ?? {};
+    const subEngine = body.sub_engine === 'io_collective' ? 'io_collective' : 'operators';
+    const isAsync = req.query.async === '1' || body.async === true;
+
+    const executeL2 = async (ctx: {
+      signal: AbortSignal;
+      onProgress?: (patch: Partial<JobProgress>) => void;
+    }) => {
+      if (subEngine === 'io_collective') {
+        const { runId, absDir, relDir } = await createRunArtifactDir('l2io');
+        const ioArch = ALLOWED_GPUS.has(String(body.io_arch)) ? String(body.io_arch) : 'mi355x';
+        const ioGpus = sanitizeInt(body.io_gpus, 1, 256, 8);
+        const ioNodes = sanitizeInt(body.io_nodes, 0, 64, 0);
+        const ioGpn = sanitizeInt(body.io_gpus_per_node, 1, 8, 8);
+        const ioCollective = ALLOWED_COLLECTIVES.has(String(body.io_collective))
+          ? String(body.io_collective)
+          : 'allreduce';
+        const ioBytes = sanitizeSafeText(body.io_bytes, 32) || '16M';
+        const ioAlgo = sanitizeId(body.io_algo, 'auto');
+        const ioProtocol = ['auto', 'xgmi', 'rdma', 'hybrid'].includes(String(body.io_protocol))
+          ? String(body.io_protocol)
+          : 'auto';
+        const ioFidelity = body.io_fidelity === 'packet' ? 'packet' : 'flow';
+        const ioBackend = ['python', 'cpp', 'auto'].includes(String(body.io_backend))
+          ? String(body.io_backend)
+          : 'python';
+        const ioComputeUs = sanitizeFloat(body.io_compute_us, 0, 1_000_000, 0);
+        const ioAutotune = Boolean(body.io_autotune);
+        const ioObjective = ['latency', 'throughput', 'tail', 'energy', 'balanced'].includes(String(body.io_objective))
+          ? String(body.io_objective)
+          : 'latency';
+
+        if (ioBackend === 'cpp') {
+          ctx.onProgress?.({ stage: 'Preparing heterosim_cpu for L2-IO C++ packet engine' });
+          await ensureHeterosimCpu();
+        }
+        const args = [
+          '-m',
+          'modules.kernel_isa.io_cli',
+          '--arch',
+          ioArch,
+          '--gpus',
+          String(ioGpus),
+          '--gpus-per-node',
+          String(ioGpn),
+          '--collective',
+          ioCollective,
+          '--bytes',
+          ioBytes,
+          '--algo',
+          ioAlgo,
+          '--protocol',
+          ioProtocol,
+          '--fidelity',
+          ioFidelity,
+          '--backend',
+          ioBackend,
+          '--compute-us',
+          String(ioComputeUs),
+          '--out-dir',
+          absDir,
+        ];
+        if (ioNodes > 0) args.push('--nodes', String(ioNodes));
+        if (ioAutotune) args.push('--autotune', '--objective', ioObjective);
+
+        ctx.onProgress?.({ stage: `Evaluating L2-IO ${ioCollective} (${ioFidelity} · ${ioGpus}x ${ioArch})` });
+        await runPythonStreamed(args, {
+          timeoutMs: 180_000,
+          signal: ctx.signal,
+          onProgress: ctx.onProgress,
+        });
+        const ioJsonPath = path.join(absDir, 'io_report.json');
+        const ioMdPath = path.join(absDir, 'io_report.md');
+        const ioReport = JSON.parse(await fs.readFile(ioJsonPath, 'utf-8'));
+        const md = await fs.readFile(ioMdPath, 'utf-8').catch(() => '');
+        const artifacts = await collectArtifacts([
+          { absPath: ioJsonPath, layer: 'l2', description: 'L2-IO / L1-MemIO collective & fabric evaluation JSON' },
+          { absPath: ioMdPath, layer: 'l2', description: 'L2-IO Markdown analysis report' },
+        ]);
+        return {
+          sub_engine: 'io_collective',
+          run_id: runId,
+          artifact_dir: relDir,
+          artifacts,
+          cli_command: ['python3', ...args].join(' '),
+          io_report: ioReport,
+          markdown: md,
+        };
+      }
+
+      // Operator suite
+      const { runId, absDir, relDir } = await createRunArtifactDir('l2');
+      const mode = sanitizeMode(body.mode, 'fast');
+      const microarchMode = sanitizeMode(body.microarch_mode, 'fast');
+      const gpu = ALLOWED_GPUS.has(String(body.gpu)) ? String(body.gpu) : 'mi300x';
+      const suite = body.suite === 'extended' ? 'extended' : 'default';
+      const operatorBackend = ALLOWED_L2_BACKENDS.has(String(body.operator_backend))
+        ? String(body.operator_backend)
+        : 'auto';
+      const manifestPath = sanitizeSafeText(body.manifest_path, 256);
+      const backend = body.backend === 'gpu' ? 'gpu' : 'cpu';
+      const threads = sanitizeInt(body.threads, 0, 128, 0);
+      const workers = sanitizeInt(body.workers, 0, 64, 0);
+      const calFile = sanitizeSafeText(body.cal_file, 256);
+      const noCal = Boolean(body.no_cal);
+      const cacheJsonOverride = sanitizeSafeText(body.cache_json, 256);
+      const compareModes = Boolean(body.compare_modes);
+
+      const needsCpuBin = mode === 'cycle' || compareModes;
+      if (needsCpuBin) {
+        ctx.onProgress?.({ stage: 'Preparing heterosim_cpu binary' });
+        await ensureHeterosimCpu();
+      }
+      const effectiveCacheJson = cacheJsonOverride
+        ? resolveSafeArtifactPath(cacheJsonOverride) ?? WEB_ORACLE_CACHE_JSON
+        : WEB_ORACLE_CACHE_JSON;
+
+      const outJson = path.join(absDir, 'l2_kernel_report.json');
+      const outMd = path.join(absDir, 'l2_report.md');
+      const args = [
+        '-m',
+        'modules.kernel_isa.cli',
+        '--mode',
+        mode,
+        '--microarch-mode',
+        microarchMode,
+        '--gpu',
+        gpu,
+        '--suite',
+        suite,
+        '--backend',
+        backend,
+        '--out',
+        outJson,
+        '--report-md',
+        outMd,
+        '--analyze',
+      ];
+      if (operatorBackend && operatorBackend !== 'auto') {
+        args.push('--operator-backend', operatorBackend);
+      }
+      if (manifestPath) {
+        const safeMan = resolveSafeArtifactPath(manifestPath);
+        if (safeMan) args.push('--manifest', safeMan);
+      }
+      if (threads > 0) args.push('--threads', String(threads));
+      if (workers > 0) args.push('--workers', String(workers));
+      if (calFile) {
+        const safeCal = resolveSafeArtifactPath(calFile);
+        if (safeCal) args.push('--cal-file', safeCal);
+      }
+      if (noCal) args.push('--no-cal');
+      if (needsCpuBin || cacheJsonOverride) args.push('--cache-json', effectiveCacheJson);
+      if (compareModes) args.push('--compare-modes');
+
+      ctx.onProgress?.({ stage: `Evaluating L2 Kernel ISA (${mode} · ${gpu} · ${suite} suite)` });
+      await runPythonStreamed(args, {
+        timeoutMs: needsCpuBin ? 900_000 : 180_000,
+        signal: ctx.signal,
+        onProgress: ctx.onProgress,
+      });
+
+      const report = JSON.parse(await fs.readFile(outJson, 'utf-8'));
+      const analysisPath = path.join(absDir, 'l2_kernel_report_analysis.json');
+      const analysisPayload = await fs
+        .readFile(analysisPath, 'utf-8')
+        .then((s) => JSON.parse(s))
+        .catch(() => ({}));
+      const md = await fs.readFile(outMd, 'utf-8').catch(() => '');
+      const artifacts = await collectArtifacts([
+        { absPath: outJson, layer: 'l2', description: 'L2 KernelCostReport JSON (per-operator latency, .co mapping, cycles)' },
+        { absPath: analysisPath, layer: 'l2', description: 'L2 operator breakdown & mode comparison JSON' },
+        { absPath: outMd, layer: 'l2', description: 'L2 Markdown analysis report' },
+        ...(needsCpuBin
+          ? [{ absPath: effectiveCacheJson, layer: 'l2' as const, description: 'Persistent .co oracle cache JSON' }]
+          : []),
+      ]);
+
+      return {
+        sub_engine: 'operators',
+        run_id: runId,
+        artifact_dir: relDir,
+        artifacts,
+        cli_command: ['python3', ...args].join(' '),
+        report,
+        analysis: analysisPayload.analysis ?? null,
+        mode_comparison: analysisPayload.mode_comparison ?? null,
+        markdown: md,
+      };
+    };
+
+    if (isAsync) {
+      const job = startBackgroundJob('l2', 'L2 Kernel ISA run failed', executeL2);
+      res.status(202).json(serializeJob(job));
+      return;
+    }
+    try {
+      const result = await executeL2({ signal: new AbortController().signal });
+      res.json(result);
+    } catch (err) {
+      const formatted = formatPythonError(err, 'L2 Kernel ISA run failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  app.post('/api/layers/l3', async (req, res) => {
+    const body = req.body ?? {};
+    const inputSource = body.input_source === 'custom' ? 'custom' : 'public';
+    const mode = sanitizeMode(body.mode, 'cycle');
+    const profile = sanitizeId(body.profile, 'inferencex_dsr1_mi300x_sglang_v0519');
+    const model = sanitizeId(body.model, 'deepseek-r1-671b');
+    const gpu = ALLOWED_GPUS.has(String(body.gpu)) ? String(body.gpu) : 'mi300x';
+    const parallel = ALLOWED_PARALLELS.includes(String(body.parallel)) ? String(body.parallel) : 'ep8';
+    const precision = ALLOWED_PRECISIONS.has(String(body.precision)) ? String(body.precision) : '';
+    const kvDtype = ALLOWED_KV_DTYPES.has(String(body.kv_dtype)) ? String(body.kv_dtype) : '';
+    const launchCmd = sanitizeSafeText(body.launch_cmd, 1500);
+    const fromDocker = sanitizeSafeText(body.from_docker, 256);
+    const fromRootfs = sanitizeSafeText(body.from_rootfs, 256);
+    const rocprofv3Csv = sanitizeSafeText(body.rocprofv3_csv, 256);
+    const enablePytorchDryrun = Boolean(body.enable_pytorch_dryrun);
+    const manifestPath = sanitizeSafeText(body.manifest_path, 256);
+    const compareModes = Boolean(body.compare_modes);
+    const customProfileOverrides =
+      body.custom_profile && typeof body.custom_profile === 'object'
+        ? (body.custom_profile as Partial<CustomProfileOverrides>)
+        : undefined;
+    const isAsync = req.query.async === '1' || body.async === true;
+
+    const executeL3 = async (ctx: {
+      signal: AbortSignal;
+      onProgress?: (patch: Partial<JobProgress>) => void;
+    }) => {
+      const { runId, absDir, relDir } = await createRunArtifactDir('l3');
+      let effectiveProfile = profile;
+      let customProfilePath = '';
+      if (inputSource === 'custom') {
+        customProfilePath = await writeCustomProfileJson(absDir, customProfileOverrides);
+        effectiveProfile = customProfilePath;
+      }
+
+      const outJson = path.join(absDir, '01_framework_bundle.json');
+      const outMd = path.join(absDir, 'l3_report.md');
+      const args = [
+        '-m',
+        'modules.framework_graph.cli',
+        '--mode',
+        mode,
+        '--profile',
+        effectiveProfile,
+        '--model',
+        model,
+        '--gpu',
+        gpu,
+        '--parallel',
+        parallel,
+        '--out',
+        outJson,
+        '--report-md',
+        outMd,
+        '--analyze',
+      ];
+      if (precision) args.push('--precision', precision);
+      if (kvDtype) args.push('--kv-dtype', kvDtype);
+      if (launchCmd) args.push('--launch-cmd', launchCmd);
+      if (fromDocker) args.push('--from-docker', fromDocker);
+      if (fromRootfs) args.push('--from-rootfs', fromRootfs);
+      if (rocprofv3Csv) {
+        const safeCsv = resolveSafeArtifactPath(rocprofv3Csv);
+        if (safeCsv) args.push('--rocprofv3-csv', safeCsv);
+      }
+      if (enablePytorchDryrun) args.push('--enable-pytorch-dryrun');
+      if (manifestPath) {
+        const safeMan = resolveSafeArtifactPath(manifestPath);
+        if (safeMan) args.push('--manifest', safeMan);
+      }
+      if (compareModes) args.push('--compare-modes');
+
+      ctx.onProgress?.({ stage: `Building L3 FrameworkBundle (${mode} · ${model} · ${parallel})` });
+      await runPythonStreamed(args, {
+        timeoutMs: 120_000,
+        signal: ctx.signal,
+        onProgress: ctx.onProgress,
+      });
+
+      const bundle = await extractFrameworkBundlePreview(outJson);
+      const analysisPath = path.join(absDir, '01_framework_bundle_analysis.json');
+      const analysisPayload = await fs
+        .readFile(analysisPath, 'utf-8')
+        .then((s) => JSON.parse(s))
+        .catch(() => ({}));
+      const md = await fs.readFile(outMd, 'utf-8').catch(() => '');
+      const bundleRelPath = path.relative(REPO_ROOT, outJson).split(path.sep).join('/');
+      const artifacts = await collectArtifacts([
+        ...(customProfilePath
+          ? [{ absPath: customProfilePath, layer: 'l3' as const, description: 'Custom profile overrides JSON' }]
+          : []),
+        { absPath: outJson, layer: 'l3', description: 'L3 FrameworkBundle JSON (can be passed directly into L4 Standalone)' },
+        { absPath: analysisPath, layer: 'l3', description: 'L3 DAG & HBM analysis JSON' },
+        { absPath: outMd, layer: 'l3', description: 'L3 Markdown report' },
+      ]);
+
+      return {
+        run_id: runId,
+        artifact_dir: relDir,
+        bundle_rel_path: bundleRelPath,
+        artifacts,
+        cli_command: ['python3', ...args].join(' '),
+        bundle,
+        analysis: analysisPayload.analysis ?? null,
+        mode_comparison: analysisPayload.mode_comparison ?? null,
+        markdown: md,
+      };
+    };
+
+    if (isAsync) {
+      const job = startBackgroundJob('l3', 'L3 Framework Graph run failed', executeL3);
+      res.status(202).json(serializeJob(job));
+      return;
+    }
+    try {
+      const result = await executeL3({ signal: new AbortController().signal });
+      res.json(result);
+    } catch (err) {
+      const formatted = formatPythonError(err, 'L3 Framework Graph run failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  app.post('/api/layers/l4', async (req, res) => {
+    const body = req.body ?? {};
+    const inputSource = body.input_source === 'custom' ? 'custom' : 'public';
+    const mode = sanitizeMode(body.mode, 'cycle');
+    const oracleMode = sanitizeMode(body.oracle_mode, 'fast');
+    const microarchMode = sanitizeMode(body.microarch_mode, 'fast');
+    const bundlePathRaw = sanitizeSafeText(body.bundle_path, 256);
+    const profile = sanitizeId(body.profile, 'inferencex_dsr1_mi300x_sglang_v0519');
+    const model = sanitizeId(body.model, 'deepseek-r1-671b');
+    const gpu = ALLOWED_GPUS.has(String(body.gpu)) ? String(body.gpu) : 'mi300x';
+    const parallel = ALLOWED_PARALLELS.includes(String(body.parallel)) ? String(body.parallel) : 'ep8';
+    const workloadMode = body.workload_mode === 'open-loop' ? 'open-loop' : 'closed-loop';
+    const concurrencies = sanitizeConcurrencies(body.concurrencies);
+    const qps = sanitizeFloat(body.qps, 0.05, 1000, 2.0);
+    const isl = sanitizeInt(body.isl, 64, 131072, 8192);
+    const osl = sanitizeInt(body.osl, 16, 32768, 1024);
+    const numRequests = sanitizeInt(body.num_requests, 0, 10000, 0);
+    const mtpK = sanitizeInt(body.mtp_k, 0, 8, 0);
+    const mtpAlpha = sanitizeFloat(body.mtp_alpha, 0.0, 1.0, 0.8);
+    const prefixHitRate = sanitizeFloat(body.prefix_hit_rate, 0.0, 0.95, 0.0);
+    const seed = sanitizeInt(body.seed, 0, 2147483647, 42);
+    const compareModes = Boolean(body.compare_modes);
+    const customProfileOverrides =
+      body.custom_profile && typeof body.custom_profile === 'object'
+        ? (body.custom_profile as Partial<CustomProfileOverrides>)
+        : undefined;
+    const isAsync = req.query.async === '1' || body.async === true;
+
+    const executeL4 = async (ctx: {
+      signal: AbortSignal;
+      onProgress?: (patch: Partial<JobProgress>) => void;
+    }) => {
+      const { runId, absDir, relDir } = await createRunArtifactDir('l4');
+      if (oracleMode === 'cycle') {
+        ctx.onProgress?.({ stage: 'Preparing heterosim_cpu for L2 cycle oracle' });
+        await ensureHeterosimCpu();
+      }
+
+      const outJson = path.join(absDir, '02_serving_report.json');
+      const outMd = path.join(absDir, 'l4_report.md');
+      const args = [
+        '-m',
+        'modules.serving.cli',
+        '--mode',
+        mode,
+        '--oracle-mode',
+        oracleMode,
+        '--microarch-mode',
+        microarchMode,
+        '--workload-mode',
+        workloadMode,
+        '--isl',
+        String(isl),
+        '--osl',
+        String(osl),
+        '--mtp-k',
+        String(mtpK),
+        '--mtp-alpha',
+        String(mtpAlpha),
+        '--prefix-hit-rate',
+        String(prefixHitRate),
+        '--seed',
+        String(seed),
+        '--out',
+        outJson,
+        '--report-md',
+        outMd,
+        '--analyze',
+      ];
+      if (workloadMode === 'open-loop') {
+        args.push('--qps', String(qps));
+      } else {
+        args.push('--concurrencies', ...concurrencies.map(String));
+      }
+      if (numRequests > 0) args.push('--num-requests', String(numRequests));
+
+      let customProfilePath = '';
+      if (bundlePathRaw) {
+        const safeBundle = resolveSafeArtifactPath(bundlePathRaw);
+        if (!safeBundle) throw new Error('Invalid L3 bundle path outside workspace.');
+        args.push('--bundle', safeBundle);
+      } else {
+        let effectiveProfile = profile;
+        if (inputSource === 'custom') {
+          customProfilePath = await writeCustomProfileJson(absDir, customProfileOverrides);
+          effectiveProfile = customProfilePath;
+        }
+        args.push('--profile', effectiveProfile, '--model', model, '--gpu', gpu, '--parallel', parallel);
+      }
+      if (compareModes) args.push('--compare-modes');
+
+      ctx.onProgress?.({ stage: `Running L4 Serving (${mode} · oracle=${oracleMode})` });
+      await runPythonStreamed(args, {
+        timeoutMs: oracleMode === 'cycle' ? 900_000 : 300_000,
+        signal: ctx.signal,
+        onProgress: ctx.onProgress,
+      });
+
+      const report = JSON.parse(await fs.readFile(outJson, 'utf-8'));
+      if (inputSource === 'custom') {
+        report.reference_comparison = null;
+      }
+      const analysisPath = path.join(absDir, '02_serving_report_analysis.json');
+      const analysisPayload = await fs
+        .readFile(analysisPath, 'utf-8')
+        .then((s) => JSON.parse(s))
+        .catch(() => ({}));
+      const md = await fs.readFile(outMd, 'utf-8').catch(() => '');
+      const artifacts = await collectArtifacts([
+        ...(customProfilePath
+          ? [{ absPath: customProfilePath, layer: 'l3' as const, description: 'Custom profile overrides JSON' }]
+          : []),
+        { absPath: outJson, layer: 'l4', description: 'L4 ServingMetricsReport JSON' },
+        { absPath: analysisPath, layer: 'l4', description: 'L4 Serving analysis & optional DES vs Steady-State diff JSON' },
+        { absPath: outMd, layer: 'l4', description: 'L4 Markdown report' },
+      ]);
+
+      return {
+        run_id: runId,
+        artifact_dir: relDir,
+        artifacts,
+        cli_command: ['python3', ...args].join(' '),
+        report,
+        analysis: analysisPayload.analysis ?? null,
+        mode_comparison: analysisPayload.mode_comparison ?? null,
+        markdown: md,
+      };
+    };
+
+    if (isAsync) {
+      const job = startBackgroundJob('l4', 'L4 Serving run failed', executeL4);
+      res.status(202).json(serializeJob(job));
+      return;
+    }
+    try {
+      const result = await executeL4({ signal: new AbortController().signal });
+      res.json(result);
+    } catch (err) {
+      const formatted = formatPythonError(err, 'L4 Serving run failed');
       res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
     }
   });

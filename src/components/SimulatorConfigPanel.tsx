@@ -1,0 +1,1540 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Info,
+  Play,
+  Plus,
+  RotateCcw,
+  Square,
+  Wrench,
+} from 'lucide-react';
+import type {
+  CatalogResponse,
+  CustomProfileOverrides,
+  JobProgress,
+  KvDtypeOption,
+  LayerMode,
+  ModuleModes,
+  PrecisionOption,
+  ProfileEntry,
+  SimulationRequest,
+  SloTargets,
+  WorkloadBucket,
+  WorkloadDist,
+  WorkloadMode,
+} from '../types';
+import { parseConcurrencies } from '../utils/simFormat';
+import {
+  hasBlockingErrors,
+  type ConfigLayerTab,
+  type ValidationIssue,
+} from '../utils/simValidation';
+import {
+  buildIoConfigForGpu,
+  getGpuPresetSpec,
+  GPU_MICROARCH_PRESETS,
+  INDUSTRY_WORKLOAD_BUCKETS,
+} from '../utils/hwPresets';
+import { L1MicroarchConfigSection } from './L1MicroarchConfigSection';
+
+export const DEFAULT_CUSTOM_PROFILE: CustomProfileOverrides = {
+  base_framework: 'sglang',
+  display_name: 'Custom SGLang Environment',
+  scheduler_policy: 'prefill_prioritized_chunked',
+  chunked_prefill_size: 8192,
+  max_running_requests: 1280,
+  hip_graph_mode: 'full_decode_only',
+  kv_block_size: 1,
+  gpu_mem_utilization: 0.85,
+  kv_high_watermark: 0.96,
+  overlap_scheduler: true,
+  activation_headroom_gb: 14.0,
+  eplb_enabled: false,
+  eplb_num_redundant_experts: 0,
+  spec_algorithm: 'nextn',
+  mori_overlap_mode: 'serial',
+  host_prep_base_us: 320,
+  host_hip_graph_us_per_kernel: 0.35,
+};
+
+export function profileEntryToCustomOverrides(entry?: ProfileEntry): CustomProfileOverrides {
+  if (!entry) return { ...DEFAULT_CUSTOM_PROFILE };
+  const r = entry.raw ?? {};
+  const fw = entry.framework === 'vllm' ? 'vllm' : 'sglang';
+  return {
+    base_framework: fw,
+    display_name: `Custom (from ${entry.profile_id})`,
+    scheduler_policy: String(r.scheduler_policy ?? entry.scheduler_policy ?? DEFAULT_CUSTOM_PROFILE.scheduler_policy),
+    chunked_prefill_size: Number(r.chunked_prefill_size ?? entry.chunked_prefill_size ?? 8192),
+    max_running_requests: Number(r.max_running_requests ?? entry.max_running_requests ?? 1280),
+    hip_graph_mode: String(r.hip_graph_mode ?? entry.hip_graph_mode ?? 'full_decode_only'),
+    kv_block_size: Number(r.kv_block_size ?? entry.kv_block_size ?? (fw === 'vllm' ? 16 : 1)),
+    gpu_mem_utilization: Number(r.gpu_mem_utilization ?? entry.gpu_mem_utilization ?? 0.85),
+    kv_high_watermark: Number(r.kv_high_watermark ?? 0.96),
+    overlap_scheduler: r.overlap_scheduler !== false,
+    activation_headroom_gb: Number(r.activation_headroom_gb ?? 14.0),
+    eplb_enabled: Boolean(r.eplb_enabled),
+    eplb_num_redundant_experts: Number(r.eplb_num_redundant_experts ?? 0),
+    spec_algorithm: String(r.spec_algorithm ?? entry.spec_algorithm ?? 'nextn'),
+    mori_overlap_mode: String(r.mori_overlap_mode ?? 'serial'),
+    host_prep_base_us: Number(r.host_prep_base_us ?? 320),
+    host_hip_graph_us_per_kernel: Number(r.host_hip_graph_us_per_kernel ?? 0.35),
+  };
+}
+
+const SUBMENU_TABS: Array<{ id: ConfigLayerTab; short: string; label: string }> = [
+  { id: 'overall', short: 'Sys', label: 'Overall' },
+  { id: 'l3', short: 'L3', label: 'Framework' },
+  { id: 'l2', short: 'L2', label: 'Kernel ISA' },
+  { id: 'l1', short: 'L1', label: 'Microarch' },
+  { id: 'l4', short: 'L4', label: 'Serving' },
+];
+
+const LAYER_META: Array<{
+  key: keyof ModuleModes;
+  layer: string;
+  name: string;
+  cycleHint: string;
+}> = [
+  { key: 'framework_graph', layer: 'L3', name: 'Framework Graph', cycleHint: 'Strict launch/AST parse & DAG' },
+  { key: 'kernel_isa', layer: 'L2', name: 'Kernel ISA', cycleHint: 'Real .co disassembly oracle' },
+  { key: 'microarch', layer: 'L1', name: 'Microarch', cycleHint: 'Cycle VGPR/HBM/SIMT stalls' },
+  { key: 'serving', layer: 'L4', name: 'Serving Engine', cycleHint: 'Discrete-event scheduler (DES)' },
+];
+
+function safeParseInt(raw: string, fallback: number): number {
+  const v = Number.parseInt(raw, 10);
+  return Number.isFinite(v) ? v : fallback;
+}
+
+function safeParseFloat(raw: string, fallback: number): number {
+  const v = Number.parseFloat(raw);
+  return Number.isFinite(v) ? v : fallback;
+}
+
+function parseQpsList(raw: string): number[] {
+  const nums = raw
+    .split(/[,\s]+/)
+    .map((s) => Number.parseFloat(s.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0 && n <= 1000);
+  return Array.from(new Set(nums.map((n) => Math.round(n * 1000) / 1000))).sort((a, b) => a - b);
+}
+
+interface SimulatorConfigPanelProps {
+  catalog: CatalogResponse;
+  config: SimulationRequest;
+  profileDefaults: Record<string, Partial<SimulationRequest>>;
+  issues: ValidationIssue[];
+  loading: boolean;
+  elapsedS: number;
+  progress: JobProgress | null;
+  onConfigChange: (next: SimulationRequest) => void;
+  onResetDefaults: () => void;
+  onRun: (req: SimulationRequest) => void;
+  onCancel: () => void;
+}
+
+export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
+  catalog,
+  config,
+  profileDefaults,
+  issues,
+  loading,
+  elapsedS,
+  progress,
+  onConfigChange,
+  onResetDefaults,
+  onRun,
+  onCancel,
+}) => {
+  const [activeLayer, setActiveLayer] = useState<ConfigLayerTab>('overall');
+  const [concText, setConcText] = useState(config.concurrencies.join(', '));
+  const [qpsText, setQpsText] = useState(
+    (config.qps_points && config.qps_points.length > 0 ? config.qps_points : [config.qps]).join(', ')
+  );
+
+  const concKey = config.concurrencies.join(', ');
+  useEffect(() => {
+    setConcText((prev) => {
+      const parsedPrev = parseConcurrencies(prev).join(', ');
+      return parsedPrev === concKey ? prev : concKey;
+    });
+  }, [concKey]);
+
+  const qpsKey = (config.qps_points && config.qps_points.length > 0 ? config.qps_points : [config.qps]).join(', ');
+  useEffect(() => {
+    setQpsText((prev) => {
+      const parsedPrev = parseQpsList(prev).join(', ');
+      return parsedPrev === qpsKey ? prev : qpsKey;
+    });
+  }, [qpsKey]);
+
+  const blocking = hasBlockingErrors(issues);
+  const errorCount = issues.filter((i) => i.severity === 'error').length;
+  const warnCount = issues.filter((i) => i.severity === 'warning').length;
+
+  const customProfile = config.custom_profile ?? DEFAULT_CUSTOM_PROFILE;
+
+  const updateCustomProfile = (patch: Partial<CustomProfileOverrides>) => {
+    onConfigChange({
+      ...config,
+      input_source: 'custom',
+      custom_profile: { ...customProfile, ...patch },
+    });
+  };
+
+  const switchInputSource = (source: 'public' | 'custom') => {
+    if (source === 'custom') {
+      const currentProf = catalog.profiles.find((p) => p.profile_id === config.profile);
+      onConfigChange({
+        ...config,
+        input_source: 'custom',
+        custom_profile: config.custom_profile ?? profileEntryToCustomOverrides(currentProf),
+      });
+    } else {
+      onConfigChange({
+        ...config,
+        input_source: 'public',
+      });
+    }
+  };
+
+  const handleProfileChange = (profileId: string) => {
+    const defaults = profileDefaults[profileId] ?? {};
+    const targetGpu = defaults.gpu ?? config.gpu;
+    const gpuPreset = getGpuPresetSpec(targetGpu);
+    onConfigChange({
+      ...config,
+      ...defaults,
+      input_source: 'public',
+      profile: profileId,
+      gpu: gpuPreset.native_simulator_gpu,
+      gpu_arch_mode: 'preset',
+      gpu_preset_id: gpuPreset.id,
+      custom_gpu: { ...gpuPreset.spec },
+      io_fabric: buildIoConfigForGpu(gpuPreset.id),
+    });
+  };
+
+  const [customBucketIsl, setCustomBucketIsl] = useState(4096);
+  const [customBucketOsl, setCustomBucketOsl] = useState(1024);
+
+  const activeBuckets: WorkloadBucket[] =
+    config.workload_buckets && config.workload_buckets.length > 0
+      ? config.workload_buckets
+      : [{ id: 'primary', label: `${config.isl} / ${config.osl}`, isl: config.isl, osl: config.osl }];
+
+  const toggleIndustryBucket = (bucket: WorkloadBucket) => {
+    const exists = activeBuckets.some((b) => b.id === bucket.id);
+    let next: WorkloadBucket[];
+    if (exists) {
+      if (activeBuckets.length <= 1) return; // keep at least 1 bucket
+      next = activeBuckets.filter((b) => b.id !== bucket.id);
+    } else {
+      next = [...activeBuckets, bucket].slice(0, 6);
+    }
+    onConfigChange({
+      ...config,
+      workload_buckets: next,
+      isl: next[0].isl,
+      osl: next[0].osl,
+    });
+  };
+
+  const addCustomBucket = () => {
+    if (activeBuckets.length >= 6) return;
+    const id = `custom_${customBucketIsl}_${customBucketOsl}`;
+    if (activeBuckets.some((b) => b.id === id)) return;
+    const next = [
+      ...activeBuckets,
+      {
+        id,
+        label: `Custom (${customBucketIsl} / ${customBucketOsl})`,
+        isl: customBucketIsl,
+        osl: customBucketOsl,
+      },
+    ];
+    onConfigChange({
+      ...config,
+      workload_buckets: next,
+      isl: next[0].isl,
+      osl: next[0].osl,
+    });
+  };
+
+  const removeCustomBucket = (id: string) => {
+    if (activeBuckets.length <= 1) return;
+    const next = activeBuckets.filter((b) => b.id !== id);
+    onConfigChange({
+      ...config,
+      workload_buckets: next,
+      isl: next[0].isl,
+      osl: next[0].osl,
+    });
+  };
+
+  const slo: SloTargets = config.slo_targets ?? {
+    enabled: false,
+    ttft_p99_ms: 2000,
+    itl_mean_ms: 50,
+    min_interactivity: 20,
+  };
+
+  const updateSlo = (patch: Partial<SloTargets>) => {
+    onConfigChange({
+      ...config,
+      slo_targets: { ...slo, ...patch },
+    });
+  };
+
+  const setLayerMode = (key: keyof ModuleModes, mode: LayerMode) => {
+    onConfigChange({
+      ...config,
+      modes: { ...config.modes, [key]: mode },
+    });
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (blocking) return;
+    onRun(config);
+  };
+
+  const issueCountForTab = (tab: ConfigLayerTab) =>
+    issues.filter((i) => i.layer === tab && i.severity !== 'info').length;
+
+  const selectedProfileObj = catalog.profiles.find((p) => p.profile_id === config.profile);
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      className="bg-white border border-slate-200 rounded-lg flex flex-col overflow-hidden"
+    >
+      {/* Panel Header */}
+      <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-slate-900">5-Layer Parameter Console</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            {config.input_source === 'public'
+              ? 'Public benchmark profile with optional reference overlay'
+              : 'Custom environment & workload sweep (trend-only, no public baseline)'}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onResetDefaults}
+          title="Reset all 5 layers to defaults"
+          className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md whitespace-nowrap"
+        >
+          <RotateCcw className="w-3.5 h-3.5" />
+          Reset
+        </button>
+      </div>
+
+      {/* 5-Layer Submenu Navigation */}
+      <div
+        role="tablist"
+        aria-label="Simulation configuration layers"
+        className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 grid grid-cols-5 gap-1"
+      >
+        {SUBMENU_TABS.map((tab) => {
+          const active = activeLayer === tab.id;
+          const tabAlerts = issueCountForTab(tab.id);
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setActiveLayer(tab.id)}
+              className={`px-2 py-2 rounded-md text-xs font-medium transition-colors flex flex-col items-center justify-center gap-0.5 whitespace-nowrap ${
+                active
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+            >
+              <span className="font-mono text-[10px] opacity-80">
+                {tab.short}
+                {tabAlerts > 0 ? ` (${tabAlerts})` : ''}
+              </span>
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Layer Form Body */}
+      <div className="p-5 space-y-4">
+        {/* ======================== TAB 1: OVERALL / SYSTEM ======================== */}
+        {activeLayer === 'overall' && (
+          <div className="space-y-4">
+            {/* Input Source Switch: Public Profile vs Custom Environment */}
+            <div>
+              <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                Simulation Input Source
+              </span>
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => switchInputSource('public')}
+                  className={`py-1.5 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    config.input_source === 'public'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Public Profile
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchInputSource('custom')}
+                  className={`py-1.5 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    config.input_source === 'custom'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Custom Environment
+                </button>
+              </div>
+            </div>
+
+            {config.input_source === 'public' ? (
+              <div>
+                <label
+                  htmlFor="sim-profile"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  Public Benchmark Profile
+                </label>
+                <select
+                  id="sim-profile"
+                  value={config.profile}
+                  onChange={(e) => handleProfileChange(e.target.value)}
+                  className="w-full h-9 px-2.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                >
+                  {catalog.profiles.map((p) => (
+                    <option key={p.profile_id} value={p.profile_id}>
+                      {p.profile_id} ({p.framework})
+                    </option>
+                  ))}
+                </select>
+                {selectedProfileObj?.provenance?.hardware && (
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Provenance: {selectedProfileObj.provenance.framework} ·{' '}
+                    {selectedProfileObj.provenance.hardware}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="sim-custom-fw"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Base Serving Framework
+                  </label>
+                  <select
+                    id="sim-custom-fw"
+                    value={customProfile.base_framework}
+                    onChange={(e) =>
+                      updateCustomProfile({
+                        base_framework: e.target.value === 'vllm' ? 'vllm' : 'sglang',
+                      })
+                    }
+                    className="w-full h-9 px-2.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                  >
+                    <option value="sglang">SGLang</option>
+                    <option value="vllm">vLLM</option>
+                  </select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="sim-custom-name"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Environment Label
+                  </label>
+                  <input
+                    id="sim-custom-name"
+                    type="text"
+                    value={customProfile.display_name ?? ''}
+                    onChange={(e) => updateCustomProfile({ display_name: e.target.value })}
+                    placeholder="My 8x MI355X Cluster"
+                    className="w-full h-9 px-2.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Model & GPU */}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="sim-model" className="block text-xs font-medium text-slate-700 mb-1">
+                  Target Model
+                </label>
+                <select
+                  id="sim-model"
+                  value={config.model}
+                  onChange={(e) => onConfigChange({ ...config, model: e.target.value })}
+                  className="w-full h-9 px-2.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                >
+                  {catalog.models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.total_params_b}B)
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label htmlFor="sim-gpu" className="block text-xs font-medium text-slate-700">
+                    Target GPU
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setActiveLayer('l1')}
+                    className="text-[11px] font-medium text-slate-600 hover:text-slate-900 underline"
+                  >
+                    {config.gpu_arch_mode === 'custom' ? 'Edit Custom GPU →' : 'Microarch & IO →'}
+                  </button>
+                </div>
+                <select
+                  id="sim-gpu"
+                  value={config.gpu_arch_mode === 'custom' ? '__custom__' : (config.gpu_preset_id || config.gpu)}
+                  onChange={(e) => {
+                    if (e.target.value === '__custom__') {
+                      setActiveLayer('l1');
+                      return;
+                    }
+                    const p = getGpuPresetSpec(e.target.value);
+                    onConfigChange({
+                      ...config,
+                      gpu: p.native_simulator_gpu,
+                      gpu_arch_mode: 'preset',
+                      gpu_preset_id: p.id,
+                      custom_gpu: { ...p.spec },
+                      io_fabric: buildIoConfigForGpu(p.id),
+                    });
+                  }}
+                  className="w-full h-9 px-2.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                >
+                  {GPU_MICROARCH_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.spec.name} ({p.spec.hbm_gb}GB)
+                    </option>
+                  ))}
+                  {config.gpu_arch_mode === 'custom' && (
+                    <option value="__custom__">
+                      Custom: {config.custom_gpu?.name || 'Custom GPU'} ({config.custom_gpu?.hbm_gb ?? 192}GB)
+                    </option>
+                  )}
+                </select>
+              </div>
+            </div>
+
+            {/* Parallelism, Weight Precision, KV Cache Dtype */}
+            <div className="grid grid-cols-3 gap-2.5">
+              <div>
+                <label htmlFor="sim-parallel" className="block text-xs font-medium text-slate-700 mb-1">
+                  Parallelism
+                </label>
+                <select
+                  id="sim-parallel"
+                  value={config.parallel}
+                  onChange={(e) => onConfigChange({ ...config, parallel: e.target.value })}
+                  className="w-full h-9 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
+                >
+                  {catalog.parallels.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="sim-precision" className="block text-xs font-medium text-slate-700 mb-1">
+                  Weight Precision
+                </label>
+                <select
+                  id="sim-precision"
+                  value={config.precision}
+                  onChange={(e) =>
+                    onConfigChange({ ...config, precision: e.target.value as PrecisionOption })
+                  }
+                  className="w-full h-9 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
+                >
+                  <option value="auto">auto (model/prof)</option>
+                  <option value="fp8">fp8</option>
+                  <option value="fp4">fp4</option>
+                  <option value="mxfp4">mxfp4</option>
+                  <option value="int4">int4</option>
+                  <option value="bf16">bf16</option>
+                  <option value="fp16">fp16</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="sim-kv-dtype" className="block text-xs font-medium text-slate-700 mb-1">
+                  KV Cache Dtype
+                </label>
+                <select
+                  id="sim-kv-dtype"
+                  value={config.kv_dtype}
+                  onChange={(e) =>
+                    onConfigChange({ ...config, kv_dtype: e.target.value as KvDtypeOption })
+                  }
+                  className="w-full h-9 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
+                >
+                  <option value="auto">auto</option>
+                  <option value="fp8">fp8</option>
+                  <option value="bf16">bf16</option>
+                  <option value="fp16">fp16</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Per-Layer Fast vs Cycle Mode Matrix */}
+            <div className="pt-3 border-t border-slate-100">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-medium text-slate-700">
+                  4-Layer Fidelity Matrix (Fast vs Cycle)
+                </span>
+                <span className="text-[11px] font-mono text-slate-500">
+                  {Object.values(config.modes).filter((m) => m === 'cycle').length}/4 cycle
+                </span>
+              </div>
+              <div className="divide-y divide-slate-100 border border-slate-200 rounded-md">
+                {LAYER_META.map((item) => {
+                  const val = config.modes[item.key];
+                  const l1Bypassed =
+                    item.key === 'microarch' && config.modes.kernel_isa === 'fast';
+                  return (
+                    <div
+                      key={item.key}
+                      className="px-3 py-2 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-slate-900 flex items-center gap-1.5">
+                          <span className="font-mono text-[11px] text-slate-500">{item.layer}</span>
+                          <span>{item.name}</span>
+                          {l1Bypassed && (
+                            <span className="text-[10px] font-mono text-amber-700">
+                              · bypassed (L2=fast)
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-500 truncate">{item.cycleHint}</div>
+                      </div>
+                      <div className="inline-flex rounded-md bg-slate-100 p-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setLayerMode(item.key, 'fast')}
+                          className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
+                            val === 'fast'
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-500 hover:text-slate-900'
+                          }`}
+                        >
+                          fast
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setLayerMode(item.key, 'cycle')}
+                          className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
+                            val === 'cycle'
+                              ? 'bg-rose-700 text-white shadow-xs'
+                              : 'text-slate-500 hover:text-slate-900'
+                          }`}
+                        >
+                          cycle
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            {/* Industry Multi-Dimensional Sweep Matrix ((ISL, OSL) Buckets + SLO Goodput) */}
+            <div className="pt-3 border-t border-slate-100 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-700">
+                  Multi-Dimensional Workload Matrix (ISL / OSL Buckets)
+                </span>
+                <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                  {activeBuckets.length} bucket{activeBuckets.length > 1 ? 's' : ''} ×{' '}
+                  {config.workload_mode === 'closed-loop'
+                    ? `${config.concurrencies.length} conc`
+                    : `${(config.qps_points ?? [config.qps]).length} QPS`}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-1.5">
+                {INDUSTRY_WORKLOAD_BUCKETS.map((b) => {
+                  const selected = activeBuckets.some((x) => x.id === b.id);
+                  return (
+                    <label
+                      key={b.id}
+                      className={`px-2.5 py-1.5 border rounded-md flex items-center justify-between text-xs cursor-pointer transition-colors ${
+                        selected
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 truncate">
+                        <input
+                          type="checkbox"
+                          checked={selected}
+                          onChange={() => toggleIndustryBucket(b)}
+                          className="rounded border-slate-300"
+                        />
+                        <span className="truncate font-medium">{b.label}</span>
+                      </span>
+                      <span className={`font-mono text-[11px] tabular-nums shrink-0 ${selected ? 'text-slate-300' : 'text-slate-500'}`}>
+                        {b.isl}/{b.osl}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+
+              {/* Custom (ISL, OSL) Bucket Adder */}
+              {activeBuckets
+                .filter((b) => !INDUSTRY_WORKLOAD_BUCKETS.some((ib) => ib.id === b.id))
+                .map((b) => (
+                  <div
+                    key={b.id}
+                    className="px-2.5 py-1.5 bg-slate-100 border border-slate-300 rounded-md flex items-center justify-between text-xs"
+                  >
+                    <span className="font-mono text-slate-800">{b.label}</span>
+                    {activeBuckets.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => removeCustomBucket(b.id)}
+                        className="text-[11px] text-rose-700 hover:underline"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                ))}
+
+              <div className="flex items-end gap-1.5">
+                <div className="flex-1">
+                  <label htmlFor="sys-add-isl" className="block text-[10px] text-slate-500 mb-0.5">
+                    Custom ISL
+                  </label>
+                  <input
+                    id="sys-add-isl"
+                    type="number"
+                    min={64}
+                    max={131072}
+                    step={256}
+                    value={customBucketIsl}
+                    onChange={(e) => setCustomBucketIsl(safeParseInt(e.target.value, 4096))}
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <div className="flex-1">
+                  <label htmlFor="sys-add-osl" className="block text-[10px] text-slate-500 mb-0.5">
+                    Custom OSL
+                  </label>
+                  <input
+                    id="sys-add-osl"
+                    type="number"
+                    min={16}
+                    max={32768}
+                    step={128}
+                    value={customBucketOsl}
+                    onChange={(e) => setCustomBucketOsl(safeParseInt(e.target.value, 1024))}
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={addCustomBucket}
+                  disabled={activeBuckets.length >= 6}
+                  className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 border border-slate-300 rounded-md whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Point
+                </button>
+              </div>
+
+              {/* Production SLO Targets */}
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                <label className="flex items-center justify-between text-xs font-medium text-slate-700 cursor-pointer">
+                  <span>Evaluate Production SLO Frontier (Goodput)</span>
+                  <input
+                    type="checkbox"
+                    checked={slo.enabled}
+                    onChange={(e) => updateSlo({ enabled: e.target.checked })}
+                    className="rounded border-slate-300"
+                  />
+                </label>
+                {slo.enabled && (
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label htmlFor="slo-ttft" className="block text-[10px] text-slate-500 mb-0.5">
+                        TTFT P99 ≤ (ms)
+                      </label>
+                      <input
+                        id="slo-ttft"
+                        type="number"
+                        step={100}
+                        value={slo.ttft_p99_ms}
+                        onChange={(e) => updateSlo({ ttft_p99_ms: safeParseFloat(e.target.value, 2000) })}
+                        className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="slo-itl" className="block text-[10px] text-slate-500 mb-0.5">
+                        ITL Mean ≤ (ms)
+                      </label>
+                      <input
+                        id="slo-itl"
+                        type="number"
+                        step={5}
+                        value={slo.itl_mean_ms}
+                        onChange={(e) => updateSlo({ itl_mean_ms: safeParseFloat(e.target.value, 50) })}
+                        className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="slo-inter" className="block text-[10px] text-slate-500 mb-0.5">
+                        Inter ≥ (tok/s/u)
+                      </label>
+                      <input
+                        id="slo-inter"
+                        type="number"
+                        step={5}
+                        value={slo.min_interactivity}
+                        onChange={(e) => updateSlo({ min_interactivity: safeParseFloat(e.target.value, 20) })}
+                        className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ======================== TAB 2: L3 FRAMEWORK GRAPH ======================== */}
+        {activeLayer === 'l3' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <div>
+                <div className="text-xs font-semibold text-slate-900">
+                  L3 Framework Graph Parameters
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Scheduler policies, HBM headroom, HIP Graph capture, and launch/AST extraction.
+                </div>
+              </div>
+              <div className="inline-flex rounded-md bg-slate-100 p-0.5">
+                {(['fast', 'cycle'] as LayerMode[]).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setLayerMode('framework_graph', m)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded ${
+                      config.modes.framework_graph === m
+                        ? m === 'cycle'
+                          ? 'bg-rose-700 text-white'
+                          : 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {config.input_source === 'public' && (
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-md flex items-center justify-between gap-3">
+                <span className="text-xs text-slate-600">
+                  Using locked public profile <code className="font-mono text-slate-900">{config.profile}</code>.
+                  Edit any runtime field below to fork into Custom Environment mode.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => switchInputSource('custom')}
+                  className="px-2.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap shrink-0"
+                >
+                  Unlock Custom Edit
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="l3-sched" className="block text-xs font-medium text-slate-700 mb-1">
+                  Scheduler Policy
+                </label>
+                <select
+                  id="l3-sched"
+                  value={customProfile.scheduler_policy}
+                  onChange={(e) => updateCustomProfile({ scheduler_policy: e.target.value })}
+                  className="w-full h-9 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                >
+                  <option value="prefill_prioritized_chunked">prefill_prioritized_chunked</option>
+                  <option value="fcfs_chunked">fcfs_chunked</option>
+                  <option value="decode_prioritized">decode_prioritized</option>
+                  <option value="lpm">lpm (longest prefix match)</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="l3-hipgraph" className="block text-xs font-medium text-slate-700 mb-1">
+                  HIP Graph Mode
+                </label>
+                <select
+                  id="l3-hipgraph"
+                  value={customProfile.hip_graph_mode}
+                  onChange={(e) => updateCustomProfile({ hip_graph_mode: e.target.value })}
+                  className="w-full h-9 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                >
+                  <option value="full_decode_only">full_decode_only</option>
+                  <option value="piecewise">piecewise</option>
+                  <option value="eager">eager (no graph)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5">
+              <div>
+                <label htmlFor="l3-chunk" className="block text-xs font-medium text-slate-700 mb-1">
+                  Chunked Prefill
+                </label>
+                <input
+                  id="l3-chunk"
+                  type="number"
+                  min={256}
+                  max={131072}
+                  step={256}
+                  value={customProfile.chunked_prefill_size}
+                  onChange={(e) =>
+                    updateCustomProfile({
+                      chunked_prefill_size: safeParseInt(e.target.value, 8192),
+                    })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="l3-maxreq" className="block text-xs font-medium text-slate-700 mb-1">
+                  Max Running Req
+                </label>
+                <input
+                  id="l3-maxreq"
+                  type="number"
+                  min={1}
+                  max={16384}
+                  value={customProfile.max_running_requests}
+                  onChange={(e) =>
+                    updateCustomProfile({
+                      max_running_requests: safeParseInt(e.target.value, 1280),
+                    })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="l3-kvblk" className="block text-xs font-medium text-slate-700 mb-1">
+                  KV Block Size
+                </label>
+                <input
+                  id="l3-kvblk"
+                  type="number"
+                  min={1}
+                  max={256}
+                  value={customProfile.kv_block_size}
+                  onChange={(e) =>
+                    updateCustomProfile({ kv_block_size: safeParseInt(e.target.value, 1) })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5">
+              <div>
+                <label htmlFor="l3-memutil" className="block text-xs font-medium text-slate-700 mb-1">
+                  GPU Mem Util
+                </label>
+                <input
+                  id="l3-memutil"
+                  type="number"
+                  min={0.2}
+                  max={0.98}
+                  step={0.01}
+                  value={customProfile.gpu_mem_utilization}
+                  onChange={(e) =>
+                    updateCustomProfile({
+                      gpu_mem_utilization: safeParseFloat(e.target.value, 0.85),
+                    })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="l3-kvhwm" className="block text-xs font-medium text-slate-700 mb-1">
+                  KV Watermark
+                </label>
+                <input
+                  id="l3-kvhwm"
+                  type="number"
+                  min={0.5}
+                  max={0.995}
+                  step={0.01}
+                  value={customProfile.kv_high_watermark}
+                  onChange={(e) =>
+                    updateCustomProfile({
+                      kv_high_watermark: safeParseFloat(e.target.value, 0.96),
+                    })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="l3-actgb" className="block text-xs font-medium text-slate-700 mb-1">
+                  Act Headroom GB
+                </label>
+                <input
+                  id="l3-actgb"
+                  type="number"
+                  min={1}
+                  max={64}
+                  step={0.5}
+                  value={customProfile.activation_headroom_gb}
+                  onChange={(e) =>
+                    updateCustomProfile({
+                      activation_headroom_gb: safeParseFloat(e.target.value, 14),
+                    })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={customProfile.overlap_scheduler}
+                  onChange={(e) => updateCustomProfile({ overlap_scheduler: e.target.checked })}
+                  className="rounded border-slate-300"
+                />
+                Overlap Host Scheduler
+              </label>
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={customProfile.eplb_enabled}
+                  onChange={(e) => updateCustomProfile({ eplb_enabled: e.target.checked })}
+                  className="rounded border-slate-300"
+                />
+                EPLB Redundant Experts ({customProfile.eplb_num_redundant_experts})
+              </label>
+            </div>
+
+            {/* L3 Launch Command & Strict Cycle Extraction */}
+            <div className="pt-3 border-t border-slate-100 space-y-3">
+              <div>
+                <label htmlFor="l3-launch" className="block text-xs font-medium text-slate-700 mb-1">
+                  Launch Command Override (<code className="font-mono text-[11px]">--launch-cmd</code>)
+                </label>
+                <textarea
+                  id="l3-launch"
+                  rows={2}
+                  value={config.launch_cmd}
+                  onChange={(e) => onConfigChange({ ...config, launch_cmd: e.target.value })}
+                  placeholder="Optional: SGLANG_USE_AITER=1 python3 -m sglang.launch_server --tp-size 8 --mem-fraction-static 0.85 ..."
+                  className="w-full px-2.5 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="l3-docker" className="block text-xs font-medium text-slate-700 mb-1">
+                    Docker Image AST (<code className="font-mono text-[11px]">--from-docker</code>)
+                  </label>
+                  <input
+                    id="l3-docker"
+                    type="text"
+                    value={config.from_docker}
+                    onChange={(e) => onConfigChange({ ...config, from_docker: e.target.value })}
+                    placeholder="Optional docker image tag"
+                    className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="l3-rocprof" className="block text-xs font-medium text-slate-700 mb-1">
+                    rocprofv3 CSV (<code className="font-mono text-[11px]">--rocprofv3-csv</code>)
+                  </label>
+                  <input
+                    id="l3-rocprof"
+                    type="text"
+                    value={config.rocprofv3_csv}
+                    onChange={(e) => onConfigChange({ ...config, rocprofv3_csv: e.target.value })}
+                    placeholder="Optional workspace CSV path"
+                    className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ======================== TAB 3: L2 KERNEL ISA ======================== */}
+        {activeLayer === 'l2' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <div>
+                <div className="text-xs font-semibold text-slate-900">
+                  L2 Kernel ISA & Operator Oracle
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Analytic rooflines (fast) vs real AMDGPU .co disassembly & cache (cycle).
+                </div>
+              </div>
+              <div className="inline-flex rounded-md bg-slate-100 p-0.5">
+                {(['fast', 'cycle'] as LayerMode[]).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setLayerMode('kernel_isa', m)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded ${
+                      config.modes.kernel_isa === m
+                        ? m === 'cycle'
+                          ? 'bg-rose-700 text-white'
+                          : 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-md text-xs space-y-1">
+              <div className="font-medium text-slate-800">Local .co Kernel Asset Inventory</div>
+              <div className="font-mono text-[11px] text-slate-600 tabular-nums">
+                {catalog.kernels.total_co_files} .co binaries · {catalog.kernels.gfx942_count} gfx942 (MI300X/325X) ·{' '}
+                {catalog.kernels.gfx950_count} gfx950 (MI350X/355X) · manifest{' '}
+                {catalog.kernels.manifest_exists ? 'present' : 'missing'}
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="l2-manifest" className="block text-xs font-medium text-slate-700 mb-1">
+                Kernel Manifest Path (<code className="font-mono text-[11px]">--manifest</code>)
+              </label>
+              <input
+                id="l2-manifest"
+                type="text"
+                value={config.manifest_path}
+                onChange={(e) => onConfigChange({ ...config, manifest_path: e.target.value })}
+                placeholder="Default: modules/kernel_isa/assets/kernel_manifest.json"
+                className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="l2-cache" className="block text-xs font-medium text-slate-700 mb-1">
+                Persistent .co Oracle Cache JSON (<code className="font-mono text-[11px]">--cache-json</code>)
+              </label>
+              <input
+                id="l2-cache"
+                type="text"
+                value={config.cache_json}
+                onChange={(e) => onConfigChange({ ...config, cache_json: e.target.value })}
+                placeholder="Default: shared tmp heterosim_web_oracle_cache.json"
+                className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                Cache keys include fidelity, calibration signature, and kernel shape so Cycle runs accelerate dramatically on repeats.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* ======================== TAB 4: L1 MICROARCH (COMPUTE + IO + FLAGS) ======================== */}
+        {activeLayer === 'l1' && (
+          <L1MicroarchConfigSection
+            catalog={catalog}
+            config={config}
+            onConfigChange={onConfigChange}
+            onSetMicroarchMode={(m) => setLayerMode('microarch', m)}
+          />
+        )}
+
+        {/* ======================== TAB 5: L4 SERVING WORKLOAD ======================== */}
+        {activeLayer === 'l4' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <div>
+                <div className="text-xs font-semibold text-slate-900">
+                  L4 Serving Engine & Business Workload
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Cycle DES models queueing, chunked prefill, preemption, and HIP graph misses.
+                </div>
+              </div>
+              <div className="inline-flex rounded-md bg-slate-100 p-0.5">
+                {(['fast', 'cycle'] as LayerMode[]).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setLayerMode('serving', m)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded ${
+                      config.modes.serving === m
+                        ? m === 'cycle'
+                          ? 'bg-rose-700 text-white'
+                          : 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {m === 'cycle' ? 'cycle (DES)' : 'fast'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Workload Arrival Mode */}
+            <div>
+              <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                Workload Mode
+              </span>
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                {(['closed-loop', 'open-loop'] as WorkloadMode[]).map((wm) => (
+                  <button
+                    key={wm}
+                    type="button"
+                    onClick={() => onConfigChange({ ...config, workload_mode: wm })}
+                    className={`py-1.5 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      config.workload_mode === wm
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {wm === 'closed-loop' ? 'Closed-Loop (Concurrency)' : 'Open-Loop (Poisson QPS)'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {config.workload_mode === 'closed-loop' ? (
+              <div>
+                <label htmlFor="l4-conc" className="block text-xs font-medium text-slate-700 mb-1">
+                  Concurrency Sweep Points (comma-separated)
+                </label>
+                <input
+                  id="l4-conc"
+                  type="text"
+                  value={concText}
+                  onChange={(e) => {
+                    const nextStr = e.target.value;
+                    setConcText(nextStr);
+                    onConfigChange({ ...config, concurrencies: parseConcurrencies(nextStr) });
+                  }}
+                  placeholder="9, 17, 28, 64"
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                />
+              </div>
+            ) : (
+              <div>
+                <label htmlFor="l4-qps" className="block text-xs font-medium text-slate-700 mb-1">
+                  Offered QPS Sweep Points (req/s, comma-separated for trend)
+                </label>
+                <input
+                  id="l4-qps"
+                  type="text"
+                  value={qpsText}
+                  onChange={(e) => {
+                    const nextStr = e.target.value;
+                    setQpsText(nextStr);
+                    const pts = parseQpsList(nextStr);
+                    onConfigChange({
+                      ...config,
+                      qps: pts[0] ?? 0,
+                      qps_points: pts,
+                    });
+                  }}
+                  placeholder="1.0, 2.0, 4.0"
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-3 gap-2.5">
+              <div>
+                <label htmlFor="l4-isl" className="block text-xs font-medium text-slate-700 mb-1">
+                  Input (ISL)
+                </label>
+                <input
+                  id="l4-isl"
+                  type="number"
+                  min={64}
+                  max={131072}
+                  value={config.isl}
+                  onChange={(e) =>
+                    onConfigChange({ ...config, isl: safeParseInt(e.target.value, 8192) })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="l4-osl" className="block text-xs font-medium text-slate-700 mb-1">
+                  Output (OSL)
+                </label>
+                <input
+                  id="l4-osl"
+                  type="number"
+                  min={16}
+                  max={32768}
+                  value={config.osl}
+                  onChange={(e) =>
+                    onConfigChange({ ...config, osl: safeParseInt(e.target.value, 1024) })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="l4-dist" className="block text-xs font-medium text-slate-700 mb-1">
+                  Length Dist
+                </label>
+                <select
+                  id="l4-dist"
+                  value={config.workload_dist}
+                  onChange={(e) =>
+                    onConfigChange({ ...config, workload_dist: e.target.value as WorkloadDist })
+                  }
+                  className="w-full h-9 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                >
+                  <option value="fixed">fixed</option>
+                  <option value="inferencex">inferencex</option>
+                  <option value="gamma">gamma</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5">
+              <div>
+                <label htmlFor="l4-mtpk" className="block text-xs font-medium text-slate-700 mb-1">
+                  MTP Draft K
+                </label>
+                <input
+                  id="l4-mtpk"
+                  type="number"
+                  min={0}
+                  max={8}
+                  value={config.mtp_k}
+                  onChange={(e) =>
+                    onConfigChange({ ...config, mtp_k: safeParseInt(e.target.value, 0) })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="l4-mtpa" className="block text-xs font-medium text-slate-700 mb-1">
+                  MTP Alpha
+                </label>
+                <input
+                  id="l4-mtpa"
+                  type="number"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={config.mtp_alpha}
+                  onChange={(e) =>
+                    onConfigChange({ ...config, mtp_alpha: safeParseFloat(e.target.value, 0.8) })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="l4-prefix" className="block text-xs font-medium text-slate-700 mb-1">
+                  Prefix Hit Rate
+                </label>
+                <input
+                  id="l4-prefix"
+                  type="number"
+                  min={0}
+                  max={0.95}
+                  step={0.05}
+                  value={config.prefix_hit_rate}
+                  onChange={(e) =>
+                    onConfigChange({
+                      ...config,
+                      prefix_hit_rate: safeParseFloat(e.target.value, 0),
+                    })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5 pt-2 border-t border-slate-100">
+              <div>
+                <label htmlFor="l4-nreq" className="block text-xs font-medium text-slate-700 mb-1">
+                  Requests (0=auto)
+                </label>
+                <input
+                  id="l4-nreq"
+                  type="number"
+                  min={0}
+                  max={10000}
+                  value={config.num_requests}
+                  onChange={(e) =>
+                    onConfigChange({ ...config, num_requests: safeParseInt(e.target.value, 0) })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="l4-warmup" className="block text-xs font-medium text-slate-700 mb-1">
+                  Warmup Reqs
+                </label>
+                <input
+                  id="l4-warmup"
+                  type="number"
+                  min={0}
+                  max={5000}
+                  value={config.warmup_reqs ?? 0}
+                  onChange={(e) =>
+                    onConfigChange({ ...config, warmup_reqs: safeParseInt(e.target.value, 0) })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="l4-seed" className="block text-xs font-medium text-slate-700 mb-1">
+                  RNG Seed
+                </label>
+                <input
+                  id="l4-seed"
+                  type="number"
+                  min={0}
+                  max={9999999}
+                  value={config.seed}
+                  onChange={(e) =>
+                    onConfigChange({ ...config, seed: safeParseInt(e.target.value, 42) })
+                  }
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ======================== PRE-RUN CONSISTENCY & CONFLICT CHECKER ======================== */}
+        <div className="pt-3 border-t border-slate-200 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-semibold text-slate-800">Pre-Run Consistency Check</span>
+            <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+              {errorCount > 0
+                ? `${errorCount} error(s) · ${warnCount} warning(s)`
+                : warnCount > 0
+                  ? `Ready · ${warnCount} warning(s)`
+                  : 'All parameters consistent'}
+            </span>
+          </div>
+
+          {issues.length > 0 && (
+            <div className="space-y-2 max-h-48 overflow-y-auto pr-0.5">
+              {issues.map((issue) => {
+                const isErr = issue.severity === 'error';
+                const isWarn = issue.severity === 'warning';
+                const boxClass = isErr
+                  ? 'bg-rose-50 border-rose-200 text-rose-900'
+                  : isWarn
+                    ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    : 'bg-slate-50 border-slate-200 text-slate-700';
+                const Icon = isErr ? AlertCircle : isWarn ? AlertTriangle : Info;
+                return (
+                  <div
+                    key={issue.id}
+                    className={`p-2.5 border rounded-md text-xs flex items-start justify-between gap-2 ${boxClass}`}
+                  >
+                    <div className="flex items-start gap-2 min-w-0">
+                      <Icon className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="font-medium">
+                          [
+                          {issue.category === 'physical'
+                            ? 'PHYSICAL INFEASIBLE'
+                            : issue.category === 'simulator_limit'
+                              ? 'SIMULATOR LIMIT'
+                              : issue.severity.toUpperCase()}{' '}
+                          · {issue.layer.toUpperCase()}] {issue.title}
+                        </div>
+                        <div className="text-[11px] opacity-90 mt-0.5 leading-snug">
+                          {issue.detail}
+                        </div>
+                      </div>
+                    </div>
+                    {issue.fixPatch && issue.fixLabel && (
+                      <button
+                        type="button"
+                        onClick={() => onConfigChange({ ...config, ...issue.fixPatch })}
+                        className="px-2 py-1 text-[11px] font-medium bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 rounded inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                      >
+                        <Wrench className="w-3 h-3" />
+                        {issue.fixLabel}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* ======================== ACTION CTA & LIVE PROGRESS ======================== */}
+        <div className="pt-2 space-y-2">
+          <div className="flex items-center gap-2">
+            <button
+              type="submit"
+              disabled={loading || blocking}
+              className="flex-1 h-10 px-4 inline-flex items-center justify-center gap-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap"
+            >
+              <Play className="w-3.5 h-3.5" />
+              {loading
+                ? `Simulating (${elapsedS}s)...`
+                : blocking
+                  ? 'Resolve Errors to Run'
+                  : 'Run 4-Layer Simulation'}
+            </button>
+            {loading && (
+              <button
+                type="button"
+                onClick={onCancel}
+                className="h-10 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md whitespace-nowrap"
+              >
+                <Square className="w-3.5 h-3.5" />
+                Stop
+              </button>
+            )}
+          </div>
+
+          {loading && progress && (
+            <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md text-[11px] font-mono text-slate-700 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate font-semibold">{progress.stage}</span>
+                <span className="shrink-0 tabular-nums">{elapsedS}s</span>
+              </div>
+              {(progress.sim_calls > 0 || progress.cache_hits > 0 || progress.last_kernel) && (
+                <div className="text-slate-500 truncate">
+                  .co calls: {progress.sim_calls} · cache hits: {progress.cache_hits}
+                  {progress.last_kernel ? ` · ${progress.last_kernel}` : ''}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </form>
+  );
+};

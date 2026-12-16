@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Cpu,
   GitCompare,
   Layers,
   Menu,
@@ -11,24 +12,36 @@ import {
 import type {
   AlignmentReport,
   ApiErrorState,
-  AsyncJobState,
   CatalogResponse,
   CompareRequest,
   ComparisonReport,
-  E2EPipelineReport,
   JobProgress,
   LayerMode,
   SimulationRequest,
+  SimulationRunPayload,
 } from './types';
 import { SimulatorView } from './components/SimulatorView';
+import {
+  StandaloneLayersView,
+  type StandaloneLayerId,
+} from './components/StandaloneLayersView';
 import { CompareView } from './components/CompareView';
 import { AlignmentView } from './components/AlignmentView';
 import { CatalogView } from './components/CatalogView';
+import { DEFAULT_CUSTOM_PROFILE } from './components/SimulatorConfigPanel';
+import { cancelBackendJob, runAsyncJob, useElapsedSeconds } from './utils/asyncJobs';
+import {
+  buildIoConfigForGpu,
+  getGpuPresetSpec,
+  INDUSTRY_WORKLOAD_BUCKETS,
+} from './utils/hwPresets';
+import { validateSimulationConfig } from './utils/simValidation';
 
-type TabId = 'simulator' | 'compare' | 'alignment' | 'catalog';
+type TabId = 'simulator' | 'layers' | 'compare' | 'alignment' | 'catalog';
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.FC<{ className?: string }> }> = [
   { id: 'simulator', label: 'Simulator', icon: SlidersHorizontal },
+  { id: 'layers', label: 'Layer Runners (L1–L4)', icon: Cpu },
   { id: 'compare', label: 'Mode Comparison', icon: GitCompare },
   { id: 'alignment', label: '8-Axis Alignment', icon: Activity },
   { id: 'catalog', label: 'Profiles & Kernels', icon: Layers },
@@ -80,244 +93,70 @@ export const PROFILE_DEFAULTS: Record<string, Partial<SimulationRequest>> = {
 };
 
 const DEFAULT_SIM_CONFIG: SimulationRequest = {
+  input_source: 'public',
   profile: 'inferencex_dsr1_mi300x_sglang_v0519',
   model: 'deepseek-r1-671b',
   gpu: 'mi300x',
+  gpu_arch_mode: 'preset',
+  gpu_preset_id: 'mi300x',
+  custom_gpu: { ...getGpuPresetSpec('mi300x').spec },
+  io_fabric: buildIoConfigForGpu('mi300x'),
   parallel: 'ep8',
+  precision: 'auto',
+  kv_dtype: 'auto',
   modes: {
     framework_graph: 'fast',
     kernel_isa: 'fast',
     microarch: 'fast',
-    serving: 'fast',
+    serving: 'cycle',
   },
+  workload_buckets: [INDUSTRY_WORKLOAD_BUCKETS[1]], // InferenceX 8K / 1K
+  slo_targets: {
+    enabled: false,
+    ttft_p99_ms: 2000,
+    itl_mean_ms: 50,
+    min_interactivity: 20,
+  },
+  custom_profile: { ...DEFAULT_CUSTOM_PROFILE },
+  launch_cmd: '',
+  from_docker: '',
+  from_rootfs: '',
+  rocprofv3_csv: '',
+  enable_pytorch_dryrun: false,
+  manifest_path: '',
+  cache_json: '',
+  backend: 'cpu',
+  cal_file: '',
+  no_cal: false,
+  threads: 0,
+  workers: 0,
+  workload_mode: 'closed-loop',
   concurrencies: [9, 17, 28],
+  qps: 2.0,
+  qps_points: [1.0, 2.0, 4.0],
   isl: 8192,
   osl: 1024,
+  num_requests: 0,
+  warmup_reqs: null,
+  workload_dist: 'fixed',
   mtp_k: 1,
   mtp_alpha: 0.8,
   prefix_hit_rate: 0.0,
+  seed: 42,
 };
-
-function useElapsedSeconds(active: boolean): number {
-  const [elapsed, setElapsed] = useState(0);
-  useEffect(() => {
-    if (!active) {
-      setElapsed(0);
-      return;
-    }
-    const start = Date.now();
-    setElapsed(0);
-    const id = window.setInterval(() => {
-      setElapsed(Math.floor((Date.now() - start) / 1000));
-    }, 500);
-    return () => window.clearInterval(id);
-  }, [active]);
-  return elapsed;
-}
-
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new DOMException('Aborted', 'AbortError'));
-      return;
-    }
-    const onAbort = () => {
-      window.clearTimeout(timer);
-      reject(new DOMException('Aborted', 'AbortError'));
-    };
-    const timer = window.setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-function cancelBackendJob(jobId: string | null): void {
-  if (!jobId) return;
-  void fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
-    method: 'POST',
-    keepalive: true,
-  }).catch(() => {});
-}
-
-type AsyncJobOutcome<T> =
-  | { ok: true; data: T }
-  | { ok: false; cancelled: true }
-  | { ok: false; cancelled?: false; error: ApiErrorState };
-
-async function safeParseJson(resp: Response): Promise<Record<string, unknown> | null> {
-  const text = await resp.text();
-  if (!text) return null;
-  try {
-    const parsed = JSON.parse(text);
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
-
-function isRetryableStatus(status: number): boolean {
-  return status === 502 || status === 503 || status === 504 || status === 429;
-}
-
-async function runAsyncJob<T>(opts: {
-  endpoint: string;
-  body: unknown;
-  signal: AbortSignal;
-  onJobStarted: (jobId: string) => void;
-  onProgress: (progress: JobProgress) => void;
-}): Promise<AsyncJobOutcome<T>> {
-  let startData: Record<string, unknown> | null = null;
-  let lastStartErr = 'Failed to start background job';
-
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (opts.signal.aborted) return { ok: false, cancelled: true };
-    if (attempt > 0) {
-      await sleepAbortable(400 * attempt, opts.signal);
-    }
-    let startResp: Response;
-    try {
-      startResp = await fetch(`${opts.endpoint}?async=1`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(opts.body),
-        signal: opts.signal,
-      });
-    } catch (err) {
-      if (opts.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
-        return { ok: false, cancelled: true };
-      }
-      lastStartErr = err instanceof Error ? err.message : 'Network error';
-      continue;
-    }
-
-    const parsed = await safeParseJson(startResp);
-    if (startResp.ok && parsed && typeof parsed.job_id === 'string') {
-      startData = parsed;
-      break;
-    }
-    if (isRetryableStatus(startResp.status) || !parsed) {
-      lastStartErr = `Server/proxy returned HTTP ${startResp.status}`;
-      continue;
-    }
-    return {
-      ok: false,
-      error: {
-        message: typeof parsed.error === 'string' ? parsed.error : `HTTP ${startResp.status}`,
-        details: typeof parsed.details === 'string' ? parsed.details : undefined,
-      },
-    };
-  }
-
-  if (!startData || typeof startData.job_id !== 'string') {
-    return {
-      ok: false,
-      error: {
-        message: `Could not reach simulator backend (${lastStartErr}). Try refreshing the preview window and re-running.`,
-      },
-    };
-  }
-
-  const jobId = startData.job_id;
-  opts.onJobStarted(jobId);
-  if (startData.progress && typeof startData.progress === 'object') {
-    opts.onProgress(startData.progress as JobProgress);
-  }
-
-  let pollIdx = 0;
-  let consecutiveErrors = 0;
-
-  while (!opts.signal.aborted) {
-    const delayMs = pollIdx === 0 ? 200 : pollIdx === 1 ? 400 : 1000;
-    pollIdx += 1;
-    await sleepAbortable(delayMs, opts.signal);
-
-    let pollResp: Response;
-    try {
-      pollResp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        signal: opts.signal,
-      });
-    } catch (err) {
-      if (opts.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
-        return { ok: false, cancelled: true };
-      }
-      consecutiveErrors += 1;
-      if (consecutiveErrors >= 8) {
-        return {
-          ok: false,
-          error: {
-            message:
-              'Lost connection to simulator backend while polling (preview session or container may have restarted). Refresh the page and re-run — completed .co kernels are cached.',
-            details: err instanceof Error ? err.message : String(err),
-          },
-        };
-      }
-      continue;
-    }
-
-    const parsed = await safeParseJson(pollResp);
-    if (!pollResp.ok || !parsed) {
-      if (pollResp.status === 404) {
-        return {
-          ok: false,
-          error: {
-            message:
-              'Background simulation job was lost (server restarted). Please click Run again — completed .co kernels are cached.',
-          },
-        };
-      }
-      consecutiveErrors += 1;
-      if (consecutiveErrors >= 8) {
-        return {
-          ok: false,
-          error: {
-            message: `Polling failed (HTTP ${pollResp.status}). Refresh the preview window and try again.`,
-          },
-        };
-      }
-      continue;
-    }
-
-    consecutiveErrors = 0;
-    const job = parsed as unknown as AsyncJobState<T>;
-    if (job.progress) {
-      opts.onProgress(job.progress);
-    }
-    if (job.status === 'completed') {
-      return { ok: true, data: job.result as T };
-    }
-    if (job.status === 'cancelled') {
-      return { ok: false, cancelled: true };
-    }
-    if (job.status === 'failed') {
-      return {
-        ok: false,
-        error: {
-          message: job.error?.error || 'Execution failed',
-          details: job.error?.details,
-        },
-      };
-    }
-  }
-
-  return { ok: false, cancelled: true };
-}
 
 export function App() {
   const [activeTab, setActiveTab] = useState<TabId>('simulator');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
+  const [standaloneLayer, setStandaloneLayer] = useState<StandaloneLayerId>('l1');
+  const [standaloneBundlePath, setStandaloneBundlePath] = useState<string>('');
+
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
   const [simConfig, setSimConfig] = useState<SimulationRequest>(DEFAULT_SIM_CONFIG);
-  const [simReport, setSimReport] = useState<E2EPipelineReport | null>(null);
-  const [simMarkdown, setSimMarkdown] = useState('');
+  const [simRunPayload, setSimRunPayload] = useState<SimulationRunPayload | null>(null);
   const [simLoading, setSimLoading] = useState(false);
   const [simProgress, setSimProgress] = useState<JobProgress | null>(null);
   const [simError, setSimError] = useState<ApiErrorState | null>(null);
@@ -388,7 +227,7 @@ export function App() {
     setSimError(null);
     setSimProgress({ stage: 'Starting simulation', sim_calls: 0, cache_hits: 0 });
     try {
-      const outcome = await runAsyncJob<{ report: E2EPipelineReport; markdown?: string }>({
+      const outcome = await runAsyncJob<SimulationRunPayload>({
         endpoint: '/api/simulate',
         body: req,
         signal: ctrl.signal,
@@ -404,8 +243,7 @@ export function App() {
         if (!outcome.cancelled) setSimError(outcome.error);
         return;
       }
-      setSimReport(outcome.data.report);
-      setSimMarkdown(outcome.data.markdown ?? '');
+      setSimRunPayload(outcome.data);
     } catch (err) {
       if (seq !== simSeqRef.current) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -596,6 +434,7 @@ export function App() {
   const handleSelectProfileFromCatalog = (profileId: string) => {
     const next: SimulationRequest = {
       ...simConfig,
+      input_source: 'public',
       ...(PROFILE_DEFAULTS[profileId] ?? {}),
       profile: profileId,
     };
@@ -603,6 +442,33 @@ export function App() {
     setActiveTab('simulator');
     runSimulation(next);
   };
+
+  const handleOpenStandaloneLayer = (layer: StandaloneLayerId, bundlePath?: string) => {
+    setStandaloneLayer(layer);
+    if (bundlePath) {
+      setStandaloneBundlePath(bundlePath);
+    }
+    setActiveTab('layers');
+  };
+
+  const handleResetDefaults = () => {
+    setSimConfig({
+      ...DEFAULT_SIM_CONFIG,
+      modes: { ...DEFAULT_SIM_CONFIG.modes },
+      concurrencies: [...DEFAULT_SIM_CONFIG.concurrencies],
+      qps_points: DEFAULT_SIM_CONFIG.qps_points ? [...DEFAULT_SIM_CONFIG.qps_points] : undefined,
+      custom_profile: { ...DEFAULT_CUSTOM_PROFILE },
+      custom_gpu: DEFAULT_SIM_CONFIG.custom_gpu ? { ...DEFAULT_SIM_CONFIG.custom_gpu } : undefined,
+      io_fabric: DEFAULT_SIM_CONFIG.io_fabric ? { ...DEFAULT_SIM_CONFIG.io_fabric } : undefined,
+      workload_buckets: DEFAULT_SIM_CONFIG.workload_buckets?.map((b) => ({ ...b })),
+      slo_targets: DEFAULT_SIM_CONFIG.slo_targets ? { ...DEFAULT_SIM_CONFIG.slo_targets } : undefined,
+    });
+  };
+
+  const simBlockingErrors = useMemo(
+    () => validateSimulationConfig(simConfig, catalog).filter((i) => i.severity === 'error').length,
+    [simConfig, catalog]
+  );
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex">
@@ -653,7 +519,7 @@ export function App() {
               : 'Loading workspace...'}
           </div>
           {catalog?.host_resources && (
-            <div className="font-mono text-[11px] text-slate-500 pt-0.5">
+            <div className="font-mono text-[11px] text-slate-500 pt-0.5 tabular-nums">
               {catalog.host_resources.effective_cpus} CPUs ·{' '}
               {catalog.host_resources.available_mem_gb.toFixed(1)} GB free ·{' '}
               {catalog.host_resources.worker_concurrency}w×{catalog.host_resources.threads_per_sim}t
@@ -728,15 +594,24 @@ export function App() {
 
           <button
             type="button"
-            disabled={simLoading}
+            disabled={simLoading || simBlockingErrors > 0}
+            title={
+              simBlockingErrors > 0
+                ? `${simBlockingErrors} blocking feasibility or consistency error(s) must be resolved before running`
+                : 'Run simulation with current parameters'
+            }
             onClick={() => {
               setActiveTab('simulator');
               runSimulation(simConfig);
             }}
-            className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
+            className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             <Play className="w-3.5 h-3.5" />
-            {simLoading ? `Running (${simElapsedS}s)...` : 'Quick Run'}
+            {simLoading
+              ? `Running (${simElapsedS}s)...`
+              : simBlockingErrors > 0
+                ? `Config Blocked (${simBlockingErrors})`
+                : 'Quick Run'}
           </button>
         </header>
 
@@ -757,8 +632,7 @@ export function App() {
               {activeTab === 'simulator' && (
                 <SimulatorView
                   catalog={catalog}
-                  report={simReport}
-                  markdown={simMarkdown}
+                  runPayload={simRunPayload}
                   loading={simLoading}
                   elapsedS={simElapsedS}
                   progress={simProgress}
@@ -766,8 +640,20 @@ export function App() {
                   config={simConfig}
                   profileDefaults={PROFILE_DEFAULTS}
                   onConfigChange={setSimConfig}
+                  onResetDefaults={handleResetDefaults}
                   onRun={runSimulation}
                   onCancel={cancelSimulation}
+                  onOpenStandaloneLayer={handleOpenStandaloneLayer}
+                />
+              )}
+
+              {activeTab === 'layers' && (
+                <StandaloneLayersView
+                  catalog={catalog}
+                  activeLayer={standaloneLayer}
+                  onActiveLayerChange={setStandaloneLayer}
+                  initialBundlePath={standaloneBundlePath}
+                  profileDefaults={PROFILE_DEFAULTS}
                 />
               )}
 

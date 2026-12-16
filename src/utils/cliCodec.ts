@@ -1,0 +1,638 @@
+import type {
+  L1MicroarchRequest,
+  L2KernelRequest,
+  L3FrameworkRequest,
+  L4ServingRequest,
+  LayerMode,
+  PrecisionOption,
+  KvDtypeOption,
+  SimulationRequest,
+  WorkloadDist,
+  WorkloadMode,
+} from '../types';
+
+function shellQuote(val: string): string {
+  if (!val) return '""';
+  if (/^[a-zA-Z0-9._/:=,+-]+$/.test(val)) return val;
+  return `"${val.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Tokenize a CLI command line respecting single and double quotes.
+ */
+export function tokenizeCli(cmd: string): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let escape = false;
+
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (escape) {
+      cur += ch;
+      escape = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escape = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0) tokens.push(cur);
+  return tokens;
+}
+
+/**
+ * Serialize a SimulationRequest into an exact, copy-pasteable `python3 -m orchestrator run` CLI string.
+ */
+export function formatOrchestratorCli(cfg: SimulationRequest): string {
+  const parts: string[] = ['python3 -m orchestrator run'];
+
+  const profileArg =
+    cfg.input_source === 'custom'
+      ? cfg.custom_profile?.base_framework ?? 'sglang'
+      : cfg.profile;
+
+  parts.push(`--profile ${shellQuote(profileArg)}`);
+  parts.push(`--model ${shellQuote(cfg.model)}`);
+  parts.push(`--gpu ${shellQuote(cfg.gpu)}`);
+  parts.push(`--parallel ${shellQuote(cfg.parallel)}`);
+
+  if (cfg.precision && cfg.precision !== 'auto') {
+    parts.push(`--precision ${shellQuote(cfg.precision)}`);
+  }
+  if (cfg.kv_dtype && cfg.kv_dtype !== 'auto') {
+    parts.push(`--kv-dtype ${shellQuote(cfg.kv_dtype)}`);
+  }
+
+  parts.push(`--framework-mode ${cfg.modes.framework_graph}`);
+  parts.push(`--kernel-mode ${cfg.modes.kernel_isa}`);
+  parts.push(`--microarch-mode ${cfg.modes.microarch}`);
+  parts.push(`--serving-mode ${cfg.modes.serving}`);
+
+  if (cfg.workload_mode === 'open-loop') {
+    parts.push('--workload-mode open-loop');
+    parts.push(`--qps ${cfg.qps}`);
+  } else {
+    parts.push('--workload-mode closed-loop');
+    if (cfg.concurrencies.length > 0) {
+      parts.push(`--concurrencies ${cfg.concurrencies.join(' ')}`);
+    }
+  }
+
+  parts.push(`--isl ${cfg.isl}`);
+  parts.push(`--osl ${cfg.osl}`);
+
+  if (cfg.workload_dist && cfg.workload_dist !== 'fixed') {
+    parts.push(`--workload-dist ${cfg.workload_dist}`);
+  }
+  if (cfg.num_requests > 0) {
+    parts.push(`--num-requests ${cfg.num_requests}`);
+  }
+  if (cfg.warmup_reqs !== null && cfg.warmup_reqs > 0) {
+    parts.push(`--warmup-reqs ${cfg.warmup_reqs}`);
+  }
+  if (cfg.mtp_k > 0) {
+    parts.push(`--mtp-k ${cfg.mtp_k}`);
+    parts.push(`--mtp-alpha ${cfg.mtp_alpha}`);
+  }
+  if (cfg.prefix_hit_rate > 0) {
+    parts.push(`--prefix-hit-rate ${cfg.prefix_hit_rate}`);
+  }
+  if (cfg.seed !== 42) {
+    parts.push(`--seed ${cfg.seed}`);
+  }
+
+  // L3 advanced
+  if (cfg.launch_cmd.trim()) {
+    parts.push(`--launch-cmd ${shellQuote(cfg.launch_cmd.trim())}`);
+  }
+  if (cfg.from_docker.trim()) {
+    parts.push(`--from-docker ${shellQuote(cfg.from_docker.trim())}`);
+  }
+  if (cfg.from_rootfs.trim()) {
+    parts.push(`--from-rootfs ${shellQuote(cfg.from_rootfs.trim())}`);
+  }
+  if (cfg.rocprofv3_csv.trim()) {
+    parts.push(`--rocprofv3-csv ${shellQuote(cfg.rocprofv3_csv.trim())}`);
+  }
+
+  // L2 advanced
+  if (cfg.manifest_path.trim()) {
+    parts.push(`--manifest ${shellQuote(cfg.manifest_path.trim())}`);
+  }
+  if (cfg.cache_json.trim()) {
+    parts.push(`--cache-json ${shellQuote(cfg.cache_json.trim())}`);
+  }
+
+  // L1 advanced
+  if (cfg.backend !== 'cpu') {
+    parts.push(`--backend ${cfg.backend}`);
+  }
+  if (cfg.cal_file.trim()) {
+    parts.push(`--cal-file ${shellQuote(cfg.cal_file.trim())}`);
+  }
+  if (cfg.no_cal) {
+    parts.push('--no-cal');
+  }
+  if (cfg.threads > 0) {
+    parts.push(`--threads ${cfg.threads}`);
+  }
+  if (cfg.workers > 0) {
+    parts.push(`--workers ${cfg.workers}`);
+  }
+
+  return parts.join(' ');
+}
+
+const PRESET_MODES: Record<
+  string,
+  { framework_graph: LayerMode; kernel_isa: LayerMode; microarch: LayerMode; serving: LayerMode }
+> = {
+  'full-fast': { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'fast' },
+  'fast-des': { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'cycle' },
+  'hybrid-co-fast-serving': { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'fast' },
+  'hybrid-co': { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'cycle' },
+  'full-cycle': { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
+};
+
+const VALID_PRECISIONS = new Set<PrecisionOption>(['auto', 'fp8', 'fp4', 'mxfp4', 'int4', 'bf16', 'fp16']);
+const VALID_KV_DTYPES = new Set<KvDtypeOption>(['auto', 'fp8', 'bf16', 'fp16']);
+const VALID_DISTS = new Set<WorkloadDist>(['fixed', 'inferencex', 'gamma']);
+const VALID_WM = new Set<WorkloadMode>(['closed-loop', 'open-loop']);
+
+export interface ParsedCliResult {
+  config: SimulationRequest;
+  appliedFlags: string[];
+  unknownTokens: string[];
+}
+
+/**
+ * Parse a pasted `python3 -m orchestrator run ...` (or bare flag string) onto a base SimulationRequest.
+ */
+export function parseOrchestratorCli(
+  rawCli: string,
+  base: SimulationRequest,
+  knownProfileIds?: string[]
+): ParsedCliResult {
+  const tokens = tokenizeCli(rawCli.trim());
+  const next: SimulationRequest = {
+    ...base,
+    modes: { ...base.modes },
+    concurrencies: [...base.concurrencies],
+    custom_profile: base.custom_profile ? { ...base.custom_profile } : undefined,
+  };
+  const appliedFlags: string[] = [];
+  const unknownTokens: string[] = [];
+
+  // Skip leading launcher tokens: python / python3 / -m / orchestrator / run
+  let i = 0;
+  while (i < tokens.length && !tokens[i].startsWith('--')) {
+    if (tokens[i] === '-m') {
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+
+  const readVal = (idx: number): [string | null, number] => {
+    const tok = tokens[idx];
+    const eq = tok.indexOf('=');
+    if (eq > 0) {
+      return [tok.slice(eq + 1), idx + 1];
+    }
+    if (idx + 1 < tokens.length && !tokens[idx + 1].startsWith('--')) {
+      return [tokens[idx + 1], idx + 2];
+    }
+    return [null, idx + 1];
+  };
+
+  const toMode = (v: string | null): LayerMode | null =>
+    v === 'cycle' || v === 'fast' ? v : null;
+
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    const flag = tok.includes('=') ? tok.slice(0, tok.indexOf('=')) : tok;
+
+    if (flag === '--no-cal') {
+      next.no_cal = true;
+      appliedFlags.push('--no-cal');
+      i += 1;
+      continue;
+    }
+    if (flag === '--with-cal') {
+      next.no_cal = false;
+      appliedFlags.push('--with-cal');
+      i += 1;
+      continue;
+    }
+    if (flag === '--concurrencies') {
+      const nums: number[] = [];
+      let j = i + 1;
+      if (tok.includes('=')) {
+        const raw = tok.slice(tok.indexOf('=') + 1);
+        for (const piece of raw.split(/[,\s]+/)) {
+          const n = Number.parseInt(piece, 10);
+          if (Number.isInteger(n) && n >= 1 && n <= 2048) nums.push(n);
+        }
+        i += 1;
+      } else {
+        while (j < tokens.length && !tokens[j].startsWith('--')) {
+          for (const piece of tokens[j].split(',')) {
+            const n = Number.parseInt(piece, 10);
+            if (Number.isInteger(n) && n >= 1 && n <= 2048) nums.push(n);
+          }
+          j += 1;
+        }
+        i = j;
+      }
+      if (nums.length > 0) {
+        next.concurrencies = Array.from(new Set(nums)).sort((a, b) => a - b);
+        appliedFlags.push('--concurrencies');
+      }
+      continue;
+    }
+
+    const [val, nextIdx] = readVal(i);
+    i = nextIdx;
+    if (val === null) {
+      unknownTokens.push(tok);
+      continue;
+    }
+
+    switch (flag) {
+      case '--profile': {
+        next.profile = val;
+        if (val === 'sglang' || val === 'vllm') {
+          next.input_source = 'custom';
+          if (next.custom_profile) {
+            next.custom_profile.base_framework = val;
+          }
+        } else if (!knownProfileIds || knownProfileIds.includes(val)) {
+          next.input_source = 'public';
+        }
+        appliedFlags.push(flag);
+        break;
+      }
+      case '--model':
+        next.model = val;
+        appliedFlags.push(flag);
+        break;
+      case '--gpu':
+        next.gpu = val.toLowerCase();
+        appliedFlags.push(flag);
+        break;
+      case '--parallel':
+        next.parallel = val.toLowerCase();
+        appliedFlags.push(flag);
+        break;
+      case '--precision': {
+        const p = val.toLowerCase() as PrecisionOption;
+        if (VALID_PRECISIONS.has(p)) {
+          next.precision = p;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--kv-dtype': {
+        const kv = val.toLowerCase() as KvDtypeOption;
+        if (VALID_KV_DTYPES.has(kv)) {
+          next.kv_dtype = kv;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--preset': {
+        const presetModes = PRESET_MODES[val.toLowerCase()];
+        if (presetModes) {
+          next.modes = { ...presetModes };
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--modes': {
+        for (const pair of val.split(',')) {
+          const [k, mVal] = pair.split('=').map((s) => s.trim());
+          const m = toMode(mVal ?? null);
+          if (!m) continue;
+          if (k === 'framework_graph' || k === 'framework') next.modes.framework_graph = m;
+          if (k === 'kernel_isa' || k === 'kernel') next.modes.kernel_isa = m;
+          if (k === 'microarch') next.modes.microarch = m;
+          if (k === 'serving') next.modes.serving = m;
+        }
+        appliedFlags.push(flag);
+        break;
+      }
+      case '--framework-mode': {
+        const m = toMode(val);
+        if (m) {
+          next.modes.framework_graph = m;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--kernel-mode': {
+        const m = toMode(val);
+        if (m) {
+          next.modes.kernel_isa = m;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--microarch-mode': {
+        const m = toMode(val);
+        if (m) {
+          next.modes.microarch = m;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--serving-mode': {
+        const m = toMode(val);
+        if (m) {
+          next.modes.serving = m;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--isl': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n)) {
+          next.isl = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--osl': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n)) {
+          next.osl = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--num-requests': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 0) {
+          next.num_requests = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--warmup-reqs': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 0) {
+          next.warmup_reqs = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--workload-dist': {
+        const d = val.toLowerCase() as WorkloadDist;
+        if (VALID_DISTS.has(d)) {
+          next.workload_dist = d;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--workload-mode': {
+        const wm = val.toLowerCase() as WorkloadMode;
+        if (VALID_WM.has(wm)) {
+          next.workload_mode = wm;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--qps': {
+        const n = Number.parseFloat(val);
+        if (Number.isFinite(n) && n > 0) {
+          next.qps = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--mtp-k': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 0) {
+          next.mtp_k = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--mtp-alpha': {
+        const n = Number.parseFloat(val);
+        if (Number.isFinite(n)) {
+          next.mtp_alpha = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--prefix-hit-rate': {
+        const n = Number.parseFloat(val);
+        if (Number.isFinite(n)) {
+          next.prefix_hit_rate = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--seed': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n)) {
+          next.seed = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--threads': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 0) {
+          next.threads = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--workers': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 0) {
+          next.workers = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--backend': {
+        if (val === 'cpu' || val === 'gpu') {
+          next.backend = val;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--cal-file':
+        next.cal_file = val;
+        appliedFlags.push(flag);
+        break;
+      case '--manifest':
+        next.manifest_path = val;
+        appliedFlags.push(flag);
+        break;
+      case '--cache-json':
+        next.cache_json = val;
+        appliedFlags.push(flag);
+        break;
+      case '--launch-cmd':
+        next.launch_cmd = val;
+        appliedFlags.push(flag);
+        break;
+      case '--from-docker':
+        next.from_docker = val;
+        appliedFlags.push(flag);
+        break;
+      case '--from-rootfs':
+        next.from_rootfs = val;
+        appliedFlags.push(flag);
+        break;
+      case '--rocprofv3-csv':
+        next.rocprofv3_csv = val;
+        appliedFlags.push(flag);
+        break;
+      case '--out-dir':
+        next.out_dir_label = val;
+        appliedFlags.push(flag);
+        break;
+      default:
+        unknownTokens.push(`${flag} ${val}`);
+        break;
+    }
+  }
+
+  return { config: next, appliedFlags, unknownTokens };
+}
+
+export function formatL1Cli(req: L1MicroarchRequest): string {
+  const parts = [
+    'python3 -m modules.microarch.python.cli',
+    `--mode ${req.mode}`,
+    `--arch ${shellQuote(req.arch)}`,
+    req.trace.trim() ? `--trace ${shellQuote(req.trace.trim())}` : `--workload ${shellQuote(req.workload)}`,
+    `--backend ${req.backend}`,
+    `--threads ${req.threads}`,
+  ];
+  if (req.cal_file.trim()) parts.push(`--cal-file ${shellQuote(req.cal_file.trim())}`);
+  if (req.no_cal) parts.push('--no-cal');
+  if (req.compare_modes) parts.push('--compare-modes');
+  parts.push('--analyze');
+  return parts.join(' ');
+}
+
+export function formatL2Cli(req: L2KernelRequest): string {
+  if (req.sub_engine === 'io_collective') {
+    const parts = [
+      'python3 -m modules.kernel_isa.io_cli',
+      `--arch ${req.io_arch}`,
+      `--gpus ${req.io_gpus}`,
+      `--gpus-per-node ${req.io_gpus_per_node}`,
+      `--collective ${req.io_collective}`,
+      `--bytes ${shellQuote(req.io_bytes)}`,
+      `--algo ${req.io_algo}`,
+      `--protocol ${req.io_protocol}`,
+      `--fidelity ${req.io_fidelity}`,
+      `--backend ${req.io_backend}`,
+    ];
+    if (req.io_nodes > 0) parts.push(`--nodes ${req.io_nodes}`);
+    if (req.io_compute_us > 0) parts.push(`--compute-us ${req.io_compute_us}`);
+    if (req.io_autotune) parts.push(`--autotune --objective ${req.io_objective}`);
+    return parts.join(' ');
+  }
+  const parts = [
+    'python3 -m modules.kernel_isa.cli',
+    `--mode ${req.mode}`,
+    `--microarch-mode ${req.microarch_mode}`,
+    `--gpu ${req.gpu}`,
+    `--suite ${req.suite}`,
+  ];
+  if (req.operator_backend && req.operator_backend !== 'auto') {
+    parts.push(`--operator-backend ${req.operator_backend}`);
+  }
+  if (req.manifest_path.trim()) parts.push(`--manifest ${shellQuote(req.manifest_path.trim())}`);
+  if (req.backend !== 'cpu') parts.push(`--backend ${req.backend}`);
+  if (req.threads > 0) parts.push(`--threads ${req.threads}`);
+  if (req.workers > 0) parts.push(`--workers ${req.workers}`);
+  if (req.cal_file.trim()) parts.push(`--cal-file ${shellQuote(req.cal_file.trim())}`);
+  if (req.no_cal) parts.push('--no-cal');
+  if (req.cache_json.trim()) parts.push(`--cache-json ${shellQuote(req.cache_json.trim())}`);
+  if (req.compare_modes) parts.push('--compare-modes');
+  parts.push('--analyze');
+  return parts.join(' ');
+}
+
+export function formatL3Cli(req: L3FrameworkRequest): string {
+  const parts = [
+    'python3 -m modules.framework_graph.cli',
+    `--mode ${req.mode}`,
+    `--profile ${shellQuote(req.input_source === 'custom' ? (req.custom_profile?.base_framework ?? 'sglang') : req.profile)}`,
+    `--model ${shellQuote(req.model)}`,
+    `--gpu ${req.gpu}`,
+    `--parallel ${req.parallel}`,
+  ];
+  if (req.precision !== 'auto') parts.push(`--precision ${req.precision}`);
+  if (req.kv_dtype !== 'auto') parts.push(`--kv-dtype ${req.kv_dtype}`);
+  if (req.launch_cmd.trim()) parts.push(`--launch-cmd ${shellQuote(req.launch_cmd.trim())}`);
+  if (req.from_docker.trim()) parts.push(`--from-docker ${shellQuote(req.from_docker.trim())}`);
+  if (req.from_rootfs.trim()) parts.push(`--from-rootfs ${shellQuote(req.from_rootfs.trim())}`);
+  if (req.rocprofv3_csv.trim()) parts.push(`--rocprofv3-csv ${shellQuote(req.rocprofv3_csv.trim())}`);
+  if (req.enable_pytorch_dryrun) parts.push('--enable-pytorch-dryrun');
+  if (req.manifest_path.trim()) parts.push(`--manifest ${shellQuote(req.manifest_path.trim())}`);
+  if (req.compare_modes) parts.push('--compare-modes');
+  parts.push('--analyze');
+  return parts.join(' ');
+}
+
+export function formatL4Cli(req: L4ServingRequest): string {
+  const parts = [
+    'python3 -m modules.serving.cli',
+    `--mode ${req.mode}`,
+    `--oracle-mode ${req.oracle_mode}`,
+    `--microarch-mode ${req.microarch_mode}`,
+  ];
+  if (req.bundle_path.trim()) {
+    parts.push(`--bundle ${shellQuote(req.bundle_path.trim())}`);
+  } else {
+    parts.push(`--profile ${shellQuote(req.input_source === 'custom' ? (req.custom_profile?.base_framework ?? 'sglang') : req.profile)}`);
+    parts.push(`--model ${shellQuote(req.model)}`);
+    parts.push(`--gpu ${req.gpu}`);
+    parts.push(`--parallel ${req.parallel}`);
+  }
+  parts.push(`--workload-mode ${req.workload_mode}`);
+  if (req.workload_mode === 'open-loop') {
+    parts.push(`--qps ${req.qps}`);
+  } else if (req.concurrencies.length > 0) {
+    parts.push(`--concurrencies ${req.concurrencies.join(' ')}`);
+  }
+  parts.push(`--isl ${req.isl}`, `--osl ${req.osl}`);
+  if (req.num_requests > 0) parts.push(`--num-requests ${req.num_requests}`);
+  if (req.mtp_k > 0) parts.push(`--mtp-k ${req.mtp_k}`, `--mtp-alpha ${req.mtp_alpha}`);
+  if (req.prefix_hit_rate > 0) parts.push(`--prefix-hit-rate ${req.prefix_hit_rate}`);
+  if (req.seed !== 42) parts.push(`--seed ${req.seed}`);
+  if (req.compare_modes) parts.push('--compare-modes');
+  parts.push('--analyze');
+  return parts.join(' ');
+}

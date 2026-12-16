@@ -1,0 +1,289 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import type { CatalogResponse, SimulationRequest } from '../types';
+import {
+  hasBlockingErrors,
+  resolveParallelGpuCount,
+  validateSimulationConfig,
+} from './simValidation';
+import {
+  formatOrchestratorCli,
+  parseOrchestratorCli,
+  tokenizeCli,
+} from './cliCodec';
+
+const BASE_SIM: SimulationRequest = {
+  input_source: 'public',
+  profile: 'inferencex_dsr1_mi300x_sglang_v0519',
+  model: 'deepseek-r1-671b',
+  gpu: 'mi300x',
+  parallel: 'ep8',
+  precision: 'auto',
+  kv_dtype: 'auto',
+  modes: {
+    framework_graph: 'fast',
+    kernel_isa: 'fast',
+    microarch: 'fast',
+    serving: 'cycle',
+  },
+  launch_cmd: '',
+  from_docker: '',
+  from_rootfs: '',
+  rocprofv3_csv: '',
+  enable_pytorch_dryrun: false,
+  manifest_path: '',
+  cache_json: '',
+  backend: 'cpu',
+  cal_file: '',
+  no_cal: false,
+  threads: 0,
+  workers: 0,
+  workload_mode: 'closed-loop',
+  concurrencies: [9, 17, 28],
+  qps: 2.0,
+  isl: 8192,
+  osl: 1024,
+  num_requests: 0,
+  warmup_reqs: 0,
+  workload_dist: 'fixed',
+  mtp_k: 1,
+  mtp_alpha: 0.8,
+  prefix_hit_rate: 0,
+  seed: 42,
+};
+
+const MOCK_CATALOG = {
+  version: '2.9',
+  has_heterosim_cpu: true,
+  profiles: [
+    {
+      profile_id: 'inferencex_dsr1_mi300x_sglang_v0519',
+      framework: 'sglang',
+      display_name: 'SGLang MI300X',
+      provenance: { hardware: '8x AMD Instinct MI300X' },
+      raw: {},
+    },
+  ],
+  models: [
+    {
+      id: 'deepseek-r1-671b',
+      name: 'DeepSeek-R1 671B',
+      attn_type: 'mla',
+      num_layers: 61,
+      total_params_b: 671,
+      n_routed: 256,
+      topk: 8,
+    },
+    {
+      id: 'llama-3.1-70b',
+      name: 'Llama-3.1-70B',
+      attn_type: 'gqa',
+      num_layers: 80,
+      total_params_b: 70.6,
+      n_routed: 0,
+      topk: 0,
+    },
+  ],
+  gpus: [
+    { id: 'mi300x', name: 'MI300X', gfx_arch: 'gfx942', hbm_gb: 192, cus: 304 },
+    { id: 'mi355x', name: 'MI355X', gfx_arch: 'gfx950', hbm_gb: 288, cus: 256 },
+  ],
+  parallels: ['ep8', 'tp8', 'tp1', 'dp8ep8'],
+  presets: [],
+  kernels: {
+    total_co_files: 10,
+    gfx942_count: 5,
+    gfx950_count: 5,
+    other_count: 0,
+    manifest_exists: true,
+    sample_files: [],
+  },
+} as CatalogResponse;
+
+test('resolveParallelGpuCount resolves standard and composite topologies', () => {
+  assert.equal(resolveParallelGpuCount('ep8').gpus, 8);
+  assert.equal(resolveParallelGpuCount('dp8ep8').gpus, 8);
+  assert.equal(resolveParallelGpuCount('tp8_pp8').gpus, 64);
+  assert.equal(resolveParallelGpuCount('tp1').gpus, 1);
+  assert.equal(resolveParallelGpuCount('ep8').hasEp, true);
+  assert.equal(resolveParallelGpuCount('tp8').hasEp, false);
+});
+
+test('validateSimulationConfig passes clean default config with zero errors', () => {
+  const issues = validateSimulationConfig(BASE_SIM, MOCK_CATALOG);
+  assert.equal(hasBlockingErrors(issues), false);
+});
+
+test('validateSimulationConfig catches EP on dense model and HBM OOM', () => {
+  const denseEp = { ...BASE_SIM, model: 'llama-3.1-70b', parallel: 'ep8' };
+  const denseIssues = validateSimulationConfig(denseEp, MOCK_CATALOG);
+  assert.ok(denseIssues.some((i) => i.id === 'overall-ep-on-dense' && i.severity === 'error'));
+
+  const oom = { ...BASE_SIM, model: 'deepseek-r1-671b', parallel: 'tp1', gpu: 'mi300x' };
+  const oomIssues = validateSimulationConfig(oom, MOCK_CATALOG);
+  assert.ok(oomIssues.some((i) => i.id === 'overall-hbm-oom' && i.severity === 'error'));
+});
+
+test('validateSimulationConfig warns when L1 cycle is bypassed by L2 fast or DES options set in L4 fast', () => {
+  const cfg: SimulationRequest = {
+    ...BASE_SIM,
+    modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'cycle', serving: 'fast' },
+    workload_dist: 'gamma',
+  };
+  const issues = validateSimulationConfig(cfg, MOCK_CATALOG);
+  assert.ok(issues.some((i) => i.id === 'l1-bypassed-by-l2-fast' && i.severity === 'warning'));
+  assert.ok(issues.some((i) => i.id === 'l4-des-params-in-fast' && i.severity === 'warning'));
+});
+
+test('tokenizeCli handles quoted arguments with spaces', () => {
+  const toks = tokenizeCli('python3 -m orchestrator run --launch-cmd "python3 -m sglang --tp 8" --no-cal');
+  assert.deepEqual(toks, [
+    'python3',
+    '-m',
+    'orchestrator',
+    'run',
+    '--launch-cmd',
+    'python3 -m sglang --tp 8',
+    '--no-cal',
+  ]);
+});
+
+test('CLI format and parse round-trip preserves 5-layer simulation parameters', () => {
+  const modified: SimulationRequest = {
+    ...BASE_SIM,
+    gpu: 'mi355x',
+    parallel: 'dp8ep8',
+    precision: 'fp4',
+    kv_dtype: 'fp8',
+    modes: { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
+    concurrencies: [4, 16, 64],
+    isl: 4096,
+    osl: 512,
+    workload_dist: 'inferencex',
+    num_requests: 64,
+    warmup_reqs: 8,
+    mtp_k: 2,
+    mtp_alpha: 0.75,
+    prefix_hit_rate: 0.25,
+    seed: 123,
+    threads: 8,
+    workers: 2,
+    no_cal: true,
+    launch_cmd: 'SGLANG_USE_AITER=1 --tp-size 8',
+  };
+
+  const cliStr = formatOrchestratorCli(modified);
+  const parsed = parseOrchestratorCli(cliStr, BASE_SIM);
+  assert.equal(parsed.unknownTokens.length, 0);
+  assert.equal(parsed.config.gpu, 'mi355x');
+  assert.equal(parsed.config.parallel, 'dp8ep8');
+  assert.equal(parsed.config.precision, 'fp4');
+  assert.equal(parsed.config.kv_dtype, 'fp8');
+  assert.deepEqual(parsed.config.modes, modified.modes);
+  assert.deepEqual(parsed.config.concurrencies, [4, 16, 64]);
+  assert.equal(parsed.config.isl, 4096);
+  assert.equal(parsed.config.osl, 512);
+  assert.equal(parsed.config.workload_dist, 'inferencex');
+  assert.equal(parsed.config.num_requests, 64);
+  assert.equal(parsed.config.warmup_reqs, 8);
+  assert.equal(parsed.config.mtp_k, 2);
+  assert.equal(parsed.config.mtp_alpha, 0.75);
+  assert.equal(parsed.config.prefix_hit_rate, 0.25);
+  assert.equal(parsed.config.seed, 123);
+  assert.equal(parsed.config.threads, 8);
+  assert.equal(parsed.config.workers, 2);
+  assert.equal(parsed.config.no_cal, true);
+  assert.equal(parsed.config.launch_cmd, 'SGLANG_USE_AITER=1 --tp-size 8');
+});
+
+test('parseOrchestratorCli handles --preset and --modes shorthand', () => {
+  const parsed = parseOrchestratorCli(
+    'python3 -m orchestrator run --preset full-cycle --modes serving=fast --workload-mode open-loop --qps 4.5',
+    BASE_SIM
+  );
+  assert.deepEqual(parsed.config.modes, {
+    framework_graph: 'cycle',
+    kernel_isa: 'cycle',
+    microarch: 'cycle',
+    serving: 'fast',
+  });
+  assert.equal(parsed.config.workload_mode, 'open-loop');
+  assert.equal(parsed.config.qps, 4.5);
+});
+
+test('validateSimulationConfig blocks non-CDNA or custom GPU in cycle .co mode with one-click fix', async () => {
+  const { getGpuPresetSpec } = await import('./hwPresets');
+  const h100Cycle: SimulationRequest = {
+    ...BASE_SIM,
+    gpu_arch_mode: 'preset',
+    gpu_preset_id: 'h100_sxm',
+    gpu: 'mi300x',
+    modes: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'cycle' },
+  };
+  const issues = validateSimulationConfig(h100Cycle, MOCK_CATALOG);
+  const block = issues.find((i) => i.id === 'sim-limit-non-cdna-cycle');
+  assert.ok(block && block.severity === 'error' && block.category === 'simulator_limit');
+  assert.ok(block.fixPatch?.modes?.kernel_isa === 'fast');
+
+  const customCycle: SimulationRequest = {
+    ...BASE_SIM,
+    gpu_arch_mode: 'custom',
+    gpu_preset_id: 'mi300x',
+    custom_gpu: { ...getGpuPresetSpec('mi300x').spec, name: 'My Custom Accelerator', cus: 320, xcds: 8 },
+    modes: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
+  };
+  const customIssues = validateSimulationConfig(customCycle, MOCK_CATALOG);
+  assert.ok(customIssues.some((i) => i.id === 'sim-limit-non-cdna-cycle' && i.severity === 'error'));
+});
+
+test('validateSimulationConfig detects physically impossible GPU microarch specs', async () => {
+  const { getGpuPresetSpec } = await import('./hwPresets');
+  const badGpu: SimulationRequest = {
+    ...BASE_SIM,
+    gpu_arch_mode: 'custom',
+    gpu_preset_id: 'mi300x',
+    custom_gpu: {
+      ...getGpuPresetSpec('mi300x').spec,
+      cus: 305, // indivisible by 8 XCDs
+      xcds: 8,
+      hbm_gen: 'HBM3',
+      hbm_stacks: 8,
+      hbm_peak_gbps: 25000, // impossible for 8x HBM3 stacks
+      fp8_tflops: 90000, // impossible for 305 CUs @ 2.1GHz
+      bf16_tflops: 95000, // BF16 > FP8
+      l2_bw_gbps: 2000, // L2 < HBM
+    },
+  };
+  const issues = validateSimulationConfig(badGpu, MOCK_CATALOG);
+  assert.equal(hasBlockingErrors(issues), true);
+  assert.ok(issues.some((i) => i.id === 'phys-gpu-cus-xcds-indivisible'));
+  assert.ok(issues.some((i) => i.id === 'phys-hbm-bw-exceeds-stacks'));
+  assert.ok(issues.some((i) => i.id === 'phys-fp8-tflops-impossible'));
+  assert.ok(issues.some((i) => i.id === 'phys-bf16-gt-fp8'));
+  assert.ok(issues.some((i) => i.id === 'phys-l2-slower-than-hbm'));
+});
+
+test('validateSimulationConfig detects impossible IO fabric parameters and protocol conflicts', async () => {
+  const { DEFAULT_IO_FABRIC } = await import('./hwPresets');
+  const badIo: SimulationRequest = {
+    ...BASE_SIM,
+    io_fabric: {
+      ...DEFAULT_IO_FABRIC,
+      scale_up_preset: 'pcie_gen5',
+      scale_up_bw_per_link_gbs: 120, // exceeds PCIe Gen5 x16 64 GB/s
+      scale_up_link_lat_ns: 10, // below SerDes floor
+      scale_up_credit_kb: 0, // deadlock on credit-based flow control
+      scale_up_packet_loss_rate: 0.12, // > 5% unstable
+      collective_algo: 'nvls_sharp',
+      in_network_reduction: false,
+    },
+  };
+  const issues = validateSimulationConfig(badIo, MOCK_CATALOG);
+  assert.equal(hasBlockingErrors(issues), true);
+  assert.ok(issues.some((i) => i.id === 'phys-pcie5-bw-violation'));
+  assert.ok(issues.some((i) => i.id === 'phys-io-su-lat'));
+  assert.ok(issues.some((i) => i.id === 'phys-io-credit-zero'));
+  assert.ok(issues.some((i) => i.id === 'sim-limit-su-loss-severe'));
+  assert.ok(issues.some((i) => i.id === 'conflict-nvls-without-sharp'));
+});
+

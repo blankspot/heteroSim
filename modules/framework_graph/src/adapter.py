@@ -637,7 +637,18 @@ def compute_model_hbm_budget(
     gkey = str(gpu_name).lower().strip()
     if gkey not in GPU_HBM_GB:
         raise ValueError(f"Unknown GPU '{gpu_name}' in compute_model_hbm_budget; expected one of {sorted(GPU_HBM_GB.keys())}")
-    total_hbm_bytes = GPU_HBM_GB[gkey] * (1024 ** 3)
+    hbm_gb_eff = float(GPU_HBM_GB[gkey])
+    custom_hw_path = os.environ.get("HSIM_CUSTOM_HW_JSON", "").strip()
+    if custom_hw_path and os.path.exists(custom_hw_path):
+        try:
+            with open(custom_hw_path, "r", encoding="utf-8") as _f:
+                _chw = json.load(_f)
+            _custom_hbm = float((_chw.get("gpu") or _chw).get("hbm_gb", 0) or 0)
+            if _custom_hbm > 0:
+                hbm_gb_eff = _custom_hbm
+        except Exception:
+            pass
+    total_hbm_bytes = hbm_gb_eff * (1024 ** 3)
     hbm_bytes = total_hbm_bytes * gpu_mem_util
     wb = model.get("weight_bytes_per_param", 1.0)
     H = model["H"]

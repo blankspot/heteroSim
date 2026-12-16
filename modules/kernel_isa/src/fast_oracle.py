@@ -354,6 +354,74 @@ class CalibratedAnalyticCache:
             for arch_k, arch_v in cal_params.items():
                 if arch_k in self.params and isinstance(arch_v, dict):
                     self.params[arch_k].update({k: float(v) for k, v in arch_v.items() if k in self.params[arch_k]})
+        custom_hw_path = os.environ.get("HSIM_CUSTOM_HW_JSON", "").strip()
+        if custom_hw_path and os.path.exists(custom_hw_path):
+            try:
+                with open(custom_hw_path, "r", encoding="utf-8") as _f:
+                    _chw = json.load(_f)
+                _gpu = _chw.get("gpu") if isinstance(_chw.get("gpu"), dict) else {}
+                _io = _chw.get("io") if isinstance(_chw.get("io"), dict) else {}
+                for _spec in self.params.values():
+                    if _gpu:
+                        _cus = max(1, int(_gpu.get("cus", _spec["cus"])))
+                        _clk = max(0.2, float(_gpu.get("clock_ghz", _spec["freq_boost_ghz"])))
+                        _spec["cus"] = _cus
+                        _spec["xcds"] = max(1, int(_gpu.get("xcds", _spec["xcds"])))
+                        _spec["simds_per_cu"] = max(1, int(_gpu.get("simds_per_cu", _spec["simds_per_cu"])))
+                        _spec["freq_boost_ghz"] = _clk
+                        _spec["tdp_watts"] = max(75.0, float(_gpu.get("tdp_watts", _spec["tdp_watts"])))
+                        _spec["l1_mshr"] = max(16, int(_gpu.get("l1_mshr", _spec["l1_mshr"])))
+                        _spec["hbm_peak_gbps"] = max(100.0, float(_gpu.get("hbm_peak_gbps", _spec["hbm_peak_gbps"])))
+                        _spec["hbm_stream_eff"] = max(0.1, min(0.99, float(_gpu.get("hbm_stream_eff", _spec["hbm_stream_eff"]))))
+                        _spec["hbm_lat_ns"] = max(50.0, float(_gpu.get("hbm_lat_ns", _spec["hbm_lat_ns"])))
+                        if "l2_mb_total" in _gpu and float(_gpu["l2_mb_total"]) > 0:
+                            _spec["l2_bytes"] = int(float(_gpu["l2_mb_total"]) * 1024 * 1024)
+                        if "l2_bw_gbps" in _gpu and float(_gpu["l2_bw_gbps"]) > 0:
+                            _spec["l2_bw_gbps"] = float(_gpu["l2_bw_gbps"])
+                        if "mall_mb" in _gpu and float(_gpu["mall_mb"]) > 0:
+                            _spec["mall_bytes"] = int(float(_gpu["mall_mb"]) * 1024 * 1024)
+                        if "mall_bw_gbps" in _gpu and float(_gpu["mall_bw_gbps"]) > 0:
+                            _spec["mall_bw_gbps"] = float(_gpu["mall_bw_gbps"])
+                        if "sfu_ops_clk_cu" in _gpu and float(_gpu["sfu_ops_clk_cu"]) > 0:
+                            _spec["sfu_ops_clk_cu"] = float(_gpu["sfu_ops_clk_cu"])
+                        if "launch_lat_us" in _gpu and float(_gpu["launch_lat_us"]) >= 0:
+                            _spec["launch_lat_us"] = float(_gpu["launch_lat_us"])
+                        _denom = float(_cus) * _clk
+                        if _denom > 0:
+                            if float(_gpu.get("bf16_tflops", 0)) > 0:
+                                _spec["mfma_bf16_flops_clk_cu"] = (float(_gpu["bf16_tflops"]) * 1000.0) / _denom
+                            if float(_gpu.get("fp8_tflops", 0)) > 0:
+                                _spec["mfma_fp8_flops_clk_cu"] = (float(_gpu["fp8_tflops"]) * 1000.0) / _denom
+                            if float(_gpu.get("fp4_tflops", 0)) > 0:
+                                _spec["mfma_fp4_flops_clk_cu"] = (float(_gpu["fp4_tflops"]) * 1000.0) / _denom
+                        if _gpu.get("native_fp4") is True:
+                            _spec["cdna_gen"] = 4
+                        elif _gpu.get("native_fp4") is False:
+                            _spec["cdna_gen"] = 3
+                    if _io:
+                        _su_loss = max(0.0, min(0.25, float(_io.get("scale_up_packet_loss_rate", 0.0))))
+                        _su_retry = max(0.0, float(_io.get("scale_up_retry_lat_us", 1.2)))
+                        _su_links = max(1.0, float(_io.get("scale_up_links_per_gpu", 7.0)))
+                        _su_bw_link = max(1.0, float(_io.get("scale_up_bw_per_link_gbs", _spec["xgmi_raw_gbs"])))
+                        # Normalize aggregate per-GPU egress to 7-peer full-mesh equivalent for fast_oracle collectives
+                        _su_eff_per_peer = (_su_links * _su_bw_link) / 7.0
+                        _sharp_boost = 1.45 if bool(_io.get("in_network_reduction", False)) else 1.0
+                        _loss_bw_scale = max(0.25, 1.0 - _su_loss * 3.0)
+                        _spec["xgmi_raw_gbs"] = _su_eff_per_peer * _sharp_boost * _loss_bw_scale
+                        _spec["xgmi_wire_eff"] = max(0.1, min(0.995, float(_io.get("scale_up_wire_eff", _spec["xgmi_wire_eff"]))))
+                        _su_lat_ns = float(_io.get("scale_up_link_lat_ns", 450.0)) + float(_io.get("scale_up_switch_lat_ns", 0.0))
+                        _spec["xgmi_prop_us"] = max(0.05, _su_lat_ns / 1000.0 + _su_loss * _su_retry * 2.0)
+                        if "gpus_per_node" in _io and int(_io["gpus_per_node"]) > 0:
+                            _spec["gpus_per_node"] = int(_io["gpus_per_node"])
+                        _so_loss = max(0.0, min(0.25, float(_io.get("scale_out_packet_loss_rate", 0.0))))
+                        _so_nics = max(1.0, float(_io.get("scale_out_nics_per_gpu", 1.0)))
+                        _so_bw_nic = max(1.0, float(_io.get("scale_out_bw_per_nic_gbs", _spec["rdma_raw_gbs"])))
+                        _spec["rdma_raw_gbs"] = _so_nics * _so_bw_nic * max(0.2, 1.0 - _so_loss * 4.0)
+                        _spec["rdma_wire_eff"] = max(0.1, min(0.995, float(_io.get("scale_out_wire_eff", _spec["rdma_wire_eff"]))))
+                        _so_lat = float(_io.get("scale_out_hop_lat_us", 1.4)) + float(_io.get("scale_out_switch_lat_us", 0.8))
+                        _spec["rdma_hop_lat_us"] = max(0.2, _so_lat + _so_loss * 12.0)
+            except Exception:
+                pass
 
     def _hw(self, arch: str) -> Dict[str, Any]:
         s = str(arch).lower()

@@ -148,6 +148,12 @@ export interface SweepPoint {
   avg_comm_share_pct: number;
   serving_mode: string;
   exp_mtp_accepted?: number;
+  workload_bucket?: string;
+  workload_bucket_id?: string;
+  isl?: number;
+  osl?: number;
+  slo_pass?: boolean;
+  slo_violations?: string[];
 }
 
 export interface ReferencePoint {
@@ -183,7 +189,7 @@ export type AsyncJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'ca
 
 export interface AsyncJobState<T = unknown> {
   job_id: string;
-  kind: 'simulate' | 'compare' | 'alignment';
+  kind: 'simulate' | 'compare' | 'alignment' | 'l1' | 'l2' | 'l3' | 'l4';
   status: AsyncJobStatus;
   elapsed_s: number;
   progress: JobProgress;
@@ -273,18 +279,620 @@ export interface E2EPipelineReport {
   schema_version?: string;
 }
 
+export type InputSourceMode = 'public' | 'custom';
+export type WorkloadMode = 'closed-loop' | 'open-loop';
+export type WorkloadDist = 'fixed' | 'inferencex' | 'gamma';
+export type PrecisionOption = 'auto' | 'fp8' | 'fp4' | 'mxfp4' | 'int4' | 'bf16' | 'fp16';
+export type KvDtypeOption = 'auto' | 'fp8' | 'bf16' | 'fp16';
+export type MicroarchBackend = 'cpu' | 'gpu';
+
+export interface CustomProfileOverrides {
+  base_framework: 'sglang' | 'vllm';
+  display_name?: string;
+  scheduler_policy: string;
+  chunked_prefill_size: number;
+  max_running_requests: number;
+  hip_graph_mode: string;
+  kv_block_size: number;
+  gpu_mem_utilization: number;
+  kv_high_watermark: number;
+  overlap_scheduler: boolean;
+  activation_headroom_gb: number;
+  eplb_enabled: boolean;
+  eplb_num_redundant_experts: number;
+  spec_algorithm: string;
+  mori_overlap_mode: string;
+  host_prep_base_us: number;
+  host_hip_graph_us_per_kernel: number;
+}
+
+export type GpuIsaFamily = 'cdna3' | 'cdna4' | 'hopper' | 'blackwell' | 'custom';
+export type HbmGenOption = 'HBM3' | 'HBM3E' | 'HBM4' | 'GDDR7' | 'Custom';
+export type ScaleUpTopology =
+  | 'full_mesh'
+  | 'nvswitch_full_bisection'
+  | 'pod_switch_single_hop'
+  | 'pcie_switch_tree'
+  | 'ring_2d'
+  | 'custom';
+export type ScaleUpFlowControl =
+  | 'cbfc_llr'
+  | 'cbfc_pfc_ecn'
+  | 'credit_based'
+  | 'best_effort';
+export type CollectiveAlgoOption =
+  | 'auto'
+  | 'ring'
+  | 'tree'
+  | 'halving_doubling'
+  | 'nvls_sharp'
+  | 'alltoall_direct'
+  | 'hierarchical';
+
+export interface CustomGpuMicroarch {
+  name: string;
+  base_preset: string;
+  isa_family: GpuIsaFamily;
+  cus: number;
+  xcds: number;
+  iods: number;
+  simds_per_cu: number;
+  wave_size: number;
+  waves_per_cu: number;
+  clock_ghz: number;
+  tdp_watts: number;
+  vgprs_per_simd: number;
+  lds_kb_per_cu: number;
+  lds_banks: number;
+  l1_kb_per_cu: number;
+  l1_lat_cyc: number;
+  l1_mshr: number;
+  l2_mb_total: number;
+  l2_bw_gbps: number;
+  l2_lat_cyc: number;
+  mall_mb: number;
+  mall_bw_gbps: number;
+  hbm_gen: HbmGenOption;
+  hbm_gb: number;
+  hbm_stacks: number;
+  hbm_channels: number;
+  hbm_peak_gbps: number;
+  hbm_stream_eff: number;
+  hbm_lat_ns: number;
+  bf16_tflops: number;
+  fp8_tflops: number;
+  fp4_tflops: number;
+  native_fp4: boolean;
+  sfu_ops_clk_cu: number;
+  launch_lat_us: number;
+  sdf_lanes: number;
+}
+
+export interface IoFabricConfig {
+  gpus_per_node: number;
+  scale_up_preset: string;
+  scale_up_tech: string;
+  scale_up_topology: ScaleUpTopology;
+  scale_up_links_per_gpu: number;
+  scale_up_bw_per_link_gbs: number;
+  scale_up_transport_format: string;
+  scale_up_flit_bytes: number;
+  scale_up_wire_eff: number;
+  scale_up_link_lat_ns: number;
+  scale_up_switch_lat_ns: number;
+  scale_up_credit_kb: number;
+  scale_up_flow_control: ScaleUpFlowControl;
+  scale_up_packet_loss_rate: number;
+  scale_up_retry_lat_us: number;
+  scale_out_preset: string;
+  scale_out_tech: string;
+  scale_out_nics_per_gpu: number;
+  scale_out_bw_per_nic_gbs: number;
+  scale_out_mtu_bytes: number;
+  scale_out_wire_eff: number;
+  scale_out_hop_lat_us: number;
+  scale_out_switch_lat_us: number;
+  scale_out_buffer_mb: number;
+  scale_out_credit_kb: number;
+  scale_out_packet_loss_rate: number;
+  dcqcn_enabled: boolean;
+  pfc_enabled: boolean;
+  ecn_max_prob: number;
+  in_network_reduction: boolean;
+  sharp_reduce_gbps: number;
+  collective_algo: CollectiveAlgoOption;
+  io_fidelity: 'flow' | 'packet';
+  comm_compute_overlap: boolean;
+}
+
+export interface WorkloadBucket {
+  id: string;
+  label: string;
+  isl: number;
+  osl: number;
+}
+
+export interface SloTargets {
+  enabled: boolean;
+  ttft_p99_ms: number;
+  itl_mean_ms: number;
+  min_interactivity: number;
+}
+
+export interface LayerIoProbeBottleneck {
+  link_id: string;
+  link_type: string;
+  utilization_pct: number;
+  bytes_mb: number;
+  ecn_marks?: number;
+  credit_stalls?: number;
+}
+
+export interface LayerIoDieMetric {
+  die_id: string;
+  kind: string;
+  gpu_index: number;
+  tx_bytes: number;
+  rx_bytes: number;
+  hbm_bytes: number;
+  l2_bytes: number;
+  fabric_bytes: number;
+}
+
+export interface LayerIoProbeResult {
+  collective: string;
+  msg_bytes: number;
+  gpus: number;
+  nodes: number;
+  gpus_per_node: number;
+  algo: string;
+  fidelity: string;
+  makespan_us: number;
+  exposed_io_us: number;
+  overlap_pct: number;
+  eff_bw_gbs: number;
+  p50_us?: number;
+  p99_us?: number;
+  total_bytes_moved?: number;
+  num_flows?: number;
+  num_packets?: number;
+  phases_us?: number[];
+  phase_names?: string[];
+  die_metrics?: LayerIoDieMetric[];
+  bottleneck_links?: LayerIoProbeBottleneck[];
+  secondary_collective?: {
+    collective: string;
+    msg_bytes: number;
+    algo: string;
+    makespan_us: number;
+    eff_bw_gbs: number;
+    exposed_io_us: number;
+  } | null;
+  error?: string;
+}
+
+export interface LayerOperatorTelemetry {
+  name: string;
+  phase: 'decode' | 'prefill';
+  op_type: string;
+  role: string;
+  co_kernel: string;
+  latency_us: number;
+  cycles: number;
+  flops_gflop: number;
+  hbm_bytes_mb: number;
+  arithmetic_intensity: number;
+  achieved_tflops: number;
+  achieved_hbm_gbs: number;
+  compute_util_pct: number;
+  hbm_util_pct: number;
+  l2_hit_pct: number;
+  mall_hit_pct: number;
+  active_waves_per_cu: number;
+  bottleneck: 'compute' | 'hbm' | 'comm' | 'launch';
+}
+
+export interface LayerPhaseBreakdown {
+  step_ms: number;
+  gpu_ms: number;
+  host_prep_ms: number;
+  dispatch_ms: number;
+  comm_ms: number;
+  dp_sync_ms: number;
+  graph_mode: string;
+  host_bound: boolean;
+  tbo_active: boolean;
+  active_exp_local: number;
+  per_layer_us: {
+    proj: number;
+    attn: number;
+    ffn: number;
+    fmoe_s1: number;
+    fmoe_s2: number;
+    glue: number;
+    comm: number;
+    total: number;
+  };
+  share_pct: {
+    proj: number;
+    attn: number;
+    ffn: number;
+    glue: number;
+    comm: number;
+  };
+}
+
+export interface LayerComputeProbeResult {
+  schema_version: string;
+  elapsed_s: number;
+  workload_sample: {
+    model: string;
+    parallel: string;
+    precision: string;
+    isl: number;
+    osl: number;
+    concurrency: number;
+    prefill_chunk_tokens: number;
+    total_layers: number;
+    dense_layers: number;
+    moe_layers: number;
+  };
+  l2_summary: {
+    decode: LayerPhaseBreakdown;
+    prefill: LayerPhaseBreakdown;
+    dominant_decode_bottleneck: string;
+    dominant_decode_bottleneck_pct: number;
+    operators: LayerOperatorTelemetry[];
+  };
+  l1_summary: {
+    telemetry_source: 'heterosim_cpu' | 'analytic_roofline_memio';
+    ridge_flop_per_byte: number;
+    peak_tflops: number;
+    eff_hbm_gbs: number;
+    tdp_watts: number;
+    peak_achieved_tflops: number;
+    peak_compute_util_pct: number;
+    avg_decode_compute_util_pct: number;
+    avg_prefill_compute_util_pct: number;
+    peak_achieved_hbm_gbs: number;
+    peak_hbm_util_pct: number;
+    avg_decode_hbm_util_pct: number;
+    avg_prefill_hbm_util_pct: number;
+    avg_l2_hit_pct: number;
+    avg_mall_hit_pct: number;
+    avg_active_waves_per_cu: number;
+    max_waves_per_cu: number;
+    est_decode_power_w: number;
+    est_prefill_power_w: number;
+    decode_stalls: {
+      compute_pipe_pct: number;
+      hbm_memory_pct: number;
+      fabric_comm_pct: number;
+      launch_sync_pct: number;
+    };
+    prefill_stalls: {
+      compute_pipe_pct: number;
+      hbm_memory_pct: number;
+      fabric_comm_pct: number;
+      launch_sync_pct: number;
+    };
+    cycle_hw_counters?: MicroarchMetricsResult | null;
+  };
+}
+
 export interface SimulationRequest {
+  // Overall / System
+  input_source: InputSourceMode;
   profile: string;
   model: string;
   gpu: string;
+  gpu_arch_mode?: 'preset' | 'custom';
+  gpu_preset_id?: string;
+  custom_gpu?: CustomGpuMicroarch;
+  io_fabric?: IoFabricConfig;
   parallel: string;
+  precision: PrecisionOption;
+  kv_dtype: KvDtypeOption;
   modes: ModuleModes;
+  out_dir_label?: string;
+  workload_buckets?: WorkloadBucket[];
+  slo_targets?: SloTargets;
+
+  // L3 Framework Graph
+  custom_profile?: CustomProfileOverrides;
+  launch_cmd: string;
+  from_docker: string;
+  from_rootfs: string;
+  rocprofv3_csv: string;
+  enable_pytorch_dryrun: boolean;
+
+  // L2 Kernel ISA
+  manifest_path: string;
+  cache_json: string;
+
+  // L1 Microarch
+  backend: MicroarchBackend;
+  cal_file: string;
+  no_cal: boolean;
+  threads: number;
+  workers: number;
+
+  // L4 Serving Workload
+  workload_mode: WorkloadMode;
   concurrencies: number[];
+  qps: number;
+  qps_points?: number[];
   isl: number;
   osl: number;
+  num_requests: number;
+  warmup_reqs: number | null; // null => auto
+  workload_dist: WorkloadDist;
   mtp_k: number;
   mtp_alpha: number;
   prefix_hit_rate: number;
+  seed: number;
+}
+
+export interface ArtifactEntry {
+  name: string;
+  rel_path: string;
+  abs_path?: string;
+  size_bytes: number;
+  layer: 'overall' | 'l3' | 'l2' | 'l1' | 'l4';
+  description: string;
+}
+
+export interface FrameworkBundleOpPreview {
+  op_id?: string;
+  name: string;
+  op_type: string;
+  co_role?: string;
+  co_kernel?: string;
+  bound_co?: boolean;
+  parallel_scope?: string;
+  stream?: string;
+  graph_capture?: string;
+  deps?: string[];
+  overlap?: boolean;
+  shape_hint?: string;
+}
+
+export interface FrameworkBundlePreview {
+  mode: string;
+  framework: string;
+  parallel: string;
+  gpu: string;
+  gfx_arch: string;
+  model_spec: Record<string, unknown>;
+  framework_profile: Record<string, unknown>;
+  hbm_budget: HbmBudget;
+  topology: Record<string, unknown>;
+  provenance: Record<string, unknown>;
+  dense_layer_ops: FrameworkBundleOpPreview[];
+  moe_layer_ops: FrameworkBundleOpPreview[];
+  tail_ops?: FrameworkBundleOpPreview[];
+  mtp_draft_ops?: FrameworkBundleOpPreview[];
+  total_dense_ops: number;
+  total_moe_ops: number;
+  total_tail_ops?: number;
+  total_mtp_ops?: number;
+}
+
+export interface SimulationRunPayload {
+  report: E2EPipelineReport;
+  markdown: string;
+  run_id: string;
+  artifact_dir: string;
+  artifacts: ArtifactEntry[];
+  framework_bundle?: FrameworkBundlePreview | null;
+  layer_io_probe?: LayerIoProbeResult | null;
+  layer_compute_probe?: LayerComputeProbeResult | null;
+  resolved_hw_summary?: {
+    gpu_arch_mode: 'preset' | 'custom';
+    gpu_preset_id: string;
+    native_simulator_gpu: string;
+    gpu_spec: CustomGpuMicroarch;
+    io_fabric: IoFabricConfig;
+    slo_targets?: SloTargets;
+    workload_buckets?: WorkloadBucket[];
+  };
+  cli_command?: string;
+  input_source?: InputSourceMode;
+}
+
+// Standalone Layer Request & Response Contracts (L1 ~ L4)
+
+export interface L1MicroarchRequest {
+  mode: LayerMode;
+  arch: string;
+  workload: string;
+  trace: string;
+  backend: MicroarchBackend;
+  threads: number;
+  cal_file: string;
+  no_cal: boolean;
+  compare_modes: boolean;
+}
+
+export interface MicroarchMetricsResult {
+  arch: string;
+  mode: string;
+  cycles: number;
+  wall_us: number;
+  insts: number;
+  ctas: number;
+  reqs: number;
+  ipc: number;
+  l1_hit: number;
+  l1_merge: number;
+  l1_miss: number;
+  l1_bypass: number;
+  l2_hit: number;
+  l2_merge: number;
+  l2_wb: number;
+  ic_hit: number;
+  hbm: number;
+  remote: number;
+  utcl1_hit_pct: number;
+  utcl2_hit_pct: number;
+  sqc_hit_pct: number;
+  sl1_hit_pct: number;
+  simt_div: number;
+  oc_dispatched: number;
+  rf_rd_bank_conflicts: number;
+  rf_wb_bank_conflicts: number;
+  dvfs_freq_ghz: number;
+  power_w: number;
+  roofline: string;
+  stalls: Record<string, number>;
+  inst_mix: Record<string, number>;
+  host_engine_ms: number;
+  elapsed_host_s: number;
+}
+
+export interface L1StandaloneResponse {
+  run_id: string;
+  artifact_dir: string;
+  artifacts: ArtifactEntry[];
+  cli_command: string;
+  metrics: MicroarchMetricsResult;
+  analysis?: Record<string, unknown>;
+  mode_comparison?: Record<string, unknown> | null;
+  markdown: string;
+}
+
+export interface L2KernelRequest {
+  sub_engine: 'operators' | 'io_collective';
+  // Operator suite fields
+  mode: LayerMode;
+  microarch_mode: LayerMode;
+  gpu: string;
+  suite: 'default' | 'extended';
+  operator_backend: string;
+  manifest_path: string;
+  backend: MicroarchBackend;
+  threads: number;
+  workers: number;
+  cal_file: string;
+  no_cal: boolean;
+  cache_json: string;
+  compare_modes: boolean;
+  // L2-IO fields
+  io_arch: string;
+  io_gpus: number;
+  io_nodes: number;
+  io_gpus_per_node: number;
+  io_collective: string;
+  io_bytes: string;
+  io_algo: string;
+  io_protocol: 'auto' | 'xgmi' | 'rdma' | 'hybrid';
+  io_fidelity: 'flow' | 'packet';
+  io_backend: 'python' | 'cpp' | 'auto';
+  io_compute_us: number;
+  io_autotune: boolean;
+  io_objective: 'latency' | 'throughput' | 'tail' | 'energy' | 'balanced';
+}
+
+export interface OperatorCostRecordItem {
+  name: string;
+  op_type: string;
+  arch: string;
+  mode: string;
+  latency_us: number;
+  co_name: string;
+  microarch_cycles: number;
+  microarch_mode: string;
+  params: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+}
+
+export interface L2StandaloneResponse {
+  sub_engine: 'operators' | 'io_collective';
+  run_id: string;
+  artifact_dir: string;
+  artifacts: ArtifactEntry[];
+  cli_command: string;
+  report?: {
+    gpu: string;
+    gfx_arch: string;
+    mode: string;
+    microarch_mode: string;
+    records: OperatorCostRecordItem[];
+    sim_calls: number;
+    cache_hits: number;
+    elapsed_s: number;
+    manifest_path: string;
+  };
+  analysis?: Record<string, unknown>;
+  mode_comparison?: Record<string, unknown> | null;
+  io_report?: Record<string, unknown>;
+  markdown: string;
+}
+
+export interface L3FrameworkRequest {
+  input_source: InputSourceMode;
+  mode: LayerMode;
+  profile: string;
+  custom_profile?: CustomProfileOverrides;
+  model: string;
+  gpu: string;
+  parallel: string;
+  precision: PrecisionOption;
+  kv_dtype: KvDtypeOption;
+  launch_cmd: string;
+  from_docker: string;
+  from_rootfs: string;
+  rocprofv3_csv: string;
+  enable_pytorch_dryrun: boolean;
+  manifest_path: string;
+  compare_modes: boolean;
+}
+
+export interface L3StandaloneResponse {
+  run_id: string;
+  artifact_dir: string;
+  bundle_rel_path: string;
+  artifacts: ArtifactEntry[];
+  cli_command: string;
+  bundle: FrameworkBundlePreview;
+  analysis?: Record<string, unknown>;
+  mode_comparison?: Record<string, unknown> | null;
+  markdown: string;
+}
+
+export interface L4ServingRequest {
+  input_source: InputSourceMode;
+  mode: LayerMode;
+  oracle_mode: LayerMode;
+  microarch_mode: LayerMode;
+  bundle_path: string; // optional path to L3 FrameworkBundle JSON
+  profile: string;
+  custom_profile?: CustomProfileOverrides;
+  model: string;
+  gpu: string;
+  parallel: string;
+  workload_mode: WorkloadMode;
+  concurrencies: number[];
+  qps: number;
+  isl: number;
+  osl: number;
+  num_requests: number;
+  mtp_k: number;
+  mtp_alpha: number;
+  prefix_hit_rate: number;
+  seed: number;
+  compare_modes: boolean;
+}
+
+export interface L4StandaloneResponse {
+  run_id: string;
+  artifact_dir: string;
+  artifacts: ArtifactEntry[];
+  cli_command: string;
+  report: E2EPipelineReport['serving_report'];
+  analysis?: Record<string, unknown>;
+  mode_comparison?: Record<string, unknown> | null;
+  markdown: string;
 }
 
 export interface CompareRequest {
