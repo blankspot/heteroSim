@@ -13,6 +13,7 @@ this tool pre-collects everything the four simulator layers can consume without 
     framework_bundle.json     # L3: FrameworkBundle (topology, HBM/KV budget, DAG, provenance)
     traces/<role>.htr         # L1/L2: compact .htr traces per bound .co role (optional, default on)
     isa_path/                 # L1/L2: full execution-path ISA pack (isa_path.json + co/ + htr/), all backends
+    sglang_kernels_registry.json # L2: sglang.kernels metadata inventory (245 ops; backends/targets; HIP view)
     report.md                 # human-readable summary
 
 Layers:
@@ -456,6 +457,29 @@ def _write_report(path, pack):
                 lines.append(f"- `{g.get('op')}`: {str(g.get('reason'))[:220]}")
     elif isa and isa.get("error"):
         lines += ["", "## ISA path — failed", f"- error: {str(isa.get('error'))[:400]}"]
+    kr = (pack.get("l3") or {}).get("sglang_kernels_registry")
+    if kr and kr.get("n_ops"):
+        lines += [
+            "",
+            "## SGLang unified kernel registry (metadata only, CPU-only probe)",
+            f"- sglang `{kr.get('sglang_version')}`: {kr.get('n_ops')} ops / {kr.get('n_specs')} specs, "
+            f"{kr.get('hip_n_ops')} HIP-eligible ops",
+            f"- HIP backends: `{json.dumps(kr.get('hip_by_backend', {}), ensure_ascii=False)}`",
+            f"- DeepSeek path ops matched: {kr.get('annotated_with_registry_op')}/{kr.get('annotated_ops')} "
+            f"(with HIP backend: {kr.get('annotated_with_hip_backend')})",
+            "",
+            "| framework op | candidate registry op(s) — name hints, HIP backends |",
+            "| :--- | :--- |",
+        ]
+        for name, a in (kr.get("annotations") or {}).items():
+            if not a.get("registry_ops"):
+                continue
+            cells = []
+            for e in a.get("entries", []):
+                hb = ",".join(e.get("hip_backends") or []) or "—"
+                cells.append(f"{e['op']} ({hb})")
+            lines.append(f"| {name} | {'; '.join(cells)} |")
+        lines += ["", f"- note: {kr.get('note')}"]
     lines += ["", "## L1 Microarch inputs",
               f"- htr_params: `{json.dumps(gpu.get('htr_params', {}), ensure_ascii=False)}`",
               f"- gpu: `{gpu.get('gpu')}` × {gpu.get('gpus')} ({gpu.get('gfx_arch')})",
@@ -833,7 +857,7 @@ def build_dryrun_pack(
     pack_path = os.path.join(out_dir, "dryrun_pack.json")
     if isa_path and image and container_dryrun:
         _write_json(pack_path, pack)  # preliminary: provides L2 op->.co bindings to isa_path_pack
-        _log("step 6/6: full execution-path ISA pack (aiter/sgl_kernel/triton/hipcc/torch/hipblaslt) ...")
+        _log("step 6/7: full execution-path ISA pack (aiter/sgl_kernel/triton/hipcc/torch/hipblaslt) ...")
         isa = _run_isa_path_pack(image, out_dir, gfx, timeout_s=isa_path_timeout)
         if isa.get("error"):
             _log(f"WARN: isa_path pack failed: {str(isa['error'])[:400]}")
@@ -854,6 +878,35 @@ def build_dryrun_pack(
             _log(f"  ISA path: framework {s.get('framework_ops_with_htr')}/{s.get('framework_ops_unique')} htr, "
                  f"aten {s.get('aten_ops_with_htr')}/{s.get('aten_ops_unique')} htr, "
                  f"backends={json.dumps(s.get('by_backend', {}), ensure_ascii=False)}")
+    if image and container_dryrun:
+        _log("step 7/7: sglang.kernels registry inventory (CPU-only metadata) ...")
+        try:
+            from modules.framework_graph.src.kernel_registry_probe import (
+                annotate_ops, build_inventory, probe_sglang_kernels, summarize,
+            )
+            reg = build_inventory(probe_sglang_kernels(image, timeout=120))
+        except Exception as exc:  # fail-soft: registry inventory is optional enrichment
+            reg = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        if reg.get("ok"):
+            isa_ops = []
+            for grp in ("framework_ops", "aux_kernels"):
+                isa_ops.extend((pack.get("isa_path") or {}).get(grp) or [])
+            names = [e.get("name") for e in isa_ops if e.get("name")]
+            ann = annotate_ops(reg, names)
+            for e in isa_ops:
+                a = ann.get(e.get("name"))
+                if a:
+                    e["registry"] = a
+            reg["annotations"] = ann
+            _write_json(os.path.join(out_dir, "sglang_kernels_registry.json"), reg)
+            artifacts["sglang_kernels_registry"] = "sglang_kernels_registry.json"
+            pack["l3"]["sglang_kernels_registry"] = summarize(reg, ann)
+            _log(f"  kernel registry: {reg.get('n_ops')} ops / {reg.get('n_specs')} specs "
+                 f"({reg.get('hip_n_ops')} HIP ops), annotated {len(ann)} ops, "
+                 f"matched {sum(1 for v in ann.values() if v.get('registry_ops'))}")
+        else:
+            pack["l3"]["sglang_kernels_registry"] = {"error": str(reg.get("error"))[:300]}
+            _log(f"  WARN kernel registry unavailable: {str(reg.get('error'))[:200]}")
     _write_json(pack_path, pack)
     _write_report(os.path.join(out_dir, "report.md"), pack)
     _log(f"done in {elapsed}s -> {pack_path}")

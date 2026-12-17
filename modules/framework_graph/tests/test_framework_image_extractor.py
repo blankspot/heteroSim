@@ -337,6 +337,44 @@ def main():
         assert cg_info["sim_overrides"]["moe_a2a_backend"] == "mori"
         print("[PASS 6] SGLang exec probe: HIP cuda-graph rules + decode bucket generators")
 
+        # 7. kernel registry inventory: HIP filter + name-hint annotation (pure functions)
+        from modules.framework_graph.src.kernel_registry_probe import (
+            annotate_ops, build_inventory, summarize,
+        )
+        fake_reg = {
+            "ok": True, "sglang_version": "0.5.19.test",
+            "ops": ["layernorm.rmsnorm", "quantization.per_token_group_quant_8bit", "activation.gelu_and_mul"],
+            "specs": [
+                {"op": "layernorm.rmsnorm", "group": "layernorm", "name": "rmsnorm", "backend": "torch",
+                 "target": "sglang.kernels.ops.layernorm:_RMSNORM.forward_native", "caps": [],
+                 "dtypes": ["bfloat16"], "desc": ""},
+                {"op": "layernorm.rmsnorm", "group": "layernorm", "name": "rmsnorm", "backend": "aiter",
+                 "target": "sglang.kernels.ops.layernorm:_RMSNORM.forward_aiter", "caps": [{"device": "hip"}],
+                 "dtypes": ["bfloat16"], "desc": ""},
+                {"op": "quantization.per_token_group_quant_8bit", "group": "quantization",
+                 "name": "per_token_group_quant_8bit", "backend": "triton",
+                 "target": "sglang.kernels.ops.quantization.fp8_kernel:per_token_group_quant_8bit",
+                 "caps": [], "dtypes": [], "desc": ""},
+                {"op": "activation.gelu_and_mul", "group": "activation", "name": "gelu_and_mul",
+                 "backend": "aot", "target": "sgl_kernel:gelu_and_mul", "caps": [{"device": "cuda"}],
+                 "dtypes": [], "desc": ""},
+            ],
+        }
+        inv = build_inventory(fake_reg)
+        assert inv["n_ops"] == 3 and inv["n_specs"] == 4 and inv["hip_n_ops"] == 2
+        assert inv["hip_by_backend"] == {"torch": 1, "aiter": 1, "triton": 1}
+        ann = annotate_ops(inv, ["input_rmsnorm_fp8_quant", "sampler_verify", "unknown_op_xyz"])
+        assert ann["input_rmsnorm_fp8_quant"]["source"] == "explicit"
+        assert set(ann["input_rmsnorm_fp8_quant"]["registry_ops"]) == {
+            "layernorm.rmsnorm", "quantization.per_token_group_quant_8bit"}
+        assert any("aiter" in e["hip_backends"] for e in ann["input_rmsnorm_fp8_quant"]["entries"]
+                   if e["op"] == "layernorm.rmsnorm")
+        assert all(not e["hip_backends"] for e in ann["sampler_verify"]["entries"])
+        assert ann["unknown_op_xyz"]["source"] == "none"
+        sm = summarize(inv, ann)
+        assert sm["annotated_ops"] == 3 and sm["annotated_with_registry_op"] == 1
+        print("[PASS 7] kernel registry probe: HIP filter + DeepSeek op hint annotation")
+
         print("\n=== ALL FRAMEWORK EXTRACTION & END-TO-END DES TESTS PASSED ===")
 
 
