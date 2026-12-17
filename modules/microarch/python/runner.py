@@ -126,6 +126,110 @@ def parse_microarch_output(stdout: str, arch: str, mode: str, elapsed_host_s: fl
 
     ipc = round(insts / float(cycles), 4) if cycles > 0 else 0.0
 
+    fabric_telemetry: Dict[str, object] = {}
+
+    m_ft = re.search(
+        r"\[FabricTopology\]\s+routes=(\d+)\s+remote reqs=(\d+)\s+\(stalled (\d+)\)\s+\|\s+"
+        r"packets=(\d+)\s+tx_bytes=(\d+)\s+\|\s+credit_stall_cycles=(\d+)\s+queue_cycles=(\d+)\s+\|\s+"
+        r"ecn_marks=(\d+)\s+cnp=(\d+)\s+pfc_frames=(\d+)\s+pfc_pause_cycles=(\d+)\s+\|\s+"
+        r"unrouted=(\d+)\s+\|\s+scoreboard_stall_cycles=(\d+)\s+\|\s+"
+        r"fabric_makespan_cycle=(\d+)\s+\(shared clock cycle=(\d+)\)",
+        stdout,
+    )
+    if m_ft:
+        fabric_telemetry["topology"] = {
+            "routes": int(m_ft.group(1)),
+            "remote_reqs": int(m_ft.group(2)),
+            "stalled_reqs": int(m_ft.group(3)),
+            "packets": int(m_ft.group(4)),
+            "tx_bytes": int(m_ft.group(5)),
+            "credit_stall_cycles": int(m_ft.group(6)),
+            "queue_cycles": int(m_ft.group(7)),
+            "ecn_marks": int(m_ft.group(8)),
+            "cnp_sent": int(m_ft.group(9)),
+            "pfc_frames": int(m_ft.group(10)),
+            "pfc_pause_cycles": int(m_ft.group(11)),
+            "unrouted": int(m_ft.group(12)),
+            "scoreboard_stall_cycles": int(m_ft.group(13)),
+            "fabric_makespan_cycle": int(m_ft.group(14)),
+            "shared_clock_cycle": int(m_ft.group(15)),
+        }
+    else:
+        m_fb = re.search(
+            r"\[FabricFeedback\]\s+remote reqs=(\d+)\s+\(stalled (\d+)\)\s+\|\s+"
+            r"packets=(\d+)\s+tx_bytes=(\d+)\s+\|\s+credit_stall_cycles=(\d+)\s+queue_cycles=(\d+)\s+\|\s+"
+            r"scoreboard_stall_cycles=(\d+)\s+\|\s+fabric_makespan_cycle=(\d+)\s+\(shared clock cycle=(\d+)\)",
+            stdout,
+        )
+        if m_fb:
+            fabric_telemetry["feedback"] = {
+                "remote_reqs": int(m_fb.group(1)),
+                "stalled_reqs": int(m_fb.group(2)),
+                "packets": int(m_fb.group(3)),
+                "tx_bytes": int(m_fb.group(4)),
+                "credit_stall_cycles": int(m_fb.group(5)),
+                "queue_cycles": int(m_fb.group(6)),
+                "scoreboard_stall_cycles": int(m_fb.group(7)),
+                "fabric_makespan_cycle": int(m_fb.group(8)),
+                "shared_clock_cycle": int(m_fb.group(9)),
+            }
+
+    m_fa = re.search(
+        r"\[FabricAtomic\]\s+if_atomic_reqs=(\d+)\s+serialize_cycles=(\d+)\s+exec_cycles=(\d+)",
+        stdout,
+    )
+    if m_fa:
+        fabric_telemetry["fabric_atomic"] = {
+            "if_atomic_reqs": int(m_fa.group(1)),
+            "serialize_cycles": int(m_fa.group(2)),
+            "exec_cycles": int(m_fa.group(3)),
+        }
+
+    m_at = re.search(r"\[Atomic\]\s+(.+)", stdout)
+    if m_at:
+        at_kv = {k: int(v) for k, v in re.findall(r"([a-zA-Z0-9_]+)=(\d+)", m_at.group(1))}
+        if at_kv:
+            fabric_telemetry["atomic"] = at_kv
+
+    m_ev = re.search(r"\[Events\]\s+(.+)", stdout)
+    if m_ev:
+        ev_kv = {k: int(v) for k, v in re.findall(r"([a-zA-Z0-9_]+)=(\d+)", m_ev.group(1))}
+        if ev_kv:
+            fabric_telemetry["events"] = ev_kv
+
+    m_sd = re.search(r"\[SDMA\]\s+(.+)", stdout)
+    if m_sd:
+        sd_kv = {k: int(v) for k, v in re.findall(r"([a-zA-Z0-9_]+)=(\d+)", m_sd.group(1))}
+        if sd_kv:
+            fabric_telemetry["sdma"] = sd_kv
+
+    links = []
+    for m_lk in re.finditer(
+        r"\[FabricLink\]\s+(\S+)\s+kind=(\S+)\s+bw=([0-9.]+)GB/s\s+lat=([0-9.]+)us\s+"
+        r"credit=(-?\d+)\s+mtu=(\d+)\s+\|\s+tx_bytes=(\d+)\s+pkts=(\d+)\s+"
+        r"queue_cycles=(\d+)\s+max_queue=(\d+)\s+credit_stall=(\d+)\s+ecn=(\d+)\s+"
+        r"pfc_frames=(\d+)\s+pfc_pause=(\d+)",
+        stdout,
+    ):
+        links.append({
+            "id": m_lk.group(1),
+            "kind": m_lk.group(2),
+            "bw_gbps": float(m_lk.group(3)),
+            "latency_us": float(m_lk.group(4)),
+            "credit_bytes": int(m_lk.group(5)),
+            "mtu_bytes": int(m_lk.group(6)),
+            "tx_bytes": int(m_lk.group(7)),
+            "packets": int(m_lk.group(8)),
+            "queue_cycles": int(m_lk.group(9)),
+            "max_queue_cycles": int(m_lk.group(10)),
+            "credit_stall_cycles": int(m_lk.group(11)),
+            "ecn_marks": int(m_lk.group(12)),
+            "pfc_frames": int(m_lk.group(13)),
+            "pfc_pause_cycles": int(m_lk.group(14)),
+        })
+    if links:
+        fabric_telemetry["links"] = links
+
     return MicroarchMetrics(
         arch=arch,
         mode=mode,
@@ -161,6 +265,7 @@ def parse_microarch_output(stdout: str, arch: str, mode: str, elapsed_host_s: fl
         raw_stdout=stdout,
         host_engine_ms=host_engine_ms,
         elapsed_host_s=round(elapsed_host_s, 4),
+        fabric_telemetry=fabric_telemetry,
     )
 
 

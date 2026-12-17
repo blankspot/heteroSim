@@ -310,6 +310,71 @@ def test_p2_atomic_and_p3a_event_sdma():
     print("PASS [p2_atomic_p3a_event_sdma]: IF atomic unit, coarse downgrade, capability table, event waits, SDMA, signals, bridge")
 
 
+def test_review_new_modules_fixes():
+    """Verify fixes from code review: runner fabric_telemetry parsing, compact TEMPLATE htr_memio_bridge, registry hints, dryrun_pack --no-emit-htr."""
+    from modules.framework_graph.src.kernel_registry_probe import DEEPSEEK_REGISTRY_HINTS
+    from modules.microarch.python.fabric_topology import write_fabric_topology
+    from modules.microarch.python.htr_memio_bridge import evaluate_htr_memio, htr_to_streams
+
+    # 1. Duplicate rope_and_kv_append key fixed
+    assert len(DEEPSEEK_REGISTRY_HINTS.get("rope_and_kv_append") or []) >= 2, (
+        f"rope_and_kv_append hints should be non-empty, got {DEEPSEEK_REGISTRY_HINTS.get('rope_and_kv_append')}"
+    )
+
+    # 2. Compact TEMPLATE / WAVE_FROM / LOOP .htr parsed by htr_memio_bridge + runner fabric_telemetry parsed
+    topo = build_system_topology("mi355x", gpus=4, gpus_per_node=4)
+    runner = MicroarchRunner(threads=2)
+    with tempfile.TemporaryDirectory() as td:
+        compact_htr = os.path.join(td, "compact_tpl.htr")
+        with open(compact_htr, "w", encoding="utf-8") as f:
+            f.write(
+                "TEMPLATE w0\n"
+                "LOOP 2 128\n"
+                "LD 0x10000000 2 sc0\n"
+                "ENDLOOP\n"
+                "ATOMIC 0x20000000 1 sc1 op=add dtype=i32 scope=system\n"
+                "WAITCNT 0 -1\n"
+                "EXIT\n"
+                "ENDTEMPLATE\n"
+                "WG gpu=0 xcd=0 vgprs=32 lds=0 granularity=fine\n"
+                "WAVE_FROM w0 off0=0x0 peer=1\n"
+                "WAVE_FROM w0 off0=0x1000 peer=2\n"
+                "ENDWG\n"
+            )
+        ms, fs, summ = htr_to_streams(compact_htr, num_gpus=4)
+        assert summ["vmem_ops"] == 6, f"Expected 2 waves x (2 LD + 1 ATOMIC) = 6 vmem_ops, got {summ}"
+        assert summ["remote_ops"] == 6 and summ["system_scope_atomics"] == 2
+        assert len(fs.messages) == 6
+        rep = evaluate_htr_memio(compact_htr, topo, fidelity="flow")
+        assert rep["htr_summary"]["vmem_ops"] == 6
+
+        routes = os.path.join(td, "fabric_routes.json")
+        write_fabric_topology(routes, topo)
+        m = runner.run(TraceJob(
+            arch="mi355x-8g", mode="fast", htr_path=compact_htr,
+            extra_args=["--fabric-topology", routes, "--atomic-if-exec", "24"],
+        ))
+        ft = m.fabric_telemetry
+        assert "topology" in ft and ft["topology"]["routes"] == 12
+        assert ft["topology"]["remote_reqs"] >= 6
+        assert "fabric_atomic" in ft and ft["fabric_atomic"]["if_atomic_reqs"] == 2
+        assert "links" in ft and len(ft["links"]) >= 1
+
+        # 3. dryrun_pack host-local with emit_htr=False must not error on primary_loop
+        from tools.dryrun_pack import build_dryrun_pack
+        pack_dir = os.path.join(td, "pack_no_htr")
+        pack = build_dryrun_pack(
+            image="", model="deepseek-r1-671b", gpu="mi300x", gpus=8, parallel="ep8",
+            framework="sglang", out_dir=pack_dir, probe_python=False, container_dryrun=False,
+            emit_htr=False, isa_path=False,
+        )
+        roles = pack["l2"]["roles"]
+        for rname, rinfo in roles.items():
+            assert "primary_loop_error" not in rinfo, f"Unexpected primary_loop_error on {rname}: {rinfo}"
+        assert pack["elapsed_s"] >= 0.0
+    print("PASS [review_new_modules_fixes]: registry hints, compact TEMPLATE bridge, runner fabric_telemetry, dryrun_pack --no-emit-htr")
+
+
 if __name__ == "__main__":
     test_dual_mode_execution_and_analysis()
     test_htr_trace_execution()
@@ -317,4 +382,5 @@ if __name__ == "__main__":
     test_l1_compute_memio_cosim_consistency()
     test_htr_remote_peer_and_fabric_topology()
     test_p2_atomic_and_p3a_event_sdma()
+    test_review_new_modules_fixes()
     print("ALL microarch standalone tests PASSED")

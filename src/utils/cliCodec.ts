@@ -11,6 +11,7 @@ import type {
   WorkloadMode,
 } from '../types';
 import { buildIoConfigForGpu, getGpuPresetSpec } from './hwPresets';
+import { syncPrimaryIslOsl } from './workloadBuckets';
 
 function shellQuote(val: string): string {
   if (!val) return '""';
@@ -387,13 +388,8 @@ export function parseOrchestratorCli(
         const n = Number.parseInt(val, 10);
         if (Number.isFinite(n)) {
           next.isl = n;
-          if (next.workload_buckets && next.workload_buckets.length > 0) {
-            next.workload_buckets = next.workload_buckets.map((b, idx) =>
-              idx === 0 ? { ...b, isl: n, label: `${n} / ${b.osl}` } : { ...b }
-            );
-          } else {
-            next.workload_buckets = [{ id: 'primary', label: `${n} / ${next.osl}`, isl: n, osl: next.osl }];
-          }
+          const targetOsl = next.workload_buckets?.[0]?.osl ?? next.osl;
+          next.workload_buckets = syncPrimaryIslOsl(next.workload_buckets, n, targetOsl);
           appliedFlags.push(flag);
         }
         break;
@@ -402,13 +398,8 @@ export function parseOrchestratorCli(
         const n = Number.parseInt(val, 10);
         if (Number.isFinite(n)) {
           next.osl = n;
-          if (next.workload_buckets && next.workload_buckets.length > 0) {
-            next.workload_buckets = next.workload_buckets.map((b, idx) =>
-              idx === 0 ? { ...b, osl: n, label: `${b.isl} / ${n}` } : { ...b }
-            );
-          } else {
-            next.workload_buckets = [{ id: 'primary', label: `${next.isl} / ${n}`, isl: next.isl, osl: n }];
-          }
+          const targetIsl = next.workload_buckets?.[0]?.isl ?? next.isl;
+          next.workload_buckets = syncPrimaryIslOsl(next.workload_buckets, targetIsl, n);
           appliedFlags.push(flag);
         }
         break;
@@ -551,18 +542,39 @@ export function parseOrchestratorCli(
 }
 
 export function formatL1Cli(req: L1MicroarchRequest): string {
+  const traceArg = req.trace.trim()
+    ? `--trace ${shellQuote(req.trace.trim())}`
+    : req.trace_preset && req.trace_preset !== 'none'
+      ? `--trace <preset_${req.trace_preset}.htr>`
+      : `--workload ${shellQuote(req.workload)}`;
   const parts = [
     'python3 -m modules.microarch.python.cli',
     `--mode ${req.mode}`,
     `--arch ${shellQuote(req.arch)}`,
-    req.trace.trim() ? `--trace ${shellQuote(req.trace.trim())}` : `--workload ${shellQuote(req.workload)}`,
+    traceArg,
     `--backend ${req.backend}`,
     `--threads ${req.threads}`,
   ];
   if (req.cal_file.trim()) parts.push(`--cal-file ${shellQuote(req.cal_file.trim())}`);
   if (req.no_cal) parts.push('--no-cal');
   if (req.compare_modes) parts.push('--compare-modes');
+  if (req.fabric_topology_enabled) {
+    parts.push(
+      `--fabric-topology-arch ${req.fabric_topology_arch || 'mi355x'}`,
+      `--fabric-topology-gpus ${req.fabric_topology_gpus || 8}`
+    );
+  }
+  if (req.run_htr_memio && (req.trace.trim() || (req.trace_preset && req.trace_preset !== 'none'))) {
+    parts.push('--htr-memio-out htr_memio.json');
+  }
   parts.push('--analyze');
+  const extras: string[] = [];
+  if (req.fabric_topology_enabled && req.fabric_dcqcn) extras.push('--fabric-dcqcn 1');
+  if (req.fabric_topology_enabled && req.fabric_pfc) extras.push('--fabric-pfc 1');
+  if (req.atomic_if_exec && req.atomic_if_exec > 0) extras.push(`--atomic-if-exec ${req.atomic_if_exec}`);
+  if (req.coarse_granularity) extras.push('--coarse-granularity 1');
+  if (req.sdma_doorbell && req.sdma_doorbell > 0) extras.push(`--sdma-doorbell ${req.sdma_doorbell}`);
+  if (extras.length > 0) parts.push('--extra', ...extras);
   return parts.join(' ');
 }
 

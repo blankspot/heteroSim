@@ -189,12 +189,12 @@ def _collect_l2_l1_plan(bundle_dict, manifest_path, out_dir, gpu, gpus, emit_htr
             by_name[fn] = (role, ent)
 
     isa = None
-    if emit_htr:
-        try:
-            from modules.kernel_isa.src import isa_extractor as isa  # noqa: F401
-        except Exception as exc:
+    try:
+        from modules.kernel_isa.src import isa_extractor as isa  # noqa: F401
+    except Exception as exc:
+        if emit_htr:
             _log(f"WARN: isa_extractor unavailable, skip .htr emission: {exc}")
-            isa = None
+        isa = None
 
     trace_dir = os.path.join(out_dir, "traces")
 
@@ -281,12 +281,12 @@ def _collect_l2_l1_plan(bundle_dict, manifest_path, out_dir, gpu, gpus, emit_htr
                     item[k] = ment.get(k)
             if isinstance(ment.get("audit"), dict):
                 item["audit"] = ment["audit"]
-        if path:
+        if path and isa is not None:
             try:
                 item["primary_loop"] = isa.inspect_co_primary_loop(path)
             except Exception as exc:
                 item["primary_loop_error"] = f"{type(exc).__name__}: {exc}"
-            if isa is not None:
+            if emit_htr:
                 try:
                     os.makedirs(trace_dir, exist_ok=True)
                     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", key)
@@ -577,8 +577,8 @@ def build_dryrun_pack(
 
     # --- Step 1: CPU-only runtime probe inside the image -------------------
     probe = {}
-    if probe_python:
-        _log("step 1/5: CPU-only runtime probe in container ...")
+    if probe_python and image:
+        _log("step 1/7: CPU-only runtime probe in container ...")
         probe = _run_cpu_python_probe_in_docker(image, fw) or {}
         probe_path = os.path.join(out_dir, "runtime_probe.json")
         _write_json(probe_path, probe)
@@ -587,14 +587,17 @@ def build_dryrun_pack(
              f"field_counts={probe.get('field_counts')}")
 
     # --- Step 2: Framework profile (AST + env + probe + launch cmd) -------
-    _log("step 2/5: extract framework profile (docker AST + env + probe + launch cmd) ...")
-    try:
-        profile = extract_framework_profile(
-            from_docker=image, launch_cmd=launch_cmd, probe_python=bool(probe),
-            probe_data=probe or None, framework_hint=fw,
-        )
-    except Exception as exc:  # image without docker access? fall back to launch-cmd-only defaults
-        _log(f"WARN: docker profile extraction failed ({type(exc).__name__}: {exc}); falling back to launch-cmd only")
+    _log("step 2/7: extract framework profile (docker AST + env + probe + launch cmd) ...")
+    if image:
+        try:
+            profile = extract_framework_profile(
+                from_docker=image, launch_cmd=launch_cmd, probe_python=bool(probe),
+                probe_data=probe or None, framework_hint=fw,
+            )
+        except Exception as exc:  # image without docker access? fall back to launch-cmd-only defaults
+            _log(f"WARN: docker profile extraction failed ({type(exc).__name__}: {exc}); falling back to launch-cmd only")
+            profile = extract_framework_profile(launch_cmd=launch_cmd, framework_hint=fw)
+    else:
         profile = extract_framework_profile(launch_cmd=launch_cmd, framework_hint=fw)
     profile_path = os.path.join(out_dir, "framework_profile.json")
     _write_json(profile_path, profile)
@@ -605,7 +608,7 @@ def build_dryrun_pack(
     deepseek_info = None
     deepseek_summary = {}
     if "deepseek" in str(model).lower() and fw == "sglang" and image:
-        _log("step 2b/5: DeepSeek-R1 execution probe (model structure, ops, torch.compile, HIP graph) ...")
+        _log("step 2b/7: DeepSeek-R1 execution probe (model structure, ops, torch.compile, HIP graph) ...")
         try:
             from modules.framework_graph.src.sglang_exec_probe import (
                 apply_overrides_to_profile, build_deepseek_exec_info,
@@ -642,7 +645,7 @@ def build_dryrun_pack(
     graph_source = ""
     dryrun_meta = {"attempted": False}
     if container_dryrun and image:
-        _log("step 3/5: container dry-run (sglang/vllm meta probe) ...")
+        _log("step 3/7: container dry-run (sglang/vllm meta probe) ...")
         dryrun_meta["attempted"] = True
         tmp_graph = os.path.join(out_dir, "execution_graph.json")
         res = _run_container_sglang_dryrun(
@@ -666,7 +669,7 @@ def build_dryrun_pack(
         dryrun_meta["skipped"] = True
 
     # --- Step 4: FrameworkBundle (L3 契约) ---------------------------------
-    _log("step 4/5: build FrameworkBundle ...")
+    _log("step 4/7: build FrameworkBundle ...")
     bundle = build_framework_bundle(
         mode="cycle", model=model, gpu=gpu_key, parallel=parallel,
         precision=precision, kv_dtype=kv_dtype,
@@ -709,7 +712,7 @@ def build_dryrun_pack(
         gpu_cfg = {"error": f"{type(exc).__name__}: {exc}"}
 
     # --- Step 5: L2/L1 plan (kernel roles, .co audit, .htr traces) --------
-    _log("step 5/5: L2/L1 plan (.co roles, primary loops, .htr traces) ...")
+    _log("step 5/7: L2/L1 plan (.co roles, primary loops, .htr traces) ...")
     l2l1 = _collect_l2_l1_plan(
         bd, manifest_path, out_dir, gpu_key, gpus, emit_htr=emit_htr,
         htr_ctas=htr_ctas, htr_waves=htr_waves, htr_loop_iters=htr_loop_iters,
@@ -892,6 +895,9 @@ def build_dryrun_pack(
             for grp in ("framework_ops", "aux_kernels"):
                 isa_ops.extend((pack.get("isa_path") or {}).get(grp) or [])
             names = [e.get("name") for e in isa_ops if e.get("name")]
+            if not names:
+                # Fallback when --no-isa-path is used: annotate unique L2 ops from the execution graph
+                names = list(dict.fromkeys(o.get("name") for o in (l2l1.get("ops") or []) if o.get("name")))
             ann = annotate_ops(reg, names)
             for e in isa_ops:
                 a = ann.get(e.get("name"))
@@ -907,6 +913,8 @@ def build_dryrun_pack(
         else:
             pack["l3"]["sglang_kernels_registry"] = {"error": str(reg.get("error"))[:300]}
             _log(f"  WARN kernel registry unavailable: {str(reg.get('error'))[:200]}")
+    elapsed = round(time.perf_counter() - t0, 3)
+    pack["elapsed_s"] = elapsed
     _write_json(pack_path, pack)
     _write_report(os.path.join(out_dir, "report.md"), pack)
     _log(f"done in {elapsed}s -> {pack_path}")
@@ -915,9 +923,9 @@ def build_dryrun_pack(
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="Zero-GPU dry-run capture pack (L1~L4 simulation inputs) from a framework Docker image"
+        description="Zero-GPU dry-run capture pack (L1~L4 simulation inputs) from a framework Docker image or host spec"
     )
-    ap.add_argument("--image", required=True, help="Framework Docker image, e.g. lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915")
+    ap.add_argument("--image", default="", help="Optional framework Docker image (omit for host-local zero-Docker pack)")
     ap.add_argument("--model", default="deepseek-r1-671b", help="Built-in preset or HF config.json path")
     ap.add_argument("--gpu", default="mi300x", help="mi300x | mi325x | mi350x | mi355x")
     ap.add_argument("--gpus", type=int, default=8, help="Total GPUs in the target deployment (default 8)")

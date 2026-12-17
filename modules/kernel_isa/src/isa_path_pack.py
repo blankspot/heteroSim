@@ -234,10 +234,12 @@ class CoStore:
         self._torch_index = None
         self._torch_entries_meta = []
         self._torch_bin = os.path.join(self.cache_dir, f"torch_blobs_{self.arch}.bin")
-        self.arch = arch
-        self.repo_root = repo_root
         self.htr_ctas = 1
         self.htr_waves = 1
+
+    def cleanup(self):
+        if self.tmp and os.path.isdir(self.tmp):
+            shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _tag(self, s):
         return re.sub(r"[^A-Za-z0-9_.-]+", "_", s)[:100]
@@ -589,9 +591,13 @@ class CoStore:
 
     def resolve_hipblaslt_fp8(self, tag, patterns=None):
         bar = "B8NF8NS"
+        arch = self.arch or "gfx942"
         patterns = patterns or [rf"Cijk_Ailk_Bljk_{bar}", rf"Cijk_Ailk_Bjlk_{bar}", r"Cijk.*B8NF8N", r"Cijk"]
-        cands = sorted(glob.glob("/opt/rocm/lib/hipblaslt/library/*F8NF8N*gfx942*.co"))
-        cands += sorted(glob.glob("/opt/rocm/lib/hipblaslt/library/*B8N*gfx942*.co"))
+        cands = sorted(glob.glob(f"/opt/rocm/lib/hipblaslt/library/*F8NF8N*{arch}*.co"))
+        cands += sorted(glob.glob(f"/opt/rocm/lib/hipblaslt/library/*B8N*{arch}*.co"))
+        cands += sorted(glob.glob(f"/opt/rocm/lib/hipblaslt/library/*F8*{arch}*.co"))
+        # Deduplicate while preserving preference order
+        cands = list(dict.fromkeys(cands))
         for f in cands:
             try:
                 data = open(f, "rb").read()
@@ -601,7 +607,7 @@ class CoStore:
             for raw in iter_ccob_bundles(data):
                 for bundle in parse_clang_bundles(raw):
                     for tid, blob in bundle:
-                        if "amdgcn" in tid and self.arch in tid and blob[:4] == b"\x7fELF":
+                        if "amdgcn" in tid and arch in tid and blob[:4] == b"\x7fELF":
                             elfs.append(blob)
             if not elfs:
                 continue
@@ -616,15 +622,18 @@ class CoStore:
                             "kernel_symbol": sym, "func_size": sz, "elfs_in_so": len(elfs),
                             "kernel_filter": sym,
                             "instantiation": {"dtype": "float8_e4m3fnuz",
+                                              "arch": arch,
                                               "layout": "Ailk_Bjlk" if "Ailk_Bjlk" in sym else "Ailk_Bljk",
                                               "tensile_library": os.path.basename(f)}}, None
-        return None, "no hipBLASLt FP8 gfx942 code object found"
+        return None, f"no hipBLASLt FP8 {arch} code object found"
 
     def resolve_rocblas(self, tag, patterns=None):
+        arch = self.arch or "gfx942"
         patterns = patterns or ["Cijk_Ailk_Bljk_BBS", "Cijk.*BBS", "Cijk"]
-        cands = sorted(glob.glob("/opt/rocm/lib/rocblas/library/TensileLibrary_Type_BB_HPA_*Ailk_Bljk*gfx942*.hsaco"))
-        cands += sorted(glob.glob("/opt/rocm/lib/rocblas/library/TensileLibrary_Type_BB_HPA_*gfx942*.hsaco"))
-        cands += sorted(glob.glob("/opt/rocm/lib/rocblas/library/Kernels.so-*gfx942*.hsaco"))
+        cands = sorted(glob.glob(f"/opt/rocm/lib/rocblas/library/TensileLibrary_Type_BB_HPA_*Ailk_Bljk*{arch}*.hsaco"))
+        cands += sorted(glob.glob(f"/opt/rocm/lib/rocblas/library/TensileLibrary_Type_BB_HPA_*{arch}*.hsaco"))
+        cands += sorted(glob.glob(f"/opt/rocm/lib/rocblas/library/Kernels.so-*{arch}*.hsaco"))
+        cands = list(dict.fromkeys(cands))
         for f in cands:
             try:
                 blob = open(f, "rb").read()
@@ -639,7 +648,7 @@ class CoStore:
                 co = self.write_co(f"{tag}_rocblas", blob)
                 return {"backend": "rocblas", "source": os.path.basename(f), "co": co,
                         "kernel_symbol": sym, "func_size": sz, "elfs_in_so": 1, "kernel_filter": sym}, None
-        return None, "no rocBLAS gfx942 BF16 GEMM code object found"
+        return None, f"no rocBLAS {arch} BF16 GEMM code object found"
 
     def resolve_asset_co(self, rel_or_name):
         cands = []
@@ -1358,10 +1367,13 @@ def main(argv=None):
         "gaps": gaps,
     }
     jp = os.path.join(out_dir, "isa_path.json")
-    with open(jp, "w", encoding="utf-8") as f:
-        json.dump(out, f, indent=2, ensure_ascii=False)
-    _log(f"done {out['elapsed_s']}s: {json.dumps(summary, ensure_ascii=False)}")
-    _log(f"-> {os.path.relpath(jp, REPO_ROOT) if jp.startswith(REPO_ROOT) else jp}")
+    try:
+        with open(jp, "w", encoding="utf-8") as f:
+            json.dump(out, f, indent=2, ensure_ascii=False)
+        _log(f"done {out['elapsed_s']}s: {json.dumps(summary, ensure_ascii=False)}")
+        _log(f"-> {os.path.relpath(jp, REPO_ROOT) if jp.startswith(REPO_ROOT) else jp}")
+    finally:
+        store.cleanup()
     return 0
 
 

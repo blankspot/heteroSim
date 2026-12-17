@@ -60,9 +60,117 @@ def atomic_if_supported(op: str, dtype: str) -> bool:
     return False
 
 
+def _parse_inst_line(tok: List[str]) -> Optional[Dict[str, Any]]:
+    head = tok[0]
+    if head == "SDMA":
+        return {
+            "op": "SDMA",
+            "src": _u64(tok[1]) if len(tok) > 1 else 0,
+            "addr": _u64(tok[2]) if len(tok) > 2 else 0,
+            "bytes": _u64(tok[3]) if len(tok) > 3 else 0,
+            "attrs": _attrs(tok[4:]),
+        }
+    if head in VMEM_OPS:
+        return {
+            "op": head,
+            "addr": _u64(tok[1]) if len(tok) > 1 else 0,
+            "nlines": int(tok[2], 0) if len(tok) > 2 and "=" not in tok[2] else 1,
+            "attrs": _attrs(tok[3:]),
+        }
+    if head == "ADDRSTREAM":
+        # ADDRSTREAM [peer=P] addr0 addr1 ...
+        attrs: Dict[str, str] = {}
+        addrs: List[int] = []
+        for t in tok[1:]:
+            if "=" in t:
+                k, v = t.split("=", 1)
+                attrs[k.strip()] = v.strip()
+            else:
+                addrs.append(_u64(t))
+        return {"op": "ADDRSTREAM", "addrs": addrs, "attrs": attrs}
+    return None
+
+
+def _expand_wave_ops(
+    raw_ops: List[Dict[str, Any]],
+    *,
+    wave_peer: Optional[str] = None,
+    offs: Optional[Dict[int, int]] = None,
+    max_expand_iters: int = 64,
+) -> List[Dict[str, Any]]:
+    """Expand LOOP/ENDLOOP and ADDRSTREAM into flat memory/SDMA operations."""
+    expanded: List[Dict[str, Any]] = []
+    addr_stream: List[int] = []
+    addr_stream_peer: Optional[str] = None
+    addr_idx = 0
+    off_map = offs or {}
+    va_mask = (1 << GPU_SHIFT) - 1
+
+    def _emit_one(ins: Dict[str, Any], loop_off: int) -> None:
+        nonlocal addr_stream, addr_stream_peer, addr_idx
+        op = ins["op"]
+        if op == "ADDRSTREAM":
+            addr_stream = list(ins.get("addrs") or [])
+            addr_stream_peer = (ins.get("attrs") or {}).get("peer")
+            addr_idx = 0
+            return
+        attrs = dict(ins.get("attrs") or {})
+        base_addr = int(ins.get("addr", 0))
+        # Apply optional template off0..off3 shift using local VA mask so offsets never bleed into GPU bits
+        region = (base_addr >> 32) & 0x3
+        t_off = off_map.get(region, 0)
+        if op in VMEM_OPS and addr_stream and addr_idx < len(addr_stream):
+            eff_addr = addr_stream[addr_idx]
+            addr_idx += 1
+            if "peer" not in attrs and addr_stream_peer is not None:
+                attrs["peer"] = addr_stream_peer
+        else:
+            hi = base_addr & ~va_mask
+            lo = (base_addr + t_off + loop_off) & va_mask
+            eff_addr = hi | lo
+        if "peer" not in attrs and wave_peer is not None:
+            attrs["peer"] = wave_peer
+        rec = dict(ins)
+        rec["addr"] = eff_addr
+        rec["attrs"] = attrs
+        expanded.append(rec)
+
+    i = 0
+    n = len(raw_ops)
+    while i < n:
+        ins = raw_ops[i]
+        if ins["op"] == "LOOP":
+            iters = min(max(1, int(ins.get("iters", 1))), max_expand_iters)
+            stride = int(ins.get("stride", 0))
+            body: List[Dict[str, Any]] = []
+            depth = 1
+            i += 1
+            while i < n and depth > 0:
+                if raw_ops[i]["op"] == "LOOP":
+                    depth += 1
+                elif raw_ops[i]["op"] == "ENDLOOP":
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                body.append(raw_ops[i])
+                i += 1
+            for it in range(iters):
+                for b in body:
+                    if b["op"] not in ("LOOP", "ENDLOOP"):
+                        _emit_one(b, it * stride)
+            continue
+        if ins["op"] != "ENDLOOP":
+            _emit_one(ins, 0)
+        i += 1
+    return expanded
+
+
 def parse_htr(path: str) -> List[Dict[str, Any]]:
-    """Parse the subset of `.htr` needed for memory / fabric analysis."""
+    """Parse `.htr` traces (including compact `TEMPLATE`/`WAVE_FROM`, `LOOP`, and `ADDRSTREAM`)."""
     workgroups: List[Dict[str, Any]] = []
+    templates: Dict[str, List[Dict[str, Any]]] = {}
+    cur_template: Optional[List[Dict[str, Any]]] = None
     cur_wg: Optional[Dict[str, Any]] = None
     cur_wave: Optional[List[Dict[str, Any]]] = None
     with open(path, "r", encoding="utf-8") as f:
@@ -72,7 +180,12 @@ def parse_htr(path: str) -> List[Dict[str, Any]]:
                 continue
             tok = line.split()
             head = tok[0]
-            if head == "WG":
+            if head == "TEMPLATE" and len(tok) > 1:
+                cur_template = []
+                templates[tok[1]] = cur_template
+            elif head == "ENDTEMPLATE":
+                cur_template = None
+            elif head == "WG":
                 a = _attrs(tok[1:])
                 cur_wg = {
                     "gpu": int(a.get("gpu", 0)),
@@ -85,28 +198,39 @@ def parse_htr(path: str) -> List[Dict[str, Any]]:
                 cur_wg = None
             elif head == "WAVE":
                 cur_wave = []
-                if cur_wg is not None:
-                    cur_wg["waves"].append(cur_wave)
             elif head == "ENDWAVE":
+                if cur_wg is not None and cur_wave is not None:
+                    cur_wg["waves"].append(_expand_wave_ops(cur_wave))
                 cur_wave = None
-            elif head in VMEM_OPS or head == "SDMA":
-                if cur_wave is None:
+            elif head == "WAVE_FROM" and len(tok) > 1:
+                if cur_wg is not None:
+                    tname = tok[1]
+                    a = _attrs(tok[2:])
+                    offs: Dict[int, int] = {}
+                    for k, v in a.items():
+                        if k.startswith("off") and k[3:].isdigit():
+                            offs[int(k[3:])] = _u64(v)
+                    tpl_ops = templates.get(tname, [])
+                    cur_wg["waves"].append(
+                        _expand_wave_ops(tpl_ops, wave_peer=a.get("peer"), offs=offs)
+                    )
+            elif head == "LOOP":
+                target = cur_template if cur_template is not None else cur_wave
+                if target is not None:
+                    iters = int(tok[1], 0) if len(tok) > 1 else 1
+                    stride = int(tok[2], 0) if len(tok) > 2 else 0
+                    target.append({"op": "LOOP", "iters": iters, "stride": stride})
+            elif head == "ENDLOOP":
+                target = cur_template if cur_template is not None else cur_wave
+                if target is not None:
+                    target.append({"op": "ENDLOOP"})
+            else:
+                target = cur_template if cur_template is not None else cur_wave
+                if target is None:
                     continue
-                if head == "SDMA":
-                    cur_wave.append({
-                        "op": "SDMA",
-                        "src": _u64(tok[1]) if len(tok) > 1 else 0,
-                        "addr": _u64(tok[2]) if len(tok) > 2 else 0,
-                        "bytes": _u64(tok[3]) if len(tok) > 3 else 0,
-                        "attrs": _attrs(tok[4:]),
-                    })
-                else:
-                    cur_wave.append({
-                        "op": head,
-                        "addr": _u64(tok[1]) if len(tok) > 1 else 0,
-                        "nlines": int(tok[2], 0) if len(tok) > 2 and "=" not in tok[2] else 1,
-                        "attrs": _attrs(tok[3:]),
-                    })
+                parsed = _parse_inst_line(tok)
+                if parsed is not None:
+                    target.append(parsed)
     return workgroups
 
 
@@ -236,6 +360,8 @@ def htr_to_streams(path: str,
 def evaluate_htr_memio(path: str, topology, *, fidelity: str = "flow", **kwargs: Any) -> Dict[str, Any]:
     """Run the `.htr`-derived streams through `simulate_memio` (coherence / atomic / fabric)."""
     from .memio import simulate_memio
+    if "num_gpus" not in kwargs or kwargs["num_gpus"] is None:
+        kwargs["num_gpus"] = int(getattr(topology, "gpus", 8) or 8)
     mem_stream, fab_stream, summary = htr_to_streams(path, **kwargs)
     rep = simulate_memio(topology, mem_stream=mem_stream, fabric_stream=fab_stream, fidelity=fidelity)
     rep["htr_summary"] = summary

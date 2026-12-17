@@ -893,7 +893,7 @@ function runPythonStreamed(
   });
 }
 
-type JobKind = 'simulate' | 'compare' | 'alignment' | 'l1' | 'l2' | 'l3' | 'l4';
+type JobKind = 'simulate' | 'compare' | 'alignment' | 'l1' | 'l2' | 'l3' | 'l4' | 'dryrun_pack';
 
 interface InternalJob {
   id: string;
@@ -2052,17 +2052,91 @@ async function createServer() {
   // Standalone Layer Execution Endpoints (L1 ~ L4)
   // -------------------------------------------------------------------------
 
+  const L1_TRACE_PRESETS: Record<string, string> = {
+    peer_remote: [
+      '# P0/P1 Peer Remote LD/ST + ADDRSTREAM Demo Trace (GPU0 -> GPU1 & GPU2)',
+      'WG gpu=0 xcd=0 vgprs=48 lds=0 granularity=fine',
+      'WAVE',
+      'LOOP 8 256',
+      'LD 0x10000000 4 sc0 peer=1',
+      'ST 0x10000400 2 sc1 peer=1',
+      'ENDLOOP',
+      'WAITCNT 0 -1',
+      'EXIT',
+      'ENDWAVE',
+      'WAVE',
+      'ADDRSTREAM peer=2 0x20000000 0x20000080 0x20000100 0x20000180',
+      'LOOP 4 128',
+      'LD 0x30000000 4 sc0',
+      'ENDLOOP',
+      'WAITCNT 0 -1',
+      'EXIT',
+      'ENDWAVE',
+      'ENDWG',
+      '',
+    ].join('\n'),
+    if_atomic: [
+      '# P2 Infinity-Fabric System-Scope Atomic Contention & Capability Demo Trace',
+      'WG gpu=0 xcd=0 vgprs=48 lds=0 granularity=fine',
+      'WAVE',
+      'ATOMIC 0x10000000 1 sc1 op=add dtype=i32 scope=system peer=1',
+      'ATOMIC 0x10000000 1 sc1 op=add dtype=f32 scope=system peer=1',
+      'ATOMIC 0x10000080 1 sc1 op=min dtype=f32 scope=system peer=2',
+      'WAITCNT 0 -1',
+      'EXIT',
+      'ENDWAVE',
+      'WAVE',
+      'ATOMIC 0x10000000 1 sc1 op=add dtype=i32 scope=system peer=1',
+      'ATOMIC 0x10000000 1 sc1 op=cas dtype=i64 scope=system peer=1',
+      'WAITCNT 0 -1',
+      'EXIT',
+      'ENDWAVE',
+      'ENDWG',
+      '',
+    ].join('\n'),
+    sdma_signal: [
+      '# P3-A Async SDMA Remote Put + Signal Wait/Wake Synchronization Demo Trace',
+      'WG gpu=0 xcd=0 vgprs=48 lds=0 granularity=fine',
+      'WAVE',
+      'SDMA 0x10000000 0x30000000 65536 peer=1 signal=0x20000000:1',
+      'ALU',
+      'ALU',
+      'LABEL spin',
+      'CBR spin wait=0x20000000 until=1 op=ge',
+      'ALU',
+      'SDMA_QUIET',
+      'EXIT',
+      'ENDWAVE',
+      'ENDWG',
+      '',
+    ].join('\n'),
+  };
+
   app.post('/api/layers/l1', async (req, res) => {
     const body = req.body ?? {};
     const mode = sanitizeMode(body.mode, 'cycle');
     const arch = ALLOWED_L1_ARCHS.has(String(body.arch)) ? String(body.arch) : 'mi300x-hf';
     const workload = ALLOWED_L1_WORKLOADS.has(String(body.workload)) ? String(body.workload) : 'moe-decode';
     const trace = sanitizeSafeText(body.trace, 256);
+    const tracePreset = ['peer_remote', 'if_atomic', 'sdma_signal'].includes(String(body.trace_preset))
+      ? String(body.trace_preset)
+      : 'none';
     const backend = body.backend === 'gpu' ? 'gpu' : 'cpu';
     const threads = sanitizeInt(body.threads, 1, 128, Math.max(1, Math.min(8, os.cpus().length || 4)));
     const calFile = sanitizeSafeText(body.cal_file, 256);
     const noCal = Boolean(body.no_cal);
     const compareModes = Boolean(body.compare_modes);
+    const fabricTopoEnabled = Boolean(body.fabric_topology_enabled);
+    const fabricTopoArch = ALLOWED_GPUS.has(String(body.fabric_topology_arch))
+      ? String(body.fabric_topology_arch)
+      : 'mi355x';
+    const fabricTopoGpus = sanitizeInt(body.fabric_topology_gpus, 2, 64, 8);
+    const fabricDcqcn = Boolean(body.fabric_dcqcn);
+    const fabricPfc = Boolean(body.fabric_pfc);
+    const atomicIfExec = sanitizeInt(body.atomic_if_exec, 0, 2000, 0);
+    const coarseGranularity = Boolean(body.coarse_granularity);
+    const sdmaDoorbell = sanitizeInt(body.sdma_doorbell, 0, 10000, 0);
+    const runHtrMemio = Boolean(body.run_htr_memio);
     const isAsync = req.query.async === '1' || body.async === true;
 
     const executeL1 = async (ctx: {
@@ -2075,8 +2149,22 @@ async function createServer() {
         await ensureHeterosimCpu();
       }
 
+      let effectiveTraceAbs = '';
+      let generatedTraceRelPath = '';
+      if (trace) {
+        const safeTrace = resolveSafeArtifactPath(trace);
+        if (!safeTrace) throw new Error('Invalid trace path outside workspace.');
+        effectiveTraceAbs = safeTrace;
+      } else if (tracePreset !== 'none' && L1_TRACE_PRESETS[tracePreset]) {
+        effectiveTraceAbs = path.join(absDir, `preset_${tracePreset}.htr`);
+        await fs.writeFile(effectiveTraceAbs, L1_TRACE_PRESETS[tracePreset], 'utf-8');
+        generatedTraceRelPath = path.relative(REPO_ROOT, effectiveTraceAbs).split(path.sep).join('/');
+      }
+
       const outJson = path.join(absDir, 'l1_metrics.json');
       const outMd = path.join(absDir, 'l1_report.md');
+      const memioJson = path.join(absDir, 'htr_memio.json');
+      const routesJson = path.join(absDir, 'fabric_routes.json');
       const args = [
         '-m',
         'modules.microarch.python.cli',
@@ -2094,10 +2182,8 @@ async function createServer() {
         outMd,
         '--analyze',
       ];
-      if (trace) {
-        const safeTrace = resolveSafeArtifactPath(trace);
-        if (!safeTrace) throw new Error('Invalid trace path outside workspace.');
-        args.push('--trace', safeTrace);
+      if (effectiveTraceAbs) {
+        args.push('--trace', effectiveTraceAbs);
       } else {
         args.push('--workload', workload);
       }
@@ -2107,8 +2193,35 @@ async function createServer() {
       }
       if (noCal) args.push('--no-cal');
       if (compareModes) args.push('--compare-modes');
+      if (fabricTopoEnabled) {
+        args.push(
+          '--fabric-topology-arch',
+          fabricTopoArch,
+          '--fabric-topology-gpus',
+          String(fabricTopoGpus),
+          '--fabric-gpus-per-node',
+          String(Math.min(8, fabricTopoGpus))
+        );
+      }
+      if (runHtrMemio && effectiveTraceAbs) {
+        args.push('--htr-memio-out', memioJson);
+      }
 
-      ctx.onProgress?.({ stage: `Running L1 Microarch (${mode} · ${arch} · ${trace ? path.basename(trace) : workload})` });
+      const extraFlags: string[] = [];
+      if (fabricTopoEnabled) {
+        if (fabricDcqcn) extraFlags.push('--fabric-dcqcn', '1');
+        if (fabricPfc) extraFlags.push('--fabric-pfc', '1');
+      }
+      if (atomicIfExec > 0) extraFlags.push('--atomic-if-exec', String(atomicIfExec));
+      if (coarseGranularity) extraFlags.push('--coarse-granularity', '1');
+      if (sdmaDoorbell > 0) extraFlags.push('--sdma-doorbell', String(sdmaDoorbell));
+      if (extraFlags.length > 0) {
+        args.push('--extra', ...extraFlags);
+      }
+
+      ctx.onProgress?.({
+        stage: `Running L1 Microarch (${mode} · ${arch} · ${effectiveTraceAbs ? path.basename(effectiveTraceAbs) : workload})`,
+      });
       await runPythonStreamed(args, {
         timeoutMs: 300_000,
         signal: ctx.signal,
@@ -2121,10 +2234,26 @@ async function createServer() {
         .readFile(analysisPath, 'utf-8')
         .then((s) => JSON.parse(s))
         .catch(() => ({}));
+      const htrMemio =
+        runHtrMemio && effectiveTraceAbs
+          ? await fs
+              .readFile(memioJson, 'utf-8')
+              .then((s) => JSON.parse(s))
+              .catch(() => null)
+          : null;
       const md = await fs.readFile(outMd, 'utf-8').catch(() => '');
       const artifacts = await collectArtifacts([
-        { absPath: outJson, layer: 'l1', description: 'L1 MicroarchMetrics output JSON (cycles, stalls, caches, roofline)' },
+        { absPath: outJson, layer: 'l1', description: 'L1 MicroarchMetrics JSON (cycles, stalls, caches, fabric telemetry)' },
         { absPath: analysisPath, layer: 'l1', description: 'L1 bottleneck analysis & optional cycle-vs-fast comparison JSON' },
+        ...(generatedTraceRelPath
+          ? [{ absPath: effectiveTraceAbs, layer: 'l1' as const, description: `Generated .htr demo trace (${tracePreset})` }]
+          : []),
+        ...(fabricTopoEnabled
+          ? [{ absPath: routesJson, layer: 'l1' as const, description: 'SystemTopology fabric_routes.json consumed by heterosim_cpu' }]
+          : []),
+        ...(htrMemio
+          ? [{ absPath: memioJson, layer: 'l1' as const, description: 'HTR-to-MemIO coherence, IF atomic capability & fabric bridge JSON' }]
+          : []),
         { absPath: outMd, layer: 'l1', description: 'L1 Markdown report' },
       ]);
 
@@ -2136,6 +2265,8 @@ async function createServer() {
         metrics,
         analysis: analysisPayload.analysis ?? null,
         mode_comparison: analysisPayload.mode_comparison ?? null,
+        htr_memio: htrMemio,
+        generated_trace_rel_path: generatedTraceRelPath || undefined,
         markdown: md,
       };
     };
@@ -2752,6 +2883,251 @@ async function createServer() {
     } catch (err) {
       if (res.writableEnded || abortCtrl.signal.aborted) return;
       const formatted = formatPythonError(err, 'Comparison failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Zero-GPU Dry-Run Capture Pack & Execution / ISA Pack Endpoints
+  // -------------------------------------------------------------------------
+  let cachedDockerAvailable: boolean | null = null;
+  async function checkDockerAvailable(): Promise<boolean> {
+    if (cachedDockerAvailable !== null) return cachedDockerAvailable;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const proc = spawn('docker', ['--version'], { stdio: 'ignore' });
+        proc.on('error', reject);
+        proc.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`exit ${code}`))));
+      });
+      cachedDockerAvailable = true;
+    } catch {
+      cachedDockerAvailable = false;
+    }
+    return cachedDockerAvailable;
+  }
+
+  let cachedRegistryHints: Record<string, string[]> | null = null;
+  async function loadDeepSeekRegistryHints(): Promise<Record<string, string[]>> {
+    if (cachedRegistryHints) return cachedRegistryHints;
+    try {
+      const py = `import json; from modules.framework_graph.src.kernel_registry_probe import DEEPSEEK_REGISTRY_HINTS; print(json.dumps(DEEPSEEK_REGISTRY_HINTS))`;
+      const { stdout } = await runPythonStreamed(['-c', py], { timeoutMs: 15_000 });
+      cachedRegistryHints = JSON.parse(stdout.trim());
+      return cachedRegistryHints ?? {};
+    } catch {
+      return {};
+    }
+  }
+
+  async function loadDryRunPackPayload(absPackDir: string, cliCommand?: string) {
+    const packPath = path.join(absPackDir, 'dryrun_pack.json');
+    const packRaw = await fs.readFile(packPath, 'utf-8');
+    const pack = JSON.parse(packRaw);
+    const relDir = path.relative(REPO_ROOT, absPackDir).split(path.sep).join('/');
+    const readOptJson = async (rel: string) => {
+      try {
+        return JSON.parse(await fs.readFile(path.join(absPackDir, rel), 'utf-8'));
+      } catch {
+        return null;
+      }
+    };
+    const deepseekExec = await readOptJson('deepseek_exec_info.json');
+    const kernelReg = await readOptJson('sglang_kernels_registry.json');
+    const isaPathFull = await readOptJson(path.join('isa_path', 'isa_path.json'));
+    if (isaPathFull && !pack.isa_path) {
+      pack.isa_path = isaPathFull;
+    }
+    const md = await fs.readFile(path.join(absPackDir, 'report.md'), 'utf-8').catch(() => '');
+    const artifactCandidates: Array<{
+      absPath: string;
+      layer: 'overall' | 'l3' | 'l2' | 'l1' | 'l4';
+      description: string;
+    }> = [
+      { absPath: packPath, layer: 'overall', description: 'Unified L1~L4 Zero-GPU Dry-Run Pack manifest JSON' },
+      { absPath: path.join(absPackDir, 'report.md'), layer: 'overall', description: 'Dry-run pack Markdown report' },
+      { absPath: path.join(absPackDir, 'framework_profile.json'), layer: 'l3', description: 'Extracted framework profile JSON' },
+      { absPath: path.join(absPackDir, 'execution_graph.json'), layer: 'l3', description: 'L3 execution DAG JSON' },
+      { absPath: path.join(absPackDir, 'framework_bundle.json'), layer: 'l3', description: 'L3 FrameworkBundle contract JSON' },
+      { absPath: path.join(absPackDir, 'deepseek_exec_info.json'), layer: 'l3', description: 'DeepSeek-R1 SGLang execution & HIP graph probe JSON' },
+      { absPath: path.join(absPackDir, 'sglang_kernels_registry.json'), layer: 'l2', description: 'sglang.kernels HIP backend inventory JSON' },
+      { absPath: path.join(absPackDir, 'isa_path', 'isa_path.json'), layer: 'l2', description: 'Full execution-path ISA pack JSON' },
+    ];
+    const artifacts = await collectArtifacts(artifactCandidates);
+    const [dockerAvailable, registryHints] = await Promise.all([
+      checkDockerAvailable(),
+      loadDeepSeekRegistryHints(),
+    ]);
+    return {
+      pack_dir: relDir,
+      cli_command: cliCommand,
+      docker_available: dockerAvailable,
+      pack,
+      deepseek_exec_info: deepseekExec,
+      sglang_kernels_registry: kernelReg,
+      registry_hints: registryHints,
+      artifacts,
+      markdown: md,
+    };
+  }
+
+  async function scanDryRunPacks(): Promise<Array<Record<string, unknown>>> {
+    const found: Array<Record<string, unknown>> = [];
+    const runsRoot = path.join(REPO_ROOT, 'runs');
+    async function walk(dir: string, depth: number) {
+      if (depth > 3) return;
+      let entries: import('fs').Dirent[];
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        const sub = path.join(dir, ent.name);
+        const manifest = path.join(sub, 'dryrun_pack.json');
+        try {
+          const raw = await fs.readFile(manifest, 'utf-8');
+          const p = JSON.parse(raw);
+          const t = p.target ?? {};
+          const traces = p.l1?.inputs?.traces ?? {};
+          found.push({
+            rel_dir: path.relative(REPO_ROOT, sub).split(path.sep).join('/'),
+            generated_at: String(p.generated_at ?? ''),
+            framework: String(t.framework ?? 'sglang'),
+            model: String(t.model ?? ''),
+            gpu: String(t.gpu ?? ''),
+            gpus: Number(t.gpus ?? 8),
+            parallel: String(t.parallel ?? ''),
+            image: String(t.image ?? ''),
+            has_isa_path: Boolean(p.isa_path && !p.isa_path.error),
+            has_deepseek_exec: Boolean(p.l3?.deepseek_exec && !p.l3.deepseek_exec.error),
+            has_kernel_registry: Boolean(p.l3?.sglang_kernels_registry && !p.l3.sglang_kernels_registry.error),
+            htr_count: Object.keys(traces).length,
+            elapsed_s: Number(p.elapsed_s ?? 0),
+          });
+        } catch {
+          await walk(sub, depth + 1);
+        }
+      }
+    }
+    await walk(runsRoot, 0);
+    found.sort((a, b) => String(b.generated_at).localeCompare(String(a.generated_at)));
+    return found;
+  }
+
+  app.get('/api/dryrun-packs', async (_req, res) => {
+    try {
+      const [dockerAvailable, packs, registryHints] = await Promise.all([
+        checkDockerAvailable(),
+        scanDryRunPacks(),
+        loadDeepSeekRegistryHints(),
+      ]);
+      res.json({ docker_available: dockerAvailable, packs, registry_hints: registryHints });
+    } catch (err) {
+      const formatted = formatPythonError(err, 'Failed to list dry-run packs');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  app.get('/api/dryrun-pack', async (req, res) => {
+    const relDir = sanitizeSafeText(req.query.dir, 256);
+    if (!relDir) {
+      res.status(400).json({ error: 'Missing dir query parameter.' });
+      return;
+    }
+    const safeDir = resolveSafeArtifactPath(relDir);
+    if (!safeDir) {
+      res.status(400).json({ error: 'Invalid pack directory outside workspace.' });
+      return;
+    }
+    try {
+      const payload = await loadDryRunPackPayload(safeDir);
+      res.json(payload);
+    } catch (err) {
+      const formatted = formatPythonError(err, 'Failed to inspect dry-run pack');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  app.post('/api/dryrun-pack/build', async (req, res) => {
+    const body = req.body ?? {};
+    const model = sanitizeId(body.model, 'deepseek-r1-671b');
+    const gpu = ALLOWED_GPUS.has(String(body.gpu)) ? String(body.gpu) : 'mi300x';
+    const gpus = sanitizeInt(body.gpus, 1, 256, 8);
+    const parallel = sanitizeParallel(body.parallel, 'ep8');
+    const framework = body.framework === 'vllm' ? 'vllm' : 'sglang';
+    const precision = ALLOWED_PRECISIONS.has(String(body.precision)) ? String(body.precision) : '';
+    const kvDtype = ALLOWED_KV_DTYPES.has(String(body.kv_dtype)) ? String(body.kv_dtype) : '';
+    const launchCmd = sanitizeSafeText(body.launch_cmd, 1500);
+    const image = sanitizeSafeText(body.image, 256);
+    const emitHtr = body.emit_htr !== false;
+    const htrCtas = sanitizeInt(body.htr_ctas, 1, 256, 8);
+    const htrWaves = sanitizeInt(body.htr_waves, 1, 32, 4);
+    const htrLoopIters = sanitizeInt(body.htr_loop_iters, 1, 32, 2);
+    const isaPath = Boolean(body.isa_path);
+    const isAsync = req.query.async === '1' || body.async === true;
+
+    const executeDryRunPack = async (ctx: {
+      signal: AbortSignal;
+      onProgress?: (patch: Partial<JobProgress>) => void;
+    }) => {
+      const dockerAvailable = await checkDockerAvailable();
+      const useContainer = Boolean(image && dockerAvailable);
+      const { absDir } = await createRunArtifactDir('dryrun_pack');
+      const args = [
+        'tools/dryrun_pack.py',
+        '--model',
+        model,
+        '--gpu',
+        gpu,
+        '--gpus',
+        String(gpus),
+        '--parallel',
+        parallel,
+        '--framework',
+        framework,
+        '--out-dir',
+        absDir,
+        '--htr-ctas',
+        String(htrCtas),
+        '--htr-waves',
+        String(htrWaves),
+        '--htr-loop-iters',
+        String(htrLoopIters),
+      ];
+      if (useContainer) {
+        args.push('--image', image);
+      } else {
+        args.push('--no-probe', '--no-container-dryrun', '--no-isa-path');
+      }
+      if (!emitHtr) args.push('--no-emit-htr');
+      if (useContainer && !isaPath) args.push('--no-isa-path');
+      if (precision && precision !== 'auto') args.push('--precision', precision);
+      if (kvDtype && kvDtype !== 'auto') args.push('--kv-dtype', kvDtype);
+      if (launchCmd) args.push('--launch-cmd', launchCmd);
+
+      ctx.onProgress?.({
+        stage: `Building Zero-GPU Dry-Run Pack (${framework} · ${model} · ${gpu}x${gpus} · ${parallel})`,
+      });
+      await runPythonStreamed(args, {
+        timeoutMs: useContainer ? 900_000 : 120_000,
+        signal: ctx.signal,
+        onProgress: ctx.onProgress,
+      });
+
+      return loadDryRunPackPayload(absDir, ['python3', ...args].join(' '));
+    };
+
+    if (isAsync) {
+      const job = startBackgroundJob('dryrun_pack', 'Dry-run pack build failed', executeDryRunPack);
+      res.status(202).json(serializeJob(job));
+      return;
+    }
+    try {
+      const result = await executeDryRunPack({ signal: new AbortController().signal });
+      res.json(result);
+    } catch (err) {
+      const formatted = formatPythonError(err, 'Dry-run pack build failed');
       res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
     }
   });

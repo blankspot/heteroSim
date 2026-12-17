@@ -103,7 +103,6 @@ DEEPSEEK_REGISTRY_HINTS = {
     ],
     # No direct registry entry (direct AITER / sgl_kernel calls or MoRI comm):
     "moe_layout_copy": [],
-    "rope_and_kv_append": [],
     "aiter_topk_softmax": [],
     "mori_ep_dispatch_a2a": [],
     "mori_ep_combine_a2a": [],

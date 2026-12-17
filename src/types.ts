@@ -191,7 +191,7 @@ export type AsyncJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'ca
 
 export interface AsyncJobState<T = unknown> {
   job_id: string;
-  kind: 'simulate' | 'compare' | 'alignment' | 'l1' | 'l2' | 'l3' | 'l4';
+  kind: 'simulate' | 'compare' | 'alignment' | 'l1' | 'l2' | 'l3' | 'l4' | 'dryrun_pack';
   status: AsyncJobStatus;
   elapsed_s: number;
   progress: JobProgress;
@@ -704,16 +704,107 @@ export interface SimulationRunPayload {
 
 // Standalone Layer Request & Response Contracts (L1 ~ L4)
 
+export type L1TracePreset = 'none' | 'peer_remote' | 'if_atomic' | 'sdma_signal';
+
 export interface L1MicroarchRequest {
   mode: LayerMode;
   arch: string;
   workload: string;
   trace: string;
+  trace_preset?: L1TracePreset;
   backend: MicroarchBackend;
   threads: number;
   cal_file: string;
   no_cal: boolean;
   compare_modes: boolean;
+  // P0~P3A Topology Fabric, IF Atomic & SDMA options
+  fabric_topology_enabled?: boolean;
+  fabric_topology_arch?: string;
+  fabric_topology_gpus?: number;
+  fabric_dcqcn?: boolean;
+  fabric_pfc?: boolean;
+  atomic_if_exec?: number;
+  coarse_granularity?: boolean;
+  sdma_doorbell?: number;
+  run_htr_memio?: boolean;
+}
+
+export interface L1FabricLinkTelemetry {
+  id: string;
+  kind: string;
+  bw_gbps: number;
+  latency_us: number;
+  credit_bytes: number;
+  mtu_bytes: number;
+  tx_bytes: number;
+  packets: number;
+  queue_cycles: number;
+  max_queue_cycles: number;
+  credit_stall_cycles: number;
+  ecn_marks: number;
+  pfc_frames: number;
+  pfc_pause_cycles: number;
+}
+
+export interface L1FabricTelemetry {
+  topology?: {
+    routes: number;
+    remote_reqs: number;
+    stalled_reqs: number;
+    packets: number;
+    tx_bytes: number;
+    credit_stall_cycles: number;
+    queue_cycles: number;
+    ecn_marks: number;
+    cnp_sent: number;
+    pfc_frames: number;
+    pfc_pause_cycles: number;
+    unrouted: number;
+    scoreboard_stall_cycles: number;
+    fabric_makespan_cycle: number;
+    shared_clock_cycle: number;
+  };
+  feedback?: {
+    remote_reqs: number;
+    stalled_reqs: number;
+    packets: number;
+    tx_bytes: number;
+    credit_stall_cycles: number;
+    queue_cycles: number;
+    scoreboard_stall_cycles: number;
+    fabric_makespan_cycle: number;
+    shared_clock_cycle: number;
+  };
+  fabric_atomic?: {
+    if_atomic_reqs: number;
+    serialize_cycles: number;
+    exec_cycles: number;
+  };
+  atomic?: Record<string, number>;
+  events?: Record<string, number>;
+  sdma?: Record<string, number>;
+  links?: L1FabricLinkTelemetry[];
+}
+
+export interface L1HtrMemioResult {
+  htr_summary: {
+    workgroups: number;
+    vmem_ops: number;
+    remote_ops: number;
+    local_ops: number;
+    sdma_ops: number;
+    atomics: number;
+    system_scope_atomics: number;
+    downgraded_atomics: number;
+    unsupported_if_atomics: number;
+    signal_writes: number;
+    truncated: boolean;
+  };
+  total_us?: number;
+  makespan_us?: number;
+  eff_bw_gbs?: number;
+  total_bytes?: number;
+  metadata?: Record<string, unknown>;
 }
 
 export interface MicroarchMetricsResult {
@@ -750,6 +841,7 @@ export interface MicroarchMetricsResult {
   inst_mix: Record<string, number>;
   host_engine_ms: number;
   elapsed_host_s: number;
+  fabric_telemetry?: L1FabricTelemetry;
 }
 
 export interface L1StandaloneResponse {
@@ -760,6 +852,155 @@ export interface L1StandaloneResponse {
   metrics: MicroarchMetricsResult;
   analysis?: Record<string, unknown>;
   mode_comparison?: Record<string, unknown> | null;
+  htr_memio?: L1HtrMemioResult | null;
+  generated_trace_rel_path?: string;
+  markdown: string;
+}
+
+export interface DryRunPackRequest {
+  model: string;
+  gpu: string;
+  gpus: number;
+  parallel: string;
+  framework: 'sglang' | 'vllm';
+  precision: PrecisionOption;
+  kv_dtype: KvDtypeOption;
+  launch_cmd: string;
+  image: string;
+  emit_htr: boolean;
+  htr_ctas: number;
+  htr_waves: number;
+  htr_loop_iters: number;
+  isa_path: boolean;
+}
+
+export interface DryRunPackListItem {
+  rel_dir: string;
+  generated_at: string;
+  framework: string;
+  model: string;
+  gpu: string;
+  gpus: number;
+  parallel: string;
+  image: string;
+  has_isa_path: boolean;
+  has_deepseek_exec: boolean;
+  has_kernel_registry: boolean;
+  htr_count: number;
+  elapsed_s: number;
+}
+
+export interface DryRunPackRoleEntry {
+  role: string;
+  bound_co: string;
+  exists: boolean;
+  ops: string[];
+  resolved_path?: string;
+  size_bytes?: number;
+  precision?: string;
+  tile_bm?: number;
+  tile_bn?: number;
+  tile_bk?: number;
+  htr?: string;
+  htr_bytes?: number;
+  htr_kernel?: string;
+  audit?: {
+    ok?: boolean;
+    vgprs?: number;
+    lds_bytes?: number;
+    cfg_blocks?: number;
+    cfg_loops?: number;
+    decoded_pct?: number;
+    unk_opcodes?: number;
+    mfma_static?: number;
+    vmem_static?: number;
+  };
+  primary_loop?: {
+    cfg_loops?: number;
+    prim_mfma_count?: number;
+    prim_mfma_flops_per_wave?: number;
+    prim_k_per_dst?: number;
+    prim_unique_dsts?: number;
+    prim_exit_guards?: number;
+    vgprs?: number;
+    agprs?: number;
+    lds_bytes?: number;
+    mfma_per_iter?: number;
+    flops_per_iter_per_wave?: number;
+    [key: string]: unknown;
+  };
+  primary_loop_error?: string;
+}
+
+export interface DryRunPackPayload {
+  pack_dir: string;
+  cli_command?: string;
+  docker_available: boolean;
+  pack: {
+    schema: string;
+    generated_at: string;
+    elapsed_s: number;
+    target: Record<string, unknown>;
+    artifacts: Record<string, string>;
+    l3: {
+      graph_source?: string;
+      graph_method?: string;
+      graph_structure?: string;
+      trace_metadata_only?: boolean;
+      aten_probe_ops?: number;
+      framework_versions?: Record<string, string>;
+      profile_coverage?: {
+        extracted_fields?: number;
+        total_tracked_fields?: number;
+        coverage_pct?: number;
+      };
+      topology?: Record<string, unknown>;
+      hbm_budget?: HbmBudget;
+      layer_counts?: Record<string, number>;
+      deepseek_exec?: Record<string, unknown> | null;
+      sglang_kernels_registry?: Record<string, unknown> | null;
+    };
+    l2: {
+      coverage?: {
+        ops_total?: number;
+        ops_with_bound_co?: number;
+        roles_total?: number;
+        roles_with_existing_co?: number;
+        roles_with_htr?: number;
+      };
+      roles?: Record<string, DryRunPackRoleEntry>;
+      ops?: Array<Record<string, unknown>>;
+    };
+    l1?: {
+      inputs?: {
+        traces?: Record<string, string>;
+        [key: string]: unknown;
+      };
+    };
+    isa_path?: {
+      error?: string;
+      summary?: {
+        framework_ops_unique?: number;
+        framework_ops_with_htr?: number;
+        aten_ops_unique?: number;
+        aten_ops_with_htr?: number;
+        aux_kernels?: number;
+        total_htr?: number;
+        mean_decode_pct?: number | null;
+        decode_100pct_htr?: number;
+        by_backend?: Record<string, number>;
+      };
+      framework_ops?: Array<Record<string, unknown>>;
+      aux_kernels?: Array<Record<string, unknown>>;
+      aten_ops?: Array<Record<string, unknown>>;
+      gaps?: Array<Record<string, unknown>>;
+    } | null;
+    gaps?: Array<{ item: string; why: string; how_to_fill: string }>;
+  };
+  deepseek_exec_info?: Record<string, unknown> | null;
+  sglang_kernels_registry?: Record<string, unknown> | null;
+  registry_hints?: Record<string, string[]>;
+  artifacts: ArtifactEntry[];
   markdown: string;
 }
 

@@ -193,6 +193,7 @@ class MicroarchMetrics(_JsonMixin):
     raw_stdout: str = ""
     host_engine_ms: float = 0.0
     elapsed_host_s: float = 0.0
+    fabric_telemetry: Dict[str, Any] = field(default_factory=dict)
     schema_version: str = SCHEMA_VERSION
 
     def __post_init__(self):

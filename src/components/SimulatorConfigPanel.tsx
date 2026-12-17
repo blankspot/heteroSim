@@ -36,6 +36,17 @@ import {
   GPU_MICROARCH_PRESETS,
   INDUSTRY_WORKLOAD_BUCKETS,
 } from '../utils/hwPresets';
+import {
+  isIndustryBucket,
+  ISL_MAX,
+  ISL_MIN,
+  MAX_WORKLOAD_BUCKETS,
+  OSL_MAX,
+  OSL_MIN,
+  parseCustomBucketInput,
+  resolveWorkloadBucket,
+  syncPrimaryIslOsl,
+} from '../utils/workloadBuckets';
 import { L1MicroarchConfigSection } from './L1MicroarchConfigSection';
 
 export const DEFAULT_CUSTOM_PROFILE: CustomProfileOverrides = {
@@ -217,22 +228,37 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
     });
   };
 
-  const [customBucketIsl, setCustomBucketIsl] = useState(4096);
-  const [customBucketOsl, setCustomBucketOsl] = useState(1024);
+  const [showCustomBucketForm, setShowCustomBucketForm] = useState(false);
+  const [customBucketIslText, setCustomBucketIslText] = useState('');
+  const [customBucketOslText, setCustomBucketOslText] = useState('');
+  const [customBucketError, setCustomBucketError] = useState<string | null>(null);
+
+  const [l4IslText, setL4IslText] = useState(String(config.isl));
+  const [l4OslText, setL4OslText] = useState(String(config.osl));
+  useEffect(() => {
+    setL4IslText((prev) => (Number.parseInt(prev, 10) === config.isl ? prev : String(config.isl)));
+  }, [config.isl]);
+  useEffect(() => {
+    setL4OslText((prev) => (Number.parseInt(prev, 10) === config.osl ? prev : String(config.osl)));
+  }, [config.osl]);
 
   const activeBuckets: WorkloadBucket[] =
     config.workload_buckets && config.workload_buckets.length > 0
       ? config.workload_buckets
-      : [{ id: 'primary', label: `${config.isl} / ${config.osl}`, isl: config.isl, osl: config.osl }];
+      : [resolveWorkloadBucket(config.isl, config.osl)];
 
   const toggleIndustryBucket = (bucket: WorkloadBucket) => {
-    const exists = activeBuckets.some((b) => b.id === bucket.id);
+    const exists = activeBuckets.some(
+      (b) => b.id === bucket.id && b.isl === bucket.isl && b.osl === bucket.osl
+    );
     let next: WorkloadBucket[];
     if (exists) {
       if (activeBuckets.length <= 1) return; // keep at least 1 bucket
-      next = activeBuckets.filter((b) => b.id !== bucket.id);
+      next = activeBuckets.filter(
+        (b) => !(b.id === bucket.id && b.isl === bucket.isl && b.osl === bucket.osl)
+      );
     } else {
-      next = [...activeBuckets, bucket].slice(0, 6);
+      next = [...activeBuckets, { ...bucket }].slice(0, MAX_WORKLOAD_BUCKETS);
     }
     onConfigChange({
       ...config,
@@ -243,24 +269,22 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
   };
 
   const addCustomBucket = () => {
-    if (activeBuckets.length >= 6) return;
-    const id = `custom_${customBucketIsl}_${customBucketOsl}`;
-    if (activeBuckets.some((b) => b.id === id)) return;
-    const next = [
-      ...activeBuckets,
-      {
-        id,
-        label: `Custom (${customBucketIsl} / ${customBucketOsl})`,
-        isl: customBucketIsl,
-        osl: customBucketOsl,
-      },
-    ];
+    const parsed = parseCustomBucketInput(customBucketIslText, customBucketOslText, activeBuckets);
+    if (!parsed.ok || !parsed.bucket) {
+      setCustomBucketError(parsed.error ?? 'Invalid ISL/OSL values.');
+      return;
+    }
+    const next = [...activeBuckets, parsed.bucket];
     onConfigChange({
       ...config,
       workload_buckets: next,
       isl: next[0].isl,
       osl: next[0].osl,
     });
+    setCustomBucketIslText('');
+    setCustomBucketOslText('');
+    setCustomBucketError(null);
+    setShowCustomBucketForm(false);
   };
 
   const removeCustomBucket = (id: string) => {
@@ -671,7 +695,9 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
               <div className="grid grid-cols-1 gap-1.5">
                 {INDUSTRY_WORKLOAD_BUCKETS.map((b) => {
-                  const selected = activeBuckets.some((x) => x.id === b.id);
+                  const selected = activeBuckets.some(
+                    (x) => x.id === b.id && x.isl === b.isl && x.osl === b.osl
+                  );
                   return (
                     <label
                       key={b.id}
@@ -690,7 +716,11 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                         />
                         <span className="truncate font-medium">{b.label}</span>
                       </span>
-                      <span className={`font-mono text-[11px] tabular-nums shrink-0 ${selected ? 'text-slate-300' : 'text-slate-500'}`}>
+                      <span
+                        className={`font-mono text-[11px] tabular-nums shrink-0 ${
+                          selected ? 'text-slate-300' : 'text-slate-500'
+                        }`}
+                      >
                         {b.isl}/{b.osl}
                       </span>
                     </label>
@@ -698,68 +728,129 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 })}
               </div>
 
-              {/* Custom (ISL, OSL) Bucket Adder */}
+              {/* Active Custom (ISL, OSL) Buckets */}
               {activeBuckets
-                .filter((b) => !INDUSTRY_WORKLOAD_BUCKETS.some((ib) => ib.id === b.id))
+                .filter((b) => !isIndustryBucket(b))
                 .map((b) => (
                   <div
                     key={b.id}
-                    className="px-2.5 py-1.5 bg-slate-100 border border-slate-300 rounded-md flex items-center justify-between text-xs"
+                    className="px-2.5 py-1.5 bg-slate-900 text-white border border-slate-900 rounded-md flex items-center justify-between gap-2 text-xs"
                   >
-                    <span className="font-mono text-slate-800">{b.label}</span>
-                    {activeBuckets.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => removeCustomBucket(b.id)}
-                        className="text-[11px] text-rose-700 hover:underline"
-                      >
-                        Remove
-                      </button>
-                    )}
+                    <span className="truncate font-medium">{b.label}</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-[11px] text-slate-300 tabular-nums">
+                        {b.isl}/{b.osl}
+                      </span>
+                      {activeBuckets.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => removeCustomBucket(b.id)}
+                          className="text-[11px] text-rose-300 hover:text-white underline"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
 
-              <div className="flex items-end gap-1.5">
-                <div className="flex-1">
-                  <label htmlFor="sys-add-isl" className="block text-[10px] text-slate-500 mb-0.5">
-                    Custom ISL
-                  </label>
-                  <input
-                    id="sys-add-isl"
-                    type="number"
-                    min={64}
-                    max={131072}
-                    step={256}
-                    value={customBucketIsl}
-                    onChange={(e) => setCustomBucketIsl(safeParseInt(e.target.value, 4096))}
-                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
-                  />
+              {/* Optional Custom (ISL, OSL) Bucket Adder (collapsed by default once presets are checked) */}
+              {!showCustomBucketForm ? (
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[11px] text-slate-500">
+                    Checked buckets above are ready to run.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={activeBuckets.length >= MAX_WORKLOAD_BUCKETS}
+                    onClick={() => {
+                      setCustomBucketError(null);
+                      setShowCustomBucketForm(true);
+                    }}
+                    className="h-7 px-2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 border border-slate-300 rounded-md whitespace-nowrap"
+                  >
+                    <Plus className="w-3 h-3" />
+                    Add Custom ISL/OSL
+                  </button>
                 </div>
-                <div className="flex-1">
-                  <label htmlFor="sys-add-osl" className="block text-[10px] text-slate-500 mb-0.5">
-                    Custom OSL
-                  </label>
-                  <input
-                    id="sys-add-osl"
-                    type="number"
-                    min={16}
-                    max={32768}
-                    step={128}
-                    value={customBucketOsl}
-                    onChange={(e) => setCustomBucketOsl(safeParseInt(e.target.value, 1024))}
-                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
-                  />
+              ) : (
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-2">
+                  <div className="flex items-end gap-1.5">
+                    <div className="flex-1">
+                      <label htmlFor="sys-add-isl" className="block text-[10px] text-slate-500 mb-0.5">
+                        Custom ISL ({ISL_MIN}–{ISL_MAX.toLocaleString()})
+                      </label>
+                      <input
+                        id="sys-add-isl"
+                        type="number"
+                        min={ISL_MIN}
+                        max={ISL_MAX}
+                        step={1}
+                        placeholder="e.g. 4096"
+                        value={customBucketIslText}
+                        onChange={(e) => {
+                          setCustomBucketIslText(e.target.value);
+                          if (customBucketError) setCustomBucketError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            addCustomBucket();
+                          }
+                        }}
+                        className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                      />
+                    </div>
+                    <div className="flex-1">
+                      <label htmlFor="sys-add-osl" className="block text-[10px] text-slate-500 mb-0.5">
+                        Custom OSL ({OSL_MIN}–{OSL_MAX.toLocaleString()})
+                      </label>
+                      <input
+                        id="sys-add-osl"
+                        type="number"
+                        min={OSL_MIN}
+                        max={OSL_MAX}
+                        step={1}
+                        placeholder="e.g. 1024"
+                        value={customBucketOslText}
+                        onChange={(e) => {
+                          setCustomBucketOslText(e.target.value);
+                          if (customBucketError) setCustomBucketError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            addCustomBucket();
+                          }
+                        }}
+                        className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={addCustomBucket}
+                      disabled={activeBuckets.length >= MAX_WORKLOAD_BUCKETS}
+                      className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-40 rounded-md whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCustomBucketForm(false);
+                        setCustomBucketError(null);
+                      }}
+                      className="h-8 px-2 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white border border-slate-300 rounded-md whitespace-nowrap"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  {customBucketError && (
+                    <div className="text-[11px] text-rose-700">{customBucketError}</div>
+                  )}
                 </div>
-                <button
-                  type="button"
-                  onClick={addCustomBucket}
-                  disabled={activeBuckets.length >= 6}
-                  className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 border border-slate-300 rounded-md whitespace-nowrap"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Add Point
-                </button>
-              </div>
+              )}
 
               {/* Production SLO Targets */}
               <div className="pt-2 border-t border-slate-100 space-y-2">
@@ -1270,73 +1361,130 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
             )}
 
-            <div className="grid grid-cols-3 gap-2.5">
-              <div>
-                <label htmlFor="l4-isl" className="block text-xs font-medium text-slate-700 mb-1">
-                  Input (ISL)
-                </label>
-                <input
-                  id="l4-isl"
-                  type="number"
-                  min={64}
-                  max={131072}
-                  value={config.isl}
-                  onChange={(e) => {
-                    const nextIsl = safeParseInt(e.target.value, 8192);
-                    const prevBuckets = config.workload_buckets ?? [];
-                    const nextBuckets =
-                      prevBuckets.length > 0
-                        ? prevBuckets.map((b, idx) =>
-                            idx === 0 ? { ...b, isl: nextIsl, label: `${nextIsl} / ${b.osl}` } : b
-                          )
-                        : [{ id: 'primary', label: `${nextIsl} / ${config.osl}`, isl: nextIsl, osl: config.osl }];
-                    onConfigChange({ ...config, isl: nextIsl, workload_buckets: nextBuckets });
-                  }}
-                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
-                />
+            {activeBuckets.length > 1 ? (
+              <div className="grid grid-cols-3 gap-2.5 items-end">
+                <div className="col-span-2 p-2.5 bg-slate-50 border border-slate-200 rounded-md">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-slate-700">
+                      ISL / OSL Matrix ({activeBuckets.length} buckets)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveLayer('overall')}
+                      className="text-[11px] font-medium text-rose-700 hover:underline whitespace-nowrap"
+                    >
+                      Edit in Overall
+                    </button>
+                  </div>
+                  <div className="mt-1 text-[11px] font-mono text-slate-600 tabular-nums truncate">
+                    {activeBuckets.map((b) => `${b.isl}/${b.osl}`).join(' · ')}
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="l4-dist" className="block text-xs font-medium text-slate-700 mb-1">
+                    Length Dist
+                  </label>
+                  <select
+                    id="l4-dist"
+                    value={config.workload_dist}
+                    onChange={(e) =>
+                      onConfigChange({ ...config, workload_dist: e.target.value as WorkloadDist })
+                    }
+                    className="w-full h-9 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  >
+                    <option value="fixed">fixed</option>
+                    <option value="inferencex">inferencex</option>
+                    <option value="gamma">gamma</option>
+                  </select>
+                </div>
               </div>
-              <div>
-                <label htmlFor="l4-osl" className="block text-xs font-medium text-slate-700 mb-1">
-                  Output (OSL)
-                </label>
-                <input
-                  id="l4-osl"
-                  type="number"
-                  min={16}
-                  max={32768}
-                  value={config.osl}
-                  onChange={(e) => {
-                    const nextOsl = safeParseInt(e.target.value, 1024);
-                    const prevBuckets = config.workload_buckets ?? [];
-                    const nextBuckets =
-                      prevBuckets.length > 0
-                        ? prevBuckets.map((b, idx) =>
-                            idx === 0 ? { ...b, osl: nextOsl, label: `${b.isl} / ${nextOsl}` } : b
-                          )
-                        : [{ id: 'primary', label: `${config.isl} / ${nextOsl}`, isl: config.isl, osl: nextOsl }];
-                    onConfigChange({ ...config, osl: nextOsl, workload_buckets: nextBuckets });
-                  }}
-                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
-                />
+            ) : (
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label htmlFor="l4-isl" className="block text-xs font-medium text-slate-700 mb-1">
+                    Input (ISL)
+                  </label>
+                  <input
+                    id="l4-isl"
+                    type="number"
+                    min={ISL_MIN}
+                    max={ISL_MAX}
+                    step={1}
+                    value={l4IslText}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setL4IslText(raw);
+                      const parsed = Number.parseInt(raw, 10);
+                      if (Number.isFinite(parsed) && parsed > 0) {
+                        const nextBuckets = syncPrimaryIslOsl(
+                          config.workload_buckets,
+                          parsed,
+                          config.osl
+                        );
+                        onConfigChange({ ...config, isl: parsed, workload_buckets: nextBuckets });
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = Number.parseInt(l4IslText, 10);
+                      if (!Number.isFinite(parsed) || parsed <= 0) {
+                        setL4IslText(String(config.isl));
+                      }
+                    }}
+                    className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="l4-osl" className="block text-xs font-medium text-slate-700 mb-1">
+                    Output (OSL)
+                  </label>
+                  <input
+                    id="l4-osl"
+                    type="number"
+                    min={OSL_MIN}
+                    max={OSL_MAX}
+                    step={1}
+                    value={l4OslText}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setL4OslText(raw);
+                      const parsed = Number.parseInt(raw, 10);
+                      if (Number.isFinite(parsed) && parsed > 0) {
+                        const nextBuckets = syncPrimaryIslOsl(
+                          config.workload_buckets,
+                          config.isl,
+                          parsed
+                        );
+                        onConfigChange({ ...config, osl: parsed, workload_buckets: nextBuckets });
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = Number.parseInt(l4OslText, 10);
+                      if (!Number.isFinite(parsed) || parsed <= 0) {
+                        setL4OslText(String(config.osl));
+                      }
+                    }}
+                    className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="l4-dist" className="block text-xs font-medium text-slate-700 mb-1">
+                    Length Dist
+                  </label>
+                  <select
+                    id="l4-dist"
+                    value={config.workload_dist}
+                    onChange={(e) =>
+                      onConfigChange({ ...config, workload_dist: e.target.value as WorkloadDist })
+                    }
+                    className="w-full h-9 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  >
+                    <option value="fixed">fixed</option>
+                    <option value="inferencex">inferencex</option>
+                    <option value="gamma">gamma</option>
+                  </select>
+                </div>
               </div>
-              <div>
-                <label htmlFor="l4-dist" className="block text-xs font-medium text-slate-700 mb-1">
-                  Length Dist
-                </label>
-                <select
-                  id="l4-dist"
-                  value={config.workload_dist}
-                  onChange={(e) =>
-                    onConfigChange({ ...config, workload_dist: e.target.value as WorkloadDist })
-                  }
-                  className="w-full h-9 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                >
-                  <option value="fixed">fixed</option>
-                  <option value="inferencex">inferencex</option>
-                  <option value="gamma">gamma</option>
-                </select>
-              </div>
-            </div>
+            )}
 
             <div className="grid grid-cols-3 gap-2.5">
               <div>

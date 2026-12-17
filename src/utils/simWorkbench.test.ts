@@ -377,3 +377,83 @@ test('buildIoConfigForGpu preserves NVLS SHARP bandwidth and validation catches 
   assert.equal(wmIssues.some((i) => i.id === 'l3-kv-watermark'), false);
 });
 
+test('formatL1Cli emits P0-P3A topology fabric, DCQCN/PFC, IF atomic, SDMA & HTR-MemIO flags', async () => {
+  const { formatL1Cli } = await import('./cliCodec');
+  const cmd = formatL1Cli({
+    mode: 'cycle',
+    arch: 'mi355x-8g',
+    workload: 'moe-decode',
+    trace: '',
+    trace_preset: 'if_atomic',
+    backend: 'cpu',
+    threads: 4,
+    cal_file: '',
+    no_cal: false,
+    compare_modes: false,
+    fabric_topology_enabled: true,
+    fabric_topology_arch: 'mi355x',
+    fabric_topology_gpus: 16,
+    fabric_dcqcn: true,
+    fabric_pfc: true,
+    atomic_if_exec: 24,
+    coarse_granularity: true,
+    sdma_doorbell: 200,
+    run_htr_memio: true,
+  });
+  assert.ok(cmd.includes('--trace <preset_if_atomic.htr>'));
+  assert.ok(cmd.includes('--fabric-topology-arch mi355x'));
+  assert.ok(cmd.includes('--fabric-topology-gpus 16'));
+  assert.ok(cmd.includes('--htr-memio-out htr_memio.json'));
+  assert.ok(cmd.includes('--fabric-dcqcn 1'));
+  assert.ok(cmd.includes('--fabric-pfc 1'));
+  assert.ok(cmd.includes('--atomic-if-exec 24'));
+  assert.ok(cmd.includes('--coarse-granularity 1'));
+  assert.ok(cmd.includes('--sdma-doorbell 200'));
+});
+
+test('workloadBuckets formats exact ISL/OSL lengths without misrounding and keeps preset IDs uncorrupted', async () => {
+  const {
+    formatSeqLen,
+    formatBucketShort,
+    syncPrimaryIslOsl,
+    parseCustomBucketInput,
+    isIndustryBucket,
+  } = await import('./workloadBuckets');
+  const { INDUSTRY_WORKLOAD_BUCKETS } = await import('./hwPresets');
+
+  assert.equal(formatSeqLen(256), '256');
+  assert.equal(formatSeqLen(512), '512');
+  assert.equal(formatSeqLen(832), '832');
+  assert.equal(formatSeqLen(1024), '1K');
+  assert.equal(formatSeqLen(1536), '1536');
+  assert.equal(formatSeqLen(8192), '8K');
+  assert.equal(formatBucketShort(512, 256), '512/256');
+  assert.equal(formatBucketShort(8192, 1024), '8K/1K');
+
+  // Mutating an industry preset's ISL/OSL must NOT keep the industry preset ID
+  const syncedCustom = syncPrimaryIslOsl([INDUSTRY_WORKLOAD_BUCKETS[1]], 4096, 512);
+  assert.equal(syncedCustom.length, 1);
+  assert.equal(syncedCustom[0].id, 'custom_4096_512');
+  assert.equal(isIndustryBucket(syncedCustom[0]), false);
+
+  // Changing back to 8192/1024 restores the canonical industry preset
+  const syncedBack = syncPrimaryIslOsl(syncedCustom, 8192, 1024);
+  assert.equal(syncedBack[0].id, 'inferencex_8k1k');
+  assert.equal(isIndustryBucket(syncedBack[0]), true);
+
+  // parseCustomBucketInput accepts arbitrary valid integers (e.g. 512, 832, 3000) and rejects duplicates/out-of-bounds
+  const valid = parseCustomBucketInput('3000', '768', [INDUSTRY_WORKLOAD_BUCKETS[1]]);
+  assert.equal(valid.ok, true);
+  assert.equal(valid.bucket?.id, 'custom_3000_768');
+  assert.equal(valid.bucket?.isl, 3000);
+  assert.equal(valid.bucket?.osl, 768);
+
+  const dup = parseCustomBucketInput('8192', '1024', [INDUSTRY_WORKLOAD_BUCKETS[1]]);
+  assert.equal(dup.ok, false);
+
+  const low = parseCustomBucketInput('32', '512', [INDUSTRY_WORKLOAD_BUCKETS[1]]);
+  assert.equal(low.ok, false);
+});
+
+
+

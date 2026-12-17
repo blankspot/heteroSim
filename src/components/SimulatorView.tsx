@@ -36,6 +36,7 @@ import {
 } from '../utils/simFormat';
 import { validateSimulationConfig } from '../utils/simValidation';
 import { formatOrchestratorCli, parseOrchestratorCli } from '../utils/cliCodec';
+import { formatBucketShort } from '../utils/workloadBuckets';
 import { SimulatorConfigPanel } from './SimulatorConfigPanel';
 import { LayerHandoffPanel } from './LayerHandoffPanel';
 import { ArtifactInspectorModal } from './ArtifactInspectorModal';
@@ -160,7 +161,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
       const basePt =
         r.point_label ??
         (r.concurrency != null ? `C=${r.concurrency}` : `QPS=${formatFixed(r.qps, 1)}`);
-      const shortBucket = r.isl && r.osl ? `${Math.round(r.isl / 1024)}K/${r.osl}` : '';
+      const shortBucket = r.isl && r.osl ? formatBucketShort(r.isl, r.osl) : '';
       const pointLabel = multiBucket && shortBucket ? `${shortBucket} ${basePt}` : basePt;
       return {
         pointLabel,

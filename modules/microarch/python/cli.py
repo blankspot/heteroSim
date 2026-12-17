@@ -40,6 +40,10 @@ def main(argv=None) -> int:
     ap.add_argument("--bin", default="", help="Explicit path to heterosim_cpu/heterosim_gpu binary")
     ap.add_argument("--cal-file", default="", help="Path to calibration.json")
     ap.add_argument("--no-cal", action="store_true", help="Disable empirical calibration")
+    ap.add_argument("--fabric-topology-arch", default="", help="Auto-build SystemTopology fabric_routes.json for this GPU arch (e.g. mi355x)")
+    ap.add_argument("--fabric-topology-gpus", type=int, default=8, help="GPU count for auto-built fabric_routes.json")
+    ap.add_argument("--fabric-gpus-per-node", type=int, default=8, help="GPUs per node for auto-built fabric_routes.json")
+    ap.add_argument("--htr-memio-out", default="", help="Optional JSON path to write htr_memio_bridge coherence/atomic analysis")
     ap.add_argument("--extra", nargs=argparse.REMAINDER, default=[], help="Extra flags forwarded to C++ binary")
     ap.add_argument("--out", default="", help="Write MicroarchMetrics JSON to this path")
     ap.add_argument("--analyze", action="store_true", help="Run bottleneck analyzer and print/save summary")
@@ -50,6 +54,22 @@ def main(argv=None) -> int:
     extra_args = list(args.extra) + list(unknown)
     if extra_args and extra_args[0] == "--":
         extra_args = extra_args[1:]
+
+    topo = None
+    if args.fabric_topology_arch:
+        from contracts import build_system_topology
+        from modules.microarch.python.fabric_topology import write_fabric_topology
+        topo = build_system_topology(
+            args.fabric_topology_arch,
+            gpus=max(1, int(args.fabric_topology_gpus)),
+            gpus_per_node=max(1, int(args.fabric_gpus_per_node)),
+        )
+        out_dir = os.path.dirname(os.path.abspath(args.out)) if args.out else os.getcwd()
+        os.makedirs(out_dir, exist_ok=True)
+        routes_path = os.path.join(out_dir, "fabric_routes.json")
+        write_fabric_topology(routes_path, topo)
+        if "--fabric-topology" not in extra_args:
+            extra_args = ["--fabric-topology", routes_path] + extra_args
 
     runner = MicroarchRunner(
         bin_path=args.bin,
@@ -74,6 +94,26 @@ def main(argv=None) -> int:
     metrics = runner.run(base_job)
     if args.out:
         metrics.to_json(args.out)
+
+    if args.htr_memio_out and args.trace:
+        from contracts import build_system_topology
+        from modules.microarch.python.htr_memio_bridge import evaluate_htr_memio
+        if topo is None:
+            inferred_arch = args.arch.split("-")[0]
+            if inferred_arch not in ("mi300x", "mi325x", "mi350x", "mi355x", "h100", "h200", "b200"):
+                inferred_arch = "mi355x"
+            topo = build_system_topology(
+                inferred_arch,
+                gpus=max(1, int(args.fabric_topology_gpus)),
+                gpus_per_node=max(1, int(args.fabric_gpus_per_node)),
+            )
+        memio_rep = evaluate_htr_memio(args.trace, topo, fidelity="flow")
+        parent = os.path.dirname(os.path.abspath(args.htr_memio_out))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(args.htr_memio_out, "w", encoding="utf-8") as mf:
+            json.dump(memio_rep, mf, indent=2)
+            mf.write("\n")
 
     comparison = None
     if args.compare_modes:

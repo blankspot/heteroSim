@@ -1,0 +1,1290 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HeteroSim-GPU 架构审视与缺口 Review 报告</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-subtle: #f1f5f9;
+      --ink: #0f172a;
+      --ink-secondary: #334155;
+      --ink-muted: #64748b;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --accent: #be123c;
+      --accent-soft: #fff1f2;
+      --blue: #1d4ed8;
+      --blue-soft: #eff6ff;
+      --teal: #0f766e;
+      --teal-soft: #f0fdfa;
+      --amber: #b45309;
+      --amber-soft: #fffbeb;
+      --font-sans: "Plus Jakarta Sans", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", Consolas, Menlo, monospace;
+      --radius-lg: 10px;
+      --radius-md: 6px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, pre, .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    code {
+      font-size: 0.85em;
+      background: var(--surface-subtle);
+      color: var(--ink);
+      padding: 1px 5px;
+      border-radius: 4px;
+      word-break: break-word;
+    }
+
+    /* Sticky Top Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      min-width: 0;
+    }
+    .brand-name {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .brand-sub {
+      font-size: 12px;
+      color: var(--ink-muted);
+      font-family: var(--font-mono);
+    }
+    .topnav {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+    .topnav a {
+      font-size: 13px;
+      color: var(--ink-secondary);
+      text-decoration: none;
+      font-weight: 500;
+      padding: 4px 0;
+      border-bottom: 2px solid transparent;
+      transition: color 0.15s, border-color 0.15s;
+    }
+    .topnav a:hover {
+      color: var(--ink);
+      border-bottom-color: var(--border-strong);
+    }
+    .topnav a.link-companion {
+      color: var(--accent);
+      font-weight: 600;
+      border: 1px solid #fecdd3;
+      background: var(--accent-soft);
+      padding: 5px 11px;
+      border-radius: var(--radius-md);
+    }
+    .topnav a.link-companion:hover {
+      background: #ffe4e6;
+      border-color: #fda4af;
+    }
+
+    /* Main Container */
+    .page {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 32px 24px 72px;
+    }
+
+    /* Hero */
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 32px 36px 28px;
+      margin-bottom: 28px;
+    }
+    .hero-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }
+    .hero h1 {
+      margin: 0 0 12px;
+      font-size: 30px;
+      line-height: 1.25;
+      letter-spacing: -0.025em;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .hero-lead {
+      margin: 0 0 24px;
+      max-width: 920px;
+      font-size: 15px;
+      color: var(--ink-secondary);
+    }
+
+    /* KPI Summary Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      background: var(--surface);
+    }
+    .kpi-cell {
+      padding: 16px 20px;
+      border-right: 1px solid var(--border);
+    }
+    .kpi-cell:last-child { border-right: none; }
+    .kpi-label {
+      font-size: 12px;
+      color: var(--ink-muted);
+      font-weight: 500;
+      margin-bottom: 4px;
+    }
+    .kpi-val {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 26px;
+      font-weight: 700;
+      line-height: 1.2;
+      color: var(--ink);
+    }
+    .kpi-val.p0 { color: var(--accent); }
+    .kpi-val.p1 { color: var(--amber); }
+    .kpi-val.p2 { color: var(--blue); }
+    .kpi-note {
+      font-size: 12px;
+      color: var(--ink-secondary);
+      margin-top: 4px;
+    }
+
+    /* Section Header */
+    section {
+      margin-bottom: 36px;
+      scroll-margin-top: 72px;
+    }
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 16px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .section-title {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+    .section-sub {
+      font-size: 13px;
+      color: var(--ink-muted);
+      font-family: var(--font-mono);
+    }
+
+    /* Visual Grid */
+    .visual-grid {
+      display: grid;
+      grid-template-columns: 1fr 1.25fr;
+      gap: 20px;
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 20px 22px;
+    }
+    .panel-title {
+      margin: 0 0 4px;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .panel-desc {
+      margin: 0 0 16px;
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+    .svg-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
+    .svg-wrap svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    /* Filter Toolbar */
+    .filter-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 10px 14px;
+    }
+    .filter-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .filter-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      margin-right: 4px;
+    }
+    .filter-btn {
+      appearance: none;
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--ink-secondary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 5px 12px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .filter-btn:hover {
+      background: var(--surface-subtle);
+      color: var(--ink);
+    }
+    .filter-btn.active {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: #ffffff;
+    }
+    .filter-btn[data-sev="P0"].active {
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+    .filter-btn[data-sev="P1"].active {
+      background: var(--amber);
+      border-color: var(--amber);
+    }
+    .filter-btn[data-sev="P2"].active {
+      background: var(--blue);
+      border-color: var(--blue);
+    }
+    .filter-count {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    /* Finding Cards */
+    .findings-list {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .finding-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      transition: border-color 0.15s;
+    }
+    .finding-card:hover {
+      border-color: var(--border-strong);
+    }
+    .finding-card.hidden {
+      display: none;
+    }
+    .finding-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 14px 20px;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .finding-title-wrap {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .finding-id {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .sev-mark {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 2px 7px;
+      border-radius: 3px;
+      border: 1px solid transparent;
+    }
+    .sev-P0 {
+      color: var(--accent);
+      background: var(--accent-soft);
+      border-color: #fecdd3;
+    }
+    .sev-P1 {
+      color: var(--amber);
+      background: var(--amber-soft);
+      border-color: #fde68a;
+    }
+    .sev-P2 {
+      color: var(--blue);
+      background: var(--blue-soft);
+      border-color: #bfdbfe;
+    }
+    .finding-title {
+      margin: 0;
+      font-size: 15.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .finding-meta {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .finding-body {
+      display: grid;
+      grid-template-columns: 1.05fr 1.15fr 1.15fr;
+      gap: 0;
+    }
+    .finding-col {
+      padding: 16px 20px;
+      border-right: 1px solid var(--border);
+    }
+    .finding-col:last-child { border-right: none; }
+    .col-label {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ink-muted);
+      margin-bottom: 8px;
+    }
+    .finding-col p {
+      margin: 0 0 8px;
+      font-size: 13.5px;
+      color: var(--ink-secondary);
+    }
+    .finding-col p:last-child { margin-bottom: 0; }
+    .evidence-list {
+      margin: 0;
+      padding-left: 16px;
+      font-size: 13px;
+      color: var(--ink-secondary);
+    }
+    .evidence-list li {
+      margin-bottom: 6px;
+    }
+    .evidence-list li:last-child { margin-bottom: 0; }
+
+    /* Tables */
+    .table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+    th {
+      text-align: left;
+      padding: 11px 16px;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+    td {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      color: var(--ink-secondary);
+      vertical-align: top;
+    }
+    tr:last-child td { border-bottom: none; }
+    td strong { color: var(--ink); }
+
+    /* Roadmap Cards */
+    .roadmap-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+      margin-top: 18px;
+    }
+    .phase-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 20px 22px;
+    }
+    .phase-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 6px;
+    }
+    .phase-card.p2-phase .phase-tag { color: var(--amber); }
+    .phase-card.p3-phase .phase-tag { color: var(--teal); }
+    .phase-title {
+      margin: 0 0 8px;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .phase-list {
+      margin: 0 0 12px;
+      padding-left: 18px;
+      font-size: 13.5px;
+      color: var(--ink-secondary);
+    }
+    .phase-list li { margin-bottom: 6px; }
+    .phase-verify {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+    .phase-verify strong { color: var(--ink-secondary); }
+
+    /* Footer */
+    .doc-footer {
+      margin-top: 48px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      flex-wrap: wrap;
+    }
+    .doc-footer a {
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+    }
+
+    @media (max-width: 1040px) {
+      .visual-grid, .roadmap-grid { grid-template-columns: 1fr; }
+      .finding-body { grid-template-columns: 1fr; }
+      .finding-col { border-right: none; border-bottom: 1px solid var(--border); }
+      .finding-col:last-child { border-bottom: none; }
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+      .kpi-cell:nth-child(2) { border-right: none; }
+      .kpi-cell:nth-child(1), .kpi-cell:nth-child(2) { border-bottom: 1px solid var(--border); }
+    }
+
+    @media print {
+      .topbar, .filter-bar { display: none; }
+      body { background: #ffffff; font-size: 12.5px; }
+      .page { padding: 0; max-width: none; }
+      .finding-card, .panel, .phase-card { break-inside: avoid; }
+      .finding-card.hidden { display: block; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <a class="brand-name" href="#top">HeteroSim-GPU</a>
+        <span class="brand-sub">Architecture &amp; Codebase Review · Schema v3.0</span>
+      </div>
+      <nav class="topnav">
+        <a href="#overview">总览与断链诊断</a>
+        <a href="#findings">问题清单 (R-01~R-10)</a>
+        <a href="#roadmap">下阶段整改路线图</a>
+        <a href="#resolved">近期已闭环基线</a>
+        <a class="link-companion" href="./inference-simulation-flow.html">返回：全链路技术白皮书</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page" id="top">
+    <section class="hero">
+      <div class="hero-eyebrow">CODEBASE AUDIT &amp; ARCHITECTURAL GAP REVIEW</div>
+      <h1>HeteroSim-GPU 架构审视与后续整改 Review 报告</h1>
+      <p class="hero-lead">
+        本报告基于对 <code>contracts/</code>、<code>modules/framework_graph/</code>（L3）、<code>modules/kernel_isa/</code>（L2）、<code>modules/microarch/</code>（L1）、<code>modules/serving/</code>（L4）、<code>orchestrator/pipeline.py</code> 及 <code>server.ts</code> 的逐行交叉审阅生成。系统目前已完成四层解耦与双通道核心原型，但在“端到端通信/协同仿真接通、L3 真实图回流、自定义硬件 cycle 落地、标定闭环与跨层边界”方面存在 10 项明确缺口，沉淀于此作为下一迭代的修改清单。
+      </p>
+      <div class="kpi-grid">
+        <div class="kpi-cell">
+          <div class="kpi-label">审出缺口总数</div>
+          <div class="kpi-val">10</div>
+          <div class="kpi-note">全部附精确代码行号与复现路径</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">P0 · 架构断链（高优阻断）</div>
+          <div class="kpi-val p0">2</div>
+          <div class="kpi-note">新模块尚未接入端到端主干闭环</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">P1 · 保真度与硬件泛化</div>
+          <div class="kpi-val p1">4</div>
+          <div class="kpi-note">自定义微架构 cycle、算子隔离与覆盖</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">P2 · 集群扩展与工程效率</div>
+          <div class="kpi-val p2">4</div>
+          <div class="kpi-note">PD 分离入口、实机标定、边界与性能</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Visual Overview -->
+    <section id="overview">
+      <div class="section-head">
+        <h2 class="section-title">1. 缺陷分布与端到端断链诊断</h2>
+        <span class="section-sub">Severity × Layer Matrix &amp; Loop Closure Audit</span>
+      </div>
+
+      <div class="visual-grid">
+        <!-- SVG 1: Severity x Layer Matrix -->
+        <div class="panel">
+          <h3 class="panel-title">缺口层级 × 严重度分布矩阵</h3>
+          <p class="panel-desc">横轴为优先级，纵轴为责任子系统；P0 集中在编排接通与 L3→L4 回流。</p>
+          <div class="svg-wrap">
+            <svg viewBox="0 0 540 310" role="img" aria-label="缺陷层级与严重度分布矩阵">
+              <defs>
+                <style>
+                  .mx-th { font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 700; fill: #334155; }
+                  .mx-row { font-family: "Plus Jakarta Sans", "PingFang SC", sans-serif; font-size: 12px; font-weight: 600; fill: #0f172a; }
+                  .mx-sub { font-family: "JetBrains Mono", monospace; font-size: 10px; fill: #64748b; }
+                  .mx-id { font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 700; }
+                </style>
+              </defs>
+              <!-- Header -->
+              <rect x="0" y="0" width="540" height="36" fill="#f1f5f9" stroke="#e2e8f0"/>
+              <text x="14" y="22" class="mx-th">责任子系统 / 层级</text>
+              <text x="228" y="22" class="mx-th" text-anchor="middle" fill="#be123c">P0 架构断链</text>
+              <text x="348" y="22" class="mx-th" text-anchor="middle" fill="#b45309">P1 保真与泛化</text>
+              <text x="468" y="22" class="mx-th" text-anchor="middle" fill="#1d4ed8">P2 扩展与工程</text>
+
+              <!-- Row 1: Orchestrator + UI -->
+              <rect x="0" y="36" width="540" height="52" fill="#ffffff" stroke="#e2e8f0"/>
+              <text x="14" y="59" class="mx-row">编排层与 Web API</text>
+              <text x="14" y="75" class="mx-sub">orchestrator / server.ts</text>
+              <rect x="180" y="45" width="96" height="34" rx="4" fill="#fff1f2" stroke="#fecdd3"/>
+              <text x="228" y="66" class="mx-id" text-anchor="middle" fill="#be123c">R-01</text>
+              <text x="348" y="66" class="mx-sub" text-anchor="middle">—</text>
+              <rect x="420" y="45" width="96" height="34" rx="4" fill="#eff6ff" stroke="#bfdbfe"/>
+              <text x="468" y="66" class="mx-id" text-anchor="middle" fill="#1d4ed8">R-07 · R-10</text>
+
+              <!-- Row 2: L3 -->
+              <rect x="0" y="88" width="540" height="52" fill="#ffffff" stroke="#e2e8f0"/>
+              <text x="14" y="111" class="mx-row">L3 框架图层</text>
+              <text x="14" y="127" class="mx-sub">framework_graph</text>
+              <rect x="180" y="97" width="96" height="34" rx="4" fill="#fff1f2" stroke="#fecdd3"/>
+              <text x="228" y="118" class="mx-id" text-anchor="middle" fill="#be123c">R-02</text>
+              <text x="348" y="118" class="mx-sub" text-anchor="middle">—</text>
+              <text x="468" y="118" class="mx-sub" text-anchor="middle">—</text>
+
+              <!-- Row 3: L4 -->
+              <rect x="0" y="140" width="540" height="52" fill="#ffffff" stroke="#e2e8f0"/>
+              <text x="14" y="163" class="mx-row">L4 推理服务调度层</text>
+              <text x="14" y="179" class="mx-sub">serving</text>
+              <text x="228" y="170" class="mx-sub" text-anchor="middle">(受 R-01 影响)</text>
+              <rect x="300" y="149" width="96" height="34" rx="4" fill="#fffbeb" stroke="#fde68a"/>
+              <text x="348" y="170" class="mx-id" text-anchor="middle" fill="#b45309">R-04</text>
+              <rect x="420" y="149" width="96" height="34" rx="4" fill="#eff6ff" stroke="#bfdbfe"/>
+              <text x="468" y="170" class="mx-id" text-anchor="middle" fill="#1d4ed8">R-09</text>
+
+              <!-- Row 4: L2 -->
+              <rect x="0" y="192" width="540" height="52" fill="#ffffff" stroke="#e2e8f0"/>
+              <text x="14" y="215" class="mx-row">L2 算子与通信 ISA 层</text>
+              <text x="14" y="231" class="mx-sub">kernel_isa / l2_io</text>
+              <text x="228" y="222" class="mx-sub" text-anchor="middle">—</text>
+              <rect x="300" y="201" width="96" height="34" rx="4" fill="#fffbeb" stroke="#fde68a"/>
+              <text x="348" y="222" class="mx-id" text-anchor="middle" fill="#b45309">R-05 · R-06</text>
+              <text x="468" y="222" class="mx-sub" text-anchor="middle">—</text>
+
+              <!-- Row 5: L1 -->
+              <rect x="0" y="244" width="540" height="52" fill="#ffffff" stroke="#e2e8f0"/>
+              <text x="14" y="267" class="mx-row">L1 微架构与标定层</text>
+              <text x="14" y="283" class="mx-sub">microarch (C++ / IO)</text>
+              <text x="228" y="274" class="mx-sub" text-anchor="middle">—</text>
+              <rect x="300" y="253" width="96" height="34" rx="4" fill="#fffbeb" stroke="#fde68a"/>
+              <text x="348" y="274" class="mx-id" text-anchor="middle" fill="#b45309">R-03</text>
+              <rect x="420" y="253" width="96" height="34" rx="4" fill="#eff6ff" stroke="#bfdbfe"/>
+              <text x="468" y="274" class="mx-id" text-anchor="middle" fill="#1d4ed8">R-08</text>
+
+              <!-- Column Dividers -->
+              <line x1="168" y1="0" x2="168" y2="296" stroke="#e2e8f0"/>
+              <line x1="288" y1="0" x2="288" y2="296" stroke="#e2e8f0"/>
+              <line x1="408" y1="0" x2="408" y2="296" stroke="#e2e8f0"/>
+            </svg>
+          </div>
+        </div>
+
+        <!-- SVG 2: Loop Closure Audit Diagram -->
+        <div class="panel">
+          <h3 class="panel-title">端到端仿真主链：已接通 vs 断链节点</h3>
+          <p class="panel-desc">实线代表已在 <code>orchestrator/pipeline.py</code> 跑通的默认主干；虚线代表已实现但尚未接通的旁路模块。</p>
+          <div class="svg-wrap">
+            <svg viewBox="0 0 680 310" role="img" aria-label="端到端主链已接通与断链诊断图">
+              <defs>
+                <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+                </marker>
+                <marker id="arr-gap" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#be123c"/>
+                </marker>
+                <style>
+                  .dg-box { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.2; }
+                  .dg-side { fill: #fff1f2; stroke: #fda4af; stroke-width: 1.2; stroke-dasharray: 4 3; }
+                  .dg-t { font-family: "Plus Jakarta Sans", "PingFang SC", sans-serif; font-size: 12px; font-weight: 700; fill: #0f172a; }
+                  .dg-s { font-family: "JetBrains Mono", monospace; font-size: 10px; fill: #475569; }
+                  .dg-tag { font-family: "JetBrains Mono", monospace; font-size: 10px; font-weight: 700; fill: #be123c; }
+                  .dg-ok { font-family: "JetBrains Mono", monospace; font-size: 10px; font-weight: 600; fill: #0f766e; }
+                </style>
+              </defs>
+
+              <!-- Main backbone row (top) -->
+              <rect x="14" y="24" width="136" height="62" rx="6" class="dg-box"/>
+              <text x="82" y="48" class="dg-t" text-anchor="middle">L3 规则合成图</text>
+              <text x="82" y="66" class="dg-s" text-anchor="middle">rule_spec_dag</text>
+
+              <rect x="186" y="24" width="144" height="62" rx="6" class="dg-box"/>
+              <text x="258" y="48" class="dg-t" text-anchor="middle">L4 Serving 主循环</text>
+              <text x="258" y="66" class="dg-s" text-anchor="middle">step_oracle + engine</text>
+
+              <rect x="366" y="24" width="136" height="62" rx="6" class="dg-box"/>
+              <text x="434" y="48" class="dg-t" text-anchor="middle">L2 Compute Oracle</text>
+              <text x="434" y="66" class="dg-s" text-anchor="middle">fast / cycle (.co)</text>
+
+              <rect x="538" y="24" width="128" height="62" rx="6" class="dg-box"/>
+              <text x="602" y="48" class="dg-t" text-anchor="middle">L1 C++ Compute</text>
+              <text x="602" y="66" class="dg-s" text-anchor="middle">13 档内置预设</text>
+
+              <!-- Solid OK arrows -->
+              <line x1="150" y1="55" x2="184" y2="55" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arr-ok)"/>
+              <line x1="330" y1="55" x2="364" y2="55" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arr-ok)"/>
+              <line x1="502" y1="55" x2="536" y2="55" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arr-ok)"/>
+
+              <!-- Gap Row 1: Detached side modules -->
+              <rect x="14" y="142" width="148" height="66" rx="6" class="dg-side"/>
+              <text x="88" y="164" class="dg-t" text-anchor="middle">Dry-Run / Exec Probe</text>
+              <text x="88" y="180" class="dg-s" text-anchor="middle">sglang_exec_probe.py</text>
+              <text x="88" y="196" class="dg-s" text-anchor="middle">isa_path_pack.py</text>
+
+              <rect x="186" y="142" width="150" height="66" rx="6" class="dg-side"/>
+              <text x="261" y="164" class="dg-t" text-anchor="middle">PD 分离 &amp; 精确过滤</text>
+              <text x="261" y="180" class="dg-s" text-anchor="middle">pd_disagg.py (未接入)</text>
+              <text x="261" y="196" class="dg-s" text-anchor="middle">INFERENCEX_REF 过滤过宽</text>
+
+              <rect x="360" y="142" width="148" height="66" rx="6" class="dg-side"/>
+              <text x="434" y="164" class="dg-t" text-anchor="middle">L2-IO &amp; Co-Sim 引擎</text>
+              <text x="434" y="180" class="dg-s" text-anchor="middle">l2_io / cosim.py</text>
+              <text x="434" y="196" class="dg-s" text-anchor="middle">fabric_topology=False</text>
+
+              <rect x="532" y="142" width="134" height="66" rx="6" class="dg-side"/>
+              <text x="599" y="164" class="dg-t" text-anchor="middle">自定义微架构覆写</text>
+              <text x="599" y="180" class="dg-s" text-anchor="middle">HSIM_CUSTOM_HW_JSON</text>
+              <text x="599" y="196" class="dg-s" text-anchor="middle">C++ hsim_arch.h 未读入</text>
+
+              <!-- Dashed gap connectors -->
+              <line x1="88" y1="142" x2="88" y2="88" stroke="#be123c" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arr-gap)"/>
+              <text x="96" y="120" class="dg-tag">R-02 断链</text>
+
+              <line x1="261" y1="142" x2="261" y2="88" stroke="#be123c" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arr-gap)"/>
+              <text x="269" y="120" class="dg-tag">R-04 / R-07</text>
+
+              <line x1="434" y1="142" x2="434" y2="88" stroke="#be123c" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arr-gap)"/>
+              <text x="442" y="120" class="dg-tag">R-01 断链</text>
+
+              <line x1="599" y1="142" x2="599" y2="88" stroke="#be123c" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arr-gap)"/>
+              <text x="607" y="120" class="dg-tag">R-03 断链</text>
+
+              <!-- Bottom note bar -->
+              <rect x="14" y="236" width="652" height="58" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
+              <text x="26" y="259" class="dg-ok">主干已跑通：</text>
+              <text x="108" y="259" class="dg-s">单节点 Decode/Prefill + Closed/Open Loop + Fast/Cycle (.co 21/32) + 标量 XGMI</text>
+              <text x="26" y="280" class="dg-tag">核心断点：</text>
+              <text x="108" y="280" class="dg-s">L2-IO/Co-Sim 未替换标量通信 (R-01)；L3 探针离线 (R-02)；自定义 GPU 仅 fast (R-03)</text>
+            </svg>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Findings List -->
+    <section id="findings">
+      <div class="section-head">
+        <h2 class="section-title">2. 审出问题详细清单 (R-01 ~ R-10)</h2>
+        <span class="section-sub">Verified against HEAD codebase</span>
+      </div>
+
+      <div class="filter-bar">
+        <div class="filter-group" role="tablist" aria-label="按严重度筛选">
+          <span class="filter-label">严重度筛选：</span>
+          <button type="button" class="filter-btn active" data-sev="ALL">全部 (10)</button>
+          <button type="button" class="filter-btn" data-sev="P0">P0 架构断链 (2)</button>
+          <button type="button" class="filter-btn" data-sev="P1">P1 保真与泛化 (4)</button>
+          <button type="button" class="filter-btn" data-sev="P2">P2 扩展与工程 (4)</button>
+        </div>
+        <span class="filter-count" id="visible-count">当前显示：10 / 10 项</span>
+      </div>
+
+      <div class="findings-list" id="findings-list">
+
+        <!-- R-01 -->
+        <article class="finding-card" data-sev="P0">
+          <div class="finding-head">
+            <div class="finding-title-wrap">
+              <span class="finding-id">R-01</span>
+              <span class="sev-mark sev-P0">P0 · 架构断链</span>
+              <h3 class="finding-title">L1-memio / L2-io / Co-Sim / TopologyFabric 尚未接入端到端主干闭环</h3>
+            </div>
+            <span class="finding-meta">Orchestrator · L4 Serving · L2-IO · L1-memio</span>
+          </div>
+          <div class="finding-body">
+            <div class="finding-col">
+              <div class="col-label">代码定位 (Evidence)</div>
+              <ul class="evidence-list">
+                <li><code>orchestrator/pipeline.py:153-162</code> 调用 <code>create_operator_oracle(...)</code> 时未透传 <code>fabric_topology=True</code>（<code>cycle_oracle.py:122</code> 默认 <code>False</code>）。</li>
+                <li><code>orchestrator/pipeline.py:217-235</code> 虽调用 <code>build_system_topology()</code>，但仅用于生成静态 <code>io_topology</code> 摘要，未注入求解链路。</li>
+                <li><code>modules/serving/src/step_oracle.py:1143-1167</code> 仍仅调用标量 <code>oracle.run_xgmi_comm()</code>，TBO 重叠采用启发式公式（<code>max(0, disp_us * 0.5 - t_attn_shared * 0.5) + disp_us * 0.25</code>），未调用 <code>L2IoEngine.run_system_comm()</code> 或 <code>cosim.py</code>。</li>
+              </ul>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">根因与影响 (Root Cause &amp; Impact)</div>
+              <p>通信侧（L2-IO 集合算法、L1-memio 链路包级仿真、HBM/Fabric Co-Sim 共享队列）作为新模块已通过单测与独立 CLI 验证，但尚未替换 L4 Serving 循环中的旧标量通信模型。</p>
+              <p>直接后果：用户在 Web UI 或 CLI 配置的链路参数（拥塞控制、丢包率、缓冲深度、集合算法、自定义 SUE/UCLink 链路）目前仅在独立运行 L1/L2 IO 视角可见，无法真实驱动端到端 E2E 的 TTFT / TPOT / TBO 重叠收益。</p>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">整改方案与验收标准 (Remediation)</div>
+              <p>1. 在 <code>PipelineConfig</code> 新增 <code>io_mode</code>（<code>scalar | flow | packet</code>）与 <code>enable_cosim</code> 开关，在 <code>orchestrator/pipeline.py</code> 构建 <code>SystemTopology</code> 并下发给 <code>L2IoEngine</code> 与 <code>CycleOperatorOracle(fabric_topology=...)</code>。</p>
+              <p>2. 扩展 <code>OperatorOracle</code> 协议增加 <code>run_collective_io()</code> 与 <code>run_step_cosim()</code>，替换 <code>step_oracle.py</code> 中的标量 TBO 启发式。</p>
+              <p><strong>验收：</strong>调整链路带宽/拥塞/算法后，E2E <code>TPOT</code> 与 <code>comm_us</code> 产生可解释单调变化，且 <code>test_layer_coverage.py</code> 全绿。</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- R-02 -->
+        <article class="finding-card" data-sev="P0">
+          <div class="finding-head">
+            <div class="finding-title-wrap">
+              <span class="finding-id">R-02</span>
+              <span class="sev-mark sev-P0">P0 · 架构断链</span>
+              <h3 class="finding-title">L3 执行图仍以规则合成 DAG 为主，离线探针与 Dry-Run 尚未回流主链</h3>
+            </div>
+            <span class="finding-meta">L3 framework_graph · Orchestrator · server.ts</span>
+          </div>
+          <div class="finding-body">
+            <div class="finding-col">
+              <div class="col-label">代码定位 (Evidence)</div>
+              <ul class="evidence-list">
+                <li><code>modules/framework_graph/src/pipeline.py:217-283</code> 显式标注 <code>graph_structure="rule_spec_dag"</code>、<code>trace_metadata_only=True</code>；传入的 <code>rocprofv3_csv</code> 仅回填节点元数据，不改写融合结构。</li>
+                <li><code>orchestrator/pipeline.py:108-121</code> 未暴露 <code>enable_pytorch_dryrun</code>；<code>server.ts:1501</code> 将其硬编码为 <code>false</code>。</li>
+                <li>新增的 <code>sglang_exec_probe.py</code>（提取 <code>sim_overrides</code>）、<code>kernel_registry_probe.py</code> 与 <code>isa_path_pack.py</code> 仅在 <code>tools/dryrun_pack.py</code> 离线运行，未汇入 <code>FrameworkBundle</code>。</li>
+              </ul>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">根因与影响 (Root Cause &amp; Impact)</div>
+              <p>L3 目前对新模型或新版本推理镜像（如 SGLang/vLLM 升级后更改了 MLA/MoE 融合边界或 KV Cache 量化路径）仍依赖手写规则表，实测探针和镜像静态扫描成果处于“离线孤岛”状态。</p>
+              <p>这会导致用户在 UI 指定自定义推理镜像或导入 <code>dryrun_pack</code> 产出的 <code>sim_overrides</code> / <code>isa_path.json</code> 时，L4 与 L2 无法自动消费这些实测拓扑和算子覆盖。</p>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">整改方案与验收标准 (Remediation)</div>
+              <p>1. 在 <code>FrameworkBundle</code> 中正式增加 <code>graph_source</code>（<code>rule_spec | dryrun_pack | trace_replay</code>）与可选 <code>sim_overrides</code>、<code>isa_path_manifest</code> 字段。</p>
+              <p>2. 在 <code>orchestrator/pipeline.py</code> 与 <code>server.ts</code> 打通 <code>--dryrun-pack-dir</code> 与 <code>--enable-pytorch-dryrun</code>，当存在实测包时自动覆盖默认规则图与算子映射。</p>
+              <p><strong>验收：</strong>导入离线 <code>dryrun_pack</code> 输出目录后，L3 产物 <code>graph_source</code> 切换为 <code>dryrun_pack</code>，并直接驱动 L4/L2 算子绑定。</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- R-03 -->
+        <article class="finding-card" data-sev="P1">
+          <div class="finding-head">
+            <div class="finding-title-wrap">
+              <span class="finding-id">R-03</span>
+              <span class="sev-mark sev-P1">P1 · 硬件泛化缺口</span>
+              <h3 class="finding-title">自定义 GPU 微架构覆写仅支持 fast 模式，C++ cycle 仿真器无法消费</h3>
+            </div>
+            <span class="finding-meta">L1 microarch (C++) · L2 cycle_oracle</span>
+          </div>
+          <div class="finding-body">
+            <div class="finding-col">
+              <div class="col-label">代码定位 (Evidence)</div>
+              <ul class="evidence-list">
+                <li><code>HSIM_CUSTOM_HW_JSON</code> 仅被 <code>modules/framework_graph/src/adapter.py</code>、<code>modules/kernel_isa/src/fast_oracle.py:357</code> 与 <code>layer_probe.py:41</code> 读取。</li>
+                <li>C++ 仿真器 <code>modules/microarch/src/hsim_arch.h</code> 中 13 档硬件规格仍为编译期静态表，<code>main.cpp</code> 缺少 <code>--arch-override-json</code> 参数解析。</li>
+              </ul>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">根因与影响 (Root Cause &amp; Impact)</div>
+              <p>用户在前端“自定义微架构”面板修改 CU 数量、主频、L1/L2/MALL 容量、HBM 通道与带宽、MFMA 吞吐后，若切换至 <code>cycle</code> 模式，底层 C++ 仿真器仍按最相近的内置基线 GPU 跑周期，与用户期望的自定义硬件探索（DSE）结果产生偏差。</p>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">整改方案与验收标准 (Remediation)</div>
+              <p>1. 为 <code>hsim_microarch</code> CLI 增加 <code>--arch-override-json &lt;path&gt;</code>，支持在基准 <code>ArchSpec</code> 上动态覆写 <code>num_cus</code>、<code>clock_ghz</code>、<code>hbm_bw_tb_s</code>、<code>l2_mb</code>、<code>mall_mb</code>、<code>mfma_latency</code> 等核心参数。</p>
+              <p>2. <code>cycle_oracle.py</code> 检测 <code>HSIM_CUSTOM_HW_JSON</code> 时自动透传该参数，并在 <code>cache_key</code> 中纳入硬件配置哈希防止缓存串味。</p>
+              <p><strong>验收：</strong>自定义 256 CU vs 304 CU 在 <code>cycle</code> 模式下单 kernel 周期数呈现准确差异且缓存隔离。</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- R-04 -->
+        <article class="finding-card" data-sev="P1">
+          <div class="finding-head">
+            <div class="finding-title-wrap">
+              <span class="finding-id">R-04</span>
+              <span class="sev-mark sev-P1">P1 · 对齐逻辑缺陷</span>
+              <h3 class="finding-title">InferenceX 实测参考对比过滤条件过宽，非标负载下会误算误差表</h3>
+            </div>
+            <span class="finding-meta">L4 serving · engine.py</span>
+          </div>
+          <div class="finding-body">
+            <div class="finding-col">
+              <div class="col-label">代码定位 (Evidence)</div>
+              <ul class="evidence-list">
+                <li><code>modules/serving/src/engine.py:134</code> 仅判断 <code>if bundle.gpu in INFERENCEX_REF and "deepseek" in model_name</code> 即触发实测对比并写入 MAPE。</li>
+                <li>未校验 <code>workload.isl == 8192 and workload.osl == 1024</code>、<code>parallel == "ep8"</code> 以及 <code>workload_mode == "closed-loop"</code>。</li>
+              </ul>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">根因与影响 (Root Cause &amp; Impact)</div>
+              <p>前端已针对非标自定义业务做了隐藏提示，但底层 Python 引擎在 CLI 调用、<code>2K/4K</code> 或 <code>16K/512</code> 推理桶、或 <code>TP8 / open-loop</code> 模式下依然拿 8K/1K EP8 Closed-Loop 的 InferenceX 数据算百分比误差，误导校准判断与报表结论。</p>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">整改方案与验收标准 (Remediation)</div>
+              <p>1. 将 <code>INFERENCEX_REF</code> 索引键升级为结构化 Profile Key <code>(gpu, model_family, parallel, isl, osl, workload_mode, kv_hit_rate)</code>。</p>
+              <p>2. 仅当全部维度严格命中公开基线时才计算 <code>reference</code> 与 <code>mape</code>，否则返回 <code>reference: null</code> 及明确不匹配原因 <code>ref_mismatch_reason</code>。</p>
+              <p><strong>验收：</strong>用 <code>4096/2048</code> 运行 DeepSeek-R1 MI300X 时不再输出错误的 MAPE 表。</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- R-05 -->
+        <article class="finding-card" data-sev="P1">
+          <div class="finding-head">
+            <div class="finding-title-wrap">
+              <span class="finding-id">R-05</span>
+              <span class="sev-mark sev-P1">P1 · 微架构保真度</span>
+              <h3 class="finding-title">L2 cycle 模式存在算子级隔离假设，缺少跨算子 L2/MALL 驻留与多流并发建模</h3>
+            </div>
+            <span class="finding-meta">L2 kernel_isa · L1 microarch · L4 step_oracle</span>
+          </div>
+          <div class="finding-body">
+            <div class="finding-col">
+              <div class="col-label">代码定位 (Evidence)</div>
+              <ul class="evidence-list">
+                <li><code>modules/serving/src/step_oracle.py</code> 除 <code>run_mla_stage1_stage2_persistent</code> 联合路径外，对其余算子逐一独立调用 <code>oracle.run_real_co(...)</code> 并线性累加耗时。</li>
+                <li><code>cycle_oracle.py</code> 每次启动 C++ <code>hsim_microarch</code> 默认冷缓存，未持久化上一算子输出张量在 L2/MALL 中的热驻留状态，也未自动消费实测 <code>rocprofv3</code>/ATT 地址流。</li>
+              </ul>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">根因与影响 (Root Cause &amp; Impact)</div>
+              <p>在真实 Decode 步中，Producer→Consumer 之间的小激活张量常直接命中 L2/MALL 无需回写 HBM；同时 Shared Expert、MoE Router 与 EP Dispatch 常通过多 HIP Stream 并发抢占 CU/HBM 带宽。纯串行冷启模型会高估带宽受限小算子的访存时间、同时低估并发流之间的带宽争用。</p>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">整改方案与验收标准 (Remediation)</div>
+              <p>1. 在 <code>hsim_microarch</code> 支持多 kernel 顺序/多流批处理脚本（传入单个 Decode Step 的 kernel DAG），保留跨 kernel 的 L2/MALL 热点标签集合与 Stream 并发调度。</p>
+              <p>2. 补充实测 ATT/rocprof 地址流解析适配层，使 <code>cycle_oracle</code> 支持“静态反汇编 + 实测地址采样”混合回放。</p>
+              <p><strong>验收：</strong>对比逐 kernel 实测 <code>rocprofv3</code> 累计时间与 Step 级多流仿真，中低并发误差收窄至 &lt;5%。</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- R-06 -->
+        <article class="finding-card" data-sev="P1">
+          <div class="finding-head">
+            <div class="finding-title-wrap">
+              <span class="finding-id">R-06</span>
+              <span class="sev-mark sev-P1">P1 · 算子资产覆盖</span>
+              <h3 class="finding-title">真实 .co 算子二进制覆盖不全，通信与胶水算子回退至合成指令流</h3>
+            </div>
+            <span class="finding-meta">L2 kernel_isa · assets/kernel_manifest.json</span>
+          </div>
+          <div class="finding-body">
+            <div class="finding-col">
+              <div class="col-label">代码定位 (Evidence)</div>
+              <ul class="evidence-list">
+                <li>DeepSeek-R1 671B（MI300X EP8）共 32 个图层算子中，21 个绑定真实 <code>.co</code>（6/10 算子角色）。</li>
+                <li><code>mori_comm</code>（<code>mori_ep_dispatch_a2a</code> / <code>mori_ep_combine_a2a</code>）与 3 类胶水角色（<code>glue_rmsnorm</code>、<code>glue_rope_kv</code>、<code>glue_moe_align</code>）无原生 <code>.co</code>，回退至合成指令或解析模型。</li>
+                <li><code>gfx950</code>（MI355X）的 BF16 FMoE 等部分变体仍依赖 Triton 回退路径。</li>
+              </ul>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">根因与影响 (Root Cause &amp; Impact)</div>
+              <p>低并发（conc=4~16）下，胶水算子的 Launch 开销与内存拷贝、以及 MoRI All-to-All 内核的片上原子操作占比可达单步耗时 15%~25%；缺乏真实二进制反汇编会影响低并发尾延迟的绝对精度。</p>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">整改方案与验收标准 (Remediation)</div>
+              <p>1. 从 SGLang / AITER / MoRI 官方 ROCm 镜像批量抽取 <code>rmsnorm</code>、<code>rope_kv_cache</code>、<code>moe_align_block_size</code> 及 <code>mori_ep_*</code> 的真实 <code>.co/.hsaco</code>，纳入 <code>kernel_manifest.json</code>。</p>
+              <p>2. 在 UI 的 L2 输出视图中明确标注每个算子的资产来源占比（真实 <code>.co</code> / Triton / 合成回退），便于用户评估置信度。</p>
+              <p><strong>验收：</strong>DeepSeek-R1 671B 真实二进制覆盖率从 65.6%（21/32）提升至 ≥90%。</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- R-07 -->
+        <article class="finding-card" data-sev="P2">
+          <div class="finding-head">
+            <div class="finding-title-wrap">
+              <span class="finding-id">R-07</span>
+              <span class="sev-mark sev-P2">P2 · 集群架构扩展</span>
+              <h3 class="finding-title">多节点 PD 分离模型尚未接入顶层 Orchestrator 与 Web UI</h3>
+            </div>
+            <span class="finding-meta">L4 serving/pd_disagg.py · Orchestrator · UI</span>
+          </div>
+          <div class="finding-body">
+            <div class="finding-col">
+              <div class="col-label">代码定位 (Evidence)</div>
+              <ul class="evidence-list">
+                <li><code>modules/serving/src/pd_disagg.py</code> 已实现 <code>DisaggregatedPDServingModel</code>（含 Prefill 池 / Decode 池比例与 RDMA KV 迁移建模）。</li>
+                <li>当前仅在 <code>alignment_suite.py</code>（Axis 7）及单元测试中调用，未暴露至 <code>PipelineConfig</code>、<code>orchestrator/pipeline.py</code> 与前端 Simulator 页面。</li>
+              </ul>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">根因与影响 (Root Cause &amp; Impact)</div>
+              <p>大规模生产推理（如 DeepSeek-R1 1P3D / 2P4D 部署）已普遍采用 Prefill-Decode 分离架构。当前用户无法在主流程中评估 P/D 节点配比、RDMA KV 传输带宽与首字延迟（TTFT）之间的帕累托权衡。</p>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">整改方案与验收标准 (Remediation)</div>
+              <p>1. 在 L4 配置新增部署模式 <code>colocated | pd_disaggregated</code>，开放 <code>prefill_nodes</code>、<code>decode_nodes</code>、<code>kv_transfer_link</code> 参数。</p>
+              <p>2. 联合 R-01 的 <code>L2IoEngine</code> 计算跨节点 KV Cache RDMA 传输时间，并回传 PD 池利用率与排队分解。</p>
+              <p><strong>验收：</strong>Web UI 与 CLI 均可一键对比同卡数下 Colocated vs 1P3D 的吞吐与 TTFT/TPOT 曲线。</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- R-08 -->
+        <article class="finding-card" data-sev="P2">
+          <div class="finding-head">
+            <div class="finding-title-wrap">
+              <span class="finding-id">R-08</span>
+              <span class="sev-mark sev-P2">P2 · 标定闭环</span>
+              <h3 class="finding-title">计算与网络两套标定参数仍含 estimated 字段，缺少真机多卡对拍闭环</h3>
+            </div>
+            <span class="finding-meta">L1 microarch/config/calibration*.json · tools/calibrate_io.py</span>
+          </div>
+          <div class="finding-body">
+            <div class="finding-col">
+              <div class="col-label">代码定位 (Evidence)</div>
+              <ul class="evidence-list">
+                <li><code>modules/microarch/config/calibration.json</code> 与 <code>calibration_io.json</code> 中，多卡 IF Atomic 争用系数、跨节点 RDMA DCQCN/PFC 暂停阈值、部分 SGLang HIP Graph 禁用阈值仍标注为 <code>estimated</code>。</li>
+                <li><code>docs/IO_CALIBRATION_RUNBOOK.md</code> 已定义采集流程，但尚缺实机 <code>rccl-tests</code> / <code>rocprofv3</code> 自动回填闭环。</li>
+              </ul>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">根因与影响 (Root Cause &amp; Impact)</div>
+              <p>在单节点 8 卡标准负载下已校验 MAPE &lt; 3%，但在 16~64 卡跨机 Scale-Out、高丢包拥塞或极端长上下文（32K~128K）场景下，<code>estimated</code> 参数可能放大系统性偏差。</p>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">整改方案与验收标准 (Remediation)</div>
+              <p>1. 按 <code>IO_CALIBRATION_RUNBOOK.md</code> 在真实 MI300X/MI355X 集群采集 <code>rccl-tests</code>、<code>mori_bench</code> 与逐 kernel <code>rocprofv3</code> 样本，经 <code>tools/calibrate_io.py</code> 回写实测系数。</p>
+              <p>2. 为每个标定参数增加 <code>provenance: measured | estimated</code> 元数据并在仿真结果中透出置信度警告。</p>
+              <p><strong>验收：</strong><code>calibration_io.json</code> 核心链路（xGMI / NVLink5 / IB NDR）实测标定占比达到 100%。</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- R-09 -->
+        <article class="finding-card" data-sev="P2">
+          <div class="finding-head">
+            <div class="finding-title-wrap">
+              <span class="finding-id">R-09</span>
+              <span class="sev-mark sev-P2">P2 · 架构边界</span>
+              <h3 class="finding-title">L4 serving 模块存在跨层直接 import L2/L3 内部实现</h3>
+            </div>
+            <span class="finding-meta">L4 serving · contracts/</span>
+          </div>
+          <div class="finding-body">
+            <div class="finding-col">
+              <div class="col-label">代码定位 (Evidence)</div>
+              <ul class="evidence-list">
+                <li><code>modules/serving/src/step_oracle.py:12-18</code> 直接导入 <code>modules.framework_graph.src.adapter</code> 与 <code>modules.kernel_isa.src.{gpu_registry, op_catalog}</code>。</li>
+                <li><code>modules/serving/src/engine.py:18-19</code> 同样存在对下层内部模块的直接引用，与 <code>DESIGN.md</code>“仅依赖 <code>contracts/</code> 契约”的原则不完全一致。</li>
+              </ul>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">根因与影响 (Root Cause &amp; Impact)</div>
+              <p>跨层直接导入虽然不影响当前功能运行，但会在后续演进（例如将 L2 替换为远程 RPC 算子服务或独立测试 L4 调度算法）时制造隐式耦合，增加重构回归风险。</p>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">整改方案与验收标准 (Remediation)</div>
+              <p>1. 将共享的硬件规格查询（<code>GpuSpec</code>）与算子目录只读接口下沉至 <code>contracts/</code>，或由 <code>FrameworkBundle</code> / <code>OperatorOracle</code> 在初始化时通过依赖注入传入。</p>
+              <p>2. 在 <code>tests/test_layer_coverage.py</code> 新增 AST 静态导入护栏测试，禁止 <code>modules/serving</code> 直接 import <code>modules.kernel_isa</code> 或 <code>modules.framework_graph</code>。</p>
+              <p><strong>验收：</strong>新增跨层依赖护栏单测通过，L4 可仅凭 Mock <code>OperatorOracle</code> 零依赖运行。</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- R-10 -->
+        <article class="finding-card" data-sev="P2">
+          <div class="finding-head">
+            <div class="finding-title-wrap">
+              <span class="finding-id">R-10</span>
+              <span class="sev-mark sev-P2">P2 · 工程性能</span>
+              <h3 class="finding-title">多维 (ISL, OSL) 与多 QPS 扫描重复拉起完整 Python 进程，缺少复用</h3>
+            </div>
+            <span class="finding-meta">server.ts · orchestrator/pipeline.py</span>
+          </div>
+          <div class="finding-body">
+            <div class="finding-col">
+              <div class="col-label">代码定位 (Evidence)</div>
+              <ul class="evidence-list">
+                <li><code>server.ts:1707-1757</code> 在执行多维 workload matrix（多个 <code>(ISL, OSL)</code> 桶 × 多 QPS 档位）时，逐个 spawn 新的 Python <code>orchestrator</code> 进程。</li>
+                <li>每次进程启动均重新构建 L3 执行图，且跨子桶未共享同一个 <code>cycle_cache.json</code>。</li>
+              </ul>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">根因与影响 (Root Cause &amp; Impact)</div>
+              <p>在 <code>fast</code> 模式下耗时尚可接受（数秒），但当用户选中 3~5 个 ISL/OSL 桶并启用 <code>cycle</code> 模式进行敏感度分析时，进程冷启动与重复 L1 周期仿真会使总等待时间呈线性倍增，交互体验下降。</p>
+            </div>
+            <div class="finding-col">
+              <div class="col-label">整改方案与验收标准 (Remediation)</div>
+              <p>1. 为 <code>orchestrator</code> 增加批量矩阵模式（<code>--workload-matrix-json</code>），单次进程内只建一次 L3 图、共享一份 <code>OperatorOracle</code> 与 <code>cycle_cache</code>，顺序/并发求解全部 <code>(ISL, OSL, conc/QPS)</code> 组合。</p>
+              <p>2. <code>server.ts</code> 改为单次批量调用并按 bucket 流式回写进度。</p>
+              <p><strong>验收：</strong>5 桶 × 4 并发在 <code>cycle</code> 模式下总耗时降低 ≥60%，内存峰值可控。</p>
+            </div>
+          </div>
+        </article>
+
+      </div>
+    </section>
+
+    <!-- Phased Roadmap -->
+    <section id="roadmap">
+      <div class="section-head">
+        <h2 class="section-title">3. 下阶段迭代整改路线图</h2>
+        <span class="section-sub">Recommended 3-Phase Execution Sequence</span>
+      </div>
+
+      <div class="panel">
+        <h3 class="panel-title">整改依赖与阶段排期视图</h3>
+        <p class="panel-desc">优先打通 P0 主干闭环（R-01 / R-02），再补齐自定义硬件与微架构保真度（P1），最后收口集群扩展与工程性能（P2）。</p>
+        <div class="svg-wrap">
+          <svg viewBox="0 0 1180 190" role="img" aria-label="三阶段整改路线图">
+            <defs>
+              <style>
+                .rm-h { font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 700; fill: #475569; }
+                .rm-t { font-family: "Plus Jakarta Sans", "PingFang SC", sans-serif; font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+                .rm-s { font-family: "JetBrains Mono", monospace; font-size: 10.5px; fill: #334155; }
+              </style>
+            </defs>
+            <!-- Column headers -->
+            <rect x="0" y="0" width="380" height="32" fill="#fff1f2" stroke="#fecdd3"/>
+            <text x="16" y="20" class="rm-h" fill="#be123c">PHASE 1 · 架构主干闭环（P0 优先）</text>
+
+            <rect x="400" y="0" width="380" height="32" fill="#fffbeb" stroke="#fde68a"/>
+            <text x="416" y="20" class="rm-h" fill="#b45309">PHASE 2 · 保真度与自定义硬件落地（P1）</text>
+
+            <rect x="800" y="0" width="380" height="32" fill="#f0fdfa" stroke="#99f6e4"/>
+            <text x="816" y="20" class="rm-h" fill="#0f766e">PHASE 3 · 集群扩展、标定与工程提速（P2）</text>
+
+            <!-- Phase 1 Bars -->
+            <rect x="0" y="44" width="380" height="58" rx="6" fill="#ffffff" stroke="#fda4af" stroke-width="1.3"/>
+            <text x="16" y="68" class="rm-t">R-01 · 接通 L2-IO / Co-Sim / Fabric 到 E2E</text>
+            <text x="16" y="88" class="rm-s">orchestrator + step_oracle 替换标量 XGMI</text>
+
+            <rect x="0" y="114" width="380" height="58" rx="6" fill="#ffffff" stroke="#fda4af" stroke-width="1.3"/>
+            <text x="16" y="138" class="rm-t">R-02 · L3 Dry-Run / Exec Probe 回流主链</text>
+            <text x="16" y="158" class="rm-s">dryrun_pack + sim_overrides 注入 FrameworkBundle</text>
+
+            <!-- Phase 2 Bars -->
+            <rect x="400" y="44" width="380" height="58" rx="6" fill="#ffffff" stroke="#fcd34d" stroke-width="1.3"/>
+            <text x="416" y="68" class="rm-t">R-03 + R-04 · C++ 自定义覆写 &amp; 精确对照过滤</text>
+            <text x="416" y="88" class="rm-s">--arch-override-json + 结构化 INFERENCEX_REF Key</text>
+
+            <rect x="400" y="114" width="380" height="58" rx="6" fill="#ffffff" stroke="#fcd34d" stroke-width="1.3"/>
+            <text x="416" y="138" class="rm-t">R-05 + R-06 · 跨算子 L2 驻留 &amp; .co 覆盖补齐</text>
+            <text x="416" y="158" class="rm-s">Step 级多流回放 + 抽取 mori/glue 原生二进制</text>
+
+            <!-- Phase 3 Bars -->
+            <rect x="800" y="44" width="380" height="58" rx="6" fill="#ffffff" stroke="#5eead4" stroke-width="1.3"/>
+            <text x="816" y="68" class="rm-t">R-07 + R-08 · PD 分离接入 &amp; 真机 IO 标定闭环</text>
+            <text x="816" y="88" class="rm-s">UI/Orchestrator PD 模式 + rccl-tests 实测回写</text>
+
+            <rect x="800" y="114" width="380" height="58" rx="6" fill="#ffffff" stroke="#5eead4" stroke-width="1.3"/>
+            <text x="816" y="138" class="rm-t">R-09 + R-10 · 跨层解耦护栏 &amp; 批量矩阵提速</text>
+            <text x="816" y="158" class="rm-s">AST 导入检查 + 单进程共享 cycle_cache 扫描</text>
+
+            <!-- Connectors -->
+            <line x1="380" y1="73" x2="400" y2="73" stroke="#94a3b8" stroke-width="1.5"/>
+            <line x1="780" y1="73" x2="800" y2="73" stroke="#94a3b8" stroke-width="1.5"/>
+            <line x1="380" y1="143" x2="400" y2="143" stroke="#94a3b8" stroke-width="1.5"/>
+            <line x1="780" y1="143" x2="800" y2="143" stroke="#94a3b8" stroke-width="1.5"/>
+          </svg>
+        </div>
+      </div>
+
+      <div class="roadmap-grid">
+        <div class="phase-card">
+          <div class="phase-tag">Phase 1 · 优先级最高</div>
+          <h3 class="phase-title">打通双通道与 L3 实测回流</h3>
+          <ul class="phase-list">
+            <li>完成 <strong>R-01</strong>：将 <code>L2IoEngine</code> 与 <code>cosim.py</code> 接入 <code>step_oracle.py</code>，彻底消除前端链路配置与 E2E 结果脱节的问题。</li>
+            <li>完成 <strong>R-02</strong>：把 <code>dryrun_pack.py</code> 产物接入 <code>FrameworkBundle</code> 与 <code>server.ts</code>，支持一键加载真实镜像探针结果。</li>
+          </ul>
+          <div class="phase-verify"><strong>里程碑验收：</strong>端到端链路敏感度单调成立；<code>alignment_suite.py</code> 全轴通过。</div>
+        </div>
+
+        <div class="phase-card p2-phase">
+          <div class="phase-tag">Phase 2 · 核心保真度</div>
+          <h3 class="phase-title">补齐 cycle 自定义与算子真实度</h3>
+          <ul class="phase-list">
+            <li>完成 <strong>R-03 / R-04</strong>：C++ 仿真器支持 JSON 微架构覆写；修复非 8K/1K 场景的实测对照误判。</li>
+            <li>完成 <strong>R-05 / R-06</strong>：引入 Step 级 L2/MALL 热驻留模型，并将 DeepSeek-R1 <code>.co</code> 覆盖率提升至 ≥90%。</li>
+          </ul>
+          <div class="phase-verify"><strong>里程碑验收：</strong>自定义微架构在 <code>cycle</code> 模式可运行；低并发（conc=4~16）MAPE &lt; 5%。</div>
+        </div>
+
+        <div class="phase-card p3-phase">
+          <div class="phase-tag">Phase 3 · 规模化与治理</div>
+          <h3 class="phase-title">PD 分离、真机标定与性能收口</h3>
+          <ul class="phase-list">
+            <li>完成 <strong>R-07 / R-08</strong>：Web UI 开放 <code>1P3D</code> 等 PD 分离拓扑，并完成多卡 <code>calibration_io.json</code> 真机回写。</li>
+            <li>完成 <strong>R-09 / R-10</strong>：增加跨层导入静态测试护栏，并用单进程批量矩阵模式提速多桶扫描 ≥60%。</li>
+          </ul>
+          <div class="phase-verify"><strong>里程碑验收：</strong>跨层 AST 护栏通过；5 桶 cycle 扫描时间大幅缩短。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Already Resolved Baseline -->
+    <section id="resolved">
+      <div class="section-head">
+        <h2 class="section-title">4. 近期已完成闭环基线（避免重复投入）</h2>
+        <span class="section-sub">Closed in Previous Iterations</span>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width: 18%">模块 / 主题</th>
+              <th style="width: 48%">已完成的架构与交互改进</th>
+              <th style="width: 34%">当前状态与说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>五层配置与独立运行</strong></td>
+              <td>Simulator 界面已拆分 Overall / L3 / L4 / L2 / L1 五层子菜单，支持 L1~L4 独立运行与端到端运行，且提供同步的 CLI 命令行快速复制栏。</td>
+              <td>已落地；后续仅需随 R-01/R-02/R-07 增补对应开关。</td>
+            </tr>
+            <tr>
+              <td><strong>硬件与链路自定义校验</strong></td>
+              <td>已支持自定义 GPU 微架构与自定义互联（SUE/UCLink 等）参数暴露，并在仿真前执行一致性与物理合理性拦截（不合理配置仅提示不强行运行）。</td>
+              <td>校验与 <code>fast</code> 已闭环；<code>cycle</code> 侧落地见 <strong>R-03</strong>。</td>
+            </tr>
+            <tr>
+              <td><strong>ISL/OSL 多维矩阵联动</strong></td>
+              <td>修复了 Workload Matrix 选择点位后主配置 ISL/OSL 不同步与自定义点位默认值异常问题，选择上方点位后自动驱动仿真矩阵无需重复手填。</td>
+              <td>已验证通过；多桶扫描提速见 <strong>R-10</strong>。</td>
+            </tr>
+            <tr>
+              <td><strong>左右分栏结果子菜单</strong></td>
+              <td>Simulator 结果区已按 Overall / L3 / L4 / L2 / L1 子菜单分层展示，并对 L1/L2/L3 产物与落盘目录路径提供逐层检查入口。</td>
+              <td>已落地；L2-IO 联仿结果接入见 <strong>R-01</strong>。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="doc-footer">
+      <div>HeteroSim-GPU Architecture Review · 本地同步路径：<code>docs/ARCHITECTURE_REVIEW.html</code> &amp; <code>docs/ARCHITECTURE_REVIEW.md</code></div>
+      <div><a href="./inference-simulation-flow.html">查看配套文档：推理仿真全链路技术白皮书 &rarr;</a></div>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const buttons = document.querySelectorAll('.filter-btn');
+      const cards = document.querySelectorAll('.finding-card');
+      const counter = document.getElementById('visible-count');
+      const total = cards.length;
+
+      function applyFilter(sev) {
+        let visible = 0;
+        cards.forEach((card) => {
+          const match = sev === 'ALL' || card.dataset.sev === sev;
+          card.classList.toggle('hidden', !match);
+          if (match) visible += 1;
+        });
+        if (counter) {
+          counter.textContent = '当前显示：' + visible + ' / ' + total + ' 项';
+        }
+        buttons.forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.sev === sev);
+        });
+      }
+
+      buttons.forEach((btn) => {
+        btn.addEventListener('click', () => applyFilter(btn.dataset.sev || 'ALL'));
+      });
+    })();
+  </script>
+</body>
+</html>

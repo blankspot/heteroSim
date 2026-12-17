@@ -610,6 +610,14 @@ export function validateSimulationConfig(
           layer: 'overall',
           title: `Workload bucket "${b.label}" sequence length out of bounds`,
           detail: `ISL=${b.isl} (valid 64..131,072), OSL=${b.osl} (valid 16..32,768).`,
+          fixLabel: 'Reset to 8192 / 1024',
+          fixPatch: {
+            isl: 8192,
+            osl: 1024,
+            workload_buckets: [
+              { id: 'inferencex_8k1k', label: 'InferenceX Standard (8K / 1K)', isl: 8192, osl: 1024 },
+            ],
+          },
         });
       }
     }

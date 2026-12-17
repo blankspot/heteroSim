@@ -194,6 +194,24 @@ class TopologyFabric {
         prune_credits(L, earliest);
         uint64_t start = std::max(earliest, L.paused_until);
         if (L.spec.credit_bytes > 0) {
+          if (params_.pfc) {
+            const double hwm_frac = std::max(0.0, std::min(1.0, 1.0 - params_.pfc_headroom_frac));
+            const long long pfc_thresh = (long long)((double)L.spec.credit_bytes * hwm_frac);
+            if (L.outstanding + (long long)psz > pfc_thresh) {
+              const uint64_t q = us_to_cycles(params_.pfc_quantum_us);
+              ++L.pfc_frames;
+              ++pfc_frames_;
+              if (h > 0) {
+                Link& up = links_[(size_t)R.links[h - 1]];
+                if (start + q > up.paused_until) {
+                  up.paused_until = start + q;
+                  up.pfc_pause_cycles += q;
+                  pfc_pause_cycles_ += q;
+                  ++up.pfc_frames;
+                }
+              }
+            }
+          }
           if (L.outstanding + (long long)psz > L.spec.credit_bytes) {
             const long long need = L.outstanding + (long long)psz - L.spec.credit_bytes;
             long long freed = 0;
@@ -209,23 +227,6 @@ class TopologyFabric {
               credit_stall_cycles_ += wait_until - start;
               start = wait_until;
               prune_credits(L, start);
-            }
-          }
-          if (params_.pfc) {
-            const long long headroom = (long long)((double)L.spec.credit_bytes * params_.pfc_headroom_frac);
-            if (L.outstanding + (long long)psz > L.spec.credit_bytes + headroom) {
-              const uint64_t q = us_to_cycles(params_.pfc_quantum_us);
-              ++L.pfc_frames;
-              ++pfc_frames_;
-              if (h > 0) {
-                Link& up = links_[(size_t)R.links[h - 1]];
-                if (start + q > up.paused_until) {
-                  up.paused_until = start + q;
-                  up.pfc_pause_cycles += q;
-                  pfc_pause_cycles_ += q;
-                  ++up.pfc_frames;
-                }
-              }
             }
           }
         }

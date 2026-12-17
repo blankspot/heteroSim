@@ -30,6 +30,7 @@ import type {
   KvDtypeOption,
   L1MicroarchRequest,
   L1StandaloneResponse,
+  L1TracePreset,
   L2KernelRequest,
   L2StandaloneResponse,
   L3FrameworkRequest,
@@ -54,6 +55,8 @@ import {
   profileEntryToCustomOverrides,
 } from './SimulatorConfigPanel';
 import { ArtifactInspectorModal } from './ArtifactInspectorModal';
+import { DryRunPackPanel } from './DryRunPackPanel';
+import { L1FabricTelemetryPanel } from './L1FabricTelemetryPanel';
 
 export type StandaloneLayerId = 'l1' | 'l2' | 'l3' | 'l4';
 
@@ -101,6 +104,13 @@ const L1_WORKLOADS = [
   { id: 'attn', label: 'Standard Attention' },
   { id: 'gemm', label: 'FP8 / BF16 GEMM' },
   { id: 'moe', label: 'MoE Combined' },
+];
+
+const L1_TRACE_PRESET_OPTIONS: Array<{ id: L1TracePreset; label: string }> = [
+  { id: 'none', label: 'None (Use Built-in Workload or Custom Path)' },
+  { id: 'peer_remote', label: 'P0/P1 Demo: Peer Remote LD/ST + ADDRSTREAM' },
+  { id: 'if_atomic', label: 'P2 Demo: IF System-Scope Atomic RMW & Capability' },
+  { id: 'sdma_signal', label: 'P3-A Demo: Async SDMA Remote Put + Signal Wait' },
 ];
 
 const L2_OPERATOR_BACKENDS = [
@@ -369,11 +379,21 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
     arch: 'mi300x-hf',
     workload: 'moe-decode',
     trace: '',
+    trace_preset: 'none',
     backend: 'cpu',
     threads: Math.max(1, Math.min(8, catalog.host_resources?.threads_per_sim ?? 4)),
     cal_file: '',
     no_cal: false,
     compare_modes: false,
+    fabric_topology_enabled: false,
+    fabric_topology_arch: 'mi355x',
+    fabric_topology_gpus: 8,
+    fabric_dcqcn: false,
+    fabric_pfc: false,
+    atomic_if_exec: 24,
+    coarse_granularity: false,
+    sdma_doorbell: 200,
+    run_htr_memio: false,
   });
   const l1Job = useStandaloneRunner<L1StandaloneResponse>();
 
@@ -429,6 +449,7 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
     compare_modes: false,
   });
   const l3Job = useStandaloneRunner<L3StandaloneResponse>();
+  const [l3SubMode, setL3SubMode] = useState<'bundle' | 'dryrun_pack'>('bundle');
   const [l3DagTab, setL3DagTab] = useState<'moe' | 'dense'>('moe');
 
   // --- L4 State ---
@@ -484,6 +505,20 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
     setL4InputMode('bundle');
     setL4Req((prev) => ({ ...prev, bundle_path: bundlePath }));
     onActiveLayerChange('l4');
+  };
+
+  const handleSendTraceToL1 = (traceRelPath: string, gpu: string) => {
+    const normalizedArch = L1_ARCHS.includes(`${gpu}-8g`) ? `${gpu}-8g` : 'mi355x-8g';
+    setL1Req((prev) => ({
+      ...prev,
+      arch: normalizedArch,
+      trace: traceRelPath,
+      trace_preset: 'none',
+      fabric_topology_enabled: true,
+      fabric_topology_arch: gpu || 'mi355x',
+      run_htr_memio: true,
+    }));
+    onActiveLayerChange('l1');
   };
 
   // Derived visualizations
@@ -635,7 +670,7 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                 <span className="text-xs font-medium text-slate-700">Built-in Microbenchmark</span>
                 <select
                   value={l1Req.workload}
-                  disabled={Boolean(l1Req.trace.trim())}
+                  disabled={Boolean(l1Req.trace.trim()) || (l1Req.trace_preset ?? 'none') !== 'none'}
                   onChange={(e) => setL1Req((p) => ({ ...p, workload: e.target.value }))}
                   className="mt-1 w-full h-9 px-2.5 text-xs border border-slate-300 rounded-md bg-white disabled:bg-slate-100"
                 >
@@ -649,12 +684,49 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
 
               <label className="block">
                 <span className="text-xs font-medium text-slate-700">
+                  Built-in <code className="font-mono">.htr</code> Fabric / Atomic / SDMA Scenario
+                </span>
+                <select
+                  value={l1Req.trace_preset ?? 'none'}
+                  disabled={Boolean(l1Req.trace.trim())}
+                  onChange={(e) => {
+                    const preset = e.target.value as L1TracePreset;
+                    setL1Req((p) => ({
+                      ...p,
+                      trace_preset: preset,
+                      ...(preset !== 'none'
+                        ? {
+                            arch: p.arch.endsWith('-8g') ? p.arch : 'mi355x-8g',
+                            fabric_topology_enabled: true,
+                            run_htr_memio: true,
+                          }
+                        : {}),
+                    }));
+                  }}
+                  className="mt-1 w-full h-9 px-2.5 text-xs border border-slate-300 rounded-md bg-white disabled:bg-slate-100"
+                >
+                  {L1_TRACE_PRESET_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block">
+                <span className="text-xs font-medium text-slate-700">
                   Or Custom <code className="font-mono">.htr</code> Trace Path
                 </span>
                 <input
                   type="text"
                   value={l1Req.trace}
-                  onChange={(e) => setL1Req((p) => ({ ...p, trace: e.target.value }))}
+                  onChange={(e) =>
+                    setL1Req((p) => ({
+                      ...p,
+                      trace: e.target.value,
+                      trace_preset: e.target.value.trim() ? 'none' : p.trace_preset,
+                    }))
+                  }
                   placeholder="Optional workspace-relative .htr file"
                   className="mt-1 w-full h-9 px-2.5 text-xs font-mono border border-slate-300 rounded-md"
                 />
@@ -690,24 +762,167 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                 </label>
               </div>
 
-              <div className="space-y-2 pt-1 border-t border-slate-100">
+              {/* Topology Fabric, IF Atomic & SDMA Controls (P0~P3A) */}
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-2.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                  Topology Fabric, IF Atomic &amp; SDMA (P0–P3A)
+                </div>
+                <label className="flex items-start gap-2 text-xs text-slate-800 font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(l1Req.fabric_topology_enabled)}
+                    onChange={(e) =>
+                      setL1Req((p) => ({ ...p, fabric_topology_enabled: e.target.checked }))
+                    }
+                    className="mt-0.5 rounded border-slate-300 shrink-0"
+                  />
+                  <span>
+                    Enable Topology-Aware Fabric (<code className="font-mono">--fabric-topology</code>)
+                  </span>
+                </label>
+
+                {l1Req.fabric_topology_enabled && (
+                  <div className="space-y-2.5 pt-1">
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="block">
+                        <span className="text-[11px] font-medium text-slate-600">Topo GPU</span>
+                        <select
+                          value={l1Req.fabric_topology_arch ?? 'mi355x'}
+                          onChange={(e) =>
+                            setL1Req((p) => ({ ...p, fabric_topology_arch: e.target.value }))
+                          }
+                          className="mt-0.5 w-full h-8 px-2 text-xs font-mono border border-slate-300 rounded bg-white"
+                        >
+                          {catalog.gpus.map((g) => (
+                            <option key={g.id} value={g.id}>
+                              {g.id}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block">
+                        <span className="text-[11px] font-medium text-slate-600">Cluster GPUs</span>
+                        <select
+                          value={l1Req.fabric_topology_gpus ?? 8}
+                          onChange={(e) =>
+                            setL1Req((p) => ({
+                              ...p,
+                              fabric_topology_gpus: Number.parseInt(e.target.value, 10) || 8,
+                            }))
+                          }
+                          className="mt-0.5 w-full h-8 px-2 text-xs font-mono border border-slate-300 rounded bg-white"
+                        >
+                          <option value={4}>4 GPUs (intra-node)</option>
+                          <option value={8}>8 GPUs (xGMI mesh)</option>
+                          <option value={16}>16 GPUs (multi-node RDMA)</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap gap-x-4 gap-y-1">
+                      <label className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(l1Req.fabric_dcqcn)}
+                          onChange={(e) =>
+                            setL1Req((p) => ({ ...p, fabric_dcqcn: e.target.checked }))
+                          }
+                        />
+                        DCQCN (ECN/CNP)
+                      </label>
+                      <label className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(l1Req.fabric_pfc)}
+                          onChange={(e) =>
+                            setL1Req((p) => ({ ...p, fabric_pfc: e.target.checked }))
+                          }
+                        />
+                        PFC Pause
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="block">
+                    <span className="text-[11px] font-medium text-slate-600">IF Atomic Exec (cyc)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={2000}
+                      value={l1Req.atomic_if_exec ?? 24}
+                      onChange={(e) =>
+                        setL1Req((p) => ({
+                          ...p,
+                          atomic_if_exec: Math.max(0, Number.parseInt(e.target.value, 10) || 0),
+                        }))
+                      }
+                      className="mt-0.5 w-full h-8 px-2 text-xs font-mono tabular-nums border border-slate-300 rounded bg-white"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-[11px] font-medium text-slate-600">SDMA Doorbell (cyc)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={10000}
+                      value={l1Req.sdma_doorbell ?? 200}
+                      onChange={(e) =>
+                        setL1Req((p) => ({
+                          ...p,
+                          sdma_doorbell: Math.max(0, Number.parseInt(e.target.value, 10) || 0),
+                        }))
+                      }
+                      className="mt-0.5 w-full h-8 px-2 text-xs font-mono tabular-nums border border-slate-300 rounded bg-white"
+                    />
+                  </label>
+                </div>
+
                 <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(l1Req.coarse_granularity)}
+                    onChange={(e) =>
+                      setL1Req((p) => ({ ...p, coarse_granularity: e.target.checked }))
+                    }
+                  />
+                  Force coarse granularity (downgrade system-scope atomics)
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(l1Req.run_htr_memio)}
+                    onChange={(e) =>
+                      setL1Req((p) => ({ ...p, run_htr_memio: e.target.checked }))
+                    }
+                  />
+                  Run HTR-to-MemIO coherence &amp; IF capability audit
+                </label>
+              </div>
+
+              <div className="space-y-2 pt-1 border-t border-slate-100">
+                <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={l1Req.no_cal}
                     onChange={(e) => setL1Req((p) => ({ ...p, no_cal: e.target.checked }))}
-                    className="rounded border-slate-300"
+                    className="mt-0.5 rounded border-slate-300 shrink-0"
                   />
-                  Disable hardware calibration (<code className="font-mono">--no-cal</code>)
+                  <span>
+                    Disable hardware calibration (<code className="font-mono">--no-cal</code>)
+                  </span>
                 </label>
-                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={l1Req.compare_modes}
                     onChange={(e) => setL1Req((p) => ({ ...p, compare_modes: e.target.checked }))}
-                    className="rounded border-slate-300"
+                    className="mt-0.5 rounded border-slate-300 shrink-0"
                   />
-                  Run Cycle vs Fast comparison (<code className="font-mono">--compare-modes</code>)
+                  <span>
+                    Run Cycle vs Fast comparison (<code className="font-mono">--compare-modes</code>)
+                  </span>
                 </label>
               </div>
 
@@ -811,6 +1026,12 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                       </div>
                     </div>
                   </div>
+
+                  {/* Topology Fabric, IF Atomic, SDMA & HTR-MemIO Telemetry */}
+                  <L1FabricTelemetryPanel
+                    telemetry={l1Job.data.metrics.fabric_telemetry}
+                    htrMemio={l1Job.data.htr_memio}
+                  />
 
                   {/* Stall Breakdown & Instruction Mix Charts */}
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1623,6 +1844,41 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
       {/* ================================================================= */}
       {activeLayer === 'l3' && (
         <div className="space-y-4">
+          {/* L3 Sub-mode switcher: Framework Bundle vs Zero-GPU Dry-Run Capture Pack */}
+          <div className="inline-flex rounded-md border border-slate-200 bg-white p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setL3SubMode('bundle')}
+              className={`px-3 py-1.5 rounded font-medium transition-colors ${
+                l3SubMode === 'bundle'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Framework Bundle Builder (L3)
+            </button>
+            <button
+              type="button"
+              onClick={() => setL3SubMode('dryrun_pack')}
+              className={`px-3 py-1.5 rounded font-medium transition-colors ${
+                l3SubMode === 'dryrun_pack'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Zero-GPU Dry-Run Capture Pack &amp; ISA Audit
+            </button>
+          </div>
+
+          {l3SubMode === 'dryrun_pack' ? (
+            <DryRunPackPanel
+              catalog={catalog}
+              onInspectArtifact={setInspectArtifact}
+              onSendTraceToL1={handleSendTraceToL1}
+              onSendBundleToL4={handleSendL3BundleToL4}
+            />
+          ) : (
+            <>
           <CliPreviewBar command={l3Cli} />
 
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
@@ -2106,6 +2362,8 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
               )}
             </div>
           </div>
+            </>
+          )}
         </div>
       )}
 

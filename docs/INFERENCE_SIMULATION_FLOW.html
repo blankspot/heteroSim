@@ -1,0 +1,1574 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HeteroSim-GPU 推理仿真全链路技术白皮书</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-subtle: #f1f5f9;
+      --ink: #0f172a;
+      --ink-secondary: #334155;
+      --ink-muted: #64748b;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --accent: #be123c;
+      --accent-soft: #fff1f2;
+      --slate-deep: #0f172a;
+      --blue: #1d4ed8;
+      --blue-soft: #eff6ff;
+      --teal: #0f766e;
+      --teal-soft: #f0fdfa;
+      --amber: #b45309;
+      --amber-soft: #fffbeb;
+      --font-sans: "Plus Jakarta Sans", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", Consolas, Menlo, monospace;
+      --radius-lg: 10px;
+      --radius-md: 6px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, pre, .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    code {
+      font-size: 0.86em;
+      background: var(--surface-subtle);
+      color: var(--ink);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    pre {
+      margin: 12px 0 0;
+      padding: 14px 16px;
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: var(--radius-md);
+      font-size: 12.5px;
+      line-height: 1.55;
+      overflow-x: auto;
+    }
+
+    /* Top Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      min-width: 0;
+    }
+    .brand-name {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+    .brand-meta {
+      font-size: 12px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      font-size: 13px;
+    }
+    .topbar-actions a {
+      color: var(--ink-secondary);
+      text-decoration: none;
+      font-weight: 500;
+    }
+    .topbar-actions a:hover {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 4px;
+    }
+    .btn-subtle {
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: var(--radius-md);
+      cursor: pointer;
+    }
+    .btn-subtle:hover { background: var(--surface-subtle); }
+
+    /* Layout */
+    .layout {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 28px 24px 72px;
+      display: grid;
+      grid-template-columns: 240px minmax(0, 1fr);
+      gap: 36px;
+      align-items: start;
+    }
+
+    /* Sidebar TOC */
+    .toc {
+      position: sticky;
+      top: 72px;
+      padding-right: 12px;
+    }
+    .toc-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      margin-bottom: 10px;
+    }
+    .toc ul {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      border-left: 1px solid var(--border);
+    }
+    .toc li a {
+      display: block;
+      padding: 6px 0 6px 14px;
+      font-size: 13px;
+      color: var(--ink-secondary);
+      text-decoration: none;
+      margin-left: -1px;
+      border-left: 2px solid transparent;
+      transition: color 0.15s, border-color 0.15s;
+    }
+    .toc li a:hover,
+    .toc li a.active {
+      color: var(--ink);
+      font-weight: 600;
+      border-left-color: var(--accent);
+    }
+    .toc-foot {
+      margin-top: 20px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .toc-foot a {
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .toc-foot a:hover { text-decoration: underline; }
+
+    /* Main Prose & Cards */
+    main { min-width: 0; }
+
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 32px 36px;
+      margin-bottom: 32px;
+    }
+    .hero-kicker {
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      margin-bottom: 8px;
+    }
+    .hero h1 {
+      margin: 0 0 12px;
+      font-size: clamp(1.75rem, 2.6vw, 2.25rem);
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+      text-wrap: balance;
+    }
+    .hero-lead {
+      margin: 0 0 24px;
+      max-width: 78ch;
+      color: var(--ink-secondary);
+      font-size: 15.5px;
+    }
+    .kpi-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 16px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+    }
+    .kpi-item .kpi-label {
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .kpi-item .kpi-val {
+      margin-top: 4px;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .kpi-item .kpi-sub {
+      margin-top: 2px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    section.doc-section {
+      margin-bottom: 44px;
+      scroll-margin-top: 76px;
+    }
+    .section-head {
+      margin-bottom: 16px;
+    }
+    .section-num {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--accent);
+      font-weight: 600;
+    }
+    h2 {
+      margin: 2px 0 6px;
+      font-size: 22px;
+      line-height: 1.3;
+      letter-spacing: -0.015em;
+      text-wrap: balance;
+    }
+    .section-desc {
+      margin: 0;
+      max-width: 78ch;
+      color: var(--ink-secondary);
+      font-size: 14.5px;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 22px 24px;
+      margin-top: 16px;
+    }
+    .panel-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--ink);
+      margin: 0 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .panel-meta {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--ink-muted);
+    }
+
+    .svg-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
+    .svg-wrap svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 780px;
+    }
+
+    /* Interactive Segmented Tabs */
+    .tab-bar {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 4px;
+      background: var(--surface-subtle);
+      border-radius: 8px;
+      margin-bottom: 16px;
+    }
+    .tab-btn {
+      border: none;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      padding: 7px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+    .tab-btn:hover { color: var(--ink); }
+    .tab-btn.active {
+      background: var(--surface);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    /* Tables */
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+      text-align: left;
+    }
+    thead th {
+      background: var(--surface-subtle);
+      color: var(--ink-secondary);
+      font-weight: 600;
+      font-size: 12.5px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    tbody td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+      color: var(--ink-secondary);
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody td strong { color: var(--ink); }
+    td.num, th.num {
+      text-align: right;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    /* Two-column grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .sub-block {
+      padding: 16px 18px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+    .sub-block h3 {
+      margin: 0 0 8px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .sub-block ul {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 13.5px;
+      color: var(--ink-secondary);
+    }
+    .sub-block li { margin-bottom: 5px; }
+
+    /* Interactive Detail Strip below Architecture SVG */
+    .inspector-box {
+      margin-top: 16px;
+      padding: 16px 18px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+    .inspector-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 8px;
+    }
+    .inspector-head strong { font-size: 14.5px; color: var(--ink); }
+    .inspector-head span { font-size: 12px; font-family: var(--font-mono); color: var(--ink-muted); }
+    .svg-clickable { cursor: pointer; transition: opacity 0.15s; }
+    .svg-clickable:hover { opacity: 0.88; }
+
+    /* Stepper list */
+    .step-list {
+      display: grid;
+      gap: 14px;
+      margin-top: 16px;
+    }
+    .step-row {
+      display: grid;
+      grid-template-columns: 112px minmax(0, 1fr);
+      gap: 16px;
+      padding: 16px 18px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      align-items: start;
+    }
+    .step-idx {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--accent);
+      padding-top: 2px;
+    }
+    .step-body h3 {
+      margin: 0 0 6px;
+      font-size: 15px;
+      color: var(--ink);
+    }
+    .step-body p {
+      margin: 0 0 8px;
+      font-size: 13.8px;
+      color: var(--ink-secondary);
+    }
+    .io-line {
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      font-family: var(--font-mono);
+    }
+
+    footer.doc-footer {
+      margin-top: 48px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+    footer.doc-footer a {
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+    }
+
+    @media (max-width: 1024px) {
+      .layout { grid-template-columns: 1fr; }
+      .toc { display: none; }
+      .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2, .grid-3 { grid-template-columns: 1fr; }
+    }
+    @media print {
+      .topbar, .toc, .tab-bar { display: none !important; }
+      .tab-pane { display: block !important; margin-bottom: 24px; }
+      .layout { display: block; padding: 0; }
+      body { background: #fff; }
+      .panel, .hero, .step-row { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-name">HeteroSim-GPU 架构白皮书</span>
+        <span class="brand-meta">Release 2.9 · Contract Schema 3.0 · 4-Layer Closed-Loop Simulation</span>
+      </div>
+      <nav class="topbar-actions">
+        <a href="#overview">全链路闭环</a>
+        <a href="#lowering">自顶向下细化</a>
+        <a href="#feedback">自底向上反馈</a>
+        <a href="#layers">各层 I/O 与模式</a>
+        <a href="ARCHITECTURE_REVIEW.html">配套 Review 报告 →</a>
+        <button type="button" class="btn-subtle" onclick="window.print()">打印 / 导出 PDF</button>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="toc" aria-label="文档目录">
+      <div class="toc-title">章节导航</div>
+      <ul>
+        <li><a href="#overview">01. 全链路双通道闭环总览</a></li>
+        <li><a href="#inputs">02. 五大外部输入源落地机制</a></li>
+        <li><a href="#lowering">03. 自顶向下：业务到 L1 细化</a></li>
+        <li><a href="#feedback">04. 自底向上：L1 到应用层反馈</a></li>
+        <li><a href="#layers">05. L1–L4 输入输出与多模式详解</a></li>
+        <li><a href="#presets">06. 混合模式组合与速度-精度权衡</a></li>
+        <li><a href="#contracts">07. 跨层契约与落盘产物清单</a></li>
+      </ul>
+      <div class="toc-foot">
+        配套审查文档：<br />
+        <a href="ARCHITECTURE_REVIEW.html">架构与实现 Review 报告 →</a>
+      </div>
+    </aside>
+
+    <main>
+      <!-- Hero -->
+      <section class="hero">
+        <div class="hero-kicker">HeteroSim-GPU 技术架构说明 · 面向大模型推理性能仿真</div>
+        <h1>从硬件环境与推理业务到 L1 微架构落地，再逐层反馈至应用层 SLA</h1>
+        <p class="hero-lead">
+          本文档基于 HeteroSim-GPU 代码库实际实现，系统阐述大语言模型推理业务如何以<strong>硬件环境、业务负载、推理框架镜像、算子库（.co / ATOM / TileLang / ROCm）与实测 Trace（rocprofv3 / ATT）</strong>为输入，经由顶层 Orchestrator 与 <code>contracts/</code> 强类型契约，沿 <strong>L3 → L4 → L2 → L1</strong> 逐步细化为微架构指令流与片间 Fabric 路由，再由 <strong>L1 → L2 → L4 → 应用层</strong>逐层反馈出 TTFT、ITL、Interactivity、吞吐量与 SLO Goodput。
+        </p>
+        <div class="kpi-strip">
+          <div class="kpi-item">
+            <div class="kpi-label">解耦仿真层级</div>
+            <div class="kpi-val">4 Layers</div>
+            <div class="kpi-sub">L3 图 · L2 算子/IO · L1 微架构 · L4 服务</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-label">共享契约版本</div>
+            <div class="kpi-val">Schema 3.0</div>
+            <div class="kpi-sub">5 组 JSON 契约 + OperatorOracle 协议</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-label">实测二进制算子库</div>
+            <div class="kpi-val">50 .co</div>
+            <div class="kpi-sub">gfx942 / gfx950 AITER + 供给链兜底</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-label">可组合仿真保真度</div>
+            <div class="kpi-val">2⁴ Modes</div>
+            <div class="kpi-sub">每层独立 fast / cycle + IO flow / packet</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 1: Overview SVG -->
+      <section id="overview" class="doc-section">
+        <div class="section-head">
+          <div class="section-num">01. END-TO-END ARCHITECTURE</div>
+          <h2>全链路双通道闭环总览：自顶向下细化 vs 自底向上反馈</h2>
+          <p class="section-desc">
+            推理仿真并非单向瀑布流，而是一个由 <code>orchestrator/pipeline.py</code> 编排的<strong>双向闭环系统</strong>：静态准备阶段沿 <strong>外部输入 → L3 → L2/L1</strong> 完成硬件规格、框架特征、HBM 预算与算子装配；动态仿真阶段由 <strong>L4 服务调度</strong>驱动每一前向步向 <strong>L2 → L1</strong> 下发算子与通信请求，并将底层微架构与 Fabric 的真实时延逐级汇总回业务指标。点击下图中任意层级节点可查看其核心职责与接口契约。
+          </p>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>HeteroSim-GPU 四层双通道架构图（点击层级卡片交互查看契约细节）</span>
+            <span class="panel-meta">实线蓝/黑 = 自顶向下细化 · 虚线红 = 自底向上性能反馈</span>
+          </div>
+          <div class="svg-wrap">
+            <svg viewBox="0 0 1120 560" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="HeteroSim-GPU 4层端到端架构与反馈闭环图">
+              <defs>
+                <marker id="arrow-down" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#1e293b" />
+                </marker>
+                <marker id="arrow-up" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#be123c" />
+                </marker>
+                <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#1d4ed8" />
+                </marker>
+              </defs>
+
+              <!-- Column Background Guides -->
+              <rect x="10" y="14" width="270" height="532" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+              <text x="26" y="40" font-size="12" font-weight="700" fill="#475569">外部输入资产与环境规格</text>
+
+              <rect x="306" y="14" width="512" height="532" rx="10" fill="#ffffff" stroke="#cbd5e1" />
+              <text x="324" y="40" font-size="12" font-weight="700" fill="#0f172a">四层解耦仿真核心（Orchestrator + contracts/ Schema 3.0）</text>
+
+              <rect x="844" y="14" width="266" height="532" rx="10" fill="#fff1f2" stroke="#fecdd3" />
+              <text x="860" y="40" font-size="12" font-weight="700" fill="#9f1239">应用层性能与诊断输出</text>
+
+              <!-- Left: 5 Input Sources -->
+              <g class="svg-clickable" onclick="selectArchNode('inputs')">
+                <rect x="24" y="58" width="242" height="78" rx="7" fill="#ffffff" stroke="#cbd5e1" />
+                <text x="36" y="79" font-size="12.5" font-weight="700" fill="#0f172a">1. 业务负载与 SLA 目标</text>
+                <text x="36" y="98" font-size="11" fill="#475569">Closed-Loop 并发 / Open-Loop QPS</text>
+                <text x="36" y="114" font-size="11" fill="#475569">多维 (ISL, OSL) · MTP · Prefix · SLO</text>
+                <text x="36" y="128" font-size="10" font-family="monospace" fill="#64748b">WorkloadSpec + SloTargets</text>
+
+                <rect x="24" y="148" width="242" height="82" rx="7" fill="#ffffff" stroke="#cbd5e1" />
+                <text x="36" y="169" font-size="12.5" font-weight="700" fill="#0f172a">2. 推理镜像与启动命令</text>
+                <text x="36" y="188" font-size="11" fill="#475569">SGLang / vLLM Docker · rootfs</text>
+                <text x="36" y="204" font-size="11" fill="#475569">launch_cmd · Env · 7 份实测 Profile</text>
+                <text x="36" y="220" font-size="10" font-family="monospace" fill="#64748b">AST + sglang_exec_probe</text>
+
+                <rect x="24" y="242" width="242" height="86" rx="7" fill="#ffffff" stroke="#cbd5e1" />
+                <text x="36" y="263" font-size="12.5" font-weight="700" fill="#0f172a">3. 算子库与二进制资产</text>
+                <text x="36" y="282" font-size="11" fill="#475569">50 份 AMDGPU .co (gfx942/950)</text>
+                <text x="36" y="298" font-size="11" fill="#475569">ATOM / TileLang / hipBLASLt / Triton</text>
+                <text x="36" y="314" font-size="10" font-family="monospace" fill="#64748b">kernel_manifest + operator_catalog</text>
+
+                <rect x="24" y="340" width="242" height="86" rx="7" fill="#ffffff" stroke="#cbd5e1" />
+                <text x="36" y="361" font-size="12.5" font-weight="700" fill="#0f172a">4. 实测 Trace 与硬件标定</text>
+                <text x="36" y="380" font-size="11" fill="#475569">rocprofv3 CSV/JSON/ATT · OmniProbe</text>
+                <text x="36" y="396" font-size="11" fill="#475569">微基准标定 calibration(_io).json</text>
+                <text x="36" y="412" font-size="10" font-family="monospace" fill="#64748b">Host/Glue 拟合 + 动态地址流</text>
+
+                <rect x="24" y="438" width="242" height="94" rx="7" fill="#ffffff" stroke="#cbd5e1" />
+                <text x="36" y="459" font-size="12.5" font-weight="700" fill="#0f172a">5. 硬件环境与互联拓扑</text>
+                <text x="36" y="478" font-size="11" fill="#475569">MI300X/325X/350X/355X 或自定义 GPU</text>
+                <text x="36" y="494" font-size="11" fill="#475569">xGMI3/4 · PCIe · RoCEv2/IB · SUE/UCLink</text>
+                <text x="36" y="510" font-size="10" font-family="monospace" fill="#64748b">SystemTopology + HSIM_CUSTOM_HW</text>
+              </g>
+
+              <!-- Center: 4 Layers -->
+              <!-- L4 Serving -->
+              <g class="svg-clickable" onclick="selectArchNode('l4')">
+                <rect x="330" y="60" width="464" height="96" rx="8" fill="#0f172a" />
+                <text x="348" y="84" font-size="13.5" font-weight="700" fill="#ffffff">L4 · Serving Engine（业务调度与排队仿真）</text>
+                <text x="348" y="104" font-size="11" fill="#cbd5e1">cycle: SingleNodeServingDES（逐请求事件驱动、KV 块池、抢占、MTP 采样）</text>
+                <text x="348" y="122" font-size="11" fill="#cbd5e1">fast: SteadyStateServingModel（平均场稳态解析，加速 100×–450×）</text>
+                <text x="348" y="142" font-size="9.5" font-family="monospace" fill="#fda4af">modules/serving/ · step_oracle · des_engine · fast_engine · pd_disagg</text>
+              </g>
+
+              <!-- L3 Framework Graph -->
+              <g class="svg-clickable" onclick="selectArchNode('l3')">
+                <rect x="330" y="182" width="464" height="92" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5" />
+                <text x="348" y="205" font-size="13.5" font-weight="700" fill="#1e3a8a">L3 · Framework Graph（框架解析、显存预算与执行图）</text>
+                <text x="348" y="224" font-size="11" fill="#1e40af">cycle: Docker/rootfs AST 提取 + 严格 Launch 解析 + meta/rocprof 注解</text>
+                <text x="348" y="241" font-size="11" fill="#1e40af">fast: 标准化 Profile + HF Config 规则合成 DAG + 物理 HBM/KV 预算</text>
+                <text x="348" y="260" font-size="9.5" font-family="monospace" fill="#2563eb">契约: FrameworkBundle (model_spec, profile, hbm_budget, exec_graph)</text>
+              </g>
+
+              <!-- L2 Kernel ISA & L2-IO -->
+              <g class="svg-clickable" onclick="selectArchNode('l2')">
+                <rect x="330" y="300" width="464" height="98" rx="8" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.5" />
+                <text x="348" y="323" font-size="13.5" font-weight="700" fill="#115e59">L2 · Kernel ISA &amp; L2-IO（算子成本 Oracle 与集合通信规划）</text>
+                <text x="348" y="342" font-size="11" fill="#134e4a">cycle: KernelSimCache（.co CFG 反汇编 + 两点有限差分 L1=2/L2=4 + .htr）</text>
+                <text x="348" y="359" font-size="11" fill="#134e4a">fast: CalibratedAnalyticCache（第一性原理 Roofline / MLP / DVFS，零依赖 L1）</text>
+                <text x="348" y="376" font-size="11" fill="#134e4a">L2-IO: AllReduce/AllToAll/SHARP/PD-KV 分阶段规划（flow/packet + Autotune）</text>
+                <text x="348" y="391" font-size="9.5" font-family="monospace" fill="#0f766e">契约: OperatorOracle 协议 · KernelCostReport · IoPerfReport</text>
+              </g>
+
+              <!-- L1 Microarch & L1-MemIO -->
+              <g class="svg-clickable" onclick="selectArchNode('l1')">
+                <rect x="330" y="424" width="464" height="106" rx="8" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.5" />
+                <text x="348" y="447" font-size="13.5" font-weight="700" fill="#78350f">L1 · Microarch &amp; L1-MemIO（C++ 周期级微架构与 Die 级片间网络）</text>
+                <text x="348" y="466" font-size="10.5" fill="#92400e">cycle: heterosim_cpu --fidelity cycle（4-Bank VGPR / OC / FR-FCFS / Scoreboard）</text>
+                <text x="348" y="483" font-size="10.5" fill="#92400e">fast: --fidelity fast + calibration.json（聚合级流水线 + SMU TDP DVFS）</text>
+                <text x="348" y="500" font-size="10.5" fill="#92400e">MemIO: TopologyFabric · DCQCN/PFC · IF Atomic RMW · SDMA · MESI/MOESI</text>
+                <text x="348" y="518" font-size="9.5" font-family="monospace" fill="#b45309">输入: .htr + routes.json → 输出: MicroarchMetrics + FabricTelemetry</text>
+              </g>
+
+              <!-- Input Arrows (Left -> Center) -->
+              <path d="M 266 96 L 326 96" stroke="#1d4ed8" stroke-width="1.8" fill="none" marker-end="url(#arrow-blue)" />
+              <path d="M 266 196 L 326 220" stroke="#1d4ed8" stroke-width="1.8" fill="none" marker-end="url(#arrow-blue)" />
+              <path d="M 266 286 L 326 338" stroke="#1d4ed8" stroke-width="1.8" fill="none" marker-end="url(#arrow-blue)" />
+              <path d="M 266 382 L 300 382 L 300 245 L 326 245" stroke="#1d4ed8" stroke-width="1.3" stroke-dasharray="4 3" fill="none" marker-end="url(#arrow-blue)" />
+              <path d="M 266 392 L 326 456" stroke="#1d4ed8" stroke-width="1.5" fill="none" marker-end="url(#arrow-blue)" />
+              <path d="M 266 486 L 326 486" stroke="#1d4ed8" stroke-width="1.8" fill="none" marker-end="url(#arrow-blue)" />
+
+              <!-- Downward Lowering Arrows (Center Left Spine) -->
+              <path d="M 435 156 L 435 178" stroke="#1e293b" stroke-width="2" fill="none" marker-end="url(#arrow-down)" />
+              <text x="336" y="172" font-size="10" fill="#334155">L3 绑定图/拓扑</text>
+
+              <path d="M 435 274 L 435 296" stroke="#1e293b" stroke-width="2" fill="none" marker-end="url(#arrow-down)" />
+              <text x="336" y="290" font-size="10" fill="#334155">FrameworkBundle + 形状</text>
+
+              <path d="M 435 398 L 435 420" stroke="#1e293b" stroke-width="2" fill="none" marker-end="url(#arrow-down)" />
+              <text x="336" y="414" font-size="10" fill="#334155">.htr 轨迹 / Fabric 流</text>
+
+              <!-- Upward Feedback Arrows (Center Right Spine) -->
+              <path d="M 675 424 L 675 402" stroke="#be123c" stroke-width="2" stroke-dasharray="5 3" fill="none" marker-end="url(#arrow-up)" />
+              <text x="684" y="416" font-size="10" font-weight="600" fill="#be123c">cycles / wall_us / 拥塞反馈</text>
+
+              <path d="M 675 300 L 675 278" stroke="#be123c" stroke-width="2" stroke-dasharray="5 3" fill="none" marker-end="url(#arrow-up)" />
+              <text x="684" y="291" font-size="10" font-weight="600" fill="#be123c">算子 us + 集合通信 us</text>
+
+              <path d="M 675 182 L 675 160" stroke="#be123c" stroke-width="2" stroke-dasharray="5 3" fill="none" marker-end="url(#arrow-up)" />
+              <text x="684" y="173" font-size="10" font-weight="600" fill="#be123c">HBM/KV 墙 + step_ms</text>
+
+              <!-- Right: Business / Application Outputs -->
+              <path d="M 794 108 L 856 108" stroke="#be123c" stroke-width="2.2" fill="none" marker-end="url(#arrow-up)" />
+              <g class="svg-clickable" onclick="selectArchNode('outputs')">
+                <rect x="860" y="60" width="236" height="114" rx="7" fill="#ffffff" stroke="#fda4af" />
+                <text x="872" y="82" font-size="12.5" font-weight="700" fill="#9f1239">端到端业务 SLA 指标</text>
+                <text x="872" y="102" font-size="11" fill="#334155">· TTFT P50 / P90 / P99 (ms)</text>
+                <text x="872" y="119" font-size="11" fill="#334155">· ITL / TPOT &amp; Interactivity (tok/s/u)</text>
+                <text x="872" y="136" font-size="11" fill="#334155">· Throughput (Tot &amp; Out tok/s/GPU)</text>
+                <text x="872" y="153" font-size="11" fill="#334155">· SLO Goodput 前沿与违约点</text>
+
+                <rect x="860" y="192" width="236" height="106" rx="7" fill="#ffffff" stroke="#fda4af" />
+                <text x="872" y="214" font-size="12.5" font-weight="700" fill="#9f1239">容量墙与调度瓶颈诊断</text>
+                <text x="872" y="234" font-size="11" fill="#334155">· Peak KV% 与抢占重算次数</text>
+                <text x="872" y="251" font-size="11" fill="#334155">· Host CPU vs GPU 瓶颈判定</text>
+                <text x="872" y="268" font-size="11" fill="#334155">· MoE Straggler 与 TBO 掩盖率</text>
+                <text x="872" y="285" font-size="11" fill="#334155">· 有效并发上限与队列排队延迟</text>
+
+                <rect x="860" y="316" width="236" height="104" rx="7" fill="#ffffff" stroke="#fda4af" />
+                <text x="872" y="338" font-size="12.5" font-weight="700" fill="#9f1239">跨层算子与网络归因</text>
+                <text x="872" y="358" font-size="11" fill="#334155">· L2 逐算子 Roofline / 耗时占比</text>
+                <text x="872" y="375" font-size="11" fill="#334155">· L1 Stall / Cache / VGPR Bank 冲突</text>
+                <text x="872" y="392" font-size="11" fill="#334155">· Fabric 逐链路拥塞 / ECN / PFC</text>
+                <text x="872" y="409" font-size="11" fill="#334155">· HTR-MemIO 一致性与 IF Atomic</text>
+
+                <rect x="860" y="438" width="236" height="92" rx="7" fill="#ffffff" stroke="#fda4af" />
+                <text x="872" y="460" font-size="12.5" font-weight="700" fill="#9f1239">对齐验证与落盘产物</text>
+                <text x="872" y="480" font-size="11" fill="#334155">· 8-Axis 实测对齐（Axis 0–7）</text>
+                <text x="872" y="497" font-size="11" fill="#334155">· 跨模式 MAPE 与加速比对比</text>
+                <text x="872" y="514" font-size="10" font-family="monospace" fill="#64748b">e2e_report.json / .md / traces/</text>
+              </g>
+            </svg>
+          </div>
+
+          <div id="arch-inspector" class="inspector-box" aria-live="polite">
+            <div class="inspector-head">
+              <strong id="insp-title">点击上方架构图中的任意层级查看交互摘要</strong>
+              <span id="insp-contract">contracts/schemas.py · Schema 3.0</span>
+            </div>
+            <div id="insp-body" style="font-size: 13.5px; color: var(--ink-secondary);">
+              默认总览：顶层 <code>HeteroSimOrchestrator</code> 依次执行 Stage 1（L3 生成 <code>FrameworkBundle</code>）、Stage 2（L2 装配 <code>OperatorOracle</code> 并按需绑定 L1 <code>heterosim_cpu</code>）、Stage 3（L4 消费 <code>FrameworkBundle + WorkloadSpec + OperatorOracle</code> 运行服务仿真），最终产出统一 <code>E2EPipelineReport</code>。
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 2: External Inputs -->
+      <section id="inputs" class="doc-section">
+        <div class="section-head">
+          <div class="section-num">02. INPUT SOURCES</div>
+          <h2>五大外部输入源如何注入仿真栈</h2>
+          <p class="section-desc">
+            在实际工程落地中，推理业务的不同信息散落在硬件规格书、Docker 镜像、算子库二进制、实机 Profiling 与在线流量统计中。下表说明每类输入在 HeteroSim-GPU 中由哪个模块接收、转换为何种中间表示以及最终作用到哪一层。
+          </p>
+        </div>
+
+        <div class="panel">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>输入源</th>
+                  <th>具体载体 / 入口参数</th>
+                  <th>解析与转化模块</th>
+                  <th>落入的内部契约 / 表示</th>
+                  <th>影响层级</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>硬件环境与互联</strong></td>
+                  <td>预设 GPU（<code>mi300x/325x/350x/355x</code>）或自定义微架构/链路（<code>HSIM_CUSTOM_HW_JSON</code>、<code>HSIM_IO_CAL_FILE</code>、<code>SystemTopology</code>）</td>
+                  <td><code>contracts/topology.py</code><br /><code>modules/microarch/src/hsim_arch.h</code><br /><code>modules/microarch/python/fabric_topology.py</code></td>
+                  <td>CU/XCD/IOD 规格、L1/L2/MALL/HBM 带宽与延迟、xGMI/PCIe/RoCE/IB/SUE 路由表 <code>fabric_routes.json</code></td>
+                  <td>L1 / L2 / L3</td>
+                </tr>
+                <tr>
+                  <td><strong>业务应用与 SLA</strong></td>
+                  <td>模型名/HF <code>config.json</code>、并行拓扑（<code>tp8/ep8/dp8ep8/tp4pp2</code>）、<code>WorkloadSpec</code>（并发 / QPS / 多维 ISL·OSL / MTP / Prefix Hit）、<code>SloTargets</code></td>
+                  <td><code>modules/framework_graph/src/adapter.py</code><br /><code>orchestrator/cli.py</code><br /><code>server.ts</code></td>
+                  <td><code>model_spec</code>、3D <code>topology</code>、<code>WorkloadSpec</code>（支持 <code>fixed / inferencex / gamma</code> 长度分布）</td>
+                  <td>L3 / L4</td>
+                </tr>
+                <tr>
+                  <td><strong>推理框架镜像</strong></td>
+                  <td>SGLang / vLLM Docker Image（<code>--from-docker</code>）、解包目录（<code>--from-rootfs</code>）、启动命令（<code>--launch-cmd</code>）、环境变量、或 7 份预置实测 Profile</td>
+                  <td><code>image_extractor.py</code>（AST 静态分析 + CLI/Env 解析）<br /><code>sglang_exec_probe.py</code><br /><code>kernel_registry_probe.py</code></td>
+                  <td><code>framework_profile</code>（HIP Graph 模式、KV block size、MoRI/QuickReduce、EPLB、ATOM/TileLang 插件开关、<code>deepseek_exec_info.json</code>）</td>
+                  <td>L3 → L2 / L4</td>
+                </tr>
+                <tr>
+                  <td><strong>算子库与二进制</strong></td>
+                  <td>50 份真实 AMDGPU <code>.co</code>（<code>real_aiter_co/</code>）、<code>kernel_manifest.json</code>、<code>operator_catalog.json</code>（ATOM / TileLang / hipBLASLt / FlashAttn / Triton）</td>
+                  <td><code>co_collector.py</code><br /><code>isa_extractor.py</code><br /><code>isa_path_pack.py</code><br /><code>op_catalog.py</code></td>
+                  <td>ELF64 架构与 VGPR/LDS 审计、CFG 主循环 MFMA/VMEM/LDS 特征、后端 traits、紧凑 <code>.htr</code> 指令轨迹</td>
+                  <td>L2 → L1</td>
+                </tr>
+                <tr>
+                  <td><strong>实测 Trace 与标定</strong></td>
+                  <td><code>rocprofv3</code> CSV/JSON/SQLite/ATT、OmniProbe 动态地址流、硬件微基准标定 <code>calibration.json</code> &amp; <code>calibration_io.json</code></td>
+                  <td><code>adapter.py::calibrate_profile_from_rocprofv3</code><br /><code>dryrun_tracer.py</code><br /><code>isa_extractor.py</code><br /><code>tools/calibrate_io.py</code></td>
+                  <td>Host/Glue 经验耗时校准、DAG 算子注解、<code>.htr</code> 动态访存地址流（<code>ADDRSTREAM</code>）、带 provenance 与 SHA-256 的物理标定表</td>
+                  <td>L3 / L2 / L1</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 3: Top-Down Lowering -->
+      <section id="lowering" class="doc-section">
+        <div class="section-head">
+          <div class="section-num">03. TOP-DOWN LOWERING</div>
+          <h2>自顶向下：推理业务如何一步步细化落地到 L1 微架构</h2>
+          <p class="section-desc">
+            以典型生产场景 <code>DeepSeek-R1 671B · 8× MI300X · EP8 · SGLang v0.5.19 · ISL=8192 / OSL=1024</code> 为例，展示高层业务需求如何通过 5 个阶段逐层拆解为精确的硬件执行指令与片间数据包。
+          </p>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>五阶段自顶向下细化路径（Top-Down Lowering Pipeline）</span>
+            <span class="panel-meta">示例：DeepSeek-R1 671B · MI300X×8 · EP8 · C=9,17,28</span>
+          </div>
+          <div class="svg-wrap">
+            <svg viewBox="0 0 1120 208" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="自顶向下五阶段细化流程图">
+              <defs>
+                <marker id="arr-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155" />
+                </marker>
+              </defs>
+
+              <!-- Stage 0 -->
+              <rect x="8" y="18" width="194" height="172" rx="8" fill="#f8fafc" stroke="#cbd5e1" />
+              <text x="20" y="40" font-size="11" font-family="monospace" font-weight="700" fill="#be123c">STEP 0 · 业务与硬件</text>
+              <text x="20" y="60" font-size="13" font-weight="700" fill="#0f172a">环境与流量规格化</text>
+              <text x="20" y="82" font-size="11" fill="#475569">· 模型: DeepSeek-R1 671B</text>
+              <text x="20" y="100" font-size="11" fill="#475569">· 硬件: 8×MI300X xGMI3</text>
+              <text x="20" y="118" font-size="11" fill="#475569">· 业务: 8192/1024, MTP=1</text>
+              <text x="20" y="136" font-size="11" fill="#475569">· 并行: DP8+EP8 (Attn TP1)</text>
+              <text x="20" y="168" font-size="10" font-family="monospace" fill="#64748b">PipelineConfig</text>
+
+              <path d="M 202 104 L 228 104" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-r)" />
+
+              <!-- Stage 1 -->
+              <rect x="234" y="18" width="198" height="172" rx="8" fill="#eff6ff" stroke="#93c5fd" />
+              <text x="246" y="40" font-size="11" font-family="monospace" font-weight="700" fill="#1d4ed8">STEP 1 · LAYER 3</text>
+              <text x="246" y="60" font-size="13" font-weight="700" fill="#0f172a">镜像解析与显存/图</text>
+              <text x="246" y="82" font-size="11" fill="#1e40af">· AST / CLI 提取融合开关</text>
+              <text x="246" y="100" font-size="11" fill="#1e40af">· 权重 91.97 GB / KV 73.55 GB</text>
+              <text x="246" y="118" font-size="11" fill="#1e40af">· 3 Dense + 58 MoE 层 DAG</text>
+              <text x="246" y="136" font-size="11" fill="#1e40af">· 绑定 21/32 算子 .co 角色</text>
+              <text x="246" y="168" font-size="10" font-family="monospace" fill="#1d4ed8">FrameworkBundle</text>
+
+              <path d="M 432 104 L 458 104" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-r)" />
+
+              <!-- Stage 2 -->
+              <rect x="464" y="18" width="198" height="172" rx="8" fill="#f8fafc" stroke="#0f172a" />
+              <text x="476" y="40" font-size="11" font-family="monospace" font-weight="700" fill="#0f172a">STEP 2 · LAYER 4</text>
+              <text x="476" y="60" font-size="13" font-weight="700" fill="#0f172a">批调度与步级实例化</text>
+              <text x="476" y="82" font-size="11" fill="#334155">· 逐请求分配 KV Block</text>
+              <text x="476" y="100" font-size="11" fill="#334155">· 组成 Mixed / Decode 批次</text>
+              <text x="476" y="118" font-size="11" fill="#334155">· HIP Graph 分桶 Padding</text>
+              <text x="476" y="136" font-size="11" fill="#334155">· 解析各算子张量形状与后端</text>
+              <text x="476" y="168" font-size="10" font-family="monospace" fill="#0f172a">HeteroSimStepOracle</text>
+
+              <path d="M 662 104 L 688 104" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-r)" />
+
+              <!-- Stage 3 -->
+              <rect x="694" y="18" width="198" height="172" rx="8" fill="#f0fdfa" stroke="#5eead4" />
+              <text x="706" y="40" font-size="11" font-family="monospace" font-weight="700" fill="#0f766e">STEP 3 · LAYER 2</text>
+              <text x="706" y="60" font-size="13" font-weight="700" fill="#0f172a">.co 反汇编与流规划</text>
+              <text x="706" y="82" font-size="11" fill="#134e4a">· CFG 主循环分析 (MFMA/LDS)</text>
+              <text x="706" y="100" font-size="11" fill="#134e4a">· 计算 CTA / Wave / K 迭代</text>
+              <text x="706" y="118" font-size="11" fill="#134e4a">· 两点差分 (L1=2, L2=4) .htr</text>
+              <text x="706" y="136" font-size="11" fill="#134e4a">· L2-IO 拆分集合 Phase 流</text>
+              <text x="706" y="168" font-size="10" font-family="monospace" fill="#0f766e">TraceJob + FabricStream</text>
+
+              <path d="M 892 104 L 918 104" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-r)" />
+
+              <!-- Stage 4 -->
+              <rect x="924" y="18" width="188" height="172" rx="8" fill="#fffbeb" stroke="#fcd34d" />
+              <text x="936" y="40" font-size="11" font-family="monospace" font-weight="700" fill="#b45309">STEP 4 · LAYER 1</text>
+              <text x="936" y="60" font-size="13" font-weight="700" fill="#0f172a">微架构与片间执行</text>
+              <text x="936" y="82" font-size="11" fill="#92400e">· CU 流水线 / 4-Bank VGPR</text>
+              <text x="936" y="100" font-size="11" fill="#92400e">· L1/L2/MALL/HBM FR-FCFS</text>
+              <text x="936" y="118" font-size="11" fill="#92400e">· TopologyFabric 逐跳拥塞</text>
+              <text x="936" y="136" font-size="11" fill="#92400e">· IF Atomic / SDMA / DVFS</text>
+              <text x="936" y="168" font-size="10" font-family="monospace" fill="#b45309">heterosim_cpu + memio</text>
+            </svg>
+          </div>
+        </div>
+
+        <div class="step-list">
+          <div class="step-row">
+            <div class="step-idx">阶段 0 → 1<br />框架语义落地</div>
+            <div class="step-body">
+              <h3>镜像、启动命令与实测 Trace 转化为确定性 <code>FrameworkBundle</code></h3>
+              <p>
+                <code>modules/framework_graph/src/pipeline.py</code> 首先解析框架行为：若提供 Docker 镜像或 rootfs，<code>image_extractor.py</code> 通过 Python AST 静态抽取 SGLang/vLLM 调度器默认值、算子供给链插件（ATOM、TileLang、hipBLASLt、FlashAttention-ROCm、Triton）并叠加 <code>launch_cmd</code> 中的 CLI/环境变量覆写；若采用零 GPU 捕获包（<code>tools/dryrun_pack.py</code>），还可额外运行 <code>sglang_exec_probe.py</code> 与 <code>kernel_registry_probe.py</code> 获取真实环境版本、CUDA/HIP Graph 禁用规则与内核注册表。随后计算物理 HBM 切分（权重、EPLB 冗余专家、HIP Graph 工作区、FP8 KV Scale 开销与可用 KV Token 池），并结合 <code>kernel_manifest.json</code> 生成每层算子 DAG 与 <code>bound_co</code> 角色映射。
+              </p>
+              <div class="io-line">关键产物：01_framework_bundle.json · execution_graph.json · (dryrun_pack: deepseek_exec_info.json, isa_path/isa_path.json)</div>
+            </div>
+          </div>
+
+          <div class="step-row">
+            <div class="step-idx">阶段 1 → 2<br />批级张量展开</div>
+            <div class="step-body">
+              <h3>L4 调度状态转化为逐算子几何尺寸与通信字节量</h3>
+              <p>
+                进入仿真时钟后，L4（<code>SingleNodeServingDES</code> 或 <code>SteadyStateServingModel</code>）根据当前在途请求数、前缀命中率、Chunked Prefill 预算和 KV 块池余量，确定每个前向步的实际载荷 <code>(dec_seqs, dec_seqs_max_rank, pf_tokens, avg_dec_kv, avg_pf_kv)</code>。<code>HeteroSimStepOracle</code> 依据并行拓扑（<code>attn_tp / dp / ep / moe_tp / pp</code>）和 HIP Graph 分桶对齐规则，将其展开为具体算子参数：例如 MLA 投影 GEMM 的 <code>(M_a, N, K)</code>、FMoE Stage1/2 的本地活跃专家数 <code>active_exp_local</code> 与 Zipf 偏斜后的每专家有效 token 数、胶水算子（RMSNorm/Quant/RoPE/MoE Align）读写字节量，以及 TP AllReduce / EP AllToAll 通信字节量（含 QuickReduce 压缩与 MoRI FP8 量化）。
+              </p>
+              <div class="io-line">关键调用：HeteroSimStepOracle.eval_step() → OperatorOracle.{run_real_co, run_mla_stage1_stage2_persistent, run_glue_stream, run_operator, run_xgmi_comm}</div>
+            </div>
+          </div>
+
+          <div class="step-row">
+            <div class="step-idx">阶段 2 → 3 → 4<br />二进制落地微架构</div>
+            <div class="step-body">
+              <h3>从 <code>.co</code> 二进制与拓扑图落地到 L1 周期引擎与 Fabric 路由</h3>
+              <p>
+                在 <code>L2=cycle</code> 模式下，<code>KernelSimCache</code> 借助 <code>isa_extractor.py</code> 对真实 AMDGPU ELF64 <code>.co</code> 文件进行反汇编与控制流图（CFG）主循环识别，计算网格维度 <code>(ctas, waves, grid_dim, sharing_mode)</code> 并生成两份紧凑 <code>.htr</code> 轨迹（<code>L1=2</code> 与 <code>L2=4</code> 归约迭代），下发至 <code>heterosim_cpu</code>（可附带 <code>--fabric-topology routes.json</code>、<code>--fabric-dcqcn</code>、<code>--fabric-pfc</code>、<code>--atomic-if-exec</code>、<code>--sdma-doorbell</code>）。在 <code>L2=fast</code> 模式下，<code>CalibratedAnalyticCache</code> 直接在纯 Python 中基于芯片规格、<code>.co</code> 主循环占空比、Little's Law MLP 与 CMOS TDP DVFS 计算延迟，跳过 C++ 子进程。对于互联与集合通信，<code>L2IoEngine</code> 进一步将 AllReduce/AllToAll/SHARP/PD-KV 规划为带依赖的 <code>FabricMessageStream</code>，交由 <code>L1-memio</code>（Python 或 C++ <code>hsim_io_engine.h</code>）或 <code>L1-cosim</code>（<code>hsim_cosim.h</code>）在 Die 级拓扑上逐跳仿真。
+              </p>
+              <div class="io-line">底层指令表示：.htr (TEMPLATE / WAVE_FROM / LOOP / ADDRSTREAM / peer= / ATOMIC / SDMA / CBR wait=) + fabric_routes.json</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 4: Bottom-Up Feedback -->
+      <section id="feedback" class="doc-section">
+        <div class="section-head">
+          <div class="section-num">04. BOTTOM-UP FEEDBACK</div>
+          <h2>自底向上：L1 微架构物理现象如何逐层反馈至应用层性能</h2>
+          <p class="section-desc">
+            硬件微架构的每一类物理瓶颈（寄存器端口冲突、缓存未命中、HBM 行冲突、SMU 功耗墙降频、Fabric 队列拥塞与原子串行化）都会通过确定的数学与事件链路向上传导，最终决定线上用户感知的延迟与吞吐。
+          </p>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>自底向上性能传导与瓶颈放大链（Bottom-Up Feedback Propagation）</span>
+            <span class="panel-meta">L1 物理时钟 → L2 算子/通信时延 → L4 步时延与队列 → 业务 SLA</span>
+          </div>
+          <div class="svg-wrap">
+            <svg viewBox="0 0 1120 350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="自底向上逐层性能反馈图">
+              <defs>
+                <marker id="arr-fb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#be123c" />
+                </marker>
+              </defs>
+
+              <!-- Tier 1 (Left): L1 Physical Counters -->
+              <rect x="10" y="20" width="248" height="310" rx="8" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.5" />
+              <text x="24" y="44" font-size="12.5" font-weight="700" fill="#78350f">L1 微架构与 Fabric 物理量</text>
+
+              <rect x="22" y="58" width="224" height="58" rx="6" fill="#ffffff" stroke="#fde68a" />
+              <text x="32" y="77" font-size="11.5" font-weight="700" fill="#0f172a">计算流水与寄存器竞争</text>
+              <text x="32" y="94" font-size="10.5" fill="#475569">VGPR 4-Bank 冲突 · OC 阻塞</text>
+              <text x="32" y="108" font-size="10.5" fill="#475569">SIMT 分支发散 · MFMA/VALU Stall</text>
+
+              <rect x="22" y="126" width="224" height="58" rx="6" fill="#ffffff" stroke="#fde68a" />
+              <text x="32" y="145" font-size="11.5" font-weight="700" fill="#0f172a">存储层次与 HBM 调度</text>
+              <text x="32" y="162" font-size="10.5" fill="#475569">UTCL1/2 · L1/L2/MALL 命中率</text>
+              <text x="32" y="176" font-size="10.5" fill="#475569">HBM3(E) FR-FCFS 行冲突与带宽</text>
+
+              <rect x="22" y="194" width="224" height="58" rx="6" fill="#ffffff" stroke="#fde68a" />
+              <text x="32" y="213" font-size="11.5" font-weight="700" fill="#0f172a">片间 Fabric / Atomic / SDMA</text>
+              <text x="32" y="230" font-size="10.5" fill="#475569">逐跳排队 · Credit/ECN/DCQCN/PFC</text>
+              <text x="32" y="244" font-size="10.5" fill="#475569">IF Atomic RMW 串行 · Done::t 回写</text>
+
+              <rect x="22" y="262" width="224" height="56" rx="6" fill="#ffffff" stroke="#fde68a" />
+              <text x="32" y="281" font-size="11.5" font-weight="700" fill="#0f172a">功耗墙与动态频率 (DVFS)</text>
+              <text x="32" y="298" font-size="10.5" fill="#475569">SMU TDP 钳制 → dvfs_freq_ghz</text>
+              <text x="32" y="311" font-size="10.5" font-family="monospace" fill="#b45309">wall_us = cycles / freq_ghz / 1e3</text>
+
+              <!-- Arrows L1 -> L2 -->
+              <path d="M 258 175 L 292 175" stroke="#be123c" stroke-width="2" marker-end="url(#arr-fb)" />
+
+              <!-- Tier 2: L2 Synthesis -->
+              <rect x="298" y="20" width="252" height="310" rx="8" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.5" />
+              <text x="312" y="44" font-size="12.5" font-weight="700" fill="#115e59">L2 算子与集合时延还原</text>
+
+              <rect x="310" y="58" width="228" height="78" rx="6" fill="#ffffff" stroke="#99f6e4" />
+              <text x="320" y="77" font-size="11.5" font-weight="700" fill="#0f172a">两点差分外推完整算子耗时</text>
+              <text x="320" y="95" font-size="10.5" font-family="monospace" fill="#0f766e">slope = (t(L2) - t(L1)) / (L2 - L1)</text>
+              <text x="320" y="111" font-size="10.5" font-family="monospace" fill="#0f766e">t(L)  = t_fixed + L × slope</text>
+              <text x="320" y="127" font-size="10.5" fill="#475569">叠加 Wave 量化、尾波与缓存复用</text>
+
+              <rect x="310" y="148" width="228" height="78" rx="6" fill="#ffffff" stroke="#99f6e4" />
+              <text x="320" y="167" font-size="11.5" font-weight="700" fill="#0f172a">算子供给链后端修正</text>
+              <text x="320" y="185" font-size="10.5" fill="#475569">AITER ASM / ATOM / TileLang /</text>
+              <text x="320" y="200" font-size="10.5" fill="#475569">hipBLASLt / Triton traits 效率折算</text>
+              <text x="320" y="216" font-size="10.5" fill="#475569">支持单步缓存命中（cache_hits）</text>
+
+              <rect x="310" y="238" width="228" height="80" rx="6" fill="#ffffff" stroke="#99f6e4" />
+              <text x="320" y="257" font-size="11.5" font-weight="700" fill="#0f172a">集合通信与暴露 I/O</text>
+              <text x="320" y="275" font-size="10.5" fill="#475569">TP AllReduce (QuickReduce INT3/4)</text>
+              <text x="320" y="290" font-size="10.5" fill="#475569">EP AllToAll (topk 去重 γ / RDMA)</text>
+              <text x="320" y="306" font-size="10.5" fill="#475569">L2-IO 链路瓶颈与 exposed_io_us</text>
+
+              <!-- Arrows L2 -> L4 -->
+              <path d="M 550 175 L 584 175" stroke="#be123c" stroke-width="2" marker-end="url(#arr-fb)" />
+
+              <!-- Tier 3: L4 Step & Scheduler -->
+              <rect x="590" y="20" width="252" height="310" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5" />
+              <text x="604" y="44" font-size="12.5" font-weight="700" fill="#0f172a">L4 单步聚合与集群调度</text>
+
+              <rect x="602" y="58" width="228" height="82" rx="6" fill="#ffffff" stroke="#cbd5e1" />
+              <text x="612" y="77" font-size="11.5" font-weight="700" fill="#0f172a">全模型单步前向时延 step_ms</text>
+              <text x="612" y="95" font-size="10.5" fill="#475569">Σ(Dense层 + MoE层) + LM Head + MTP</text>
+              <text x="612" y="111" font-size="10.5" fill="#475569">MoRI TBO 计算/通信掩盖</text>
+              <text x="612" y="128" font-size="10.5" font-family="monospace" fill="#be123c">step = max(gpu_ms, host_prep_ms)</text>
+
+              <rect x="602" y="152" width="228" height="80" rx="6" fill="#ffffff" stroke="#cbd5e1" />
+              <text x="612" y="171" font-size="11.5" font-weight="700" fill="#0f172a">KV 容量墙与抢占反馈</text>
+              <text x="612" y="189" font-size="10.5" fill="#475569">L3 max_tokens_per_gpu 约束块池</text>
+              <text x="612" y="204" font-size="10.5" fill="#475569">超水位触发 retract / recompute_lifo</text>
+              <text x="612" y="220" font-size="10.5" fill="#475569">重算请求回流 Prefill 推高尾延迟</text>
+
+              <rect x="602" y="244" width="228" height="74" rx="6" fill="#ffffff" stroke="#cbd5e1" />
+              <text x="612" y="263" font-size="11.5" font-weight="700" fill="#0f172a">系统级非线性放大</text>
+              <text x="612" y="281" font-size="10.5" fill="#475569">DP 路由不均 (Straggler 同步等待)</text>
+              <text x="612" y="296" font-size="10.5" fill="#475569">Chunked Prefill 打断 Decode (ITL尖刺)</text>
+              <text x="612" y="310" font-size="10.5" fill="#475569">MTP 接受期望 (1-α^(K+1))/(1-α)</text>
+
+              <!-- Arrows L4 -> App -->
+              <path d="M 842 175 L 876 175" stroke="#be123c" stroke-width="2" marker-end="url(#arr-fb)" />
+
+              <!-- Tier 4: App KPIs -->
+              <rect x="882" y="20" width="228" height="310" rx="8" fill="#0f172a" />
+              <text x="896" y="44" font-size="12.5" font-weight="700" fill="#ffffff">应用层核心性能指标</text>
+
+              <text x="896" y="76" font-size="11" font-weight="600" fill="#fda4af">首字响应延迟 (TTFT)</text>
+              <text x="896" y="94" font-size="10.5" fill="#cbd5e1">排队等待 + Prefill 块步总耗时</text>
+              <text x="896" y="109" font-size="10.5" font-family="monospace" fill="#94a3b8">ttft_p50_ms / p90 / p99</text>
+
+              <line x1="896" y1="122" x2="1094" y2="122" stroke="#334155" />
+
+              <text x="896" y="144" font-size="11" font-weight="600" fill="#fda4af">交互流畅度 (Interactivity / ITL)</text>
+              <text x="896" y="162" font-size="10.5" fill="#cbd5e1">每生成 token 间隔与单用户速度</text>
+              <text x="896" y="177" font-size="10.5" font-family="monospace" fill="#94a3b8">inter = 1000 / itl_mean_ms</text>
+
+              <line x1="896" y1="190" x2="1094" y2="190" stroke="#334155" />
+
+              <text x="896" y="212" font-size="11" font-weight="600" fill="#fda4af">系统吞吐 (Throughput / GPU)</text>
+              <text x="896" y="230" font-size="10.5" fill="#cbd5e1">总吞吐与纯输出吞吐 (按芯片归一化)</text>
+              <text x="896" y="245" font-size="10.5" font-family="monospace" fill="#94a3b8">tot_tok_s_gpu / out_tok_s_gpu</text>
+
+              <line x1="896" y1="258" x2="1094" y2="258" stroke="#334155" />
+
+              <text x="896" y="280" font-size="11" font-weight="600" fill="#fda4af">SLO Goodput 与成本前沿</text>
+              <text x="896" y="298" font-size="10.5" fill="#cbd5e1">满足 TTFT/ITL/Inter 约束的最高吞吐</text>
+              <text x="896" y="313" font-size="10.5" font-family="monospace" fill="#94a3b8">slo_pass · pareto frontier</text>
+            </svg>
+          </div>
+        </div>
+
+        <div class="grid-3" style="margin-top: 16px;">
+          <div class="sub-block">
+            <h3>物理瓶颈示例 A：HBM 带宽 / L2 命中</h3>
+            <ul>
+              <li>Decode 小 batch 下 FMoE / MLA 访存密集，L1 报告高 HBM 流量与低算术强度；</li>
+              <li>L2 反馈较高单步 Decode 耗时 → L4 直接表现为 <strong>ITL 上升、Interactivity 下降</strong>；</li>
+              <li>切换到 FP4/INT4 或开启 MTP 增大单步算术强度后，L1 HBM 压力缓解，应用层交互速度提升。</li>
+            </ul>
+          </div>
+          <div class="sub-block">
+            <h3>物理瓶颈示例 B：片间 Fabric 拥塞</h3>
+            <ul>
+              <li>EP8/EP64 MoE AllToAll 或多节点 RDMA 触发信用停顿、ECN/DCQCN 降速或 IF Atomic 争用；</li>
+              <li>L1 <code>TopologyFabric</code> 将远端返回时刻 <code>Done::t</code> 回写记分牌，拉长通信 kernel；</li>
+              <li>L4 中当 <code>comm_us</code> 超过 TBO 可掩盖的计算窗口时，暴露通信直接拉长 <code>step_ms</code>。</li>
+            </ul>
+          </div>
+          <div class="sub-block">
+            <h3>物理瓶颈示例 C：KV 容量墙与 Host 墙</h3>
+            <ul>
+              <li>L3 计算出单卡可用 KV 池（如 <code>73.55 GB</code>）；高并发下 L4 撞击 <code>kv_high_watermark</code>；</li>
+              <li>DES 触发 LIFO 抢占与重算，导致已解码序列重新回炉 Prefill，<strong>TTFT/ITL P99 急剧恶化</strong>；</li>
+              <li>低并发小 batch 时，若未启用 HIP Graph，<code>host_prep_ms &gt; gpu_ms</code>，GPU 算力被 Host 调度掩盖。</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 5: Per-Layer Detailed Inputs, Outputs, Modes -->
+      <section id="layers" class="doc-section">
+        <div class="section-head">
+          <div class="section-num">05. LAYER-BY-LAYER SPECIFICATION</div>
+          <h2>各层详细输入、输出与多模式（Fast / Cycle / 子引擎）详解</h2>
+          <p class="section-desc">
+            HeteroSim-GPU 的四个层级不仅可由顶层 Orchestrator 串联运行，也支持各自通过独立 CLI 与 Web UI（Layer Runners）单独运行和交叉对比。切换下方标签页查看每一层的完整输入输出规格与模式对比。
+          </p>
+        </div>
+
+        <div class="panel">
+          <div class="tab-bar" role="tablist" aria-label="仿真层级详细规格">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" onclick="switchLayerTab('l3', this)">Layer 3 · Framework Graph</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" onclick="switchLayerTab('l2', this)">Layer 2 · Kernel ISA &amp; IO</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" onclick="switchLayerTab('l1', this)">Layer 1 · Microarch &amp; MemIO</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" onclick="switchLayerTab('l4', this)">Layer 4 · Serving Engine</button>
+          </div>
+
+          <!-- L3 Pane -->
+          <div id="tab-l3" class="tab-pane active">
+            <div class="grid-2" style="margin-bottom: 16px;">
+              <div class="sub-block">
+                <h3>输入（Inputs）</h3>
+                <ul>
+                  <li><strong>环境与配置</strong>：<code>profile</code>（7 份实测基准或自定义 Profile）、<code>model</code>（内置模型或 HF <code>config.json</code>）、<code>gpu</code>、<code>parallel</code>（<code>tp/dp/ep/pp</code> 任意组合）、<code>precision</code>、<code>kv_dtype</code>。</li>
+                  <li><strong>镜像与命令</strong>：<code>--from-docker</code> / <code>--from-rootfs</code>、<code>--launch-cmd</code>（完整 SGLang/vLLM 启动命令与环境变量）。</li>
+                  <li><strong>实测与资产</strong>：<code>--rocprofv3-csv</code>（Host/Glue 经验标定与算子注解）、<code>--manifest</code>（<code>kernel_manifest.json</code>）、可选 <code>--enable-pytorch-dryrun</code>。</li>
+                  <li><strong>离线增强（Dry-Run Pack）</strong>：<code>tools/dryrun_pack.py</code> 额外调度 <code>sglang_exec_probe.py</code>、<code>kernel_registry_probe.py</code> 与 <code>isa_path_pack.py</code>。</li>
+                </ul>
+              </div>
+              <div class="sub-block">
+                <h3>输出（Outputs · <code>contracts.FrameworkBundle</code>）</h3>
+                <ul>
+                  <li><code>model_spec</code>：注意力类型（MLA / GQA / DSA）、层数、隐藏维、专家数、精度字节数。</li>
+                  <li><code>framework_profile</code>：HIP Graph 模式、KV 块大小、Prefix Cache、QuickReduce/MoRI/EPLB/MTP、ATOM/TileLang 插件与 Host 调度开销。</li>
+                  <li><code>hbm_budget</code>：可用 HBM、单卡权重、Draft 权重、激活/图工作区、KV 池容量与集群最大 KV Token 数（超限时显式报错防 OOM）。</li>
+                  <li><code>execution_graph</code>：3D <code>topology</code>、<code>dense_layer_ops[]</code>、<code>moe_layer_ops[]</code>、<code>tail_ops[]</code>、<code>mtp_draft_ops[]</code> 及每个节点的 <code>bound_co</code> / tile。</li>
+                  <li><code>provenance</code>：提取方式、覆写审计、<code>graph_structure=rule_spec_dag</code> 与 <code>rocprofv3_calibrated</code> 状态。</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>L3 运行模式</th>
+                    <th>核心机理</th>
+                    <th>典型耗时</th>
+                    <th>适用场景</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong><code>cycle</code></strong></td>
+                    <td>对 Docker 镜像或 rootfs 执行 Python AST 源码抽取，严格解析 <code>launch_cmd</code> 覆写链；可选叠加 <code>--rocprofv3-csv</code> 注解或 <code>--enable-pytorch-dryrun</code>（元张量算子探测）；输出 <code>FrameworkBundle</code>。</td>
+                    <td class="num">0.1 – 15 s</td>
+                    <td>接入新版本 SGLang/vLLM 镜像、验证启动参数/环境变量语义、审计算子融合与 <code>.co</code> 覆盖率。</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>fast</code></strong></td>
+                    <td>加载标准化 Profile JSON，复用同一套启动命令字符串解析器物化覆写，按 HF 模型配置毫秒级合成规则 DAG 并计算物理 HBM 预算；支持可选 <code>rocprofv3</code> Host/Glue 标定回写。</td>
+                    <td class="num">&lt; 0.05 s</td>
+                    <td>大规模模型/并行/精度空间扫描，或作为日常 E2E 仿真的默认前置阶段。</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>dryrun_pack</code></strong><br /><span style="font-size:11.5px;color:#64748b;">(离线零 GPU 捕获包)</span></td>
+                    <td>7 步编排：容器运行时探测 + SGLang 执行路径/CUDA Graph 探测 + 内核注册表枚举 + L3 Bundle + bound <code>.co</code> 主循环审计 + 紧凑 <code>.htr</code> 生成 + <code>isa_path.json</code> + GPU 验证缺口清单。</td>
+                    <td class="num">0.5 – 60 s</td>
+                    <td>无 GPU 宿主机一次性打包交付 L1–L4 输入、核查 <code>.co</code> 反汇编解码率与实机 <code>rocprofv3</code> 补齐项。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- L2 Pane -->
+          <div id="tab-l2" class="tab-pane">
+            <div class="grid-2" style="margin-bottom: 16px;">
+              <div class="sub-block">
+                <h3>输入（Inputs）</h3>
+                <ul>
+                  <li><strong>L2-Compute（算子 Oracle）</strong>：硬件规格 <code>gpu_cfg</code>（可叠加 <code>HSIM_CUSTOM_HW_JSON</code>）、<code>kernel_manifest.json</code>、50 份真实 <code>.co</code>、<code>operator_catalog.json</code>、上游传入的算子形状/精度/后端策略 <code>op_meta</code>。</li>
+                  <li><strong>可选实测注入</strong>：<code>rocprofv3</code> / ATT / OmniProbe 动态地址流（<code>isa_extractor.py</code>）。</li>
+                  <li><strong>L2-IO（集合与网络引擎）</strong>：<code>SystemTopology</code>（来自 <code>contracts/topology.py</code> + <code>calibration_io.json</code>）、集合类型（<code>allreduce / alltoall / allgather / reducescatter / broadcast / pd_kv_transfer</code>）、消息字节数、算法/协议/优化目标。</li>
+                </ul>
+              </div>
+              <div class="sub-block">
+                <h3>输出（Outputs）</h3>
+                <ul>
+                  <li><strong>实时回调协议</strong>：<code>contracts.OperatorOracle</code>（返回微秒级 <code>us</code>、可选 <code>cycles</code> 与后端 provenance，支持 <code>cache_json</code> 跨运行持久化）。</li>
+                  <li><strong>离线算子报告</strong>：<code>KernelCostReport</code>（含 <code>OperatorCostRecord[]</code>、<code>sim_calls</code>、<code>cache_hits</code>、<code>cycle</code> vs <code>fast</code> MAPE）。</li>
+                  <li><strong>下发 L1 载荷</strong>：紧凑 <code>.htr</code> 轨迹文件（含 <code>peer=</code> / <code>ADDRSTREAM</code>）、路由表、多阶段 <code>FabricMessageStream</code>。</li>
+                  <li><strong>L2-IO 报告</strong>：<code>IoPerfReport</code>（逐 phase 时延、<code>makespan_us</code>、<code>exposed_io_us</code>、<code>p99_us</code>、瓶颈链路、Die 流量、三维 Pareto 前沿与 autotune 推荐）。</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>L2 子引擎 / 模式</th>
+                    <th>核心机理</th>
+                    <th>对 L1 依赖</th>
+                    <th>适用场景</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>Compute · <code>cycle</code></strong><br /><code>KernelSimCache</code></td>
+                    <td>对真实 <code>.co</code> 执行 CFG 反汇编与主循环识别，采用两点有限差分（<code>L1=2, L2=4</code>）分离固定序言/尾声与单次迭代斜率，结合 Wave 量化与 8-GPU xGMI3 <code>.htr</code> 下发 L1 执行；支持主机 CPU/RAM 自动并发规划。</td>
+                    <td>强依赖 L1（可独立配 L1=<code>fast</code> 或 <code>cycle</code>）</td>
+                    <td>精确评估真实二进制算子指令调度、缓存共享模式（<code>gemm-2d / moe-decode / mla-stage1</code>）与新 <code>.co</code> 收益。</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Compute · <code>fast</code></strong><br /><code>CalibratedAnalyticCache</code></td>
+                    <td>第一性原理物理模型：基于芯片规格（CU/MFMA/VALU/SFU/L2/MALL/HBM）、<code>.co</code> 主循环占空比、Partial-Wave 缩放、Little's Law MLP、CMOS TDP DVFS 与 ATOM/TileLang/ROCm 后端 traits；支持 <code>HSIM_CUSTOM_HW_JSON</code> 自定义 GPU。</td>
+                    <td><strong>零依赖 L1</strong>（纯 Python 微秒级，加速 &gt;1000×）</td>
+                    <td>快速端到端扫参、自定义非 CDNA GPU 探索（如 H100/B200 或架构设想）、交互式 What-If。</td>
+                  </tr>
+                  <tr>
+                    <td><strong>L2-IO · <code>flow / packet</code></strong><br /><code>L2IoEngine</code></td>
+                    <td>支持 <code>oneshot / twoshot / ring / tree / rhd / hierarchical / sharp / autotune</code>；多目标优化（<code>latency / throughput / tail / energy / balanced</code>）与 <code>shortlist_packet</code> 两阶段筛选，驱动 L1-memio（<code>python / cpp / auto</code>）。</td>
+                    <td>调用 L1-memio（Python 或 C++ <code>hsim_io_engine</code>）</td>
+                    <td>多节点 xGMI+RDMA 拥塞评估、SHARP 网内归约对比、多 rail 故障容错与 PD 分离 KV 传输建模。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- L1 Pane -->
+          <div id="tab-l1" class="tab-pane">
+            <div class="grid-2" style="margin-bottom: 16px;">
+              <div class="sub-block">
+                <h3>输入（Inputs · <code>TraceJob</code> &amp; 拓扑流）</h3>
+                <ul>
+                  <li><strong>计算轨迹</strong>：外部 <code>.htr</code> 文件（支持 <code>TEMPLATE/WAVE_FROM/LOOP/ADDRSTREAM</code>、<code>peer=</code>、<code>ATOMIC</code>、<code>SDMA</code>、<code>CBR wait=</code>）或内置微基准（<code>moe-decode</code>、<code>gemm</code> 等）。</li>
+                  <li><strong>架构与标定</strong>：13 档硬件预设（<code>mi300x-hf/8g</code>、<code>mi325x*</code>、<code>mi350x*</code>、<code>mi355x*</code> 等）、<code>calibration.json</code>（或 <code>--no-cal</code> 纯白皮书实验）、OpenMP <code>--threads</code> 或 CUDA 后端。</li>
+                  <li><strong>Fabric / IO / Co-Sim</strong>：<code>--fabric-topology routes.json</code>、<code>--fabric-dcqcn</code>、<code>--fabric-pfc</code>、<code>--atomic-if-exec</code>、<code>--coarse-granularity</code>、<code>--sdma-doorbell</code>、<code>--io-stream</code>、<code>--cosim-stream</code>。</li>
+                </ul>
+              </div>
+              <div class="sub-block">
+                <h3>输出（Outputs · <code>MicroarchMetrics</code>）</h3>
+                <ul>
+                  <li><strong>核心执行</strong>：<code>cycles</code>、<code>wall_us</code>、<code>dvfs_freq_ghz</code>、<code>power_w</code>、<code>insts</code>、<code>ctas</code>、<code>ipc</code>、<code>roofline</code> 归类。</li>
+                  <li><strong>微架构计数器</strong>：<code>l1/l2/ic/hbm/remote</code> 命中与访问量、<code>utcl1/utcl2/sqc/sl1</code> 命中率、<code>simt_div</code>、<code>oc_dispatched</code>、<code>rf_rd/wb_bank_conflicts</code>、逐类 <code>stalls</code> 与 <code>inst_mix</code>。</li>
+                  <li><strong>片间与同步遥测</strong>：<code>[FabricTopology]</code>、<code>[FabricFeedback]</code>、<code>[FabricLink]</code>（逐链路字节/队列/Credit/ECN/PFC）、<code>[FabricAtomic]</code>、<code>[Atomic]</code>、<code>[Events]</code>、<code>[SDMA]</code>。</li>
+                  <li><strong>HTR-MemIO 审计</strong>：<code>htr_memio.json</code>（远程/本地访存、MOESI 一致性失效/脏召回、IF Atomic 能力支持与降级统计）。</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>L1 运行模式 / 引擎</th>
+                    <th>核心机理</th>
+                    <th>相对开销</th>
+                    <th>适用场景</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>Core · <code>cycle</code></strong><br /><code>--fidelity cycle</code></td>
+                    <td>精细建模 VGPR 4-Bank 读写冲突、Operand Collector 队列阻塞、SIMT 分支发散、FR-FCFS HBM 行缓冲命中/冲突与完整 Scoreboard 停顿；配合 <code>--no-cal</code> 可做纯白皮书机理实验。</td>
+                    <td class="num">2.5× – 4×</td>
+                    <td>单算子微架构瓶颈深度归因、指令重排/Bank 冲突验证、硬件不变量回归（<code>check-invariance</code>）。</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Core · <code>fast</code></strong><br /><code>--fidelity fast</code></td>
+                    <td>聚合级流水线与记分牌，叠加基于 Chips&amp;Cheese MI300X 指针追踪与 ROCm 微基准标定的 <code>calibration.json</code> 子路径延迟及 SMU DVFS 功耗模型。</td>
+                    <td class="num">1× (基线)</td>
+                    <td>被 L2 <code>cycle</code> 模式高频调用时的推荐档位，兼顾真实 <code>.co</code> 行为与可接受的扫参耗时。</td>
+                  </tr>
+                  <tr>
+                    <td><strong>MemIO &amp; Co-Sim</strong><br /><code>flow | packet</code> · <code>us | cycle</code></td>
+                    <td>Die 级 L2 Slice / HBM / SDF / PCIe / xGMI / RDMA 网络仿真（C++ <code>hsim_io_engine.h</code> 与 Python 对拍一致），支持 MESI/MOESI、多级 Probe Filter、QCN/DCQCN/PFC 共享缓冲与 <code>hsim_cosim.h</code> 联合时间轴重叠统计。</td>
+                    <td class="num">ms – s 级</td>
+                    <td>多卡通信拥塞分析、一致性/原子竞争审计、Compute-Comm 精确重叠与死锁检测。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- L4 Pane -->
+          <div id="tab-l4" class="tab-pane">
+            <div class="grid-2" style="margin-bottom: 16px;">
+              <div class="sub-block">
+                <h3>输入（Inputs）</h3>
+                <ul>
+                  <li><strong>上游契约</strong>：L3 产出的 <code>FrameworkBundle</code>（或离线 JSON 文件）+ L2 注入的 <code>OperatorOracle</code>。</li>
+                  <li><strong>业务负载（<code>WorkloadSpec</code>）</strong>：<code>closed-loop</code>（多并发点位如 <code>[9,17,28]</code>）或 <code>open-loop</code>（Poisson 到达 <code>qps</code>）、<code>(isl, osl)</code>、<code>workload_dist</code>（<code>fixed/inferencex/gamma</code>）、<code>prefix_hit_rate</code>、<code>mtp_k / mtp_alpha</code>、<code>num_requests / warmup_reqs / seed</code>。</li>
+                  <li><strong>多维扫描与目标（Workbench）</strong>：多组 <code>(ISL, OSL)</code> 桶矩阵与生产级 <code>SloTargets</code>（TTFT P99 / ITL Mean / Min Interactivity）。</li>
+                </ul>
+              </div>
+              <div class="sub-block">
+                <h3>输出（Outputs · <code>ServingMetricsReport</code>）</h3>
+                <ul>
+                  <li><strong>逐点性能表（<code>results[]</code>）</strong>：<code>ttft_p50/p90/p99_ms</code>、<code>itl_mean/p50/p99_ms</code>、<code>interactivity</code>、<code>tot_tok_s_gpu</code>、<code>out_tok_s_gpu</code>、<code>output_tok_s</code>、<code>eff_concurrency</code>、<code>peak_kv_pct</code>、<code>preemptions</code>、<code>avg_comm_share_pct</code>。</li>
+                  <li><strong>对齐与诊断</strong>：<code>reference_comparison</code>（与 InferenceX 实测 MAPE 对比）、<code>slo_pass / slo_violations</code>、<code>hbm_budget</code>、<code>oracle_calls / oracle_hits</code>。</li>
+                  <li><strong>多节点扩展</strong>：<code>DisaggregatedPDServingModel</code> 额外输出 <code>kv_network</code>（RDMA 分块传输时延、暴露 I/O 与瓶颈链路）。</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>L4 运行模式</th>
+                    <th>核心机理</th>
+                    <th>Oracle 调用次数</th>
+                    <th>适用场景</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong><code>cycle</code></strong><br /><code>SingleNodeServingDES</code></td>
+                    <td>完整离散事件仿真：逐请求到达、DP 负载均衡（<code>round_robin / shortest_queue / minimum_tokens / cache_aware</code>）、块级 KV 池分配与 LIFO 抢占重算、Chunked/Mixed Prefill 切分、随机 MoE 负载偏斜、MTP 逐 token 接受采样与 EPLB 周期重平衡。</td>
+                    <td class="num">数百 – 数千次<br />(带 step memo)</td>
+                    <td>精确评估 P99 尾延迟、抢占抖动、批调度策略、高负载队列堆积与真实动态流量。</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>fast</code></strong><br /><code>SteadyStateServingModel</code></td>
+                    <td>平均场稳态解析模型：仅调用代表性 Decode 步与 Prefill/Mixed 块步，结合物理 KV 容量墙有效并发、DP Straggler 因子、期望 MTP 步长与 Little's Law 推导稳态指标（加速 <strong>100×–450×</strong>）。</td>
+                    <td class="num">闭环 2–3 次<br />开环 8–12 次</td>
+                    <td>大范围并发/配置空间扫描、实时 What-If、配合 <code>L2=cycle</code> 快速输出高精度趋势曲线。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 6: Presets & Tradeoffs -->
+      <section id="presets" class="doc-section">
+        <div class="section-head">
+          <div class="section-num">06. FIDELITY PRESETS &amp; TRADEOFFS</div>
+          <h2>跨层混合模式组合：速度与机理保真度的工程权衡</h2>
+          <p class="section-desc">
+            因为四层各自独立支持 <code>fast</code> / <code>cycle</code>，HeteroSim-GPU 允许按任务目标自由组合（共 16 种理论组合，其中 <code>L2=fast</code> 时 L1 被旁路）。下表与散点示意图总结了 5 档推荐预设的实际运行机理与定位。
+          </p>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>5 档标准混合预设对比（工作台一键切换）</span>
+            <span class="panel-meta">--modes fg=...,ki=...,ma=...,sv=...</span>
+          </div>
+          <div class="svg-wrap" style="margin-bottom: 18px;">
+            <svg viewBox="0 0 1120 220" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="仿真速度与保真度权衡坐标图">
+              <!-- Axes -->
+              <line x1="76" y1="178" x2="1070" y2="178" stroke="#94a3b8" stroke-width="1.5" />
+              <line x1="76" y1="24" x2="76" y2="178" stroke="#94a3b8" stroke-width="1.5" />
+              <!-- Gridlines -->
+              <line x1="76" y1="130" x2="1070" y2="130" stroke="#e2e8f0" stroke-dasharray="4 4" />
+              <line x1="76" y1="80" x2="1070" y2="80" stroke="#e2e8f0" stroke-dasharray="4 4" />
+              <line x1="76" y1="34" x2="1070" y2="34" stroke="#e2e8f0" stroke-dasharray="4 4" />
+
+              <text x="570" y="206" text-anchor="middle" font-size="11.5" fill="#475569">单次 E2E 仿真耗时（对数尺度：毫秒 → 秒 → 分钟）</text>
+              <text x="24" y="102" text-anchor="middle" font-size="11.5" fill="#475569" transform="rotate(-90 24 102)">物理机理保真度</text>
+
+              <!-- Curve -->
+              <path d="M 150 144 C 280 120, 420 96, 560 78 C 710 60, 840 46, 980 38" stroke="#cbd5e1" stroke-width="2" fill="none" stroke-dasharray="5 4" />
+
+              <!-- 5 Presets -->
+              <circle cx="150" cy="144" r="7" fill="#64748b" />
+              <text x="150" y="128" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Full Fast</text>
+              <text x="150" y="166" text-anchor="middle" font-size="10.5" font-family="monospace" fill="#64748b">F / F / — / F (~0.2s)</text>
+
+              <circle cx="330" cy="112" r="8" fill="#be123c" />
+              <text x="330" y="95" text-anchor="middle" font-size="12" font-weight="700" fill="#be123c">Fast + DES（默认推荐）</text>
+              <text x="330" y="135" text-anchor="middle" font-size="10.5" font-family="monospace" fill="#be123c">F / F / — / C (~1–2s)</text>
+
+              <circle cx="560" cy="78" r="7" fill="#0f766e" />
+              <text x="560" y="61" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Hybrid .co + Fast Serving</text>
+              <text x="560" y="100" text-anchor="middle" font-size="10.5" font-family="monospace" fill="#0f766e">F / C / F / F (~15–40s)</text>
+
+              <circle cx="785" cy="52" r="7" fill="#1d4ed8" />
+              <text x="785" y="36" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Hybrid .co + DES</text>
+              <text x="785" y="74" text-anchor="middle" font-size="10.5" font-family="monospace" fill="#1d4ed8">F / C / F / C (~1–3m)</text>
+
+              <circle cx="985" cy="38" r="7" fill="#0f172a" />
+              <text x="985" y="23" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Full Cycle</text>
+              <text x="985" y="60" text-anchor="middle" font-size="10.5" font-family="monospace" fill="#0f172a">C / C / C / C (~5–15m)</text>
+            </svg>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>预设名称</th>
+                  <th>L3</th>
+                  <th>L2</th>
+                  <th>L1</th>
+                  <th>L4</th>
+                  <th>核心价值与注意事项</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Full Fast</strong></td>
+                  <td class="mono">fast</td>
+                  <td class="mono">fast</td>
+                  <td class="mono">bypassed</td>
+                  <td class="mono">fast</td>
+                  <td>毫秒级出结果；适合大网格架构寻优（并行拓扑 × 精度 × 多卡规模），不建模瞬态排队抖动。</td>
+                </tr>
+                <tr>
+                  <td><strong>Fast + DES</strong></td>
+                  <td class="mono">fast</td>
+                  <td class="mono">fast</td>
+                  <td class="mono">bypassed</td>
+                  <td class="mono">cycle</td>
+                  <td><strong>日常主力预设</strong>；1–2 秒内兼得物理 Roofline/DVFS 算子模型与真实 DES 队列、KV 抢占及 P99 尾延迟。</td>
+                </tr>
+                <tr>
+                  <td><strong>Hybrid .co + Fast Serving</strong></td>
+                  <td class="mono">fast</td>
+                  <td class="mono">cycle</td>
+                  <td class="mono">fast</td>
+                  <td class="mono">fast</td>
+                  <td>每个并发点仅触发少量代表性步调用真实 <code>.co</code> + <code>heterosim_cpu</code>，用几十秒获得真实二进制指令级趋势。</td>
+                </tr>
+                <tr>
+                  <td><strong>Hybrid .co + DES</strong></td>
+                  <td class="mono">fast</td>
+                  <td class="mono">cycle</td>
+                  <td class="mono">fast</td>
+                  <td class="mono">cycle</td>
+                  <td>真实 <code>.co</code> 算子耗时 + 完整事件驱动服务仿真，配合宿主机多核 worker 与持久化 <code>cache_json</code> 高效收敛。</td>
+                </tr>
+                <tr>
+                  <td><strong>Full Cycle</strong></td>
+                  <td class="mono">cycle</td>
+                  <td class="mono">cycle</td>
+                  <td class="mono">cycle</td>
+                  <td class="mono">cycle</td>
+                  <td>全栈机理严格模式：镜像 AST/严格 CLI 解析 + 真实 <code>.co</code> + L1 4-Bank VGPR/FR-FCFS + L4 DES，用于黄金基线核验。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 7: Contracts & Artifacts -->
+      <section id="contracts" class="doc-section">
+        <div class="section-head">
+          <div class="section-num">07. DATA CONTRACTS &amp; ARTIFACTS</div>
+          <h2>跨层强类型契约与磁盘可审计产物</h2>
+          <p class="section-desc">
+            每一层的输出（即下一层的输入）都通过 <code>contracts/</code> 强类型 dataclass 序列化落盘，支持人工核验、跨模式 Diff 以及脱离上游单独复现任意单层实验。
+          </p>
+        </div>
+
+        <div class="panel">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>契约 / 产物文件</th>
+                  <th>生产层 → 消费层</th>
+                  <th>核心字段与审计要点</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>00_custom_hw_spec.json</code><br /><code>00_custom_io_cal.json</code></td>
+                  <td>Workbench → L3 / L2 / L1-memio</td>
+                  <td>仅在修改原生 GPU/IO 参数时生成；分别经 <code>HSIM_CUSTOM_HW_JSON</code> 与 <code>HSIM_IO_CAL_FILE</code> 注入，原生预设零侵入。</td>
+                </tr>
+                <tr>
+                  <td><code>01_framework_bundle.json</code><br /><code>contracts.FrameworkBundle</code></td>
+                  <td>L3 → L2 / L4</td>
+                  <td>含 <code>model_spec</code>、<code>framework_profile</code>、<code>hbm_budget</code>、<code>execution_graph</code>、<code>provenance</code>，可直接作为 L4 独立运行的离线输入。</td>
+                </tr>
+                <tr>
+                  <td><code>fabric_routes.json</code> &amp; <code>*.htr</code></td>
+                  <td>L2 / Topology → L1</td>
+                  <td>逐对 GPU 多跳路由与链接规格表（xGMI/PCIe/NIC/Leaf/Spine）及紧凑微架构指令轨迹；可独立喂给 <code>heterosim_cpu</code> 复现。</td>
+                </tr>
+                <tr>
+                  <td><code>l1_metrics.json</code> &amp; <code>htr_memio.json</code></td>
+                  <td>L1 → L2 / 诊断视图</td>
+                  <td><code>MicroarchMetrics</code>（含 <code>fabric_telemetry</code> 逐链路与 IF Atomic/SDMA 计数）及 HTR-to-MemIO 一致性/原子能力审计。</td>
+                </tr>
+                <tr>
+                  <td><code>02_serving_report.json</code><br /><code>e2e_report.json / .md</code></td>
+                  <td>L4 / Orchestrator → 应用层</td>
+                  <td>统一汇总结论：各阶段耗时、Oracle 命中率、<code>io_topology</code> 摘要、逐点 SLA 指标、SLO 达标判定与实测对比表。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <footer class="doc-footer">
+        <span>HeteroSim-GPU Architecture Guide · 基于仓库当前源码与 Schema 3.0 生成</span>
+        <a href="ARCHITECTURE_REVIEW.html">继续阅读：架构与实现 Review 报告（10 项待改进清单） →</a>
+      </footer>
+    </main>
+  </div>
+
+  <script>
+    const ARCH_NOTES = {
+      inputs: {
+        title: '五大外部输入源 → 统一标准化入栈',
+        contract: 'PipelineConfig · WorkloadSpec · SystemTopology · HSIM_CUSTOM_HW_JSON',
+        body: '硬件规格与 IO 链路通过 SystemTopology 与 calibration_io.json 注入；推理镜像/启动命令经 L3 AST 与 CLI 解析器转化为 framework_profile；50 份真实 .co 与 operator_catalog.json 供给 L2；rocprofv3 / ATT 实测数据可同时校准 L3 Host 开销、L2 动态地址流与 L1 硬件参数。'
+      },
+      l4: {
+        title: 'Layer 4 · Serving Engine（业务调度与端到端性能聚合）',
+        contract: '输入: FrameworkBundle + WorkloadSpec + OperatorOracle → 输出: ServingMetricsReport',
+        body: '核心入口 modules/serving/src/engine.py。cycle 模式由 SingleNodeServingDES 执行逐请求离散事件仿真（KV 块池、抢占重算、Chunked Prefill、MoE Zipf 偏斜、MTP 接受采样）；fast 模式由 SteadyStateServingModel 通过 2–3 次步评估与 Little\'s Law 毫秒级求稳态解。'
+      },
+      l3: {
+        title: 'Layer 3 · Framework Graph（框架行为、HBM 预算与执行图）',
+        contract: '输出: contracts.FrameworkBundle (01_framework_bundle.json)',
+        body: '核心入口 modules/framework_graph/src/pipeline.py。负责将 SGLang/vLLM 镜像、启动命令、模型结构与并行拓扑（TP/DP/EP/PP）转化为确定性的 HBM/KV 预算（含防 OOM 校验）与逐层算子 DAG（绑定 kernel_manifest.json 中的 .co 角色）。'
+      },
+      l2: {
+        title: 'Layer 2 · Kernel ISA & L2-IO（单算子成本 Oracle 与集合通信引擎）',
+        contract: '协议: contracts.OperatorOracle · 产物: KernelCostReport / IoPerfReport',
+        body: 'L2-Compute 提供 cycle（KernelSimCache：真实 .co CFG 反汇编 + 两点有限差分调用 L1）与 fast（CalibratedAnalyticCache：第一性原理 Roofline/MLP/DVFS，零依赖 L1）双实现，并通过 op_catalog.py 支持 ATOM/TileLang/hipBLASLt/Triton 兜底链；L2-IO 负责集合通信分阶段规划与多目标 Autotune。'
+      },
+      l1: {
+        title: 'Layer 1 · Microarch & L1-MemIO（C++ 周期微架构与 Die 级片间网络）',
+        contract: '输入: TraceJob (.htr) + fabric_routes.json → 输出: MicroarchMetrics',
+        body: 'C++17/OpenMP/CUDA 引擎 heterosim_cpu 建模 CDNA3/4 CU 流水线、4-Bank VGPR、L1/L2/MALL/HBM FR-FCFS、SMU DVFS，以及第四轮新增的 TopologyFabric（逐跳 FIFO/MTU/Credit/DCQCN/PFC）、IF Atomic RMW、Event Wait 与 SDMA 引擎；配套 Python/C++ L1-memio 与 L1-cosim 负责 Die 级一致性与计算通信联合时间轴。'
+      },
+      outputs: {
+        title: '应用层性能指标与跨层诊断输出',
+        contract: 'E2EPipelineReport (e2e_report.json / e2e_report.md)',
+        body: '最终向业务与架构师交付 TTFT/ITL 分布、Interactivity、每卡吞吐、SLO Goodput 前沿、KV 容量墙与抢占率、Host vs GPU 瓶颈归因、L2 逐算子 Roofline 分解、L1 流水线停顿与 Fabric 逐链路拥塞明细，并支持 8-Axis 实测基准自动对齐。'
+      }
+    };
+
+    function selectArchNode(key) {
+      const info = ARCH_NOTES[key];
+      if (!info) return;
+      document.getElementById('insp-title').textContent = info.title;
+      document.getElementById('insp-contract').textContent = info.contract;
+      document.getElementById('insp-body').textContent = info.body;
+    }
+
+    function switchLayerTab(id, btn) {
+      document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach((b) => {
+        b.classList.remove('active');
+        b.setAttribute('aria-selected', 'false');
+      });
+      const pane = document.getElementById('tab-' + id);
+      if (pane) pane.classList.add('active');
+      if (btn) {
+        btn.classList.add('active');
+        btn.setAttribute('aria-selected', 'true');
+      }
+    }
+
+    // Highlight active section in TOC on scroll
+    const tocLinks = Array.from(document.querySelectorAll('.toc a'));
+    const sections = tocLinks
+      .map((a) => document.querySelector(a.getAttribute('href')))
+      .filter(Boolean);
+    const updateActiveToc = () => {
+      let current = sections[0];
+      for (const sec of sections) {
+        if (sec.getBoundingClientRect().top <= 120) current = sec;
+      }
+      tocLinks.forEach((a) => {
+        a.classList.toggle('active', current && a.getAttribute('href') === '#' + current.id);
+      });
+    };
+    window.addEventListener('scroll', updateActiveToc, { passive: true });
+    updateActiveToc();
+  </script>
+</body>
+</html>
