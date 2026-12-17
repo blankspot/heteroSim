@@ -50,7 +50,53 @@ inline void apply_mem_modifier(const std::string& s, uint32_t& stride, uint8_t& 
   else if (s.rfind("stride=", 0) == 0) stride = (uint32_t)parse_i32(s.substr(7));
 }
 
-inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid) {
+// Add `off` to the intra-GPU VA of `a` without carrying into the `gpu << gpu_shift` home-GPU field,
+// so template / loop offsets never corrupt the peer GPU of a remote LD/ST/ATOMIC.
+inline uint64_t fold_remote_addr(uint64_t a, uint64_t off, int gpu_shift) {
+  const uint64_t va_mask = (1ull << gpu_shift) - 1ull;
+  return (a & ~va_mask) | ((a + off) & va_mask);
+}
+
+// Apply an explicit `peer=<gpu>` to a VMEM instruction: the address keeps its local VA and the
+// home-GPU field is set to `peer`, which is what `is_remote()` / `remote` counters key on.
+inline void apply_peer_inst(Inst& ins, int peer, int gpu_shift) {
+  if (peer < 0) return;
+  if (ins.op != OP_LD && ins.op != OP_ST && ins.op != OP_CP_ASYNC && ins.op != OP_ATOMIC && ins.op != OP_SDMA) return;
+  const uint64_t va_mask = (1ull << gpu_shift) - 1ull;
+  if ((ins.addr & ~va_mask) != 0ull) return;  // instruction already targets an explicit peer
+  ins.addr = ((uint64_t)(uint32_t)peer << gpu_shift) | (ins.addr & va_mask);
+}
+
+inline uint8_t parse_wait_op(const std::string& s) {
+  if (s == "eq") return WAIT_EQ;
+  if (s == "le") return WAIT_LE;
+  if (s == "ne") return WAIT_NE;
+  return WAIT_GE;
+}
+
+inline uint8_t parse_atomic_op(const std::string& s) {
+  if (s == "min") return ATOMIC_MIN;
+  if (s == "max") return ATOMIC_MAX;
+  if (s == "cas") return ATOMIC_CAS;
+  if (s == "swap") return ATOMIC_SWAP;
+  if (s == "inc") return ATOMIC_INC;
+  if (s == "dec") return ATOMIC_DEC;
+  if (s == "and") return ATOMIC_AND;
+  if (s == "or") return ATOMIC_OR;
+  if (s == "xor") return ATOMIC_XOR;
+  return ATOMIC_ADD;
+}
+
+inline uint8_t parse_atomic_dtype(const std::string& s) {
+  if (s == "i64") return ADT_I64;
+  if (s == "f32") return ADT_F32;
+  if (s == "f64") return ADT_F64;
+  if (s == "f16x2") return ADT_F16X2;
+  if (s == "bf16x2") return ADT_BF16X2;
+  return ADT_I32;
+}
+
+inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid, int gpu_shift = 40) {
   std::ifstream ifs(path);
   if (!ifs.is_open()) {
     std::fprintf(stderr, "failed to open trace: %s\n", path.c_str());
@@ -134,12 +180,14 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         return false;
       }
       uint64_t offs[4] = {0, 0, 0, 0};
+      int wave_peer = -1;
       std::string kv;
       while (iss >> kv) {
         if (kv.rfind("off0=", 0) == 0) offs[0] = parse_u64(kv.substr(5));
         else if (kv.rfind("off1=", 0) == 0) offs[1] = parse_u64(kv.substr(5));
         else if (kv.rfind("off2=", 0) == 0) offs[2] = parse_u64(kv.substr(5));
         else if (kv.rfind("off3=", 0) == 0) offs[3] = parse_u64(kv.substr(5));
+        else if (kv.rfind("peer=", 0) == 0) wave_peer = parse_i32(kv.substr(5));
       }
       if (in_wg) {
         const WaveTemplate& wt = it->second;
@@ -147,7 +195,8 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         const size_t n = insts.size();
         for (size_t i = 0; i < n; ++i) {
           uint8_t g = wt.addr_grps[i];
-          if (g < 4) insts[i].addr += offs[g];
+          if (g < 4) insts[i].addr = fold_remote_addr(insts[i].addr, offs[g], gpu_shift);
+          if (wave_peer >= 0) apply_peer_inst(insts[i], wave_peer, gpu_shift);
         }
         cur_wg.waves.push_back(std::move(insts));
         cur_wg.wave_addrs.emplace_back();
@@ -165,6 +214,7 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         else if (kv.rfind("vgprs=", 0) == 0) cur_wg.vgprs_per_wave = parse_i32(kv.substr(6));
         else if (kv.rfind("sgprs=", 0) == 0) cur_wg.sgprs_per_wave = parse_i32(kv.substr(6));
         else if (kv.rfind("lds=", 0) == 0) cur_wg.lds_bytes = parse_i32(kv.substr(4));
+        else if (kv.rfind("granularity=", 0) == 0) cur_wg.granularity_coarse = (kv.substr(12) == "coarse") ? 1 : 0;
       }
     } else if (tok == "ENDWG") {
       if (in_wg && !cur_wg.waves.empty()) grid.push_back(std::move(cur_wg));
@@ -244,6 +294,17 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
           } else if (extra.rfind("mask=", 0) == 0) {
             mode = BR_MASK;
             ins.addr = parse_u64(extra.substr(5));
+          } else if (extra.rfind("wait=", 0) == 0) {
+            mode = BR_EVENT;
+            ins.addr = parse_u64(extra.substr(5));
+          } else if (extra.rfind("until=", 0) == 0) {
+            ins.wait_val = parse_u64(extra.substr(6));
+          } else if (extra.rfind("op=", 0) == 0) {
+            ins.wait_op = parse_wait_op(extra.substr(3));
+          } else if (extra.rfind("poll=", 0) == 0) {
+            ins.wait_poll = (uint16_t)std::max(0, parse_i32(extra.substr(5)));
+          } else if (extra.rfind("timeout=", 0) == 0) {
+            ins.wait_timeout = (uint32_t)std::max(0, parse_i32(extra.substr(8)));
           } else if (extra.rfind("src0=", 0) == 0) {
             ins.src0 = (int16_t)parse_i32(extra.substr(5));
           } else {
@@ -255,7 +316,16 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         emit(ins);
       } else if (tok == "ADDRSTREAM") {
         std::string a_tok;
-        while (iss >> a_tok) cur_wave_addrs.push_back(parse_u64(a_tok));
+        int stream_peer = -1;
+        while (iss >> a_tok) {
+          if (a_tok.rfind("peer=", 0) == 0) { stream_peer = parse_i32(a_tok.substr(5)); continue; }
+          uint64_t a = parse_u64(a_tok);
+          if (stream_peer >= 0) {
+            const uint64_t va_mask = (1ull << gpu_shift) - 1ull;
+            a = ((uint64_t)(uint32_t)stream_peer << gpu_shift) | (a & va_mask);
+          }
+          cur_wave_addrs.push_back(a);
+        }
       } else if (tok == "ALU" || tok == "SALU" || tok == "SFU" || tok == "SMEM") {
         ins.op = (tok == "ALU") ? OP_ALU : (tok == "SALU") ? OP_SALU : (tok == "SFU") ? OP_SFU : OP_SMEM;
         int reg_idx = 0;
@@ -294,7 +364,7 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         emit(ins);
       } else if (tok == "LD" || tok == "ATOMIC") {
         ins.op = (tok == "LD") ? OP_LD : OP_ATOMIC;
-        uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0;
+        uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0; int peer = -1;
         if (iss >> a1) ins.addr = parse_u64(a1);
         if (iss >> a2) ins.nlines = (uint16_t)parse_i32(a2);
         int reg_idx = 0;
@@ -302,16 +372,29 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         while (iss >> extra) {
           if (apply_cycle_attr(ins, extra)) continue;
           else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(3, parse_i32(extra.substr(4)))); continue; }
+          else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
+          else if (extra.rfind("op=", 0) == 0) { ins.atomic_op = parse_atomic_op(extra.substr(3)); continue; }
+          else if (extra.rfind("dtype=", 0) == 0) { ins.atomic_dtype = parse_atomic_dtype(extra.substr(6)); continue; }
+          else if (extra.rfind("scope=", 0) == 0) {
+            ins.atomic_scope = (extra.substr(6) == "system") ? ASCOPE_SYSTEM : ASCOPE_DEVICE;
+            continue;
+          }
+          else if (extra.rfind("signal=", 0) == 0) { ins.sdma_signal_val = parse_u64(extra.substr(7)); continue; }
+          else if (extra == "glc") { ins.mem_glc = 1; continue; }
+          else if (extra == "slc") { ins.mem_slc = 1; continue; }
+          else if (extra == "dlc") { ins.mem_dlc = 1; continue; }
           else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
           else if (reg_idx == 0) { ins.dst = (int16_t)parse_i32(extra); ++reg_idx; }
           else if (reg_idx == 1) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
           else if (reg_idx == 2) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
         }
+        if (ins.op == OP_ATOMIC && ins.atomic_scope == ASCOPE_SYSTEM) flags |= MEM_SC1;
         ins.aux = mem_aux(stride, flags);
+        apply_peer_inst(ins, peer, gpu_shift);
         emit(ins, grp);
       } else if (tok == "ST") {
         ins.op = OP_ST;
-        uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0;
+        uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0; int peer = -1;
         if (iss >> a1) ins.addr = parse_u64(a1);
         if (iss >> a2) ins.nlines = (uint16_t)parse_i32(a2);
         int reg_idx = 0;
@@ -319,24 +402,28 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         while (iss >> extra) {
           if (apply_cycle_attr(ins, extra)) continue;
           else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(3, parse_i32(extra.substr(4)))); continue; }
+          else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
           else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
           else if (reg_idx == 0) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
           else if (reg_idx == 1) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
         }
         ins.aux = mem_aux(stride, flags);
+        apply_peer_inst(ins, peer, gpu_shift);
         emit(ins, grp);
       } else if (tok == "ASYNC") {
         ins.op = OP_CP_ASYNC;
-        uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0;
+        uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0; int peer = -1;
         if (iss >> a1) ins.addr = parse_u64(a1);
         if (iss >> a2) ins.nlines = (uint16_t)parse_i32(a2);
         std::string extra;
         while (iss >> extra) {
           if (apply_cycle_attr(ins, extra)) continue;
           else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(3, parse_i32(extra.substr(4)))); continue; }
+          else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
           else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
         }
         ins.aux = mem_aux(stride, flags);
+        apply_peer_inst(ins, peer, gpu_shift);
         emit(ins, grp);
       } else if (tok == "LDS" || tok == "LDS_ATOMIC") {
         ins.op = (tok == "LDS_ATOMIC") ? OP_LDS_ATOMIC : OP_LDS;
@@ -353,6 +440,34 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
           else if (reg_idx == 2) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
         }
         ins.aux = lds_aux(stride, lw);
+        emit(ins);
+      } else if (tok == "SDMA") {
+        // SDMA <src_addr> <dst_addr> <nbytes> [peer=<gpu>] [signal=<addr>[:<value>]]
+        // Offload copy engine put: does not occupy CU issue slots; completes at engine + fabric time.
+        ins.op = OP_SDMA;
+        if (iss >> a1) ins.sdma_src = parse_u64(a1);
+        if (iss >> a2) ins.addr = parse_u64(a2);
+        if (iss >> a3) ins.aux = (uint32_t)parse_u64(a3);
+        int peer = -1;
+        std::string extra;
+        while (iss >> extra) {
+          if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
+          else if (extra.rfind("signal=", 0) == 0) {
+            const std::string v = extra.substr(7);
+            const size_t colon = v.find(':');
+            if (colon == std::string::npos) {
+              ins.sdma_signal_addr = parse_u64(v);
+              ins.sdma_signal_val = 1;
+            } else {
+              ins.sdma_signal_addr = parse_u64(v.substr(0, colon));
+              ins.sdma_signal_val = parse_u64(v.substr(colon + 1));
+            }
+          }
+        }
+        apply_peer_inst(ins, peer, gpu_shift);
+        emit(ins);
+      } else if (tok == "SDMA_QUIET") {
+        ins.op = OP_SDMA_QUIET;
         emit(ins);
       } else if (tok == "WAITCNT") {
         ins.op = OP_WAITCNT;

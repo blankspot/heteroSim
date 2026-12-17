@@ -6,9 +6,11 @@
 #include <cstdlib>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "hsim_fabric.h"
 #include "hsim_model.h"
 
 namespace hsim {
@@ -20,6 +22,17 @@ struct IMemBackend {
                        std::vector<Done>& done) = 0;
   virtual size_t pending() const = 0;
   virtual void reset_clocks_preserve_tags() = 0;
+  // P2: attach atomic metadata (op / dtype / scope / Infinity-Fabric atomic-unit eligibility) to a
+  // remote atomic request so the fabric can model IF atomic RMW serialization.
+  virtual void annotate_atomic(uint64_t gseq, uint8_t op, uint8_t dtype, uint8_t scope, bool if_unit) {
+    (void)gseq; (void)op; (void)dtype; (void)scope; (void)if_unit;
+  }
+  // P3-A: submit an offload-engine (SDMA) transfer to the fabric; returns the completion cycle
+  // (0 = no fabric attached).
+  virtual uint64_t fabric_submit(uint64_t now, int src, int dst, uint64_t bytes) {
+    (void)now; (void)src; (void)dst; (void)bytes;
+    return 0;
+  }
 };
 
 struct StateSizes {
@@ -357,35 +370,77 @@ class FabricFeedbackBackend : public IMemBackend {
   FabricFeedbackBackend(const Config& c, std::unique_ptr<IMemBackend> inner, SharedCycleClock* clock,
                         const CycleFabricConfig& fcfg)
       : c_(c), inner_(std::move(inner)), clock_(clock), fabric_(fcfg, c.freq_ghz) {}
-  const char* name() const override { return "cpu-reference+fabric-feedback"; }
+  // Route remote requests through a SystemTopology-derived route table instead of the scalar
+  // `CycleFabric` approximation (per (src_gpu, dst_gpu) xGMI / PCIe-NIC-Leaf-Spine path).
+  void set_topology_fabric(TopologyFabric* topo) { topo_ = topo; }
+  TopologyFabric* topology_fabric() const { return topo_; }
+  const char* name() const override { return topo_ ? "cpu-reference+fabric-topology" : "cpu-reference+fabric-feedback"; }
   size_t pending() const override { return inner_ ? inner_->pending() : 0; }
   void reset_clocks_preserve_tags() override {
+    std::lock_guard<std::mutex> lk(mu_);
     if (inner_) inner_->reset_clocks_preserve_tags();
     fabric_.reset();
-    req_bytes_.clear();
+    if (topo_) topo_->reset();
+    req_info_.clear();
+    atomic_meta_.clear();
     fabric_requests_ = fabric_stalled_ = scoreboard_stall_cycles_ = 0;
   }
+  void annotate_atomic(uint64_t gseq, uint8_t op, uint8_t dtype, uint8_t scope, bool if_unit) override {
+    // Called from parallel per-XCD windows: the metadata map and the fabric are shared state.
+    std::lock_guard<std::mutex> lk(mu_);
+    if (atomic_meta_.size() > kPruneThreshold) atomic_meta_.clear();
+    atomic_meta_[gseq] = AtomicMeta{op, dtype, scope, if_unit};
+  }
+  uint64_t fabric_submit(uint64_t now, int src, int dst, uint64_t bytes) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (topo_) return topo_->submit(now, src, dst, bytes);
+    return fabric_.submit(now, bytes);
+  }
   void advance(const std::vector<MemReq>& nr, uint32_t B, std::vector<Done>& done) override {
+    std::lock_guard<std::mutex> lk(mu_);
     ++advance_stamp_;
     // Drop stale entries (requests that never produced a Done) so the map stays bounded (review M-8).
-    if (req_bytes_.size() > kPruneThreshold) {
-      for (auto it = req_bytes_.begin(); it != req_bytes_.end();) {
-        if (advance_stamp_ - it->second.second > kPruneWindow) it = req_bytes_.erase(it);
+    if (req_info_.size() > kPruneThreshold) {
+      for (auto it = req_info_.begin(); it != req_info_.end();) {
+        if (advance_stamp_ - it->second.stamp > kPruneWindow) it = req_info_.erase(it);
         else ++it;
       }
     }
     for (const MemReq& r : nr) {
-      if (is_remote(c_, r)) req_bytes_[r.gseq] = {(uint64_t)c_.line_bytes, advance_stamp_};
+      if (!is_remote(c_, r)) continue;
+      ReqInfo info;
+      info.bytes = (uint64_t)c_.line_bytes;
+      info.stamp = advance_stamp_;
+      info.src = (int)gpu_of_cu(c_, r.cu);
+      info.dst = (int)home_gpu(c_, r.addr);
+      info.addr = r.addr;
+      info.is_atomic = (r.kind == REQ_ATOMIC);
+      auto am = atomic_meta_.find(r.gseq);
+      if (am != atomic_meta_.end()) {
+        info.if_unit = am->second.if_unit;
+        atomic_meta_.erase(am);
+      }
+      req_info_[r.gseq] = info;
     }
     inner_->advance(nr, B, done);
     const uint64_t now = clock_ ? clock_->now() : (uint64_t)B;
     for (Done& d : done) {
       if (!d.remote) continue;
-      auto it = req_bytes_.find(d.gseq);
-      if (it == req_bytes_.end()) continue;
-      const uint64_t bytes = it->second.first;
-      req_bytes_.erase(it);
-      const uint64_t fd = fabric_.submit(now, bytes);
+      auto it = req_info_.find(d.gseq);
+      if (it == req_info_.end()) continue;
+      const ReqInfo info = it->second;
+      req_info_.erase(it);
+      uint64_t fd;
+      if (topo_ && info.is_atomic && info.if_unit) {
+        // MI300/MI350: remote atomicRMW executes in Infinity Fabric, serialized per (dst, line).
+        fd = topo_->submit_atomic(now, info.src, info.dst,
+                                  (uint64_t)(info.addr / (uint64_t)c_.line_bytes), info.bytes,
+                                  (uint64_t)std::max(0, c_.atomic_if_exec_cyc));
+      } else if (topo_) {
+        fd = topo_->submit(now, info.src, info.dst, info.bytes);
+      } else {
+        fd = fabric_.submit(now, info.bytes);
+      }
       fabric_requests_++;
       if (fd > d.t) {
         scoreboard_stall_cycles_ += (fd - (uint64_t)d.t);
@@ -400,11 +455,27 @@ class FabricFeedbackBackend : public IMemBackend {
   const CycleFabric& fabric() const { return fabric_; }
 
  private:
+  struct AtomicMeta {
+    uint8_t op = 0, dtype = 0, scope = 0;
+    bool if_unit = false;
+  };
+  struct ReqInfo {
+    uint64_t bytes = 0;
+    uint64_t stamp = 0;
+    int src = 0;
+    int dst = 0;
+    uint64_t addr = 0;
+    bool is_atomic = false;
+    bool if_unit = false;
+  };
   Config c_;
   std::unique_ptr<IMemBackend> inner_;
   SharedCycleClock* clock_;
   CycleFabric fabric_;
-  std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> req_bytes_;  // gseq -> (bytes, stamp)
+  TopologyFabric* topo_ = nullptr;
+  mutable std::mutex mu_;  // guards req_info_ / atomic_meta_ / fabric state across parallel windows
+  std::unordered_map<uint64_t, ReqInfo> req_info_;       // gseq -> remote request info
+  std::unordered_map<uint64_t, AtomicMeta> atomic_meta_;  // gseq -> atomic metadata (P2)
   uint64_t advance_stamp_ = 0;
   static constexpr size_t kPruneThreshold = 8192;
   static constexpr uint64_t kPruneWindow = 4096;

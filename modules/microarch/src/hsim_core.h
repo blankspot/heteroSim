@@ -1,10 +1,12 @@
 // hsim_core.h — Host CPU control plane: SPI dispatcher, wave scheduler, L1/LDS/SQC/sL1/OC pipelines, and lookahead driver.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <vector>
 #include "hsim_backend.h"
@@ -22,6 +24,7 @@ struct Workgroup {
   int vgprs_per_wave = 0;
   int sgprs_per_wave = 0;
   int lds_bytes = 0;
+  int granularity_coarse = 0;  // 1 = coarse-grained memory (system-scope atomics downgrade to device scope)
 };
 
 struct Stats {
@@ -41,6 +44,10 @@ struct Stats {
   uint64_t stall_vmcnt = 0, stall_vscnt = 0, stall_lgkm = 0, stall_barrier = 0;
   uint64_t stall_dep = 0, stall_waw = 0, stall_pipe = 0, stall_mshr = 0, stall_vmemq = 0;
   uint64_t stall_rf_bank = 0, stall_oc_full = 0, stall_ifetch = 0;
+  uint64_t stall_event = 0;      // waves blocked on an event-driven spin wait (signal / flag)
+  uint64_t ev_waits = 0, ev_wakes = 0, ev_timeouts = 0, ev_polls = 0, signal_writes = 0;
+  uint64_t sdma_ops = 0, sdma_bytes = 0, sdma_stall_cycles = 0;
+  uint64_t atomic_if_reqs = 0, atomic_downgraded = 0, atomic_unsupported = 0;
   uint64_t rf_bank_conflicts = 0, wb_bank_conflicts = 0, oc_dispatched = 0;
   uint64_t sqc_hit = 0, sqc_miss = 0, sqc_pf = 0, sl1_hit = 0, sl1_miss = 0, simt_div_branches = 0;
   uint64_t branches_taken = 0, branches_not_taken = 0, dyn_addr_replayed = 0;
@@ -214,6 +221,10 @@ class Sim {
       : c_(c), mem_(mem), pol_(pol) {}
   // Share the kernel cycle clock with the memory/fabric data-plane backend.
   void set_shared_clock(SharedCycleClock* clk) { clock_ = clk; }
+  // P3-A: external (cross-GPU / cross-kernel) signal injection (`--signal-events <json>`).
+  void add_external_signal(uint32_t t, uint64_t addr, uint8_t mode, uint64_t val) {
+    schedule_signal(t, addr, mode, val);
+  }
 
   void load(const std::vector<std::vector<Inst>>& traces, int wg_size = 0) {
     grid_mode_ = false;
@@ -259,6 +270,9 @@ class Sim {
       }
     }
     init_hw_state();
+    for (const auto& wg : grid) {
+      if (wg.granularity_coarse) { coarse_granularity_ = true; break; }
+    }
     int max_wg_waves = 0;
     for (size_t gi = 0; gi < grid.size(); ++gi) {
       if (grid[gi].waves.empty()) {
@@ -404,7 +418,20 @@ class Sim {
       return std::chrono::duration<double, std::milli>(ProfClk::now() - a).count();
     };
     while (alive > 0) {
-      const uint32_t end = cycle + W;
+      // P2/P3-A: apply signal writes deferred from the previous parallel window, then fire due
+      // signal events and resume event-blocked waves before dispatching the next window.
+      drain_sig_writes();
+      process_events(cycle);
+      if (force_wake_deadlock(cycle)) {
+        std::fprintf(stderr, "WARN: all alive waves blocked on event waits with no pending signal; forced wake\n");
+      }
+      uint32_t step = W;
+      if (has_pending_events()) {
+        const uint32_t nh = next_event_horizon(cycle);
+        step = (nh != INF32 && nh > cycle && (nh - cycle) < step) ? std::max<uint32_t>(1u, nh - cycle)
+                                                                   : std::min<uint32_t>(step, 64u);
+      }
+      const uint32_t end = cycle + step;
       ProfClk::time_point tp0;
       if (prof_en) tp0 = ProfClk::now();
 
@@ -520,6 +547,21 @@ class Sim {
       int g = (i / c_.waves_per_cu) / c_.cus_per_gpu();
       if (g < (int)tot.gpu_finish.size() && f > tot.gpu_finish[g]) tot.gpu_finish[g] = f;
     }
+    for (const auto& x : ctx_) {
+      tot.stall_event += x.S.stall_event;
+      tot.ev_waits += x.S.ev_waits;
+      tot.sdma_ops += x.S.sdma_ops;
+      tot.sdma_bytes += x.S.sdma_bytes;
+      tot.sdma_stall_cycles += x.S.sdma_stall_cycles;
+      tot.signal_writes += x.S.signal_writes;
+      tot.atomic_if_reqs += x.S.atomic_if_reqs;
+      tot.atomic_downgraded += x.S.atomic_downgraded;
+      tot.atomic_unsupported += x.S.atomic_unsupported;
+    }
+    tot.ev_wakes += ev_stats_.ev_wakes;
+    tot.ev_timeouts += ev_stats_.ev_timeouts;
+    tot.ev_polls += ev_stats_.ev_polls;
+    tot.signal_writes += ev_stats_.signal_writes;
     const uint64_t launch_add = (c_.launch_cyc > 0 && tot.ctas_completed > 0) ? (uint64_t)c_.launch_cyc : 0ull;
     tot.cycles = (uint64_t)mx + launch_add;
     if (c_.cal.pwr.enabled && c_.tdp_watts > 0.0 && tot.cycles > 0) {
@@ -561,6 +603,16 @@ class Sim {
     uint8_t prio = 0;
     uint32_t barrier_ready = 0;
     uint32_t nop_until = 0;
+    // Event-driven spin wait (BR_EVENT): wave blocks until the watched signal satisfies the condition
+    bool ev_wait = false;
+    uint32_t ev_wake_t = 0;    // earliest re-check cycle (poll interval; INF32 = pure block)
+    uint32_t ev_deadline = 0;  // timeout cycle (INF32 = none)
+    uint32_t ev_pc = 0;        // pc of the blocking CBR
+    uint32_t ev_tgt = 0;       // branch target (loop back-edge while unsatisfied)
+    uint64_t ev_addr = 0;      // watched signal address
+    uint64_t ev_val = 0;
+    uint8_t ev_op = WAIT_GE;
+    uint16_t ev_poll = 0;
     uint32_t finish = 0;
     int wg_idx = 0;
     static constexpr int kMaxIBuf = 16;
@@ -623,6 +675,8 @@ class Sim {
                const std::vector<uint64_t>* addrs = nullptr) {
       tr = trace; dyn_addrs = addrs; dyn_addr_idx = 0; wave_seed = seed;
       pc = 0; done = false; at_barrier = false; prio = 0; barrier_ready = 0; nop_until = 0;
+      ev_wait = false; ev_wake_t = 0; ev_deadline = 0; ev_pc = 0; ev_tgt = 0;
+      ev_addr = 0; ev_val = 0; ev_op = WAIT_GE; ev_poll = 0;
       finish = 0; wg_idx = wg; loop_depth = 0; loop_addr_off = 0;
       br_state_cnt = 0; total_branches = 0;
       ibuf_head = 0; ibuf_cnt = 0;
@@ -677,12 +731,22 @@ class Sim {
     int fetch_rr = 0;
   };
   struct Pend { std::vector<Waiter> w; int l1_idx = -1; uint64_t tag = 0; int mshr_cu = -1; uint8_t cache_kind = 0; };
+  // Deferred signal write (P2/P3-A): collected inside parallel per-XCD windows and applied
+  // single-threaded in `run()` so the shared signal table / event queue stay race-free.
+  struct SigWrite {
+    uint64_t addr = 0;
+    uint64_t val = 0;
+    uint32_t t = 0;
+    uint8_t mode = 0;  // 0 = SET (store / completion flag), 1 = ADD (atomic counter delta)
+    uint8_t unknown = 0;  // 1 = store payload unknown in a trace-driven model
+  };
   struct XCtx {
     std::vector<Pend> pends;
     std::vector<int> freelist;
     std::vector<MemReq> out;
     std::vector<CacheLine> tlb;
     std::vector<int> cta_queue;
+    std::vector<SigWrite> sig;
     size_t cta_next = 0;
     Stats S;
     int alive = 0;
@@ -732,6 +796,7 @@ class Sim {
         cu_pipe_[cu].wb_q.reserve(64);
       }
     }
+    reset_event_state();
   }
 
   void dispatch_xcd_ctas(int x, uint32_t t) {
@@ -822,7 +887,7 @@ class Sim {
   enum StallReason : uint8_t {
     STALL_NONE = 0, STALL_DONE, STALL_BARRIER, STALL_DEP, STALL_WAW,
     STALL_PIPE, STALL_MSHR, STALL_VMEMQ, STALL_VMCNT, STALL_VSCNT, STALL_LGKM,
-    STALL_RF_BANK, STALL_OC_FULL, STALL_IFETCH
+    STALL_RF_BANK, STALL_OC_FULL, STALL_IFETCH, STALL_EVENT
   };
 
   static void advance_loop_ctrl(Wave& W) {
@@ -880,6 +945,7 @@ class Sim {
     if (W.done || W.pc >= W.tr->size()) return STALL_DONE;
     if (W.at_barrier || t < W.barrier_ready) return STALL_BARRIER;
     if (t < W.nop_until) return STALL_PIPE;
+    if (W.ev_wait && t < W.ev_wake_t) return STALL_EVENT;
     const Inst& in = (*W.tr)[W.pc];
     if (reg_blocked(W, in.src0, in.op, t) || reg_blocked(W, in.src1, in.op, t) ||
         reg_blocked(W, in.src2, in.op, t) || reg_blocked(W, in.src3, in.op, t)) return STALL_DEP;
@@ -1020,6 +1086,7 @@ default: return STALL_NONE;
       case STALL_RF_BANK: ++X.S.stall_rf_bank; break;
       case STALL_OC_FULL: ++X.S.stall_oc_full; break;
       case STALL_IFETCH:  ++X.S.stall_ifetch; break;
+      case STALL_EVENT:   ++X.S.stall_event; break;
       default: break;
     }
   }
@@ -1232,7 +1299,8 @@ default: return STALL_NONE;
 
   static bool is_ctrl_or_sync_op(uint8_t op) {
     return op == OP_WAITCNT || op == OP_CP_WAIT || op == OP_BARRIER ||
-           op == OP_SETPRIO || op == OP_NOP || op == OP_BRANCH || op == OP_CBRANCH || op == OP_EXIT;
+           op == OP_SETPRIO || op == OP_NOP || op == OP_BRANCH || op == OP_CBRANCH || op == OP_EXIT ||
+           op == OP_SDMA || op == OP_SDMA_QUIET;
   }
 
   static bool is_vector_issue_op(uint8_t op) {
@@ -1244,6 +1312,7 @@ default: return STALL_NONE;
     if (W.done) return STALL_DONE;
     if (W.at_barrier || t < W.barrier_ready) return STALL_BARRIER;
     if (t < W.nop_until) return STALL_PIPE;
+    if (W.ev_wait && t < W.ev_wake_t) return STALL_EVENT;
     if (is_ctrl_or_sync_op(in.op)) {
       if (W.oc_inflight > 0) return STALL_PIPE;
       if (in.op == OP_EXIT) {
@@ -1404,7 +1473,7 @@ default: return STALL_NONE;
       return std::max(1, uniq);
     }
     for (int i = 0; i < req_n; ++i) {
-      out_addrs[i] = static_eff_addr + (uint64_t)i * lstep * c_.line_bytes;
+      out_addrs[i] = va_fold_off(c_, static_eff_addr, (uint64_t)i * lstep * c_.line_bytes);
     }
     return req_n;
   }
@@ -1418,7 +1487,7 @@ default: return STALL_NONE;
     ++X.S.insts;
     ++X.S.oc_dispatched;
 
-    uint64_t eff_addr = in.addr + u.loop_addr_off;
+    uint64_t eff_addr = va_fold_off(c_, in.addr, u.loop_addr_off);
 
     switch (in.op) {
       case OP_ALU: {
@@ -1637,7 +1706,7 @@ default: return STALL_NONE;
           int pid = new_pend(X, -1, 0);
           X.pends[pid].w.push_back(Waiter{u.wave, in.dst, g, dw, false});
           mshr_alloc(X, cu, pid, t);
-          push(X, x, cu, a_i, t, REQ_ATOMIC, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags);
+          push_atomic(X, x, cu, a_i, t, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags, in);
         }
         vmem_q_attach(cu, W.groups[g], t);
         break;
@@ -1793,6 +1862,30 @@ default: return STALL_NONE;
         ++X.S.salu_insts;
         const uint32_t tgt = branch_target(in.aux);
         const BranchMode mode = branch_mode(in.aux);
+        if (mode == BR_EVENT) {
+          // Event-driven spin wait: block until the watched signal satisfies the condition.
+          const bool unknown = signal_unknown_.count(in.addr) > 0;
+          const bool sat = unknown || signal_cond(signal_peek(in.addr), in.wait_val, in.wait_op);
+          if (sat) {
+            ++X.S.branches_not_taken;
+            break;
+          }
+          W.ev_wait = true;
+          W.ev_pc = cur_pc;
+          W.ev_tgt = tgt;
+          W.ev_addr = in.addr;
+          W.ev_val = in.wait_val;
+          W.ev_op = in.wait_op;
+          W.ev_poll = in.wait_poll;
+          W.ev_wake_t = (in.wait_poll > 0) ? (t + (uint32_t)in.wait_poll) : INF32;
+          W.ev_deadline = (in.wait_timeout > 0) ? (t + in.wait_timeout) : INF32;
+          ++X.S.ev_waits;  // per-XCD counter: aggregated single-threaded in run()
+          ++X.S.stall_event;
+          W.ibuf_cnt = 0;
+          W.ibuf_head = 0;
+          W.fetch_done = true;  // no speculative fetch past a blocking branch
+          break;
+        }
         // Check SIMT divergent forward branch BEFORE mutating loop/branch predictor state
         if ((in.exec_flags & 1u) && popcnt64(W.exec_mask) > 1 && W.simt_sp < 8 &&
             tgt > cur_pc && tgt < W.tr->size()) {
@@ -1851,6 +1944,27 @@ default: return STALL_NONE;
           ++X.S.branches_taken;
         } else {
           ++X.S.branches_not_taken;
+        }
+        break;
+      }
+      case OP_SDMA: {
+        // Offload copy engine put: no CU issue slots; completion fires the signal / destination write.
+        const uint64_t nbytes = (uint64_t)in.aux;
+        const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
+        const int dst_gpu = (int)home_gpu(c_, in.addr);
+        const uint32_t end = sdma_submit(gpu, t, nbytes, dst_gpu != gpu, dst_gpu);
+        ++X.S.sdma_ops;
+        X.S.sdma_bytes += nbytes;
+        // Completion signals are deferred to the single-threaded drain (events_ is shared state).
+        if (in.sdma_signal_addr) X.sig.push_back(SigWrite{in.sdma_signal_addr, in.sdma_signal_val, end, 0, 0});
+        X.sig.push_back(SigWrite{in.addr, in.sdma_signal_val ? in.sdma_signal_val : 1ull, end, 0, 0});
+        break;
+      }
+      case OP_SDMA_QUIET: {
+        const uint32_t free_at = sdma_free_at((int)gpu_of_cu(c_, (uint32_t)cu));
+        if (t < free_at) {
+          W.nop_until = umax(W.nop_until, free_at);
+          X.S.sdma_stall_cycles += (uint64_t)(free_at - t);
         }
         break;
       }
@@ -2331,7 +2445,7 @@ default: return STALL_NONE;
     const Inst& in = (*W.tr)[W.pc++];
     ++X.S.insts;
     auto clear_mfma_reg = [&](int16_t d) { W.clear_mfma_reg(d); };
-    uint64_t eff_addr = in.addr + W.loop_addr_off;
+    uint64_t eff_addr = va_fold_off(c_, in.addr, W.loop_addr_off);
     switch (in.op) {
       case OP_ALU: {
         ++X.S.valu_insts;
@@ -2519,7 +2633,7 @@ default: return STALL_NONE;
           X.pends[pid].w.push_back(Waiter{w, in.dst, g});
           mshr_alloc(X, cu, pid, t);
           if (in.dst >= 0) W.reg_ready[in.dst] = INF32;
-          push(X, x, cu, a_i, t, REQ_ATOMIC, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags);
+          push_atomic(X, x, cu, a_i, t, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags, in);
         }
         if (g >= 0) vmem_q_attach(cu, W.groups[g], t);
         break;
@@ -2607,6 +2721,26 @@ default: return STALL_NONE;
         ++X.S.salu_insts;
         const uint32_t tgt = branch_target(in.aux);
         const BranchMode mode = branch_mode(in.aux);
+        if (mode == BR_EVENT) {
+          const bool unknown = signal_unknown_.count(in.addr) > 0;
+          const bool sat = unknown || signal_cond(signal_peek(in.addr), in.wait_val, in.wait_op);
+          if (sat) {
+            ++X.S.branches_not_taken;
+            break;
+          }
+          W.ev_wait = true;
+          W.ev_pc = cur_pc;
+          W.ev_tgt = tgt;
+          W.ev_addr = in.addr;
+          W.ev_val = in.wait_val;
+          W.ev_op = in.wait_op;
+          W.ev_poll = in.wait_poll;
+          W.ev_wake_t = (in.wait_poll > 0) ? (t + (uint32_t)in.wait_poll) : INF32;
+          W.ev_deadline = (in.wait_timeout > 0) ? (t + in.wait_timeout) : INF32;
+          ++X.S.ev_waits;  // per-XCD counter: aggregated single-threaded in run()
+          ++X.S.stall_event;
+          break;
+        }
         CfgBranchState* st = W.get_br_state(cur_pc);
         bool taken = false;
         if (W.total_branches < kMaxDynBranches && tgt < W.tr->size()) {
@@ -2635,6 +2769,26 @@ default: return STALL_NONE;
           ++X.S.branches_taken;
         } else {
           ++X.S.branches_not_taken;
+        }
+        break;
+      }
+      case OP_SDMA: {
+        const uint64_t nbytes = (uint64_t)in.aux;
+        const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
+        const int dst_gpu = (int)home_gpu(c_, in.addr);
+        const uint32_t end = sdma_submit(gpu, t, nbytes, dst_gpu != gpu, dst_gpu);
+        ++X.S.sdma_ops;
+        X.S.sdma_bytes += nbytes;
+        // Completion signals are deferred to the single-threaded drain (events_ is shared state).
+        if (in.sdma_signal_addr) X.sig.push_back(SigWrite{in.sdma_signal_addr, in.sdma_signal_val, end, 0, 0});
+        X.sig.push_back(SigWrite{in.addr, in.sdma_signal_val ? in.sdma_signal_val : 1ull, end, 0, 0});
+        break;
+      }
+      case OP_SDMA_QUIET: {
+        const uint32_t free_at = sdma_free_at((int)gpu_of_cu(c_, (uint32_t)cu));
+        if (t < free_at) {
+          W.nop_until = umax(W.nop_until, free_at);
+          X.S.sdma_stall_cycles += (uint64_t)(free_at - t);
         }
         break;
       }
@@ -2713,7 +2867,8 @@ default: return STALL_NONE;
 
   void push(XCtx& X, int x, int cu, uint64_t addr, uint32_t t, ReqKind k, int pid, uint32_t sub,
             uint32_t tl1 = 0, uint8_t flags = MEM_NONE, uint32_t pre_tlb_pen = 0, bool tlb_done = false,
-            bool bypass_utcl1 = false, uint32_t src_tag = 0) {
+            bool bypass_utcl1 = false, uint32_t src_tag = 0,
+            uint8_t aop = 0xFF, uint8_t adtype = 0, uint8_t ascope = 0, bool aif = false) {
     const uint32_t t_eff = tl1 > t ? tl1 : t;
     const uint32_t tlb_pen = tlb_done ? pre_tlb_pen
         : ((!bypass_utcl1 && c_.utcl1_entries > 0) ? utcl1_lookup(X, cu, addr, t_eff) : tlb_lookup(X, addr, t_eff));
@@ -2730,6 +2885,24 @@ default: return STALL_NONE;
     r.cu = (uint16_t)cu; r.kind = (uint8_t)k; r.stage = ST_L2; r.level = 0;
     r.wb = 0; r.flags = flags; r.iod_rem = 0;
     X.out.push_back(r);
+    if (k == REQ_ST) {
+      SigWrite s;
+      s.addr = addr;
+      s.unknown = 1;  // store payload unknown: any waiter on this address is satisfied
+      X.sig.push_back(s);
+      ++X.S.signal_writes;
+    }
+    if (k == REQ_ATOMIC && aop != 0xFF && mem_) mem_->annotate_atomic(r.gseq, aop, adtype, ascope, aif);
+  }
+
+  // Atomic push with P2 metadata (scope downgrade on coarse-grained memory + IF atomic-unit flag).
+  void push_atomic(XCtx& X, int x, int cu, uint64_t addr, uint32_t t, int pid, uint32_t sub,
+                   uint32_t tl1, uint8_t flags, const Inst& in) {
+    note_mem_write(X, addr, in);
+    const uint8_t scope = effective_atomic_scope(in, X);
+    const bool if_unit = atomic_if_unit(in, scope, X);
+    push(X, x, cu, addr, t, REQ_ATOMIC, pid, sub, tl1, flags, 0u, false, false, 0u,
+         in.atomic_op, in.atomic_dtype, scope, if_unit);
   }
 
   void count_done(const Done& d, Stats& S) {
@@ -2801,6 +2974,231 @@ default: return STALL_NONE;
     X.freelist.push_back(pid);
   }
 
+  // ------------------------------------------------------------ P2 / P3-A: signals, events, SDMA
+  struct SimEvent {
+    uint32_t t = 0;
+    uint64_t addr = 0;
+    uint64_t val = 0;
+    uint8_t mode = 0;  // 0 = SET (completion flag / store), 1 = ADD (atomic counter delta)
+  };
+  struct SdmaEngine {
+    uint32_t free_at = 0;
+    uint64_t ops = 0, bytes = 0;
+  };
+
+  static bool signal_cond(uint64_t cur, uint64_t val, uint8_t op) {
+    switch (op) {
+      case WAIT_EQ: return cur == val;
+      case WAIT_LE: return cur <= val;
+      case WAIT_NE: return cur != val;
+      default: return cur >= val;
+    }
+  }
+  uint64_t signal_peek(uint64_t addr) const {
+    auto it = signal_val_.find(addr);
+    return it == signal_val_.end() ? 0ull : it->second;
+  }
+  // Store payload is unknown in a trace-driven model: waiters on `addr` are treated as satisfied.
+  // Applied only from the single-threaded sections of `run()` (drain_sig_writes / process_events).
+  void signal_write(uint64_t addr, uint8_t mode, uint64_t val) {
+    if (mode == 1) signal_val_[addr] += val;
+    else signal_val_[addr] = val;
+    signal_unknown_[addr] = 0;
+  }
+  void schedule_signal(uint32_t t, uint64_t addr, uint8_t mode, uint64_t val) {
+    events_.push_back(SimEvent{t, addr, val, mode});
+  }
+  // Waves blocked on an event-driven wait; recomputed on demand so parallel windows never write it.
+  int count_event_waiters() const {
+    int n = 0;
+    for (int w = 0; w < nw_; ++w)
+      if (waves_[w].ev_wait && !waves_[w].done) ++n;
+    return n;
+  }
+  bool has_pending_events() const { return !events_.empty() || count_event_waiters() > 0; }
+  uint32_t next_event_horizon(uint32_t now) const {
+    uint32_t h = INF32;
+    for (const auto& e : events_) if (e.t > now && e.t < h) h = e.t;
+    for (int w = 0; w < nw_; ++w) {
+      const Wave& W = waves_[w];
+      if (!W.ev_wait || W.done) continue;
+      if (W.ev_wake_t > now && W.ev_wake_t < h) h = W.ev_wake_t;
+      if (W.ev_deadline > now && W.ev_deadline < h) h = W.ev_deadline;
+    }
+    return h;
+  }
+  // Fire due events and resume blocked waves whose watched signal now satisfies the condition.
+  void process_events(uint32_t now) {
+    if (!events_.empty()) {
+      std::sort(events_.begin(), events_.end(), [](const SimEvent& a, const SimEvent& b) {
+        return a.t != b.t ? a.t < b.t : a.addr < b.addr;
+      });
+      size_t i = 0;
+      for (; i < events_.size() && events_[i].t <= now; ++i) {
+        signal_write(events_[i].addr, events_[i].mode, events_[i].val);
+        ++ev_stats_.signal_writes;
+      }
+      events_.erase(events_.begin(), events_.begin() + (long)i);
+    }
+    if (count_event_waiters() == 0) return;
+    for (int w = 0; w < nw_; ++w) {
+      Wave& W = waves_[w];
+      if (!W.ev_wait || W.done) continue;
+      const bool unknown = signal_unknown_.count(W.ev_addr) > 0;
+      const bool sat = unknown || signal_cond(signal_peek(W.ev_addr), W.ev_val, W.ev_op);
+      const bool timeout = !sat && W.ev_deadline != INF32 && now >= W.ev_deadline;
+      const bool poll_due = !sat && W.ev_poll > 0 && now >= W.ev_wake_t;
+      if (!sat && !timeout && !poll_due) continue;  // keep waiting for a write / poll / timeout
+      const uint32_t next = (sat || timeout) ? (W.ev_pc + 1u) : W.ev_tgt;
+      W.ev_wait = false;
+      W.ev_wake_t = 0;
+      W.ev_deadline = 0;
+      if (sat) ++ev_stats_.ev_wakes;
+      else if (timeout) ++ev_stats_.ev_timeouts;
+      else ++ev_stats_.ev_polls;
+      if (c_.cycle_mode) {
+        W.ibuf_cnt = 0;
+        W.ibuf_head = 0;
+        W.fetch_pc = next;
+        W.fetch_done = (next >= W.tr->size());
+        W.fetch_ready_t = now + (uint32_t)std::max(1, c_.branch_flush_lat);
+      } else {
+        W.pc = next;
+      }
+    }
+  }
+  // Deadlock guard: all alive waves blocked on events with nothing scheduled to fire.
+  bool force_wake_deadlock(uint32_t now) {
+    if (count_event_waiters() == 0 || !events_.empty()) return false;
+    int blocked = 0, alive = 0;
+    for (int w = 0; w < nw_; ++w) {
+      const Wave& W = waves_[w];
+      if (W.done) continue;
+      ++alive;
+      if (W.ev_wait) {
+        ++blocked;
+        if (W.ev_deadline != INF32) return false;  // timeout armed: not a deadlock
+      }
+    }
+    if (alive == 0 || blocked != alive) return false;
+    for (int w = 0; w < nw_; ++w) {
+      Wave& W = waves_[w];
+      if (!W.ev_wait || W.done) continue;
+      const uint32_t next = W.ev_pc + 1u;
+      W.ev_wait = false;
+      W.ev_wake_t = 0;
+      W.ev_deadline = 0;
+      ++ev_stats_.ev_timeouts;
+      if (c_.cycle_mode) {
+        W.ibuf_cnt = 0;
+        W.ibuf_head = 0;
+        W.fetch_pc = next;
+        W.fetch_done = (next >= W.tr->size());
+        W.fetch_ready_t = now + (uint32_t)std::max(1, c_.branch_flush_lat);
+      } else {
+        W.pc = next;
+      }
+    }
+    return true;
+  }
+
+  double sdma_bw_gbs(bool remote) const {
+    if (c_.sdma_bw_gbs > 0.0) return c_.sdma_bw_gbs;
+    if (remote) return c_.xgmi_raw_gbs > 0.0 ? c_.xgmi_raw_gbs * 0.7529 : 57.8;  // xGMI3 payload rate
+    const double hbm = ((double)c_.hbm_channels * (double)c_.line_bytes * c_.freq_ghz) / (double)std::max(1, c_.hbm_burst);
+    return 0.25 * hbm;  // SDMA share of local HBM bandwidth (calibrate via --sdma-bw)
+  }
+  uint32_t sdma_submit(int gpu, uint32_t t, uint64_t nbytes, bool remote, int dst_gpu) {
+    // SDMA engines are per-GPU shared state: serialise submissions from parallel per-XCD windows.
+    std::lock_guard<std::mutex> lk(sdma_mu_);
+    if (sdma_.empty()) sdma_.assign((size_t)std::max(1, c_.sim_gpus()), SdmaEngine{});
+    const size_t gi = (size_t)std::min(std::max(0, gpu), (int)sdma_.size() - 1);
+    SdmaEngine& E = sdma_[gi];
+    const double bpc = std::max(1e-9, sdma_bw_gbs(remote) / c_.freq_ghz);
+    const uint32_t start = std::max(E.free_at, t + (uint32_t)std::max(0, c_.sdma_doorbell_cyc));
+    const uint32_t svc = (uint32_t)std::max(1.0, std::ceil((double)nbytes / bpc));
+    uint32_t end = start + svc;
+    if (remote && mem_) {
+      const uint64_t fd = mem_->fabric_submit((uint64_t)start, gpu, dst_gpu, nbytes);
+      if (fd > (uint64_t)end) end = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
+    }
+    E.free_at = end;
+    ++E.ops;
+    E.bytes += nbytes;
+    return end;
+  }
+  uint32_t sdma_free_at(int gpu) const {
+    std::lock_guard<std::mutex> lk(sdma_mu_);
+    if (sdma_.empty()) return 0u;
+    const size_t gi = (size_t)std::min(std::max(0, gpu), (int)sdma_.size() - 1);
+    return sdma_[gi].free_at;
+  }
+
+  // Effective atomic scope / Infinity-Fabric atomic-unit eligibility (P2).
+  uint8_t effective_atomic_scope(const Inst& in, XCtx& X) {
+    if (in.atomic_scope != ASCOPE_SYSTEM) return ASCOPE_DEVICE;
+    if (coarse_granularity_ || c_.granularity_coarse) {
+      ++X.S.atomic_downgraded;  // coarse-grained memory: system scope downgrades to device scope
+      return ASCOPE_DEVICE;
+    }
+    return ASCOPE_SYSTEM;
+  }
+  bool atomic_if_unit(const Inst& in, uint8_t scope, XCtx& X) {
+    if (scope != ASCOPE_SYSTEM) return false;
+    if (!atomic_if_supported(in.atomic_op, in.atomic_dtype)) {
+      ++X.S.atomic_unsupported;
+      static std::atomic<bool> warned{false};
+      if (!warned.exchange(true)) {
+        std::fprintf(stderr, "WARN: atomic op=%d dtype=%d is not supported by Infinity Fabric on MI300/MI350 "
+                             "(int/bitwise, FP32 add, packed FP16/BF16 add, FP64 add/min/max); modelled as plain RMW\n",
+                     (int)in.atomic_op, (int)in.atomic_dtype);
+      }
+      return false;
+    }
+    ++X.S.atomic_if_reqs;
+    return true;
+  }
+
+  void note_mem_write(XCtx& X, uint64_t addr, const Inst& in) {
+    SigWrite s;
+    s.addr = addr;
+    s.t = 0;
+    if (in.op == OP_ATOMIC) {
+      s.mode = 1;  // ADD counter delta
+      s.val = in.sdma_signal_val ? in.sdma_signal_val : 1ull;
+    } else {
+      s.unknown = 1;  // store payload unknown in a trace-driven model
+    }
+    X.sig.push_back(s);
+    ++X.S.signal_writes;
+  }
+
+  // Apply deferred signal writes collected inside parallel per-XCD windows (single-threaded here).
+  void drain_sig_writes() {
+    for (auto& X : ctx_) {
+      if (X.sig.empty()) continue;
+      for (const SigWrite& s : X.sig) {
+        if (s.unknown) {
+          signal_val_[s.addr] = UINT64_MAX;
+          signal_unknown_[s.addr] = 1;
+          ++ev_stats_.signal_writes;
+        } else {
+          events_.push_back(SimEvent{s.t, s.addr, s.val, s.mode});
+        }
+      }
+      X.sig.clear();
+    }
+  }
+
+  void reset_event_state() {
+    signal_val_.clear();
+    signal_unknown_.clear();
+    events_.clear();
+    sdma_.assign((size_t)std::max(1, c_.sim_gpus()), SdmaEngine{});
+    coarse_granularity_ = false;
+    ev_stats_ = Stats{};
+  }
+
   Config c_;
   IMemBackend* mem_;
   SharedCycleClock* clock_ = nullptr;
@@ -2822,6 +3220,14 @@ default: return STALL_NONE;
   std::vector<int> last_;
   std::vector<CuPipeState> cu_pipe_;
   std::vector<XCtx> ctx_;
+  // P2 / P3-A state
+  std::unordered_map<uint64_t, uint64_t> signal_val_;
+  std::unordered_map<uint64_t, uint8_t> signal_unknown_;
+  std::vector<SimEvent> events_;
+  std::vector<SdmaEngine> sdma_;
+  mutable std::mutex sdma_mu_;  // guards sdma_ (per-GPU engines shared across XCD windows)
+  bool coarse_granularity_ = false;
+  Stats ev_stats_;
 };
 
 }  // namespace hsim

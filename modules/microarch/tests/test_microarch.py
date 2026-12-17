@@ -156,9 +156,165 @@ def test_l1_compute_memio_cosim_consistency():
     print("PASS [l1_compute_memio_cosim_consistency]: base preset cal, MI355X peak, snoop/cal overrides, cosim flows_end")
 
 
+def test_htr_remote_peer_and_fabric_topology():
+    """P0/P1: htr `peer=` / ADDRSTREAM peer remote detection + SystemTopology fabric feedback."""
+    from modules.microarch.python.fabric_topology import build_route_table, write_fabric_topology
+
+    topo = build_system_topology("mi355x", gpus=8, gpus_per_node=8)
+    table = build_route_table(topo)
+    assert len(table["routes"]) == 56, f"expected 56 ordered 8-GPU routes, got {len(table['routes'])}"
+    r01 = next(r for r in table["routes"] if r["src"] == 0 and r["dst"] == 1)
+    assert [h["kind"] for h in r01["hops"]] == ["xgmi"], f"intra-node pair must use one xGMI hop: {r01}"
+    assert table["params"]["ecn_min_us"] > 0 and table["params"]["ecn_max_us"] > table["params"]["ecn_min_us"]
+
+    topo16 = build_system_topology("mi355x", gpus=16, gpus_per_node=8)
+    t16 = build_route_table(topo16)
+    r09 = next(r for r in t16["routes"] if r["src"] == 0 and r["dst"] == 9)
+    assert [h["kind"] for h in r09["hops"]] == ["pcie", "rdma", "rdma", "pcie"], f"cross-node path: {r09}"
+
+    runner = MicroarchRunner(threads=2)
+    with tempfile.TemporaryDirectory() as td:
+        routes_path = os.path.join(td, "fabric_routes.json")
+        write_fabric_topology(routes_path, topo)
+
+        peer_htr = os.path.join(td, "peer.htr")
+        with open(peer_htr, "w", encoding="utf-8") as f:
+            f.write(
+                "WG gpu=0 xcd=0 vgprs=48 lds=0\n"
+                "WAVE\n"
+                "LD 0x10000000 4 sc0 peer=1\n"
+                "WAITCNT 0 -1\n"
+                "ST 0x10000000 1 sc1 peer=1\n"
+                "WAITCNT 0 -1\n"
+                "EXIT\n"
+                "ENDWAVE\n"
+                "WAVE\n"
+                "ADDRSTREAM peer=2 0x20000000 0x20000080 0x20000100 0x20000180\n"
+                "LD 0x30000000 4 sc0\n"
+                "WAITCNT 0 -1\n"
+                "EXIT\n"
+                "ENDWAVE\n"
+                "ENDWG\n"
+            )
+        m = runner.run(
+            TraceJob(arch="mi355x-8g", mode="fast", htr_path=peer_htr,
+                     extra_args=["--fabric-topology", routes_path]),
+            include_raw_stdout=True,
+        )
+        assert m.remote >= 8, f"`peer=` / ADDRSTREAM peer must produce remote requests, got {m.remote}"
+        assert "[FabricTopology]" in m.raw_stdout and "unrouted=0" in m.raw_stdout, m.raw_stdout[-800:]
+        assert "[FabricLink]" in m.raw_stdout, "per-link fabric metrics must be reported"
+
+        # Loop / template offsets must never carry into the home-GPU field (top of the gpu0 VA window).
+        local_htr = os.path.join(td, "local.htr")
+        with open(local_htr, "w", encoding="utf-8") as f:
+            f.write(
+                "WG gpu=0 xcd=0 vgprs=48 lds=0\n"
+                "WAVE\n"
+                "LOOP 8 4096\n"
+                "LD 0xffffff000 1 sc0\n"
+                "WAITCNT 0 -1\n"
+                "ENDLOOP\n"
+                "EXIT\n"
+                "ENDWAVE\n"
+                "ENDWG\n"
+            )
+        m_local = runner.run(TraceJob(arch="mi355x-8g", mode="fast", htr_path=local_htr))
+        assert m_local.remote == 0, f"loop offsets must stay inside the issuing GPU: remote={m_local.remote}"
+    print("PASS [htr_remote_peer_and_fabric_topology]: peer=/ADDRSTREAM peer, route table, topology fabric feedback")
+
+
+def test_p2_atomic_and_p3a_event_sdma():
+    """P2 (IF atomic unit / scope downgrade / capability table) + P3-A (event waits, SDMA, signals)."""
+    from modules.microarch.python.fabric_topology import write_fabric_topology
+    from modules.microarch.python.htr_memio_bridge import htr_to_streams
+
+    runner = MicroarchRunner(threads=2)
+    topo = build_system_topology("mi355x", gpus=8, gpus_per_node=8)
+    with tempfile.TemporaryDirectory() as td:
+        routes = os.path.join(td, "fabric_routes.json")
+        write_fabric_topology(routes, topo)
+
+        def write(name, text):
+            p = os.path.join(td, name)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+            return p
+
+        def run(htr, extra):
+            return runner.run(
+                TraceJob(arch="mi355x-8g", mode="fast", htr_path=htr, extra_args=extra),
+                include_raw_stdout=True,
+            )
+
+        atomic_htr = write("atomic.htr",
+            "WG gpu=0 xcd=0 vgprs=48 lds=0 granularity=fine\n"
+            "WAVE\nATOMIC 0x10000000 1 sc1 op=add dtype=i32 scope=system peer=1\nWAITCNT 0 -1\nEXIT\nENDWAVE\n"
+            "WAVE\nATOMIC 0x10000000 1 sc1 op=add dtype=i32 scope=system peer=1\nWAITCNT 0 -1\nEXIT\nENDWAVE\n"
+            "ENDWG\n")
+        m = run(atomic_htr, ["--fabric-topology", routes, "--atomic-if-exec", "24"])
+        assert "[Atomic] if_reqs=2" in m.raw_stdout, m.raw_stdout[-600:]
+        assert "[FabricAtomic] if_atomic_reqs=2" in m.raw_stdout
+        assert m.remote >= 2
+
+        coarse_htr = write("coarse.htr",
+            "WG gpu=0 xcd=0 vgprs=48 lds=0 granularity=coarse\n"
+            "WAVE\nATOMIC 0x10000000 1 sc1 op=add dtype=i32 scope=system peer=1\nWAITCNT 0 -1\nEXIT\nENDWAVE\n"
+            "ENDWG\n")
+        m_c = run(coarse_htr, ["--fabric-topology", routes, "--atomic-if-exec", "24"])
+        assert "[Atomic] if_reqs=0 downgraded=1" in m_c.raw_stdout, m_c.raw_stdout[-600:]
+
+        unsup_htr = write("unsup.htr",
+            "WG gpu=0 xcd=0 vgprs=48 lds=0 granularity=fine\n"
+            "WAVE\nATOMIC 0x10000000 1 sc1 op=min dtype=f32 scope=system peer=1\nWAITCNT 0 -1\nEXIT\nENDWAVE\n"
+            "ENDWG\n")
+        m_u = run(unsup_htr, ["--fabric-topology", routes])
+        assert "[Atomic]" in m_u.raw_stdout and "unsupported=1" in m_u.raw_stdout
+
+        evt_htr = write("evt.htr",
+            "WG gpu=0 xcd=0 vgprs=48 lds=0 granularity=fine\n"
+            "WAVE\nLABEL spin\nLD 0x20000000 1 sc0\nCBR spin wait=0x20000000 until=1 op=ge\nALU\nEXIT\nENDWAVE\n"
+            "WAVE\nALU\nATOMIC 0x20000000 1 op=inc dtype=i32 scope=system signal=1\nWAITCNT 0 -1\nEXIT\nENDWAVE\n"
+            "ENDWG\n")
+        m_e = run(evt_htr, [])
+        assert "[Events] waits=1 wakes=1 timeouts=0" in m_e.raw_stdout, m_e.raw_stdout[-600:]
+
+        sdma_htr = write("sdma.htr",
+            "WG gpu=0 xcd=0 vgprs=48 lds=0 granularity=fine\n"
+            "WAVE\nSDMA 0x10000000 0x30000000 65536 peer=1 signal=0x20000000:1\nALU\nALU\n"
+            "LABEL spin\nCBR spin wait=0x20000000 until=1 op=ge\nALU\nSDMA_QUIET\nEXIT\nENDWAVE\n"
+            "ENDWG\n")
+        m_s = run(sdma_htr, ["--fabric-topology", routes, "--sdma-doorbell", "200"])
+        assert "[SDMA] ops=1 bytes=65536" in m_s.raw_stdout, m_s.raw_stdout[-600:]
+        assert "wakes=1" in m_s.raw_stdout
+
+        ext_htr = write("ext.htr",
+            "WG gpu=0 xcd=0 vgprs=48 lds=0\n"
+            "WAVE\nLABEL spin\nCBR spin wait=0x20000000 until=1 op=ge\nEXIT\nENDWAVE\n"
+            "ENDWG\n")
+        sig = write("sig.json", '[{"cycle": 5000, "addr": "0x20000000", "value": 1, "op": "set"}]')
+        m_x = run(ext_htr, ["--signal-events", sig])
+        assert "wakes=1" in m_x.raw_stdout and m_x.cycles >= 5000, m_x.raw_stdout[-600:]
+
+        # Contract-level bridge: remote system-scope atomics -> MemRequest(atomic, seq_cst, moesi)
+        ms, fs, summ = htr_to_streams(atomic_htr)
+        assert summ["atomics"] == 2 and summ["system_scope_atomics"] == 2 and summ["downgraded_atomics"] == 0
+        assert all(r.kind == "atomic" and r.target == "remote_gpu" and r.memory_order == "seq_cst" for r in ms.requests)
+        assert len(fs.messages) == 2
+        _, _, s_c = htr_to_streams(coarse_htr)
+        assert s_c["downgraded_atomics"] == 1
+        _, _, s_u = htr_to_streams(unsup_htr)
+        assert s_u["unsupported_if_atomics"] == 1
+        _, _, s_s = htr_to_streams(sdma_htr)
+        assert s_s["sdma_ops"] == 1
+    print("PASS [p2_atomic_p3a_event_sdma]: IF atomic unit, coarse downgrade, capability table, event waits, SDMA, signals, bridge")
+
+
 if __name__ == "__main__":
     test_dual_mode_execution_and_analysis()
     test_htr_trace_execution()
     test_review_regression_fixes()
     test_l1_compute_memio_cosim_consistency()
+    test_htr_remote_peer_and_fabric_topology()
+    test_p2_atomic_and_p3a_event_sdma()
     print("ALL microarch standalone tests PASSED")

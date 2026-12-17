@@ -2051,7 +2051,7 @@ def parse_co_file_cached(
 
 
 def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocprof=None,
-             sharing_mode="private", grid_dim=(0, 1, 1), compact=False):
+             sharing_mode="private", grid_dim=(0, 1, 1), compact=False, peer_attr=False):
     """Materialize `.htr` with independent physical tensor regions (grounded in rocprofv3 allocations
     when available), CFG labels/branches, and optional inline dynamic ADDRSTREAM.
 
@@ -2330,20 +2330,28 @@ def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocp
                                 addr = (eff_gpu << GPU_SHIFT) | local_va
                             else:
                                 srd_base = 0x10000000 + (ins["srd_id"] * 0x04000000)
+                                eff_gpu = tgt_gpu
                                 addr = (tgt_gpu << GPU_SHIFT) + srd_base + eff_cta_off + ins["imm_off"]
+                            # `peer=<gpu>` keeps the VA local and lets the L1 parser apply the home-GPU
+                            # field, so remote LD/ST/ATOMIC stay editable (rank / expert / slot patterns)
+                            # instead of being baked into an opaque 40-bit-shifted address.
+                            peer_str = ""
+                            if peer_attr:
+                                addr &= va_mask
+                                peer_str = f" peer={eff_gpu}"
                             mods = " ".join(ins["mods"])
                             pb = _pc_bytes(ins)
                             if op in ("LD", "ATOMIC"):
                                 dw_attr = f" dw={ins['dw']}" if ins.get("dw", 1) > 1 else ""
                                 f.write(f"{op} 0x{addr:x} {ins['nlines']} {ins['dst']} {ins['s0']} {ins['s1']}"
-                                        + (f" {mods}" if mods else "") + dw_attr + pb + "\n")
+                                        + (f" {mods}" if mods else "") + dw_attr + peer_str + pb + "\n")
                             elif op == "ST":
                                 sw_attr = f" s0w={ins['s0w']}" if ins.get("s0w", 1) > 1 else ""
                                 f.write(f"ST 0x{addr:x} {ins['nlines']} {ins['s0']} {ins['s1']}"
-                                        + (f" {mods}" if mods else "") + sw_attr + pb + "\n")
+                                        + (f" {mods}" if mods else "") + sw_attr + peer_str + pb + "\n")
                             else:
                                 f.write(f"ASYNC 0x{addr:x} {ins['nlines']}"
-                                        + (f" {mods}" if mods else "") + pb + "\n")
+                                        + (f" {mods}" if mods else "") + peer_str + pb + "\n")
                         elif op == "WAITCNT":
                             vs = ins.get("vs", -1)
                             pb = _pc_bytes(ins)
@@ -2381,6 +2389,8 @@ def main():
     ap.add_argument("--waves", type=int, default=0, help="Waves per CTA (0 = auto from rocprofv3 or default 4)")
     ap.add_argument("--sharing-mode", default="private", choices=["private", "mla-stage1", "moe-decode", "gemm-2d"],
                     help="Omniprobe-grounded inter-WG memory sharing topology when no dynamic VA trace is supplied")
+    ap.add_argument("--htr-peer-attr", action="store_true",
+                    help="Emit remote LD/ST/ATOMIC as local VA + `peer=<gpu>` instead of baking `gpu << 40` into the address")
     ap.add_argument("--grid-dim", default="", help="Optional Gx,Gy,Gz logical grid shape for --sharing-mode")
     ap.add_argument("--run", default="", help="Optional path to heterosim_cpu/heterosim_gpu binary to execute the generated .htr trace")
     ap.add_argument("--arch", default="mi300x-hf")
@@ -2424,7 +2434,7 @@ def main():
         parts = [int(x) for x in args.grid_dim.split(",") if x.strip()]
         gdim = (parts[0] if len(parts) > 0 else 0, parts[1] if len(parts) > 1 else 1, parts[2] if len(parts) > 2 else 1)
     emit_htr(args.out, meta, ops, gpus=args.gpus, ctas_per_gpu=ctas, waves_per_cta=waves, rocprof=rocprof,
-             sharing_mode=args.sharing_mode, grid_dim=gdim)
+             sharing_mode=args.sharing_mode, grid_dim=gdim, peer_attr=args.htr_peer_attr)
 
     valu_mfma = (summary["ALU"] / summary["MFMA"]) if summary["MFMA"] > 0 else 0.0
     print(f"[ISA Extractor v1.7] {src_label} -> {args.out} (kernel={meta['kernel_name']})")

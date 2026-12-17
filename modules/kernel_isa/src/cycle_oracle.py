@@ -59,6 +59,27 @@ def _default_microarch_bin(repo_root: str, backend: str = "cpu") -> str:
     return cands[0]
 
 
+_TOPOLOGY_ARCHES = ("mi300x", "mi325x", "mi350x", "mi355x")
+
+
+def _topology_arch(arch: str) -> str:
+    """Map a microarch preset (`mi355x-8g`, `mi300x-hf`, ...) onto a `SystemTopology` arch key."""
+    a = str(arch or "").strip().lower()
+    for suf in ("-hf", "-8g"):
+        if a.endswith(suf):
+            a = a[: -len(suf)]
+            break
+    return a if a in _TOPOLOGY_ARCHES else ""
+
+
+def _preset_gpus(arch: str) -> int:
+    """Number of simulated GPUs of a microarch preset (mirrors `hsim_arch.h::apply_arch`)."""
+    a = str(arch or "").strip().lower()
+    if a.endswith("-hf"):
+        return 1
+    return 8
+
+
 def _normalize_gdim_key(sharing_mode: str, grid_dim) -> str:
     """Keep only grid_dim axes that physically affect memory addresses under `sharing_mode`."""
     if not grid_dim:
@@ -98,6 +119,7 @@ class KernelSimCache:
         all_loops: bool = False,
         strict_monotonic: bool = False,
         unrolled_iters_override=None,
+        fabric_topology: bool = False,
     ):
         self.repo_root = repo_root or REPO_ROOT
         self.backend = backend
@@ -132,6 +154,10 @@ class KernelSimCache:
         self.unrolled_iters_override = dict(unrolled_iters_override or {})
         self.unrolled_provenance = {}
         self.non_monotonic_warnings = []
+        # Route remote LD/ST/ATOMIC of `.htr` kernels through a SystemTopology-derived route table
+        # (`heterosim_cpu --fabric-topology`) instead of the scalar `--fabric-feedback` approximation.
+        self.fabric_topology = bool(fabric_topology)
+        self._fabric_topo_paths = {}
         self._owns_tmp_dir = (tmp_dir is None)
         self.tmp_dir = tmp_dir or tempfile.mkdtemp(prefix="hsim_kernel_isa_")
         if self._owns_tmp_dir:
@@ -273,6 +299,33 @@ class KernelSimCache:
         except OSError:
             pass
 
+    def _fabric_topology_path(self, arch: str, gpus: int) -> str:
+        """Materialize (once per arch/GPU count) the SystemTopology route table for L1 fabric feedback.
+
+        Returns "" when the preset has no multi-GPU topology (single-GPU `-hf` / `toy`), in which case
+        the binary keeps its default in-core xGMI model.
+        """
+        base = _topology_arch(arch)
+        n = max(1, int(gpus))
+        if not base or n < 2:
+            return ""
+        key = (base, n)
+        with self._lock:
+            hit = self._fabric_topo_paths.get(key)
+        if hit and os.path.exists(hit):
+            return hit
+        try:
+            from contracts import build_system_topology
+            from modules.microarch.python.fabric_topology import write_fabric_topology
+            topo = build_system_topology(base, gpus=n, gpus_per_node=min(8, n))
+            path = os.path.join(self.tmp_dir, f"fabric_routes_{base}_g{n}.json")
+            write_fabric_topology(path, topo)
+        except Exception:
+            return ""
+        with self._lock:
+            self._fabric_topo_paths[key] = path
+        return path
+
     def run_htr(
         self,
         arch: str,
@@ -281,7 +334,13 @@ class KernelSimCache:
         threads_override: int | None = None,
         progress_label: str = "",
         use_small_pair_sem: bool = False,
+        fabric_topology: bool | None = None,
     ) -> dict:
+        use_topo = self.fabric_topology if fabric_topology is None else bool(fabric_topology)
+        topo_path = self._fabric_topology_path(arch, _preset_gpus(arch)) if use_topo else ""
+        if topo_path and cache_key is not None:
+            cache_key = tuple(cache_key) + ("fabric_topology_v1",)
+
         def _exec_htr() -> dict:
             bin_path = self._ensure_bin()
             eff_threads = max(1, int(threads_override)) if threads_override else self.threads
@@ -294,6 +353,8 @@ class KernelSimCache:
                 "--launch-cyc", "0",
                 "--trace", htr_path,
             ]
+            if topo_path:
+                cmd += ["--fabric-topology", topo_path]
             if self.no_cal:
                 cmd.append("--no-cal")
             elif self.cal_file:
@@ -992,6 +1053,8 @@ class KernelSimCache:
         peers = n_gpu - 1
         bucket = max(4096, ((msg_bytes + 65535) // 65536) * 65536) if msg_bytes > 65536 else msg_bytes
         key = ("comm", multi_arch, mode, n_gpu, bucket, self.fidelity, self.no_cal, self._cal_sig)
+        if self.fabric_topology:
+            key = key + ("fabric_topology_v1",)
 
         def _compute_comm():
             tid = threading.get_ident()
@@ -1117,6 +1180,7 @@ class KernelSimCache:
                     htr_path,
                     threads_override=self.comm_threads,
                     progress_label=f"xgmi:{mode}({n_gpu}g)",
+                    fabric_topology=True,
                 )
             finally:
                 try:

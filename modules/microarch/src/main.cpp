@@ -416,6 +416,57 @@ static std::vector<Workgroup> gen_aiter_moe_llm(const Config& c, const MoeParams
 static SharedCycleClock* g_shared_clock = nullptr;
 static FabricFeedbackBackend* g_fabric_backend = nullptr;
 
+// P3-A external (cross-GPU / cross-kernel) signal injection: `--signal-events <json>`
+struct ExternalSignal {
+  uint32_t t = 0;
+  uint64_t addr = 0;
+  uint8_t mode = 0;  // 0 = SET, 1 = ADD
+  uint64_t val = 0;
+};
+static std::vector<ExternalSignal> g_signal_events;
+static void inject_signals(Sim& sim) {
+  for (const auto& e : g_signal_events) sim.add_external_signal(e.t, e.addr, e.mode, e.val);
+}
+static bool load_signal_events(const std::string& path, std::string& err) {
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) { err = "cannot open " + path; return false; }
+  std::stringstream ss;
+  ss << ifs.rdbuf();
+  const std::string text = ss.str();
+  hsim_io::JVal root;
+  hsim_io::JParser jp(text);
+  if (!jp.parse(root)) { err = "invalid JSON in " + path; return false; }
+  const hsim_io::JVal* arr = (root.type == hsim_io::JVal::ARR) ? &root : root.get("events");
+  if (!arr || arr->type != hsim_io::JVal::ARR) { err = "expected an array of events in " + path; return false; }
+  for (const auto& ev : arr->arr) {
+    ExternalSignal s;
+    s.t = (uint32_t)hsim_io::jnum(ev.get("cycle"), 0.0);
+    const hsim_io::JVal* a = ev.get("addr");
+    if (a && a->type == hsim_io::JVal::STR) s.addr = std::strtoull(a->str.c_str(), nullptr, 0);
+    else s.addr = (uint64_t)hsim_io::jnum(a, 0.0);
+    s.val = (uint64_t)hsim_io::jnum(ev.get("value"), 1.0);
+    const std::string op = hsim_io::jstr(ev.get("op"), "set");
+    s.mode = (op == "add" || op == "inc") ? 1 : 0;
+    g_signal_events.push_back(s);
+  }
+  return !g_signal_events.empty();
+}
+static void print_p2a(const Stats& s) {
+  if (s.ev_waits || s.ev_wakes || s.ev_timeouts || s.ev_polls || s.signal_writes || s.stall_event)
+    std::printf("  [Events] waits=%llu wakes=%llu timeouts=%llu polls=%llu | signal_writes=%llu | stall_event_cycles=%llu\n",
+                (unsigned long long)s.ev_waits, (unsigned long long)s.ev_wakes,
+                (unsigned long long)s.ev_timeouts, (unsigned long long)s.ev_polls,
+                (unsigned long long)s.signal_writes, (unsigned long long)s.stall_event);
+  if (s.sdma_ops)
+    std::printf("  [SDMA] ops=%llu bytes=%llu stall_cycles=%llu\n",
+                (unsigned long long)s.sdma_ops, (unsigned long long)s.sdma_bytes,
+                (unsigned long long)s.sdma_stall_cycles);
+  if (s.atomic_if_reqs || s.atomic_downgraded || s.atomic_unsupported)
+    std::printf("  [Atomic] if_reqs=%llu downgraded=%llu unsupported=%llu\n",
+                (unsigned long long)s.atomic_if_reqs, (unsigned long long)s.atomic_downgraded,
+                (unsigned long long)s.atomic_unsupported);
+}
+
 // Parse `--fabric-feedback <bw_gbps>,<latency_us>,<credit_bytes>,<mtu_bytes>` with validation
 // (review M-6: the previous code ignored sscanf failures and parsed the spec twice).
 static bool parse_fabric_spec(const std::string& spec, CycleFabricConfig& fc, std::string& err) {
@@ -443,6 +494,7 @@ static Stats run_one(const Config& c, IMemBackend* be, SchedPolicy p,
   Sim sim(c, be, p);
   sim.set_shared_clock(g_shared_clock);
   sim.load(tr);
+  inject_signals(sim);
   auto t0 = std::chrono::steady_clock::now();
   Stats s = sim.run();
   *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -454,6 +506,7 @@ static Stats run_grid(const Config& c, IMemBackend* be, SchedPolicy p,
   Sim sim(c, be, p);
   sim.set_shared_clock(g_shared_clock);
   sim.load_grid(grid);
+  inject_signals(sim);
   auto t0 = std::chrono::steady_clock::now();
   Stats s = sim.run();
   *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1082,7 +1135,9 @@ int main(int argc, char** argv) {
   std::string backend = "both", bench, workload = "attn", trace_path, addr_trace_path, cal_file;
   std::string io_stream_path, io_out_path, io_fidelity = "flow";
   long long io_max_packets = -1;
-  std::string cosim_stream_path, cosim_out_path, fabric_spec;
+  std::string cosim_stream_path, cosim_out_path, fabric_spec, fabric_topology_path, signal_events_path;
+  int fabric_dcqcn = -1, fabric_pfc = -1;
+  bool xgmi_explicit = false;
   bool est_4060 = false, no_cal = false;
   SchedPolicy pol = SchedPolicy::GTO;
   MoeParams mp;
@@ -1114,6 +1169,15 @@ int main(int argc, char** argv) {
       "  --cosim-out <json>        Output path for co-simulation result JSON\n"
       "  --fabric-feedback <bw_gbps>,<lat_us>,<credit_bytes>,<mtu>  Feed cycle-exact packet/credit\n"
       "                            fabric completion cycles into the kernel memory scoreboard\n"
+      "  --fabric-topology <json>  Route remote LD/ST/ATOMIC through a SystemTopology-derived route table\n"
+      "                            (per (src,dst) xGMI / PCIe-NIC-Leaf-Spine hops, credit/ECN/DCQCN/PFC)\n"
+      "  --fabric-dcqcn <0|1>      Override DCQCN in --fabric-topology params\n"
+      "  --fabric-pfc <0|1>        Override PFC in --fabric-topology params\n"
+      "  --signal-events <json>     Inject external signal writes [{cycle,addr,value,op=set|add}] (P3-A)\n"
+      "  --sdma-bw <GB/s>           SDMA offload engine payload bandwidth (default: xGMI payload / 0.25 HBM)\n"
+      "  --sdma-doorbell <cyc>      SDMA doorbell -> engine start latency\n"
+      "  --atomic-if-exec <cyc>     Infinity Fabric atomic RMW execution cycles at the home endpoint (P2)\n"
+      "  --coarse-granularity <0|1> Coarse-grained memory: system-scope atomics downgrade to device scope\n"
       "  --cal-file <file.json>    Load empirical calibration JSON\n"
       "  --no-cal                  Disable empirical calibration (pure arch specs)\n"
       "  --estimate-4060           Print VRAM & Host RAM resource budget\n"
@@ -1250,7 +1314,7 @@ int main(int argc, char** argv) {
     else if (k == "--icxiod") c.ic_xiod_cycles = v;
     else if (k == "--tdp") c.tdp_watts = std::atof(vs.c_str());
     else if (k == "--launch-cyc") c.launch_cyc = v;
-    else if (k == "--xgmi") c.xgmi_en = v;
+    else if (k == "--xgmi") { c.xgmi_en = v; xgmi_explicit = true; }
     else if (k == "--xgmi-gbs") c.xgmi_raw_gbs = std::atof(vs.c_str());
     else if (k == "--xgmi-lat") c.xgmi_prop_lat = v;
     else if (k == "--xgmi-credits") c.xgmi_credits = v;
@@ -1272,6 +1336,11 @@ int main(int argc, char** argv) {
     else if (k == "--oc-units") c.oc_units = v;
     else if (k == "--ibuf") c.ibuf_entries = v;
     else if (k == "--branch-flush") c.branch_flush_lat = v;
+    else if (k == "--sdma-bw") c.sdma_bw_gbs = std::atof(vs.c_str());
+    else if (k == "--sdma-doorbell") c.sdma_doorbell_cyc = v;
+    else if (k == "--atomic-if-exec") c.atomic_if_exec_cyc = v;
+    else if (k == "--coarse-granularity") c.granularity_coarse = v;
+    else if (k == "--signal-events") signal_events_path = vs;
     else if (k == "--io-stream") io_stream_path = vs;
     else if (k == "--io-out") io_out_path = vs;
     else if (k == "--io-fidelity") io_fidelity = vs;
@@ -1279,6 +1348,9 @@ int main(int argc, char** argv) {
     else if (k == "--cosim-stream") cosim_stream_path = vs;
     else if (k == "--cosim-out") cosim_out_path = vs;
     else if (k == "--fabric-feedback") fabric_spec = vs;
+    else if (k == "--fabric-topology") fabric_topology_path = vs;
+    else if (k == "--fabric-dcqcn") fabric_dcqcn = v;
+    else if (k == "--fabric-pfc") fabric_pfc = v;
     else if (k == "--bench") bench = vs;
     else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); return 1; }
   }
@@ -1342,7 +1414,7 @@ int main(int argc, char** argv) {
     use_grid = true;
     for (const auto& tp : trace_paths) {
       std::vector<Workgroup> g;
-      if (!load_htr_trace(tp, g)) return 1;
+      if (!load_htr_trace(tp, g, c.gpu_shift)) return 1;
       std::printf("Loaded %zu workgroups from %s\n", g.size(), tp.c_str());
       multi_grids.push_back(std::move(g));
     }
@@ -1400,6 +1472,7 @@ int main(int argc, char** argv) {
         Stats ks = run_grid(c, be, pol, multi_grids[ki], &kms);
         std::printf("\n--- Kernel %zu/%zu: %s (persistent L2/MALL) ---\n", ki + 1, multi_grids.size(), trace_paths[ki].c_str());
         print(be->name(), c, ks, kms);
+        print_p2a(ks);
         const double k_f = effective_freq_ghz(c, ks);
         tot_ns += (ks.cycles > 0 && k_f > 0.0) ? ((double)ks.cycles / k_f) : 0.0;
         tot_cyc += ks.cycles;
@@ -1419,6 +1492,7 @@ int main(int argc, char** argv) {
       last_s = use_grid ? run_grid(c, be, pol, grid_tr, &kms)
                         : run_one(c, be, pol, static_tr, &kms);
       print(be->name(), c, last_s, kms);
+      print_p2a(last_s);
     }
     return last_s;
   };
@@ -1426,21 +1500,57 @@ int main(int argc, char** argv) {
   Stats cpu_s, gpu_s;
   bool have_cpu = false, have_gpu = false;
   CycleFabricConfig fc;
+  const bool fabric_on = !fabric_spec.empty() || !fabric_topology_path.empty();
+  std::unique_ptr<TopologyFabric> topo_fabric;
   if (!fabric_spec.empty()) {
     std::string ferr;
     if (!parse_fabric_spec(fabric_spec, fc, ferr)) {
       std::fprintf(stderr, "ERROR: invalid --fabric-feedback %s: %s\n", fabric_spec.c_str(), ferr.c_str());
       return 1;
     }
+  }
+  if (fabric_on) {
     static SharedCycleClock sclk;
     sclk.freq_ghz = c.freq_ghz;
     g_shared_clock = &sclk;
   }
+  if (!fabric_topology_path.empty()) {
+    topo_fabric.reset(new TopologyFabric(c.freq_ghz));
+    std::string terr;
+    if (!topo_fabric->load_json(fabric_topology_path, terr)) {
+      std::fprintf(stderr, "ERROR: --fabric-topology %s: %s\n", fabric_topology_path.c_str(), terr.c_str());
+      return 1;
+    }
+    if (fabric_dcqcn >= 0 || fabric_pfc >= 0) {
+      TopologyFabricParams tp = topo_fabric->params();
+      if (fabric_dcqcn >= 0) tp.dcqcn = fabric_dcqcn != 0;
+      if (fabric_pfc >= 0) tp.pfc = fabric_pfc != 0;
+      topo_fabric->set_params(tp);
+    }
+    std::printf("Loaded %zu fabric routes from %s (dcqcn=%d pfc=%d)\n", topo_fabric->route_count(),
+                fabric_topology_path.c_str(), (int)topo_fabric->params().dcqcn,
+                (int)topo_fabric->params().pfc);
+    // The route table already evaluates the per-(src,dst) xGMI / PCIe-NIC-Leaf-Spine hops, so the
+    // in-core aggregate xGMI link model would double count them.  Keep both only on explicit request.
+    if (!xgmi_explicit && c.xgmi_en) {
+      c.xgmi_en = 0;
+      std::printf("note: --fabric-topology disabled the in-core xGMI link model (pass --xgmi 1 to keep both)\n");
+    }
+  }
+  if (!signal_events_path.empty()) {
+    std::string serr;
+    if (!load_signal_events(signal_events_path, serr)) {
+      std::fprintf(stderr, "ERROR: --signal-events %s: %s\n", signal_events_path.c_str(), serr.c_str());
+      return 1;
+    }
+    std::printf("Loaded %zu external signal events from %s\n", g_signal_events.size(), signal_events_path.c_str());
+  }
   if (backend == "cpu" || backend == "both") {
     std::unique_ptr<IMemBackend> be;
-    if (!fabric_spec.empty()) {
+    if (fabric_on) {
       auto fb = std::unique_ptr<FabricFeedbackBackend>(new FabricFeedbackBackend(
           c, make_cpu_backend(c), g_shared_clock, fc));
+      if (topo_fabric) fb->set_topology_fabric(topo_fabric.get());
       g_fabric_backend = fb.get();
       be = std::move(fb);
     } else {
@@ -1448,30 +1558,72 @@ int main(int argc, char** argv) {
     }
     cpu_s = run_backend(be.get());
     if (g_fabric_backend) {
-      const CycleFabric& f = g_fabric_backend->fabric();
-      std::printf("  [FabricFeedback] remote reqs=%llu (stalled %llu) | packets=%llu tx_bytes=%llu | "
-                  "credit_stall_cycles=%llu queue_cycles=%llu | scoreboard_stall_cycles=%llu | "
-                  "fabric_makespan_cycle=%llu (shared clock cycle=%llu)\n",
-                  (unsigned long long)g_fabric_backend->fabric_requests(),
-                  (unsigned long long)g_fabric_backend->fabric_stalled(),
-                  (unsigned long long)f.packets(), (unsigned long long)f.tx_bytes(),
-                  (unsigned long long)f.credit_stall_cycles(), (unsigned long long)f.queue_cycles(),
-                  (unsigned long long)g_fabric_backend->scoreboard_stall_cycles(),
-                  (unsigned long long)f.last_completion_cycle(),
-                  (unsigned long long)(g_shared_clock ? g_shared_clock->now() : 0));
+      if (topo_fabric) {
+        std::printf("  [FabricTopology] routes=%zu remote reqs=%llu (stalled %llu) | packets=%llu tx_bytes=%llu | "
+                    "credit_stall_cycles=%llu queue_cycles=%llu | ecn_marks=%llu cnp=%llu pfc_frames=%llu pfc_pause_cycles=%llu | "
+                    "unrouted=%llu | scoreboard_stall_cycles=%llu | fabric_makespan_cycle=%llu (shared clock cycle=%llu)\n",
+                    topo_fabric->route_count(),
+                    (unsigned long long)g_fabric_backend->fabric_requests(),
+                    (unsigned long long)g_fabric_backend->fabric_stalled(),
+                    (unsigned long long)topo_fabric->packets(), (unsigned long long)topo_fabric->tx_bytes(),
+                    (unsigned long long)topo_fabric->credit_stall_cycles(),
+                    (unsigned long long)topo_fabric->queue_cycles(),
+                    (unsigned long long)topo_fabric->ecn_marks(), (unsigned long long)topo_fabric->cnp_sent(),
+                    (unsigned long long)topo_fabric->pfc_frames(),
+                    (unsigned long long)topo_fabric->pfc_pause_cycles(),
+                    (unsigned long long)topo_fabric->unrouted(),
+                    (unsigned long long)g_fabric_backend->scoreboard_stall_cycles(),
+                    (unsigned long long)topo_fabric->last_completion_cycle(),
+                    (unsigned long long)(g_shared_clock ? g_shared_clock->now() : 0));
+        if (topo_fabric->atomic_reqs() > 0)
+          std::printf("  [FabricAtomic] if_atomic_reqs=%llu serialize_cycles=%llu exec_cycles=%llu\n",
+                      (unsigned long long)topo_fabric->atomic_reqs(),
+                      (unsigned long long)topo_fabric->atomic_serialize_cycles(),
+                      (unsigned long long)topo_fabric->atomic_exec_cycles());
+        std::vector<TopologyFabric::LinkView> views = topo_fabric->link_views();
+        std::sort(views.begin(), views.end(),
+                  [](const TopologyFabric::LinkView& a, const TopologyFabric::LinkView& b) {
+                    return a.tx_bytes != b.tx_bytes ? a.tx_bytes > b.tx_bytes : a.id < b.id;
+                  });
+        const size_t top_n = std::min<size_t>(8, views.size());
+        for (size_t i = 0; i < top_n; ++i) {
+          const TopologyFabric::LinkView& v = views[i];
+          if (v.tx_bytes == 0) break;
+          std::printf("  [FabricLink] %s kind=%s bw=%.2fGB/s lat=%.3fus credit=%lld mtu=%d | tx_bytes=%llu pkts=%llu "
+                      "queue_cycles=%llu max_queue=%llu credit_stall=%llu ecn=%llu pfc_frames=%llu pfc_pause=%llu\n",
+                      v.id.c_str(), v.kind.c_str(), v.bw_gbps, v.latency_us, v.credit_bytes, v.mtu_bytes,
+                      (unsigned long long)v.tx_bytes, (unsigned long long)v.packets,
+                      (unsigned long long)v.queue_cycles, (unsigned long long)v.max_queue_cycles,
+                      (unsigned long long)v.credit_stall_cycles, (unsigned long long)v.ecn_marks,
+                      (unsigned long long)v.pfc_frames, (unsigned long long)v.pfc_pause_cycles);
+        }
+      } else {
+        const CycleFabric& f = g_fabric_backend->fabric();
+        std::printf("  [FabricFeedback] remote reqs=%llu (stalled %llu) | packets=%llu tx_bytes=%llu | "
+                    "credit_stall_cycles=%llu queue_cycles=%llu | scoreboard_stall_cycles=%llu | "
+                    "fabric_makespan_cycle=%llu (shared clock cycle=%llu)\n",
+                    (unsigned long long)g_fabric_backend->fabric_requests(),
+                    (unsigned long long)g_fabric_backend->fabric_stalled(),
+                    (unsigned long long)f.packets(), (unsigned long long)f.tx_bytes(),
+                    (unsigned long long)f.credit_stall_cycles(), (unsigned long long)f.queue_cycles(),
+                    (unsigned long long)g_fabric_backend->scoreboard_stall_cycles(),
+                    (unsigned long long)f.last_completion_cycle(),
+                    (unsigned long long)(g_shared_clock ? g_shared_clock->now() : 0));
+      }
     }
     have_cpu = true;
   }
 #ifdef HSIM_WITH_CUDA
   if (backend == "gpu" || backend == "both") {
     std::unique_ptr<IMemBackend> be;
-    if (!fabric_spec.empty()) {
+    if (fabric_on) {
       static SharedCycleClock gpu_sclk;
       gpu_sclk = SharedCycleClock{};
       gpu_sclk.freq_ghz = c.freq_ghz;
       g_shared_clock = &gpu_sclk;
       auto fb = std::unique_ptr<FabricFeedbackBackend>(new FabricFeedbackBackend(
           c, make_gpu_backend(c), g_shared_clock, fc));
+      if (topo_fabric) fb->set_topology_fabric(topo_fabric.get());
       g_fabric_backend = fb.get();
       be = std::move(fb);
     } else {

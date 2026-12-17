@@ -177,6 +177,95 @@ r2 = simulate_cosim(topo, compute_trace=tr, cycles_by_gpu={0: 18030, 1: 18030}, 
   --workload gemm --kv 4 --ctas 4 --fabric-feedback "5,2.0,512,128"
 ```
 
+```bash
+# P1：把 .htr 中 remote LD/ST/ATOMIC 接入 SystemTopology 路由表（xGMI / PCIe-NIC-Leaf-Spine）
+PYTHONPATH=. python3 -c "
+from contracts import build_system_topology
+from modules.microarch.python.fabric_topology import write_fabric_topology
+write_fabric_topology('/tmp/fabric_routes.json', build_system_topology('mi355x', gpus=8, gpus_per_node=8))
+"
+./modules/microarch/heterosim_cpu --arch mi355x-8g --fidelity fast --threads 4 \
+  --trace fused_comm.htr --fabric-topology /tmp/fabric_routes.json
+# 输出 [FabricTopology]（routes/remote reqs/packets/credit/queue/ECN/CNP/PFC/scoreboard_stall）与 [FabricLink] 逐链路指标
+# 默认关闭核内聚合 xGMI 链路模型避免重复计费；需要同时保留时显式加 --xgmi 1
+```
+
+```bash
+# P0：htr 侧显式 peer / 逐 wave 动态地址流（高位 gpu<<40 由解析器设置，触发 is_remote 与 remote 统计）
+cat > /tmp/peer.htr <<'EOF'
+WG gpu=0 xcd=0 vgprs=48 lds=0
+WAVE
+LD 0x10000000 32 sc0 peer=1        # 远端 GPU1 的本地 VA
+WAITCNT 0 -1
+ST 0x10000000 1 sc1 peer=1
+WAITCNT 0 -1
+EXIT
+ENDWAVE
+WAVE
+ADDRSTREAM peer=2 0x20000000 0x20000080 0x20000100 0x20000180
+LD 0x30000000 4 sc0                # 逐 wave 动态远端地址
+WAITCNT 0 -1
+EXIT
+ENDWAVE
+ENDWG
+EOF
+./modules/microarch/heterosim_cpu --arch mi355x-8g --fidelity fast --threads 2 --trace /tmp/peer.htr
+# isa_extractor 亦可输出该形式：python3 modules/kernel_isa/src/isa_extractor.py --from-co k.co --cfg --htr-peer-attr --out k.htr
+```
+
+```bash
+# P2：remote atomic 在 Infinity Fabric 原子单元执行（按 (dst_gpu, line) 串行化），system scope + 能力表校验
+cat > /tmp/atomic.htr <<'EOF'
+WG gpu=0 xcd=0 vgprs=48 lds=0 granularity=fine
+WAVE
+ATOMIC 0x10000000 1 sc1 op=add dtype=i32 scope=system peer=1
+WAITCNT 0 -1
+EXIT
+ENDWAVE
+ENDWG
+EOF
+./modules/microarch/heterosim_cpu --arch mi355x-8g --fidelity fast --threads 2 \
+  --atomic-if-exec 24 --trace /tmp/atomic.htr --fabric-topology /tmp/fabric_routes.json
+# 输出 [Atomic] if_reqs=N downgraded=N unsupported=N 与 [FabricAtomic] if_atomic_reqs/serialize_cycles/exec_cycles
+# coarse-grained 内存（granularity=coarse 或 --coarse-granularity 1）会把 system scope 降级为 device scope
+```
+
+```bash
+# P3-A：事件驱动等待（signal/flag 自旋）+ SDMA offload 引擎 + 外部信号注入
+cat > /tmp/fused.htr <<'EOF'
+WG gpu=0 xcd=0 vgprs=48 lds=0 granularity=fine
+WAVE
+SDMA 0x10000000 0x30000000 65536 peer=1 signal=0x20000000:1   # offload put + 完成信号
+ALU
+ALU
+LABEL spin
+CBR spin wait=0x20000000 until=1 op=ge                        # 阻塞直到信号到达（或 poll=/timeout=）
+ALU
+SDMA_QUIET                                                    # 等本 GPU SDMA 引擎排空
+EXIT
+ENDWAVE
+ENDWG
+EOF
+./modules/microarch/heterosim_cpu --arch mi355x-8g --fidelity fast --threads 2 --sdma-doorbell 200 \
+  --trace /tmp/fused.htr --fabric-topology /tmp/fabric_routes.json
+# 输出 [Events] waits/wakes/timeouts/polls + signal_writes + stall_event_cycles，以及 [SDMA] ops/bytes/stall_cycles
+
+# 跨 GPU / 跨 kernel 信号由外部时间线注入（也可由对端 kernel 的 ATOMIC/SDMA 产生）
+echo '[{"cycle": 5000, "addr": "0x20000000", "value": 1, "op": "set"}]' > /tmp/sig.json
+./modules/microarch/heterosim_cpu --arch mi355x-8g --fidelity fast --threads 2 \
+  --trace /tmp/wait.htr --signal-events /tmp/sig.json
+```
+
+```python
+# P2 契约级桥接：同一 .htr -> MemRequestStream / FabricMessageStream -> memio（MOESI / 原子竞争 / 目录）
+from contracts import build_system_topology
+from modules.microarch.python.htr_memio_bridge import htr_to_streams, evaluate_htr_memio
+
+ms, fs, summary = htr_to_streams("/tmp/atomic.htr")      # atomic -> kind=atomic, seq_cst, moesi, fence
+rep = evaluate_htr_memio("/tmp/atomic.htr", build_system_topology("mi355x", gpus=8), fidelity="flow")
+print(summary, rep["total_us"])
+```
+
 ```python
 from contracts import build_system_topology, FabricMessageStream, FabricMessage
 from modules.microarch import simulate_cosim

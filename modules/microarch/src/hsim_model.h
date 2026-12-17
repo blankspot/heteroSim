@@ -140,6 +140,13 @@ struct Config {
   int xgmi_ctrl_wire_bytes = 34;  // 32B 1-flit req/ack + 6.25% RS-FEC parity
   int xgmi_ack_piggy_bytes = 6;   // amortized reverse coalesced credit/ack wire bytes under bidirectional load
   int xgmi_iod_map = 0;         // 1 = map 7 xGMI links across 4 IODs (2,2,2,1) with on-package cross-IOD hops
+  // ---- P2 remote atomic / one-sided sync knobs
+  int atomic_if_exec_cyc = 0;   // Infinity Fabric atomic RMW execution cycles at the home endpoint (0 = off)
+  int granularity_coarse = 0;   // 1 = coarse-grained memory: system-scope atomics downgrade to device scope
+  // ---- P3-A SDMA offload engine knobs (0 = off)
+  int sdma_doorbell_cyc = 0;    // doorbell -> engine start latency
+  double sdma_bw_gbs = 0.0;     // per-GPU SDMA engine payload bandwidth (0 = derive from xGMI/HBM)
+  int sdma_queue_depth = 64;    // outstanding SDMA commands per GPU engine
   double freq_ghz = 2.1;
   // ---- v2.0 HeteroSim-Cycle (gem5 / GPGPU-Sim parity) knobs (0 = off = exact v1.8 fast mode)
   int cycle_mode = 0;           // 1 = 6-stage cycle-accurate CU pipeline + Operand Collector + RAW/WAW scoreboard
@@ -259,13 +266,35 @@ enum Op : uint8_t {
   OP_LDS_ATOMIC,
   OP_BRANCH,
   OP_CBRANCH,
-  OP_NOP
+  OP_NOP,
+  OP_SDMA,        // SDMA engine put (offload copy, does not occupy CU issue slots)
+  OP_SDMA_QUIET   // wait until this GPU's SDMA engine drained all outstanding puts
 };
 enum BranchMode : uint32_t {
   BR_PROB = 0u,  // nlines = taken probability in basis points (0..10000)
   BR_LOOP = 1u,  // nlines = loop trip count N, addr = per-iteration address stride (bytes)
-  BR_MASK = 2u   // addr = 64-bit dynamic taken bitmask (bit exec%64)
+  BR_MASK = 2u,  // addr = 64-bit dynamic taken bitmask (bit exec%64)
+  BR_EVENT = 3u  // event-driven spin wait: addr = watched signal address, wait_val/wait_op/poll/timeout
 };
+enum WaitOp : uint8_t { WAIT_GE = 0, WAIT_EQ = 1, WAIT_LE = 2, WAIT_NE = 3 };
+enum AtomicOp : uint8_t {
+  ATOMIC_ADD = 0, ATOMIC_MIN, ATOMIC_MAX, ATOMIC_CAS, ATOMIC_SWAP,
+  ATOMIC_INC, ATOMIC_DEC, ATOMIC_AND, ATOMIC_OR, ATOMIC_XOR
+};
+enum AtomicDtype : uint8_t { ADT_I32 = 0, ADT_I64, ADT_F32, ADT_F64, ADT_F16X2, ADT_BF16X2 };
+enum AtomicScope : uint8_t { ASCOPE_DEVICE = 0, ASCOPE_SYSTEM = 1 };
+// MI300/MI350 Infinity Fabric atomic capability (ROCm "Hardware atomics operation support"):
+// integer/bitwise atomics, FP32 atomic add, packed FP16/BF16 atomic add, FP64 add/min/max.
+inline bool atomic_if_supported(uint8_t op, uint8_t dtype) {
+  const bool int_op = (op == ATOMIC_ADD || op == ATOMIC_MIN || op == ATOMIC_MAX || op == ATOMIC_CAS ||
+                       op == ATOMIC_SWAP || op == ATOMIC_INC || op == ATOMIC_DEC ||
+                       op == ATOMIC_AND || op == ATOMIC_OR || op == ATOMIC_XOR);
+  if (dtype == ADT_I32 || dtype == ADT_I64) return int_op;
+  if (dtype == ADT_F32) return op == ATOMIC_ADD;
+  if (dtype == ADT_F16X2 || dtype == ADT_BF16X2) return op == ATOMIC_ADD;
+  if (dtype == ADT_F64) return (op == ATOMIC_ADD || op == ATOMIC_MIN || op == ATOMIC_MAX);
+  return false;
+}
 inline uint32_t branch_aux(uint32_t target_pc, BranchMode mode = BR_PROB) {
   return (target_pc & 0x00FFFFFFu) | (((uint32_t)mode & 0xFu) << 24);
 }
@@ -333,6 +362,19 @@ struct Inst {
   uint32_t aux = 0;
   uint32_t byte_pc = 0;     // byte offset in .co binary for SQC I-Cache
   uint64_t addr = 0;
+  // BR_EVENT spin-wait (`CBR <label> wait=<addr> until=<v> op=ge|eq|le|ne poll=<cyc> timeout=<cyc>`)
+  uint64_t wait_val = 0;
+  uint32_t wait_timeout = 0;
+  uint16_t wait_poll = 0;
+  uint8_t wait_op = WAIT_GE;
+  // ATOMIC / SDMA metadata
+  uint8_t atomic_op = ATOMIC_ADD;
+  uint8_t atomic_dtype = ADT_I32;
+  uint8_t atomic_scope = ASCOPE_DEVICE;
+  uint8_t mem_glc = 0, mem_slc = 0, mem_dlc = 0;  // AMDGPU cache-policy modifiers
+  uint64_t sdma_src = 0;     // SDMA put source address
+  uint64_t sdma_signal_addr = 0;  // completion signal address (0 = none)
+  uint64_t sdma_signal_val = 0;
 };
 
 // ------------------------------------------------- control <-> data plane
@@ -436,6 +478,14 @@ HSIM_HD inline uint32_t home_gpu(const Config& c, uint64_t a) { return (uint32_t
 HSIM_HD inline bool is_remote(const Config& c, const MemReq& r) { return home_gpu(c, r.addr) != gpu_of_cu(c, r.cu); }
 HSIM_HD inline uint32_t inst_of(const Config& c, uint32_t home) { return c.sym ? 0u : home; }
 HSIM_HD inline uint64_t fold_line(const Config& c, uint64_t a) { return line_of(c, a & ((1ull << c.gpu_shift) - 1ull)); }
+
+// Add `off` to the intra-GPU VA of `a` without ever carrying into the `gpu << gpu_shift` home-GPU
+// field.  Remote (peer) addresses therefore keep their target GPU under loop / template offsets,
+// so `is_remote()` and the `remote` counters stay exact for fused load/store communication kernels.
+HSIM_HD inline uint64_t va_fold_off(const Config& c, uint64_t a, uint64_t off) {
+  const uint64_t va_mask = (1ull << c.gpu_shift) - 1ull;
+  return (a & ~va_mask) | ((a + off) & va_mask);
+}
 
 HSIM_HD inline uint32_t local_iod_of_cu(const Config& c, uint32_t cu) {
   const uint32_t xcd_in_gpu = (cu / (uint32_t)c.cu_per_xcd) % (uint32_t)c.xcd_per_gpu;
