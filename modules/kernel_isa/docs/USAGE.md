@@ -188,3 +188,48 @@ rep = evaluate_extended_operator_suite(gpu_key="mi300x", mode="fast", operator_b
 
 - profile/环境变量开关：`use_atom`、`atom_plugins`、`use_tilelang`、`tilelang_kernels`、`prefer_tilelang_roles`、`use_hipblaslt`、`use_flash_attn_rocm`、`use_triton_amd`、`disabled_backends`、`operator_backends`（也支持 `SGLANG_USE_ATOM` / `SGLANG_USE_TILELANG` / `SGLANG_TILELANG_KERNELS` / `DISABLED_BACKENDS` / `OPERATOR_BACKENDS` 环境变量提取）。
 - 默认行为保持向后兼容：AITER/MORI/RCCL 为中性基线；仅在 profile 显式切换或 AITER 不覆盖某变体（如 gfx950 BF16 FMoE、自定义激活）时才启用 TileLang/底层库路径。
+
+## 8. 全执行路径 ISA 采集（`isa_path_pack.py`，零 GPU 容器内，按典配实例化）
+
+`modules/kernel_isa/src/isa_path_pack.py` 为执行路径上的**每个算子**（不只是核心 GEMM/MLA/FMoE）生成设备码对象与 `.htr`，供 L1/L2 逐算子消费，也由 `tools/dryrun_pack.py` 自动调用（产物在 `<pack>/isa_path/`，加 `--no-isa-path` 可跳过）。
+
+```bash
+# 在框架镜像容器内、仓库挂到 /work 运行（依赖镜像内的 hipcc / triton / libzstd / objcopy）
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v /home/work01/Antigravity/heteroSim:/work -w /work --entrypoint python3 \
+  lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915 \
+  modules/kernel_isa/src/isa_path_pack.py \
+  --pack-dir runs/dryrun_pack_ep8_mi300x --arch gfx942 \
+  --cache-dir runs/_isa_cache
+```
+
+输入：`<pack>/execution_graph.json`（框架 DAG + `raw_traced_aten_ops` 的 shape/dtype）、`<pack>/dryrun_pack.json`（`target.launch_cmd` 与 L2 `bound_ops`）、`<pack>/framework_profile.json`（`moe_a2a_backend` / `mori_quant` / `mori_overlap_mode` 等）、`<pack>/runtime_probe.json`（镜像 env）。`load_isa_context()` 从这些输入推导实例化参数并写入 `isa_path.json → context`：
+
+- 模型/并行：`H=7168, topk=8, n_routed=256, precision=fp8, weight_dtype=float8_e4m3fn, hidden_dtype=bf16, a2a=mori, tp/dp/ep=8/8/8, enable_dp_attention=true`（EP8）；TP8 无 mori；
+- MoRI 配置（对齐 SGLang `MoriEPDispatcherNormal` 与官方 InferenceX MI300X profile）：
+  - FP8 权重触发 `set_quant_config({"weight_dtype": fp8})` → `dispatch_dtype=fp8`、`combine_dtype=bf16`；
+  - dispatch kernel = `EpDispatchIntraNodeKernel_fp8_fnuz`（bf16 权重则 `_bf16`）；combine kernel = `EpCombineIntraNodeKernel_bf16_nop2p`（`use_external_inp_buf=True` → `_nop2p`；若 `mori_quant=fp8-blockwise` 则为 `..._bf16_nop2p_fp8_blockwise[_noweight_block{128,256}_vec8[_top9]]`）；
+  - 额外路径内核 `mori_dispatch_fp8_quant` = AITER `module_quant.so` 的 `dynamic_per_token_scaled_quant_kernelIDF16bDB8_Li32`（`get_hip_quant(QuantType.per_1x128)=per_group_quant_hip(group_size=128)`，`x.view(-1,128)` 做 1x128 blockwise fp8 量化）；
+  - NIC 编译定义按 `mori/cmake/MoriDetectDevice.cmake`：`MORI_DEVICE_NIC=bnxt → -DMORI_DEVICE_NIC_BNXT`，`ionic → -DMORI_DEVICE_NIC_IONIC`，默认 `mlx5` 无 define；`MORI_DEVICE_NIC` 可来自启动命令 env 或 `runtime_probe` env；
+- ATen 按 `raw_traced_aten_ops` 的真实 dtype 选择特化（模板/类型 token 匹配）：`_to_copy` bf16/fp32 两个变体、`pow.Tensor_Scalar` fp32 (`pow_tensor_scalar_kernel_implIffE`)、`mean.dim` fp32 (`reduce_kernel...MeanOpsIffffE`)、`add_.Scalar` fp32 (`CUDAFunctor_addIfE` 向量化)、`rsqrt` fp32 (`rsqrt_kernel_cuda...EUlfE`)、`mul.Tensor` fp32 (`BinaryFunctor...MulFunctorIfE`)；`mm/bmm` 输入 `float8_e4m3fn` 时走 hipBLASLt FP8（`TensileLibrary_F8N...gfx942.co` 的 CCOB 解压 → `Cijk_Ailk_Bjlk_F8B8NF8NS...`），bf16 时走 rocBLAS Tensile `Type_BB_HPA`；
+- Triton（当 AITER 不可用 / vLLM fp8-blockwise 配置需要时）：`_per_token_group_quant_8bit` 由模型配置实例化 `group_size=128 → BLOCK=128, num_warps=1, num_stages=1`、`y_ptr=*bf16 / y_q_ptr=*fp8e4b8 / y_s_ptr=*fp32`。
+
+| 来源类别 | 抽取 / 编译方式 | 典型算子（DeepSeek-R1 EP8） |
+| :--- | :--- | :--- |
+| `asset_co` | 复用 `kernel_manifest.json` / L2 `bound_co` 的既有 gfx942 `.co` | GEMM FP8、MLA decode、FMoE stage1/2、FMHA prefill、topK |
+| `aiter_so` | `objcopy` 取 `.hip_fatbin` → 手工解析 `__CLANG_OFFLOAD_BUNDLE__` 多 bundle 流 → 取目标 `gfx942` 设备 ELF | `module_rmsnorm.so` 的 `rmsnorm_quant_opus`（RMSNorm + FP8 quant）、`module_quant.so` 的 `dynamic_per_token_scaled_quant_kernel` |
+| `sgl_kernel_so` | 同上解析 `sgl_kernel/common_ops*.so` 的 14 个 bundle | `rotary_embedding_kernel`（RoPE）、`moe_align_block_size_kernel`、`count_and_sort_expert_tokens_kernel`、`VerifyTreeGreedy`（MTP verify） |
+| `triton_aot` | AST 抽取 `@triton.jit` 函数源码写入临时模块 → `triton.compile(ASTSource(...), GPUTarget("hip", arch, 64), options={...})` 取 `asm["hsaco"]` | `_per_token_group_quant_8bit`（按 `group_size=128` 实例化） |
+| `hipcc_mori` | `hipcc --genco --offload-arch=gfx942 -std=c++17 -O2` 编译 `mori/src/ops/kernels/ep_intranode.hip`（按源码 mtime + flags 含 NIC define 哈希缓存） | `EpDispatchIntraNodeKernel_fp8_fnuz`、`EpCombineIntraNodeKernel_bf16_nop2p` |
+| `torch_aten` | `libtorch_hip.so` 的 `.hip_fatbin` 是 242 个 `CCOB` zstd 压缩块：libzstd 解压 → clang bundle → 设备 ELF；建立 2.3 万符号索引（带偏移的 `.bin` 缓存）后按 ATen 语义 + dtype token 匹配 | 见上：`_to_copy`、`pow`、`mean`、`add_`、`rsqrt`、`mul` 的真实 dtype 特化 |
+| `hipblaslt` | `hipblaslt/library/*F8N*gfx942*.co` 为 CCOB 压缩流 → 解压 → gfx942 ELF → metadata 读取 `Cijk_*` kernel | `aten.mm` / `aten.bmm`（fp8_e4m3fn 输入） |
+| `rocblas` | `rocblas/library/TensileLibrary_Type_BB_HPA_*gfx942*.hsaco`（BF16 GEMM 回退） | bf16 `aten.mm` / `bmm` |
+| `no_kernel` | 纯主机侧分配 / 元数据算子（不生成空 `.htr`） | `aten.empty.memory_format` |
+
+实现要点与限制：
+- 符号枚举基于 `.symtab`；对无符号表的 hsaco（MoRI / hipBLASLt 压缩 CO）回退到 `isa_extractor._extract_all_co_metadata` 的 AMDHSA notes。
+- `isa_extractor._select_target_kernel` 已改为：`--kernel` 与符号**完全相等**记 20000 分、子串只记 10000 分，避免 `EpCombineIntraNodeKernel_bf16_nop2p` 误选更长的 `_fp8_blockwise` 变体。
+- `hipcc_mori` 的 NIC 宏来自 `MORI_DEVICE_NIC`（默认 mlx5 无宏）；典型 InferenceX MI300X 节点若为 bnxt/ionic，请在启动命令或 probe env 显式给出 `MORI_DEVICE_NIC` 后重跑。
+- ATen 特化是“按 dtype/模板符号匹配到的真实实例”；同一 op 多个 dtype 时 `aten_ops[*].variants` 给出每个变体的 co/htr/指令数（如 `_to_copy` 的 bf16/fp32 两份）。ATen `add_.Scalar` 的 630 条指令中约 3 条为未识别编码（99.5%），其余均 100%。
+- Triton 绑定按实际 `group_size=128`（DeepSeek-R1 FP8 blockwise 默认）实例化；不同 hidden/group_size 会改变 `BLOCK` 展开。
+- 所有 `.htr` 可被 `heterosim_cpu --trace <htr>` 直接加载；`isa_path.json` 的 `context` 记录全部派生参数，`gaps` 列出未解析项及原因。

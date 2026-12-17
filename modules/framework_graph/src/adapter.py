@@ -802,7 +802,7 @@ FRAMEWORK_PROFILES = {
         "tbo_enabled": True,
         "tbo_min_batch_size": 2,
         "mori_overlap_mode": "tbo-sdma",
-        "mori_quant": "fp8-blockwise",
+        "mori_quant": "bf16",  # SGLang typical config (InferenceX MI300X EP8/TP8 asset mori_quant=bf16)
         # Kernel & Fusion / Host Dispatch
         "use_aiter": True,
         "aiter_mla": True,

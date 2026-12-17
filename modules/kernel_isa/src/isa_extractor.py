@@ -993,8 +993,12 @@ def _select_target_kernel(co_path, entries, funcs, kernel_filter=""):
 
     def _name_score(name):
         nl = name.lower()
-        if kernel_filter and kernel_filter.lower() in nl:
-            return 10000
+        if kernel_filter:
+            kf = kernel_filter.lower()
+            if nl == kf:
+                return 20000
+            if kf in nl:
+                return 10000
         # Prefer exact stem containment, then token overlap, and avoid auxiliary "_split_format" when stem lacks it
         score = 0
         if stem in nl:

@@ -74,6 +74,7 @@ def build_framework_bundle(
     rocprofv3_csv: str = "",
     manifest_path: str = "",
     enable_pytorch_dryrun: bool = False,
+    precomputed_profile: Optional[Dict[str, Any]] = None,
 ) -> FrameworkBundle:
     m = validate_mode(mode, "framework_graph")
     t0 = time.perf_counter()
@@ -102,7 +103,12 @@ def build_framework_bundle(
     }
 
     # --- 1. Resolve Framework Profile ---
-    if from_docker or from_rootfs:
+    if precomputed_profile:
+        # Reuse a profile already extracted in this process (e.g. by dryrun_pack, which also
+        # ran the CPU-only container probe) instead of copying the docker image a second time.
+        fw_profile = dict(precomputed_profile)
+        prov["extraction_method"] = "precomputed_profile"
+    elif from_docker or from_rootfs:
         fw_profile = extract_framework_profile(
             from_docker=from_docker,
             from_rootfs=from_rootfs,

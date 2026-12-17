@@ -70,3 +70,53 @@ python3 modules/framework_graph/tests/test_framework_graph.py
 # 2. 完整 SGLang / vLLM Mock Rootfs + 融合 DAG 回归测试
 python3 modules/framework_graph/tests/test_framework_image_extractor.py
 ```
+
+---
+
+## 3. 无 GPU dry-run 采集包（一次采集，喂给 L1~L4 仿真）
+
+`tools/dryrun_pack.py` 把“镜像 + 启动命令 + 8 GPU 并行拓扑”一次性转换成供四层仿真直接使用的产物包：
+
+```bash
+# 8×MI300X, EP8, DeepSeek-R1 671B FP8, SGLang v0.5.19-rocm700-mi30x 镜像
+python3 tools/dryrun_pack.py \
+  --image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915 \
+  --model deepseek-r1-671b --gpu mi300x --gpus 8 --parallel ep8 \
+  --launch-cmd "SGLANG_USE_AITER=1 python3 -m sglang.launch_server \
+    --model-path deepseek-ai/DeepSeek-R1-0528 --tp-size 8 --dp-size 8 --ep-size 8 \
+    --enable-dp-attention --moe-a2a-backend mori --deepep-mode normal \
+    --mem-fraction-static 0.85 --chunked-prefill-size 8192 --max-running-requests 1280 \
+    --speculative-algorithm NEXTN --speculative-num-steps 1 --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 2 --trust-remote-code" \
+  --out-dir runs/dryrun_pack_ep8_mi300x
+```
+
+产物（均在 `--out-dir` 下）：
+
+| 文件 | 面向层级 | 内容 |
+| :--- | :--- | :--- |
+| `runtime_probe.json` | L3/L4 | 容器内纯 CPU 探测：sglang/vllm/aiter/mori/triton/tilelang/torch/sgl_kernel 版本，SGLang `ServerArgs`（msgspec Struct）全部标量默认值，容器环境变量与关键路径 |
+| `framework_profile.json` | L3/L4 | 镜像 AST + 镜像 ENV + Python probe + 启动命令四源合并的框架画像（`feature_provenance` 标注来源） |
+| `execution_graph.json` | L3/L4 | 每层算子 DAG；若容器可运行则附带 `sglang-dryrun`（PyTorch meta `TorchDispatchMode`）探测到的 ATen 算子统计，诚实标记 `graph_structure=rule_spec_dag`、`trace_metadata_only=true` |
+| `framework_bundle.json` | L3/L4 | `FrameworkBundle` 契约：拓扑、HBM/KV 预算、`max_tokens_per_gpu`、DAG、provenance |
+| `deepseek_exec_info.json` | L3/L4（DeepSeek 模型） | 从镜像内 `sglang/srt` 源码静态提取的 DeepSeek-R1 执行细节：模型类层级/子模块/forward 调用序（`deepseek_v2.py`、`deepseek_nextn.py`）、算子与内核清单（`sgl_kernel.*` / `aiter.*` / torch 算子按 gemm/moe/attention/norm/rope/quant/comm 分类）、`torch.compile` 机制与生效状态、HIP/CUDA Graph 分阶段后端与生效规则（SGLang 0.5.19 `CudaGraphConfig`：decode=full、prefill=tc_piecewise 默认并在 HIP/DP-attention/MoE-A2A 下自动禁用）、精确 decode 捕获桶列表、NEXTN/MTP 草稿模型与草稿图信息；其 `sim_overrides` 会回写 `framework_profile` 的 `hip_graph_mode` / `hip_graph_buckets` / `spec_draft_graph_enabled` |
+| `traces/<role>.htr` | L1/L2 | 对每个已绑定的 `.co` 角色用 `isa_extractor`（`--cfg --primary-loop-only`，compact 模板）预生成的 `.htr` 轨迹；`l2.roles[role].primary_loop` 给出每迭代 MFMA 数 / FLOPs / K-per-dst |
+| `isa_path/isa_path.json`、`isa_path/co/*`、`isa_path/htr/*.htr` | L1/L2/L3/L4 | **全执行路径 ISA 采集**（`modules/kernel_isa/src/isa_path_pack.py`，容器内零 GPU）：为 execution_graph 中每个唯一算子（框架 DAG 26 个 + ATen 9 个）和每个执行的模拟后端（AITER `.so` bundle、`sgl_kernel` 多 bundle、Triton AOT、MoRI hipcc `--genco`、libtorch CCOB/ATen、rocBLAS Tensile、既有 `.co`）生成设备 ELF 与单 wave `.htr`；记录逐算子 backend/provenance/kernel 符号/指令数/解码率/ISA Mix，`no_kernel` 标出纯分配/元数据算子 |
+| `dryrun_pack.json` | 全部 | 索引与 L1/L2/L3/L4 计划：`.co` 绑定覆盖率、各算子 shape 参数、gpu_config、serving 假设、`isa_path.summary`（各后端计数/解码率）、`gaps`（需真机才能补的项及对应 `rocprofv3` 采集命令） |
+| `report.md` | — | 上述内容的人类可读汇总 |
+
+说明：
+- 容器内探测不依赖 GPU：`ServerArgs` 在 SGLang 0.5.19+ 是 `msgspec.Struct`，改为 `inspect.signature` 读取默认值；`aiter` 等包版本改用 `importlib.metadata` 读取（不 `import aiter`，避免无 GPU 时 `rocminfo` 失败）。
+- `.co` 角色绑定优先用 `kernel_manifest.json` 的 `best_by_arch[gfx]`；未收录的角色回退到 `kernel_isa.gpu_registry.get_gpu_config()` 的 role→`.co` 文件名映射（例如 `fmoe_fp8_s2`）。
+- **全执行路径 ISA 采集**默认开启（加 `--no-isa-path` 可跳过，`--isa-path-timeout` 调整超时）：`dryrun_pack.py` 会先写出 `dryrun_pack.json` 供 `isa_path_pack.py` 读取 L2 的 `bound_co`，再在镜像容器内跑完所有来源的离线编译/提取，并把每个算子绑定到 `isa_path/co/*` + `isa_path/htr/*.htr`。覆盖类别：
+  - 既有资产 `.co`（GEMM/MLA/FMHA/FMoE/topK 等重计算角色，`asset_co`）；
+  - AITER 预编译 HIP 模块（`aiter/jit/module_*.so` → `.hip_fatbin` → `.co`，如 RMSNorm quant opus）；
+  - SGLang 定制算子（`sgl_kernel/common_ops*.so` 的 14 个 `.hip_fatbin` bundle → `rotary_embedding_kernel`、`moe_align_block_size_kernel`、`count_and_sort_expert_tokens_kernel`、`VerifyTreeGreedy` 等）；
+  - Triton AOT（抽取 `@triton.jit` 源码写入临时模块，`ASTSource + GPUTarget("hip", gfx, 64)` 直接编出 `.hsaco`，如 `_per_token_group_quant_8bit`）；
+  - hipcc 源码算子（MoRI `ep_intranode.hip` 用 `hipcc --genco --offload-arch=gfx942` 生成 `.hsaco`，dispatch/combine 各选一个 `Ep*IntraNodeKernel`）；
+  - PyTorch ATen（`libtorch_hip.so` 的 `.hip_fatbin` 是 242 个 `CCOB` zstd 压缩块；解压→解 clang bundle→按符号表匹配 `copy/reduce/add/mul/rsqrt` 等真实 ATen kernel）；
+  - rocBLAS（`TensileLibrary_Type_BB_HPA_*gfx942*.hsaco` 里的 `Cijk_Ailk_Bljk_BBS_BH_*` BF16 GEMM kernel，对应 eager `torch.mm/bmm`）；
+  - 纯分配/元数据算子（`aten.empty`）标 `no_kernel`，不生成空 `.htr`。
+  所有 `.htr` 默认按 `--ctas 1 --waves 1` 生成（一份完整单 wave ISA 流，明显减小体积），`isa_extractor` 输出可被 `heterosim_cpu --trace` 直接加载；`isa_path.json` 记录每项 `backend/source/kernel_symbol/decoded_pct/n_insts/isa_mix` 与 `gaps`。
+- **按典配实例化**（`isa_path.json → context`）：脚本从 `launch_cmd` / `framework_profile` / `runtime_probe` / `raw_traced_aten_ops` 推导参数——DeepSeek-R1 FP8（权重 fp8_e4m3fn、激活 bf16、H=7168、topk=8）+ `moe-a2a-backend mori` 时，SGLang `set_quant_config` 取 dispatch=fp8、combine=bf16，因此 dispatch=`EpDispatchIntraNodeKernel_fp8_fnuz`、combine=`EpCombineIntraNodeKernel_bf16_nop2p`，并额外生成 `mori_dispatch_fp8_quant`（AITER `module_quant.so` 的 `dynamic_per_token_scaled_quant_kernel`，即 `get_hip_quant(per_1x128)`）；MoRI NIC 宏按 `MORI_DEVICE_NIC`（默认 mlx5 无 define；bnxt→`MORI_DEVICE_NIC_BNXT`）；ATen 按 dtype 特化（`_to_copy` bf16/fp32 两变体、`pow/mean/add_/rsqrt/mul` 为 float32 对应内核）；FP8 的 `aten.mm/bmm` 绑定 hipBLASLt FP8 kernel；Triton `_per_token_group_quant_8bit` 用 `group_size=128 → BLOCK=128, num_warps=1, num_stages=1`。SGLang 默认 `mori_quant` 已对齐官方 InferenceX MI300X profile 的 `bf16`（EP8 DAG 不再含 `mori_fp8_blockwise_quant` 建模算子，该量化改由上述 aux 内核体现）。
+- 没有真实 GPU 时无法得到的量（kernel 耗时、ATT 每 PC 命中、真实动态地址、实测 TFLOPS/带宽）列在 `dryrun_pack.json` 的 `gaps` 中，并给出对应的 `rocprofv3` 采集命令；采集后分别用 `--rocprofv3` / `--rocprofv3-csv` 回灌。

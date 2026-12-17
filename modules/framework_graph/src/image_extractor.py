@@ -593,6 +593,7 @@ def extract_aiter_configs_from_tree(root_dir):
     gemm_rows = 0
     fmoe_rows = 0
     fmoe_2stage_votes = 0
+    fmoe_1stage_votes = 0
     fmoe_block_m_vals = []
     csv_files_seen = []
 
@@ -614,9 +615,17 @@ def extract_aiter_configs_from_tree(root_dir):
                     for row in reader:
                         if "fmoe" in low:
                             fmoe_rows += 1
-                            st = str(row.get("stage", row.get("is_2stage", row.get("kernelName", "")))).lower()
-                            if "2stage" in st or st in ("2", "true", "1"):
-                                fmoe_2stage_votes += 1
+                            # v0.5.19+ AITER tuned_fmoe.csv uses explicit `run_1stage` (0 = 2-stage kernel pair)
+                            r1 = row.get("run_1stage")
+                            if r1 is not None and str(r1).strip() in ("0", "1"):
+                                if str(r1).strip() == "0":
+                                    fmoe_2stage_votes += 1
+                                else:
+                                    fmoe_1stage_votes += 1
+                            else:
+                                st = str(row.get("stage", row.get("is_2stage", row.get("kernelName", "")))).lower()
+                                if "2stage" in st or st in ("2", "true", "1"):
+                                    fmoe_2stage_votes += 1
                             bm = row.get("block_m") or row.get("block_size_M") or row.get("BM")
                             if bm and str(bm).isdigit():
                                 fmoe_block_m_vals.append(int(bm))
@@ -631,7 +640,10 @@ def extract_aiter_configs_from_tree(root_dir):
         _record(out, prov, "aiter_tuned_gemm_entries", gemm_rows, src_tag)
         _record(out, prov, "aiter_tuned_fmoe_entries", fmoe_rows, src_tag)
         if fmoe_rows > 0:
-            _record(out, prov, "aiter_fmoe_2stage", fmoe_2stage_votes > 0, src_tag)
+            if fmoe_1stage_votes > 0:
+                _record(out, prov, "aiter_fmoe_2stage", fmoe_2stage_votes > fmoe_1stage_votes, src_tag)
+            elif fmoe_2stage_votes > 0:
+                _record(out, prov, "aiter_fmoe_2stage", True, src_tag)
         if fmoe_block_m_vals:
             fmoe_block_m_vals.sort()
             _record(out, prov, "aiter_fmoe_block_m", fmoe_block_m_vals[len(fmoe_block_m_vals) // 2], src_tag)
@@ -791,8 +803,9 @@ def apply_env_overlay(out, prov, env_map, source_tag="image_env"):
         _record(out, prov, "mori_quant", env_map["SGLANG_MORI_QUANT"].lower(), f"{source_tag}:SGLANG_MORI_QUANT")
     if "SGLANG_DP_ROUTING_POLICY" in env_map:
         _record(out, prov, "dp_lb_policy", env_map["SGLANG_DP_ROUTING_POLICY"].lower(), f"{source_tag}:SGLANG_DP_ROUTING_POLICY")
-    if "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION" in env_map:
-        _record(out, prov, "quick_reduce_quant", env_map["VLLM_ROCM_QUICK_REDUCE_QUANTIZATION"].strip().lower(), f"{source_tag}:VLLM_ROCM_QUICK_REDUCE_QUANTIZATION")
+    for env_k in ("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "ROCM_QUICK_REDUCE_QUANTIZATION"):
+        if env_k in env_map:
+            _record(out, prov, "quick_reduce_quant", env_map[env_k].strip().lower(), f"{source_tag}:{env_k}")
     if "SGLANG_ROCM_FUSED_DECODE_MLA" in env_map:
         _record(out, prov, "fused_decode_mla", _truthy(env_map["SGLANG_ROCM_FUSED_DECODE_MLA"]), f"{source_tag}:SGLANG_ROCM_FUSED_DECODE_MLA")
     if "VLLM_ROCM_USE_AITER_FP8BMM" in env_map:
@@ -1157,40 +1170,103 @@ _DOCKER_COPY_CANDIDATES = [
     "/usr/local/lib/python3.12/dist-packages/aiter/configs",
     "/usr/local/lib/python3.10/dist-packages/aiter/configs",
     "/opt/aiter/aiter/configs",
+    # lmsysorg/sglang-rocm:* images keep AITER as an editable checkout under /sgl-workspace
+    "/sgl-workspace/aiter/aiter/configs",
 ]
 
 
 def _run_cpu_python_probe_in_docker(image, framework):
     """
     Optional CPU-only Python introspection inside container (`--probe-python`).
-    Instantiates ServerArgs / EngineArgs metadata without touching HIP/CUDA devices.
+
+    Zero GPU is available in the dry-run container, so this probe never requires
+    ROCm/CUDA devices:
+      * package versions come from `importlib.metadata` (works even when `import aiter`
+        fails on `rocminfo` in a GPU-less container);
+      * SGLang v0.5.19+ declares `ServerArgs` as a `msgspec.Struct` (not a dataclass),
+        so scalar defaults are read through `inspect.signature(cls)` (dataclass path kept);
+      * vLLM config classes keep the dataclass path;
+      * path/env facts (AITER tuned CSV count, GPU_ARCH env, tilelang/mori roots) are added
+        so the caller can tell whether operator supply-chain plugins exist in the image.
     """
-    probe_code = (
-        "import json, os\n"
-        "res = {}\n"
-        "for pkg in ('sglang', 'vllm', 'aiter', 'torch', 'triton', 'mori'):\n"
-        "    try:\n"
-        "        m = __import__(pkg)\n"
-        "        res[pkg + '_version'] = getattr(m, '__version__', 'installed')\n"
-        "    except Exception:\n"
-        "        pass\n"
-        "if 'sglang_version' in res:\n"
-        "    try:\n"
-        "        from sglang.srt.server_args import ServerArgs\n"
-        "        import dataclasses\n"
-        "        res['server_args'] = {f.name: f.default for f in dataclasses.fields(ServerArgs) if not isinstance(f.default, dataclasses._MISSING_TYPE) and isinstance(f.default, (int, float, str, bool))}\n"
-        "    except Exception as e:\n"
-        "        res['sglang_probe_err'] = str(e)[:120]\n"
-        "if 'vllm_version' in res:\n"
-        "    try:\n"
-        "        from vllm.config import CacheConfig, SchedulerConfig, CompilationConfig\n"
-        "        import dataclasses\n"
-        "        for cls in (CacheConfig, SchedulerConfig, CompilationConfig):\n"
-        "            res[cls.__name__] = {f.name: f.default for f in dataclasses.fields(cls) if not isinstance(f.default, dataclasses._MISSING_TYPE) and isinstance(f.default, (int, float, str, bool))}\n"
-        "    except Exception as e:\n"
-        "        res['vllm_probe_err'] = str(e)[:120]\n"
-        "print(json.dumps(res))\n"
-    )
+    probe_code = r"""
+import json, os, inspect, dataclasses
+import importlib.metadata as md
+
+res = {}
+
+def _ver(names):
+    for n in names:
+        try:
+            return md.version(n)
+        except Exception:
+            pass
+    return None
+
+_versions = {
+    "sglang": _ver(["sglang"]),
+    "vllm": _ver(["vllm"]),
+    "aiter": _ver(["amd-aiter", "aiter"]),
+    "torch": _ver(["torch"]),
+    "triton": _ver(["triton", "pytorch-triton-rocm"]),
+    "tilelang": _ver(["tilelang"]),
+    "mori": _ver(["amd-mori", "mori"]),
+    "sgl_kernel": _ver(["sglang-kernel", "sgl-kernel"]),
+    "flash_attn": _ver(["flash-attn", "flash_attn"]),
+}
+res["versions"] = {k: v for k, v in _versions.items() if v}
+
+for pkg in ("sglang", "vllm"):
+    try:
+        m = __import__(pkg)
+        res[pkg + "_version"] = getattr(m, "__version__", None) or _versions.get(pkg) or "installed"
+    except Exception as e:
+        res[pkg + "_err"] = type(e).__name__ + ": " + str(e)[:100]
+
+def _field_defaults(cls):
+    out = {}
+    if dataclasses.is_dataclass(cls):
+        for f in dataclasses.fields(cls):
+            if f.default is not dataclasses.MISSING and isinstance(f.default, (int, float, str, bool)):
+                out[f.name] = f.default
+        return out
+    try:
+        sig = inspect.signature(cls)
+    except Exception as e:
+        res.setdefault("probe_errors", []).append(cls.__name__ + ": " + type(e).__name__ + ": " + str(e)[:80])
+        return out
+    for name, p in sig.parameters.items():
+        d = p.default
+        if d is not inspect.Parameter.empty and isinstance(d, (int, float, str, bool)):
+            out[name] = d
+    res.setdefault("field_counts", {})[cls.__name__] = len(sig.parameters)
+    return out
+
+if "sglang_version" in res:
+    try:
+        from sglang.srt.server_args import ServerArgs
+        res["server_args"] = _field_defaults(ServerArgs)
+    except Exception as e:
+        res["sglang_probe_err"] = type(e).__name__ + ": " + str(e)[:100]
+if "vllm_version" in res:
+    try:
+        from vllm.config import CacheConfig, SchedulerConfig, CompilationConfig
+        for cls in (CacheConfig, SchedulerConfig, CompilationConfig):
+            res[cls.__name__] = _field_defaults(cls)
+    except Exception as e:
+        res["vllm_probe_err"] = type(e).__name__ + ": " + str(e)[:100]
+
+for env_k in ("GPU_ARCH", "GPU_ARCH_LIST", "AITER_ROCM_ARCH", "PYTORCH_ROCM_ARCH", "ROCM_PATH"):
+    if os.environ.get(env_k):
+        res.setdefault("env", {})[env_k] = os.environ[env_k]
+res["paths"] = {
+    "aiter_dir": os.path.isdir("/sgl-workspace/aiter"),
+    "aiter_configs_n": (len(os.listdir("/sgl-workspace/aiter/aiter/configs")) if os.path.isdir("/sgl-workspace/aiter/aiter/configs") else 0),
+    "tilelang_dir": os.path.isdir("/opt/tilelang"),
+    "mori_dir": os.path.isdir("/sgl-workspace/mori"),
+}
+print("__HSIM_PROBE_JSON__" + json.dumps(res))
+"""
     cmd = [
         "docker", "run", "--rm",
         "-e", "HIP_VISIBLE_DEVICES=",
@@ -1199,15 +1275,111 @@ def _run_cpu_python_probe_in_docker(image, framework):
         image, "-c", probe_code,
     ]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
         if p.returncode == 0 and p.stdout.strip():
-            # Take last JSON line in case framework prints import banners
+            marker = "__HSIM_PROBE_JSON__"
+            for line in reversed(p.stdout.strip().splitlines()):
+                if line.startswith(marker):
+                    return json.loads(line[len(marker):])
             for line in reversed(p.stdout.strip().splitlines()):
                 if line.strip().startswith("{"):
                     return json.loads(line.strip())
     except Exception:
         pass
     return {}
+
+
+def _apply_probe_overlay(extracted, prov, probe_data, fw):
+    """
+    Merge CPU-only Python probe results (SGLang `ServerArgs` / vLLM config class defaults,
+    package versions) into the profile dicts. Returns (fw_ver, aiter_ver).
+    """
+    if not probe_data:
+        return None, None
+    versions = probe_data.get("versions") or {}
+    tag = "python_probe"
+
+    def _pick_ver(*keys):
+        for k in keys:
+            v = versions.get(k) or probe_data.get(f"{k}_version")
+            if v and str(v).lower() not in ("unknown", "installed"):
+                return v
+        return None
+
+    fw_ver = _pick_ver(fw)
+    aiter_ver = _pick_ver("aiter")
+    sa_p = probe_data.get("server_args")
+    if not isinstance(sa_p, dict) or not sa_p:
+        return fw_ver, aiter_ver
+
+    # (ServerArgs field, profile key, type coercion)
+    _direct = [
+        ("page_size", "kv_block_size", int),
+        ("mem_fraction_static", "gpu_mem_utilization", float),
+        ("kv_cache_dtype", "kv_cache_dtype", str),
+        ("schedule_conservativeness", "schedule_conservativeness", float),
+        ("chunked_prefill_size", "chunked_prefill_size", int),
+        ("max_prefill_tokens", "max_prefill_tokens", int),
+        ("max_running_requests", "max_running_requests", int),
+        ("enable_mixed_chunk", "enable_mixed_chunk", bool),
+        ("schedule_policy", "queue_policy", str),
+        ("enable_eplb", "eplb_enabled", bool),
+        ("ep_num_redundant_experts", "eplb_num_redundant_experts", int),
+        ("eplb_rebalance_num_iterations", "eplb_rebalance_interval", int),
+        ("load_balance_method", "dp_lb_policy", str),
+        ("speculative_algorithm", "spec_algorithm", str),
+        ("speculative_num_steps", "spec_num_steps", int),
+        ("speculative_eagle_topk", "spec_eagle_topk", int),
+        ("speculative_num_draft_tokens", "spec_num_draft_tokens", int),
+        ("enable_two_batch_overlap", "tbo_enabled", bool),
+    ]
+    for src_k, dst_k, cast in _direct:
+        if src_k not in sa_p or sa_p[src_k] is None:
+            continue
+        v = sa_p[src_k]
+        try:
+            if cast is int:
+                if isinstance(v, bool) or not isinstance(v, int):
+                    continue
+                v = int(v)
+                if v <= 0 and dst_k != "eplb_num_redundant_experts":
+                    continue
+            elif cast is float:
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    continue
+                v = float(v)
+            elif cast is bool:
+                if not isinstance(v, bool):
+                    continue
+            elif cast is str:
+                if not isinstance(v, str):
+                    continue
+                v = v.strip().lower()
+                if not v:
+                    continue
+        except Exception:
+            continue
+        if dst_k == "dp_lb_policy" and v in ("auto", "none"):
+            continue
+        if dst_k == "spec_algorithm" and v in ("none", ""):
+            continue
+        _record(extracted, prov, dst_k, v, f"{tag}:ServerArgs.{src_k}")
+
+    # Boolean-derived fields
+    if isinstance(sa_p.get("disable_radix_cache"), bool):
+        off = sa_p["disable_radix_cache"]
+        _record(extracted, prov, "prefix_cache_enabled", not off, f"{tag}:ServerArgs.disable_radix_cache")
+        _record(extracted, prov, "prefix_cache_type", "none" if off else "radix", f"{tag}:ServerArgs.disable_radix_cache")
+    if isinstance(sa_p.get("disable_overlap_schedule"), bool):
+        _record(extracted, prov, "overlap_scheduler", not sa_p["disable_overlap_schedule"], f"{tag}:ServerArgs.disable_overlap_schedule")
+    if isinstance(sa_p.get("enable_two_batch_overlap"), bool):
+        _record(extracted, prov, "mori_overlap_mode", "tbo-sdma" if sa_p["enable_two_batch_overlap"] else "serial", f"{tag}:ServerArgs.enable_two_batch_overlap")
+    if isinstance(sa_p.get("disable_cuda_graph"), bool):
+        mode = "none" if sa_p["disable_cuda_graph"] else "full_decode_only"
+        _record(extracted, prov, "hip_graph_mode", mode, f"{tag}:ServerArgs.disable_cuda_graph")
+    if isinstance(sa_p.get("moe_a2a_backend"), str) and sa_p["moe_a2a_backend"].strip().lower() not in ("", "none"):
+        _record(extracted, prov, "moe_a2a_backend", sa_p["moe_a2a_backend"].strip().lower(), f"{tag}:ServerArgs.moe_a2a_backend")
+    return fw_ver, aiter_ver
 
 
 # ---------------------------------------------------------------------------
@@ -1235,10 +1407,14 @@ def extract_framework_profile(
     framework_hint="",
     launch_cmd="",
     probe_python=False,
+    probe_data=None,
 ):
     """
     Extract a complete, provenance-tracked framework behavior profile from a Docker image
     and/or local rootfs + optional launch command, with zero GPU required.
+
+    `probe_data` lets a caller that already ran `_run_cpu_python_probe_in_docker` reuse the
+    result instead of launching the container a second time.
     """
     try:
         from .adapter import load_framework_profile
@@ -1247,7 +1423,7 @@ def extract_framework_profile(
 
     env_map = {}
     docker_meta = {}
-    probe_data = {}
+    probe_data = dict(probe_data) if probe_data else {}
     extracted = {}
     prov = {}
 
@@ -1293,7 +1469,7 @@ def extract_framework_profile(
                 subprocess.run(["docker", "rm", "-f", cid], capture_output=True)
 
             # 3) Optional CPU-only Python introspection inside image
-            if probe_python:
+            if probe_python and not probe_data:
                 probe_data = _run_cpu_python_probe_in_docker(from_docker, framework_hint)
 
         fw = framework_hint.lower().strip() if framework_hint else _detect_framework_name(
@@ -1334,34 +1510,27 @@ def extract_framework_profile(
 
         # Layer 2: Live CPU Python probe (if enabled & succeeded)
         if probe_data:
-            fw_ver = probe_data.get(f"{fw}_version") or fw_ver
-            aiter_ver = probe_data.get("aiter_version") or aiter_ver
-            sa_p = probe_data.get("server_args", {})
-            if isinstance(sa_p, dict):
-                for src_k, dst_k in [
-                    ("page_size", "kv_block_size"),
-                    ("mem_fraction_static", "gpu_mem_utilization"),
-                    ("chunked_prefill_size", "chunked_prefill_size"),
-                    ("max_running_requests", "max_running_requests"),
-                    ("enable_mixed_chunk", "enable_mixed_chunk"),
-                    ("load_balance_method", "dp_lb_policy"),
-                    ("enable_eplb", "eplb_enabled"),
-                    ("ep_num_redundant_experts", "eplb_num_redundant_experts"),
+            _p_fw_ver, _p_aiter_ver = _apply_probe_overlay(extracted, prov, probe_data, fw)
+            if _p_fw_ver:
+                fw_ver = _p_fw_ver
+            if _p_aiter_ver:
+                aiter_ver = _p_aiter_ver
+            # vLLM config classes must only shape a vLLM profile: SGLang ROCm images also ship a
+            # vllm package for comparison, and letting its CacheConfig/SchedulerConfig leak into a
+            # SGLang profile silently overrides e.g. overlap_scheduler / kv_cache_dtype.
+            if fw == "vllm":
+                for cls_name, field_map in [
+                    ("CacheConfig", [("block_size", "kv_block_size"), ("gpu_memory_utilization", "gpu_mem_utilization"),
+                                     ("cache_dtype", "kv_cache_dtype"), ("enable_prefix_caching", "prefix_cache_enabled")]),
+                    ("SchedulerConfig", [("max_num_batched_tokens", "chunked_prefill_size"), ("max_num_seqs", "max_running_requests"),
+                                         ("enable_chunked_prefill", "enable_mixed_chunk"), ("async_scheduling", "overlap_scheduler")]),
+                    ("CompilationConfig", [("cudagraph_mode", "hip_graph_mode")]),
                 ]:
-                    if src_k in sa_p and sa_p[src_k] is not None:
-                        _record(extracted, prov, dst_k, sa_p[src_k], f"python_probe:ServerArgs.{src_k}")
-            for cls_name, field_map in [
-                ("CacheConfig", [("block_size", "kv_block_size"), ("gpu_memory_utilization", "gpu_mem_utilization"),
-                                 ("cache_dtype", "kv_cache_dtype"), ("enable_prefix_caching", "prefix_cache_enabled")]),
-                ("SchedulerConfig", [("max_num_batched_tokens", "chunked_prefill_size"), ("max_num_seqs", "max_running_requests"),
-                                     ("enable_chunked_prefill", "enable_mixed_chunk"), ("async_scheduling", "overlap_scheduler")]),
-                ("CompilationConfig", [("cudagraph_mode", "hip_graph_mode")]),
-            ]:
-                vp = probe_data.get(cls_name, {})
-                if isinstance(vp, dict):
-                    for src_k, dst_k in field_map:
-                        if src_k in vp and vp[src_k] is not None:
-                            _record(extracted, prov, dst_k, vp[src_k], f"python_probe:{cls_name}.{src_k}")
+                    vp = probe_data.get(cls_name, {})
+                    if isinstance(vp, dict):
+                        for src_k, dst_k in field_map:
+                            if src_k in vp and vp[src_k] is not None:
+                                _record(extracted, prov, dst_k, vp[src_k], f"python_probe:{cls_name}.{src_k}")
 
         # Layer 3: Docker image environment variables
         apply_env_overlay(extracted, prov, env_map, source_tag="image_env")
@@ -1404,15 +1573,22 @@ def extract_framework_profile(
             else:
                 full_prov[tk] = "framework_default"
 
+        _pv = probe_data.get("versions", {}) if probe_data else {}
         profile["framework"] = fw
         profile["extracted_versions"] = {
             fw: fw_ver or "unknown",
             "aiter": aiter_ver or "unknown",
             "atom": (atom_ver or ("detected" if "atom" in (extracted.get("detected_operator_backends") or []) else "unknown")),
-            "tilelang": (tilelang_ver or ("detected" if "tilelang" in (extracted.get("detected_operator_backends") or []) else "unknown")),
-            "triton": (triton_ver or ("detected" if "triton_amd" in (extracted.get("detected_operator_backends") or []) else "unknown")),
+            "tilelang": (tilelang_ver or _pv.get("tilelang") or ("detected" if "tilelang" in (extracted.get("detected_operator_backends") or []) else "unknown")),
+            "triton": (triton_ver or _pv.get("triton") or ("detected" if "triton_amd" in (extracted.get("detected_operator_backends") or []) else "unknown")),
             "hipblaslt": (hipblaslt_ver or ("detected" if "hipblaslt" in (extracted.get("detected_operator_backends") or []) else "unknown")),
         }
+        if _pv.get("torch"):
+            profile["extracted_versions"]["torch"] = _pv["torch"]
+        if _pv.get("mori"):
+            profile["extracted_versions"]["mori"] = _pv["mori"]
+        if _pv.get("sgl_kernel"):
+            profile["extracted_versions"]["sgl_kernel"] = _pv["sgl_kernel"]
         profile["extraction_metadata"] = {
             "source_docker_image": from_docker or None,
             "source_rootfs": os.path.abspath(from_rootfs) if from_rootfs else None,

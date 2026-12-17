@@ -283,6 +283,60 @@ def main():
         print(f"  vLLM V1 (mixed, block=16, spec_cap=8): User={vl_res['interactivity']:.1f} tok/s | "
               f"Graph+PW={vl_res['graph_hit_pct']+vl_res['piecewise_pct']:.1f}% | Mix={vl_res['mixed_step_pct']:.1f}% | "
               f"SpecOff={vl_res['spec_disabled_pct']:.1f}% | Weights={vl_res['hbm_budget']['weights_per_gpu_gb']}GB | DPImb={vl_res['dp_imbalance_ratio']:.2f}x")
+
+        # 5. Probe overlay: SGLang 0.5.19+ declares ServerArgs as a msgspec.Struct (not a dataclass),
+        #    so the CPU-only probe feeds scalar defaults via inspect.signature -> _apply_probe_overlay.
+        from modules.framework_graph.src.image_extractor import _apply_probe_overlay
+        ext_p, prv_p = {}, {}
+        probe = {
+            "versions": {"sglang": "0.5.19.dev20260915+g1895cabfa8", "aiter": "0.1.21.dev48"},
+            "server_args": {
+                "page_size": 64, "mem_fraction_static": 0.85, "chunked_prefill_size": 8192,
+                "max_running_requests": 1280, "enable_mixed_chunk": False, "schedule_policy": "fcfs",
+                "disable_radix_cache": False, "disable_overlap_schedule": False,
+                "enable_two_batch_overlap": False, "disable_cuda_graph": False,
+                "load_balance_method": "auto", "speculative_algorithm": "NEXTN",
+                "speculative_num_steps": 1, "speculative_eagle_topk": 1, "speculative_num_draft_tokens": 2,
+                "enable_eplb": False, "ep_num_redundant_experts": 0, "eplb_rebalance_num_iterations": 1000,
+            },
+        }
+        fw_ver_p, aiter_ver_p = _apply_probe_overlay(ext_p, prv_p, probe, "sglang")
+        assert fw_ver_p.startswith("0.5.19") and aiter_ver_p.startswith("0.1.21")
+        assert ext_p["kv_block_size"] == 64 and ext_p["spec_algorithm"] == "nextn"
+        assert ext_p["prefix_cache_type"] == "radix" and ext_p["tbo_enabled"] is False
+        assert "dp_lb_policy" not in ext_p, "neutral 'auto' load-balance default must not be recorded as a policy"
+        assert prv_p["kv_block_size"].startswith("python_probe:ServerArgs.page_size")
+        print("[PASS 5] Probe overlay (msgspec Struct ServerArgs defaults + package versions)")
+
+        # 6. SGLang exec probe: cuda-graph phase rules + decode bucket generator (pure functions)
+        from modules.framework_graph.src.sglang_exec_probe import (
+            _Src,
+            extract_cuda_graph,
+            generate_decode_cuda_graph_batch_sizes,
+            generate_prefill_cuda_graph_batch_sizes,
+        )
+        bs_spec = generate_decode_cuda_graph_batch_sizes(64, speculative=True, disable_padding=False)
+        assert bs_spec[0] == 1 and bs_spec[-1] == 64 and max(bs_spec) == 64 and 9 not in bs_spec
+        bs_nospec = generate_decode_cuda_graph_batch_sizes(64, speculative=False, disable_padding=False)
+        assert 12 in bs_nospec and 16 in bs_nospec and 64 in bs_nospec
+        assert generate_decode_cuda_graph_batch_sizes(8, disable_padding=True) == list(range(1, 9))
+        assert generate_prefill_cuda_graph_batch_sizes(64) == [4, 8, 12, 16, 20, 24, 28, 32, 48, 64]
+        cg_info = extract_cuda_graph(
+            _Src("/nonexistent"),
+            {"enable_dp_attention": True, "moe_a2a_backend": "mori", "spec_algorithm": "nextn"},
+            {"cuda_graph_max_bs_decode": 64},
+            "--enable-dp-attention --moe-a2a-backend mori", gpu="mi300x",
+        )
+        assert cg_info["effective"]["prefill"]["backend"] == "disabled"
+        assert cg_info["effective"]["prefill"]["first_matched_disable_rule"] == "DP attention"
+        assert cg_info["effective"]["decode"]["backend"] == "full"
+        assert cg_info["sim_overrides"]["hip_graph_mode"] == "full_decode_only"
+        assert cg_info["sim_overrides"]["hip_graph_buckets"][-1] == 64
+        assert cg_info["runtime_filter"]["alignment"] == 1
+        assert cg_info["runtime_filter"]["estimated_capture_count"] == len(cg_info["buckets"]["decode"]["bs"])
+        assert cg_info["sim_overrides"]["moe_a2a_backend"] == "mori"
+        print("[PASS 6] SGLang exec probe: HIP cuda-graph rules + decode bucket generators")
+
         print("\n=== ALL FRAMEWORK EXTRACTION & END-TO-END DES TESTS PASSED ===")
 
 
