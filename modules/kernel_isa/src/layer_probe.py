@@ -33,6 +33,7 @@ from modules.kernel_isa import (
     default_manifest_path,
     get_gpu_config,
 )
+from modules.framework_graph.src.dryrun_tracer import resolve_l3_launch_geometry_for_batch
 from modules.kernel_isa.src.fast_oracle import GPU_HW_SPECS
 from modules.serving.src.step_oracle import HeteroSimStepOracle
 
@@ -115,6 +116,45 @@ def _resolve_gpu_hw_metrics(
     }
 
 
+def _find_l3_op_for_probe(
+    exec_graph: Optional[Dict[str, Any]],
+    probe_name: str,
+    op_type: str,
+    is_moe: bool,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(exec_graph, dict):
+        return None
+    primary_list = exec_graph.get("moe_layer_ops") if is_moe else exec_graph.get("dense_layer_ops")
+    fallback_list = exec_graph.get("dense_layer_ops") if is_moe else exec_graph.get("moe_layer_ops")
+    candidates = list(primary_list or []) + list(fallback_list or [])
+    if not candidates:
+        return None
+
+    pname = probe_name.lower()
+    if "qkv_o_proj" in pname:
+        for op in candidates:
+            if op.get("op_type") == "gemm" and any(k in str(op.get("name", "")).lower() for k in ("qkv", "q_a", "q_b", "o_proj")):
+                return op
+        return next((op for op in candidates if op.get("op_type") == "gemm"), None)
+    if "mla" in pname or "paged_attn" in pname or "fmha" in pname or op_type == "attn":
+        return next((op for op in candidates if op.get("op_type") in ("mla_attn", "gqa_attn")), None)
+    if "fmoe_stage2" in pname:
+        return next((op for op in candidates if op.get("op_type") == "fmoe_s2"), None) or next((op for op in candidates if op.get("op_type") == "fmoe"), None)
+    if "fmoe" in pname or op_type == "fmoe":
+        return next((op for op in candidates if op.get("op_type") == "fmoe"), None)
+    if "dense_mlp" in pname:
+        return next((op for op in candidates if "dense_" in str(op.get("name", "")).lower()), None) or next((op for op in candidates if op.get("op_type") == "gemm"), None)
+    if "rmsnorm" in pname or op_type == "glue":
+        return next((op for op in candidates if op.get("op_type") == "glue"), None)
+    if "alltoall" in pname or "ep_" in pname:
+        return next((op for op in candidates if op.get("op_type") in ("comm_ep_dispatch", "comm_ep_combine")), None)
+    if "allreduce" in pname or op_type == "comm":
+        return next((op for op in candidates if op.get("op_type") == "comm_tp_allreduce"), None) or next(
+            (op for op in candidates if str(op.get("op_type", "")).startswith("comm_")), None
+        )
+    return None
+
+
 def _classify_operator(
     name: str,
     phase: str,
@@ -127,6 +167,8 @@ def _classify_operator(
     co_kernel: str = "",
     cycles: int = 0,
     is_comm: bool = False,
+    launch_geometry: Optional[Dict[str, Any]] = None,
+    l3_op_id: str = "",
 ) -> Dict[str, Any]:
     lat = max(0.01, float(latency_us))
     flops_g = flops / 1e9
@@ -166,7 +208,7 @@ def _classify_operator(
         mall_hit_pct = round(max(35.0, min(94.0, 84.0 * (hw["mall_mb"] / max(hw["mall_mb"], ws_mb)))), 1)
         occ_waves = round(min(hw["max_waves_cu"], max(8.0, hw["max_waves_cu"] * 0.65)), 1)
 
-    return {
+    rec = {
         "name": name,
         "phase": phase,
         "op_type": op_type,
@@ -186,6 +228,11 @@ def _classify_operator(
         "active_waves_per_cu": occ_waves,
         "bottleneck": bottleneck,
     }
+    if l3_op_id:
+        rec["l3_op_id"] = l3_op_id
+    if isinstance(launch_geometry, dict):
+        rec["launch_geometry"] = launch_geometry
+    return rec
 
 
 def _run_optional_l1_cycle_sample(
@@ -417,6 +464,45 @@ def run_layer_probe(
 
     operators: List[Dict[str, Any]] = []
 
+    gfx_arch = str(gpu_cfg.get("gfx_arch") or "gfx942")
+    exec_graph = bundle.execution_graph if isinstance(bundle.execution_graph, dict) else {}
+    hw_cus = max(1, int(hw["cus"]))
+
+    def _l3_geom_for(probe_name: str, op_type: str, phase: str) -> tuple[Optional[Dict[str, Any]], str]:
+        l3_op = _find_l3_op_for_probe(exec_graph, probe_name, op_type, is_moe)
+        if not l3_op:
+            return None, ""
+        batch_toks = M_pf if phase == "prefill" else M_dec
+        seq_l = max(256, int(isl // 2)) if phase == "prefill" else dec_kv
+        geom = resolve_l3_launch_geometry_for_batch(
+            l3_op,
+            batch_tokens=batch_toks,
+            model=m,
+            gfx_arch=gfx_arch,
+            seq_len=seq_l,
+            cus=hw_cus,
+        )
+        return geom, str(l3_op.get("op_id") or "")
+
+    def _add_op(
+        name: str,
+        phase: str,
+        op_type: str,
+        role: str,
+        latency_us: float,
+        flops: float,
+        hbm_bytes: float,
+        co_kernel: str = "",
+        cycles: int = 0,
+        is_comm: bool = False,
+    ) -> None:
+        geom, l3_oid = _l3_geom_for(name, op_type, phase)
+        operators.append(_classify_operator(
+            name, phase, op_type, role, latency_us, flops, hbm_bytes, hw,
+            co_kernel=co_kernel, cycles=cycles, is_comm=is_comm,
+            launch_geometry=geom, l3_op_id=l3_oid,
+        ))
+
     def _gemm_co_key(p: str) -> str:
         pl = p.lower()
         if pl in ("fp4", "mxfp4"):
@@ -433,19 +519,17 @@ def run_layer_probe(
     proj_N_eff = (q_lora + kv_lora + qk_rope + heads_local * head_dim) if is_mla else ((2 * heads_local + 2 * kv_heads_local) * head_dim)
     proj_flops_dec = 2.0 * M_dec * proj_N_eff * H
     proj_bytes_dec = proj_N_eff * H * w_bpe + M_dec * (H + proj_N_eff) * act_bpe
-    operators.append(_classify_operator(
+    _add_op(
         "qkv_o_proj_decode", "decode", "gemm", _gemm_co_key(prec),
-        dec_layer["proj"], proj_flops_dec, proj_bytes_dec, hw,
-        co_kernel=gemm_co_name,
-    ))
+        dec_layer["proj"], proj_flops_dec, proj_bytes_dec, co_kernel=gemm_co_name,
+    )
 
     proj_flops_pf = 2.0 * M_pf * proj_N_eff * H
     proj_bytes_pf = proj_N_eff * H * w_bpe + M_pf * (H + proj_N_eff) * act_bpe
-    operators.append(_classify_operator(
+    _add_op(
         "qkv_o_proj_prefill", "prefill", "gemm", _gemm_co_key(prec),
-        pf_layer["proj"], proj_flops_pf, proj_bytes_pf, hw,
-        co_kernel=gemm_co_name,
-    ))
+        pf_layer["proj"], proj_flops_pf, proj_bytes_pf, co_kernel=gemm_co_name,
+    )
 
     # Attention (Decode & Prefill)
     if is_mla:
@@ -463,15 +547,15 @@ def run_layer_probe(
         attn_role = "paged_attn"
         attn_co = str(gpu_cfg.get("paged_attn", "paged_attn"))
 
-    operators.append(_classify_operator(
+    _add_op(
         "mla_decode" if is_mla else "paged_attn_decode", "decode", "attn", attn_role,
-        dec_layer["attn"], attn_flops_dec, attn_bytes_dec, hw, co_kernel=attn_co,
-    ))
-    operators.append(_classify_operator(
+        dec_layer["attn"], attn_flops_dec, attn_bytes_dec, co_kernel=attn_co,
+    )
+    _add_op(
         f"{'mla' if is_mla else 'fmha'}_prefill", "prefill", "attn", "fmha_prefill",
-        pf_layer["attn"], attn_flops_pf, attn_bytes_pf, hw,
+        pf_layer["attn"], attn_flops_pf, attn_bytes_pf,
         co_kernel=str(gpu_cfg.get("fmha_prefill", "fmha_prefill")),
-    ))
+    )
 
     # FFN / MoE (Decode & Prefill)
     if is_moe:
@@ -485,50 +569,48 @@ def run_layer_probe(
         s1_bytes_dec = act_exp_dec * (2 * moe_inter) * H * w_bpe + toks_routed_dec * (H + 2 * moe_inter) * act_bpe
         s2_flops_dec = 2.0 * toks_routed_dec * H * moe_inter
         s2_bytes_dec = act_exp_dec * H * moe_inter * w_bpe + toks_routed_dec * (moe_inter + H) * act_bpe
-        operators.append(_classify_operator(
+        _add_op(
             "fmoe_stage1_decode", "decode", "fmoe", "fmoe_s1",
-            s1_us_dec, s1_flops_dec, s1_bytes_dec, hw,
+            s1_us_dec, s1_flops_dec, s1_bytes_dec,
             co_kernel=str(gpu_cfg.get("fmoe_fp8", "fmoe_stage1")),
-        ))
-        operators.append(_classify_operator(
+        )
+        _add_op(
             "fmoe_stage2_decode", "decode", "fmoe", "fmoe_s2",
-            s2_us_dec, s2_flops_dec, s2_bytes_dec, hw,
+            s2_us_dec, s2_flops_dec, s2_bytes_dec,
             co_kernel=str(gpu_cfg.get("fmoe_fp8_s2", gpu_cfg.get("fmoe_fp8", "fmoe_stage2"))),
-        ))
+        )
         pf_moe_flops = 2.0 * toks_routed_pf * (3 * moe_inter) * H
         pf_moe_bytes = act_exp_pf * (3 * moe_inter) * H * w_bpe + toks_routed_pf * (H + 2 * moe_inter) * act_bpe
-        operators.append(_classify_operator(
+        _add_op(
             "fmoe_fused_prefill", "prefill", "fmoe", "fmoe_prefill",
-            pf_layer["ffn"], pf_moe_flops, pf_moe_bytes, hw,
+            pf_layer["ffn"], pf_moe_flops, pf_moe_bytes,
             co_kernel=str(gpu_cfg.get("fmoe_fp8", "fmoe_prefill")),
-        ))
+        )
     else:
         ffn_flops_dec = 2.0 * M_dec * (3 * dense_inter) * H
         ffn_bytes_dec = (3 * dense_inter) * H * w_bpe + M_dec * (2 * H + 2 * dense_inter) * act_bpe
         ffn_flops_pf = 2.0 * M_pf * (3 * dense_inter) * H
         ffn_bytes_pf = (3 * dense_inter) * H * w_bpe + M_pf * (2 * H + 2 * dense_inter) * act_bpe
-        operators.append(_classify_operator(
+        _add_op(
             "dense_mlp_decode", "decode", "gemm", "dense_ffn",
-            dec_layer["ffn"], ffn_flops_dec, ffn_bytes_dec, hw,
-            co_kernel=gemm_co_name,
-        ))
-        operators.append(_classify_operator(
+            dec_layer["ffn"], ffn_flops_dec, ffn_bytes_dec, co_kernel=gemm_co_name,
+        )
+        _add_op(
             "dense_mlp_prefill", "prefill", "gemm", "dense_ffn",
-            pf_layer["ffn"], ffn_flops_pf, ffn_bytes_pf, hw,
-            co_kernel=gemm_co_name,
-        ))
+            pf_layer["ffn"], ffn_flops_pf, ffn_bytes_pf, co_kernel=gemm_co_name,
+        )
 
     # Glue / Norm / RoPE / Quant (Decode & Prefill)
     glue_bytes_dec = M_dec * H * 6.0 * (2.0 if is_moe else 1.0)
     glue_bytes_pf = M_pf * H * 6.0 * (2.0 if is_moe else 1.0)
-    operators.append(_classify_operator(
+    _add_op(
         "rmsnorm_rope_quant_decode", "decode", "glue", "glue_fused",
-        dec_layer["glue"], glue_bytes_dec * 3.0, glue_bytes_dec, hw, co_kernel="fused_rmsnorm_fp8_rope",
-    ))
-    operators.append(_classify_operator(
+        dec_layer["glue"], glue_bytes_dec * 3.0, glue_bytes_dec, co_kernel="fused_rmsnorm_fp8_rope",
+    )
+    _add_op(
         "rmsnorm_rope_quant_prefill", "prefill", "glue", "glue_fused",
-        pf_layer["glue"], glue_bytes_pf * 3.0, glue_bytes_pf, hw, co_kernel="fused_rmsnorm_fp8_rope",
-    ))
+        pf_layer["glue"], glue_bytes_pf * 3.0, glue_bytes_pf, co_kernel="fused_rmsnorm_fp8_rope",
+    )
 
     # Collective Communication (Decode & Prefill)
     if dec_layer["comm"] > 0 or pf_layer["comm"] > 0:
@@ -536,15 +618,15 @@ def run_layer_probe(
         comm_bytes_dec = (M_dec * topk * H * 2.0) if ep_size > 1 else (M_dec * H * 4.0)
         comm_bytes_pf = (M_pf * topk * H * 2.0) if ep_size > 1 else (M_pf * H * 4.0)
         if dec_layer["comm"] > 0:
-            operators.append(_classify_operator(
+            _add_op(
                 f"{comm_label}_decode", "decode", "comm", comm_label,
-                dec_layer["comm"], 0.0, comm_bytes_dec, hw, co_kernel="rccl/mori_collective", is_comm=True,
-            ))
+                dec_layer["comm"], 0.0, comm_bytes_dec, co_kernel="rccl/mori_collective", is_comm=True,
+            )
         if pf_layer["comm"] > 0:
-            operators.append(_classify_operator(
+            _add_op(
                 f"{comm_label}_prefill", "prefill", "comm", comm_label,
-                pf_layer["comm"], 0.0, comm_bytes_pf, hw, co_kernel="rccl/mori_collective", is_comm=True,
-            ))
+                pf_layer["comm"], 0.0, comm_bytes_pf, co_kernel="rccl/mori_collective", is_comm=True,
+            )
 
     # 3. Aggregate L1 Microarch Telemetry (Compute/HBM utilization, stall decomposition, power, optional cycle trace)
     decode_ops = [op for op in operators if op["phase"] == "decode"]
@@ -646,6 +728,14 @@ def run_layer_probe(
             "prefill": prefill_breakdown,
             "dominant_decode_bottleneck": dom_bn_label,
             "dominant_decode_bottleneck_pct": dom_bn_pct,
+            "launch_geometry_source": next(
+                (
+                    op["launch_geometry"]["source"]
+                    for op in operators
+                    if isinstance(op.get("launch_geometry"), dict) and op["launch_geometry"].get("source")
+                ),
+                "l3_framework_graph",
+            ),
             "operators": operators,
         },
         "l1_summary": {

@@ -530,6 +530,20 @@ export interface LayerIoProbeResult {
   error?: string;
 }
 
+export interface LaunchGeometry {
+  grid: [number, number, number];
+  block: [number, number, number];
+  threads_per_block: number;
+  total_blocks: number;
+  total_threads: number;
+  wavefront_size: number;
+  waves_per_block: number;
+  tile?: number[];
+  shared_mem_bytes?: number;
+  ref_batch_tokens?: number;
+  source: string;
+}
+
 export interface LayerOperatorTelemetry {
   name: string;
   phase: 'decode' | 'prefill';
@@ -549,6 +563,8 @@ export interface LayerOperatorTelemetry {
   mall_hit_pct: number;
   active_waves_per_cu: number;
   bottleneck: 'compute' | 'hbm' | 'comm' | 'launch';
+  l3_op_id?: string;
+  launch_geometry?: LaunchGeometry;
 }
 
 export interface LayerPhaseBreakdown {
@@ -601,6 +617,7 @@ export interface LayerComputeProbeResult {
     prefill: LayerPhaseBreakdown;
     dominant_decode_bottleneck: string;
     dominant_decode_bottleneck_pct: number;
+    launch_geometry_source?: string;
     operators: LayerOperatorTelemetry[];
   };
   l1_summary: {
@@ -722,12 +739,17 @@ export interface FrameworkBundleOpPreview {
   co_role?: string;
   co_kernel?: string;
   bound_co?: boolean;
+  bound_prefill_co?: string;
   parallel_scope?: string;
   stream?: string;
   graph_capture?: string;
+  overlap_group?: string;
   deps?: string[];
   overlap?: boolean;
   shape_hint?: string;
+  params?: Record<string, unknown>;
+  launch_geometry?: LaunchGeometry;
+  prefill_launch_geometry?: LaunchGeometry;
 }
 
 export interface FrameworkBundlePreview {
@@ -738,6 +760,7 @@ export interface FrameworkBundlePreview {
   gfx_arch: string;
   model_spec: Record<string, unknown>;
   framework_profile: Record<string, unknown>;
+  framework_features?: Record<string, unknown>;
   hbm_budget: HbmBudget;
   topology: Record<string, unknown>;
   provenance: Record<string, unknown>;
@@ -755,6 +778,7 @@ export interface SimulationRunPayload {
   report: E2EPipelineReport;
   markdown: string;
   run_id: string;
+  created_at?: string;
   artifact_dir: string;
   artifacts: ArtifactEntry[];
   framework_bundle?: FrameworkBundlePreview | null;
@@ -771,6 +795,26 @@ export interface SimulationRunPayload {
   };
   cli_command?: string;
   input_source?: InputSourceMode;
+  request_snapshot?: Partial<SimulationRequest>;
+}
+
+export interface SavedRunSummary {
+  run_id: string;
+  created_at: string;
+  profile: string;
+  framework: string;
+  model: string;
+  gpu: string;
+  parallel: string;
+  input_source: InputSourceMode | string;
+  modes: ModuleModes;
+  peak_tot_per_gpu: number;
+  peak_interactivity: number;
+  min_ttft_p50_ms: number;
+  elapsed_s: number;
+  num_points: number;
+  artifact_dir: string;
+  has_payload: boolean;
 }
 
 // Standalone Layer Request & Response Contracts (L1 ~ L4)
@@ -1426,3 +1470,165 @@ export interface AlignmentReport {
     }>;
   };
 }
+
+// L2/L1 Control Flow Graph (CFG) Inspector Types
+
+export type CfgEdgeKind = 'fallthrough' | 'uncond' | 'loop_back' | 'branch_taken' | 'exit_guard';
+
+export type CfgFilterMode = 'all' | 'primary_loop' | 'hot_path';
+
+export interface KernelCfgOpItem {
+  pc: string;
+  op: string;
+  group: 'MFMA' | 'VMEM' | 'LDS' | 'ALU' | 'SALU' | 'SYNC' | 'CTRL' | 'OTHER';
+  detail: string;
+  bytes: number;
+}
+
+export interface KernelCfgTerminator {
+  kind: 'fallthrough' | 'br' | 'cbr_loop' | 'cbr_prob' | 'exit';
+  target_label: string;
+  target_block_id: string;
+  trip: number;
+  prob: number;
+  is_exit_guard: boolean;
+  div: boolean;
+}
+
+export interface KernelCfgBlock {
+  id: string;
+  idx: number;
+  label: string;
+  aliases: string[];
+  start_pc: string;
+  end_pc: string;
+  start_pc_int: number;
+  end_pc_int: number;
+  inst_count: number;
+  inst_mix: Record<'MFMA' | 'VMEM' | 'LDS' | 'ALU' | 'SALU' | 'SYNC' | 'CTRL' | 'OTHER', number>;
+  weighted_cost: number;
+  in_primary_loop: boolean;
+  is_entry: boolean;
+  is_exit: boolean;
+  is_loop_header: boolean;
+  is_loop_latch: boolean;
+  terminator: KernelCfgTerminator;
+  sample_ops: KernelCfgOpItem[];
+  ops_truncated: boolean;
+  est_exec_count: number;
+  est_cycle_share_pct: number;
+  est_cycles: number;
+}
+
+export interface KernelCfgEdge {
+  id: string;
+  src: string;
+  dst: string;
+  src_idx: number;
+  dst_idx: number;
+  kind: CfgEdgeKind;
+  label: string;
+  prob: number;
+  trip: number;
+  is_back_edge: boolean;
+  est_traversals: number;
+}
+
+export interface KernelCfgL1Overlay {
+  arch: string;
+  fidelity: LayerMode;
+  ctas: number;
+  waves_per_cta: number;
+  cycles: number;
+  wall_us: number;
+  insts: number;
+  reqs: number;
+  ipc: number;
+  dvfs_freq_ghz: number;
+  power_w: number;
+  sqc_hit: number;
+  sqc_miss: number;
+  sqc_pf: number;
+  sqc_hit_pct: number;
+  sl1_hit: number;
+  sl1_miss: number;
+  sl1_hit_pct: number;
+  simt_div_branches: number;
+  l1_hit: number;
+  l1_miss: number;
+  l2_hit: number;
+  hbm: number;
+  utcl1_hit_pct: number;
+  utcl2_hit_pct: number;
+  rf_rd_bank_conflicts: number;
+  rf_wb_bank_conflicts: number;
+  roofline: string;
+  stalls: Record<string, number>;
+  inst_mix: Record<string, number>;
+  host_engine_ms: number;
+  elapsed_host_s: number;
+}
+
+export interface KernelCfgData {
+  metadata: {
+    co_file: string;
+    co_path: string;
+    kernel_name: string;
+    arch_hint: 'gfx942' | 'gfx950' | 'shared';
+    vgprs: number;
+    agprs: number;
+    sgprs: number;
+    lds_bytes: number;
+    total_insts: number;
+    cfg_blocks: number;
+    cfg_edges: number;
+    cfg_loops: number;
+    cond_branches: number;
+    primary_loop_blocks: number;
+    primary_loop_insts: number;
+    primary_loop_pc: string;
+    prim_mfma_count: number;
+    prim_exit_guards: number;
+    raw_edges: number;
+    summary: Record<string, number>;
+    params: {
+      loop_iters: number;
+      branch_prob: number;
+      primary_loop_only: boolean;
+      ctas: number;
+      waves_per_cta: number;
+      arch: string;
+      fidelity: LayerMode;
+    };
+  };
+  blocks: KernelCfgBlock[];
+  edges: KernelCfgEdge[];
+  l1_overlay: KernelCfgL1Overlay | null;
+  l1_error: string | null;
+  htr_preview: {
+    lines: string[];
+    total_lines: number;
+    truncated: boolean;
+  };
+}
+
+export interface KernelCfgRequest {
+  co_file: string;
+  loop_iters: number;
+  branch_prob: number;
+  primary_loop_only: boolean;
+  run_l1_sim: boolean;
+  arch: string;
+  fidelity: LayerMode;
+  ctas: number;
+  waves_per_cta: number;
+}
+
+export interface KernelCfgResponse {
+  run_id: string;
+  artifact_dir: string;
+  artifacts: ArtifactEntry[];
+  cli_command: string;
+  cfg: KernelCfgData;
+}
+

@@ -39,6 +39,7 @@ from .src.op_catalog import (
 from .src.resource_planner import ResourcePlan, detect_host_resources, plan_simulation_resources
 from .analyzer import analyze_kernel_cost_report, compare_kernel_modes, format_markdown_report
 from .src.l2_io import L2IoEngine, format_io_report_markdown, plan_collective
+from .src.cfg_inspector import extract_kernel_cfg
 
 __all__ = [
     "ARCH_E2E_KERNEL_COUNTS",
@@ -81,4 +82,5 @@ __all__ = [
     "L2IoEngine",
     "format_io_report_markdown",
     "plan_collective",
+    "extract_kernel_cfg",
 ]

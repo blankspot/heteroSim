@@ -1,0 +1,371 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Clock,
+  FolderOpen,
+  History,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+} from 'lucide-react';
+import type {
+  CatalogResponse,
+  SavedRunSummary,
+  SimulationRequest,
+  SimulationRunPayload,
+} from '../types';
+import { formatFixed } from '../utils/simFormat';
+import { sortRows, toggleSort, type SortState } from '../utils/tableSort';
+import { SimulationResultViewer } from './SimulationResultViewer';
+import { SortableTh } from './SortableTh';
+
+interface ResultsHistoryViewProps {
+  catalog: CatalogResponse;
+  latestRunPayload: SimulationRunPayload | null;
+  initialRunId?: string | null;
+  refreshSignal: number;
+  onLoadConfigIntoSimulator: (partial: Partial<SimulationRequest>) => void;
+  onOpenStandaloneLayer: (layer: 'l1' | 'l2' | 'l3' | 'l4', bundlePath?: string) => void;
+  onOpenSimulator: () => void;
+}
+
+function formatRunTimestamp(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso.slice(0, 19).replace('T', ' ');
+    return d.toLocaleString(undefined, {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return iso;
+  }
+}
+
+export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
+  catalog,
+  latestRunPayload,
+  initialRunId,
+  refreshSignal,
+  onLoadConfigIntoSimulator,
+  onOpenStandaloneLayer,
+  onOpenSimulator,
+}) => {
+  const [runs, setRuns] = useState<SavedRunSummary[]>([]);
+  const [loadingList, setLoadingList] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(
+    initialRunId ?? latestRunPayload?.run_id ?? null
+  );
+  const [selectedPayload, setSelectedPayload] = useState<SimulationRunPayload | null>(
+    latestRunPayload
+  );
+  const [loadingRun, setLoadingRun] = useState(false);
+  const [runError, setRunError] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const [sort, setSort] = useState<
+    SortState<'created_at' | 'model' | 'gpu' | 'peak_tot' | 'peak_inter' | 'min_ttft' | 'elapsed_s' | 'points'> | null
+  >({ key: 'created_at', dir: 'desc' });
+
+  const fetchRunPayload = useCallback(
+    async (runId: string) => {
+      if (latestRunPayload && latestRunPayload.run_id === runId) {
+        setSelectedPayload(latestRunPayload);
+        setRunError(null);
+        return;
+      }
+      setLoadingRun(true);
+      setRunError(null);
+      try {
+        const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`);
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        setSelectedPayload(data as SimulationRunPayload);
+      } catch (err) {
+        setRunError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoadingRun(false);
+      }
+    },
+    [latestRunPayload]
+  );
+
+  const fetchRunsList = useCallback(async () => {
+    setLoadingList(true);
+    setListError(null);
+    try {
+      const res = await fetch('/api/runs');
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      const list = Array.isArray(data.runs) ? (data.runs as SavedRunSummary[]) : [];
+      setRuns(list);
+      return list;
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : String(err));
+      return [] as SavedRunSummary[];
+    } finally {
+      setLoadingList(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    fetchRunsList().then((list) => {
+      if (!active) return;
+      const targetId =
+        initialRunId && list.some((r) => r.run_id === initialRunId)
+          ? initialRunId
+          : selectedRunId && list.some((r) => r.run_id === selectedRunId)
+            ? selectedRunId
+            : latestRunPayload?.run_id ?? list[0]?.run_id ?? null;
+      if (targetId) {
+        setSelectedRunId(targetId);
+        fetchRunPayload(targetId);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [refreshSignal, initialRunId]);
+
+  const handleSelectRun = (runId: string) => {
+    setSelectedRunId(runId);
+    fetchRunPayload(runId);
+  };
+
+  const handleDeleteRun = async (runId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setDeletingId(runId);
+    try {
+      const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' });
+      if (!res.ok) return;
+      const next = runs.filter((r) => r.run_id !== runId);
+      setRuns(next);
+      if (selectedRunId === runId) {
+        const fallback = next[0]?.run_id ?? null;
+        setSelectedRunId(fallback);
+        if (fallback) {
+          fetchRunPayload(fallback);
+        } else {
+          setSelectedPayload(null);
+        }
+      }
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const filteredAndSortedRuns = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const filtered = q
+      ? runs.filter((r) =>
+          `${r.run_id} ${r.model} ${r.gpu} ${r.framework} ${r.parallel} ${r.profile}`
+            .toLowerCase()
+            .includes(q)
+        )
+      : runs;
+    return sortRows(filtered, sort, {
+      created_at: (r) => r.created_at,
+      model: (r) => r.model,
+      gpu: (r) => `${r.gpu} ${r.parallel}`,
+      peak_tot: (r) => r.peak_tot_per_gpu,
+      peak_inter: (r) => r.peak_interactivity,
+      min_ttft: (r) => r.min_ttft_p50_ms,
+      elapsed_s: (r) => r.elapsed_s,
+      points: (r) => r.num_points,
+    });
+  }, [runs, search, sort]);
+
+  return (
+    <div className="space-y-5">
+      {/* Saved Simulation Run History Table */}
+      <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <History className="w-4 h-4 text-slate-700" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Saved Simulation Results History ({runs.length})
+              </h2>
+              <p className="text-xs text-slate-500">
+                Browse, sort, and inspect any previously completed E2E run — decoupled from the Simulator configuration panel.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                aria-label="Filter saved runs"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter model, GPU, run ID..."
+                className="h-8 pl-8 pr-3 text-xs border border-slate-300 rounded-md bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/15 w-52"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchRunsList()}
+              className="h-8 px-2.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+            <button
+              type="button"
+              onClick={onOpenSimulator}
+              className="h-8 px-3 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md inline-flex items-center gap-1.5"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              New Simulation
+            </button>
+          </div>
+        </div>
+
+        {listError && (
+          <div className="px-4 py-2.5 bg-rose-50 text-rose-800 text-xs border-b border-rose-200">
+            {listError}
+          </div>
+        )}
+
+        {filteredAndSortedRuns.length === 0 ? (
+          <div className="py-10 px-6 text-center text-xs text-slate-500 space-y-2">
+            <FolderOpen className="w-6 h-6 mx-auto text-slate-300" />
+            <div>
+              {loadingList
+                ? 'Loading saved simulation runs...'
+                : runs.length === 0
+                  ? 'No saved simulation runs found yet. Run a simulation in the Simulator tab and it will appear here automatically.'
+                  : 'No saved runs match your filter.'}
+            </div>
+          </div>
+        ) : (
+          <div className="overflow-x-auto max-h-64 overflow-y-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500 z-10">
+                <tr>
+                  <SortableTh label="Run / Time" sortKey="created_at" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" className="py-2 px-3 whitespace-nowrap" />
+                  <SortableTh label="Model & Framework" sortKey="model" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-3 whitespace-nowrap" />
+                  <SortableTh label="GPU / Parallel" sortKey="gpu" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-3 whitespace-nowrap" />
+                  <th className="py-2 px-2 font-medium whitespace-nowrap">Modes (L3/L2/L4)</th>
+                  <SortableTh label="Peak Tot/GPU" sortKey="peak_tot" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                  <SortableTh label="Peak Inter" sortKey="peak_inter" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                  <SortableTh label="Min TTFT" sortKey="min_ttft" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                  <SortableTh label="Pts" sortKey="points" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                  <SortableTh label="Time" sortKey="elapsed_s" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                  <th className="py-2 px-3 font-medium text-right whitespace-nowrap">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
+                {filteredAndSortedRuns.map((run) => {
+                  const isSelected = run.run_id === selectedRunId;
+                  return (
+                    <tr
+                      key={run.run_id}
+                      onClick={() => handleSelectRun(run.run_id)}
+                      className={`cursor-pointer transition-colors ${
+                        isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50/80'
+                      }`}
+                    >
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        <div className={`font-semibold ${isSelected ? 'text-blue-900' : 'text-slate-900'}`}>
+                          {run.run_id}
+                        </div>
+                        <div className="text-[10px] text-slate-500 flex items-center gap-1">
+                          <Clock className="w-2.5 h-2.5" />
+                          {formatRunTimestamp(run.created_at)}
+                        </div>
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        <div className="text-slate-900 font-semibold">{run.model}</div>
+                        <div className="text-[10px] text-slate-500">{run.framework} · {run.profile}</div>
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        <div className="text-slate-900">{run.gpu}</div>
+                        <div className="text-[10px] text-slate-500 uppercase">{run.parallel}</div>
+                      </td>
+                      <td className="py-2 px-2 text-[10px] text-slate-600 whitespace-nowrap">
+                        {run.modes?.framework_graph ?? 'fast'}/{run.modes?.kernel_isa ?? 'fast'}/{run.modes?.serving ?? 'cycle'}
+                      </td>
+                      <td className="py-2 px-2 text-right font-semibold text-rose-700 whitespace-nowrap">
+                        {formatFixed(run.peak_tot_per_gpu, 1)}
+                      </td>
+                      <td className="py-2 px-2 text-right font-semibold text-slate-900 whitespace-nowrap">
+                        {formatFixed(run.peak_interactivity, 1)}
+                      </td>
+                      <td className="py-2 px-2 text-right text-slate-700 whitespace-nowrap">
+                        {formatFixed(run.min_ttft_p50_ms, 0)} ms
+                      </td>
+                      <td className="py-2 px-2 text-right text-slate-600 whitespace-nowrap">
+                        {run.num_points}
+                      </td>
+                      <td className="py-2 px-2 text-right text-slate-600 whitespace-nowrap">
+                        {formatFixed(run.elapsed_s, 1)}s
+                      </td>
+                      <td className="py-2 px-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          disabled={deletingId === run.run_id}
+                          onClick={(e) => handleDeleteRun(run.run_id, e)}
+                          title="Delete saved run"
+                          className="p-1 text-slate-400 hover:text-rose-700 rounded hover:bg-rose-50 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Full-Width Selected Simulation Result Inspection Workspace */}
+      {loadingRun ? (
+        <div className="bg-white border border-slate-200 rounded-lg py-16 text-center text-sm text-slate-500">
+          Loading saved simulation payload ({selectedRunId})...
+        </div>
+      ) : runError ? (
+        <div className="bg-rose-50 border border-rose-200 rounded-lg p-4 text-xs text-rose-900">
+          Failed to load run {selectedRunId}: {runError}
+        </div>
+      ) : selectedPayload ? (
+        <SimulationResultViewer
+          catalog={catalog}
+          runPayload={selectedPayload}
+          onOpenStandaloneLayer={onOpenStandaloneLayer}
+          headerAction={
+            selectedPayload.request_snapshot ? (
+              <button
+                type="button"
+                onClick={() => onLoadConfigIntoSimulator(selectedPayload.request_snapshot!)}
+                className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded inline-flex items-center gap-1"
+              >
+                <SlidersHorizontal className="w-3 h-3" />
+                Load Config
+              </button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <div className="bg-white border border-slate-200 rounded-lg py-14 px-6 text-center text-sm text-slate-500">
+          Select a saved simulation run above to inspect its E2E metrics, Model Architecture, PyTorch Compute Graph, CUDA/HIP Graph, L2/L1 kernels, and artifacts.
+        </div>
+      )}
+    </div>
+  );
+};

@@ -21,6 +21,8 @@ import type {
   SimulationRequest,
 } from '../types';
 import { formatFixed, formatSignedPct, parseConcurrencies } from '../utils/simFormat';
+import { sortRows, toggleSort, type SortState } from '../utils/tableSort';
+import { SortableTh } from './SortableTh';
 
 interface CompareViewProps {
   catalog: CatalogResponse;
@@ -132,6 +134,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
     serving: 'fast',
   });
   const [formError, setFormError] = useState<string | null>(null);
+  const [tableSort, setTableSort] = useState<SortState | null>(null);
 
   const handleProfileChange = (nextProfile: string) => {
     setProfile(nextProfile);
@@ -560,58 +563,127 @@ export const CompareView: React.FC<CompareViewProps> = ({
               <h3 className="text-sm font-semibold text-slate-900">Per-Concurrency Delta Table</h3>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left border-collapse">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                    <th className="py-2.5 px-4 font-medium">Conc</th>
-                    <th className="py-2.5 px-3 font-medium text-right">{result.label_a} Inter</th>
-                    <th className="py-2.5 px-3 font-medium text-right">{result.label_b} Inter</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Inter Diff%</th>
-                    <th className="py-2.5 px-3 font-medium text-right">{result.label_a} Tot/GPU</th>
-                    <th className="py-2.5 px-3 font-medium text-right">{result.label_b} Tot/GPU</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Tot Diff%</th>
-                    <th className="py-2.5 px-4 font-medium text-right">TTFT P50 (A / B ms)</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-                  {result.rows.map((r, idx) => {
-                    const rowLabel =
-                      r.point_label != null && r.point_label !== ''
-                        ? /^\d+$/.test(r.point_label)
-                          ? `C=${r.point_label}`
-                          : r.point_label
-                        : r.concurrency != null
-                          ? `C=${r.concurrency}`
-                          : `#${idx + 1}`;
-                    return (
-                      <tr key={`${rowLabel}-${idx}`} className="hover:bg-slate-50/70">
-                        <td className="py-2.5 px-4 font-semibold text-slate-900">{rowLabel}</td>
-                        <td className="py-2.5 px-3 text-right text-slate-700">
-                          {formatFixed(r.a_interactivity, 2)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-slate-900">
-                          {formatFixed(r.b_interactivity, 2)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-amber-700">
-                          {formatSignedPct(r.inter_diff_pct, 1)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-slate-700">
-                          {formatFixed(r.a_tot_tok_s_gpu, 1)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-slate-900">
-                          {formatFixed(r.b_tot_tok_s_gpu, 1)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-rose-700">
-                          {formatSignedPct(r.tot_diff_pct, 1)}
-                        </td>
-                        <td className="py-2.5 px-4 text-right text-slate-700">
-                          {formatFixed(r.a_ttft_p50_ms, 1)} / {formatFixed(r.b_ttft_p50_ms, 1)}
-                        </td>
+              {(() => {
+                const sortedRows = sortRows(result.rows, tableSort, {
+                  conc: (r) => r.concurrency ?? r.point_label ?? '',
+                  a_inter: (r) => r.a_interactivity ?? 0,
+                  b_inter: (r) => r.b_interactivity ?? 0,
+                  inter_diff: (r) => r.inter_diff_pct ?? 0,
+                  a_tot: (r) => r.a_tot_tok_s_gpu ?? 0,
+                  b_tot: (r) => r.b_tot_tok_s_gpu ?? 0,
+                  tot_diff: (r) => r.tot_diff_pct ?? 0,
+                  ttft: (r) => r.a_ttft_p50_ms ?? 0,
+                });
+                return (
+                  <table className="w-full text-xs text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                        <SortableTh
+                          label="Conc"
+                          sortKey="conc"
+                          sort={tableSort}
+                          onSort={(k) => setTableSort((p) => toggleSort(p, k))}
+                          className="py-2.5 px-4"
+                        />
+                        <SortableTh
+                          label={`${result.label_a} Inter`}
+                          sortKey="a_inter"
+                          sort={tableSort}
+                          onSort={(k) => setTableSort((p) => toggleSort(p, k))}
+                          align="right"
+                          className="py-2.5 px-3"
+                        />
+                        <SortableTh
+                          label={`${result.label_b} Inter`}
+                          sortKey="b_inter"
+                          sort={tableSort}
+                          onSort={(k) => setTableSort((p) => toggleSort(p, k))}
+                          align="right"
+                          className="py-2.5 px-3"
+                        />
+                        <SortableTh
+                          label="Inter Diff%"
+                          sortKey="inter_diff"
+                          sort={tableSort}
+                          onSort={(k) => setTableSort((p) => toggleSort(p, k))}
+                          align="right"
+                          className="py-2.5 px-3"
+                        />
+                        <SortableTh
+                          label={`${result.label_a} Tot/GPU`}
+                          sortKey="a_tot"
+                          sort={tableSort}
+                          onSort={(k) => setTableSort((p) => toggleSort(p, k))}
+                          align="right"
+                          className="py-2.5 px-3"
+                        />
+                        <SortableTh
+                          label={`${result.label_b} Tot/GPU`}
+                          sortKey="b_tot"
+                          sort={tableSort}
+                          onSort={(k) => setTableSort((p) => toggleSort(p, k))}
+                          align="right"
+                          className="py-2.5 px-3"
+                        />
+                        <SortableTh
+                          label="Tot Diff%"
+                          sortKey="tot_diff"
+                          sort={tableSort}
+                          onSort={(k) => setTableSort((p) => toggleSort(p, k))}
+                          align="right"
+                          className="py-2.5 px-3"
+                        />
+                        <SortableTh
+                          label="TTFT P50 (A / B ms)"
+                          sortKey="ttft"
+                          sort={tableSort}
+                          onSort={(k) => setTableSort((p) => toggleSort(p, k))}
+                          align="right"
+                          className="py-2.5 px-4"
+                        />
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                      {sortedRows.map((r, idx) => {
+                        const rowLabel =
+                          r.point_label != null && r.point_label !== ''
+                            ? /^\d+$/.test(r.point_label)
+                              ? `C=${r.point_label}`
+                              : r.point_label
+                            : r.concurrency != null
+                              ? `C=${r.concurrency}`
+                              : `#${idx + 1}`;
+                        return (
+                          <tr key={`${rowLabel}-${idx}`} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-4 font-semibold text-slate-900">{rowLabel}</td>
+                            <td className="py-2.5 px-3 text-right text-slate-700">
+                              {formatFixed(r.a_interactivity, 2)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-900">
+                              {formatFixed(r.b_interactivity, 2)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-amber-700">
+                              {formatSignedPct(r.inter_diff_pct, 1)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-700">
+                              {formatFixed(r.a_tot_tok_s_gpu, 1)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-900">
+                              {formatFixed(r.b_tot_tok_s_gpu, 1)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-rose-700">
+                              {formatSignedPct(r.tot_diff_pct, 1)}
+                            </td>
+                            <td className="py-2.5 px-4 text-right text-slate-700">
+                              {formatFixed(r.a_ttft_p50_ms, 1)} / {formatFixed(r.b_ttft_p50_ms, 1)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                );
+              })()}
             </div>
           </div>
         </>

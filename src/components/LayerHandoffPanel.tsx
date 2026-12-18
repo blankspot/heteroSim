@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FolderOpen,
   FileText,
+  GitBranch,
 } from 'lucide-react';
 import {
   Bar,
@@ -28,6 +29,16 @@ import type {
   SimulationRunPayload,
 } from '../types';
 import { computeHbmBreakdown, formatCompactTokens, formatFixed } from '../utils/simFormat';
+import {
+  formatCompactCount,
+  formatGridBlockSummary,
+  sortRows,
+  toggleSort,
+  type SortState,
+} from '../utils/tableSort';
+import { FrameworkGraphsPanel } from './FrameworkGraphsPanel';
+import { KernelCfgModal } from './KernelCfgPanel';
+import { SortableTh } from './SortableTh';
 
 export type HandoffTab = 'l3' | 'l2' | 'l1' | 'l4' | 'files';
 
@@ -42,8 +53,10 @@ interface LayerHandoffPanelProps {
   markdown?: string;
   controlledTab?: HandoffTab;
   hideHeaderAndTabs?: boolean;
+  availableCoFiles?: string[];
   onInspectArtifact: (artifact: ArtifactEntry) => void;
   onOpenStandaloneLayer?: (layer: 'l1' | 'l2' | 'l3' | 'l4', bundlePath?: string) => void;
+  onNavigateLayer?: (layer: 'l2' | 'l1' | 'l4') => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -80,19 +93,34 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
   frameworkBundle,
   layerIoProbe,
   layerComputeProbe,
+  resolvedHwSummary,
   artifactDir,
   artifacts = [],
   markdown = '',
   controlledTab,
   hideHeaderAndTabs = false,
+  availableCoFiles = [],
   onInspectArtifact,
   onOpenStandaloneLayer,
+  onNavigateLayer,
 }) => {
   const [internalTab, setInternalTab] = useState<HandoffTab>('l3');
+  const [cfgModal, setCfgModal] = useState<{ coFile: string; operatorLabel: string } | null>(null);
   const activeTab = controlledTab ?? internalTab;
   const [opView, setOpView] = useState<'moe' | 'dense' | 'tail' | 'mtp'>('moe');
   const [l2PhaseFilter, setL2PhaseFilter] = useState<'all' | 'decode' | 'prefill'>('all');
   const [copiedDir, setCopiedDir] = useState(false);
+
+  const [l3Sort, setL3Sort] = useState<SortState<'idx' | 'name' | 'op_type' | 'threads' | 'scope' | 'capture' | 'deps'> | null>(null);
+  const [l2Sort, setL2Sort] = useState<SortState<'name' | 'phase' | 'threads' | 'latency' | 'flops' | 'hbm' | 'ai' | 'bottleneck'> | null>(null);
+  const [ioLinkSort, setIoLinkSort] = useState<SortState<'link_id' | 'link_type' | 'util' | 'bytes'> | null>(null);
+  const [artSort, setArtSort] = useState<SortState<'layer' | 'name' | 'size'> | null>(null);
+  const [l1KernelSort, setL1KernelSort] = useState<
+    SortState<'name' | 'cycles' | 'tflops' | 'hbm' | 'cache' | 'waves' | 'bottleneck'> | null
+  >(null);
+  const [l1DieSort, setL1DieSort] = useState<
+    SortState<'die_id' | 'kind' | 'gpu' | 'tx' | 'rx' | 'hbm' | 'fabric'> | null
+  >(null);
 
   const fw = report.framework_summary;
   const ks = report.kernel_summary;
@@ -175,6 +203,58 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
     if (l2PhaseFilter === 'all') return l2.operators;
     return l2.operators.filter((op) => op.phase === l2PhaseFilter);
   }, [l2, l2PhaseFilter]);
+
+  const l3SortedOps = useMemo(() => {
+    const indexed = opsToDisplay.map((op, idx) => ({ op, idx }));
+    return sortRows(indexed, l3Sort, {
+      idx: (r) => r.idx,
+      name: (r) => r.op.name,
+      op_type: (r) => r.op.op_type,
+      threads: (r) => r.op.launch_geometry?.total_threads ?? 0,
+      scope: (r) => `${r.op.parallel_scope ?? ''}:${r.op.stream ?? ''}`,
+      capture: (r) => r.op.graph_capture ?? '',
+      deps: (r) => r.op.deps?.length ?? 0,
+    });
+  }, [opsToDisplay, l3Sort]);
+
+  const l2SortedOps = useMemo(() => {
+    return sortRows(l2FilteredOps, l2Sort, {
+      name: (op) => op.name,
+      phase: (op) => op.phase,
+      threads: (op) => op.launch_geometry?.total_threads ?? 0,
+      latency: (op) => op.latency_us,
+      flops: (op) => op.flops_gflop,
+      hbm: (op) => op.hbm_bytes_mb,
+      ai: (op) => op.arithmetic_intensity,
+      bottleneck: (op) => op.bottleneck,
+    });
+  }, [l2FilteredOps, l2Sort]);
+
+  const sortedIoLinks = useMemo(() => {
+    const links = layerIoProbe?.bottleneck_links ?? [];
+    return sortRows(links, ioLinkSort, {
+      link_id: (lk) => lk.link_id,
+      link_type: (lk) => lk.link_type,
+      util: (lk) => lk.utilization_pct,
+      bytes: (lk) => lk.bytes_mb,
+    });
+  }, [layerIoProbe?.bottleneck_links, ioLinkSort]);
+
+  const sortedArtifacts = useMemo(() => {
+    return sortRows(artifacts, artSort, {
+      layer: (a) => a.layer,
+      name: (a) => a.name,
+      size: (a) => a.size_bytes,
+    });
+  }, [artifacts, artSort]);
+
+  const handleGraphNavigate = (layer: 'l2' | 'l1' | 'l4') => {
+    if (onNavigateLayer) {
+      onNavigateLayer(layer);
+    } else {
+      setInternalTab(layer);
+    }
+  };
 
   const l2TopOpsChart = useMemo(() => {
     return [...l2FilteredOps]
@@ -378,6 +458,17 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
             </section>
           )}
 
+          {/* Interactive Model Architecture, PyTorch Compute Graph & CUDA/HIP Graph Panel */}
+          {frameworkBundle && (
+            <FrameworkGraphsPanel
+              bundle={frameworkBundle}
+              computeProbe={layerComputeProbe}
+              ioProbe={layerIoProbe}
+              onOpenCfg={(coFile, opLabel) => setCfgModal({ coFile, operatorLabel: opLabel ?? coFile })}
+              onNavigateLayer={handleGraphNavigate}
+            />
+          )}
+
           {/* L3 Visual Row: Op-Type Composition Chart + Per-GPU HBM Footprint */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <section className="bg-white border border-slate-200 rounded-lg p-4 space-y-2.5">
@@ -529,48 +620,81 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
               </div>
             </div>
 
-            {opsToDisplay.length > 0 ? (
-              <div className="overflow-x-auto border border-slate-200 rounded-md max-h-72 overflow-y-auto">
+            {l3SortedOps.length > 0 ? (
+              <div className="overflow-x-auto border border-slate-200 rounded-md max-h-80 overflow-y-auto">
                 <table className="w-full text-left border-collapse text-[11px]">
-                  <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500 z-10">
                     <tr>
-                      <th className="py-1.5 px-2 font-medium w-7">#</th>
-                      <th className="py-1.5 px-2 font-medium">Operator / Bound Role</th>
-                      <th className="py-1.5 px-2 font-medium">Type</th>
-                      <th className="py-1.5 px-2 font-medium">Scope · Stream</th>
-                      <th className="py-1.5 px-2 font-medium">Capture</th>
-                      <th className="py-1.5 px-2 font-medium text-right">Deps</th>
+                      <SortableTh label="#" sortKey="idx" sort={l3Sort} onSort={(k, d) => setL3Sort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2 w-9" />
+                      <SortableTh label="Operator / Bound Role" sortKey="name" sort={l3Sort} onSort={(k, d) => setL3Sort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2" />
+                      <SortableTh label="Type" sortKey="op_type" sort={l3Sort} onSort={(k, d) => setL3Sort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2" />
+                      <SortableTh label="L3 Grid × Block / Threads" sortKey="threads" sort={l3Sort} onSort={(k, d) => setL3Sort((p) => toggleSort(p, k, d))} defaultDir="desc" className="py-1.5 px-2" />
+                      <SortableTh label="Scope · Stream" sortKey="scope" sort={l3Sort} onSort={(k, d) => setL3Sort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2" />
+                      <SortableTh label="Capture" sortKey="capture" sort={l3Sort} onSort={(k, d) => setL3Sort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2" />
+                      <SortableTh label="Deps" sortKey="deps" sort={l3Sort} onSort={(k, d) => setL3Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-2" />
+                      <th className="py-1.5 px-2 font-medium text-right">Refs</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 font-mono text-[10.5px]">
-                    {opsToDisplay.map((op, idx) => (
-                      <tr key={`${op.op_id ?? op.name}-${idx}`} className="hover:bg-slate-50/70">
-                        <td className="py-1.5 px-2 text-slate-400 tabular-nums align-top">{idx + 1}</td>
-                        <td className="py-1.5 px-2 max-w-[180px]">
-                          <div className="text-slate-900 font-medium truncate" title={op.name}>
-                            {op.name}
-                          </div>
-                          <div
-                            className="text-[10px] text-slate-500 truncate"
-                            title={op.co_kernel || op.co_role || ''}
-                          >
-                            {op.co_kernel ? formatShortCo(op.co_kernel) : op.co_role ?? 'analytic'}
-                          </div>
-                        </td>
-                        <td className="py-1.5 px-2 text-slate-600 whitespace-nowrap align-top">{op.op_type}</td>
-                        <td className="py-1.5 px-2 text-slate-600 whitespace-nowrap align-top">
-                          {(op.parallel_scope ?? 'local').replace('dp_rank_local', 'dp_local')}
-                          {op.stream ? ` · ${op.stream.replace('compute_', '')}` : ''}
-                        </td>
-                        <td className="py-1.5 px-2 text-slate-600 whitespace-nowrap align-top">
-                          {(op.graph_capture ?? '—').replace('hip_graph', 'graph')}
-                          {op.overlap ? ' · ovl' : ''}
-                        </td>
-                        <td className="py-1.5 px-2 text-right text-slate-500 tabular-nums align-top">
-                          {op.deps?.length ?? 0}
-                        </td>
-                      </tr>
-                    ))}
+                    {l3SortedOps.map(({ op, idx }) => {
+                      const rawCo = op.co_kernel ? op.co_kernel.split('/').pop() ?? '' : '';
+                      const hasRealCo = Boolean(rawCo && rawCo.endsWith('.co'));
+                      return (
+                        <tr key={`${op.op_id ?? op.name}-${idx}`} className="hover:bg-slate-50/70">
+                          <td className="py-1.5 px-2 text-slate-400 tabular-nums align-top">{idx + 1}</td>
+                          <td className="py-1.5 px-2 max-w-[180px]">
+                            <div className="text-slate-900 font-medium truncate" title={op.name}>
+                              {op.name}
+                            </div>
+                            <div
+                              className="text-[10px] text-slate-500 truncate"
+                              title={op.co_kernel || op.co_role || ''}
+                            >
+                              {op.co_kernel ? formatShortCo(op.co_kernel) : op.co_role ?? 'analytic'}
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2 text-slate-600 whitespace-nowrap align-top">{op.op_type}</td>
+                          <td className="py-1.5 px-2 text-slate-700 whitespace-nowrap align-top tabular-nums">
+                            {op.launch_geometry ? (
+                              <div>
+                                <div>{formatGridBlockSummary(op.launch_geometry)}</div>
+                                <div className="text-[10px] text-slate-500">
+                                  {formatCompactCount(op.launch_geometry.total_threads)} thr · {op.launch_geometry.waves_per_block}w
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-1.5 px-2 text-slate-600 whitespace-nowrap align-top">
+                            {(op.parallel_scope ?? 'local').replace('dp_rank_local', 'dp_local')}
+                            {op.stream ? ` · ${op.stream.replace('compute_', '')}` : ''}
+                          </td>
+                          <td className="py-1.5 px-2 text-slate-600 whitespace-nowrap align-top">
+                            {(op.graph_capture ?? '—').replace('hip_graph', 'graph')}
+                            {op.overlap ? ' · ovl' : ''}
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-slate-500 tabular-nums align-top">
+                            {op.deps?.length ?? 0}
+                          </td>
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap align-top">
+                            {hasRealCo ? (
+                              <button
+                                type="button"
+                                onClick={() => setCfgModal({ coFile: rawCo, operatorLabel: op.name })}
+                                title={`Inspect ISA CFG: ${rawCo}`}
+                                className="px-1.5 py-0.5 text-[10px] font-sans font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded inline-flex items-center gap-0.5"
+                              >
+                                <GitBranch className="w-2.5 h-2.5" />
+                                CFG
+                              </button>
+                            ) : (
+                              <span className="text-slate-300">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -770,7 +894,8 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
                     L2 Operator Kernel Simulation Table (Mode: {ks.mode} · {ks.oracle_sim_calls} calls / {sv.oracle_hits} step cache hits)
                   </h3>
                   <p className="text-[11px] text-slate-500">
-                    Per-operator simulated latency, FLOPs, HBM traffic, arithmetic intensity, and bottleneck classification
+                    Per-operator latency, L3-exported grid/block/threads geometry (source:{' '}
+                    <code className="font-mono text-blue-700">{l2.launch_geometry_source ?? 'l3_framework_graph'}</code>), FLOPs, HBM traffic &amp; bottleneck
                   </p>
                 </div>
                 <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-md">
@@ -793,44 +918,83 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
                 <table className="w-full text-left border-collapse text-[11px]">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
-                      <th className="py-1.5 px-2 font-medium">Operator / Bound .co</th>
-                      <th className="py-1.5 px-1.5 font-medium">Phase</th>
-                      <th className="py-1.5 px-1.5 font-medium text-right">Latency</th>
-                      <th className="py-1.5 px-1.5 font-medium text-right">FLOPs</th>
-                      <th className="py-1.5 px-1.5 font-medium text-right">HBM MB</th>
-                      <th className="py-1.5 px-1.5 font-medium text-right">AI</th>
-                      <th className="py-1.5 px-2 font-medium text-right">Bound</th>
+                      <SortableTh label="Operator / Bound .co" sortKey="name" sort={l2Sort} onSort={(k, d) => setL2Sort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2" />
+                      <SortableTh label="Phase" sortKey="phase" sort={l2Sort} onSort={(k, d) => setL2Sort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-1.5" />
+                      <SortableTh label="Grid × Block / Threads" sortKey="threads" sort={l2Sort} onSort={(k, d) => setL2Sort((p) => toggleSort(p, k, d))} defaultDir="desc" className="py-1.5 px-1.5" />
+                      <SortableTh label="Latency" sortKey="latency" sort={l2Sort} onSort={(k, d) => setL2Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-1.5" />
+                      <SortableTh label="FLOPs" sortKey="flops" sort={l2Sort} onSort={(k, d) => setL2Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-1.5" />
+                      <SortableTh label="HBM MB" sortKey="hbm" sort={l2Sort} onSort={(k, d) => setL2Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-1.5" />
+                      <SortableTh label="AI" sortKey="ai" sort={l2Sort} onSort={(k, d) => setL2Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-1.5" />
+                      <SortableTh label="Bound" sortKey="bottleneck" sort={l2Sort} onSort={(k, d) => setL2Sort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-1.5 px-2" />
+                      <th className="py-1.5 px-2 font-medium text-right">CFG</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 font-mono text-[10.5px] tabular-nums">
-                    {l2FilteredOps.map((op, idx) => (
-                      <tr key={`${op.name}-${idx}`} className="hover:bg-slate-50/70">
-                        <td className="py-1.5 px-2 max-w-[205px]">
-                          <div className="text-slate-900 font-medium truncate" title={op.name}>
-                            {op.name}
-                          </div>
-                          <div className="text-[10px] text-slate-500 truncate" title={op.co_kernel}>
-                            {formatShortCo(op.co_kernel)}
-                          </div>
-                        </td>
-                        <td className="py-1.5 px-1.5 text-slate-600 capitalize align-top">{op.phase}</td>
-                        <td className="py-1.5 px-1.5 text-right font-semibold text-slate-900 whitespace-nowrap align-top">
-                          {formatFixed(op.latency_us, 1)} us
-                        </td>
-                        <td className="py-1.5 px-1.5 text-right text-slate-700 whitespace-nowrap align-top">
-                          {op.flops_gflop > 0 ? `${formatFixed(op.flops_gflop, 0)} G` : '—'}
-                        </td>
-                        <td className="py-1.5 px-1.5 text-right text-slate-700 whitespace-nowrap align-top">
-                          {formatFixed(op.hbm_bytes_mb, 0)}
-                        </td>
-                        <td className="py-1.5 px-1.5 text-right text-slate-600 whitespace-nowrap align-top">
-                          {op.arithmetic_intensity > 0 ? formatFixed(op.arithmetic_intensity, 0) : '—'}
-                        </td>
-                        <td className={`py-1.5 px-2 text-right uppercase whitespace-nowrap align-top ${bottleneckBadgeClass(op.bottleneck)}`}>
-                          {op.bottleneck}
-                        </td>
-                      </tr>
-                    ))}
+                    {l2SortedOps.map((op, idx) => {
+                      const rawBase = op.co_kernel ? op.co_kernel.split('/').pop() ?? '' : '';
+                      const hasRealCo =
+                        Boolean(rawBase) &&
+                        rawBase.endsWith('.co') &&
+                        (availableCoFiles.length === 0 || availableCoFiles.includes(rawBase));
+                      return (
+                        <tr key={`${op.name}-${idx}`} className="hover:bg-slate-50/70">
+                          <td className="py-1.5 px-2 max-w-[190px]">
+                            <div className="text-slate-900 font-medium truncate" title={op.name}>
+                              {op.name}
+                            </div>
+                            <div className="text-[10px] text-slate-500 truncate" title={op.co_kernel}>
+                              {formatShortCo(op.co_kernel)}
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-1.5 text-slate-600 capitalize align-top">{op.phase}</td>
+                          <td className="py-1.5 px-1.5 text-slate-700 whitespace-nowrap align-top">
+                            {op.launch_geometry ? (
+                              <div>
+                                <div>{formatGridBlockSummary(op.launch_geometry)}</div>
+                                <div className="text-[10px] text-slate-500">
+                                  {formatCompactCount(op.launch_geometry.total_threads)}T ·{' '}
+                                  <span className="text-blue-700">
+                                    {op.launch_geometry.source === 'l3_framework_graph' ? 'L3' : op.launch_geometry.source}
+                                  </span>
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-1.5 px-1.5 text-right font-semibold text-slate-900 whitespace-nowrap align-top">
+                            {formatFixed(op.latency_us, 1)} us
+                          </td>
+                          <td className="py-1.5 px-1.5 text-right text-slate-700 whitespace-nowrap align-top">
+                            {op.flops_gflop > 0 ? `${formatFixed(op.flops_gflop, 0)} G` : '—'}
+                          </td>
+                          <td className="py-1.5 px-1.5 text-right text-slate-700 whitespace-nowrap align-top">
+                            {formatFixed(op.hbm_bytes_mb, 0)}
+                          </td>
+                          <td className="py-1.5 px-1.5 text-right text-slate-600 whitespace-nowrap align-top">
+                            {op.arithmetic_intensity > 0 ? formatFixed(op.arithmetic_intensity, 0) : '—'}
+                          </td>
+                          <td className={`py-1.5 px-2 text-right uppercase whitespace-nowrap align-top ${bottleneckBadgeClass(op.bottleneck)}`}>
+                            {op.bottleneck}
+                          </td>
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap align-top">
+                            {hasRealCo ? (
+                              <button
+                                type="button"
+                                aria-label={`Inspect CFG for ${op.name} (${rawBase})`}
+                                onClick={() => setCfgModal({ coFile: rawBase, operatorLabel: op.name })}
+                                className="px-2 py-0.5 text-[10px] font-sans font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded inline-flex items-center gap-1 transition-colors"
+                              >
+                                <GitBranch className="w-2.5 h-2.5" />
+                                CFG
+                              </button>
+                            ) : (
+                              <span className="text-slate-300">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1013,20 +1177,20 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
                     </div>
                   )}
 
-                  {layerIoProbe.bottleneck_links && layerIoProbe.bottleneck_links.length > 0 && (
+                  {sortedIoLinks.length > 0 && (
                     <div className="overflow-x-auto border border-slate-200 rounded">
                       <table className="w-full text-left border-collapse text-xs">
                         <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                           <tr>
-                            <th className="py-1.5 px-3 font-medium">Bottleneck Link</th>
-                            <th className="py-1.5 px-3 font-medium">Link Type</th>
-                            <th className="py-1.5 px-3 font-medium text-right">Utilization</th>
-                            <th className="py-1.5 px-3 font-medium text-right">Traffic (MB)</th>
+                            <SortableTh label="Bottleneck Link" sortKey="link_id" sort={ioLinkSort} onSort={(k, d) => setIoLinkSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-3" />
+                            <SortableTh label="Link Type" sortKey="link_type" sort={ioLinkSort} onSort={(k, d) => setIoLinkSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-3" />
+                            <SortableTh label="Utilization" sortKey="util" sort={ioLinkSort} onSort={(k, d) => setIoLinkSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-3" />
+                            <SortableTh label="Traffic (MB)" sortKey="bytes" sort={ioLinkSort} onSort={(k, d) => setIoLinkSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-3" />
                             <th className="py-1.5 px-3 font-medium text-right">Credit Stalls / ECN</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
-                          {layerIoProbe.bottleneck_links.map((lk, idx) => (
+                          {sortedIoLinks.map((lk, idx) => (
                             <tr key={`${lk.link_id}-${idx}`}>
                               <td className="py-1.5 px-3 text-slate-900">{lk.link_id}</td>
                               <td className="py-1.5 px-3 text-slate-600">{lk.link_type}</td>
@@ -1274,58 +1438,71 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
                 </p>
               </div>
               <div className="overflow-x-auto border border-slate-200 rounded-md">
-                <table className="w-full text-left border-collapse text-[11px]">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                    <tr>
-                      <th className="py-1.5 px-2 font-medium">Kernel</th>
-                      <th className="py-1.5 px-1.5 font-medium text-right">Cycles</th>
-                      <th className="py-1.5 px-1.5 font-medium text-right">TFLOPS</th>
-                      <th className="py-1.5 px-1.5 font-medium text-right">HBM GB/s</th>
-                      <th className="py-1.5 px-1.5 font-medium text-right">L2/MALL</th>
-                      <th className="py-1.5 px-1.5 font-medium text-right">Waves</th>
-                      <th className="py-1.5 px-2 font-medium text-right">Bound</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 font-mono text-[10.5px] tabular-nums">
-                    {l2.operators.map((op, idx) => (
-                      <tr key={`${op.name}-${idx}`} className="hover:bg-slate-50/70">
-                        <td className="py-1.5 px-2 text-slate-900 font-medium truncate max-w-[155px]" title={op.name}>
-                          {op.name.replace('_dispatch_combine', '')}
-                        </td>
-                        <td className="py-1.5 px-1.5 text-right text-slate-700 whitespace-nowrap">
-                          {op.cycles >= 1_000_000
-                            ? `${(op.cycles / 1_000_000).toFixed(2)}M`
-                            : `${(op.cycles / 1_000).toFixed(0)}K`}
-                        </td>
-                        <td className="py-1.5 px-1.5 text-right whitespace-nowrap">
-                          {op.achieved_tflops > 0 ? (
-                            <span>
-                              <strong className="text-slate-900">{formatFixed(op.achieved_tflops, 0)}</strong>{' '}
-                              <span className="text-slate-500">({formatFixed(op.compute_util_pct, 0)}%)</span>
-                            </span>
-                          ) : (
-                            '—'
-                          )}
-                        </td>
-                        <td className="py-1.5 px-1.5 text-right whitespace-nowrap">
-                          <strong className="text-slate-900">{formatFixed(op.achieved_hbm_gbs, 0)}</strong>{' '}
-                          <span className="text-slate-500">({formatFixed(op.hbm_util_pct, 0)}%)</span>
-                        </td>
-                        <td className="py-1.5 px-1.5 text-right text-slate-700 whitespace-nowrap">
-                          {op.op_type === 'comm'
-                            ? '—'
-                            : `${formatFixed(op.l2_hit_pct, 0)}/${formatFixed(op.mall_hit_pct, 0)}%`}
-                        </td>
-                        <td className="py-1.5 px-1.5 text-right text-slate-700 whitespace-nowrap">
-                          {formatFixed(op.active_waves_per_cu, 1)}
-                        </td>
-                        <td className={`py-1.5 px-2 text-right uppercase whitespace-nowrap ${bottleneckBadgeClass(op.bottleneck)}`}>
-                          {op.bottleneck}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                {(() => {
+                  const sortedL1Kernels = sortRows(l2.operators, l1KernelSort, {
+                    name: (op) => op.name,
+                    cycles: (op) => op.cycles,
+                    tflops: (op) => op.achieved_tflops,
+                    hbm: (op) => op.achieved_hbm_gbs,
+                    cache: (op) => op.l2_hit_pct,
+                    waves: (op) => op.active_waves_per_cu,
+                    bottleneck: (op) => op.bottleneck,
+                  });
+                  return (
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                        <tr>
+                          <SortableTh label="Kernel" sortKey="name" sort={l1KernelSort} onSort={(k) => setL1KernelSort((p) => toggleSort(p, k))} className="py-1.5 px-2" />
+                          <SortableTh label="Cycles" sortKey="cycles" sort={l1KernelSort} onSort={(k) => setL1KernelSort((p) => toggleSort(p, k))} align="right" className="py-1.5 px-1.5" />
+                          <SortableTh label="TFLOPS" sortKey="tflops" sort={l1KernelSort} onSort={(k) => setL1KernelSort((p) => toggleSort(p, k))} align="right" className="py-1.5 px-1.5" />
+                          <SortableTh label="HBM GB/s" sortKey="hbm" sort={l1KernelSort} onSort={(k) => setL1KernelSort((p) => toggleSort(p, k))} align="right" className="py-1.5 px-1.5" />
+                          <SortableTh label="L2/MALL" sortKey="cache" sort={l1KernelSort} onSort={(k) => setL1KernelSort((p) => toggleSort(p, k))} align="right" className="py-1.5 px-1.5" />
+                          <SortableTh label="Waves" sortKey="waves" sort={l1KernelSort} onSort={(k) => setL1KernelSort((p) => toggleSort(p, k))} align="right" className="py-1.5 px-1.5" />
+                          <SortableTh label="Bound" sortKey="bottleneck" sort={l1KernelSort} onSort={(k) => setL1KernelSort((p) => toggleSort(p, k))} align="right" className="py-1.5 px-2" />
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono text-[10.5px] tabular-nums">
+                        {sortedL1Kernels.map((op, idx) => (
+                          <tr key={`${op.name}-${idx}`} className="hover:bg-slate-50/70">
+                            <td className="py-1.5 px-2 text-slate-900 font-medium truncate max-w-[155px]" title={op.name}>
+                              {op.name.replace('_dispatch_combine', '')}
+                            </td>
+                            <td className="py-1.5 px-1.5 text-right text-slate-700 whitespace-nowrap">
+                              {op.cycles >= 1_000_000
+                                ? `${(op.cycles / 1_000_000).toFixed(2)}M`
+                                : `${(op.cycles / 1_000).toFixed(0)}K`}
+                            </td>
+                            <td className="py-1.5 px-1.5 text-right whitespace-nowrap">
+                              {op.achieved_tflops > 0 ? (
+                                <span>
+                                  <strong className="text-slate-900">{formatFixed(op.achieved_tflops, 0)}</strong>{' '}
+                                  <span className="text-slate-500">({formatFixed(op.compute_util_pct, 0)}%)</span>
+                                </span>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                            <td className="py-1.5 px-1.5 text-right whitespace-nowrap">
+                              <strong className="text-slate-900">{formatFixed(op.achieved_hbm_gbs, 0)}</strong>{' '}
+                              <span className="text-slate-500">({formatFixed(op.hbm_util_pct, 0)}%)</span>
+                            </td>
+                            <td className="py-1.5 px-1.5 text-right text-slate-700 whitespace-nowrap">
+                              {op.op_type === 'comm'
+                                ? '—'
+                                : `${formatFixed(op.l2_hit_pct, 0)}/${formatFixed(op.mall_hit_pct, 0)}%`}
+                            </td>
+                            <td className="py-1.5 px-1.5 text-right text-slate-700 whitespace-nowrap">
+                              {formatFixed(op.active_waves_per_cu, 1)}
+                            </td>
+                            <td className={`py-1.5 px-2 text-right uppercase whitespace-nowrap ${bottleneckBadgeClass(op.bottleneck)}`}>
+                              {op.bottleneck}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  );
+                })()}
               </div>
             </section>
           )}
@@ -1360,34 +1537,47 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
 
               {layerIoProbe.die_metrics && layerIoProbe.die_metrics.length > 0 && (
                 <div className="overflow-x-auto border border-slate-200 rounded-md max-h-56 overflow-y-auto">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500">
-                      <tr>
-                        <th className="py-1.5 px-2.5 font-medium">Die ID</th>
-                        <th className="py-1.5 px-2 font-medium">Kind</th>
-                        <th className="py-1.5 px-2 font-medium text-right">GPU</th>
-                        <th className="py-1.5 px-2 font-medium text-right">TX</th>
-                        <th className="py-1.5 px-2 font-medium text-right">RX</th>
-                        <th className="py-1.5 px-2 font-medium text-right">HBM</th>
-                        <th className="py-1.5 px-2.5 font-medium text-right">Fabric</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
-                      {layerIoProbe.die_metrics.slice(0, 8).map((dm, idx) => (
-                        <tr key={`${dm.die_id}-${idx}`} className="hover:bg-slate-50/70">
-                          <td className="py-1.5 px-2.5 text-slate-900 font-medium">{dm.die_id}</td>
-                          <td className="py-1.5 px-2 text-slate-600 uppercase">{dm.kind}</td>
-                          <td className="py-1.5 px-2 text-right text-slate-600">{dm.gpu_index}</td>
-                          <td className="py-1.5 px-2 text-right text-slate-900">{formatBytes(dm.tx_bytes)}</td>
-                          <td className="py-1.5 px-2 text-right text-slate-900">{formatBytes(dm.rx_bytes)}</td>
-                          <td className="py-1.5 px-2 text-right text-slate-700">{formatBytes(dm.hbm_bytes)}</td>
-                          <td className="py-1.5 px-2.5 text-right font-semibold text-slate-900">
-                            {formatBytes(dm.fabric_bytes)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                  {(() => {
+                    const sortedDies = sortRows(layerIoProbe.die_metrics.slice(0, 16), l1DieSort, {
+                      die_id: (dm) => dm.die_id,
+                      kind: (dm) => dm.kind,
+                      gpu: (dm) => dm.gpu_index,
+                      tx: (dm) => dm.tx_bytes,
+                      rx: (dm) => dm.rx_bytes,
+                      hbm: (dm) => dm.hbm_bytes,
+                      fabric: (dm) => dm.fabric_bytes,
+                    });
+                    return (
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500">
+                          <tr>
+                            <SortableTh label="Die ID" sortKey="die_id" sort={l1DieSort} onSort={(k) => setL1DieSort((p) => toggleSort(p, k))} className="py-1.5 px-2.5" />
+                            <SortableTh label="Kind" sortKey="kind" sort={l1DieSort} onSort={(k) => setL1DieSort((p) => toggleSort(p, k))} className="py-1.5 px-2" />
+                            <SortableTh label="GPU" sortKey="gpu" sort={l1DieSort} onSort={(k) => setL1DieSort((p) => toggleSort(p, k))} align="right" className="py-1.5 px-2" />
+                            <SortableTh label="TX" sortKey="tx" sort={l1DieSort} onSort={(k) => setL1DieSort((p) => toggleSort(p, k))} align="right" className="py-1.5 px-2" />
+                            <SortableTh label="RX" sortKey="rx" sort={l1DieSort} onSort={(k) => setL1DieSort((p) => toggleSort(p, k))} align="right" className="py-1.5 px-2" />
+                            <SortableTh label="HBM" sortKey="hbm" sort={l1DieSort} onSort={(k) => setL1DieSort((p) => toggleSort(p, k))} align="right" className="py-1.5 px-2" />
+                            <SortableTh label="Fabric" sortKey="fabric" sort={l1DieSort} onSort={(k) => setL1DieSort((p) => toggleSort(p, k))} align="right" className="py-1.5 px-2.5" />
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
+                          {sortedDies.map((dm, idx) => (
+                            <tr key={`${dm.die_id}-${idx}`} className="hover:bg-slate-50/70">
+                              <td className="py-1.5 px-2.5 text-slate-900 font-medium">{dm.die_id}</td>
+                              <td className="py-1.5 px-2 text-slate-600 uppercase">{dm.kind}</td>
+                              <td className="py-1.5 px-2 text-right text-slate-600">{dm.gpu_index}</td>
+                              <td className="py-1.5 px-2 text-right text-slate-900">{formatBytes(dm.tx_bytes)}</td>
+                              <td className="py-1.5 px-2 text-right text-slate-900">{formatBytes(dm.rx_bytes)}</td>
+                              <td className="py-1.5 px-2 text-right text-slate-700">{formatBytes(dm.hbm_bytes)}</td>
+                              <td className="py-1.5 px-2.5 text-right font-semibold text-slate-900">
+                                {formatBytes(dm.fabric_bytes)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    );
+                  })()}
                 </div>
               )}
               {onOpenStandaloneLayer && (
@@ -1492,20 +1682,20 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
             </div>
           )}
 
-          {artifacts.length > 0 ? (
+          {sortedArtifacts.length > 0 ? (
             <div className="overflow-x-auto border border-slate-200 rounded-md">
               <table className="w-full text-left border-collapse text-xs">
                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                   <tr>
-                    <th className="py-2 px-3 font-medium">Layer</th>
-                    <th className="py-2 px-3 font-medium">File</th>
+                    <SortableTh label="Layer" sortKey="layer" sort={artSort} onSort={(k, d) => setArtSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-3" />
+                    <SortableTh label="File" sortKey="name" sort={artSort} onSort={(k, d) => setArtSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-3" />
                     <th className="py-2 px-3 font-medium">Contents</th>
-                    <th className="py-2 px-3 font-medium text-right">Size</th>
+                    <SortableTh label="Size" sortKey="size" sort={artSort} onSort={(k, d) => setArtSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
                     <th className="py-2 px-3 font-medium text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {artifacts.map((art) => (
+                  {sortedArtifacts.map((art) => (
                     <tr key={art.rel_path} className="hover:bg-slate-50/70">
                       <td className="py-2 px-3 font-mono text-[11px] uppercase text-slate-600">{art.layer}</td>
                       <td className="py-2 px-3 font-mono text-[11px] text-slate-900 whitespace-nowrap">{art.name}</td>
@@ -1544,6 +1734,18 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
             </div>
           )}
         </section>
+      )}
+
+      {cfgModal && (
+        <KernelCfgModal
+          open={Boolean(cfgModal)}
+          onClose={() => setCfgModal(null)}
+          coFile={cfgModal.coFile}
+          operatorLabel={cfgModal.operatorLabel}
+          availableCoFiles={availableCoFiles}
+          arch={resolvedHwSummary?.native_simulator_gpu ?? fw.gpu ?? 'mi300x'}
+          onInspectArtifact={onInspectArtifact}
+        />
       )}
     </div>
   );

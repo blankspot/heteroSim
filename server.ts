@@ -15,13 +15,16 @@ import type {
   FrameworkBundlePreview,
   IoFabricConfig,
   JobProgress,
+  LaunchGeometry,
   LayerComputeProbeResult,
   LayerIoDieMetric,
   LayerIoProbeResult,
   LayerMode,
   ModuleModes,
   ProfileEntry,
+  SavedRunSummary,
   SimulationRequest,
+  SimulationRunPayload,
   SloTargets,
   WorkloadBucket,
 } from './src/types';
@@ -198,11 +201,11 @@ async function createRunArtifactDir(prefix: string): Promise<{
   const absDir = path.join(RUNS_UI_ROOT, runId);
   await fs.mkdir(absDir, { recursive: true });
 
-  // Prune old UI run directories beyond 24 most recent
+  // Prune old UI run directories beyond 80 most recent
   try {
     const entries = await fs.readdir(RUNS_UI_ROOT, { withFileTypes: true });
     const dirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
-    if (dirs.length > 24) {
+    if (dirs.length > 80) {
       const stats = await Promise.all(
         dirs.map(async (name) => {
           const full = path.join(RUNS_UI_ROOT, name);
@@ -211,7 +214,7 @@ async function createRunArtifactDir(prefix: string): Promise<{
         })
       );
       stats.sort((a, b) => b.mtime - a.mtime);
-      for (const old of stats.slice(24)) {
+      for (const old of stats.slice(80)) {
         await fs.rm(old.full, { recursive: true, force: true }).catch(() => {});
       }
     }
@@ -558,9 +561,27 @@ function summarizeOpRecord(raw: unknown): FrameworkBundleOpPreview {
             ? rec.kernel
             : '';
   const boundCo = Boolean(rec.bound_co || coKernel || coRole);
-  const paramsObj = rec.params && typeof rec.params === 'object' ? rec.params : rec.dims;
-  const dims = paramsObj && typeof paramsObj === 'object' ? JSON.stringify(paramsObj) : undefined;
+  const paramsObj = rec.params && typeof rec.params === 'object' ? (rec.params as Record<string, unknown>) : (rec.dims && typeof rec.dims === 'object' ? (rec.dims as Record<string, unknown>) : undefined);
+  const dims = paramsObj ? JSON.stringify(paramsObj) : undefined;
   const deps = Array.isArray(rec.deps) ? (rec.deps as unknown[]).map(String) : undefined;
+  const parseLaunchGeom = (val: unknown): LaunchGeometry | undefined => {
+    if (!val || typeof val !== 'object') return undefined;
+    const g = val as Record<string, unknown>;
+    if (!Array.isArray(g.grid) || !Array.isArray(g.block)) return undefined;
+    return {
+      grid: [Number(g.grid[0] ?? 1), Number(g.grid[1] ?? 1), Number(g.grid[2] ?? 1)],
+      block: [Number(g.block[0] ?? 1), Number(g.block[1] ?? 1), Number(g.block[2] ?? 1)],
+      threads_per_block: Number(g.threads_per_block ?? 256),
+      total_blocks: Number(g.total_blocks ?? 1),
+      total_threads: Number(g.total_threads ?? 256),
+      wavefront_size: Number(g.wavefront_size ?? 64),
+      waves_per_block: Number(g.waves_per_block ?? 4),
+      tile: Array.isArray(g.tile) ? g.tile.map(Number) : undefined,
+      shared_mem_bytes: g.shared_mem_bytes !== undefined ? Number(g.shared_mem_bytes) : undefined,
+      ref_batch_tokens: g.ref_batch_tokens !== undefined ? Number(g.ref_batch_tokens) : undefined,
+      source: String(g.source ?? 'l3_framework_graph'),
+    };
+  };
   return {
     op_id: typeof rec.op_id === 'string' ? rec.op_id : undefined,
     name: String(rec.name ?? rec.op_name ?? 'op'),
@@ -568,12 +589,17 @@ function summarizeOpRecord(raw: unknown): FrameworkBundleOpPreview {
     co_role: coRole || undefined,
     co_kernel: coKernel || undefined,
     bound_co: boundCo,
+    bound_prefill_co: typeof rec.bound_prefill_co === 'string' ? rec.bound_prefill_co : undefined,
     parallel_scope: typeof rec.parallel_scope === 'string' ? rec.parallel_scope : undefined,
     stream: typeof rec.stream === 'string' ? rec.stream : undefined,
     graph_capture: typeof rec.graph_capture === 'string' ? rec.graph_capture : undefined,
+    overlap_group: typeof rec.overlap_group === 'string' ? rec.overlap_group : undefined,
     deps,
     overlap: Boolean(rec.overlap || rec.can_overlap || rec.overlap_group),
     shape_hint: dims,
+    params: paramsObj,
+    launch_geometry: parseLaunchGeom(rec.launch_geometry),
+    prefill_launch_geometry: parseLaunchGeom(rec.prefill_launch_geometry),
   };
 }
 
@@ -595,6 +621,7 @@ async function extractFrameworkBundlePreview(bundlePath: string): Promise<Framew
       gfx_arch: String(raw.gfx_arch ?? ''),
       model_spec: (raw.model_spec as Record<string, unknown>) ?? {},
       framework_profile: (raw.framework_profile as Record<string, unknown>) ?? {},
+      framework_features: (execGraph.framework_features as Record<string, unknown>) ?? {},
       hbm_budget: (raw.hbm_budget as FrameworkBundlePreview['hbm_budget']) ?? {
         hbm_usable_gb: 0,
         weights_per_gpu_gb: 0,
@@ -2099,10 +2126,13 @@ async function createServer() {
 
       const artifacts = await collectArtifacts(artifactSpecs);
 
-      return {
-        report,
+      const typedReport = report as unknown as SimulationRunPayload['report'];
+      const createdAt = new Date().toISOString();
+      const payload: SimulationRunPayload = {
+        report: typedReport,
         markdown: mdRaw,
         run_id: runId,
+        created_at: createdAt,
         artifact_dir: relDir,
         artifacts,
         framework_bundle: frameworkBundle,
@@ -2119,7 +2149,44 @@ async function createServer() {
         },
         cli_command: ['python3', ...runArgs].join(' '),
         input_source: inputSource,
+        request_snapshot: body,
       };
+
+      try {
+        const pts = Array.isArray(typedReport?.serving_report?.results)
+          ? typedReport.serving_report.results
+          : [];
+        const peakTot = pts.reduce((acc: number, p) => Math.max(acc, Number(p?.tot_tok_s_gpu ?? 0)), 0);
+        const peakInter = pts.reduce((acc: number, p) => Math.max(acc, Number(p?.interactivity ?? 0)), 0);
+        const ttfts = pts
+          .map((p) => Number(p?.ttft_p50_ms ?? 0))
+          .filter((v: number) => Number.isFinite(v) && v > 0);
+        const minTtft = ttfts.length > 0 ? Math.min(...ttfts) : 0;
+        const summary: SavedRunSummary = {
+          run_id: runId,
+          created_at: createdAt,
+          profile: String(body.profile || typedReport?.framework_summary?.framework || 'custom'),
+          framework: String(typedReport?.framework_summary?.framework || 'unknown'),
+          model: String(typedReport?.framework_summary?.model || body.model || 'unknown'),
+          gpu: String(activeGpuSpec?.name || typedReport?.framework_summary?.gpu || body.gpu || 'unknown'),
+          parallel: String(typedReport?.framework_summary?.parallel || body.parallel || ''),
+          input_source: inputSource,
+          modes,
+          peak_tot_per_gpu: Number(peakTot.toFixed(1)),
+          peak_interactivity: Number(peakInter.toFixed(1)),
+          min_ttft_p50_ms: Number(minTtft.toFixed(1)),
+          elapsed_s: Number(Number(typedReport?.total_elapsed_s ?? 0).toFixed(2)),
+          num_points: pts.length,
+          artifact_dir: relDir,
+          has_payload: true,
+        };
+        await fs.writeFile(path.join(absDir, 'run_summary.json'), JSON.stringify(summary, null, 2), 'utf-8');
+        await fs.writeFile(path.join(absDir, 'run_payload.json'), JSON.stringify(payload), 'utf-8');
+      } catch {
+        // non-fatal persistence failure
+      }
+
+      return payload;
     };
 
     if (isAsync) {
@@ -2139,6 +2206,144 @@ async function createServer() {
       if (res.writableEnded || abortCtrl.signal.aborted) return;
       const formatted = formatPythonError(err, 'Simulation failed');
       res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Saved Simulation Run History Endpoints (GET/DELETE /api/runs)
+  // -------------------------------------------------------------------------
+
+  const SAFE_RUN_ID_RE = /^e2e-[a-zA-Z0-9._-]{4,80}$/;
+
+  async function buildSummaryFromLegacyRunDir(runId: string, absDir: string): Promise<SavedRunSummary | null> {
+    try {
+      const reportRaw = await fs.readFile(path.join(absDir, 'e2e_report.json'), 'utf-8');
+      const report = JSON.parse(reportRaw) as Record<string, any>;
+      const st = await fs.stat(path.join(absDir, 'e2e_report.json')).catch(() => null);
+      const pts = Array.isArray(report?.serving_report?.results) ? report.serving_report.results : [];
+      const peakTot = pts.reduce((acc: number, p: any) => Math.max(acc, Number(p?.tot_tok_s_gpu ?? 0)), 0);
+      const peakInter = pts.reduce((acc: number, p: any) => Math.max(acc, Number(p?.interactivity ?? 0)), 0);
+      const ttfts = pts.map((p: any) => Number(p?.ttft_p50_ms ?? 0)).filter((v: number) => Number.isFinite(v) && v > 0);
+      const minTtft = ttfts.length > 0 ? Math.min(...ttfts) : 0;
+      const fw = report?.framework_summary ?? {};
+      const modes = report?.modes ?? { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'fast' };
+      return {
+        run_id: runId,
+        created_at: st ? new Date(st.mtimeMs).toISOString() : new Date().toISOString(),
+        profile: String(report?.config?.profile ?? fw.framework ?? 'legacy'),
+        framework: String(fw.framework ?? 'unknown'),
+        model: String(fw.model ?? report?.config?.model ?? 'unknown'),
+        gpu: String(fw.gpu ?? report?.config?.gpu ?? 'unknown'),
+        parallel: String(fw.parallel ?? report?.config?.parallel ?? ''),
+        input_source: 'public',
+        modes,
+        peak_tot_per_gpu: Number(peakTot.toFixed(1)),
+        peak_interactivity: Number(peakInter.toFixed(1)),
+        min_ttft_p50_ms: Number(minTtft.toFixed(1)),
+        elapsed_s: Number(Number(report?.total_elapsed_s ?? 0).toFixed(2)),
+        num_points: pts.length,
+        artifact_dir: path.relative(REPO_ROOT, absDir).split(path.sep).join('/'),
+        has_payload: false,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  app.get('/api/runs', async (_req, res) => {
+    try {
+      await fs.mkdir(RUNS_UI_ROOT, { recursive: true });
+      const entries = await fs.readdir(RUNS_UI_ROOT, { withFileTypes: true });
+      const e2eDirs = entries.filter((e) => e.isDirectory() && SAFE_RUN_ID_RE.test(e.name));
+      const summaries: SavedRunSummary[] = [];
+      for (const dir of e2eDirs) {
+        const absDir = path.join(RUNS_UI_ROOT, dir.name);
+        try {
+          const sumRaw = await fs.readFile(path.join(absDir, 'run_summary.json'), 'utf-8');
+          const parsed = JSON.parse(sumRaw) as SavedRunSummary;
+          if (parsed && parsed.run_id) {
+            summaries.push(parsed);
+            continue;
+          }
+        } catch {
+          // fall back to legacy e2e_report.json indexing
+        }
+        const legacy = await buildSummaryFromLegacyRunDir(dir.name, absDir);
+        if (legacy) summaries.push(legacy);
+      }
+      summaries.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+      res.json({ runs: summaries.slice(0, 80) });
+    } catch (err) {
+      res.status(500).json({ error: 'Failed to list saved simulation runs', details: String(err) });
+    }
+  });
+
+  app.get('/api/runs/:runId', async (req, res) => {
+    const runId = String(req.params.runId || '');
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ error: 'Invalid runId' });
+      return;
+    }
+    const absDir = path.join(RUNS_UI_ROOT, runId);
+    try {
+      const payloadRaw = await fs.readFile(path.join(absDir, 'run_payload.json'), 'utf-8');
+      res.json(JSON.parse(payloadRaw));
+      return;
+    } catch {
+      // Fallback: reconstruct payload for legacy run directories
+    }
+    try {
+      const report = JSON.parse(await fs.readFile(path.join(absDir, 'e2e_report.json'), 'utf-8'));
+      const markdown = await fs.readFile(path.join(absDir, 'e2e_report.md'), 'utf-8').catch(() => '');
+      const frameworkBundle = await extractFrameworkBundlePreview(path.join(absDir, '01_framework_bundle.json'));
+      const layerComputeProbe = await fs
+        .readFile(path.join(absDir, '02_layer_probe.json'), 'utf-8')
+        .then((t) => JSON.parse(t) as LayerComputeProbeResult)
+        .catch(() => null);
+      const layerIoProbe = await fs
+        .readFile(path.join(absDir, '02_io_probe.json'), 'utf-8')
+        .then((t) => JSON.parse(t) as LayerIoProbeResult)
+        .catch(() => null);
+      const relDir = path.relative(REPO_ROOT, absDir).split(path.sep).join('/');
+      const artifacts = await collectArtifacts([
+        { absPath: path.join(absDir, '01_framework_bundle.json'), layer: 'l3', description: 'L3 Framework Bundle JSON' },
+        { absPath: path.join(absDir, '02_layer_probe.json'), layer: 'l2', description: 'L2/L1 Layer Probe JSON' },
+        { absPath: path.join(absDir, '02_io_probe.json'), layer: 'l2', description: 'L2-IO Collective Fabric Probe JSON' },
+        { absPath: path.join(absDir, '02_serving_report.json'), layer: 'l4', description: 'L4 Serving Report JSON' },
+        { absPath: path.join(absDir, 'e2e_report.json'), layer: 'overall', description: 'Unified E2E Report JSON' },
+        { absPath: path.join(absDir, 'e2e_report.md'), layer: 'overall', description: 'Rendered Markdown Report' },
+      ]);
+      const st = await fs.stat(path.join(absDir, 'e2e_report.json')).catch(() => null);
+      const reconstructed: SimulationRunPayload = {
+        report,
+        markdown,
+        run_id: runId,
+        created_at: st ? new Date(st.mtimeMs).toISOString() : undefined,
+        artifact_dir: relDir,
+        artifacts,
+        framework_bundle: frameworkBundle,
+        layer_io_probe: layerIoProbe,
+        layer_compute_probe: layerComputeProbe,
+        input_source: 'public',
+      };
+      res.json(reconstructed);
+    } catch {
+      res.status(404).json({ error: `Saved simulation run '${runId}' not found` });
+    }
+  });
+
+  app.delete('/api/runs/:runId', async (req, res) => {
+    const runId = String(req.params.runId || '');
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ error: 'Invalid runId' });
+      return;
+    }
+    const absDir = path.join(RUNS_UI_ROOT, runId);
+    try {
+      await fs.rm(absDir, { recursive: true, force: true });
+      res.json({ ok: true, run_id: runId });
+    } catch (err) {
+      res.status(500).json({ error: 'Failed to delete saved run', details: String(err) });
     }
   });
 
@@ -2581,6 +2786,93 @@ async function createServer() {
       res.json(result);
     } catch (err) {
       const formatted = formatPythonError(err, 'L2 Kernel ISA run failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  app.post('/api/layers/cfg', async (req, res) => {
+    const body = req.body ?? {};
+    const rawCoFile = String(body.co_file ?? '').trim();
+    const coBase = path.basename(rawCoFile);
+    if (!coBase || !coBase.endsWith('.co') || !/^[a-zA-Z0-9._-]+$/.test(coBase)) {
+      res.status(400).json({ error: 'Invalid or missing .co kernel filename.' });
+      return;
+    }
+    const coDir = path.join(REPO_ROOT, 'modules', 'kernel_isa', 'assets', 'real_aiter_co');
+    const coAbsPath = path.join(coDir, coBase);
+    try {
+      await fs.access(coAbsPath);
+    } catch {
+      res.status(404).json({ error: `AMDGPU code object not found: ${coBase}` });
+      return;
+    }
+
+    const loopIters = sanitizeInt(body.loop_iters, 1, 64, 8);
+    const branchProb = sanitizeFloat(body.branch_prob, 0, 1, 0.25);
+    const primaryLoopOnly = Boolean(body.primary_loop_only);
+    const runL1Sim = Boolean(body.run_l1_sim);
+    const allowedCfgArchs = new Set(['mi300x', 'mi325x', 'mi350x', 'mi355x', 'mi300x-hf', 'mi355x-hf']);
+    const arch = allowedCfgArchs.has(String(body.arch)) ? String(body.arch) : 'mi300x';
+    const fidelity: LayerMode = body.fidelity === 'fast' ? 'fast' : 'cycle';
+    const defaultCtas = fidelity === 'cycle' ? 4 : 16;
+    const ctas = sanitizeInt(body.ctas, 1, 64, defaultCtas);
+    const wavesPerCta = sanitizeInt(body.waves_per_cta, 1, 16, 4);
+    const threads = sanitizeInt(body.threads, 1, 8, 2);
+
+    try {
+      if (runL1Sim) {
+        await ensureHeterosimCpu();
+      }
+      const { runId, absDir, relDir } = await createRunArtifactDir('l2_cfg');
+      const args = [
+        '-W',
+        'ignore::RuntimeWarning',
+        '-m',
+        'modules.kernel_isa.src.cfg_inspector',
+        '--co',
+        coBase,
+        '--loop-iters',
+        String(loopIters),
+        '--branch-prob',
+        String(branchProb),
+        '--arch',
+        arch,
+        '--fidelity',
+        fidelity,
+        '--ctas',
+        String(ctas),
+        '--waves-per-cta',
+        String(wavesPerCta),
+        '--threads',
+        String(threads),
+        '--out-dir',
+        absDir,
+        '--json',
+      ];
+      if (primaryLoopOnly) args.push('--primary-loop-only');
+      if (runL1Sim) args.push('--run-l1-sim');
+
+      await runPythonStreamed(args, {
+        timeoutMs: runL1Sim ? 180_000 : 45_000,
+      });
+
+      const cfgJsonPath = path.join(absDir, 'cfg_graph.json');
+      const htrPath = path.join(absDir, 'cfg_trace.htr');
+      const cfg = JSON.parse(await fs.readFile(cfgJsonPath, 'utf-8'));
+      const artifacts = await collectArtifacts([
+        { absPath: cfgJsonPath, layer: 'l2', description: 'L2 Basic-Block CFG graph & L1 overlay JSON' },
+        { absPath: htrPath, layer: 'l2', description: 'Emitted compact CFG .htr trace for L1 heterosim_cpu' },
+      ]);
+
+      res.json({
+        run_id: runId,
+        artifact_dir: relDir,
+        artifacts,
+        cli_command: ['python3', ...args.filter((a) => a !== '-W' && a !== 'ignore::RuntimeWarning')].join(' '),
+        cfg,
+      });
+    } catch (err) {
+      const formatted = formatPythonError(err, 'L2/L1 CFG extraction failed');
       res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
     }
   });

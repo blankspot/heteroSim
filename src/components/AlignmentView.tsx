@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { RefreshCw, CheckCircle2, XCircle, AlertCircle, Square } from 'lucide-react';
 import type { AlignmentReport, ApiErrorState, JobProgress, LayerMode } from '../types';
 import { formatFixed, formatSignedPct } from '../utils/simFormat';
+import { sortRows, toggleSort, type SortState } from '../utils/tableSort';
+import { SortableTh } from './SortableTh';
 
 interface AlignmentViewProps {
   report: AlignmentReport | null;
@@ -29,6 +31,12 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
   onCancel,
 }) => {
   const [servingMode, setServingMode] = useState<LayerMode>('cycle');
+  const [ax1Sort, setAx1Sort] = useState<SortState | null>(null);
+  const [ax2Sort, setAx2Sort] = useState<SortState | null>(null);
+  const [ax3Sort, setAx3Sort] = useState<SortState | null>(null);
+  const [ax4Sort, setAx4Sort] = useState<SortState | null>(null);
+  const [ax6Sort, setAx6Sort] = useState<SortState | null>(null);
+  const [ax7Sort, setAx7Sort] = useState<SortState | null>(null);
 
   const axesSummary = [
     {
@@ -253,48 +261,62 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                 </span>
               </div>
               <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                      <th className="py-2.5 px-4 font-medium">GPU</th>
-                      <th className="py-2.5 px-3 font-medium text-right">Conc</th>
-                      <th className="py-2.5 px-3 font-medium text-right">Ref Inter</th>
-                      <th className="py-2.5 px-3 font-medium text-right">Sim Inter</th>
-                      <th className="py-2.5 px-3 font-medium text-right">Inter Err%</th>
-                      <th className="py-2.5 px-3 font-medium text-right">Ref Tot/Chip</th>
-                      <th className="py-2.5 px-3 font-medium text-right">Sim Tot/Chip</th>
-                      <th className="py-2.5 px-4 font-medium text-right">Tot Err%</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-                    {report.axis1.cases.map((c, idx) => (
-                      <tr key={`${c.gpu}-${c.concurrency}-${idx}`} className="hover:bg-slate-50/70">
-                        <td className="py-2.5 px-4 font-semibold uppercase text-slate-900">
-                          {c.gpu}
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-slate-700">C={c.concurrency}</td>
-                        <td className="py-2.5 px-3 text-right text-slate-600">
-                          {formatFixed(c.ref_interactivity, 1)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-slate-900">
-                          {formatFixed(c.sim_interactivity, 2)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-amber-700">
-                          {formatSignedPct(c.interactivity_err_pct, 1)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-slate-600">
-                          {formatFixed(c.ref_tot_per_chip, 0)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-slate-900">
-                          {formatFixed(c.sim_tot_per_chip, 1)}
-                        </td>
-                        <td className="py-2.5 px-4 text-right text-amber-700">
-                          {formatSignedPct(c.tot_per_chip_err_pct, 1)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                {(() => {
+                  const sorted = sortRows(report.axis1.cases, ax1Sort, {
+                    gpu: (c) => c.gpu,
+                    conc: (c) => c.concurrency,
+                    ref_inter: (c) => c.ref_interactivity,
+                    sim_inter: (c) => c.sim_interactivity,
+                    inter_err: (c) => c.interactivity_err_pct,
+                    ref_tot: (c) => c.ref_tot_per_chip,
+                    sim_tot: (c) => c.sim_tot_per_chip,
+                    tot_err: (c) => c.tot_per_chip_err_pct,
+                  });
+                  return (
+                    <table className="w-full text-xs text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                          <SortableTh label="GPU" sortKey="gpu" sort={ax1Sort} onSort={(k) => setAx1Sort((p) => toggleSort(p, k))} className="py-2.5 px-4" />
+                          <SortableTh label="Conc" sortKey="conc" sort={ax1Sort} onSort={(k) => setAx1Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                          <SortableTh label="Ref Inter" sortKey="ref_inter" sort={ax1Sort} onSort={(k) => setAx1Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                          <SortableTh label="Sim Inter" sortKey="sim_inter" sort={ax1Sort} onSort={(k) => setAx1Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                          <SortableTh label="Inter Err%" sortKey="inter_err" sort={ax1Sort} onSort={(k) => setAx1Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                          <SortableTh label="Ref Tot/Chip" sortKey="ref_tot" sort={ax1Sort} onSort={(k) => setAx1Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                          <SortableTh label="Sim Tot/Chip" sortKey="sim_tot" sort={ax1Sort} onSort={(k) => setAx1Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                          <SortableTh label="Tot Err%" sortKey="tot_err" sort={ax1Sort} onSort={(k) => setAx1Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-4" />
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                        {sorted.map((c, idx) => (
+                          <tr key={`${c.gpu}-${c.concurrency}-${idx}`} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-4 font-semibold uppercase text-slate-900">
+                              {c.gpu}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-700">C={c.concurrency}</td>
+                            <td className="py-2.5 px-3 text-right text-slate-600">
+                              {formatFixed(c.ref_interactivity, 1)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-900">
+                              {formatFixed(c.sim_interactivity, 2)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-amber-700">
+                              {formatSignedPct(c.interactivity_err_pct, 1)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-600">
+                              {formatFixed(c.ref_tot_per_chip, 0)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-900">
+                              {formatFixed(c.sim_tot_per_chip, 1)}
+                            </td>
+                            <td className="py-2.5 px-4 text-right text-amber-700">
+                              {formatSignedPct(c.tot_per_chip_err_pct, 1)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -307,38 +329,48 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                   <h3 className="text-sm font-semibold text-slate-900">{report.axis2.axis}</h3>
                 </div>
                 <div className="overflow-x-auto">
-                  <table className="w-full text-xs text-left border-collapse">
-                    <thead>
-                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                        <th className="py-2.5 px-4 font-medium">Workload</th>
-                        <th className="py-2.5 px-3 font-medium text-right">Ref Delta</th>
-                        <th className="py-2.5 px-3 font-medium text-right">Sim Delta</th>
-                        <th className="py-2.5 px-4 font-medium text-right">Preempt (TP8/DEP)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-                      {report.axis2.cases.map((c) => (
-                        <tr key={c.workload} className="hover:bg-slate-50/70">
-                          <td className="py-2.5 px-4 font-sans font-medium text-slate-900">
-                            {c.workload}
-                          </td>
-                          <td className="py-2.5 px-3 text-right text-slate-600">
-                            {formatSignedPct(c.ref_dp8ep8_vs_tp8_pct, 1)}
-                          </td>
-                          <td
-                            className={`py-2.5 px-3 text-right font-medium ${
-                              c.sign_match ? 'text-emerald-700' : 'text-rose-700'
-                            }`}
-                          >
-                            {formatSignedPct(c.sim_dp8ep8_vs_tp8_pct, 1)}
-                          </td>
-                          <td className="py-2.5 px-4 text-right text-slate-700">
-                            {c.tp8_preemptions} / {c.dep_preemptions}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                  {(() => {
+                    const sorted = sortRows(report.axis2.cases, ax2Sort, {
+                      workload: (c) => c.workload,
+                      ref_delta: (c) => c.ref_dp8ep8_vs_tp8_pct,
+                      sim_delta: (c) => c.sim_dp8ep8_vs_tp8_pct,
+                      preempt: (c) => (c.tp8_preemptions ?? 0) + (c.dep_preemptions ?? 0),
+                    });
+                    return (
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                            <SortableTh label="Workload" sortKey="workload" sort={ax2Sort} onSort={(k) => setAx2Sort((p) => toggleSort(p, k))} className="py-2.5 px-4" />
+                            <SortableTh label="Ref Delta" sortKey="ref_delta" sort={ax2Sort} onSort={(k) => setAx2Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                            <SortableTh label="Sim Delta" sortKey="sim_delta" sort={ax2Sort} onSort={(k) => setAx2Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                            <SortableTh label="Preempt (TP8/DEP)" sortKey="preempt" sort={ax2Sort} onSort={(k) => setAx2Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-4" />
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                          {sorted.map((c) => (
+                            <tr key={c.workload} className="hover:bg-slate-50/70">
+                              <td className="py-2.5 px-4 font-sans font-medium text-slate-900">
+                                {c.workload}
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-slate-600">
+                                {formatSignedPct(c.ref_dp8ep8_vs_tp8_pct, 1)}
+                              </td>
+                              <td
+                                className={`py-2.5 px-3 text-right font-medium ${
+                                  c.sign_match ? 'text-emerald-700' : 'text-rose-700'
+                                }`}
+                              >
+                                {formatSignedPct(c.sim_dp8ep8_vs_tp8_pct, 1)}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-slate-700">
+                                {c.tp8_preemptions} / {c.dep_preemptions}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    );
+                  })()}
                 </div>
               </div>
             )}
@@ -349,34 +381,43 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                   <h3 className="text-sm font-semibold text-slate-900">{report.axis3.axis}</h3>
                 </div>
                 <div className="overflow-x-auto">
-                  <table className="w-full text-xs text-left border-collapse">
-                    <thead>
-                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                        <th className="py-2.5 px-4 font-medium">Model</th>
-                        <th className="py-2.5 px-3 font-medium text-right">INT4 (Ref / Sim)</th>
-                        <th className="py-2.5 px-4 font-medium text-right">INT3 (Ref / Sim)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-                      {report.axis3.cases.map((c) => (
-                        <tr key={c.model} className="hover:bg-slate-50/70">
-                          <td className="py-2.5 px-4 font-medium text-slate-900">{c.model}</td>
-                          <td className="py-2.5 px-3 text-right text-slate-700">
-                            {formatFixed(c.ref_int4_speedup, 3)}x /{' '}
-                            <span className="text-slate-900 font-medium">
-                              {formatFixed(c.sim_int4_speedup, 3)}x
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-4 text-right text-slate-700">
-                            {formatFixed(c.ref_int3_speedup, 3)}x /{' '}
-                            <span className="text-slate-900 font-medium">
-                              {formatFixed(c.sim_int3_speedup, 3)}x
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                  {(() => {
+                    const sorted = sortRows(report.axis3.cases, ax3Sort, {
+                      model: (c) => c.model,
+                      int4: (c) => c.sim_int4_speedup,
+                      int3: (c) => c.sim_int3_speedup,
+                    });
+                    return (
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                            <SortableTh label="Model" sortKey="model" sort={ax3Sort} onSort={(k) => setAx3Sort((p) => toggleSort(p, k))} className="py-2.5 px-4" />
+                            <SortableTh label="INT4 (Ref / Sim)" sortKey="int4" sort={ax3Sort} onSort={(k) => setAx3Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                            <SortableTh label="INT3 (Ref / Sim)" sortKey="int3" sort={ax3Sort} onSort={(k) => setAx3Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-4" />
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                          {sorted.map((c) => (
+                            <tr key={c.model} className="hover:bg-slate-50/70">
+                              <td className="py-2.5 px-4 font-medium text-slate-900">{c.model}</td>
+                              <td className="py-2.5 px-3 text-right text-slate-700">
+                                {formatFixed(c.ref_int4_speedup, 3)}x /{' '}
+                                <span className="text-slate-900 font-medium">
+                                  {formatFixed(c.sim_int4_speedup, 3)}x
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-slate-700">
+                                {formatFixed(c.ref_int3_speedup, 3)}x /{' '}
+                                <span className="text-slate-900 font-medium">
+                                  {formatFixed(c.sim_int3_speedup, 3)}x
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    );
+                  })()}
                 </div>
               </div>
             )}
@@ -389,46 +430,58 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                 <h3 className="text-sm font-semibold text-slate-900">{report.axis4.axis}</h3>
               </div>
               <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                      <th className="py-2.5 px-4 font-medium">Concurrency</th>
-                      <th className="py-2.5 px-3 font-medium text-right">Baseline (tok/s)</th>
-                      <th className="py-2.5 px-3 font-medium text-right">MTP (tok/s)</th>
-                      <th className="py-2.5 px-3 font-medium text-right">Sim Speedup</th>
-                      <th className="py-2.5 px-3 font-medium text-right">Target Band</th>
-                      <th className="py-2.5 px-4 font-medium text-right">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-                    {report.axis4.cases.map((c) => (
-                      <tr key={c.concurrency} className="hover:bg-slate-50/70">
-                        <td className="py-2.5 px-4 font-semibold text-slate-900">
-                          C={c.concurrency}
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-slate-700">
-                          {formatFixed(c.base_output_tok_s, 1)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-slate-900">
-                          {formatFixed(c.mtp_output_tok_s, 1)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-semibold text-slate-900">
-                          {formatFixed(c.sim_speedup, 2)}x
-                        </td>
-                        <td className="py-2.5 px-3 text-right text-slate-600">
-                          {c.ref_speedup_band[0]}x – {c.ref_speedup_band[1]}x
-                        </td>
-                        <td
-                          className={`py-2.5 px-4 text-right font-sans font-medium ${
-                            c.in_band ? 'text-emerald-700' : 'text-rose-700'
-                          }`}
-                        >
-                          {c.in_band ? 'In Band' : 'Out of Band'}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                {(() => {
+                  const sorted = sortRows(report.axis4.cases, ax4Sort, {
+                    conc: (c) => c.concurrency,
+                    base: (c) => c.base_output_tok_s,
+                    mtp: (c) => c.mtp_output_tok_s,
+                    speedup: (c) => c.sim_speedup,
+                    band: (c) => c.ref_speedup_band[0],
+                    status: (c) => (c.in_band ? 1 : 0),
+                  });
+                  return (
+                    <table className="w-full text-xs text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                          <SortableTh label="Concurrency" sortKey="conc" sort={ax4Sort} onSort={(k) => setAx4Sort((p) => toggleSort(p, k))} className="py-2.5 px-4" />
+                          <SortableTh label="Baseline (tok/s)" sortKey="base" sort={ax4Sort} onSort={(k) => setAx4Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                          <SortableTh label="MTP (tok/s)" sortKey="mtp" sort={ax4Sort} onSort={(k) => setAx4Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                          <SortableTh label="Sim Speedup" sortKey="speedup" sort={ax4Sort} onSort={(k) => setAx4Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                          <SortableTh label="Target Band" sortKey="band" sort={ax4Sort} onSort={(k) => setAx4Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                          <SortableTh label="Status" sortKey="status" sort={ax4Sort} onSort={(k) => setAx4Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-4" />
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                        {sorted.map((c) => (
+                          <tr key={c.concurrency} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-4 font-semibold text-slate-900">
+                              C={c.concurrency}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-700">
+                              {formatFixed(c.base_output_tok_s, 1)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-900">
+                              {formatFixed(c.mtp_output_tok_s, 1)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-semibold text-slate-900">
+                              {formatFixed(c.sim_speedup, 2)}x
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-600">
+                              {c.ref_speedup_band[0]}x – {c.ref_speedup_band[1]}x
+                            </td>
+                            <td
+                              className={`py-2.5 px-4 text-right font-sans font-medium ${
+                                c.in_band ? 'text-emerald-700' : 'text-rose-700'
+                              }`}
+                            >
+                              {c.in_band ? 'In Band' : 'Out of Band'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -486,34 +539,44 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                   </span>
                 </div>
                 <div className="overflow-x-auto">
-                  <table className="w-full text-xs text-left border-collapse">
-                    <thead>
-                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                        <th className="py-2.5 px-4 font-medium">Configuration</th>
-                        <th className="py-2.5 px-3 font-medium text-right">Ref Tot/Chip</th>
-                        <th className="py-2.5 px-3 font-medium text-right">Sim Tot/Chip</th>
-                        <th className="py-2.5 px-4 font-medium text-right">Err%</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-                      {report.axis6.cases.map((c) => (
-                        <tr key={c.case} className="hover:bg-slate-50/70">
-                          <td className="py-2.5 px-4 font-sans font-medium text-slate-900">
-                            {c.case}
-                          </td>
-                          <td className="py-2.5 px-3 text-right text-slate-600">
-                            {formatFixed(c.ref_tot_per_chip, 0)}
-                          </td>
-                          <td className="py-2.5 px-3 text-right text-slate-900">
-                            {formatFixed(c.sim_tot_per_chip, 1)}
-                          </td>
-                          <td className="py-2.5 px-4 text-right text-amber-700">
-                            {formatSignedPct(c.err_pct, 1)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                  {(() => {
+                    const sorted = sortRows(report.axis6.cases, ax6Sort, {
+                      case: (c) => c.case,
+                      ref: (c) => c.ref_tot_per_chip,
+                      sim: (c) => c.sim_tot_per_chip,
+                      err: (c) => c.err_pct,
+                    });
+                    return (
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                            <SortableTh label="Configuration" sortKey="case" sort={ax6Sort} onSort={(k) => setAx6Sort((p) => toggleSort(p, k))} className="py-2.5 px-4" />
+                            <SortableTh label="Ref Tot/Chip" sortKey="ref" sort={ax6Sort} onSort={(k) => setAx6Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                            <SortableTh label="Sim Tot/Chip" sortKey="sim" sort={ax6Sort} onSort={(k) => setAx6Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                            <SortableTh label="Err%" sortKey="err" sort={ax6Sort} onSort={(k) => setAx6Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-4" />
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                          {sorted.map((c) => (
+                            <tr key={c.case} className="hover:bg-slate-50/70">
+                              <td className="py-2.5 px-4 font-sans font-medium text-slate-900">
+                                {c.case}
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-slate-600">
+                                {formatFixed(c.ref_tot_per_chip, 0)}
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-slate-900">
+                                {formatFixed(c.sim_tot_per_chip, 1)}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-amber-700">
+                                {formatSignedPct(c.err_pct, 1)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    );
+                  })()}
                 </div>
               </div>
             )}
@@ -529,47 +592,57 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                 </span>
               </div>
               <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                      <th className="py-2.5 px-4 font-medium">Benchmark Case</th>
-                      <th className="py-2.5 px-3 font-medium text-right">Reference</th>
-                      <th className="py-2.5 px-3 font-medium text-right">Simulated</th>
-                      <th className="py-2.5 px-4 font-medium text-right">Delta / Notes</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-                    {report.axis7.cases.map((c) => {
-                      const isFlydsl = c.sim_tpot_reduction_pct != null;
-                      return (
-                        <tr key={c.metric} className="hover:bg-slate-50/70">
-                          <td className="py-2.5 px-4 font-sans font-medium text-slate-900">
-                            {c.metric}
-                          </td>
-                          <td className="py-2.5 px-3 text-right text-slate-600">
-                            {isFlydsl
-                              ? `-${formatFixed(c.ref_tpot_reduction_pct, 0)}% TPOT / -${formatFixed(c.ref_ttft_reduction_pct, 0)}% TTFT`
-                              : formatFixed(c.ref, 0)}
-                          </td>
-                          <td className="py-2.5 px-3 text-right text-slate-900">
-                            {isFlydsl
-                              ? `-${formatFixed(c.sim_tpot_reduction_pct, 1)}% TPOT / -${formatFixed(c.sim_ttft_reduction_pct, 1)}% TTFT`
-                              : formatFixed(c.sim, 1)}
-                          </td>
-                          <td className="py-2.5 px-4 text-right text-amber-700">
-                            {isFlydsl
-                              ? 'Trend Match'
-                              : c.fp4_vs_fp8_gain_pct != null
-                                ? `${formatSignedPct(c.err_pct, 1)} (FP4 +${formatFixed(c.fp4_vs_fp8_gain_pct, 1)}%)`
-                                : c.pd_interactivity != null
-                                  ? `${formatSignedPct(c.err_pct, 1)} (@ ${formatFixed(c.pd_interactivity, 1)}u vs ${formatFixed(c.coloc_at_50u, 0)} coloc)`
-                                  : formatSignedPct(c.err_pct, 1)}
-                          </td>
+                {(() => {
+                  const sorted = sortRows(report.axis7.cases, ax7Sort, {
+                    metric: (c) => c.metric,
+                    ref: (c) => c.ref ?? c.ref_tpot_reduction_pct ?? 0,
+                    sim: (c) => c.sim ?? c.sim_tpot_reduction_pct ?? 0,
+                    err: (c) => c.err_pct ?? 0,
+                  });
+                  return (
+                    <table className="w-full text-xs text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                          <SortableTh label="Benchmark Case" sortKey="metric" sort={ax7Sort} onSort={(k) => setAx7Sort((p) => toggleSort(p, k))} className="py-2.5 px-4" />
+                          <SortableTh label="Reference" sortKey="ref" sort={ax7Sort} onSort={(k) => setAx7Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                          <SortableTh label="Simulated" sortKey="sim" sort={ax7Sort} onSort={(k) => setAx7Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-3" />
+                          <SortableTh label="Delta / Notes" sortKey="err" sort={ax7Sort} onSort={(k) => setAx7Sort((p) => toggleSort(p, k))} align="right" className="py-2.5 px-4" />
                         </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                        {sorted.map((c) => {
+                          const isFlydsl = c.sim_tpot_reduction_pct != null;
+                          return (
+                            <tr key={c.metric} className="hover:bg-slate-50/70">
+                              <td className="py-2.5 px-4 font-sans font-medium text-slate-900">
+                                {c.metric}
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-slate-600">
+                                {isFlydsl
+                                  ? `-${formatFixed(c.ref_tpot_reduction_pct, 0)}% TPOT / -${formatFixed(c.ref_ttft_reduction_pct, 0)}% TTFT`
+                                  : formatFixed(c.ref, 0)}
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-slate-900">
+                                {isFlydsl
+                                  ? `-${formatFixed(c.sim_tpot_reduction_pct, 1)}% TPOT / -${formatFixed(c.sim_ttft_reduction_pct, 1)}% TTFT`
+                                  : formatFixed(c.sim, 1)}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-amber-700">
+                                {isFlydsl
+                                  ? 'Trend Match'
+                                  : c.fp4_vs_fp8_gain_pct != null
+                                    ? `${formatSignedPct(c.err_pct, 1)} (FP4 +${formatFixed(c.fp4_vs_fp8_gain_pct, 1)}%)`
+                                    : c.pd_interactivity != null
+                                      ? `${formatSignedPct(c.err_pct, 1)} (@ ${formatFixed(c.pd_interactivity, 1)}u vs ${formatFixed(c.coloc_at_50u, 0)} coloc)`
+                                      : formatSignedPct(c.err_pct, 1)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  );
+                })()}
               </div>
             </div>
           )}

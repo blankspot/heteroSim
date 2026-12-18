@@ -273,7 +273,7 @@ class HeteroSimStepOracle:
                 return "triton_bf16"
         return "aiter_asm"
 
-    def _sim_gemm(self, M, N, K, co_override="", precision=None, weight_bpe=None):
+    def _sim_gemm(self, M, N, K, co_override="", precision=None, weight_bpe=None, l3_launch_geom=None):
         arch = self.gpu["single_arch"]
         prec, w_bpe = self._resolve_precision("attn", prec_override=precision, bpe_override=weight_bpe)
         gemm_co, (BM, BN, BK) = self._select_gemm_co_and_tile(M, prec, co_override=co_override)
@@ -288,6 +288,18 @@ class HeteroSimStepOracle:
                 BM, BN, BK = int(res_b["tile"][0]), int(res_b["tile"][1]), int(res_b["tile"][2])
             except (TypeError, ValueError, IndexError):
                 pass
+        # Consume L3-exported tile & block/wave geometry when available (Req #6)
+        waves_per_cta = 4
+        geom_source = "l2_standalone_fallback"
+        if isinstance(l3_launch_geom, dict):
+            geom_source = str(l3_launch_geom.get("source") or "l3_framework_graph")
+            if isinstance(l3_launch_geom.get("tile"), (list, tuple)) and len(l3_launch_geom["tile"]) >= 3:
+                BM = max(1, int(l3_launch_geom["tile"][0]))
+                BN = max(1, int(l3_launch_geom["tile"][1]))
+                BK = max(1, int(l3_launch_geom["tile"][2]))
+            if int(l3_launch_geom.get("waves_per_block") or 0) > 0:
+                waves_per_cta = int(l3_launch_geom["waves_per_block"])
+
         m_tiles = max(1, math.ceil(M / BM))
         n_tiles = max(1, math.ceil(N / BN))
         base_ctas = m_tiles * n_tiles
@@ -313,12 +325,15 @@ class HeteroSimStepOracle:
             "act_bpe": 1.0 if prec in ("fp8", "int8") else 2.0,
             "out_bpe": 2.0,
             "split_k": int(split_k),
+            "launch_geometry_source": geom_source,
+            "grid": [int(m_tiles), int(n_tiles), int(split_k)],
+            "waves_per_cta": int(waves_per_cta),
         }
         if b_backend:
             meta["backend"] = b_backend
         return self.cache.run_real_co(
-            arch, gemm_co, ctas, 4, k_iters, scale_ctas_cap=cus,
-            sharing_mode="gemm-2d", grid_dim=(m_tiles, n_tiles, 1), op_meta=meta
+            arch, gemm_co, ctas, waves_per_cta, k_iters, scale_ctas_cap=cus,
+            sharing_mode="gemm-2d", grid_dim=(m_tiles, n_tiles, split_k), op_meta=meta
         )["us"]
 
     def _sim_bmm(self, B_heads, M, N, K, co_override="", precision=None, weight_bpe=None):
@@ -654,10 +669,12 @@ class HeteroSimStepOracle:
             d_active_exp = None
             d_skew = None
 
+            l3_geom = op.get("prefill_launch_geometry") if (pf_tok_rank > 0 and dec_seqs_rank == 0 and op.get("prefill_launch_geometry")) else op.get("launch_geometry")
             if otype == "gemm":
                 t = self._sim_gemm(
                     M_a, pr["N"], pr["K"], co_override=co_override,
-                    precision=pr.get("precision"), weight_bpe=pr.get("weight_bpe")
+                    precision=pr.get("precision"), weight_bpe=pr.get("weight_bpe"),
+                    l3_launch_geom=l3_geom,
                 )
                 if "shared_expert" in op["name"]:
                     d_shared_ffn += t
@@ -679,7 +696,8 @@ class HeteroSimStepOracle:
                 if pf_tok_rank > 0 and dec_seqs_rank == 0:
                     d_proj += self._sim_gemm(
                         M_a, hl * (pr["qk_nope"] + pr["v_dim"]), pr["kv_lora"],
-                        co_override=co_override, precision=op_prec, weight_bpe=op_wbpe
+                        co_override=co_override, precision=op_prec, weight_bpe=op_wbpe,
+                        l3_launch_geom=l3_geom,
                     )
                 else:
                     # When aiter_fp8bmm is disabled, W_UK/W_UV absorb BMMs fall back to BF16

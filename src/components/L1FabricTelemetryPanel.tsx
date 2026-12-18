@@ -1,6 +1,8 @@
-import React from 'react';
+import React, { useState } from 'react';
 import type { L1FabricTelemetry, L1HtrMemioResult } from '../types';
 import { formatFixed } from '../utils/simFormat';
+import { sortRows, toggleSort, type SortState } from '../utils/tableSort';
+import { SortableTh } from './SortableTh';
 
 interface L1FabricTelemetryPanelProps {
   telemetry?: L1FabricTelemetry;
@@ -27,6 +29,7 @@ export const L1FabricTelemetryPanel: React.FC<L1FabricTelemetryPanelProps> = ({
   const events = telemetry?.events;
   const sdma = telemetry?.sdma;
   const links = telemetry?.links ?? [];
+  const [linkSort, setLinkSort] = useState<SortState | null>({ key: 'tx_bytes', dir: 'desc' });
 
   const hasAnyTelemetry =
     Boolean(fab) ||
@@ -184,50 +187,65 @@ export const L1FabricTelemetryPanel: React.FC<L1FabricTelemetryPanelProps> = ({
             </span>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <tr>
-                  <th className="py-2 px-3 font-medium">Link ID</th>
-                  <th className="py-2 px-3 font-medium">Kind</th>
-                  <th className="py-2 px-3 font-medium text-right">BW (GB/s)</th>
-                  <th className="py-2 px-3 font-medium text-right">Lat (us)</th>
-                  <th className="py-2 px-3 font-medium text-right">TX</th>
-                  <th className="py-2 px-3 font-medium text-right">Pkts</th>
-                  <th className="py-2 px-3 font-medium text-right">Queue Cyc</th>
-                  <th className="py-2 px-3 font-medium text-right">Credit Stall</th>
-                  <th className="py-2 px-3 font-medium text-right">ECN / PFC</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-                {links.map((lk) => (
-                  <tr key={lk.id} className="hover:bg-slate-50">
-                    <td className="py-2 px-3 text-slate-900 font-medium">{lk.id}</td>
-                    <td className="py-2 px-3 text-slate-600">{lk.kind}</td>
-                    <td className="py-2 px-3 text-right text-slate-700">
-                      {formatFixed(lk.bw_gbps, 1)}
-                    </td>
-                    <td className="py-2 px-3 text-right text-slate-700">
-                      {formatFixed(lk.latency_us, 3)}
-                    </td>
-                    <td className="py-2 px-3 text-right text-slate-900">
-                      {formatBytesCompact(lk.tx_bytes)}
-                    </td>
-                    <td className="py-2 px-3 text-right text-slate-700">
-                      {lk.packets.toLocaleString()}
-                    </td>
-                    <td className="py-2 px-3 text-right text-slate-700">
-                      {lk.queue_cycles.toLocaleString()}
-                    </td>
-                    <td className="py-2 px-3 text-right text-slate-700">
-                      {lk.credit_stall_cycles.toLocaleString()}
-                    </td>
-                    <td className="py-2 px-3 text-right text-slate-700">
-                      {lk.ecn_marks} / {lk.pfc_frames}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            {(() => {
+              const sortedLinks = sortRows(links, linkSort, {
+                id: (l) => l.id,
+                kind: (l) => l.kind,
+                bw: (l) => l.bw_gbps,
+                lat: (l) => l.latency_us,
+                tx_bytes: (l) => l.tx_bytes,
+                packets: (l) => l.packets,
+                queue: (l) => l.queue_cycles,
+                credit: (l) => l.credit_stall_cycles,
+                ecn: (l) => l.ecn_marks + l.pfc_frames,
+              });
+              return (
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <SortableTh label="Link ID" sortKey="id" sort={linkSort} onSort={(k) => setLinkSort((p) => toggleSort(p, k))} className="py-2 px-3" />
+                      <SortableTh label="Kind" sortKey="kind" sort={linkSort} onSort={(k) => setLinkSort((p) => toggleSort(p, k))} className="py-2 px-3" />
+                      <SortableTh label="BW (GB/s)" sortKey="bw" sort={linkSort} onSort={(k) => setLinkSort((p) => toggleSort(p, k))} align="right" className="py-2 px-3" />
+                      <SortableTh label="Lat (us)" sortKey="lat" sort={linkSort} onSort={(k) => setLinkSort((p) => toggleSort(p, k))} align="right" className="py-2 px-3" />
+                      <SortableTh label="TX" sortKey="tx_bytes" sort={linkSort} onSort={(k) => setLinkSort((p) => toggleSort(p, k))} align="right" className="py-2 px-3" />
+                      <SortableTh label="Pkts" sortKey="packets" sort={linkSort} onSort={(k) => setLinkSort((p) => toggleSort(p, k))} align="right" className="py-2 px-3" />
+                      <SortableTh label="Queue Cyc" sortKey="queue" sort={linkSort} onSort={(k) => setLinkSort((p) => toggleSort(p, k))} align="right" className="py-2 px-3" />
+                      <SortableTh label="Credit Stall" sortKey="credit" sort={linkSort} onSort={(k) => setLinkSort((p) => toggleSort(p, k))} align="right" className="py-2 px-3" />
+                      <SortableTh label="ECN / PFC" sortKey="ecn" sort={linkSort} onSort={(k) => setLinkSort((p) => toggleSort(p, k))} align="right" className="py-2 px-3" />
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                    {sortedLinks.map((lk) => (
+                      <tr key={lk.id} className="hover:bg-slate-50">
+                        <td className="py-2 px-3 text-slate-900 font-medium">{lk.id}</td>
+                        <td className="py-2 px-3 text-slate-600">{lk.kind}</td>
+                        <td className="py-2 px-3 text-right text-slate-700">
+                          {formatFixed(lk.bw_gbps, 1)}
+                        </td>
+                        <td className="py-2 px-3 text-right text-slate-700">
+                          {formatFixed(lk.latency_us, 3)}
+                        </td>
+                        <td className="py-2 px-3 text-right text-slate-900">
+                          {formatBytesCompact(lk.tx_bytes)}
+                        </td>
+                        <td className="py-2 px-3 text-right text-slate-700">
+                          {lk.packets.toLocaleString()}
+                        </td>
+                        <td className="py-2 px-3 text-right text-slate-700">
+                          {lk.queue_cycles.toLocaleString()}
+                        </td>
+                        <td className="py-2 px-3 text-right text-slate-700">
+                          {lk.credit_stall_cycles.toLocaleString()}
+                        </td>
+                        <td className="py-2 px-3 text-right text-slate-700">
+                          {lk.ecn_marks} / {lk.pfc_frames}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              );
+            })()}
           </div>
         </div>
       )}

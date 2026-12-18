@@ -3,6 +3,7 @@ import {
   Activity,
   Cpu,
   GitCompare,
+  History,
   Layers,
   Menu,
   Play,
@@ -21,6 +22,7 @@ import type {
   SimulationRunPayload,
 } from './types';
 import { SimulatorView } from './components/SimulatorView';
+import { ResultsHistoryView } from './components/ResultsHistoryView';
 import {
   StandaloneLayersView,
   type StandaloneLayerId,
@@ -37,10 +39,11 @@ import {
 } from './utils/hwPresets';
 import { validateSimulationConfig } from './utils/simValidation';
 
-type TabId = 'simulator' | 'layers' | 'compare' | 'alignment' | 'catalog';
+type TabId = 'simulator' | 'results' | 'layers' | 'compare' | 'alignment' | 'catalog';
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.FC<{ className?: string }> }> = [
   { id: 'simulator', label: 'Simulator', icon: SlidersHorizontal },
+  { id: 'results', label: 'Simulation Results', icon: History },
   { id: 'layers', label: 'Layer Runners (L1–L4)', icon: Cpu },
   { id: 'compare', label: 'Mode Comparison', icon: GitCompare },
   { id: 'alignment', label: '8-Axis Alignment', icon: Activity },
@@ -171,6 +174,8 @@ export function App() {
 
   const [simConfig, setSimConfig] = useState<SimulationRequest>(DEFAULT_SIM_CONFIG);
   const [simRunPayload, setSimRunPayload] = useState<SimulationRunPayload | null>(null);
+  const [runsRefreshSignal, setRunsRefreshSignal] = useState(0);
+  const [focusResultRunId, setFocusResultRunId] = useState<string | null>(null);
   const [simLoading, setSimLoading] = useState(false);
   const [simProgress, setSimProgress] = useState<JobProgress | null>(null);
   const [simError, setSimError] = useState<ApiErrorState | null>(null);
@@ -258,6 +263,7 @@ export function App() {
         return;
       }
       setSimRunPayload(outcome.data);
+      setRunsRefreshSignal((n) => n + 1);
     } catch (err) {
       if (seq !== simSeqRef.current) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -473,6 +479,21 @@ export function App() {
     setActiveTab('layers');
   };
 
+  const handleOpenResultsHistory = (runId?: string) => {
+    setFocusResultRunId(runId ?? simRunPayload?.run_id ?? null);
+    setRunsRefreshSignal((n) => n + 1);
+    setActiveTab('results');
+  };
+
+  const handleLoadConfigIntoSimulator = (partial: Partial<SimulationRequest>) => {
+    setSimConfig((prev) => ({
+      ...prev,
+      ...partial,
+      modes: partial.modes ? { ...prev.modes, ...partial.modes } : prev.modes,
+    }));
+    setActiveTab('simulator');
+  };
+
   const handleResetDefaults = () => {
     setSimConfig({
       ...DEFAULT_SIM_CONFIG,
@@ -666,6 +687,19 @@ export function App() {
                   onRun={runSimulation}
                   onCancel={cancelSimulation}
                   onOpenStandaloneLayer={handleOpenStandaloneLayer}
+                  onOpenResultsHistory={handleOpenResultsHistory}
+                />
+              )}
+
+              {activeTab === 'results' && (
+                <ResultsHistoryView
+                  catalog={catalog}
+                  latestRunPayload={simRunPayload}
+                  initialRunId={focusResultRunId}
+                  refreshSignal={runsRefreshSignal}
+                  onLoadConfigIntoSimulator={handleLoadConfigIntoSimulator}
+                  onOpenStandaloneLayer={handleOpenStandaloneLayer}
+                  onOpenSimulator={() => setActiveTab('simulator')}
                 />
               )}
 

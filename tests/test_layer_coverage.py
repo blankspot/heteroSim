@@ -358,6 +358,30 @@ def test_layer2_kernel_isa():
             assert probe_cyc["l1_summary"]["cycle_hw_counters"] is not None
             assert probe_cyc["l1_summary"]["cycle_hw_counters"]["cycles"] > 0
 
+        # L2/L1 CFG inspector (static gfx942/gfx950 + L1 cycle overlay)
+        from modules.kernel_isa import extract_kernel_cfg
+        cfg_static = extract_kernel_cfg("gfx950_f4gemm_bf16_per1x32Fp4_BpreShuffle_128x128.co", loop_iters=4)
+        assert cfg_static["metadata"]["cfg_blocks"] >= 3
+        assert cfg_static["metadata"]["total_insts"] > 100
+        assert len(cfg_static["edges"]) >= cfg_static["metadata"]["cfg_blocks"] - 1
+        assert cfg_static["htr_preview"]["total_lines"] > 20
+        if find_binary(backend="cpu") and os.path.isfile(find_binary(backend="cpu")):
+            cfg_l1 = extract_kernel_cfg(
+                "fmoe_stage1_fp8_128x128_pf3.co",
+                loop_iters=4,
+                run_l1_sim=True,
+                arch="mi300x",
+                fidelity="cycle",
+                ctas=2,
+                threads=2,
+                out_dir=td,
+            )
+            assert cfg_l1["l1_overlay"] is not None
+            assert cfg_l1["l1_overlay"]["cycles"] > 0
+            assert cfg_l1["l1_overlay"]["sqc_hit_pct"] > 0
+            assert os.path.isfile(os.path.join(td, "cfg_graph.json"))
+            assert os.path.isfile(os.path.join(td, "cfg_trace.htr"))
+
     # gpu_registry
     g = gpu_registry.get_gpu_config("mi300x", 4)
     assert g["num_gpus"] == 4 and g["name_key"] == "mi300x"

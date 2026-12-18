@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Search } from 'lucide-react';
+import { GitBranch, Search } from 'lucide-react';
 import type { CatalogResponse } from '../types';
+import { KernelCfgModal } from './KernelCfgPanel';
 
 interface CatalogViewProps {
   catalog: CatalogResponse;
@@ -16,6 +17,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   );
   const [kernelQuery, setKernelQuery] = useState('');
   const [archFilter, setArchFilter] = useState<'all' | 'gfx942' | 'gfx950' | 'shared'>('all');
+  const [cfgCoFile, setCfgCoFile] = useState<string | null>(null);
 
   const selectedProfile = useMemo(
     () => catalog.profiles.find((p) => p.profile_id === selectedProfileId) ?? catalog.profiles[0],
@@ -211,16 +213,27 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           {filteredKernels.map((file) => (
             <div
               key={file}
-              className="px-5 py-2 flex items-center justify-between text-xs hover:bg-slate-50/70"
+              className="px-5 py-2 flex items-center justify-between gap-3 text-xs hover:bg-slate-50/70"
             >
               <span className="font-mono text-slate-800 break-all">{file}</span>
-              <span className="font-mono text-slate-500 shrink-0 ml-4">
-                {file.includes('gfx950')
-                  ? 'CDNA4 (gfx950)'
-                  : file.includes('gfx942')
-                    ? 'CDNA3 (gfx942)'
-                    : 'Shared'}
-              </span>
+              <div className="flex items-center gap-3 shrink-0">
+                <span className="font-mono text-slate-500">
+                  {file.includes('gfx950')
+                    ? 'CDNA4 (gfx950)'
+                    : file.includes('gfx942')
+                      ? 'CDNA3 (gfx942)'
+                      : 'Shared'}
+                </span>
+                <button
+                  type="button"
+                  aria-label={`Inspect CFG for ${file}`}
+                  onClick={() => setCfgCoFile(file)}
+                  className="h-6 px-2 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded inline-flex items-center gap-1 transition-colors"
+                >
+                  <GitBranch className="w-3 h-3" />
+                  CFG
+                </button>
+              </div>
             </div>
           ))}
           {filteredKernels.length === 0 && (
@@ -230,6 +243,16 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           )}
         </div>
       </div>
+
+      {cfgCoFile && (
+        <KernelCfgModal
+          open={Boolean(cfgCoFile)}
+          onClose={() => setCfgCoFile(null)}
+          coFile={cfgCoFile}
+          availableCoFiles={catalog.kernels.sample_files}
+          arch={cfgCoFile.includes('gfx950') ? 'mi355x' : 'mi300x'}
+        />
+      )}
     </div>
   );
 };

@@ -6,6 +6,7 @@ import {
   Copy,
   Eye,
   FolderOpen,
+  GitBranch,
   Play,
   Square,
   Terminal,
@@ -38,6 +39,7 @@ import type {
   L4ServingRequest,
   L4StandaloneResponse,
   LayerMode,
+  LaunchGeometry,
   PrecisionOption,
   SimulationRequest,
 } from '../types';
@@ -51,12 +53,22 @@ import {
   summarizeSweep,
 } from '../utils/simFormat';
 import {
+  formatCompactCount,
+  formatGridBlockSummary,
+  sortRows,
+  toggleSort,
+  type SortState,
+} from '../utils/tableSort';
+import {
   DEFAULT_CUSTOM_PROFILE,
   profileEntryToCustomOverrides,
 } from './SimulatorConfigPanel';
 import { ArtifactInspectorModal } from './ArtifactInspectorModal';
 import { DryRunPackPanel } from './DryRunPackPanel';
+import { FrameworkGraphsPanel } from './FrameworkGraphsPanel';
+import { KernelCfgModal, KernelCfgPanel } from './KernelCfgPanel';
 import { L1FabricTelemetryPanel } from './L1FabricTelemetryPanel';
+import { SortableTh } from './SortableTh';
 
 export type StandaloneLayerId = 'l1' | 'l2' | 'l3' | 'l4';
 
@@ -75,7 +87,7 @@ const LAYER_TABS: Array<{
   desc: string;
 }> = [
   { id: 'l1', short: 'L1', label: 'Microarch', desc: 'Cycle/Fast GPU core, cache, VGPR & roofline' },
-  { id: 'l2', short: 'L2', label: 'Kernel ISA & I/O', desc: 'Operator .co oracle & L2-IO collectives' },
+  { id: 'l2', short: 'L2', label: 'Kernel ISA & I/O', desc: 'Operator .co oracle, L2-IO & L2/L1 CFG' },
   { id: 'l3', short: 'L3', label: 'Framework Graph', desc: 'Profile/launch parser, HBM & execution DAG' },
   { id: 'l4', short: 'L4', label: 'Serving Engine', desc: 'DES/Analytical batching, KV & tail latency' },
 ];
@@ -428,6 +440,7 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
     io_objective: 'latency',
   });
   const l2Job = useStandaloneRunner<L2StandaloneResponse>();
+  const [l2ShowCfg, setL2ShowCfg] = useState(false);
 
   // --- L3 State ---
   const [l3Req, setL3Req] = useState<L3FrameworkRequest>({
@@ -481,6 +494,14 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
     compare_modes: false,
   });
   const l4Job = useStandaloneRunner<L4StandaloneResponse>();
+  const [l2Sort, setL2Sort] = useState<SortState | null>({ key: 'latency_us', dir: 'desc' });
+  const [l3DagSort, setL3DagSort] = useState<SortState | null>(null);
+  const [l4Sort, setL4Sort] = useState<SortState | null>(null);
+  const [cfgModalTarget, setCfgModalTarget] = useState<{
+    gpu: string;
+    co_name: string;
+    operator_name: string;
+  } | null>(null);
 
   useEffect(() => {
     if (initialBundlePath) {
@@ -617,6 +638,24 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
       {/* ================================================================= */}
       {activeLayer === 'l1' && (
         <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-lg px-4 py-2.5">
+            <div className="text-xs text-slate-600">
+              Need a real AMDGPU <code className="font-mono">.co</code> Control Flow Graph + L1{' '}
+              <code className="font-mono">.htr</code> cycle overlay?
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setL2ShowCfg(true);
+                onActiveLayerChange('l2');
+              }}
+              className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors shrink-0"
+            >
+              <GitBranch className="w-3.5 h-3.5" />
+              Open L2/L1 CFG Inspector
+              <ArrowRight className="w-3 h-3" />
+            </button>
+          </div>
           <CliPreviewBar command={l1Cli} />
 
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
@@ -1173,6 +1212,58 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
       {/* ================================================================= */}
       {activeLayer === 'l2' && (
         <div className="space-y-4">
+          {/* L2 Top-level Sub-Mode Switcher */}
+          <div className="inline-flex flex-wrap rounded-md border border-slate-200 bg-white p-1 text-xs gap-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setL2ShowCfg(false);
+                setL2Req((p) => ({ ...p, sub_engine: 'operators' }));
+              }}
+              className={`px-3 py-1.5 rounded font-medium transition-colors ${
+                !l2ShowCfg && l2Req.sub_engine === 'operators'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Operator Suite (.co)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setL2ShowCfg(false);
+                setL2Req((p) => ({ ...p, sub_engine: 'io_collective' }));
+              }}
+              className={`px-3 py-1.5 rounded font-medium transition-colors ${
+                !l2ShowCfg && l2Req.sub_engine === 'io_collective'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              L2-IO Collective
+            </button>
+            <button
+              type="button"
+              onClick={() => setL2ShowCfg(true)}
+              className={`px-3 py-1.5 rounded font-medium transition-colors inline-flex items-center gap-1.5 ${
+                l2ShowCfg
+                  ? 'bg-rose-700 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <GitBranch className="w-3.5 h-3.5" />
+              L2/L1 CFG Inspector
+            </button>
+          </div>
+
+          {l2ShowCfg ? (
+            <KernelCfgPanel
+              availableCoFiles={catalog.kernels.sample_files}
+              initialArch={l2Req.gpu}
+              onInspectArtifact={setInspectArtifact}
+            />
+          ) : (
+            <>
           <CliPreviewBar command={l2Cli} />
 
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
@@ -1185,32 +1276,6 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                     Evaluate compute operator costs or multi-GPU collective fabrics
                   </p>
                 </div>
-              </div>
-
-              {/* Sub-Engine Switch */}
-              <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-md text-xs">
-                <button
-                  type="button"
-                  onClick={() => setL2Req((p) => ({ ...p, sub_engine: 'operators' }))}
-                  className={`py-1.5 rounded font-medium transition-colors ${
-                    l2Req.sub_engine === 'operators'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Operator Suite (.co)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setL2Req((p) => ({ ...p, sub_engine: 'io_collective' }))}
-                  className={`py-1.5 rounded font-medium transition-colors ${
-                    l2Req.sub_engine === 'io_collective'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  L2-IO Collective
-                </button>
               </div>
 
               {l2Req.sub_engine === 'operators' ? (
@@ -1665,34 +1730,146 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                       </span>
                     </div>
                     <div className="overflow-x-auto max-h-96">
-                      <table className="w-full text-xs text-left">
-                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
-                          <tr>
-                            <th className="py-2 px-3 font-medium">Operator</th>
-                            <th className="py-2 px-3 font-medium">Type</th>
-                            <th className="py-2 px-3 font-medium text-right">Latency (us)</th>
-                            <th className="py-2 px-3 font-medium text-right">L1 Cycles</th>
-                            <th className="py-2 px-3 font-medium">Bound .co Kernel</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-                          {l2Job.data.report.records.map((rec, idx) => (
-                            <tr key={`${rec.name}-${idx}`} className="hover:bg-slate-50">
-                              <td className="py-2 px-3 text-slate-900 font-medium">{rec.name}</td>
-                              <td className="py-2 px-3 text-slate-600">{rec.op_type}</td>
-                              <td className="py-2 px-3 text-right text-slate-900">
-                                {formatFixed(rec.latency_us, 2)}
-                              </td>
-                              <td className="py-2 px-3 text-right text-slate-700">
-                                {rec.microarch_cycles > 0 ? rec.microarch_cycles.toLocaleString() : '—'}
-                              </td>
-                              <td className="py-2 px-3 text-slate-600 max-w-xs truncate">
-                                {rec.co_name || 'analytical'}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                      {(() => {
+                        const sortedL2Records = sortRows(l2Job.data.report.records, l2Sort, {
+                          name: (r) => r.name,
+                          op_type: (r) => r.op_type,
+                          threads: (r) => {
+                            const g = (r.metadata?.launch_geometry ?? null) as LaunchGeometry | null;
+                            return g?.total_threads ?? 0;
+                          },
+                          latency_us: (r) => r.latency_us,
+                          microarch_cycles: (r) => r.microarch_cycles,
+                          co_name: (r) => r.co_name || 'analytical',
+                        });
+                        return (
+                          <table className="w-full text-xs text-left">
+                            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                              <tr>
+                                <SortableTh
+                                  label="Operator"
+                                  sortKey="name"
+                                  sort={l2Sort}
+                                  onSort={(k) => setL2Sort((p) => toggleSort(p, k))}
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="Type"
+                                  sortKey="op_type"
+                                  sort={l2Sort}
+                                  onSort={(k) => setL2Sort((p) => toggleSort(p, k))}
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="Grid × Block / Threads"
+                                  sortKey="threads"
+                                  sort={l2Sort}
+                                  onSort={(k) => setL2Sort((p) => toggleSort(p, k))}
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="Latency (us)"
+                                  sortKey="latency_us"
+                                  sort={l2Sort}
+                                  onSort={(k) => setL2Sort((p) => toggleSort(p, k))}
+                                  align="right"
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="L1 Cycles"
+                                  sortKey="microarch_cycles"
+                                  sort={l2Sort}
+                                  onSort={(k) => setL2Sort((p) => toggleSort(p, k))}
+                                  align="right"
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="Bound .co Kernel"
+                                  sortKey="co_name"
+                                  sort={l2Sort}
+                                  onSort={(k) => setL2Sort((p) => toggleSort(p, k))}
+                                  className="py-2 px-3"
+                                />
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                              {sortedL2Records.map((rec, idx) => {
+                                const lg = (rec.metadata?.launch_geometry ??
+                                  null) as LaunchGeometry | null;
+                                const isL3 = lg?.source === 'l3_framework_graph';
+                                return (
+                                  <tr key={`${rec.name}-${idx}`} className="hover:bg-slate-50">
+                                    <td className="py-2 px-3 text-slate-900 font-medium">
+                                      {rec.name}
+                                    </td>
+                                    <td className="py-2 px-3 text-slate-600">{rec.op_type}</td>
+                                    <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
+                                      {lg ? (
+                                        <div className="flex items-center gap-1.5">
+                                          <span className="text-[11px]">
+                                            {formatGridBlockSummary(lg)}
+                                          </span>
+                                          <span className="text-[10px] text-slate-500">
+                                            ({formatCompactCount(lg.total_threads)}T)
+                                          </span>
+                                          <span
+                                            title={
+                                              isL3
+                                                ? 'Exported from Layer 3 Framework Graph'
+                                                : 'Standalone Layer 2 local fallback'
+                                            }
+                                            className={`text-[9px] px-1 py-0.5 rounded border ${
+                                              isL3
+                                                ? 'border-sky-200 bg-sky-50 text-sky-700'
+                                                : 'border-amber-200 bg-amber-50 text-amber-700'
+                                            }`}
+                                          >
+                                            {isL3 ? 'L3' : 'L2-standalone'}
+                                          </span>
+                                        </div>
+                                      ) : (
+                                        '—'
+                                      )}
+                                    </td>
+                                    <td className="py-2 px-3 text-right text-slate-900">
+                                      {formatFixed(rec.latency_us, 2)}
+                                    </td>
+                                    <td className="py-2 px-3 text-right text-slate-700">
+                                      {rec.microarch_cycles > 0
+                                        ? rec.microarch_cycles.toLocaleString()
+                                        : '—'}
+                                    </td>
+                                    <td className="py-2 px-3 text-slate-600 max-w-xs">
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="truncate">
+                                          {rec.co_name || 'analytical'}
+                                        </span>
+                                        {rec.co_name && rec.co_name !== 'analytical' && (
+                                          <button
+                                            type="button"
+                                            title="Inspect L2/L1 CFG"
+                                            onClick={() =>
+                                              setCfgModalTarget({
+                                                gpu: l2Job.data?.report?.gpu ?? l2Req.gpu,
+                                                co_name: rec.co_name,
+                                                operator_name: rec.name,
+                                              })
+                                            }
+                                            className="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+                                          >
+                                            <GitBranch className="w-2.5 h-2.5" />
+                                            CFG
+                                          </button>
+                                        )}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -1836,6 +2013,8 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
               )}
             </div>
           </div>
+            </>
+          )}
         </div>
       )}
 
@@ -2287,6 +2466,18 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                     </div>
                   )}
 
+                  {/* Interactive Model Architecture, PyTorch Compute DAG & CUDA/HIP Graph */}
+                  <FrameworkGraphsPanel
+                    bundle={l3Job.data.bundle}
+                    onOpenCfg={(coFile, opLabel) =>
+                      setCfgModalTarget({
+                        gpu: l3Job.data?.bundle?.gpu || l3Req.gpu,
+                        co_name: coFile,
+                        operator_name: opLabel || coFile,
+                      })
+                    }
+                  />
+
                   {/* DAG Operator Preview Table */}
                   <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
                     <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
@@ -2315,35 +2506,121 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                       </div>
                     </div>
                     <div className="overflow-x-auto max-h-80">
-                      <table className="w-full text-xs text-left">
-                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
-                          <tr>
-                            <th className="py-2 px-3 font-medium">#</th>
-                            <th className="py-2 px-3 font-medium">Op Name</th>
-                            <th className="py-2 px-3 font-medium">Op Type</th>
-                            <th className="py-2 px-3 font-medium">Capture</th>
-                            <th className="py-2 px-3 font-medium">Bound .co Kernel</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 font-mono">
-                          {(l3DagTab === 'moe'
+                      {(() => {
+                        const rawOps =
+                          l3DagTab === 'moe'
                             ? l3Job.data.bundle.moe_layer_ops
-                            : l3Job.data.bundle.dense_layer_ops
-                          ).map((op, idx) => (
-                            <tr key={`${op.name}-${idx}`} className="hover:bg-slate-50">
-                              <td className="py-2 px-3 text-slate-400 tabular-nums">{idx + 1}</td>
-                              <td className="py-2 px-3 text-slate-900 font-medium">{op.name}</td>
-                              <td className="py-2 px-3 text-slate-600">{op.op_type}</td>
-                              <td className="py-2 px-3 text-slate-600">
-                                {op.graph_capture || '—'}
-                              </td>
-                              <td className="py-2 px-3 text-slate-700 max-w-xs truncate">
-                                {op.co_kernel || op.co_role || 'analytical'}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                            : l3Job.data.bundle.dense_layer_ops;
+                        const indexedOps = rawOps.map((op, i) => ({ op, idx: i + 1 }));
+                        const sortedOps = sortRows(indexedOps, l3DagSort, {
+                          idx: (r) => r.idx,
+                          name: (r) => r.op.name,
+                          op_type: (r) => r.op.op_type,
+                          threads: (r) => r.op.launch_geometry?.total_threads ?? 0,
+                          capture: (r) => r.op.graph_capture || '',
+                          kernel: (r) => r.op.co_kernel || r.op.co_role || 'analytical',
+                        });
+                        return (
+                          <table className="w-full text-xs text-left">
+                            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                              <tr>
+                                <SortableTh
+                                  label="#"
+                                  sortKey="idx"
+                                  sort={l3DagSort}
+                                  onSort={(k) => setL3DagSort((p) => toggleSort(p, k))}
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="Op Name"
+                                  sortKey="name"
+                                  sort={l3DagSort}
+                                  onSort={(k) => setL3DagSort((p) => toggleSort(p, k))}
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="Op Type"
+                                  sortKey="op_type"
+                                  sort={l3DagSort}
+                                  onSort={(k) => setL3DagSort((p) => toggleSort(p, k))}
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="L3 Grid × Block / Threads"
+                                  sortKey="threads"
+                                  sort={l3DagSort}
+                                  onSort={(k) => setL3DagSort((p) => toggleSort(p, k))}
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="Capture"
+                                  sortKey="capture"
+                                  sort={l3DagSort}
+                                  onSort={(k) => setL3DagSort((p) => toggleSort(p, k))}
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="Bound .co Kernel"
+                                  sortKey="kernel"
+                                  sort={l3DagSort}
+                                  onSort={(k) => setL3DagSort((p) => toggleSort(p, k))}
+                                  className="py-2 px-3"
+                                />
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 font-mono">
+                              {sortedOps.map(({ op, idx }) => (
+                                <tr key={`${op.name}-${idx}`} className="hover:bg-slate-50">
+                                  <td className="py-2 px-3 text-slate-400 tabular-nums">{idx}</td>
+                                  <td className="py-2 px-3 text-slate-900 font-medium">
+                                    {op.name}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-600">{op.op_type}</td>
+                                  <td className="py-2 px-3 text-slate-700 whitespace-nowrap tabular-nums">
+                                    {op.launch_geometry ? (
+                                      <span>
+                                        {formatGridBlockSummary(op.launch_geometry)}{' '}
+                                        <span className="text-[10px] text-slate-500">
+                                          ({formatCompactCount(op.launch_geometry.total_threads)}T)
+                                        </span>
+                                      </span>
+                                    ) : (
+                                      '—'
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-600">
+                                    {op.graph_capture || '—'}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-700 max-w-xs">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="truncate">
+                                        {op.co_kernel || op.co_role || 'analytical'}
+                                      </span>
+                                      {op.co_kernel && (
+                                        <button
+                                          type="button"
+                                          title="Inspect L2/L1 CFG"
+                                          onClick={() =>
+                                            setCfgModalTarget({
+                                              gpu: l3Job.data?.bundle?.gpu || l3Req.gpu,
+                                              co_name: op.co_kernel ?? '',
+                                              operator_name: op.name,
+                                            })
+                                          }
+                                          className="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+                                        >
+                                          <GitBranch className="w-2.5 h-2.5" />
+                                          CFG
+                                        </button>
+                                      )}
+                                    </div>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        );
+                      })()}
                     </div>
                   </div>
                     </>
@@ -2791,43 +3068,107 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                       </h3>
                     </div>
                     <div className="overflow-x-auto">
-                      <table className="w-full text-xs text-right">
-                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                          <tr>
-                            <th className="py-2 px-3 text-left font-medium">Point</th>
-                            <th className="py-2 px-3 font-medium">Interactivity</th>
-                            <th className="py-2 px-3 font-medium">Tot tok/s/GPU</th>
-                            <th className="py-2 px-3 font-medium">TTFT P50/P99</th>
-                            <th className="py-2 px-3 font-medium">ITL P50/P99</th>
-                            <th className="py-2 px-3 font-medium">Graph%</th>
-                            <th className="py-2 px-3 font-medium">KV%</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-                          {l4Results.map((r, i) => (
-                            <tr key={i} className="hover:bg-slate-50">
-                              <td className="py-2 px-3 text-left font-medium text-slate-900">
-                                {r.point_label ??
-                                  (r.qps != null
-                                    ? `QPS ${r.qps}`
-                                    : `C${r.concurrency ?? r.requested_concurrency ?? 0}`)}
-                              </td>
-                              <td className="py-2 px-3">{formatFixed(r.interactivity, 1)}</td>
-                              <td className="py-2 px-3 font-semibold text-slate-900">
-                                {formatFixed(r.tot_tok_s_gpu, 1)}
-                              </td>
-                              <td className="py-2 px-3">
-                                {formatFixed(r.ttft_p50_ms, 0)} / {formatFixed(r.ttft_p99_ms, 0)} ms
-                              </td>
-                              <td className="py-2 px-3">
-                                {formatFixed(r.itl_p50_ms, 1)} / {formatFixed(r.itl_p99_ms, 1)} ms
-                              </td>
-                              <td className="py-2 px-3">{formatFixed(r.graph_hit_pct, 1)}%</td>
-                              <td className="py-2 px-3">{formatFixed(r.peak_kv_pct, 1)}%</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                      {(() => {
+                        const sortedL4 = sortRows(l4Results, l4Sort, {
+                          point: (r) => r.qps ?? r.concurrency ?? r.requested_concurrency ?? 0,
+                          interactivity: (r) => r.interactivity ?? 0,
+                          tot: (r) => r.tot_tok_s_gpu ?? 0,
+                          ttft: (r) => r.ttft_p50_ms ?? 0,
+                          itl: (r) => r.itl_p50_ms ?? 0,
+                          graph: (r) => r.graph_hit_pct ?? 0,
+                          kv: (r) => r.peak_kv_pct ?? 0,
+                        });
+                        return (
+                          <table className="w-full text-xs text-right">
+                            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                              <tr>
+                                <SortableTh
+                                  label="Point"
+                                  sortKey="point"
+                                  sort={l4Sort}
+                                  onSort={(k) => setL4Sort((p) => toggleSort(p, k))}
+                                  align="left"
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="Interactivity"
+                                  sortKey="interactivity"
+                                  sort={l4Sort}
+                                  onSort={(k) => setL4Sort((p) => toggleSort(p, k))}
+                                  align="right"
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="Tot tok/s/GPU"
+                                  sortKey="tot"
+                                  sort={l4Sort}
+                                  onSort={(k) => setL4Sort((p) => toggleSort(p, k))}
+                                  align="right"
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="TTFT P50/P99"
+                                  sortKey="ttft"
+                                  sort={l4Sort}
+                                  onSort={(k) => setL4Sort((p) => toggleSort(p, k))}
+                                  align="right"
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="ITL P50/P99"
+                                  sortKey="itl"
+                                  sort={l4Sort}
+                                  onSort={(k) => setL4Sort((p) => toggleSort(p, k))}
+                                  align="right"
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="Graph%"
+                                  sortKey="graph"
+                                  sort={l4Sort}
+                                  onSort={(k) => setL4Sort((p) => toggleSort(p, k))}
+                                  align="right"
+                                  className="py-2 px-3"
+                                />
+                                <SortableTh
+                                  label="KV%"
+                                  sortKey="kv"
+                                  sort={l4Sort}
+                                  onSort={(k) => setL4Sort((p) => toggleSort(p, k))}
+                                  align="right"
+                                  className="py-2 px-3"
+                                />
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                              {sortedL4.map((r, i) => (
+                                <tr key={i} className="hover:bg-slate-50">
+                                  <td className="py-2 px-3 text-left font-medium text-slate-900">
+                                    {r.point_label ??
+                                      (r.qps != null
+                                        ? `QPS ${r.qps}`
+                                        : `C${r.concurrency ?? r.requested_concurrency ?? 0}`)}
+                                  </td>
+                                  <td className="py-2 px-3">{formatFixed(r.interactivity, 1)}</td>
+                                  <td className="py-2 px-3 font-semibold text-slate-900">
+                                    {formatFixed(r.tot_tok_s_gpu, 1)}
+                                  </td>
+                                  <td className="py-2 px-3">
+                                    {formatFixed(r.ttft_p50_ms, 0)} /{' '}
+                                    {formatFixed(r.ttft_p99_ms, 0)} ms
+                                  </td>
+                                  <td className="py-2 px-3">
+                                    {formatFixed(r.itl_p50_ms, 1)} / {formatFixed(r.itl_p99_ms, 1)}{' '}
+                                    ms
+                                  </td>
+                                  <td className="py-2 px-3">{formatFixed(r.graph_hit_pct, 1)}%</td>
+                                  <td className="py-2 px-3">{formatFixed(r.peak_kv_pct, 1)}%</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -2858,6 +3199,22 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
         <ArtifactInspectorModal
           artifact={inspectArtifact}
           onClose={() => setInspectArtifact(null)}
+        />
+      )}
+
+      {cfgModalTarget && (
+        <KernelCfgModal
+          open
+          arch={cfgModalTarget.gpu}
+          coFile={cfgModalTarget.co_name}
+          availableCoFiles={
+            catalog.kernels.sample_files.length > 0
+              ? Array.from(new Set([cfgModalTarget.co_name, ...catalog.kernels.sample_files]))
+              : [cfgModalTarget.co_name]
+          }
+          operatorLabel={cfgModalTarget.operator_name}
+          onInspectArtifact={setInspectArtifact}
+          onClose={() => setCfgModalTarget(null)}
         />
       )}
     </div>

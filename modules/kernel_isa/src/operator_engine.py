@@ -197,6 +197,29 @@ def evaluate_operator_suite(
     cus = int(gpu["cus"])
     BM, BN, BK = gpu["gemm_tile"]
 
+    wf_size = 32 if str(gpu.get("gfx_arch", "")).lower().startswith(("sm_", "h100", "h200", "b200")) else 64
+
+    def _mk_standalone_geom(gx: int, gy: int, gz: int, bx: int = 256, by: int = 1, bz: int = 1,
+                            tile: Optional[List[int]] = None, smem: int = 32768) -> Dict[str, Any]:
+        gx_i, gy_i, gz_i = max(1, int(gx)), max(1, int(gy)), max(1, int(gz))
+        bx_i, by_i, bz_i = max(1, int(bx)), max(1, int(by)), max(1, int(bz))
+        tpb = bx_i * by_i * bz_i
+        tblocks = gx_i * gy_i * gz_i
+        out: Dict[str, Any] = {
+            "grid": [gx_i, gy_i, gz_i],
+            "block": [bx_i, by_i, bz_i],
+            "threads_per_block": tpb,
+            "total_blocks": tblocks,
+            "total_threads": tblocks * tpb,
+            "wavefront_size": wf_size,
+            "waves_per_block": max(1, math.ceil(tpb / float(wf_size))),
+            "shared_mem_bytes": int(smem),
+            "source": "l2_standalone_fallback",
+        }
+        if tile:
+            out["tile"] = tile
+        return out
+
     for spec in op_list:
         op_type = spec["op_type"]
         name = spec["name"]
@@ -205,6 +228,8 @@ def evaluate_operator_suite(
         res_backend = _resolve_spec_backend(spec, gpu, profile, operator_backend=operator_backend, catalog_path=catalog_path)
         eff_backend = res_backend.get("backend", "") if res_backend.get("supported") else ""
         b_meta = {"backend": eff_backend} if eff_backend else {}
+        l3_geom = spec.get("launch_geometry") if isinstance(spec.get("launch_geometry"), dict) else None
+        op_launch_geom: Optional[Dict[str, Any]] = dict(l3_geom) if l3_geom else None
 
         if op_type == "gemm":
             M, N, K = int(spec["M"]), int(spec["N"]), int(spec["K"])
@@ -231,8 +256,11 @@ def evaluate_operator_suite(
             n_tiles = max(1, math.ceil(N / g_bn))
             ctas = m_tiles * n_tiles
             k_iters = max(1, math.ceil(K / g_bk))
+            waves = int(op_launch_geom.get("waves_per_block", 4)) if op_launch_geom else 4
+            if op_launch_geom is None:
+                op_launch_geom = _mk_standalone_geom(m_tiles, n_tiles, 1, bx=256, tile=[g_bm, g_bn, g_bk], smem=65536 if prec in ("fp8", "fp4") else 32768)
             res = oracle.run_real_co(
-                arch, co_name, ctas, 4, k_iters, scale_ctas_cap=cus,
+                arch, co_name, ctas, waves, k_iters, scale_ctas_cap=cus,
                 sharing_mode="gemm-2d", grid_dim=(m_tiles, n_tiles, 1),
                 op_meta={
                     "op_type": "gemm", "B_heads": 1, "M": M, "N": N, "K": K,
@@ -256,6 +284,8 @@ def evaluate_operator_suite(
             ctas = seqs * q_tile_mult * head_grps * splits
             kv_iters = max(1, math.ceil(kv_len / float(base_kv * splits)))
             reduce_bytes = seqs * q_len * n_heads * 512 * 2 * splits
+            if op_launch_geom is None:
+                op_launch_geom = _mk_standalone_geom(seqs * q_tile_mult, head_grps, splits, bx=256, tile=[16, 64, 512], smem=32768)
             us = float(oracle.run_mla_stage1_stage2_persistent(
                 arch, co_name, ctas, 4, kv_iters, reduce_bytes, cus=cus,
                 grid_dim=(seqs * q_tile_mult, head_grps, splits),
@@ -284,6 +314,8 @@ def evaluate_operator_suite(
                 co_name = gpu.get("fmoe_int8", gpu["fmoe_fp8"])
             else:
                 co_name = gpu["fmoe_fp8"]
+            if op_launch_geom is None:
+                op_launch_geom = _mk_standalone_geom(active_exp * m_tiles, n_tiles, 1, bx=256, tile=[fbm, fbn, fbk], smem=65536)
             res = oracle.run_real_co(
                 arch, co_name, ctas, 4, k_iters, scale_ctas_cap=cus,
                 sharing_mode="moe-decode", grid_dim=(m_tiles, active_exp, 1),
@@ -299,6 +331,8 @@ def evaluate_operator_suite(
             nbytes = int(spec.get("nbytes", 65536))
             vpl = int(spec.get("valu_per_line", 4))
             glue_backend = eff_backend if (spec.get("backend") or operator_backend or profile) else ""
+            if op_launch_geom is None:
+                op_launch_geom = _mk_standalone_geom(max(1, math.ceil(nbytes / 8192.0)), 1, 1, bx=256, smem=8192)
             try:
                 us = float(oracle.run_glue_stream(
                     arch, nbytes, valu_per_line=vpl, cus=cus, tag=name,
@@ -309,10 +343,16 @@ def evaluate_operator_suite(
                 us = float(oracle.run_glue_stream(arch, nbytes, valu_per_line=vpl, cus=cus, tag=name))
         elif op_type in ("allreduce", "alltoall"):
             nbytes = int(spec.get("nbytes", 1048576))
-            us = float(oracle.run_xgmi_comm(multi_arch, nbytes, mode=op_type, num_gpus=int(gpu.get("num_gpus", 8))))
+            ng = int(gpu.get("num_gpus", 8))
+            if op_launch_geom is None:
+                op_launch_geom = _mk_standalone_geom(min(64, max(8, ng * 4)), 1, 1, bx=256, smem=16384)
+            us = float(oracle.run_xgmi_comm(multi_arch, nbytes, mode=op_type, num_gpus=ng))
         else:
             # Catalog/JIT/glue-style operators (activation, norm, rope, kv_cache, quant,
             # dequant, dsa_indexer, sampling, moe_align, embedding, attention variants...)
+            if op_launch_geom is None:
+                m_est = int(spec.get("M") or spec.get("tokens") or spec.get("seqs") or 64)
+                op_launch_geom = _mk_standalone_geom(max(1, m_est), 1, 1, bx=256, smem=8192)
             if hasattr(oracle, "run_operator"):
                 try:
                     res_op = oracle.run_operator(
@@ -325,6 +365,10 @@ def evaluate_operator_suite(
             else:
                 raise ValueError(f"Unsupported op_type {op_type!r} in operator suite")
 
+        rec_meta = _backend_metadata(res_backend)
+        if op_launch_geom is not None:
+            rec_meta["launch_geometry"] = op_launch_geom
+
         rec = OperatorCostRecord(
             name=name,
             op_type=op_type,
@@ -335,7 +379,7 @@ def evaluate_operator_suite(
             params={k: v for k, v in spec.items() if k not in ("name", "op_type")},
             microarch_cycles=cycles,
             microarch_mode=ma_mode if m == "cycle" else "none",
-            metadata=_backend_metadata(res_backend),
+            metadata=rec_meta,
         )
         records.append(rec.to_dict())
 

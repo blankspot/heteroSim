@@ -25,8 +25,10 @@ The resulting `execution_graph.json` is consumed directly by `tools/serving_des.
 import argparse
 import csv
 import json
+import math
 import os
 import sys
+from typing import Any, Dict, List, Optional
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -318,11 +320,178 @@ def trace_from_rocprofv3_csv(csv_path, model_path_or_config, framework="sglang",
 # ---------------------------------------------------------------------------
 # 4. Mode C: Canonical Execution Graph IR Builder (consumed by serving_des.py)
 # ---------------------------------------------------------------------------
-def _annotate_dag_ops(ops, prefix, prof):
+def _default_tile_for_op(op: Dict[str, Any]) -> List[int]:
+    """Resolve L3 kernel tile dimensions [BM, BN, BK] for launch geometry derivation."""
+    if isinstance(op.get("tile"), (list, tuple)) and len(op["tile"]) >= 3:
+        return [max(1, int(op["tile"][0])), max(1, int(op["tile"][1])), max(1, int(op["tile"][2]))]
+    otype = str(op.get("op_type") or "")
+    prec = str(op.get("precision") or "fp8").lower()
+    if otype in ("fmoe", "fmoe_s2"):
+        bm = int(op.get("block_m") or 64)
+        return [max(16, bm), 128, 64 if prec in ("fp8", "fp4", "int8") else 32]
+    if otype == "mla_absorb":
+        return [64, 64, 64]
+    if prec in ("fp4", "mxfp4"):
+        return [128, 128, 128]
+    if prec in ("fp8", "int8"):
+        return [128, 128, 64]
+    return [128, 128, 32]
+
+
+def compute_l3_launch_geometry(
+    op: Dict[str, Any],
+    model: Optional[Dict[str, Any]] = None,
+    prof: Optional[Dict[str, Any]] = None,
+    gfx_arch: str = "gfx942",
+    batch_tokens: int = 16,
+    seq_len: int = 2048,
+    cus: int = 304,
+) -> Dict[str, Any]:
+    """Compute authoritative L3 launch geometry (grid, block, threads, waves) for an op.
+
+    Exported on every L3 execution_graph OperatorNode so downstream L2/L1 engines consume
+    grid/block/thread counts from L3 rather than fabricating them locally (unless L2 runs
+    standalone without an L3 FrameworkBundle).
+    """
+    # Preserve already-captured dry-run trace launch geometry if present
+    existing = op.get("launch_geometry")
+    if isinstance(existing, dict) and existing.get("source") == "l3_dryrun_trace":
+        return dict(existing)
+
+    is_cuda = str(gfx_arch or "").lower().startswith(("sm_", "h100", "h200", "b200", "gb200"))
+    wf_size = 32 if is_cuda else 64
+    otype = str(op.get("op_type") or "")
+    params = op.get("params") if isinstance(op.get("params"), dict) else {}
+    m_spec = model or {}
+    H = max(1, int(params.get("H") or op.get("H") or m_spec.get("H", 7168)))
+    M = max(1, int(batch_tokens))
+    tile = _default_tile_for_op(op)
+    bm, bn, bk = tile[0], tile[1], tile[2]
+
+    gx, gy, gz = 1, 1, 1
+    bx, by, bz = 256, 1, 1
+    smem = 32768
+
+    if otype == "gemm":
+        N = max(1, int(params.get("N") or op.get("N") or H))
+        K = max(1, int(params.get("K") or op.get("K") or H))
+        m_tiles = max(1, math.ceil(M / float(bm)))
+        n_tiles = max(1, math.ceil(N / float(bn)))
+        base_ctas = m_tiles * n_tiles
+        base_k = max(1, math.ceil(K / float(bk)))
+        split_k = 1
+        if M <= 16 and base_ctas < cus and base_k >= 8:
+            split_k = min(8, max(1, cus // max(1, base_ctas)), max(1, base_k // 2))
+        gx, gy, gz = m_tiles, n_tiles, split_k
+        bx = 256
+        prec_s = str(params.get("precision") or op.get("precision") or "").lower()
+        smem = 65536 if prec_s in ("fp8", "fp4") else 32768
+    elif otype in ("fmoe", "fmoe_s2"):
+        n_exp = max(1, int(params.get("experts_per_gpu") or op.get("experts_per_gpu") or 16))
+        topk = max(1, int(params.get("topk") or op.get("topk") or m_spec.get("topk", 8)))
+        inter = max(1, int(params.get("moe_inter_local") or op.get("moe_inter_local") or m_spec.get("moe_inter", 2048)))
+        n_dim = (2 * inter) if otype == "fmoe" else H
+        active_exp = min(n_exp, max(1, M * topk))
+        toks_per_exp = max(1, math.ceil((M * topk) / float(active_exp)))
+        gx = max(1, active_exp * math.ceil(toks_per_exp / float(bm)))
+        gy = max(1, math.ceil(n_dim / float(bn)))
+        gz = 1
+        bx = 256
+        smem = 65536
+    elif otype in ("mla_attn", "gqa_attn"):
+        heads_local = max(1, int(params.get("heads_local") or op.get("heads_local") or m_spec.get("n_heads", 16)))
+        split_kv = max(1, min(16, math.ceil(seq_len / 512.0))) if M <= 64 else 1
+        gx = max(1, M)
+        gy = heads_local
+        gz = split_kv
+        bx = 256 if M > 64 else 128
+        smem = 65536 if M > 64 else 32768
+    elif otype in ("mla_absorb", "bmm"):
+        heads_local = max(1, int(params.get("heads_local") or params.get("B") or op.get("heads_local") or m_spec.get("n_heads", 16)))
+        kv_lora = max(1, int(params.get("kv_lora") or params.get("N") or op.get("kv_lora") or m_spec.get("kv_lora", 512)))
+        gx = max(1, math.ceil(M / float(bm)))
+        gy = max(1, math.ceil(kv_lora / float(bn)))
+        gz = heads_local
+        bx = 256
+        smem = 32768
+    elif otype in ("comm_ep_dispatch", "comm_ep_combine", "comm_tp_allreduce"):
+        ngpu = max(2, int(params.get("ngpu") or op.get("ngpu") or 8))
+        gx = min(64, max(8, ngpu * 4))
+        gy, gz = 1, 1
+        bx = 256
+        smem = 16384
+    elif otype == "topk":
+        gx = max(1, M)
+        gy, gz = 1, 1
+        bx = 256
+        smem = 8192
+    else:
+        # Elementwise / RMSNorm / RoPE / Quant / Layout copy
+        gx = max(1, M)
+        gy = max(1, math.ceil(H / 4096.0))
+        gz = 1
+        bx = 512 if H >= 4096 else 256
+        smem = 8192
+
+    threads_per_block = int(bx * by * bz)
+    total_blocks = int(gx * gy * gz)
+    waves_per_block = max(1, math.ceil(threads_per_block / float(wf_size)))
+    return {
+        "grid": [int(gx), int(gy), int(gz)],
+        "block": [int(bx), int(by), int(bz)],
+        "threads_per_block": threads_per_block,
+        "total_blocks": total_blocks,
+        "total_threads": int(total_blocks * threads_per_block),
+        "wavefront_size": wf_size,
+        "waves_per_block": waves_per_block,
+        "tile": tile,
+        "shared_mem_bytes": int(smem),
+        "ref_batch_tokens": M,
+        "source": "l3_framework_graph",
+    }
+
+
+def resolve_l3_launch_geometry_for_batch(
+    op: Dict[str, Any],
+    batch_tokens: int,
+    model: Optional[Dict[str, Any]] = None,
+    gfx_arch: str = "gfx942",
+    seq_len: int = 2048,
+    cus: int = 304,
+) -> Dict[str, Any]:
+    """Scale an L3-exported OperatorNode's launch_geometry to active batch M while preserving
+    L3's exported block/thread/wave/tile contract."""
+    base = op.get("launch_geometry")
+    geom = compute_l3_launch_geometry(
+        op,
+        model=model,
+        gfx_arch=gfx_arch,
+        batch_tokens=max(1, int(batch_tokens)),
+        seq_len=seq_len,
+        cus=cus,
+    )
+    if isinstance(base, dict):
+        # Strictly preserve L3-exported block dimensions, wavefront width, and provenance
+        if isinstance(base.get("block"), list) and len(base["block"]) == 3:
+            bx, by, bz = [max(1, int(v)) for v in base["block"]]
+            tpb = bx * by * bz
+            wf = max(1, int(base.get("wavefront_size") or geom["wavefront_size"]))
+            geom["block"] = [bx, by, bz]
+            geom["threads_per_block"] = tpb
+            geom["wavefront_size"] = wf
+            geom["waves_per_block"] = max(1, math.ceil(tpb / float(wf)))
+            geom["total_threads"] = int(geom["total_blocks"] * tpb)
+        if base.get("source"):
+            geom["source"] = str(base["source"])
+    return geom
+
+
+def _annotate_dag_ops(ops, prefix, prof, model=None, gfx_arch="gfx942"):
     """
     Upgrade an ordered op list into an explicit DAG with `op_id`, `deps`,
     framework-authentic `graph_capture` (SGLang Full Decode Graph vs vLLM V1 Piecewise Graph
-    splitting at Attention ops), and `stream`/`overlap_group` (SGLang TBO vs vLLM DBO).
+    splitting at Attention ops), `stream`/`overlap_group` (SGLang TBO vs vLLM DBO),
+    and authoritative L3 `launch_geometry` (grid, block, threads, waves).
     Also attaches operator supply-chain backend policy metadata (ATOM/TileLang/ROCm libs).
     """
     gmode = str(prof.get("hip_graph_mode", "full_decode_only") or "full_decode_only").lower()
@@ -384,6 +553,13 @@ def _annotate_dag_ops(ops, prefix, prof):
         elif otype in ("mla_attn", "gqa_attn") and prof.get("prefer_tilelang_roles"):
             if role in set(prof.get("prefer_tilelang_roles") or []) or otype in set(prof.get("prefer_tilelang_roles") or []):
                 op["kernel_backend_hint"] = "tilelang"
+        # Authoritative L3 Launch Geometry (Grid / Block / Threads / Waves) exported to L2/L1
+        op["launch_geometry"] = compute_l3_launch_geometry(
+            op, model=model, prof=prof, gfx_arch=gfx_arch, batch_tokens=16, seq_len=2048
+        )
+        op["prefill_launch_geometry"] = compute_l3_launch_geometry(
+            op, model=model, prof=prof, gfx_arch=gfx_arch, batch_tokens=2048, seq_len=4096
+        )
         annotated.append(op)
     return annotated
 
@@ -647,11 +823,11 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
 
     dense_layer_ops = _annotate_dag_ops(
         _bind_manifest(list(attn_ops) + list(dense_ffn_ops), manifest_path, gfx_arch, fmoe_bm_override),
-        "dense", prof,
+        "dense", prof, model=model, gfx_arch=gfx_arch,
     )
     moe_layer_ops = _annotate_dag_ops(
         _bind_manifest(list(attn_ops) + list(moe_ffn_ops), manifest_path, gfx_arch, fmoe_bm_override),
-        "moe", prof,
+        "moe", prof, model=model, gfx_arch=gfx_arch,
     )
 
     vocab_local = max(1, model["vocab"] // attn_tp)
@@ -661,7 +837,7 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
                      precision=attn_prec, weight_bpe=attn_wb),
             _make_op("sampler_verify", "glue", attn_scope, "", bytes_per_tok=vocab_local * 2, valu_per_line=4, tag="sample_verify"),
         ], manifest_path, gfx_arch),
-        "tail", prof,
+        "tail", prof, model=model, gfx_arch=gfx_arch,
     )
 
     spec_algo = str(prof.get("spec_algorithm", "none") or "none").lower().strip()
@@ -677,7 +853,7 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
         draft_raw.extend([dict(op) for op in tail_ops])
         mtp_draft_ops = _annotate_dag_ops(
             _bind_manifest(draft_raw, manifest_path, gfx_arch, fmoe_bm_override),
-            "draft", prof,
+            "draft", prof, model=model, gfx_arch=gfx_arch,
         )
 
     return {
