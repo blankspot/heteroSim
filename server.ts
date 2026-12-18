@@ -1467,8 +1467,37 @@ async function createServer() {
     const fromDocker = sanitizeSafeText(body.from_docker, 256);
     const fromRootfs = sanitizeSafeText(body.from_rootfs, 256);
     const rocprofv3Csv = sanitizeSafeText(body.rocprofv3_csv, 256);
+    const dryrunPackDir = sanitizeSafeText(body.dryrun_pack_dir, 256);
+    const enablePytorchDryrun = Boolean(body.enable_pytorch_dryrun);
     const manifestPath = sanitizeSafeText(body.manifest_path, 256);
     const cacheJsonOverride = sanitizeSafeText(body.cache_json, 256);
+    const ioMode: SimulationRequest['io_mode'] =
+      body.io_mode === 'flow' || body.io_mode === 'packet' ? body.io_mode : 'scalar';
+    const ALLOWED_IO_ALGOS = new Set([
+      'auto',
+      'ring',
+      'tree',
+      'rhd',
+      'oneshot',
+      'twoshot',
+      'hierarchical',
+      'sharp',
+      'autotune',
+    ]);
+    const ioAlgo = ALLOWED_IO_ALGOS.has(String(body.io_algo)) ? String(body.io_algo) : 'auto';
+    const enableCosim = Boolean(body.enable_cosim);
+    const fabricTopology = Boolean(body.fabric_topology);
+    const l2WarmResidency = body.l2_warm_residency !== false;
+    const multiStreamOverlap = body.multi_stream_overlap !== false;
+    const addrstreamPath = sanitizeSafeText(body.addrstream_path, 256);
+    const deploymentMode: SimulationRequest['deployment_mode'] =
+      body.deployment_mode === 'pd_disaggregated' ? 'pd_disaggregated' : 'colocated';
+    const prefillInstances = sanitizeInt(body.prefill_instances, 1, 64, 1);
+    const decodeInstances = sanitizeInt(body.decode_instances, 1, 64, 1);
+    const prefillParallel = sanitizeSafeText(body.prefill_parallel, 64);
+    const decodeParallel = sanitizeSafeText(body.decode_parallel, 64);
+    const kvTransferMode: SimulationRequest['kv_transfer_mode'] =
+      body.kv_transfer_mode === 'blocking' ? 'blocking' : 'layer_pipelined';
     const backend = body.backend === 'gpu' ? 'gpu' : 'cpu';
     const calFile = sanitizeSafeText(body.cal_file, 256);
     const noCal = Boolean(body.no_cal);
@@ -1498,9 +1527,23 @@ async function createServer() {
       from_docker: fromDocker,
       from_rootfs: fromRootfs,
       rocprofv3_csv: rocprofv3Csv,
-      enable_pytorch_dryrun: false,
+      dryrun_pack_dir: dryrunPackDir,
+      enable_pytorch_dryrun: enablePytorchDryrun,
       manifest_path: manifestPath,
       cache_json: cacheJsonOverride,
+      io_mode: ioMode,
+      io_algo: ioAlgo,
+      enable_cosim: enableCosim,
+      fabric_topology: fabricTopology,
+      l2_warm_residency: l2WarmResidency,
+      multi_stream_overlap: multiStreamOverlap,
+      addrstream_path: addrstreamPath,
+      deployment_mode: deploymentMode,
+      prefill_instances: prefillInstances,
+      decode_instances: decodeInstances,
+      prefill_parallel: prefillParallel,
+      decode_parallel: decodeParallel,
+      kv_transfer_mode: kvTransferMode,
       backend,
       cal_file: calFile,
       no_cal: noCal,
@@ -1568,7 +1611,13 @@ async function createServer() {
         ? resolveSafeArtifactPath(cacheJsonOverride) ?? WEB_ORACLE_CACHE_JSON
         : WEB_ORACLE_CACHE_JSON;
 
-      const buildArgs = (pointQps: number, bIsl: number, bOsl: number, outDir: string) => {
+      const buildArgs = (
+        pointQps: number,
+        bIsl: number,
+        bOsl: number,
+        outDir: string,
+        matrixJsonPath?: string
+      ) => {
         const args = [
           '-m',
           'orchestrator',
@@ -1626,9 +1675,55 @@ async function createServer() {
           const safeCsv = resolveSafeArtifactPath(rocprofv3Csv);
           if (safeCsv) args.push('--rocprofv3-csv', safeCsv);
         }
+        if (dryrunPackDir) {
+          const safePack = resolveSafeArtifactPath(dryrunPackDir);
+          if (safePack) args.push('--dryrun-pack-dir', safePack);
+        }
+        if (enablePytorchDryrun) {
+          args.push('--enable-pytorch-dryrun');
+        }
         if (manifestPath) {
           const safeMan = resolveSafeArtifactPath(manifestPath);
           if (safeMan) args.push('--manifest', safeMan);
+        }
+        if (ioMode && ioMode !== 'scalar') {
+          args.push('--io-mode', ioMode);
+        }
+        if (ioAlgo && ioAlgo !== 'auto') {
+          args.push('--io-algo', ioAlgo);
+        }
+        if (enableCosim) {
+          args.push('--enable-cosim');
+        }
+        if (fabricTopology) {
+          args.push('--fabric-topology');
+        }
+        if (!l2WarmResidency) {
+          args.push('--no-l2-warm-residency');
+        }
+        if (!multiStreamOverlap) {
+          args.push('--no-multi-stream-overlap');
+        }
+        if (isCustomHwOrIo) {
+          args.push('--arch-override-json', customHwPath);
+        }
+        if (addrstreamPath) {
+          const safeAddr = resolveSafeArtifactPath(addrstreamPath);
+          if (safeAddr) args.push('--addrstream-path', safeAddr);
+        }
+        if (deploymentMode === 'pd_disaggregated') {
+          args.push(
+            '--deployment-mode',
+            'pd_disaggregated',
+            '--prefill-instances',
+            String(prefillInstances),
+            '--decode-instances',
+            String(decodeInstances),
+            '--kv-transfer-mode',
+            kvTransferMode
+          );
+          if (prefillParallel) args.push('--prefill-parallel', prefillParallel);
+          if (decodeParallel) args.push('--decode-parallel', decodeParallel);
         }
         if (calFile) {
           const safeCal = resolveSafeArtifactPath(calFile);
@@ -1642,6 +1737,9 @@ async function createServer() {
         if (usesCycleKernel || cacheJsonOverride) {
           args.push('--cache-json', effectiveCacheJson);
         }
+        if (matrixJsonPath) {
+          args.push('--workload-matrix-json', matrixJsonPath);
+        }
         return args;
       };
 
@@ -1650,8 +1748,8 @@ async function createServer() {
           ...row,
           workload_bucket: bucket.label,
           workload_bucket_id: bucket.id,
-          isl: bucket.isl,
-          osl: bucket.osl,
+          isl: Number(row.isl ?? bucket.isl),
+          osl: Number(row.osl ?? bucket.osl),
         };
         if (sloTargets?.enabled) {
           const violations: string[] = [];
@@ -1674,19 +1772,57 @@ async function createServer() {
       };
 
       const primaryBucket = workloadBuckets[0];
-      ctx.onProgress?.({
-        stage:
-          workloadBuckets.length > 1
-            ? `Running 4-layer sweep: Bucket 1/${workloadBuckets.length} (${primaryBucket.label})`
-            : 'Starting 4-layer orchestrator',
-      });
-      const firstArgs = buildArgs(
+      const useBatchMatrix =
+        workloadBuckets.length > 1 || (workloadMode === 'open-loop' && qpsPoints.length > 1);
+
+      let matrixJsonPath: string | undefined;
+      const bucketByMatrixId = new Map<string, WorkloadBucket>();
+      if (useBatchMatrix) {
+        const matrixEntries: Array<Record<string, unknown>> = [];
+        for (let bIdx = 0; bIdx < workloadBuckets.length; bIdx += 1) {
+          const bucket = workloadBuckets[bIdx];
+          if (workloadMode === 'open-loop') {
+            for (let qIdx = 0; qIdx < qpsPoints.length; qIdx += 1) {
+              const entryId = `${bucket.id}_q${qIdx}`;
+              bucketByMatrixId.set(entryId, bucket);
+              matrixEntries.push({
+                id: entryId,
+                label: bucket.label,
+                isl: bucket.isl,
+                osl: bucket.osl,
+                qps: qpsPoints[qIdx],
+                workload_mode: 'open-loop',
+              });
+            }
+          } else {
+            bucketByMatrixId.set(bucket.id, bucket);
+            matrixEntries.push({
+              id: bucket.id,
+              label: bucket.label,
+              isl: bucket.isl,
+              osl: bucket.osl,
+              concurrencies,
+              workload_mode: 'closed-loop',
+            });
+          }
+        }
+        matrixJsonPath = path.join(absDir, 'workload_matrix.json');
+        await fs.writeFile(matrixJsonPath, JSON.stringify(matrixEntries, null, 2) + '\n', 'utf-8');
+        ctx.onProgress?.({
+          stage: `Running single-process matrix sweep (${matrixEntries.length} workload buckets)`,
+        });
+      } else {
+        ctx.onProgress?.({ stage: 'Starting 4-layer orchestrator' });
+      }
+
+      const runArgs = buildArgs(
         workloadMode === 'open-loop' ? qpsPoints[0] : qps,
         primaryBucket.isl,
         primaryBucket.osl,
-        absDir
+        absDir,
+        matrixJsonPath
       );
-      await runPythonStreamed(firstArgs, {
+      await runPythonStreamed(runArgs, {
         timeoutMs: usesCycleKernel ? 1_200_000 : 300_000,
         signal: ctx.signal,
         onProgress: ctx.onProgress,
@@ -1700,72 +1836,30 @@ async function createServer() {
 
       const sv = report.serving_report as Record<string, unknown> | undefined;
       const mergedResults: Record<string, unknown>[] = Array.isArray(sv?.results)
-        ? (sv!.results as Record<string, unknown>[]).map((r) => decoratePoint(r, primaryBucket))
+        ? (sv!.results as Record<string, unknown>[]).map((r) => {
+            const bid = typeof r.bucket_id === 'string' ? r.bucket_id : '';
+            const matchedBucket = bucketByMatrixId.get(bid) ?? primaryBucket;
+            return decoratePoint(r, matchedBucket);
+          })
         : [];
-
-      // Additional QPS points for primary bucket (open-loop)
-      if (workloadMode === 'open-loop' && qpsPoints.length > 1) {
-        for (let idx = 1; idx < qpsPoints.length; idx += 1) {
-          const ptQps = qpsPoints[idx];
-          ctx.onProgress?.({ stage: `L4 Open-Loop QPS Sweep (${idx + 1}/${qpsPoints.length}: ${ptQps} req/s)` });
-          const ptDir = path.join(absDir, `b0_qps_${String(ptQps).replace(/[^0-9.]/g, '_')}`);
-          await fs.mkdir(ptDir, { recursive: true });
-          await runPythonStreamed(buildArgs(ptQps, primaryBucket.isl, primaryBucket.osl, ptDir), {
-            timeoutMs: usesCycleKernel ? 1_200_000 : 300_000,
-            signal: ctx.signal,
-            onProgress: ctx.onProgress,
-            extraEnv: childEnv,
-          });
-          const ptRep = JSON.parse(
-            await fs.readFile(path.join(ptDir, 'e2e_report.json'), 'utf-8')
-          ) as Record<string, unknown>;
-          const ptSv = ptRep.serving_report as Record<string, unknown>;
-          if (Array.isArray(ptSv?.results)) {
-            mergedResults.push(
-              ...(ptSv.results as Record<string, unknown>[]).map((r) => decoratePoint(r, primaryBucket))
-            );
-          }
-        }
-      }
-
-      // Additional (ISL, OSL) workload buckets for multi-dimensional sweeps
-      for (let bIdx = 1; bIdx < workloadBuckets.length; bIdx += 1) {
-        const bucket = workloadBuckets[bIdx];
-        const bucketQpsList = workloadMode === 'open-loop' ? qpsPoints : [qps];
-        for (let qIdx = 0; qIdx < bucketQpsList.length; qIdx += 1) {
-          ctx.onProgress?.({
-            stage: `Multi-Dim Sweep: Bucket ${bIdx + 1}/${workloadBuckets.length} (${bucket.label})`,
-          });
-          const subDir = path.join(absDir, `bucket_${bIdx}_${bucket.id}_q${qIdx}`);
-          await fs.mkdir(subDir, { recursive: true });
-          await runPythonStreamed(buildArgs(bucketQpsList[qIdx], bucket.isl, bucket.osl, subDir), {
-            timeoutMs: usesCycleKernel ? 1_200_000 : 300_000,
-            signal: ctx.signal,
-            onProgress: ctx.onProgress,
-            extraEnv: childEnv,
-          });
-          const bRep = JSON.parse(
-            await fs.readFile(path.join(subDir, 'e2e_report.json'), 'utf-8')
-          ) as Record<string, unknown>;
-          const bSv = bRep.serving_report as Record<string, unknown>;
-          if (Array.isArray(bSv?.results)) {
-            mergedResults.push(
-              ...(bSv.results as Record<string, unknown>[]).map((r) => decoratePoint(r, bucket))
-            );
-          }
-        }
-      }
 
       if (sv) {
         sv.results = mergedResults;
-        // Suppress public reference comparison when using Custom Env, Custom GPU, non-CDNA template, or multi-bucket sweep
-        if (
-          inputSource === 'custom' ||
-          gpuArchMode === 'custom' ||
-          !gpuPreset.supports_cycle_co ||
-          workloadBuckets.length > 1
-        ) {
-          sv.reference_comparison = null;
+        // Preserve structured mismatch explanation (R-04) when Custom Env, Custom GPU, non-CDNA preset, or multi-bucket suppresses reference overlay
+        const suppressReasons: string[] = [];
+        if (inputSource === 'custom') suppressReasons.push('custom environment profile');
+        if (gpuArchMode === 'custom') suppressReasons.push('custom GPU microarchitecture');
+        if (!gpuPreset.supports_cycle_co) suppressReasons.push(`non-CDNA GPU preset (${gpuPreset.label})`);
+        if (workloadBuckets.length > 1) suppressReasons.push(`multi-bucket sweep (${workloadBuckets.length} ISL/OSL buckets)`);
+        if (suppressReasons.length > 0) {
+          sv.reference_comparison = {
+            matched: false,
+            reference: null,
+            points: [],
+            inter_mape_pct: null,
+            tot_mape_pct: null,
+            ref_mismatch_reason: `Reference overlay disabled for ${suppressReasons.join(', ')}`,
+          };
         }
         await fs.writeFile(
           path.join(absDir, 'e2e_report.json'),
@@ -2023,7 +2117,7 @@ async function createServer() {
           slo_targets: sloTargets,
           workload_buckets: workloadBuckets,
         },
-        cli_command: ['python3', ...firstArgs].join(' '),
+        cli_command: ['python3', ...runArgs].join(' '),
         input_source: inputSource,
       };
     };

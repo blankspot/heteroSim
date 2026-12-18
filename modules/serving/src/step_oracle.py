@@ -9,12 +9,10 @@ import math
 import os
 import threading
 
-from modules.framework_graph.src.adapter import pad_to_hip_graph_bucket, resolve_parallel_topology
-from modules.kernel_isa.src.gpu_registry import compute_moe_stage1_ctas
-from modules.kernel_isa.src.op_catalog import (
-    infer_role,
-    resolve_operator_backend,
-    resolve_tag_role,
+from contracts import (
+    compute_moe_stage1_ctas,
+    pad_to_hip_graph_bucket,
+    resolve_parallel_topology,
 )
 from .moe_routing import compute_moe_routing_stats
 
@@ -60,7 +58,20 @@ class HeteroSimStepOracle:
     per-component quantization precision, and Layer 3 extracted execution graphs.
     """
 
-    def __init__(self, cache, model, gpu, profile, parallel="ep8", mtp_k=0, mtp_alpha=0.80, exec_graph=None, topology=None):
+    def __init__(
+        self,
+        cache,
+        model,
+        gpu,
+        profile,
+        parallel="ep8",
+        mtp_k=0,
+        mtp_alpha=0.80,
+        exec_graph=None,
+        topology=None,
+        l2_warm_residency: bool = True,
+        multi_stream_overlap: bool = True,
+    ):
         self.cache = cache
         self.model = model
         self.gpu = gpu
@@ -83,6 +94,8 @@ class HeteroSimStepOracle:
         self.mtp_k = mtp_k
         self.mtp_alpha = mtp_alpha
         self.exec_graph = exec_graph
+        self.l2_warm_residency = bool(l2_warm_residency)
+        self.multi_stream_overlap = bool(multi_stream_overlap)
         self.step_memo = {}
         self._memo_lock = threading.Lock()
         self._memo_inflight = {}
@@ -97,20 +110,43 @@ class HeteroSimStepOracle:
                 else "pa_bf16_gqa8_mtp_msk1.co"
             )
 
+    def _infer_role(self, op_type, precision="bf16", params=None):
+        if hasattr(self.cache, "infer_role"):
+            try:
+                return self.cache.infer_role(op_type, precision, params)
+            except Exception:
+                pass
+        ot = str(op_type or "glue").lower()
+        p = str(precision or "bf16").lower()
+        if ot == "gemm":
+            return f"gemm_{p}"
+        return ot
+
+    def _resolve_tag_role(self, tag):
+        if hasattr(self.cache, "resolve_tag_role"):
+            try:
+                return self.cache.resolve_tag_role(tag)
+            except Exception:
+                pass
+        return ("glue_stream", "glue")
+
     def _resolve_operator_backend(self, role, op_type="", precision="bf16", params=None):
-        """Resolve ATOM/TileLang/ROCm-library backend for this profile/GPU (cached)."""
+        """Resolve ATOM/TileLang/ROCm-library backend via injected Layer 2 Oracle (cached)."""
         p = params or {}
         r = str(role or "").strip()
         if not r:
-            r = infer_role(op_type or "glue", precision, p)
+            r = self._infer_role(op_type or "glue", precision, p)
         key = (r, str(op_type or ""), str(precision))
         if key in self._backend_resolution_cache:
             return self._backend_resolution_cache[key]
         try:
-            res = resolve_operator_backend(
-                r, arch=self.gpu["gfx_arch"], precision=precision,
-                profile=self.profile, params=p,
-            )
+            if hasattr(self.cache, "resolve_operator_backend"):
+                res = self.cache.resolve_operator_backend(
+                    r, arch=self.gpu["gfx_arch"], precision=precision,
+                    profile=self.profile, params=p,
+                )
+            else:
+                res = {"supported": False, "backend": "", "role": r}
         except Exception:
             res = {"supported": False, "backend": "", "role": r}
         self._backend_resolution_cache[key] = res
@@ -122,7 +158,7 @@ class HeteroSimStepOracle:
         paths keep exact prior results; TileLang/Triton/HIP overrides only activate when the
         profile explicitly chooses them (prefer_tilelang_roles / operator_backends / etc.).
         """
-        role, op_type = resolve_tag_role(tag)
+        role, op_type = self._resolve_tag_role(tag)
         prec = "fp8" if op_type == "quant" else "bf16"
         res = self._resolve_operator_backend(role, op_type, prec, {"tag": tag})
         b = res.get("backend", "") if res.get("supported") else ""
@@ -243,7 +279,7 @@ class HeteroSimStepOracle:
         gemm_co, (BM, BN, BK) = self._select_gemm_co_and_tile(M, prec, co_override=co_override)
         cus = self.gpu["cus"]
         res_b = self._resolve_operator_backend(
-            infer_role("gemm", prec, {"M": M, "N": N, "K": K, "precision": prec}),
+            self._infer_role("gemm", prec, {"M": M, "N": N, "K": K, "precision": prec}),
             "gemm", prec, {"M": M, "N": N, "K": K, "precision": prec},
         )
         b_backend = res_b.get("backend", "") if res_b.get("supported") else ""
@@ -318,9 +354,24 @@ class HeteroSimStepOracle:
         )["us"]
 
     def _call_xgmi_comm(self, multi_arch, nbytes, mode, num_gpus, topk=8):
-        """Invoke Layer 2 run_xgmi_comm with multi-node RDMA fabric parameters when needed."""
+        """Invoke Layer 2 collective IO (scalar xGMI/RDMA or die-aware L2-io flow/packet, R-01)."""
         rdma_gbps = self.profile.get("inter_node_nic_gbps")
         rdma_lat = self.profile.get("inter_node_rdma_lat_us")
+        if getattr(self.cache, "io_mode", "scalar") in ("flow", "packet") and hasattr(self.cache, "run_collective_io"):
+            try:
+                res = self.cache.run_collective_io(
+                    multi_arch,
+                    int(nbytes),
+                    mode=mode,
+                    num_gpus=int(num_gpus),
+                    gpus_per_node=self.gpus_per_node,
+                    rdma_bw_gbps=rdma_gbps,
+                    rdma_lat_us=rdma_lat,
+                    topk=int(topk),
+                )
+                return float(res["us"])
+            except Exception:
+                pass
         try:
             if num_gpus > self.gpus_per_node or mode == "p2p":
                 return self.cache.run_xgmi_comm(
@@ -333,6 +384,57 @@ class HeteroSimStepOracle:
             return self.cache.run_xgmi_comm(multi_arch, nbytes, mode=mode, num_gpus=num_gpus)
         except TypeError:
             return self.cache.run_xgmi_comm(multi_arch, nbytes, mode=mode)
+
+    def _apply_layer_micro_overlap(self, M_a, H, glue_us, ffn_us, shared_ffn_us, routed_us):
+        """
+        Cross-operator L2/MALL warm activation residency & multi-stream overlap (R-05):
+          1) Warm L2/MALL activation residency: sequential layer glue/norm/residual ops reuse
+             producer activations resident in L2 (32 MB) + MALL (256 MB) when working set fits.
+          2) Multi-stream overlap: shared expert FFN executes on an auxiliary HIP stream
+             concurrently with routed MoE stage1/stage2 (bounded by CU/HBM contention).
+        """
+        l2_saved_us = 0.0
+        ms_saved_us = 0.0
+        if self.l2_warm_residency and glue_us > 0.0:
+            # L2 + MALL shared on-chip cache capacity (~288 MB on MI300X/MI355X)
+            l2_mall_bytes = 288.0 * 1024.0 * 1024.0
+            act_ws = max(1.0, float(M_a) * float(H) * 2.0 * 4.0)
+            warm_hit = min(1.0, (0.35 * l2_mall_bytes) / act_ws)
+            l2_saved_us = glue_us * (0.10 * warm_hit)
+            glue_us = max(0.0, glue_us - l2_saved_us)
+        if self.multi_stream_overlap and shared_ffn_us > 0.0 and routed_us > 0.0:
+            # Concurrent HIP stream overlaps up to 65% of min(shared, routed) under CU/HBM sharing
+            ms_saved_us = min(shared_ffn_us, routed_us) * 0.65
+            ffn_us = max(0.0, ffn_us - ms_saved_us)
+        return glue_us, ffn_us, l2_saved_us, ms_saved_us
+
+    def _eval_tbo_overlap_us(self, multi_arch, disp_us, comb_us, t_attn_shared, t_routed,
+                             dispatch_bytes=0, combine_bytes=0, ep_n=8, topk=8):
+        """Compute exposed MoE TBO communication time using analytic overlap or L1 Co-Sim (R-01)."""
+        raw = disp_us + comb_us
+        if getattr(self.cache, "enable_cosim", False) and hasattr(self.cache, "run_step_cosim") and (dispatch_bytes > 0 or combine_bytes > 0):
+            try:
+                rdma_gbps = self.profile.get("inter_node_nic_gbps")
+                rdma_lat = self.profile.get("inter_node_rdma_lat_us")
+                c_disp = self.cache.run_step_cosim(
+                    multi_arch, compute_us=max(0.0, t_attn_shared * 0.5),
+                    msg_bytes=max(4096, int(dispatch_bytes * 0.5)), mode="alltoall",
+                    num_gpus=max(2, int(ep_n)), gpus_per_node=self.gpus_per_node,
+                    topk=int(topk), rdma_bw_gbps=rdma_gbps, rdma_lat_us=rdma_lat,
+                )
+                c_comb = self.cache.run_step_cosim(
+                    multi_arch, compute_us=max(0.0, t_routed * 0.5),
+                    msg_bytes=max(4096, int(combine_bytes * 0.5)), mode="alltoall",
+                    num_gpus=max(2, int(ep_n)), gpus_per_node=self.gpus_per_node,
+                    topk=int(topk), rdma_bw_gbps=rdma_gbps, rdma_lat_us=rdma_lat,
+                )
+                exposed = float(c_disp["comm_exposed_us"]) + float(c_comb["comm_exposed_us"]) + 0.25 * raw
+                return min(raw, exposed)
+            except Exception:
+                pass
+        exp_d = max(0.0, disp_us * 0.5 - t_attn_shared * 0.5) + disp_us * 0.25
+        exp_c = max(0.0, comb_us * 0.5 - t_routed * 0.5) + comb_us * 0.25
+        return min(raw, exp_d + exp_c)
 
     def _resolve_moe_routing(self, total_tokens_padded, n_routed, topk, experts_per_gpu, skew_factor):
         """
@@ -820,7 +922,7 @@ class HeteroSimStepOracle:
                     cp.setdefault("heads_local", int(m.get("n_heads", 64) // max(1, self.attn_tp)))
                 op_prec = str(cp.get("precision") or cp.get("in_precision") or m.get("attn_precision") or m.get("weight_precision") or "bf16")
                 cp.setdefault("precision", op_prec)
-                role = str(op.get("co_role") or "").strip() or infer_role(otype, op_prec, cp)
+                role = str(op.get("co_role") or "").strip() or self._infer_role(otype, op_prec, cp)
                 res_op_b = self._resolve_operator_backend(role, otype, op_prec, cp)
                 backend = res_op_b.get("backend", "") if res_op_b.get("supported") else ""
                 if hasattr(self.cache, "run_operator"):
@@ -883,11 +985,22 @@ class HeteroSimStepOracle:
             raw = disp_us + comb_us
             if self._can_use_tbo(dec_seqs_rank, pf_tok_rank, dec_q_len=dec_q_len):
                 tbo_active = True
-                exp_d = max(0.0, disp_us * 0.5 - (attn_us + shared_ffn_us) * 0.5) + disp_us * 0.25
-                exp_c = max(0.0, comb_us * 0.5 - routed_us * 0.5) + comb_us * 0.25
-                comm_us += min(raw, exp_d + exp_c)
+                ep_n = max(2, ep_size)
+                H = int(m.get("H", 7168))
+                topk_m = int(m.get("topk", 8) or 8)
+                disp_b = int(M_a * topk_m * H * 1.0 * ((ep_n - 1.0) / float(ep_n)))
+                comb_bpe = 2.0 if mori_quant == "bf16" else (1.008 if mori_quant == "fp8-blockwise" else 1.0)
+                comb_b = int(M_a * topk_m * H * comb_bpe * ((ep_n - 1.0) / float(ep_n)))
+                comm_us += self._eval_tbo_overlap_us(
+                    multi_arch, disp_us, comb_us, attn_us + shared_ffn_us, routed_us,
+                    dispatch_bytes=disp_b, combine_bytes=comb_b, ep_n=ep_n, topk=topk_m,
+                )
             else:
                 comm_us += raw
+
+        glue_us, ffn_us, l2_saved_us, ms_saved_us = self._apply_layer_micro_overlap(
+            M_a, int(m.get("H", 7168)), glue_us, ffn_us, shared_ffn_us, routed_us
+        )
 
         return {
             "proj": proj_us, "attn": attn_us, "ffn": ffn_us,
@@ -895,6 +1008,8 @@ class HeteroSimStepOracle:
             "glue": glue_us, "synthetic": glue_us, "comm": comm_us,
             "active_exp_local": active_exp_local, "moe_straggler_skew": moe_straggler_skew,
             "tbo_active": tbo_active,
+            "l2_warm_saved_us": l2_saved_us,
+            "multi_stream_saved_us": ms_saved_us,
         }
 
     def _sim_layer_mixed(self, layer_type, total_tokens_padded, dec_seqs, dec_seqs_max_rank, dec_q_len, dec_kv_len,
@@ -1159,11 +1274,16 @@ class HeteroSimStepOracle:
                 tbo_active = True
                 t_attn_shared = attn_us + shared_ffn_us
                 t_routed = fmoe_s1_us + fmoe_s2_us
-                exposed_disp = max(0.0, disp_us * 0.5 - t_attn_shared * 0.5) + disp_us * 0.25
-                exposed_comb = max(0.0, comb_us * 0.5 - t_routed * 0.5) + comb_us * 0.25
-                comm_us += min(raw_comm_us, exposed_disp + exposed_comb)
+                comm_us += self._eval_tbo_overlap_us(
+                    multi_arch, disp_us, comb_us, t_attn_shared, t_routed,
+                    dispatch_bytes=dispatch_bytes, combine_bytes=combine_bytes, ep_n=ep_n, topk=int(m["topk"]),
+                )
             else:
                 comm_us += raw_comm_us
+
+        glue_us, ffn_us, l2_saved_us, ms_saved_us = self._apply_layer_micro_overlap(
+            M_a, H, glue_us, ffn_us, shared_ffn_us, fmoe_s1_us + fmoe_s2_us
+        )
 
         return {
             "proj": proj_us,
@@ -1177,6 +1297,8 @@ class HeteroSimStepOracle:
             "active_exp_local": active_exp_local,
             "moe_straggler_skew": moe_straggler_skew,
             "tbo_active": tbo_active,
+            "l2_warm_saved_us": l2_saved_us,
+            "multi_stream_saved_us": ms_saved_us,
         }
 
     def eval_step(self, dec_seqs, dec_seqs_max_rank, pf_tokens, pf_tok_max_rank, avg_dec_kv, avg_pf_kv, skew_factor=None):
@@ -1400,6 +1522,8 @@ class HeteroSimStepOracle:
                 step_us = gpu_us + host_prep_us + host_sync_us
                 host_bound = True
 
+            tot_l2_saved_us = n_d * d_layer.get("l2_warm_saved_us", 0.0) + n_m * m_layer.get("l2_warm_saved_us", 0.0)
+            tot_ms_saved_us = n_d * d_layer.get("multi_stream_saved_us", 0.0) + n_m * m_layer.get("multi_stream_saved_us", 0.0)
             res = {
                 "step_ms": step_us / 1000.0,
                 "gpu_ms": gpu_us / 1000.0,
@@ -1414,6 +1538,10 @@ class HeteroSimStepOracle:
                 "moe_straggler_skew": round(float(m_layer.get("moe_straggler_skew", 1.0)), 4),
                 "tbo_active": bool(m_layer.get("tbo_active", False)),
                 "dp_sync_ms": dp_sync_us / 1000.0,
+                "l2_warm_residency": self.l2_warm_residency,
+                "multi_stream_overlap": self.multi_stream_overlap,
+                "l2_warm_saved_ms": round(tot_l2_saved_us / 1000.0, 4),
+                "multi_stream_saved_ms": round(tot_ms_saved_us / 1000.0, 4),
             }
         except BaseException as exc:
             with self._memo_lock:

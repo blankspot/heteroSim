@@ -48,6 +48,8 @@ GPU_REGISTRY = {
         "topk": "gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co",
         "paged_attn": "pa_bf16_gqa8_mtp_msk1.co",
         "paged_attn_precision": "bf16",
+        "allreduce_rmsnorm": "allreduce_rmsnorm_N8192.co",
+        "allreduce_rmsnorm_qnt": "allreduce_rmsnorm_qnt_N8192.co",
     },
     "mi325x": {
         "name": "AMD Instinct MI325X",
@@ -81,6 +83,8 @@ GPU_REGISTRY = {
         "topk": "gfx942_topk_per_row_decode_asm_top_k_per_row_decode.co",
         "paged_attn": "pa_bf16_gqa8_mtp_msk1.co",
         "paged_attn_precision": "bf16",
+        "allreduce_rmsnorm": "allreduce_rmsnorm_N8192.co",
+        "allreduce_rmsnorm_qnt": "allreduce_rmsnorm_qnt_N8192.co",
     },
     "mi355x": {
         "name": "AMD Instinct MI355X",
@@ -112,6 +116,8 @@ GPU_REGISTRY = {
         "topk": "gfx950_topksoftmax_topksoftmax_4x384x8.co",
         "paged_attn": "gfx950_pa_pa_bf16_pertokenInt8_gqa16_1tg_4w_mtp_msk1_ps.co",
         "paged_attn_precision": "int8",
+        "allreduce_rmsnorm": "allreduce_rmsnorm_N8192.co",
+        "allreduce_rmsnorm_qnt": "allreduce_rmsnorm_qnt_N8192.co",
     },
     "mi350x": {
         "name": "AMD Instinct MI350X",
@@ -143,6 +149,8 @@ GPU_REGISTRY = {
         "topk": "gfx950_topksoftmax_topksoftmax_4x384x8.co",
         "paged_attn": "gfx950_pa_pa_bf16_pertokenInt8_gqa16_1tg_4w_mtp_msk1_ps.co",
         "paged_attn_precision": "int8",
+        "allreduce_rmsnorm": "allreduce_rmsnorm_N8192.co",
+        "allreduce_rmsnorm_qnt": "allreduce_rmsnorm_qnt_N8192.co",
     },
 }
 
@@ -334,3 +342,107 @@ def apply_manifest_to_gpu(gpu, manifest_path, roles=None, allow_mismatch=False, 
         for d in diffs:
             print(d)
     return diffs
+
+
+_AUDIT_CO_ROLES = (
+    "gemm_fp8",
+    "gemm_fp8_skinny",
+    "gemm_bf16",
+    "gemm_int8",
+    "gemm_fp4",
+    "mla_decode",
+    "mla_decode_mtp",
+    "fmha_prefill",
+    "fmoe_fp8",
+    "fmoe_fp8_s2",
+    "fmoe_bf16",
+    "fmoe_int4",
+    "fmoe_int8",
+    "topk",
+    "paged_attn",
+    "allreduce_rmsnorm",
+    "allreduce_rmsnorm_qnt",
+)
+
+
+def compute_asset_coverage(gpu_cfg: dict | str, exec_graph: dict | None = None, co_dir: str = "") -> dict:
+    """
+    Audit real `.co` binary coverage across GPU registry roles and optional L3 execution DAG (R-06).
+    Transparently distinguishes real compiled `.co` binaries, Triton/JIT kernels, and synthetic HTR ops.
+    """
+    if isinstance(gpu_cfg, str):
+        gpu_cfg = get_gpu_config(gpu_cfg)
+    cdir = co_dir or default_co_dir()
+    bound_real_roles: list[str] = []
+    missing_roles: list[str] = []
+    per_role_source: dict[str, dict] = {}
+
+    for role in _AUDIT_CO_ROLES:
+        co_name = str(gpu_cfg.get(role, "") or "").strip()
+        if not co_name:
+            continue
+        resolved = resolve_co_path(co_name, co_dir=cdir)
+        exists = os.path.isfile(resolved)
+        if exists:
+            bound_real_roles.append(role)
+            per_role_source[role] = {
+                "source": "real_co",
+                "file": os.path.basename(resolved),
+                "exists": True,
+            }
+        else:
+            missing_roles.append(role)
+            per_role_source[role] = {
+                "source": "synthetic",
+                "file": os.path.basename(co_name),
+                "exists": False,
+            }
+
+    real_co_ops = 0
+    triton_ops = 0
+    synthetic_ops = 0
+    synthetic_roles: list[str] = []
+
+    dag_ops = []
+    if isinstance(exec_graph, dict):
+        if isinstance(exec_graph.get("ops"), list):
+            dag_ops = exec_graph["ops"]
+        elif isinstance(exec_graph.get("layers"), list):
+            for lyr in exec_graph["layers"]:
+                if isinstance(lyr, dict) and isinstance(lyr.get("ops"), list):
+                    dag_ops.extend(lyr["ops"])
+
+    if dag_ops:
+        for op in dag_ops:
+            if not isinstance(op, dict):
+                continue
+            co_ref = str(op.get("co_kernel") or op.get("co_name") or op.get("co_path") or "").strip()
+            backend = str(op.get("backend") or op.get("kernel_backend") or "").lower()
+            op_name = str(op.get("name") or op.get("role") or op.get("op_type") or "op")
+            if co_ref and os.path.isfile(resolve_co_path(co_ref, co_dir=cdir)):
+                real_co_ops += 1
+            elif "triton" in backend or "flydsl" in backend or "tilelang" in backend:
+                triton_ops += 1
+            else:
+                synthetic_ops += 1
+                if op_name not in synthetic_roles:
+                    synthetic_roles.append(op_name)
+    else:
+        real_co_ops = len(bound_real_roles)
+        synthetic_ops = len(missing_roles)
+        synthetic_roles = list(missing_roles)
+
+    total_ops = max(1, real_co_ops + triton_ops + synthetic_ops)
+    return {
+        "gfx_arch": str(gpu_cfg.get("gfx_arch", "")),
+        "real_co_ops": int(real_co_ops),
+        "triton_ops": int(triton_ops),
+        "synthetic_ops": int(synthetic_ops),
+        "total_ops": int(real_co_ops + triton_ops + synthetic_ops),
+        "real_co_pct": round(100.0 * real_co_ops / float(total_ops), 1),
+        "bound_real_roles": bound_real_roles,
+        "missing_roles": missing_roles,
+        "synthetic_roles": synthetic_roles[:24],
+        "per_role_source": per_role_source,
+    }
+

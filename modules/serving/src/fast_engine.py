@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, Optional
 
-from modules.framework_graph.src.adapter import (
+from contracts import (
     compute_model_hbm_budget,
     estimate_hip_graph_workspace_gb,
     estimate_spec_draft_weight_gb,

@@ -82,6 +82,7 @@ def resolve_pipeline_config(
     microarch_mode: Optional[str] = None,
     serving_mode: Optional[str] = None,
     overrides: Optional[dict] = None,
+    **extra_overrides,
 ) -> PipelineConfig:
     if config_path:
         cfg = PipelineConfig.from_json(config_path)
@@ -105,9 +106,13 @@ def resolve_pipeline_config(
     if serving_mode:
         cfg.modes.serving = validate_mode(serving_mode, "serving")
 
-    if overrides:
+    merged_overrides = dict(overrides or {})
+    if extra_overrides:
+        merged_overrides.update(extra_overrides)
+
+    if merged_overrides:
         valid_fields = set(PipelineConfig.__dataclass_fields__.keys())
-        for k, v in overrides.items():
+        for k, v in merged_overrides.items():
             if k not in valid_fields:
                 raise ValueError(
                     f"Unknown PipelineConfig override key {k!r}; valid keys: {sorted(valid_fields)}"

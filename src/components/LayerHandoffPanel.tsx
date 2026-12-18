@@ -347,10 +347,36 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
                 {formatFixed((report.stage_timings_s?.framework_graph ?? fw.elapsed_s ?? 0) * 1000, 1)} ms
               </div>
               <div className="mt-0.5 text-[11px] font-mono text-slate-500 truncate">
-                mode {fw.mode} · {prov?.graph_method ?? 'rule_spec_dag'}
+                mode {fw.mode} · {fw.graph_source ?? prov?.graph_method ?? 'rule_spec_dag'}
               </div>
             </div>
           </div>
+
+          {/* R-02: Applied SGLang / Dry-Run Overrides & ISA Path Summary */}
+          {((fw.sim_overrides && Object.keys(fw.sim_overrides).length > 0) || fw.isa_path_manifest) && (
+            <section className="bg-white border border-slate-200 rounded-lg p-3.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-900">
+                  L3 Probe &amp; Dry-Run Graph Source: <code className="font-mono text-rose-700">{fw.graph_source ?? 'dryrun_pack'}</code>
+                </span>
+                {fw.isa_path_manifest && (
+                  <span className="font-mono text-[11px] text-slate-500 truncate">
+                    isa_path keys: {Object.keys(fw.isa_path_manifest).slice(0, 4).join(', ')}
+                  </span>
+                )}
+              </div>
+              {fw.sim_overrides && Object.keys(fw.sim_overrides).length > 0 && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
+                  {Object.entries(fw.sim_overrides).map(([k, v]) => (
+                    <div key={k} className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5 truncate" title={`${k}=${String(v)}`}>
+                      <span className="text-slate-500">{k}: </span>
+                      <span className="text-slate-900 font-semibold">{String(v)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
 
           {/* L3 Visual Row: Op-Type Composition Chart + Per-GPU HBM Footprint */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -808,6 +834,104 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
                   </tbody>
                 </table>
               </div>
+            </section>
+          )}
+
+          {/* R-06: Real .co vs Synthetic Kernel Asset Coverage */}
+          {ks.asset_coverage && (
+            <section className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-900">
+                    L2 Kernel Asset Coverage (Real AMDGPU .co vs Triton / Analytic)
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Share of model operator roles backed by real compiled .co binaries for {fw.gpu}
+                  </p>
+                </div>
+                <span className="text-xs font-mono font-semibold text-slate-900 tabular-nums">
+                  {formatFixed(ks.asset_coverage.real_co_pct, 1)}% real .co ({ks.asset_coverage.real_co_ops} .co · {ks.asset_coverage.triton_ops} Triton · {ks.asset_coverage.synthetic_ops} synthetic)
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+                <div className="bg-slate-50 border border-slate-200 rounded p-2.5">
+                  <div className="font-medium text-slate-700 mb-1">
+                    Bound Real .co Roles ({ks.asset_coverage.bound_real_roles.length})
+                  </div>
+                  <div className="font-mono text-slate-600 leading-relaxed break-words">
+                    {ks.asset_coverage.bound_real_roles.length > 0
+                      ? ks.asset_coverage.bound_real_roles.join(' · ')
+                      : 'None'}
+                  </div>
+                </div>
+                <div className="bg-slate-50 border border-slate-200 rounded p-2.5">
+                  <div className="font-medium text-slate-700 mb-1">
+                    Analytic / Synthetic Fallback Roles ({ks.asset_coverage.synthetic_roles.length})
+                  </div>
+                  <div className="font-mono text-slate-600 leading-relaxed break-words">
+                    {ks.asset_coverage.synthetic_roles.length > 0
+                      ? ks.asset_coverage.synthetic_roles.join(' · ')
+                      : 'None (100% real binaries)'}
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* R-01: Closed-Loop L2-IO & Co-Sim Runtime Telemetry */}
+          {ks.io_simulation && (
+            <section className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-900">
+                    Closed-Loop L2-IO &amp; Co-Sim Execution Telemetry
+                  </h3>
+                  <p className="text-[11px] font-mono text-slate-500 mt-0.5">
+                    Mode: {ks.io_simulation.io_mode} · Algo: {ks.io_simulation.io_algo} · Co-Sim:{' '}
+                    {ks.io_simulation.enable_cosim ? 'ON' : 'OFF'} · Fabric:{' '}
+                    {ks.io_simulation.fabric_topology ? 'Switch-Aware' : 'Flat'}
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono tabular-nums">
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded">
+                  <div className="text-[10px] font-sans text-slate-500">IO Collective Calls</div>
+                  <div className="text-sm font-bold text-slate-900 mt-0.5">
+                    {ks.io_simulation.io_comm_calls} ({ks.io_simulation.io_comm_hits} hits)
+                  </div>
+                </div>
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded">
+                  <div className="text-[10px] font-sans text-slate-500">Co-Sim Evaluations</div>
+                  <div className="text-sm font-bold text-slate-900 mt-0.5">
+                    {ks.io_simulation.cosim_calls}
+                  </div>
+                </div>
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded">
+                  <div className="text-[10px] font-sans text-slate-500">Exposed IO Total</div>
+                  <div className="text-sm font-bold text-rose-700 mt-0.5">
+                    {formatFixed(ks.io_simulation.exposed_io_us_total, 1)} us
+                  </div>
+                </div>
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded">
+                  <div className="text-[10px] font-sans text-slate-500">Co-Sim Overlap Saved</div>
+                  <div className="text-sm font-bold text-emerald-700 mt-0.5">
+                    {formatFixed(ks.io_simulation.cosim_overlap_us_total, 1)} us
+                  </div>
+                </div>
+              </div>
+              {ks.io_simulation.top_bottlenecks && ks.io_simulation.top_bottlenecks.length > 0 && (
+                <div className="text-[11px] font-mono text-slate-600 tabular-nums">
+                  Top Fabric Bottlenecks:{' '}
+                  {ks.io_simulation.top_bottlenecks
+                    .slice(0, 4)
+                    .map((b) =>
+                      typeof b === 'string'
+                        ? b
+                        : `${(b as { link_id?: string }).link_id ?? 'link'} (${formatFixed((b as { utilization_pct?: number }).utilization_pct ?? 0, 1)}%)`
+                    )
+                    .join(' · ')}
+                </div>
+              )}
             </section>
           )}
 
@@ -1276,6 +1400,39 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
                     Run L1 Standalone Trace
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* R-08: L1 Calibration Provenance Audit */}
+          {ks.calibration_provenance && (
+            <section className="bg-white border border-slate-200 rounded-lg p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-900">
+                    L1 Calibration Provenance Audit
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Ratio of silicon-measured calibration entries vs analytic / estimated parameters
+                  </p>
+                </div>
+                <span className="text-xs font-mono font-semibold text-slate-900 tabular-nums">
+                  {formatFixed(ks.calibration_provenance.measured_pct, 1)}% measured ({ks.calibration_provenance.measured_count} measured · {ks.calibration_provenance.estimated_count} estimated)
+                </span>
+              </div>
+              {ks.calibration_provenance.confidence_warning && (
+                <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-3 py-2">
+                  {ks.calibration_provenance.confidence_warning}
+                </div>
+              )}
+              {Object.keys(ks.calibration_provenance.sources ?? {}).length > 0 && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-[10.5px] text-slate-600">
+                  {Object.entries(ks.calibration_provenance.sources).map(([key, src]) => (
+                    <div key={key} className="bg-slate-50 border border-slate-200 rounded px-2 py-1 truncate" title={`${key}: ${src}`}>
+                      <span className="text-slate-900">{key}</span> · {src}
+                    </div>
+                  ))}
                 </div>
               )}
             </section>

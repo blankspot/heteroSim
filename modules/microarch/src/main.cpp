@@ -1132,7 +1132,7 @@ static void print(const char* name, const Config& c, const Stats& s, double ms) 
 int main(int argc, char** argv) {
   Config c;
   int kv = 16, remote = 4, threads = 0, mfma = -1, ctas = 0;
-  std::string backend = "both", bench, workload = "attn", trace_path, addr_trace_path, cal_file;
+  std::string backend = "both", bench, workload = "attn", trace_path, addr_trace_path, cal_file, arch_override_json;
   std::string io_stream_path, io_out_path, io_fidelity = "flow";
   long long io_max_packets = -1;
   std::string cosim_stream_path, cosim_out_path, fabric_spec, fabric_topology_path, signal_events_path;
@@ -1179,6 +1179,7 @@ int main(int argc, char** argv) {
       "  --atomic-if-exec <cyc>     Infinity Fabric atomic RMW execution cycles at the home endpoint (P2)\n"
       "  --coarse-granularity <0|1> Coarse-grained memory: system-scope atomics downgrade to device scope\n"
       "  --cal-file <file.json>    Load empirical calibration JSON\n"
+      "  --arch-override-json <f>  Override microarch parameters from custom hardware JSON\n"
       "  --no-cal                  Disable empirical calibration (pure arch specs)\n"
       "  --estimate-4060           Print VRAM & Host RAM resource budget\n"
       "Scale & Workload: --gpus, --sym, --xcds, --cus, --waves, --window, --threads, --isa, --mfma, --ctas,\n"
@@ -1196,6 +1197,7 @@ int main(int argc, char** argv) {
     if (!std::strcmp(argv[i], "--estimate-4060")) { est_4060 = true; continue; }
     if (!std::strcmp(argv[i], "--no-cal")) { no_cal = true; continue; }
     if (i + 1 < argc && !std::strcmp(argv[i], "--cal-file")) { cal_file = argv[++i]; continue; }
+    if (i + 1 < argc && !std::strcmp(argv[i], "--arch-override-json")) { arch_override_json = argv[++i]; continue; }
     if (i + 1 < argc && !std::strcmp(argv[i], "--arch")) {
       if (!apply_arch(c, argv[i + 1])) {
         std::fprintf(stderr, "unknown arch %s (toy|mi300x[-hf|-8g]|mi325x[-hf|-8g]|mi350x[-hf|-8g]|mi355x[-hf|-8g])\n", argv[i + 1]); return 1;
@@ -1254,6 +1256,9 @@ int main(int argc, char** argv) {
     disable_calibration(c.cal);
     apply_calibration(c);
   }
+  if (!arch_override_json.empty()) {
+    if (!apply_arch_override_json(c, arch_override_json)) return 1;
+  }
   for (int i = 1; i < argc; ++i) {
     std::string k = argv[i];
     if (k == "--estimate-4060" || k == "--no-cal" || k == "--help" || k == "-h") continue;
@@ -1286,7 +1291,7 @@ int main(int argc, char** argv) {
       }
       backend = vs;
     }
-    else if (k == "--arch" || k == "--cal-file") {}
+    else if (k == "--arch" || k == "--cal-file" || k == "--arch-override-json") {}
     else if (k == "--l1cpl") c.l1_cpl = v;
     else if (k == "--l1mshr") c.l1_mshr = v;
     else if (k == "--l2ch") c.l2_channels = v;

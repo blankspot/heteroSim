@@ -31,6 +31,7 @@ from .gpu_registry import (
     default_co_dir,
     resolve_co_path,
 )
+from .io_oracle_mixin import L2IoCoSimMixin
 from .resource_planner import plan_simulation_resources
 from .op_catalog import estimate_operator_work, get_backend_traits, infer_role, normalize_arch, normalize_backend, resolve_operator_backend
 
@@ -98,7 +99,7 @@ def _normalize_gdim_key(sharing_mode: str, grid_dim) -> str:
     return f"{gx},{gy},{gz}"
 
 
-class KernelSimCache:
+class KernelSimCache(L2IoCoSimMixin):
     """Layer 2 cycle-mode OperatorOracle backed by real `.co` ISA extraction + Layer 1 microarch."""
 
     oracle_mode = "cycle"
@@ -120,7 +121,22 @@ class KernelSimCache:
         strict_monotonic: bool = False,
         unrolled_iters_override=None,
         fabric_topology: bool = False,
+        io_mode: str = "scalar",
+        io_algo: str = "auto",
+        enable_cosim: bool = False,
+        system_topology=None,
+        arch_override_json: str = "",
+        addrstream_path: str = "",
     ):
+        self._init_io_cosim(
+            io_mode=io_mode,
+            io_algo=io_algo,
+            enable_cosim=enable_cosim,
+            fabric_topology=fabric_topology,
+            system_topology=system_topology,
+            arch_override_json=arch_override_json,
+            addrstream_path=addrstream_path,
+        )
         self.repo_root = repo_root or REPO_ROOT
         self.backend = backend
         self.bin_path = bin_path or _default_microarch_bin(self.repo_root, backend=backend)
@@ -183,14 +199,31 @@ class KernelSimCache:
 
     def _compute_cal_sig(self) -> str:
         if self.no_cal:
-            return "nocal"
-        if self.cal_file and os.path.exists(self.cal_file):
+            base = "nocal"
+        elif self.cal_file and os.path.exists(self.cal_file):
             try:
                 with open(self.cal_file, "rb") as f:
-                    return hashlib.md5(f.read()).hexdigest()[:8]
+                    base = hashlib.md5(f.read()).hexdigest()[:8]
             except OSError:
-                return os.path.basename(self.cal_file)
-        return "default"
+                base = os.path.basename(self.cal_file)
+        else:
+            base = "default"
+        parts = [base]
+        ov = getattr(self, "arch_override_json", "")
+        if ov and os.path.isfile(ov):
+            try:
+                with open(ov, "rb") as f:
+                    parts.append("arch_" + hashlib.sha256(f.read()).hexdigest()[:10])
+            except OSError:
+                parts.append("arch_" + os.path.basename(ov))
+        addr = getattr(self, "addrstream_path", "")
+        if addr and os.path.isfile(addr):
+            try:
+                with open(addr, "rb") as f:
+                    parts.append("addr_" + hashlib.sha256(f.read(65536)).hexdigest()[:8])
+            except OSError:
+                parts.append("addr_" + os.path.basename(addr))
+        return "|".join(parts)
 
     def close(self):
         if getattr(self, "_owns_tmp_dir", False) and self.tmp_dir and os.path.isdir(self.tmp_dir):
@@ -359,6 +392,10 @@ class KernelSimCache:
                 cmd.append("--no-cal")
             elif self.cal_file:
                 cmd += ["--cal-file", self.cal_file]
+            if self.arch_override_json and os.path.isfile(self.arch_override_json):
+                cmd += ["--arch-override-json", self.arch_override_json]
+            if self.addrstream_path and os.path.isfile(self.addrstream_path):
+                cmd += ["--addr-trace", self.addrstream_path]
             sem = self._small_pair_sem if use_small_pair_sem else self._sim_sem
             with sem:
                 p = subprocess.run(cmd, capture_output=True, text=True)
@@ -775,6 +812,10 @@ class KernelSimCache:
                 run_cmd_l.append("--no-cal")
             elif self.cal_file:
                 run_cmd_l += ["--cal-file", self.cal_file]
+            if self.arch_override_json and os.path.isfile(self.arch_override_json):
+                run_cmd_l += ["--arch-override-json", self.arch_override_json]
+            if self.addrstream_path and os.path.isfile(self.addrstream_path):
+                run_cmd_l += ["--addr-trace", self.addrstream_path]
             try:
                 with self._sim_sem:
                     proc = subprocess.run(run_cmd_l, capture_output=True, text=True)

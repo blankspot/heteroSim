@@ -14,6 +14,9 @@ VALID_MODES = ("cycle", "fast")
 VALID_BACKENDS = ("cpu", "gpu")
 VALID_WORKLOAD_MODES = ("closed-loop", "open-loop")
 VALID_WORKLOAD_DISTS = ("fixed", "inferencex", "gamma")
+VALID_IO_MODES = ("scalar", "flow", "packet")
+VALID_DEPLOYMENT_MODES = ("colocated", "pd_disaggregated")
+VALID_GRAPH_SOURCES = ("rule_spec_dag", "dryrun_pack", "pytorch_dryrun", "docker_ast")
 
 
 def validate_mode(mode: str, module_name: str = "") -> str:
@@ -257,6 +260,9 @@ class FrameworkBundle(_JsonMixin):
     hbm_budget: Dict[str, Any] = field(default_factory=dict)
     execution_graph: Dict[str, Any] = field(default_factory=dict)
     provenance: Dict[str, Any] = field(default_factory=dict)
+    graph_source: str = "rule_spec_dag"
+    sim_overrides: Dict[str, Any] = field(default_factory=dict)
+    isa_path_manifest: Dict[str, Any] = field(default_factory=dict)
     elapsed_s: float = 0.0
     schema_version: str = SCHEMA_VERSION
 
@@ -434,6 +440,8 @@ class PipelineConfig(_JsonMixin):
     from_docker: str = ""
     from_rootfs: str = ""
     rocprofv3_csv: str = ""
+    dryrun_pack_dir: str = ""
+    enable_pytorch_dryrun: bool = False
     manifest_path: str = ""
     cal_file: str = ""
     no_cal: bool = False  # False => follow microarch mode default; True => force disable calibration
@@ -441,6 +449,23 @@ class PipelineConfig(_JsonMixin):
     threads: int = 0  # 0 => auto-tune OpenMP threads per microarch worker from host CPU/RAM
     workers: int = 0  # 0 => auto-tune concurrent microarch workers from host CPU/RAM
     cache_json: str = ""
+    arch_override_json: str = ""
+    addrstream_path: str = ""
+    # R-01: Closed-loop L2-IO / L1-memio / Co-Sim / TopologyFabric
+    io_mode: str = "scalar"  # "scalar" | "flow" | "packet"
+    io_algo: str = "auto"
+    enable_cosim: bool = False
+    fabric_topology: bool = False
+    # R-05: Cross-operator L2/MALL activation residency & multi-stream overlap
+    l2_warm_residency: bool = True
+    multi_stream_overlap: bool = True
+    # R-07: Multi-node PD disaggregation
+    deployment_mode: str = "colocated"  # "colocated" | "pd_disaggregated"
+    prefill_instances: int = 1
+    decode_instances: int = 1
+    prefill_parallel: str = ""
+    decode_parallel: str = ""
+    kv_transfer_mode: str = "layer_pipelined"
     workload: WorkloadSpec = field(default_factory=WorkloadSpec)
     out_dir: str = ""
     schema_version: str = SCHEMA_VERSION
@@ -451,12 +476,18 @@ class PipelineConfig(_JsonMixin):
         if isinstance(self.workload, dict):
             self.workload = WorkloadSpec.from_dict(self.workload)
         self.backend = _validate_choice(self.backend, VALID_BACKENDS, "PipelineConfig.backend")
+        self.io_mode = _validate_choice(self.io_mode, VALID_IO_MODES, "PipelineConfig.io_mode")
+        self.deployment_mode = _validate_choice(
+            self.deployment_mode, VALID_DEPLOYMENT_MODES, "PipelineConfig.deployment_mode"
+        )
         if int(self.threads) < 0:
             raise ValueError(f"PipelineConfig.threads must be >= 0 (0=auto), got {self.threads!r}")
         if int(self.workers) < 0:
             raise ValueError(f"PipelineConfig.workers must be >= 0 (0=auto), got {self.workers!r}")
         self.threads = int(self.threads)
         self.workers = int(self.workers)
+        self.prefill_instances = max(1, int(self.prefill_instances or 1))
+        self.decode_instances = max(1, int(self.decode_instances or 1))
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any], *, strict: bool = False):

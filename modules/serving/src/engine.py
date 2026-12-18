@@ -14,11 +14,17 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 from typing import Any, Dict, List, Optional
 
-from contracts import FrameworkBundle, ServingMetricsReport, WorkloadSpec, validate_mode
-from modules.framework_graph.src.adapter import resolve_parallel_topology
-from modules.kernel_isa.src.gpu_registry import INFERENCEX_REF, get_gpu_config
+from contracts import (
+    FrameworkBundle,
+    ServingMetricsReport,
+    WorkloadSpec,
+    match_inferencex_reference,
+    resolve_parallel_topology,
+    validate_mode,
+)
 from .des_engine import SingleNodeServingDES
 from .fast_engine import SteadyStateServingModel
+from .pd_disagg import DisaggregatedPDServingModel
 from .step_oracle import HeteroSimStepOracle
 
 
@@ -29,8 +35,19 @@ def run_serving_simulation(
     mode: str = "cycle",
     gpu_cfg: Optional[Dict[str, Any]] = None,
     fast_cal_overrides: Optional[Dict[str, float]] = None,
+    l2_warm_residency: bool = True,
+    multi_stream_overlap: bool = True,
+    deployment_mode: str = "colocated",
+    prefill_instances: int = 1,
+    decode_instances: int = 2,
+    prefill_parallel: str = "",
+    decode_parallel: str = "",
+    kv_transfer_mode: str = "layer_pipelined",
 ) -> ServingMetricsReport:
     m = validate_mode(mode, "serving")
+    dep_mode = str(deployment_mode or "colocated").lower().strip()
+    if dep_mode not in ("colocated", "pd_disaggregated"):
+        dep_mode = "colocated"
     t0 = time.perf_counter()
 
     topology = (
@@ -40,122 +57,220 @@ def run_serving_simulation(
     )
     parallel = topology["parallel"]
     eff_gpus = max(1, int(topology["world_size"]))
-    gpu = dict(gpu_cfg) if gpu_cfg is not None else get_gpu_config(bundle.gpu, eff_gpus=eff_gpus)
+    if gpu_cfg is not None:
+        gpu = dict(gpu_cfg)
+    elif hasattr(oracle, "get_gpu_config"):
+        gpu = oracle.get_gpu_config(bundle.gpu, eff_gpus=eff_gpus)
+    else:
+        raise ValueError("gpu_cfg must be supplied when oracle does not implement get_gpu_config()")
     gpu["num_gpus"] = eff_gpus
 
-    step_oracle = HeteroSimStepOracle(
-        oracle,
-        bundle.model_spec,
-        gpu,
-        bundle.framework_profile,
-        parallel=parallel,
-        mtp_k=workload.mtp_k,
-        mtp_alpha=workload.mtp_alpha,
-        exec_graph=bundle.execution_graph or None,
-        topology=topology,
-    )
+    oracle_mode = getattr(oracle, "oracle_mode", "fast")
+    concurrencies = workload.concurrencies if workload.concurrencies else [16]
+    is_open_loop = str(workload.workload_mode).lower() == "open-loop"
 
-    inherited_hbm = bundle.hbm_budget if (bundle.hbm_budget and bundle.hbm_budget.get("max_tokens_per_gpu")) else None
+    if dep_mode == "pd_disaggregated":
+        p_par = str(prefill_parallel or parallel)
+        d_par = str(decode_parallel or parallel)
+        pd_model = DisaggregatedPDServingModel(
+            oracle,
+            bundle.model_spec,
+            gpu,
+            bundle.framework_profile,
+            num_prefill_instances=max(1, int(prefill_instances)),
+            num_decode_instances=max(1, int(decode_instances)),
+            prefill_parallel=p_par,
+            decode_parallel=d_par,
+            mtp_k=workload.mtp_k,
+            mtp_alpha=workload.mtp_alpha,
+            kv_transfer_mode=str(kv_transfer_mode or "layer_pipelined"),
+        )
+        pd_model.p_oracle.l2_warm_residency = bool(l2_warm_residency)
+        pd_model.p_oracle.multi_stream_overlap = bool(multi_stream_overlap)
+        pd_model.d_oracle.l2_warm_residency = bool(l2_warm_residency)
+        pd_model.d_oracle.multi_stream_overlap = bool(multi_stream_overlap)
 
-    def _make_engine():
-        if m == "cycle":
-            return SingleNodeServingDES(
+        eval_concs = [max(1, int(round(max(1.0, float(workload.qps)) * 8)))] if is_open_loop else concurrencies
+        results: List[Dict[str, Any]] = []
+        for idx, conc in enumerate(eval_concs):
+            per_inst_conc = max(1, int(round(float(conc) / float(pd_model.num_d_inst))))
+            pd_res = pd_model.run(
+                decode_concurrency_per_inst=per_inst_conc,
+                isl=workload.isl,
+                osl=workload.osl,
+                prefix_hit_rate=workload.prefix_hit_rate,
+                include_network_detail=(idx == 0),
+            )
+            itl_ms = float(pd_res["tpot_ms"])
+            ttft_ms = float(pd_res["ttft_ms"])
+            e2e_s = (ttft_ms + max(0, workload.osl - 1) * itl_ms) / 1000.0
+            row = {
+                "framework": bundle.framework,
+                "workload_mode": "open-loop" if is_open_loop else "closed-loop",
+                "point_label": f"QPS={float(workload.qps):g}" if is_open_loop else f"C={int(conc)}",
+                "concurrency": None if is_open_loop else int(conc),
+                "qps": float(workload.qps) if is_open_loop else None,
+                "requested_concurrency": int(conc),
+                "eff_concurrency": float(pd_res["total_decode_concurrency"]),
+                "measured_reqs": max(1, int(workload.num_requests or conc * 2)),
+                "steps": max(1, int(workload.osl)),
+                "ttft_p50_ms": round(ttft_ms, 3),
+                "ttft_p90_ms": round(ttft_ms * 1.15, 3),
+                "ttft_p99_ms": round(ttft_ms * 1.30, 3),
+                "itl_mean_ms": round(itl_ms, 3),
+                "itl_p50_ms": round(itl_ms, 3),
+                "itl_p90_ms": round(itl_ms * 1.12, 3),
+                "itl_p99_ms": round(itl_ms * 1.25, 3),
+                "e2e_p50_s": round(e2e_s, 3),
+                "e2e_p99_s": round(e2e_s * 1.25, 3),
+                "goodput_req_s": round(float(pd_res["goodput_req_s"]), 3),
+                "interactivity": round(float(pd_res["interactivity"]), 3),
+                "out_tok_s_gpu": round(float(pd_res["out_tok_s_gpu"]), 3),
+                "tot_tok_s_gpu": round(float(pd_res["tot_tok_s_gpu"]), 3),
+                "output_tok_s": round(float(pd_res["cluster_out_tok_s"]), 3),
+                "graph_hit_pct": 100.0,
+                "piecewise_pct": 0.0,
+                "mixed_step_pct": 0.0,
+                "host_bound_pct": 0.0,
+                "spec_disabled_pct": 0.0,
+                "tbo_active_pct": 0.0,
+                "preemptions": 0,
+                "recomputed_tokens": 0,
+                "peak_kv_pct": round(
+                    min(
+                        100.0,
+                        100.0
+                        * (pd_res["decode_concurrency_per_inst"] * (workload.isl + workload.osl))
+                        / max(1.0, float(pd_model.d_hbm_budget["total_cluster_kv_tokens"])),
+                    ),
+                    2,
+                ),
+                "avg_comm_share_pct": float(pd_res["decode_comm_share_pct"]),
+                "moe_straggler_skew": float(pd_res["decode_moe_straggler_skew"]),
+                "serving_mode": f"pd_disaggregated/{m}",
+                "deployment_mode": "pd_disaggregated",
+                "prefill_instances": pd_model.num_p_inst,
+                "decode_instances": pd_model.num_d_inst,
+                "prefill_parallel": p_par,
+                "decode_parallel": d_par,
+                "total_prefill_gpus": pd_res["total_prefill_gpus"],
+                "total_decode_gpus": pd_res["total_decode_gpus"],
+                "total_gpus": pd_res["total_gpus"],
+                "prefill_util": pd_res["prefill_util"],
+                "kv_rdma_util": pd_res["kv_rdma_util"],
+                "decode_util": pd_res["decode_util"],
+                "bottleneck_stage": pd_res["bottleneck_stage"],
+                "kv_transfer_mode": pd_res["kv_transfer_mode"],
+                "kv_bytes_per_req_mb": pd_res["kv_bytes_per_req_mb"],
+                "kv_exposed_ms": pd_res["kv_exposed_ms"],
+                "kv_full_transfer_ms": pd_res["kv_full_transfer_ms"],
+                "cluster_kv_bw_gbs": pd_res["cluster_kv_bw_gbs"],
+                "kv_network": pd_res.get("kv_network", {}),
+            }
+            results.append(row)
+
+        hbm_budget = dict(pd_model.d_hbm_budget)
+        oracle_calls = pd_model.p_oracle.oracle_calls + pd_model.d_oracle.oracle_calls
+        oracle_hits = pd_model.p_oracle.oracle_hits + pd_model.d_oracle.oracle_hits
+    else:
+        step_oracle = HeteroSimStepOracle(
+            oracle,
+            bundle.model_spec,
+            gpu,
+            bundle.framework_profile,
+            parallel=parallel,
+            mtp_k=workload.mtp_k,
+            mtp_alpha=workload.mtp_alpha,
+            exec_graph=bundle.execution_graph or None,
+            topology=topology,
+            l2_warm_residency=l2_warm_residency,
+            multi_stream_overlap=multi_stream_overlap,
+        )
+
+        inherited_hbm = bundle.hbm_budget if (bundle.hbm_budget and bundle.hbm_budget.get("max_tokens_per_gpu")) else None
+
+        def _make_engine():
+            if m == "cycle":
+                return SingleNodeServingDES(
+                    step_oracle,
+                    bundle.model_spec,
+                    gpu,
+                    bundle.framework_profile,
+                    parallel=parallel,
+                    seed=workload.seed,
+                    hbm_budget=inherited_hbm,
+                    topology=topology,
+                )
+            return SteadyStateServingModel(
                 step_oracle,
                 bundle.model_spec,
                 gpu,
                 bundle.framework_profile,
                 parallel=parallel,
                 seed=workload.seed,
+                cal_overrides=fast_cal_overrides,
                 hbm_budget=inherited_hbm,
                 topology=topology,
             )
-        return SteadyStateServingModel(
-            step_oracle,
-            bundle.model_spec,
-            gpu,
-            bundle.framework_profile,
-            parallel=parallel,
-            seed=workload.seed,
-            cal_overrides=fast_cal_overrides,
-            hbm_budget=inherited_hbm,
-            topology=topology,
-        )
 
-    def _eval_point(conc: int):
-        eng = _make_engine()
-        if is_open_loop and workload.num_requests <= 0:
-            n_req = max(64, min(1024, int(round(max(1.0, float(workload.qps)) * 16))))
-        elif workload.num_requests > 0:
-            n_req = workload.num_requests
-        elif workload.workload_dist == "inferencex":
-            n_req = max(conc * 4, min(conc * 5, 160))
+        def _eval_point(conc: int):
+            eng = _make_engine()
+            if is_open_loop and workload.num_requests <= 0:
+                n_req = max(64, min(1024, int(round(max(1.0, float(workload.qps)) * 16))))
+            elif workload.num_requests > 0:
+                n_req = workload.num_requests
+            elif workload.workload_dist == "inferencex":
+                n_req = max(conc * 4, min(conc * 5, 160))
+            else:
+                n_req = max(conc * 4, min(conc * 5, 128))
+
+            res = eng.run(
+                mode=workload.workload_mode,
+                concurrency=conc,
+                qps=workload.qps,
+                num_requests=n_req,
+                isl=workload.isl,
+                osl=workload.osl,
+                prefix_hit_rate=workload.prefix_hit_rate,
+                warmup_reqs=workload.warmup_reqs,
+                workload_dist=workload.workload_dist,
+            )
+            res["output_tok_s"] = round(res["out_tok_s_gpu"] * eff_gpus, 3)
+            res["serving_mode"] = m
+            res["deployment_mode"] = "colocated"
+            return res, eng.hbm_budget
+
+        plan = getattr(oracle, "resource_plan", None)
+        sweep_workers = int(getattr(plan, "sweep_workers", getattr(oracle, "max_concurrent_sims", 1)))
+
+        if is_open_loop:
+            qps_hint = max(1, int(round(max(1.0, float(workload.qps)) * 8)))
+            pairs = [_eval_point(qps_hint)]
+        elif oracle_mode == "cycle" and len(concurrencies) > 1 and sweep_workers > 1:
+            with ThreadPoolExecutor(max_workers=min(sweep_workers, len(concurrencies))) as pool:
+                pairs = list(pool.map(_eval_point, concurrencies))
         else:
-            n_req = max(conc * 4, min(conc * 5, 128))
+            pairs = [_eval_point(conc) for conc in concurrencies]
 
-        res = eng.run(
-            mode=workload.workload_mode,
-            concurrency=conc,
-            qps=workload.qps,
-            num_requests=n_req,
-            isl=workload.isl,
-            osl=workload.osl,
-            prefix_hit_rate=workload.prefix_hit_rate,
-            warmup_reqs=workload.warmup_reqs,
-            workload_dist=workload.workload_dist,
-        )
-        res["output_tok_s"] = round(res["out_tok_s_gpu"] * eff_gpus, 3)
-        res["serving_mode"] = m
-        return res, eng.hbm_budget
-
-    is_open_loop = str(workload.workload_mode).lower() == "open-loop"
-    concurrencies = workload.concurrencies if workload.concurrencies else [16]
-    oracle_mode = getattr(oracle, "oracle_mode", "fast")
-    plan = getattr(oracle, "resource_plan", None)
-    sweep_workers = int(getattr(plan, "sweep_workers", getattr(oracle, "max_concurrent_sims", 1)))
-
-    # Open-loop evaluates a single offered-load point (qps); `concurrencies` is NOT a sweep axis
-    # in open-loop mode (Review H-04).
-    if is_open_loop:
-        qps_hint = max(1, int(round(max(1.0, float(workload.qps)) * 8)))
-        pairs = [_eval_point(qps_hint)]
-    elif oracle_mode == "cycle" and len(concurrencies) > 1 and sweep_workers > 1:
-        with ThreadPoolExecutor(max_workers=min(sweep_workers, len(concurrencies))) as pool:
-            pairs = list(pool.map(_eval_point, concurrencies))
-    else:
-        pairs = [_eval_point(conc) for conc in concurrencies]
-
-    results: List[Dict[str, Any]] = [p[0] for p in pairs]
-    hbm_budget = pairs[0][1] if pairs else _make_engine().hbm_budget
+        results = [p[0] for p in pairs]
+        hbm_budget = pairs[0][1] if pairs else _make_engine().hbm_budget
+        oracle_calls = step_oracle.oracle_calls
+        oracle_hits = step_oracle.oracle_hits
 
     elapsed = time.perf_counter() - t0
 
-    # Optional reference comparison against InferenceX when DeepSeek-R1 + 8K/1K matches
-    ref_cmp: Dict[str, Any] = {}
-    if bundle.gpu in INFERENCEX_REF and "deepseek" in str(bundle.model_spec.get("name", "")).lower():
-        ref_by_c = {r["concurrency"]: r for r in INFERENCEX_REF[bundle.gpu]}
-        matched = []
-        for r in results:
-            c = r["concurrency"]
-            if c in ref_by_c:
-                ref = ref_by_c[c]
-                inter_err = round(((r["interactivity"] - ref["interactivity"]) / ref["interactivity"]) * 100.0, 2)
-                tot_err = round(((r["tot_tok_s_gpu"] - ref["tok_s_chip"]) / ref["tok_s_chip"]) * 100.0, 2)
-                matched.append({
-                    "concurrency": c,
-                    "ref_interactivity": ref["interactivity"],
-                    "sim_interactivity": round(r["interactivity"], 2),
-                    "inter_err_pct": inter_err,
-                    "ref_tot_tok_s_gpu": ref["tok_s_chip"],
-                    "sim_tot_tok_s_gpu": round(r["tot_tok_s_gpu"], 2),
-                    "tot_err_pct": tot_err,
-                })
-        if matched:
-            ref_cmp = {
-                "reference": f"InferenceX_{bundle.gpu}",
-                "points": matched,
-                "inter_mape_pct": round(sum(abs(x["inter_err_pct"]) for x in matched) / len(matched), 2),
-                "tot_mape_pct": round(sum(abs(x["tot_err_pct"]) for x in matched) / len(matched), 2),
-            }
+    # Strict InferenceX reference comparison (R-04)
+    ref_cmp = match_inferencex_reference(
+        gpu=bundle.gpu,
+        model_name=bundle.model_spec.get("name", ""),
+        parallel=parallel,
+        isl=workload.isl,
+        osl=workload.osl,
+        workload_mode=workload.workload_mode,
+        prefix_hit_rate=workload.prefix_hit_rate,
+        deployment_mode=dep_mode,
+        results=results,
+    )
 
     return ServingMetricsReport(
         mode=m,
@@ -166,8 +281,8 @@ def run_serving_simulation(
         oracle_mode=oracle_mode,
         results=results,
         hbm_budget=hbm_budget,
-        oracle_calls=step_oracle.oracle_calls,
-        oracle_hits=step_oracle.oracle_hits,
+        oracle_calls=oracle_calls,
+        oracle_hits=oracle_hits,
         elapsed_s=round(elapsed, 4),
         reference_comparison=ref_cmp,
     )

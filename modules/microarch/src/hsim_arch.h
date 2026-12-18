@@ -197,6 +197,125 @@ inline bool apply_arch(Config& c, const char* name) {
   return true;
 }
 
+// Minimal JSON numeric/bool key reader for --arch-override-json (R-03).
+// Supports both flat JSON and nested {"gpu": {...}, "io": {...}} layouts emitted by HSIM_CUSTOM_HW_JSON.
+inline bool _json_find_number(const std::string& text, const char* key, double& out) {
+  std::string needle = std::string("\"") + key + "\"";
+  size_t pos = 0;
+  while ((pos = text.find(needle, pos)) != std::string::npos) {
+    size_t p = pos + needle.size();
+    while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r' || text[p] == '\n')) ++p;
+    if (p >= text.size() || text[p] != ':') { pos += needle.size(); continue; }
+    ++p;
+    while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r' || text[p] == '\n')) ++p;
+    if (p >= text.size()) return false;
+    char* endp = nullptr;
+    double val = std::strtod(text.c_str() + p, &endp);
+    if (endp != text.c_str() + p) { out = val; return true; }
+    pos += needle.size();
+  }
+  return false;
+}
+
+inline bool _json_find_bool(const std::string& text, const char* key, bool& out) {
+  std::string needle = std::string("\"") + key + "\"";
+  size_t pos = 0;
+  while ((pos = text.find(needle, pos)) != std::string::npos) {
+    size_t p = pos + needle.size();
+    while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r' || text[p] == '\n')) ++p;
+    if (p >= text.size() || text[p] != ':') { pos += needle.size(); continue; }
+    ++p;
+    while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r' || text[p] == '\n')) ++p;
+    if (text.compare(p, 4, "true") == 0) { out = true; return true; }
+    if (text.compare(p, 5, "false") == 0) { out = false; return true; }
+    pos += needle.size();
+  }
+  return false;
+}
+
+inline bool apply_arch_override_json(Config& c, const std::string& path) {
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) {
+    std::fprintf(stderr, "error: cannot open --arch-override-json file '%s'\n", path.c_str());
+    return false;
+  }
+  std::string buf;
+  char chunk[4096];
+  size_t n = 0;
+  while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) buf.append(chunk, n);
+  std::fclose(f);
+  if (buf.empty()) {
+    std::fprintf(stderr, "error: empty --arch-override-json file '%s'\n", path.c_str());
+    return false;
+  }
+
+  double v = 0.0;
+  bool bv = false;
+  if (_json_find_number(buf, "xcds", v) && v >= 1.0 && v <= 64.0) c.xcd_per_gpu = (int)(v + 0.5);
+  if (_json_find_number(buf, "cu_per_xcd", v) && v >= 1.0 && v <= 512.0) {
+    c.cu_per_xcd = (int)(v + 0.5);
+  } else if (_json_find_number(buf, "cus", v) && v >= 1.0 && v <= 4096.0) {
+    int xcds = std::max(1, c.xcd_per_gpu);
+    c.cu_per_xcd = std::max(1, (int)(v / xcds + 0.5));
+  }
+  if (_json_find_number(buf, "simds_per_cu", v) && v >= 1.0 && v <= 16.0) c.simd_per_cu = (int)(v + 0.5);
+  if (_json_find_number(buf, "waves_per_cu", v) && v >= 1.0 && v <= 64.0) c.waves_per_cu = (int)(v + 0.5);
+  if (_json_find_number(buf, "clock_ghz", v) && v >= 0.3 && v <= 5.0) c.freq_ghz = v;
+  else if (_json_find_number(buf, "freq_ghz", v) && v >= 0.3 && v <= 5.0) c.freq_ghz = v;
+  if (_json_find_number(buf, "tdp_watts", v) && v >= 50.0 && v <= 5000.0) c.tdp_watts = v;
+  if (_json_find_number(buf, "l1_mshr", v) && v >= 8.0 && v <= 1024.0) c.l1_mshr = (int)(v + 0.5);
+  if (_json_find_number(buf, "lds_kb_per_cu", v) && v >= 16.0 && v <= 1024.0) c.lds_size_bytes = (int)(v * 1024.0 + 0.5);
+  else if (_json_find_number(buf, "lds_kb", v) && v >= 16.0 && v <= 1024.0) c.lds_size_bytes = (int)(v * 1024.0 + 0.5);
+  if (_json_find_number(buf, "lds_banks", v) && v >= 16.0 && v <= 128.0) c.lds_banks = (int)(v + 0.5);
+  if (_json_find_bool(buf, "native_fp4", bv) && bv && c.cdna_gen < 4) c.cdna_gen = 4;
+
+  // L2 & MALL sizing (power-of-two sets)
+  if (_json_find_number(buf, "l2_mb_total", v) && v > 0.0 && c.xcd_per_gpu > 0 && c.l2_ways > 0) {
+    double bytes_per_xcd = (v * 1024.0 * 1024.0) / c.xcd_per_gpu;
+    int sets = std::max(64, (int)(bytes_per_xcd / (c.line_bytes * c.l2_ways) + 0.5));
+    int p2 = 64; while (p2 * 2 <= sets && p2 < 16384) p2 *= 2;
+    c.l2_sets = p2;
+  }
+  if (_json_find_number(buf, "mall_mb", v) && v > 0.0 && c.hbm_channels > 0 && c.ic_ways > 0) {
+    double bytes_per_ch = (v * 1024.0 * 1024.0) / c.hbm_channels;
+    int sets = std::max(64, (int)(bytes_per_ch / (c.line_bytes * c.ic_ways) + 0.5));
+    int p2 = 64; while (p2 * 2 <= sets && p2 < 8192) p2 *= 2;
+    c.ic_sets = p2;
+  }
+
+  // HBM bandwidth -> burst cycles per 128B line across hbm_channels
+  double hbm_gbs = 0.0;
+  if (_json_find_number(buf, "hbm_peak_gbps", v) && v > 100.0) hbm_gbs = v;
+  else if (_json_find_number(buf, "hbm_bw_tb_s", v) && v > 0.1) hbm_gbs = v * 1000.0;
+  if (hbm_gbs > 0.0 && c.hbm_channels > 0 && c.freq_ghz > 0.0) {
+    double bytes_per_clk_total = hbm_gbs / c.freq_ghz;
+    double bytes_per_clk_ch = bytes_per_clk_total / c.hbm_channels;
+    if (bytes_per_clk_ch > 0.1) {
+      int burst = std::max(1, std::min(64, (int)((double)c.line_bytes / bytes_per_clk_ch + 0.5)));
+      c.hbm_burst = burst;
+    }
+  }
+  if (_json_find_number(buf, "hbm_lat_ns", v) && v >= 50.0 && v <= 2000.0) {
+    c.hbm_ctrl = std::max(20, (int)(v * c.freq_ghz + 0.5));
+  }
+  if (_json_find_number(buf, "l2_lat_ns", v) && v >= 5.0 && v <= 500.0) {
+    c.l2_lat = std::max(8, (int)(v * c.freq_ghz + 0.5));
+  }
+  if (_json_find_number(buf, "noc_lat_ns", v) && v >= 2.0 && v <= 500.0) {
+    c.noc_lat = std::max(4, (int)(v * c.freq_ghz + 0.5));
+  }
+  if (_json_find_number(buf, "xgmi_raw_gbs", v) && v > 1.0 && v <= 2000.0) {
+    c.xgmi_raw_gbs = v;
+  } else if (_json_find_number(buf, "scale_up_bw_per_link_gbs", v) && v > 1.0 && v <= 2000.0) {
+    c.xgmi_raw_gbs = v;
+  }
+  if (_json_find_number(buf, "scale_up_link_lat_ns", v) && v >= 40.0 && v <= 100000.0) {
+    c.xgmi_prop_lat = std::max(20, (int)(v * c.freq_ghz + 0.5));
+  }
+  snapshot_arch_latencies(c);
+  return true;
+}
+
 inline void print_4060_budget(const Config& c) {
   const size_t l2_n = (size_t)c.n_xcd() * c.l2_sets * c.l2_ways;
   const size_t ic_n = (size_t)c.sim_gpus() * c.hbm_channels * c.ic_sets * c.ic_ways;

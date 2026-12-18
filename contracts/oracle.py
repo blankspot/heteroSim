@@ -87,3 +87,33 @@ class OperatorOracle(Protocol):
     ) -> float:
         """Return latency in microseconds for single-node xGMI3 or multi-node xGMI3+RDMA collectives."""
         ...
+
+    def run_collective_io(
+        self,
+        arch: str,
+        msg_bytes: int,
+        mode: str = "allreduce",
+        num_gpus: int = 8,
+        gpus_per_node: int = 8,
+        algo: str = "auto",
+        compute_us: float = 0.0,
+        overlap: bool = False,
+        topk: int = 8,
+        protocol: str = "auto",
+        participants: Optional[list] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        fidelity_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Evaluate a collective communication op via L2-IO / L1-memio (flow or packet fidelity)."""
+        ...
+
+    def run_step_cosim(
+        self,
+        arch: str,
+        compute_tasks: list,
+        comm_ops: list,
+        num_gpus: int = 8,
+        gpus_per_node: int = 8,
+    ) -> Dict[str, Any]:
+        """Run joint compute + fabric co-simulation for a serving step or TBO overlapped stage."""
+        ...

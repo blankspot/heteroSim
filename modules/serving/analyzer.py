@@ -144,17 +144,24 @@ def format_markdown_report(analysis: Dict[str, Any], comparison: Optional[Dict[s
             lines.append(f"- {a}")
     if analysis.get("reference_comparison"):
         rc = analysis["reference_comparison"]
-        lines += [
-            "",
-            f"## Measured Reference Alignment (`{rc['reference']}` | Inter MAPE={rc['inter_mape_pct']:.1f}%, Tot MAPE={rc['tot_mape_pct']:.1f}%)",
-            "| Concurrency | Ref Inter | Sim Inter | Err% | Ref Tot/GPU | Sim Tot/GPU | Err% |",
-            "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-        ]
-        for pt in rc["points"]:
-            lines.append(
-                f"| {pt['concurrency']} | {pt['ref_interactivity']:.1f} | {pt['sim_interactivity']:.2f} | {pt['inter_err_pct']:+.1f}% | "
-                f"{pt['ref_tot_tok_s_gpu']} | {pt['sim_tot_tok_s_gpu']:.2f} | {pt['tot_err_pct']:+.1f}% |"
-            )
+        if rc.get("matched", True) and rc.get("inter_mape_pct") is not None and rc.get("points"):
+            lines += [
+                "",
+                f"## Measured Reference Alignment (`{rc['reference']}` | Inter MAPE={rc['inter_mape_pct']:.1f}%, Tot MAPE={rc['tot_mape_pct']:.1f}%)",
+                "| Concurrency | Ref Inter | Sim Inter | Err% | Ref Tot/GPU | Sim Tot/GPU | Err% |",
+                "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+            for pt in rc["points"]:
+                lines.append(
+                    f"| {pt['concurrency']} | {pt['ref_interactivity']:.1f} | {pt['sim_interactivity']:.2f} | {pt['inter_err_pct']:+.1f}% | "
+                    f"{pt['ref_tot_tok_s_gpu']} | {pt['sim_tot_tok_s_gpu']:.2f} | {pt['tot_err_pct']:+.1f}% |"
+                )
+        elif rc.get("ref_mismatch_reason"):
+            lines += [
+                "",
+                f"## Measured Reference Alignment (Unmatched)",
+                f"- Skipped reference alignment: {rc['ref_mismatch_reason']}",
+            ]
     if comparison:
         lines += [
             "",

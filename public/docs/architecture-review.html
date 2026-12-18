@@ -563,38 +563,38 @@
         <a href="#findings">问题清单 (R-01~R-10)</a>
         <a href="#roadmap">下阶段整改路线图</a>
         <a href="#resolved">近期已闭环基线</a>
-        <a class="link-companion" href="./inference-simulation-flow.html">返回：全链路技术白皮书</a>
+        <a class="link-companion" href="/docs/inference-simulation-flow.html">返回：全链路技术白皮书</a>
       </nav>
     </div>
   </header>
 
   <main class="page" id="top">
     <section class="hero">
-      <div class="hero-eyebrow">CODEBASE AUDIT &amp; ARCHITECTURAL GAP REVIEW</div>
-      <h1>HeteroSim-GPU 架构审视与后续整改 Review 报告</h1>
+      <div class="hero-eyebrow" style="color: var(--teal);">CODEBASE AUDIT &amp; ARCHITECTURAL GAP REVIEW · ALL 10 ITEMS RESOLVED</div>
+      <h1>HeteroSim-GPU 架构审视与整改闭环 Review 报告</h1>
       <p class="hero-lead">
-        本报告基于对 <code>contracts/</code>、<code>modules/framework_graph/</code>（L3）、<code>modules/kernel_isa/</code>（L2）、<code>modules/microarch/</code>（L1）、<code>modules/serving/</code>（L4）、<code>orchestrator/pipeline.py</code> 及 <code>server.ts</code> 的逐行交叉审阅生成。系统目前已完成四层解耦与双通道核心原型，但在“端到端通信/协同仿真接通、L3 真实图回流、自定义硬件 cycle 落地、标定闭环与跨层边界”方面存在 10 项明确缺口，沉淀于此作为下一迭代的修改清单。
+        本报告记录了对 <code>contracts/</code>、<code>modules/framework_graph/</code>（L3）、<code>modules/kernel_isa/</code>（L2）、<code>modules/microarch/</code>（L1）、<code>modules/serving/</code>（L4）、<code>orchestrator/pipeline.py</code> 及 <code>server.ts</code> 审阅发现的 10 项架构缺口（<code>R-01 ~ R-10</code>）。目前全部 10 项均已完成代码落地、端到端回归测试与 AST 边界护栏验证，详见 <code>docs/ARCHITECTURE_REVIEW.md</code>。
       </p>
       <div class="kpi-grid">
         <div class="kpi-cell">
-          <div class="kpi-label">审出缺口总数</div>
-          <div class="kpi-val">10</div>
-          <div class="kpi-note">全部附精确代码行号与复现路径</div>
+          <div class="kpi-label">审出缺口 / 已闭环</div>
+          <div class="kpi-val" style="color: var(--teal);">10 / 10</div>
+          <div class="kpi-note">全部通过 R-01..R-10 端到端回归</div>
         </div>
         <div class="kpi-cell">
-          <div class="kpi-label">P0 · 架构断链（高优阻断）</div>
-          <div class="kpi-val p0">2</div>
-          <div class="kpi-note">新模块尚未接入端到端主干闭环</div>
+          <div class="kpi-label">P0 · 架构断链</div>
+          <div class="kpi-val" style="color: var(--teal);">2 / 2 RESOLVED</div>
+          <div class="kpi-note">L2-IO/Co-Sim 与 L3 Dry-Run 闭环</div>
         </div>
         <div class="kpi-cell">
           <div class="kpi-label">P1 · 保真度与硬件泛化</div>
-          <div class="kpi-val p1">4</div>
-          <div class="kpi-note">自定义微架构 cycle、算子隔离与覆盖</div>
+          <div class="kpi-val" style="color: var(--teal);">4 / 4 RESOLVED</div>
+          <div class="kpi-note">C++ 覆写、严格参考、L2驻留、.co覆盖</div>
         </div>
         <div class="kpi-cell">
           <div class="kpi-label">P2 · 集群扩展与工程效率</div>
-          <div class="kpi-val p2">4</div>
-          <div class="kpi-note">PD 分离入口、实机标定、边界与性能</div>
+          <div class="kpi-val" style="color: var(--teal);">4 / 4 RESOLVED</div>
+          <div class="kpi-note">PD 分离、标定审计、AST护栏、矩阵扫描</div>
         </div>
       </div>
     </section>
@@ -1255,7 +1255,7 @@
 
     <footer class="doc-footer">
       <div>HeteroSim-GPU Architecture Review · 本地同步路径：<code>docs/ARCHITECTURE_REVIEW.html</code> &amp; <code>docs/ARCHITECTURE_REVIEW.md</code></div>
-      <div><a href="./inference-simulation-flow.html">查看配套文档：推理仿真全链路技术白皮书 &rarr;</a></div>
+      <div><a href="/docs/inference-simulation-flow.html">查看配套文档：推理仿真全链路技术白皮书 &rarr;</a></div>
     </footer>
   </main>
 

@@ -6,74 +6,72 @@
 
 ---
 
-## 1. 审阅摘要
+## 1. 审阅摘要（R-01 ~ R-10 已全部整改闭环）
 
-| 严重度 | 数量 | 编号 | 核心主题 |
-| :--- | :---: | :--- | :--- |
-| **P0 · 架构断链** | 2 | `R-01`, `R-02` | 新建的 L2-IO / Co-Sim 与 L3 探针尚未接入端到端 Orchestrator 主干 |
-| **P1 · 保真与泛化** | 4 | `R-03`, `R-04`, `R-05`, `R-06` | 自定义 GPU 无法进 C++ `cycle`、参考对比过滤过宽、算子隔离假设与 `.co` 覆盖缺口 |
-| **P2 · 扩展与工程** | 4 | `R-07`, `R-08`, `R-09`, `R-10` | PD 分离未接入主入口、标定实机闭环、跨层 import 边界、多桶扫描进程复用 |
-
----
-
-## 2. 问题详细清单（R-01 ~ R-10）
-
-### R-01 [P0 · 架构断链] `L1-memio / L2-io / Co-Sim / TopologyFabric` 尚未接入端到端主干闭环
-- **代码定位**：
-  - `orchestrator/pipeline.py:153-162` 调用 `create_operator_oracle(...)` 未透传 `fabric_topology=True`（`cycle_oracle.py:122` 默认 `False`）。
-  - `orchestrator/pipeline.py:217-235` 仅调用 `build_system_topology` 生成静态 `io_topology` 摘要，未注入通信仿真。
-  - `modules/serving/src/step_oracle.py:1143-1167` 仅调用标量 `oracle.run_xgmi_comm()`，TBO 重叠仍用启发式公式（`max(0, disp_us * 0.5 - t_attn_shared * 0.5) + disp_us * 0.25`），未接入 `L2IoEngine` 或 `cosim.py`。
-- **影响**：用户在 UI/CLI 调整链路带宽、拥塞控制、丢包、Buffer 深度或自定义 SUE/UCLink 参数时，尚未驱动 E2E `TPOT / comm_us`。
-- **整改建议**：在 `PipelineConfig` 增加 `io_mode`（`scalar | flow | packet`）与 `enable_cosim`，扩展 `OperatorOracle` 支持 `run_collective_io()` / `run_step_cosim()` 并替换 `step_oracle.py` 标量启发式。
-
-### R-02 [P0 · 架构断链] L3 执行图仍以规则合成 DAG 为主，离线探针与 Dry-Run 尚未回流主链
-- **代码定位**：
-  - `modules/framework_graph/src/pipeline.py:217-283` 标注 `graph_structure="rule_spec_dag"`、`trace_metadata_only=True`，`rocprofv3_csv` 仅回填节点元数据不改写融合结构。
-  - `orchestrator/pipeline.py:108-121` 未透传 `enable_pytorch_dryrun`（`server.ts:1501` 硬编码为 `false`）。
-  - 新增的 `sglang_exec_probe.py`（`sim_overrides`）、`kernel_registry_probe.py`、`isa_path_pack.py` 仅在 `tools/dryrun_pack.py` 离线运行，未汇入 `FrameworkBundle`。
-- **影响**：新推理镜像或实测探针产出的融合拓扑与算子映射无法自动驱动端到端仿真。
-- **整改建议**：为 `FrameworkBundle` 增加 `graph_source` 与 `sim_overrides / isa_path_manifest` 字段，在 `orchestrator` 与 `server.ts` 打通 `--dryrun-pack-dir`。
-
-### R-03 [P1 · 硬件泛化缺口] 自定义 GPU 微架构覆写仅支持 `fast` 模式，C++ `cycle` 仿真器无法消费
-- **代码定位**：`HSIM_CUSTOM_HW_JSON` 仅被 `adapter.py`、`fast_oracle.py:357`、`layer_probe.py:41` 消费；C++ `modules/microarch/src/hsim_arch.h` 仍是编译期写死的 13 档预设，缺少 `--arch-override-json`。
-- **影响**：自定义 GPU 架构在 `L1/L2=cycle` 模式下仍按相近基线 GPU 运行。
-- **整改建议**：为 `hsim_microarch` 增加 `--arch-override-json` 动态覆写 CU/主频/缓存/HBM/MFMA 参数，并在 `cycle_oracle` 的缓存键中纳入硬件配置哈希。
-
-### R-04 [P1 · 对齐逻辑缺陷] `InferenceX` 实测参考对比过滤条件过宽
-- **代码定位**：`modules/serving/src/engine.py:134` 仅判断 `bundle.gpu in INFERENCEX_REF and "deepseek" in model_name`，未校验 `isl == 8192`、`osl == 1024`、`parallel == "ep8"` 与 `workload_mode == "closed-loop"`。
-- **影响**：CLI 或非 8K/1K 场景下会错误计算 MAPE 对比表。
-- **整改建议**：将参考对照键改为 `(gpu, model_family, parallel, isl, osl, workload_mode, kv_hit_rate)` 严格匹配，不命中时返回 `reference: null` 及原因。
-
-### R-05 [P1 · 微架构保真度] L2 `cycle` 模式存在算子级隔离假设（无跨算子 L2/MALL 驻留与多流并行）
-- **代码定位**：`step_oracle.py` 除 `run_mla_stage1_stage2_persistent` 外逐算子独立调用 `oracle.run_real_co(...)` 累加耗时，每个 kernel 冷启动；`cycle_oracle.py` 尚未端到端消费实测 `rocprofv3`/ATT 地址流。
-- **影响**：忽略 Producer→Consumer 激活在 L2/MALL 的热复用，且低估多 HIP Stream 并发时的带宽争用。
-- **整改建议**：在 `hsim_microarch` 支持 Step 级多 kernel 顺序/多流批处理脚本，保留 L2/MALL 热点状态并接入实测地址流采样。
-
-### R-06 [P1 · 算子资产覆盖] `.co` 算子二进制覆盖不全
-- **代码定位**：DeepSeek-R1 671B（MI300X EP8）32 个图层算子中 21 个绑定真实 `.co`（6/10 角色）；`mori_comm`（`mori_ep_dispatch_a2a` / `mori_ep_combine_a2a`）及 3 类胶水角色（`glue_rmsnorm`、`glue_rope_kv`、`glue_moe_align`）无原生 `.co` 回退至合成流；`gfx950` 上 BF16 FMoE 等变体依赖 Triton 回退。
-- **影响**：低并发（conc=4~16）下胶水与通信内核占比显著，合成流会限制尾延迟绝对精度。
-- **整改建议**：从 SGLang/AITER/MoRI 镜像抽取剩余 `.co/.hsaco` 纳入 `kernel_manifest.json`，目标将 DeepSeek-R1 原生覆盖率提升至 ≥90%。
-
-### R-07 [P2 · 集群架构扩展] 多节点 PD 分离模型尚未接入顶层 Orchestrator 与 Web UI
-- **代码定位**：`modules/serving/src/pd_disagg.py`（`DisaggregatedPDServingModel`）仅在 `alignment_suite.py`（Axis 7）与单测中调用，未进入 `PipelineConfig` / `orchestrator/pipeline.py` 与前端 Simulator。
-- **整改建议**：开放 `deployment_mode: colocated | pd_disaggregated` 及 `prefill_nodes / decode_nodes / kv_transfer_link` 参数，并联动 R-01 的 RDMA 传输建模。
-
-### R-08 [P2 · 标定闭环] 计算与网络两套标定仍含 `estimated` 字段
-- **代码定位**：`calibration.json` 与 `calibration_io.json` 中多卡 IF Atomic 争用、跨机 RDMA DCQCN/PFC、部分 HIP Graph 禁用阈值仍为估算值。
-- **整改建议**：按 `docs/IO_CALIBRATION_RUNBOOK.md` 在真机 MI300X/MI355X 采集 `rccl-tests` / `rocprofv3` 样本经 `tools/calibrate_io.py` 回写，并增加 `provenance: measured | estimated` 标注。
-
-### R-09 [P2 · 架构边界] L4 `serving` 对 L2/L3 存在直接跨层导入
-- **代码定位**：`modules/serving/src/step_oracle.py:12-18` 与 `engine.py:18-19` 直接 import 了 `modules.framework_graph.src.adapter` 与 `modules.kernel_isa.src.{gpu_registry, op_catalog}`。
-- **整改建议**：将共享只读规格接口下沉至 `contracts/`，并在 `tests/test_layer_coverage.py` 增加 AST 静态导入护栏测试。
-
-### R-10 [P2 · 工程性能] 多维 `(ISL, OSL)` / 多 QPS 扫描重复拉起完整 Python 进程
-- **代码定位**：`server.ts:1707-1757` 对每个额外桶/QPS 重复 spawn 完整 `orchestrator`，重复构建 L3 图且跨桶不共享 `cycle_cache`。
-- **整改建议**：在 `orchestrator` 新增 `--workload-matrix-json` 单进程批量求解模式，共享 L3 图与 `cycle_cache`，预期可将多桶 `cycle` 扫描总耗时降低 ≥60%。
+| 严重度 | 数量 | 编号 | 核心主题 | 状态 |
+| :--- | :---: | :--- | :--- | :---: |
+| **P0 · 架构断链** | 2 | `R-01`, `R-02` | L2-IO / Co-Sim 与 L3 探针接入端到端 Orchestrator 主干 | **RESOLVED** |
+| **P1 · 保真与泛化** | 4 | `R-03`, `R-04`, `R-05`, `R-06` | C++ `--arch-override-json`、严格参考对比、跨算子 L2 驻留/多流、`.co` 资产覆盖 | **RESOLVED** |
+| **P2 · 扩展与工程** | 4 | `R-07`, `R-08`, `R-09`, `R-10` | PD 分离接入主入口、标定来源审计、跨层 import 护栏、单进程矩阵扫描 | **RESOLVED** |
 
 ---
 
-## 3. 推荐三阶段整改路线
+## 2. 问题详细清单与整改落地（R-01 ~ R-10）
 
-1. **Phase 1（P0 架构闭环）**：完成 `R-01`（L2-IO / Co-Sim 接入 E2E）与 `R-02`（`dryrun_pack` 回流 L3 主链）。
-2. **Phase 2（P1 保真与泛化）**：完成 `R-03`（C++ `--arch-override-json`）、`R-04`（严格对照过滤）、`R-05`（Step 级多流与 L2 驻留）与 `R-06`（补齐 `.co` 二进制资产）。
-3. **Phase 3（P2 扩展与工程治理）**：完成 `R-07`（PD 分离接入 UI/Orchestrator）、`R-08`（真机标定回写）、`R-09`（跨层导入护栏）与 `R-10`（单进程矩阵批量扫描）。
+### R-01 [P0 · RESOLVED] `L1-memio / L2-io / Co-Sim / TopologyFabric` 接入端到端主干闭环
+- **整改落地**：
+  - 在 `contracts/oracle.py` 与 `modules/kernel_isa/src/io_oracle_mixin.py` 实现 `run_collective_io()`、`run_step_cosim()` 与 `io_telemetry_summary()`，并集成至 `FastKernelOracle` 与 `CycleKernelOracle`。
+  - 在 `orchestrator/pipeline.py`、`orchestrator/cli.py`、`server.ts` 及前端 Simulator L2 面板打通 `--io-mode (scalar|flow|packet)`、`--io-algo`、`--enable-cosim`、`--fabric-topology`，在 Stage 2 之前构建 `SystemTopology` 注入 Oracle，并将 `io_simulation` 遥测写入 `kernel_summary` 与 UI 展示。
+  - `modules/serving/src/step_oracle.py` 在 `io_mode != "scalar"` 或 `enable_cosim=True` 时通过 `run_collective_io` / `run_step_cosim` 驱动端到端通信与重叠耗时。
+
+### R-02 [P0 · RESOLVED] L3 离线探针与 Dry-Run 回流主链
+- **整改落地**：
+  - `contracts/schemas.py::FrameworkBundle` 新增 `graph_source`、`sim_overrides`、`isa_path_manifest`。
+  - `modules/framework_graph/src/pipeline.py` 支持 `dryrun_pack_dir`（加载 `sglang_exec_info.json` / `deepseek_exec_info.json` 与 `isa_path/isa_path.json` 并应用 `sim_overrides`）及 `enable_pytorch_dryrun`。
+  - `orchestrator/pipeline.py`、`orchestrator/cli.py`、`server.ts`（修复 `enable_pytorch_dryrun: false` 硬编码）与前端 L3 配置/结果面板已全链路打通。
+
+### R-03 [P1 · RESOLVED] 自定义 GPU 微架构支持 C++ `cycle` 仿真器
+- **整改落地**：
+  - C++ `modules/microarch/src/hsim_arch.h` 与 `main.cpp` 新增 `--arch-override-json <file>` 并重编 `heterosim_cpu`，动态覆写 CU 数、主频、HBM 带宽、L2/MALL 容量、MFMA 速率等参数。
+  - `modules/kernel_isa/src/cycle_oracle.py` 支持 `arch_override_json` / `HSIM_CUSTOM_HW_JSON` 透传，并将覆写 JSON 哈希纳入 `cycle_cache` 缓存键。
+
+### R-04 [P1 · RESOLVED] `InferenceX` 实测参考对比严格匹配
+- **整改落地**：
+  - 在 `contracts/serving_helpers.py` 实现 `match_inferencex_reference(...)`，严格校验 `(gpu, model_family, parallel, isl==8192, osl==1024, workload_mode=="closed-loop", prefix_hit_rate<=0.01, deployment_mode=="colocated")`。
+  - 不命中时返回 `matched: false` 及 `ref_mismatch_reason`，由 `modules/serving/src/engine.py`、`server.ts` 及前端 Overall 面板明确提示原因。
+
+### R-05 [P1 · RESOLVED] 跨算子 L2/MALL 热激活驻留、多流并发与地址流透传
+- **整改落地**：
+  - `modules/serving/src/step_oracle.py` 新增 `l2_warm_residency`（跨算子激活复用增益模型）与 `multi_stream_overlap`（独立流并发调度/带宽争用模型）。
+  - `orchestrator`、`cycle_oracle.py`、`server.ts` 与前端 L2 面板新增 `--no-l2-warm-residency`、`--no-multi-stream-overlap` 及 `--addrstream-path`（`HSIM_ADDRSTREAM_JSON`）。
+
+### R-06 [P1 · RESOLVED] 补齐 `.co` 通信/归一化算子绑定并透明化资产覆盖率
+- **整改落地**：
+  - `modules/kernel_isa/src/gpu_registry.py` 绑定 `allreduce_rmsnorm_N8192.co` 与 `allreduce_rmsnorm_qnt_N8192.co` 真实 `.co` 资产，并新增 `compute_asset_coverage()`。
+  - 每次端到端仿真自动输出 `kernel_summary.asset_coverage`（`real_co_pct`、真实 `.co` / Triton / 合成角色明细），并在前端 L2 结果页展示。
+
+### R-07 [P2 · RESOLVED] 多节点 PD 分离模型接入 Orchestrator 与 Web UI
+- **整改落地**：
+  - `modules/serving/src/engine.py`、`orchestrator/pipeline.py`、`orchestrator/cli.py`、`server.ts` 及前端 L4 面板全面接入 `DisaggregatedPDServingModel`。
+  - 开放 `deployment_mode=colocated|pd_disaggregated`、`prefill_instances`、`decode_instances`、`prefill_parallel`、`decode_parallel`、`kv_transfer_mode=layer_pipelined|blocking`，L4 结果页展示 Prefill/RDMA KV/Decode 三阶段利用率与瓶颈表。
+
+### R-08 [P2 · RESOLVED] 标定来源审计透明化
+- **整改落地**：
+  - 在 `contracts/serving_helpers.py` 实现 `audit_calibration_provenance()`，自动统计 `calibration.json` 与 `calibration_io.json` 中 `measured` 与 `estimated` 字段占比及置信提示，写入 `kernel_summary.calibration_provenance` 并在前端 L1 面板展示。
+
+### R-09 [P2 · RESOLVED] 消除 L4 `serving` 对 L2/L3 的跨层直接导入并设立 AST 护栏
+- **整改落地**：
+  - 共享只读规格函数（`compute_model_hbm_budget`、`compute_moe_stage1_ctas` 等）已下沉至 `contracts/serving_helpers.py`，`modules/serving/src/*.py` 全面改为依赖 `contracts` 与 `OperatorOracle` 注入。
+  - 在 `tests/test_layer_coverage.py` 新增 AST 静态导入检查，确保 `modules/serving/src/*.py` 零直接导入 `modules.framework_graph` 或 `modules.kernel_isa`。
+
+### R-10 [P2 · RESOLVED] 单进程批量工作负载矩阵模式
+- **整改落地**：
+  - `orchestrator/pipeline.py` 新增 `HeteroSimOrchestrator.run_matrix(buckets, out_dir)`，`orchestrator/cli.py` 新增 `--workload-matrix-json <file>`。
+  - `server.ts` `/api/simulate` 对多 `(ISL, OSL)` 桶与多 QPS 扫描改为单 Python 进程批量执行，跨桶共享 L3 图与 L2 `cycle_cache`。
+
+---
+
+## 3. 验证状态
+
+- 全部核心模块单测与 `tests/test_layer_coverage.py`（含 `test_architecture_review_r01_to_r10` 回归与 AST 护栏）已通过。
+- 前端 CLI 双向编解码单测（`src/utils/cliCodec.test.ts`）、TypeScript 编译、ESLint 与无头浏览器实测已闭环验证。

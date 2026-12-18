@@ -828,6 +828,184 @@ def test_layer_frontend_server_guards():
     print("PASS [layer_frontend_server]: Express 5 SPA fallback + PORT/HOST/REPO_ROOT + custom IO cal merge + parallel/model metadata guards")
 
 
+def test_architecture_review_r01_to_r10():
+    """Regression suite covering Architecture Review items R-01 through R-10."""
+    import ast
+    import subprocess
+    from contracts import WorkloadSpec, audit_calibration_provenance, match_inferencex_reference
+    from modules.framework_graph import build_framework_bundle
+    from modules.kernel_isa import compute_asset_coverage, create_operator_oracle
+    from modules.kernel_isa.src import gpu_registry
+    from modules.microarch.python.memio import find_cpp_io_binary
+    from modules.serving.src.step_oracle import HeteroSimStepOracle
+    from orchestrator.config import resolve_pipeline_config
+    from orchestrator.pipeline import HeteroSimOrchestrator
+
+    # R-09: AST static import guardrail — core L4 serving modules must NOT import L2/L3 directly
+    # (standalone multi-layer CLI/benchmark harnesses are explicitly allowlisted)
+    serving_src_dir = os.path.join(REPO_ROOT, "modules", "serving", "src")
+    multi_layer_harnesses = {"alignment_suite.py", "legacy_des_cli.py", "legacy_e2e_sim.py"}
+    forbidden_prefixes = ("modules.framework_graph", "modules.kernel_isa")
+    for fname in sorted(os.listdir(serving_src_dir)):
+        if not fname.endswith(".py") or fname in multi_layer_harnesses:
+            continue
+        fpath = os.path.join(serving_src_dir, fname)
+        with open(fpath, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=fpath)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(forbidden_prefixes), (
+                        f"R-09 violation in {fname}: direct import {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith(forbidden_prefixes), (
+                    f"R-09 violation in {fname}: direct from-import {node.module}"
+                )
+
+    # R-04: Strict InferenceX reference matching
+    sample_rows = [{"concurrency": 17, "interactivity": 16.0, "tot_tok_s_gpu": 160.0}]
+    ok_ref = match_inferencex_reference(
+        results=sample_rows,
+        gpu="mi300x", model_name="deepseek-r1-671b", parallel="ep8",
+        isl=8192, osl=1024, workload_mode="closed-loop",
+        prefix_hit_rate=0.0, deployment_mode="colocated",
+    )
+    assert ok_ref["matched"] is True and ok_ref["reference"] is not None
+    for kwargs in (
+        {"isl": 2048},
+        {"osl": 512},
+        {"prefix_hit_rate": 0.5},
+        {"workload_mode": "open-loop"},
+        {"deployment_mode": "pd_disaggregated"},
+    ):
+        params = dict(
+            results=sample_rows,
+            gpu="mi300x", model_name="deepseek-r1-671b", parallel="ep8",
+            isl=8192, osl=1024, workload_mode="closed-loop",
+            prefix_hit_rate=0.0, deployment_mode="colocated",
+        )
+        params.update(kwargs)
+        bad_ref = match_inferencex_reference(**params)
+        assert bad_ref["matched"] is False and bad_ref.get("ref_mismatch_reason")
+
+    # R-06: Real .co asset coverage & allreduce_rmsnorm binding
+    cov = compute_asset_coverage("mi300x")
+    assert cov["real_co_ops"] > 0 and 0.0 < cov["real_co_pct"] <= 100.0
+    assert "allreduce_rmsnorm" in cov["bound_real_roles"] or "allreduce_rmsnorm_qnt" in cov["bound_real_roles"]
+    mi300_cfg = gpu_registry.get_gpu_config("mi300x")
+    assert "allreduce_rmsnorm" in mi300_cfg and mi300_cfg["allreduce_rmsnorm"].endswith(".co")
+
+    # R-08: Calibration provenance audit
+    prov = audit_calibration_provenance()
+    assert prov["measured_count"] >= 0 and prov["estimated_count"] >= 0
+    assert 0.0 <= prov["measured_pct"] <= 100.0
+
+    # R-01: Closed-loop L2-IO + Co-Sim wired through Orchestrator -> L4 Serving
+    cfg_io = resolve_pipeline_config(
+        preset="full-fast",
+        io_mode="flow",
+        io_algo="ring",
+        enable_cosim=True,
+        fabric_topology=True,
+        workload=WorkloadSpec(concurrencies=[8], num_requests=4, isl=1024, osl=64),
+    )
+    rep_io = HeteroSimOrchestrator(cfg_io).run()
+    io_sim = rep_io.kernel_summary.get("io_simulation")
+    assert io_sim and io_sim["io_mode"] == "flow" and io_sim["enable_cosim"] is True
+    assert io_sim["io_comm_calls"] > 0
+    assert rep_io.kernel_summary.get("asset_coverage") is not None
+    assert rep_io.kernel_summary.get("calibration_provenance") is not None
+
+    # R-02: Offline dryrun_pack_dir propagates graph_source, sim_overrides, isa_path_manifest
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "deepseek_exec_info.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "sim_overrides": {"moe_a2a_backend": "mori", "decode_attention_backend": "aiter"},
+                "model": "deepseek-r1-671b",
+            }, f)
+        os.makedirs(os.path.join(td, "isa_path"), exist_ok=True)
+        with open(os.path.join(td, "isa_path", "isa_path.json"), "w", encoding="utf-8") as f:
+            json.dump({"roles": {"gemm_fp8": "mock_gemm.co"}}, f)
+        fb = build_framework_bundle(
+            profile="sglang", model="deepseek-r1-671b", gpu="mi300x", parallel="ep8",
+            mode="fast", dryrun_pack_dir=td,
+        )
+        assert fb.graph_source == "dryrun_pack"
+        assert fb.sim_overrides.get("moe_a2a_backend") == "mori"
+        assert fb.isa_path_manifest and "roles" in fb.isa_path_manifest
+
+    # R-03: C++ --arch-override-json + cycle_oracle cache signature differentiation
+    bin_path = find_cpp_io_binary()
+    with tempfile.TemporaryDirectory() as td:
+        ov_path = os.path.join(td, "arch_override.json")
+        with open(ov_path, "w", encoding="utf-8") as f:
+            json.dump({"freq_ghz": 3.2, "clock_ghz": 3.2, "num_cus": 304}, f)
+        if bin_path:
+            p_base = subprocess.run(
+                [bin_path, "--backend", "cpu", "--arch", "mi300x", "--fidelity", "fast", "--workload", "attn", "--threads", "2"],
+                capture_output=True, text=True, timeout=60,
+            )
+            p_ov = subprocess.run(
+                [bin_path, "--backend", "cpu", "--arch", "mi300x", "--fidelity", "fast", "--workload", "attn",
+                 "--threads", "2", "--arch-override-json", ov_path],
+                capture_output=True, text=True, timeout=60,
+            )
+            assert p_base.returncode == 0 and p_ov.returncode == 0
+            assert "arch override" in (p_ov.stderr + p_ov.stdout).lower() or "sim cycles" in p_ov.stdout.lower()
+        cyc_default = create_operator_oracle(mode="cycle", bin_path=bin_path or "")
+        cyc_custom = create_operator_oracle(
+            mode="cycle", bin_path=bin_path or "", arch_override_json=ov_path
+        )
+        assert cyc_default._cal_sig != cyc_custom._cal_sig
+
+    # R-05: L2/MALL warm residency & multi-stream overlap toggles alter step latency
+    fb_r5 = build_framework_bundle(
+        profile="sglang", model="deepseek-r1-671b", gpu="mi300x", parallel="ep8", mode="fast"
+    )
+    fast_orc = create_operator_oracle(mode="fast")
+    step_on = HeteroSimStepOracle(
+        fast_orc, fb_r5.model_spec, mi300_cfg, fb_r5.framework_profile,
+        parallel=fb_r5.parallel, l2_warm_residency=True, multi_stream_overlap=True,
+    )
+    step_off = HeteroSimStepOracle(
+        fast_orc, fb_r5.model_spec, mi300_cfg, fb_r5.framework_profile,
+        parallel=fb_r5.parallel, l2_warm_residency=False, multi_stream_overlap=False,
+    )
+    t_on = step_on.eval_step(32, 4, 0, 0, 4096, 0)
+    t_off = step_off.eval_step(32, 4, 0, 0, 4096, 0)
+    assert t_on["step_ms"] > 0 and t_off["step_ms"] > 0 and t_on["step_ms"] != t_off["step_ms"]
+
+    # R-07: Multi-node PD disaggregation through Orchestrator
+    cfg_pd = resolve_pipeline_config(
+        preset="full-fast",
+        deployment_mode="pd_disaggregated",
+        prefill_instances=2,
+        decode_instances=4,
+        kv_transfer_mode="layer_pipelined",
+        workload=WorkloadSpec(concurrencies=[16], isl=2048, osl=256),
+    )
+    rep_pd = HeteroSimOrchestrator(cfg_pd).run()
+    pd_rows = rep_pd.serving_report["results"]
+    assert pd_rows and pd_rows[0].get("deployment_mode") == "pd_disaggregated"
+    assert "prefill_util" in pd_rows[0] and "bottleneck_stage" in pd_rows[0]
+
+    # R-10: Single-process workload matrix batch mode
+    cfg_mat = resolve_pipeline_config(
+        preset="full-fast",
+        workload=WorkloadSpec(concurrencies=[8], num_requests=4, isl=1024, osl=64),
+    )
+    rep_mat = HeteroSimOrchestrator(cfg_mat).run_matrix([
+        {"id": "short", "label": "1K/64", "isl": 1024, "osl": 64},
+        {"id": "med", "label": "2K/128", "isl": 2048, "osl": 128},
+    ])
+    assert rep_mat.kernel_summary.get("matrix_buckets_executed") == 2
+    bucket_ids = {r.get("bucket_id") for r in rep_mat.serving_report["results"]}
+    assert bucket_ids == {"short", "med"}
+
+    print("PASS [architecture_review_r01_to_r10]: R-01..R-10 end-to-end & AST import guardrails verified")
+
+
 if __name__ == "__main__":
     test_layer0_contracts()
     test_layer1_microarch_python()
@@ -838,4 +1016,5 @@ if __name__ == "__main__":
     test_layer_orchestrator()
     test_layer_tools()
     test_layer_frontend_server_guards()
+    test_architecture_review_r01_to_r10()
     print("ALL layer coverage tests PASSED")

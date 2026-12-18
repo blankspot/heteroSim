@@ -8,6 +8,9 @@ Zero dependencies on any module implementation.
 from .schemas import (
     SCHEMA_VERSION,
     VALID_MODES,
+    VALID_IO_MODES,
+    VALID_DEPLOYMENT_MODES,
+    VALID_GRAPH_SOURCES,
     validate_mode,
     TraceJob,
     MicroarchMetrics,
@@ -21,6 +24,18 @@ from .schemas import (
     E2EPipelineReport,
 )
 from .oracle import OperatorOracle
+from .serving_helpers import (
+    GPU_HBM_GB,
+    INFERENCEX_REF,
+    match_inferencex_reference,
+    pad_to_hip_graph_bucket,
+    compute_moe_stage1_ctas,
+    resolve_parallel_topology,
+    estimate_spec_draft_weight_gb,
+    estimate_hip_graph_workspace_gb,
+    compute_model_hbm_budget,
+    audit_calibration_provenance,
+)
 from .system import (
     VALID_DIE_KINDS,
     VALID_LINK_KINDS,
@@ -48,6 +63,9 @@ from .topology import (
 __all__ = [
     "SCHEMA_VERSION",
     "VALID_MODES",
+    "VALID_IO_MODES",
+    "VALID_DEPLOYMENT_MODES",
+    "VALID_GRAPH_SOURCES",
     "validate_mode",
     "TraceJob",
     "MicroarchMetrics",
@@ -60,6 +78,16 @@ __all__ = [
     "PipelineConfig",
     "E2EPipelineReport",
     "OperatorOracle",
+    "GPU_HBM_GB",
+    "INFERENCEX_REF",
+    "match_inferencex_reference",
+    "pad_to_hip_graph_bucket",
+    "compute_moe_stage1_ctas",
+    "resolve_parallel_topology",
+    "estimate_spec_draft_weight_gb",
+    "estimate_hip_graph_workspace_gb",
+    "compute_model_hbm_budget",
+    "audit_calibration_provenance",
     "VALID_DIE_KINDS",
     "VALID_LINK_KINDS",
     "VALID_MEM_TARGETS",

@@ -1175,6 +1175,35 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   />
                 </div>
               </div>
+              <div className="grid grid-cols-1 gap-2.5 pt-2 border-t border-slate-100">
+                <div>
+                  <label htmlFor="l3-dryrun-pack" className="block text-xs font-medium text-slate-700 mb-1">
+                    Offline Dry-Run Pack Dir (<code className="font-mono text-[11px]">--dryrun-pack-dir</code>)
+                  </label>
+                  <input
+                    id="l3-dryrun-pack"
+                    type="text"
+                    value={config.dryrun_pack_dir ?? ''}
+                    onChange={(e) => onConfigChange({ ...config, dryrun_pack_dir: e.target.value })}
+                    placeholder="Optional dir with sglang_exec_info.json + isa_path.json"
+                    className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  />
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    id="l3-pytorch-dryrun"
+                    type="checkbox"
+                    checked={Boolean(config.enable_pytorch_dryrun)}
+                    onChange={(e) =>
+                      onConfigChange({ ...config, enable_pytorch_dryrun: e.target.checked })
+                    }
+                    className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
+                  />
+                  <span>
+                    Enable PyTorch FakeTensor Dry-Run (<code className="font-mono text-[11px]">--enable-pytorch-dryrun</code>)
+                  </span>
+                </label>
+              </div>
             </div>
           </div>
         )}
@@ -1250,6 +1279,131 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 Cache keys include fidelity, calibration signature, and kernel shape so Cycle runs accelerate dramatically on repeats.
               </p>
             </div>
+
+            {/* Closed-Loop L2-IO & Co-Sim Engine */}
+            <div className="pt-3 border-t border-slate-100 space-y-3">
+              <div>
+                <div className="text-xs font-semibold text-slate-800">
+                  Closed-Loop L2-IO &amp; Compute/IO Co-Sim
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Feeds L2-IO collective latency and optional compute/comm overlap directly into L4 serving step latency.
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label htmlFor="l2-io-mode" className="block text-xs font-medium text-slate-700 mb-1">
+                    Collective IO Mode (<code className="font-mono text-[11px]">--io-mode</code>)
+                  </label>
+                  <select
+                    id="l2-io-mode"
+                    value={config.io_mode ?? 'scalar'}
+                    onChange={(e) =>
+                      onConfigChange({
+                        ...config,
+                        io_mode: e.target.value as SimulationRequest['io_mode'],
+                      })
+                    }
+                    className="w-full h-9 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  >
+                    <option value="scalar">scalar (fast α-β)</option>
+                    <option value="flow">flow (L2-IO ring/tree)</option>
+                    <option value="packet">packet (flit/credit DES)</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="l2-io-algo" className="block text-xs font-medium text-slate-700 mb-1">
+                    Collective Algo (<code className="font-mono text-[11px]">--io-algo</code>)
+                  </label>
+                  <select
+                    id="l2-io-algo"
+                    value={config.io_algo ?? 'auto'}
+                    onChange={(e) => onConfigChange({ ...config, io_algo: e.target.value })}
+                    className="w-full h-9 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  >
+                    <option value="auto">auto</option>
+                    <option value="ring">ring</option>
+                    <option value="tree">tree</option>
+                    <option value="rhd">rhd</option>
+                    <option value="oneshot">oneshot</option>
+                    <option value="twoshot">twoshot</option>
+                    <option value="hierarchical">hierarchical</option>
+                    <option value="sharp">sharp</option>
+                    <option value="autotune">autotune</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    id="l2-enable-cosim"
+                    type="checkbox"
+                    checked={Boolean(config.enable_cosim)}
+                    onChange={(e) => onConfigChange({ ...config, enable_cosim: e.target.checked })}
+                    className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
+                  />
+                  <span>Enable Compute/IO Co-Sim</span>
+                </label>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    id="l2-fabric-topo"
+                    type="checkbox"
+                    checked={Boolean(config.fabric_topology)}
+                    onChange={(e) =>
+                      onConfigChange({ ...config, fabric_topology: e.target.checked })
+                    }
+                    className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
+                  />
+                  <span>Switch-Aware Fabric Topology</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Cross-Operator Memory & Multi-Stream Physics */}
+            <div className="pt-3 border-t border-slate-100 space-y-2.5">
+              <div className="text-xs font-semibold text-slate-800">
+                Cross-Operator Memory &amp; Stream Physics
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    id="l2-l2warm"
+                    type="checkbox"
+                    checked={config.l2_warm_residency !== false}
+                    onChange={(e) =>
+                      onConfigChange({ ...config, l2_warm_residency: e.target.checked })
+                    }
+                    className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
+                  />
+                  <span>L2/MALL Warm Residency</span>
+                </label>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    id="l2-multistream"
+                    type="checkbox"
+                    checked={config.multi_stream_overlap !== false}
+                    onChange={(e) =>
+                      onConfigChange({ ...config, multi_stream_overlap: e.target.checked })
+                    }
+                    className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
+                  />
+                  <span>Multi-Stream Overlap</span>
+                </label>
+              </div>
+              <div>
+                <label htmlFor="l2-addrstream" className="block text-xs font-medium text-slate-700 mb-1">
+                  L1-MemIO Addrstream JSON (<code className="font-mono text-[11px]">--addrstream-path</code>)
+                </label>
+                <input
+                  id="l2-addrstream"
+                  type="text"
+                  value={config.addrstream_path ?? ''}
+                  onChange={(e) => onConfigChange({ ...config, addrstream_path: e.target.value })}
+                  placeholder="Optional HTR / addrstream JSON trace path"
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                />
+              </div>
+            </div>
           </div>
         )}
 
@@ -1293,6 +1447,129 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   </button>
                 ))}
               </div>
+            </div>
+
+            {/* Deployment Architecture (Colocated vs PD Disaggregated) */}
+            <div>
+              <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                Deployment Architecture
+              </span>
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                {(
+                  [
+                    { id: 'colocated', label: 'Colocated (Unified Pool)' },
+                    { id: 'pd_disaggregated', label: 'PD Disaggregated (Multi-Node)' },
+                  ] as const
+                ).map((dm) => (
+                  <button
+                    key={dm.id}
+                    type="button"
+                    onClick={() => onConfigChange({ ...config, deployment_mode: dm.id })}
+                    className={`py-1.5 px-2.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      (config.deployment_mode ?? 'colocated') === dm.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {dm.label}
+                  </button>
+                ))}
+              </div>
+              {(config.deployment_mode ?? 'colocated') === 'pd_disaggregated' && (
+                <div className="mt-2.5 p-3 bg-slate-50 border border-slate-200 rounded-md space-y-2.5">
+                  <div className="grid grid-cols-[78px_78px_1fr] gap-2">
+                    <div>
+                      <label htmlFor="l4-p-inst" className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Prefill Nodes
+                      </label>
+                      <input
+                        id="l4-p-inst"
+                        type="number"
+                        min={1}
+                        max={64}
+                        value={config.prefill_instances ?? 1}
+                        onChange={(e) =>
+                          onConfigChange({
+                            ...config,
+                            prefill_instances: Math.max(1, safeParseInt(e.target.value, 1)),
+                          })
+                        }
+                        className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="l4-d-inst" className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Decode Nodes
+                      </label>
+                      <input
+                        id="l4-d-inst"
+                        type="number"
+                        min={1}
+                        max={64}
+                        value={config.decode_instances ?? 1}
+                        onChange={(e) =>
+                          onConfigChange({
+                            ...config,
+                            decode_instances: Math.max(1, safeParseInt(e.target.value, 1)),
+                          })
+                        }
+                        className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="l4-kv-xfer" className="block text-[11px] font-medium text-slate-700 mb-1">
+                        KV Transfer
+                      </label>
+                      <select
+                        id="l4-kv-xfer"
+                        value={config.kv_transfer_mode ?? 'layer_pipelined'}
+                        onChange={(e) =>
+                          onConfigChange({
+                            ...config,
+                            kv_transfer_mode: e.target.value as SimulationRequest['kv_transfer_mode'],
+                          })
+                        }
+                        className="w-full h-8 px-1.5 text-xs font-mono bg-white border border-slate-300 rounded"
+                      >
+                        <option value="layer_pipelined">layer_pipelined</option>
+                        <option value="blocking">blocking</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label htmlFor="l4-p-par" className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Prefill Parallel (optional)
+                      </label>
+                      <input
+                        id="l4-p-par"
+                        type="text"
+                        value={config.prefill_parallel ?? ''}
+                        onChange={(e) =>
+                          onConfigChange({ ...config, prefill_parallel: e.target.value })
+                        }
+                        placeholder="Default: active parallel"
+                        className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="l4-d-par" className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Decode Parallel (optional)
+                      </label>
+                      <input
+                        id="l4-d-par"
+                        type="text"
+                        value={config.decode_parallel ?? ''}
+                        onChange={(e) =>
+                          onConfigChange({ ...config, decode_parallel: e.target.value })
+                        }
+                        placeholder="Default: active parallel"
+                        className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Workload Arrival Mode */}

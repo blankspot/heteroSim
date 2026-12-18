@@ -156,6 +156,18 @@ export interface SweepPoint {
   osl?: number;
   slo_pass?: boolean;
   slo_violations?: string[];
+  // R-07 PD Disaggregation metrics
+  deployment_mode?: 'colocated' | 'pd_disaggregated';
+  prefill_instances?: number;
+  decode_instances?: number;
+  prefill_util?: number;
+  kv_rdma_util?: number;
+  decode_util?: number;
+  bottleneck_stage?: string;
+  kv_transfer_mode?: string;
+  kv_exposed_ms?: number;
+  kv_transfer_exposed_ms?: number;
+  cluster_kv_bw_gbs?: number;
 }
 
 export interface ReferencePoint {
@@ -169,10 +181,12 @@ export interface ReferencePoint {
 }
 
 export interface ReferenceComparison {
-  reference: string;
+  matched?: boolean;
+  reference: string | null;
   points: ReferencePoint[];
-  inter_mape_pct: number;
-  tot_mape_pct: number;
+  inter_mape_pct: number | null;
+  tot_mape_pct: number | null;
+  ref_mismatch_reason?: string | null;
 }
 
 export interface ApiErrorState {
@@ -241,6 +255,9 @@ export interface E2EPipelineReport {
       dag_valid: boolean;
       dag_issues: string[];
     };
+    graph_source?: string;
+    sim_overrides?: Record<string, unknown>;
+    isa_path_manifest?: Record<string, unknown>;
     key_framework_features: Record<string, unknown>;
   };
   kernel_summary: {
@@ -252,6 +269,9 @@ export interface E2EPipelineReport {
     oracle_cache_hits: number;
     manifest_path: string;
     manifest_error?: string;
+    arch_override_json?: string;
+    addrstream_path?: string;
+    matrix_buckets_executed?: number;
     resource_plan?: ResourcePlanInfo;
     io_topology?: {
       name: string;
@@ -261,6 +281,41 @@ export interface E2EPipelineReport {
       source?: string;
     };
     io_topology_error?: string;
+    io_simulation?: {
+      io_mode: string;
+      io_algo: string;
+      enable_cosim: boolean;
+      fabric_topology: boolean;
+      io_comm_calls: number;
+      io_comm_hits: number;
+      cosim_calls: number;
+      cosim_hits: number;
+      exposed_io_us_total: number;
+      cosim_overlap_us_total: number;
+      top_bottlenecks?: string[];
+      last_topology?: string;
+    };
+    asset_coverage?: {
+      real_co_ops: number;
+      triton_ops: number;
+      synthetic_ops: number;
+      total_ops: number;
+      real_co_pct: number;
+      bound_real_roles: string[];
+      missing_roles?: string[];
+      synthetic_roles: string[];
+      per_role_source?: Record<string, { source: string; file: string; exists: boolean }>;
+    };
+    calibration_provenance?: {
+      measured_count: number;
+      estimated_count: number;
+      total_fields: number;
+      measured_pct: number;
+      measured_fields: string[];
+      estimated_fields: string[];
+      confidence_warning?: string | null;
+      sources: Record<string, string>;
+    };
   };
   serving_report: {
     mode: string;
@@ -287,6 +342,8 @@ export type WorkloadDist = 'fixed' | 'inferencex' | 'gamma';
 export type PrecisionOption = 'auto' | 'fp8' | 'fp4' | 'mxfp4' | 'int4' | 'bf16' | 'fp16';
 export type KvDtypeOption = 'auto' | 'fp8' | 'bf16' | 'fp16';
 export type MicroarchBackend = 'cpu' | 'gpu';
+export type IoModeOption = 'scalar' | 'flow' | 'packet';
+export type DeploymentModeOption = 'colocated' | 'pd_disaggregated';
 
 export interface CustomProfileOverrides {
   base_framework: 'sglang' | 'vllm';
@@ -606,11 +663,19 @@ export interface SimulationRequest {
   from_docker: string;
   from_rootfs: string;
   rocprofv3_csv: string;
+  dryrun_pack_dir?: string;
   enable_pytorch_dryrun: boolean;
 
-  // L2 Kernel ISA
+  // L2 Kernel ISA & Closed-Loop IO / Co-Sim (R-01, R-05)
   manifest_path: string;
   cache_json: string;
+  io_mode?: IoModeOption;
+  io_algo?: string;
+  enable_cosim?: boolean;
+  fabric_topology?: boolean;
+  l2_warm_residency?: boolean;
+  multi_stream_overlap?: boolean;
+  addrstream_path?: string;
 
   // L1 Microarch
   backend: MicroarchBackend;
@@ -619,8 +684,14 @@ export interface SimulationRequest {
   threads: number;
   workers: number;
 
-  // L4 Serving Workload
+  // L4 Serving Workload & PD Disaggregation (R-07)
   workload_mode: WorkloadMode;
+  deployment_mode?: DeploymentModeOption;
+  prefill_instances?: number;
+  decode_instances?: number;
+  prefill_parallel?: string;
+  decode_parallel?: string;
+  kv_transfer_mode?: 'layer_pipelined' | 'blocking';
   concurrencies: number[];
   qps: number;
   qps_points?: number[];

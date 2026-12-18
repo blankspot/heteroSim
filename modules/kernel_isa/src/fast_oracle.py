@@ -19,6 +19,7 @@ import math
 import os
 from typing import Any, Dict, Optional, Tuple
 
+from .io_oracle_mixin import L2IoCoSimMixin
 from .op_catalog import estimate_operator_work, get_backend_traits, normalize_backend
 
 
@@ -308,7 +309,7 @@ def _co_mainloop_mfma_duty_cycle(co_name: str, cdna_gen: int) -> float:
     return eta
 
 
-class CalibratedAnalyticCache:
+class CalibratedAnalyticCache(L2IoCoSimMixin):
     """
     Layer 2 fast-mode OperatorOracle grounded in CDNA3/CDNA4 hardware architecture physics.
     Computes exact wave-quantized Roofline latency (MFMA + real .co ISA mainloop duty cycle
@@ -318,7 +319,27 @@ class CalibratedAnalyticCache:
 
     oracle_mode = "fast"
 
-    def __init__(self, cal_params: Optional[Dict[str, Any]] = None, cal_file: str = ""):
+    def __init__(
+        self,
+        cal_params: Optional[Dict[str, Any]] = None,
+        cal_file: str = "",
+        io_mode: str = "scalar",
+        io_algo: str = "auto",
+        enable_cosim: bool = False,
+        fabric_topology: bool = False,
+        system_topology: Any = None,
+        arch_override_json: str = "",
+        addrstream_path: str = "",
+    ):
+        self._init_io_cosim(
+            io_mode=io_mode,
+            io_algo=io_algo,
+            enable_cosim=enable_cosim,
+            fabric_topology=fabric_topology,
+            system_topology=system_topology,
+            arch_override_json=arch_override_json,
+            addrstream_path=addrstream_path,
+        )
         self.sim_calls = 0
         self.cache_hits = 0
         self.params = copy.deepcopy(GPU_HW_SPECS)
@@ -354,7 +375,7 @@ class CalibratedAnalyticCache:
             for arch_k, arch_v in cal_params.items():
                 if arch_k in self.params and isinstance(arch_v, dict):
                     self.params[arch_k].update({k: float(v) for k, v in arch_v.items() if k in self.params[arch_k]})
-        custom_hw_path = os.environ.get("HSIM_CUSTOM_HW_JSON", "").strip()
+        custom_hw_path = (self.arch_override_json or os.environ.get("HSIM_CUSTOM_HW_JSON", "")).strip()
         if custom_hw_path and os.path.exists(custom_hw_path):
             try:
                 with open(custom_hw_path, "r", encoding="utf-8") as _f:

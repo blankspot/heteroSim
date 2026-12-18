@@ -138,13 +138,60 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
   if (cfg.rocprofv3_csv.trim()) {
     parts.push(`--rocprofv3-csv ${shellQuote(cfg.rocprofv3_csv.trim())}`);
   }
+  if (cfg.dryrun_pack_dir?.trim()) {
+    parts.push(`--dryrun-pack-dir ${shellQuote(cfg.dryrun_pack_dir.trim())}`);
+  }
+  if (cfg.enable_pytorch_dryrun) {
+    parts.push('--enable-pytorch-dryrun');
+  }
 
-  // L2 advanced
+  // L2 advanced & closed-loop IO / Co-Sim (R-01, R-05)
   if (cfg.manifest_path.trim()) {
     parts.push(`--manifest ${shellQuote(cfg.manifest_path.trim())}`);
   }
   if (cfg.cache_json.trim()) {
     parts.push(`--cache-json ${shellQuote(cfg.cache_json.trim())}`);
+  }
+  if (cfg.io_mode && cfg.io_mode !== 'scalar') {
+    parts.push(`--io-mode ${cfg.io_mode}`);
+  }
+  if (cfg.io_algo && cfg.io_algo !== 'auto') {
+    parts.push(`--io-algo ${shellQuote(cfg.io_algo)}`);
+  }
+  if (cfg.enable_cosim) {
+    parts.push('--enable-cosim');
+  }
+  if (cfg.fabric_topology) {
+    parts.push('--fabric-topology');
+  }
+  if (cfg.l2_warm_residency === false) {
+    parts.push('--no-l2-warm-residency');
+  }
+  if (cfg.multi_stream_overlap === false) {
+    parts.push('--no-multi-stream-overlap');
+  }
+  if (cfg.addrstream_path?.trim()) {
+    parts.push(`--addrstream-path ${shellQuote(cfg.addrstream_path.trim())}`);
+  }
+
+  // L4 PD Disaggregation (R-07)
+  if (cfg.deployment_mode === 'pd_disaggregated') {
+    parts.push('--deployment-mode pd_disaggregated');
+    if (cfg.prefill_instances && cfg.prefill_instances !== 1) {
+      parts.push(`--prefill-instances ${cfg.prefill_instances}`);
+    }
+    if (cfg.decode_instances && cfg.decode_instances !== 2) {
+      parts.push(`--decode-instances ${cfg.decode_instances}`);
+    }
+    if (cfg.prefill_parallel?.trim()) {
+      parts.push(`--prefill-parallel ${shellQuote(cfg.prefill_parallel.trim())}`);
+    }
+    if (cfg.decode_parallel?.trim()) {
+      parts.push(`--decode-parallel ${shellQuote(cfg.decode_parallel.trim())}`);
+    }
+    if (cfg.kv_transfer_mode && cfg.kv_transfer_mode !== 'layer_pipelined') {
+      parts.push(`--kv-transfer-mode ${cfg.kv_transfer_mode}`);
+    }
   }
 
   // L1 advanced
@@ -245,6 +292,42 @@ export function parseOrchestratorCli(
     if (flag === '--with-cal') {
       next.no_cal = false;
       appliedFlags.push('--with-cal');
+      i += 1;
+      continue;
+    }
+    if (flag === '--enable-pytorch-dryrun') {
+      next.enable_pytorch_dryrun = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--no-pytorch-dryrun') {
+      next.enable_pytorch_dryrun = false;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--enable-cosim') {
+      next.enable_cosim = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--fabric-topology') {
+      next.fabric_topology = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--no-l2-warm-residency') {
+      next.l2_warm_residency = false;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--no-multi-stream-overlap') {
+      next.multi_stream_overlap = false;
+      appliedFlags.push(flag);
       i += 1;
       continue;
     }
@@ -527,6 +610,60 @@ export function parseOrchestratorCli(
       case '--rocprofv3-csv':
         next.rocprofv3_csv = val;
         appliedFlags.push(flag);
+        break;
+      case '--dryrun-pack-dir':
+        next.dryrun_pack_dir = val;
+        appliedFlags.push(flag);
+        break;
+      case '--io-mode':
+        if (val === 'scalar' || val === 'flow' || val === 'packet') {
+          next.io_mode = val;
+          appliedFlags.push(flag);
+        }
+        break;
+      case '--io-algo':
+        next.io_algo = val.toLowerCase();
+        appliedFlags.push(flag);
+        break;
+      case '--addrstream-path':
+        next.addrstream_path = val;
+        appliedFlags.push(flag);
+        break;
+      case '--deployment-mode':
+        if (val === 'colocated' || val === 'pd_disaggregated') {
+          next.deployment_mode = val;
+          appliedFlags.push(flag);
+        }
+        break;
+      case '--prefill-instances': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 1) {
+          next.prefill_instances = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--decode-instances': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 1) {
+          next.decode_instances = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--prefill-parallel':
+        next.prefill_parallel = val.toLowerCase();
+        appliedFlags.push(flag);
+        break;
+      case '--decode-parallel':
+        next.decode_parallel = val.toLowerCase();
+        appliedFlags.push(flag);
+        break;
+      case '--kv-transfer-mode':
+        if (val === 'layer_pipelined' || val === 'blocking') {
+          next.kv_transfer_mode = val;
+          appliedFlags.push(flag);
+        }
         break;
       case '--out-dir':
         next.out_dir_label = val;

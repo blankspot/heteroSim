@@ -43,7 +43,8 @@ def main(argv=None) -> int:
     ap.add_argument("--from-docker", default="")
     ap.add_argument("--from-rootfs", default="")
     ap.add_argument("--rocprofv3-csv", default="")
-    ap.add_argument("--enable-pytorch-dryrun", action="store_true", help="Enable PyTorch meta-tensor dry-run in cycle mode")
+    ap.add_argument("--enable-pytorch-dryrun", action="store_true", help="Enable PyTorch meta-tensor dry-run")
+    ap.add_argument("--dryrun-pack-dir", default="", help="Ingest offline dryrun_pack directory (framework_profile, exec_probe, isa_path)")
     ap.add_argument("--manifest", default="")
     ap.add_argument("--out", default="", help="Write FrameworkBundle JSON")
     ap.add_argument("--analyze", action="store_true")
@@ -71,6 +72,7 @@ def main(argv=None) -> int:
         rocprofv3_csv=args.rocprofv3_csv,
         manifest_path=args.manifest,
         enable_pytorch_dryrun=args.enable_pytorch_dryrun,
+        dryrun_pack_dir=args.dryrun_pack_dir,
     )
     if args.out:
         bundle.to_json(args.out)
@@ -92,6 +94,7 @@ def main(argv=None) -> int:
             rocprofv3_csv=args.rocprofv3_csv,
             manifest_path=args.manifest,
             enable_pytorch_dryrun=args.enable_pytorch_dryrun,
+            dryrun_pack_dir=args.dryrun_pack_dir,
         )
         cycle_b = bundle if args.mode == "cycle" else other_b
         fast_b = other_b if args.mode == "cycle" else bundle

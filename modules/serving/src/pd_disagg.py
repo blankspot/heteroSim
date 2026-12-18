@@ -28,18 +28,14 @@ import copy
 import math
 from typing import Any, Dict, List, Optional
 
-from modules.framework_graph.src.adapter import (
+from contracts import (
     compute_model_hbm_budget,
     estimate_hip_graph_workspace_gb,
     estimate_spec_draft_weight_gb,
     resolve_parallel_topology,
 )
-from modules.framework_graph.src.dryrun_tracer import build_graph_from_model_spec
-from modules.kernel_isa.src.gpu_registry import default_manifest_path
 from modules.serving.src.moe_routing import expected_normal_max
 from modules.serving.src.step_oracle import HeteroSimStepOracle
-
-_KV_IO_ENGINE_CACHE: Dict[tuple, Any] = {}
 
 
 def compute_kv_transfer_bytes(model: Dict[str, Any], seq_len: int) -> int:
@@ -117,41 +113,16 @@ class DisaggregatedPDServingModel:
         d_gpu = copy.deepcopy(self.base_gpu)
         d_gpu["num_gpus"] = self.d_gpus_per_inst
 
-        p_graph = build_graph_from_model_spec(
-            self.model,
-            framework=self.profile.get("framework", "sglang"),
-            parallel=self.prefill_parallel,
-            tp_size=self.p_topo["attn_tp_size"],
-            dp_size=self.p_topo["dp_size"],
-            ep_size=self.p_topo["ep_size"],
-            gfx_arch=p_gpu["gfx_arch"],
-            manifest_path=default_manifest_path(),
-            profile=self.profile,
-            topology=self.p_topo,
-        )
-        d_graph = build_graph_from_model_spec(
-            self.model,
-            framework=self.profile.get("framework", "sglang"),
-            parallel=self.decode_parallel,
-            tp_size=self.d_topo["attn_tp_size"],
-            dp_size=self.d_topo["dp_size"],
-            ep_size=self.d_topo["ep_size"],
-            gfx_arch=d_gpu["gfx_arch"],
-            manifest_path=default_manifest_path(),
-            profile=self.profile,
-            topology=self.d_topo,
-        )
-
         # Prefill instances do not run speculative draft steps; Decode instances run full MTP
         self.p_oracle = HeteroSimStepOracle(
             self.cache, self.model, p_gpu, self.profile,
             parallel=self.prefill_parallel, mtp_k=0, mtp_alpha=self.mtp_alpha,
-            exec_graph=p_graph, topology=self.p_topo,
+            exec_graph=None, topology=self.p_topo,
         )
         self.d_oracle = HeteroSimStepOracle(
             self.cache, self.model, d_gpu, self.profile,
             parallel=self.decode_parallel, mtp_k=self.mtp_k, mtp_alpha=self.mtp_alpha,
-            exec_graph=d_graph, topology=self.d_topo,
+            exec_graph=None, topology=self.d_topo,
         )
         d_kv_scale_ov = float(self.profile.get("kv_scale_overhead_ratio", 0.0) or 0.0)
         if d_kv_scale_ov == 0.0 and float(self.model.get("kv_dtype_bytes", 2.0)) <= 1.0:
@@ -207,28 +178,34 @@ class DisaggregatedPDServingModel:
         rdma_gbps = self.profile.get("inter_node_nic_gbps", None)
         rdma_lat = self.profile.get("inter_node_rdma_lat_us", None)
 
+        def _p2p_comm(nbytes: int) -> float:
+            n_tot = max(self.total_gpus, gpn * 2)
+            if getattr(self.cache, "io_mode", "scalar") in ("flow", "packet") and hasattr(self.cache, "run_collective_io"):
+                return float(
+                    self.cache.run_collective_io(
+                        multi_arch, int(nbytes), mode="p2p",
+                        num_gpus=n_tot, gpus_per_node=gpn,
+                        rdma_bw_gbps=rdma_gbps, rdma_lat_us=rdma_lat,
+                    )["us"]
+                )
+            return float(
+                self.cache.run_xgmi_comm(
+                    multi_arch, int(nbytes), mode="p2p",
+                    num_gpus=n_tot, gpus_per_node=gpn,
+                    rdma_bw_gbps=rdma_gbps, rdma_lat_us=rdma_lat,
+                )
+            )
+
         # Single-request bulk RDMA P2P time via per-GPU NIC rail
         n_layers = max(1, int(self.model.get("num_layers", 61)))
         if self.kv_transfer_mode == "layer_pipelined":
             # Each layer's KV shard is pushed asynchronously as soon as that layer completes:
             # exposed tail latency after final layer = 1 layer's RDMA P2P transfer + handshake RTT
             one_layer_bytes = bytes_per_nic / float(n_layers)
-            exposed_us = self.cache.run_xgmi_comm(
-                multi_arch, int(round(one_layer_bytes)), mode="p2p",
-                num_gpus=max(self.total_gpus, gpn * 2), gpus_per_node=gpn,
-                rdma_bw_gbps=rdma_gbps, rdma_lat_us=rdma_lat,
-            )
-            full_us = self.cache.run_xgmi_comm(
-                multi_arch, int(round(bytes_per_nic)), mode="p2p",
-                num_gpus=max(self.total_gpus, gpn * 2), gpus_per_node=gpn,
-                rdma_bw_gbps=rdma_gbps, rdma_lat_us=rdma_lat,
-            )
+            exposed_us = _p2p_comm(int(round(one_layer_bytes)))
+            full_us = _p2p_comm(int(round(bytes_per_nic)))
         else:
-            full_us = self.cache.run_xgmi_comm(
-                multi_arch, int(round(bytes_per_nic)), mode="p2p",
-                num_gpus=max(self.total_gpus, gpn * 2), gpus_per_node=gpn,
-                rdma_bw_gbps=rdma_gbps, rdma_lat_us=rdma_lat,
-            )
+            full_us = _p2p_comm(int(round(bytes_per_nic)))
             exposed_us = full_us
 
         # Aggregate sustainable RDMA KV bandwidth across ALL Prefill-side NICs (bounded by Decode-side NICs too)
@@ -248,56 +225,57 @@ class DisaggregatedPDServingModel:
     def evaluate_kv_transfer_network(self, isl: int, num_reqs: int = 1, fidelity: str = "flow") -> Dict[str, Any]:
         """Detailed die-aware network simulation for the PD KV-cache RDMA transfer path.
 
-        Uses the shared L2-io / L1-memio engine (leaf/spine RDMA topology, PCIe/NIC links,
-        link utilization, queueing, credit/ECN metrics).  Returns a compact summary suitable
-        for serving reports; the authoritative legacy scalar model above is unchanged.
+        Delegates to the injected Layer 2 OperatorOracle (`run_collective_io`) so Layer 4
+        keeps strict boundary isolation with zero direct imports from `modules.kernel_isa` (R-09).
         """
-        try:
-            from contracts import build_system_topology
-            from modules.kernel_isa.src.l2_io.engine import L2IoEngine
-        except Exception as exc:  # pragma: no cover - defensive for standalone use
-            return {"error": f"{type(exc).__name__}: {exc}"}
         arch = str(self.base_gpu.get("name_key") or "").lower()
         if arch not in ("mi300x", "mi325x", "mi350x", "mi355x"):
             arch = "mi355x" if str(self.base_gpu.get("gfx_arch", "")) == "gfx950" else "mi300x"
         gpn = max(1, min(8, int(self.profile.get("gpus_per_node", 8) or 8)))
         total_gpus = max(2, int(self.total_gpus))
-        nodes = int(math.ceil(total_gpus / float(gpn)))
         src_gpu = 0
         dst_gpu = min(total_gpus - 1, int(self.total_p_gpus))
         kv_bytes = compute_kv_transfer_bytes(self.model, isl) * max(1, int(num_reqs))
-        cache_key = (arch, total_gpus, gpn, nodes, fidelity)
-        eng = _KV_IO_ENGINE_CACHE.get(cache_key)
-        if eng is None:
-            topo = build_system_topology(arch=arch, gpus=total_gpus, nodes=nodes, gpus_per_node=gpn)
-            eng = L2IoEngine(topology=topo, fidelity=fidelity)
-            _KV_IO_ENGINE_CACHE[cache_key] = eng
-        res = eng.evaluate(
-            "pd_kv_transfer", int(kv_bytes), participants=[src_gpu, dst_gpu],
-            protocol="rdma", metadata={"pairs": [[src_gpu, dst_gpu]]},
+
+        if not hasattr(self.cache, "run_collective_io"):
+            return {"error": "OperatorOracle does not implement run_collective_io"}
+
+        res = self.cache.run_collective_io(
+            arch,
+            int(kv_bytes),
+            mode="pd_kv_transfer",
+            num_gpus=total_gpus,
+            gpus_per_node=gpn,
+            participants=[src_gpu, dst_gpu],
+            protocol="rdma",
+            fidelity_override=fidelity,
+            metadata={"pairs": [[src_gpu, dst_gpu]]},
         )
         top_links = [
             {
-                "link_id": lm["link_id"], "kind": lm["kind"],
+                "link_id": lm["link_id"],
+                "kind": lm["kind"],
                 "utilization_pct": lm["utilization_pct"],
                 "avg_queue_delay_us": lm["avg_queue_delay_us"],
-                "credit_stalls": lm["credit_stalls"], "ecn_marks": lm["ecn_marks"],
+                "credit_stalls": lm["credit_stalls"],
+                "ecn_marks": lm["ecn_marks"],
             }
-            for lm in res.get("link_metrics", [])[:5]
+            for lm in (res.get("link_metrics") or res.get("top_links") or [])[:5]
         ]
         return {
             "source": "l2_io/l1_memio",
-            "fidelity": fidelity,
-            "topology": eng.topology.name,
-            "topology_summary": eng.topology.summary(),
-            "src_gpu": src_gpu, "dst_gpu": dst_gpu,
+            "fidelity": res.get("fidelity", fidelity),
+            "topology": res.get("topology", f"{arch}-{total_gpus}g"),
+            "topology_summary": res.get("topology_summary", {}),
+            "src_gpu": src_gpu,
+            "dst_gpu": dst_gpu,
             "kv_bytes": int(kv_bytes),
-            "total_us": res["total_us"],
-            "exposed_io_us": res["exposed_io_us"],
-            "latency_p99_us": res["latency_p99_us"],
-            "bottlenecks": res.get("bottlenecks", [])[:3],
+            "total_us": res.get("total_us", res.get("us", 0.0)),
+            "exposed_io_us": res.get("exposed_io_us", res.get("us", 0.0)),
+            "latency_p99_us": res.get("latency_p99_us", res.get("us", 0.0)),
+            "bottlenecks": list(res.get("bottlenecks", []))[:3],
             "top_links": top_links,
-            "num_messages": res.get("metadata", {}).get("num_flows", 0),
+            "num_messages": (res.get("metadata") or {}).get("num_flows", 0),
         }
 
     def run(

@@ -135,6 +135,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
     !isCustomResult &&
       uniqueBuckets.length <= 1 &&
       refComp &&
+      refComp.matched !== false &&
       Array.isArray(refComp.points) &&
       refComp.points.length > 0
   );
@@ -498,9 +499,11 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                         <div className="text-xs text-slate-500 mt-0.5 font-mono">
                           {hasRefPoints && refComp
                             ? `Ref ${refComp.reference} (Inter MAPE ${refComp.inter_mape_pct}% · Tot MAPE ${refComp.tot_mape_pct}%)`
-                            : uniqueBuckets.length > 1
-                              ? `${uniqueBuckets.length} (ISL/OSL) buckets × ${filteredResults.length} displayed points`
-                              : 'Custom / trend-only sweep (no public reference baseline)'}
+                            : refComp && refComp.matched === false && refComp.ref_mismatch_reason
+                              ? `No reference overlay · ${refComp.ref_mismatch_reason}`
+                              : uniqueBuckets.length > 1
+                                ? `${uniqueBuckets.length} (ISL/OSL) buckets × ${filteredResults.length} displayed points`
+                                : 'Custom / trend-only sweep (no public reference baseline)'}
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -867,6 +870,61 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                       </div>
                     </div>
                   </section>
+
+                  {/* PD Disaggregation Pipeline Utilization (shown when deployment_mode === 'pd_disaggregated') */}
+                  {allResults.some(
+                    (r) => r.deployment_mode === 'pd_disaggregated' || r.prefill_util != null
+                  ) && (
+                    <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                      <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-semibold text-slate-900">
+                            Multi-Node PD Disaggregation Pipeline Utilization
+                          </h3>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            Prefill pool, RDMA KV transfer, and Decode pool balance across sweep points
+                          </p>
+                        </div>
+                        <span className="text-xs font-mono text-slate-600 tabular-nums">
+                          {allResults[0]?.prefill_instances ?? 1}P × {allResults[0]?.decode_instances ?? 1}D ·{' '}
+                          {allResults[0]?.kv_transfer_mode ?? 'layer_pipelined'}
+                        </span>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                            <tr>
+                              <th className="py-2 px-3 font-medium">Point</th>
+                              <th className="py-2 px-2 font-medium text-right">Prefill Util</th>
+                              <th className="py-2 px-2 font-medium text-right">KV RDMA Util</th>
+                              <th className="py-2 px-2 font-medium text-right">Decode Util</th>
+                              <th className="py-2 px-2 font-medium text-right">KV Exposed</th>
+                              <th className="py-2 px-2 font-medium text-right">Cluster KV BW</th>
+                              <th className="py-2 px-3 font-medium text-right">Bottleneck</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
+                            {allResults.map((r, i) => (
+                              <tr key={i} className="hover:bg-slate-50/70">
+                                <td className="py-2 px-3 font-semibold text-slate-900 whitespace-nowrap">
+                                  {r.point_label ??
+                                    (r.concurrency != null ? `C=${r.concurrency}` : `QPS=${formatFixed(r.qps, 1)}`)}
+                                </td>
+                                <td className="py-2 px-2 text-right">{formatFixed((r.prefill_util ?? 0) * 100, 1)}%</td>
+                                <td className="py-2 px-2 text-right">{formatFixed((r.kv_rdma_util ?? 0) * 100, 1)}%</td>
+                                <td className="py-2 px-2 text-right">{formatFixed((r.decode_util ?? 0) * 100, 1)}%</td>
+                                <td className="py-2 px-2 text-right">{formatFixed(r.kv_exposed_ms ?? r.kv_transfer_exposed_ms ?? 0, 2)} ms</td>
+                                <td className="py-2 px-2 text-right">{formatFixed(r.cluster_kv_bw_gbs ?? 0, 1)} GB/s</td>
+                                <td className="py-2 px-3 text-right uppercase font-semibold text-rose-700">
+                                  {r.bottleneck_stage ?? '—'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </section>
+                  )}
 
                   {/* HBM & KV Cache Budget Strip */}
                   {hbmSegments.length > 0 && report.serving_report.hbm_budget && (

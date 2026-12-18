@@ -51,6 +51,10 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--from-docker", default=None)
     p.add_argument("--from-rootfs", default=None)
     p.add_argument("--rocprofv3-csv", default=None)
+    p.add_argument("--dryrun-pack-dir", default=None, help="Directory of offline dry-run probe bundle (R-02)")
+    dryrun_grp = p.add_mutually_exclusive_group()
+    dryrun_grp.add_argument("--enable-pytorch-dryrun", dest="enable_pytorch_dryrun", action="store_true", default=None, help="Enable PyTorch meta-tensor dry-run tracer in L3 (R-02)")
+    dryrun_grp.add_argument("--no-pytorch-dryrun", dest="enable_pytorch_dryrun", action="store_false", help="Disable PyTorch meta-tensor dry-run tracer in L3")
     p.add_argument("--manifest", default=None)
     p.add_argument("--cal-file", default=None)
     cal_grp = p.add_mutually_exclusive_group()
@@ -60,6 +64,21 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--threads", type=int, default=None, help="OpenMP threads per microarch worker (0=auto)")
     p.add_argument("--workers", type=int, default=None, help="Concurrent microarch workers (0=auto)")
     p.add_argument("--cache-json", default=None)
+    p.add_argument("--io-mode", default=None, choices=["scalar", "flow", "packet"], help="L2-IO / L1-memio collective simulation fidelity (R-01)")
+    p.add_argument("--io-algo", default=None, help="Collective algorithm (auto, ring, tree, rhd, oneshot, twoshot, hierarchical, sharp, autotune)")
+    p.add_argument("--enable-cosim", action="store_true", default=None, help="Enable L1 compute+IO co-simulation overlap (R-01)")
+    p.add_argument("--fabric-topology", action="store_true", default=None, help="Enable multi-hop fabric topology routing in L1-memio (R-01)")
+    p.add_argument("--no-l2-warm-residency", dest="l2_warm_residency", action="store_false", default=None, help="Disable cross-operator L2/MALL warm activation residency (R-05)")
+    p.add_argument("--no-multi-stream-overlap", dest="multi_stream_overlap", action="store_false", default=None, help="Disable multi-stream compute+comm overlap in step oracle (R-05)")
+    p.add_argument("--deployment-mode", default=None, choices=["colocated", "pd_disaggregated"], help="Serving deployment mode (R-07)")
+    p.add_argument("--prefill-instances", type=int, default=None, help="Prefill instance count in PD disaggregated mode (R-07)")
+    p.add_argument("--decode-instances", type=int, default=None, help="Decode instance count in PD disaggregated mode (R-07)")
+    p.add_argument("--prefill-parallel", default=None, help="Parallelism for prefill pool in PD mode")
+    p.add_argument("--decode-parallel", default=None, help="Parallelism for decode pool in PD mode")
+    p.add_argument("--kv-transfer-mode", default=None, choices=["layer_pipelined", "blocking"], help="KV cache transfer mode in PD disaggregated serving")
+    p.add_argument("--arch-override-json", default=None, help="Custom GPU architecture override JSON forwarded to C++ heterosim_cpu (R-03)")
+    p.add_argument("--addrstream-path", default=None, help="Address-stream JSON trace path for L1-cache/MALL replay (R-05)")
+    p.add_argument("--workload-matrix-json", default="", help="JSON file with list of (isl, osl[, qps]) buckets for single-process matrix run (R-10)")
     p.add_argument("--concurrencies", type=int, nargs="+", default=None)
     p.add_argument("--isl", type=int, default=None)
     p.add_argument("--osl", type=int, default=None)
@@ -87,6 +106,8 @@ def _build_cfg_from_args(args):
         "from_docker": args.from_docker,
         "from_rootfs": args.from_rootfs,
         "rocprofv3_csv": args.rocprofv3_csv,
+        "dryrun_pack_dir": args.dryrun_pack_dir,
+        "enable_pytorch_dryrun": args.enable_pytorch_dryrun,
         "manifest_path": args.manifest,
         "cal_file": args.cal_file,
         "no_cal": args.no_cal,
@@ -94,6 +115,20 @@ def _build_cfg_from_args(args):
         "threads": args.threads,
         "workers": args.workers,
         "cache_json": args.cache_json,
+        "io_mode": args.io_mode,
+        "io_algo": args.io_algo,
+        "enable_cosim": args.enable_cosim,
+        "fabric_topology": args.fabric_topology,
+        "l2_warm_residency": args.l2_warm_residency,
+        "multi_stream_overlap": args.multi_stream_overlap,
+        "deployment_mode": args.deployment_mode,
+        "prefill_instances": args.prefill_instances,
+        "decode_instances": args.decode_instances,
+        "prefill_parallel": args.prefill_parallel,
+        "decode_parallel": args.decode_parallel,
+        "kv_transfer_mode": args.kv_transfer_mode,
+        "arch_override_json": args.arch_override_json,
+        "addrstream_path": args.addrstream_path,
         "out_dir": args.out_dir or None,
     }
     cfg = resolve_pipeline_config(
@@ -137,7 +172,15 @@ def _build_cfg_from_args(args):
 
 def cmd_run(args) -> int:
     cfg = _build_cfg_from_args(args)
-    e2e = HeteroSimOrchestrator(cfg).run()
+    orch = HeteroSimOrchestrator(cfg)
+    matrix_path = getattr(args, "workload_matrix_json", "") or ""
+    if matrix_path:
+        with open(matrix_path, "r", encoding="utf-8") as f:
+            raw_matrix = json.load(f)
+        buckets = raw_matrix.get("buckets", raw_matrix) if isinstance(raw_matrix, dict) else raw_matrix
+        e2e = orch.run_matrix(buckets if isinstance(buckets, list) else [], out_dir=cfg.out_dir)
+    else:
+        e2e = orch.run()
     sv_rep = ServingMetricsReport.from_dict(e2e.serving_report)
     sv_analysis = analyze_serving_report(sv_rep)
     print(HeteroSimOrchestrator.format_e2e_markdown(e2e, sv_analysis))

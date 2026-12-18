@@ -31,12 +31,29 @@ def create_operator_oracle(
     cal_file: str = "",
     no_cal: bool = False,
     fast_cal_params: Optional[Dict[str, Any]] = None,
+    io_mode: str = "scalar",
+    io_algo: str = "auto",
+    enable_cosim: bool = False,
+    fabric_topology: bool = False,
+    system_topology: Any = None,
+    arch_override_json: str = "",
+    addrstream_path: str = "",
 ):
     """Instantiate Layer 2 OperatorOracle in either `cycle` or `fast` mode."""
     m = validate_mode(mode, "kernel_isa")
     ma_mode = validate_mode(microarch_mode, "microarch")
     if m == "fast":
-        return CalibratedAnalyticCache(cal_params=fast_cal_params, cal_file=cal_file)
+        return CalibratedAnalyticCache(
+            cal_params=fast_cal_params,
+            cal_file=cal_file,
+            io_mode=io_mode,
+            io_algo=io_algo,
+            enable_cosim=enable_cosim,
+            fabric_topology=fabric_topology,
+            system_topology=system_topology,
+            arch_override_json=arch_override_json,
+            addrstream_path=addrstream_path,
+        )
     return KernelSimCache(
         bin_path=bin_path,
         backend=backend,
@@ -46,6 +63,13 @@ def create_operator_oracle(
         cache_json=cache_json,
         cal_file=cal_file,
         no_cal=no_cal,
+        fabric_topology=fabric_topology,
+        io_mode=io_mode,
+        io_algo=io_algo,
+        enable_cosim=enable_cosim,
+        system_topology=system_topology,
+        arch_override_json=arch_override_json,
+        addrstream_path=addrstream_path,
     )
 
 
