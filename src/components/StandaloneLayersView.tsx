@@ -3,6 +3,8 @@ import {
   AlertCircle,
   ArrowRight,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Eye,
   FolderOpen,
@@ -86,10 +88,10 @@ const LAYER_TABS: Array<{
   label: string;
   desc: string;
 }> = [
-  { id: 'l1', short: 'L1', label: 'Microarch', desc: 'Cycle/Fast GPU core, cache, VGPR & roofline' },
-  { id: 'l2', short: 'L2', label: 'Kernel ISA & I/O', desc: 'Operator .co oracle, L2-IO & L2/L1 CFG' },
-  { id: 'l3', short: 'L3', label: 'Framework Graph', desc: 'Profile/launch parser, HBM & execution DAG' },
-  { id: 'l4', short: 'L4', label: 'Serving Engine', desc: 'DES/Analytical batching, KV & tail latency' },
+  { id: 'l4', short: 'L4', label: 'Serving Engine', desc: 'Business traffic, DES/Steady-State batching & KV SLOs' },
+  { id: 'l3', short: 'L3', label: 'Framework Graph', desc: 'SGLang/vLLM AST, HBM budget & execution DAG' },
+  { id: 'l2', short: 'L2', label: 'Kernel ISA & I/O', desc: 'Operator .co oracle, S3 Comm IR, L2-IO & CFG' },
+  { id: 'l1', short: 'L1', label: 'Microarch', desc: 'C++17 GPU CU pipeline, cache/HBM, SDMA & Fabric' },
 ];
 
 const L1_ARCHS = [
@@ -220,6 +222,7 @@ function ArtifactsStrip({
   onInspect: (art: ArtifactEntry) => void;
 }) {
   const [copiedDir, setCopiedDir] = useState(false);
+  const [expanded, setExpanded] = useState(false);
 
   const handleCopyDir = () => {
     void navigator.clipboard?.writeText(artifactDir).then(() => {
@@ -229,56 +232,78 @@ function ArtifactsStrip({
   };
 
   return (
-    <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <FolderOpen className="w-4 h-4 text-slate-500 shrink-0" />
-          <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-            Saved Artifacts
-          </span>
-          <code className="text-xs font-mono text-slate-800 truncate">{artifactDir}</code>
-        </div>
+    <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+      <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"
-          onClick={handleCopyDir}
-          className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors shrink-0"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          className="flex items-center gap-2 min-w-0 text-left hover:text-slate-900"
         >
-          {copiedDir ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-          {copiedDir ? 'Copied' : 'Copy Dir'}
+          {expanded ? (
+            <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+          ) : (
+            <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+          )}
+          <FolderOpen className="w-4 h-4 text-slate-500 shrink-0" />
+          <span className="text-xs font-semibold text-slate-800 whitespace-nowrap">
+            Saved Artifacts ({artifacts.length})
+          </span>
+          <code className="text-xs font-mono text-slate-500 truncate">{artifactDir}</code>
         </button>
-      </div>
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
-        {artifacts.map((art) => (
-          <div
-            key={art.rel_path}
-            className="border border-slate-200 rounded-md p-2.5 flex items-center justify-between gap-2 hover:border-slate-300 transition-colors"
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleCopyDir}
+            className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors"
           >
-            <div className="min-w-0">
-              <div className="text-xs font-mono font-medium text-slate-900 truncate">
-                {art.name}
-              </div>
-              <div className="text-[11px] text-slate-500 truncate">{art.description}</div>
-              <div className="text-[11px] font-mono text-slate-400 mt-0.5 tabular-nums">
-                {formatBytes(art.size_bytes)}
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => onInspect(art)}
-              className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded shrink-0"
-            >
-              <Eye className="w-3.5 h-3.5" />
-              Inspect
-            </button>
-          </div>
-        ))}
+            {copiedDir ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+            {copiedDir ? 'Copied' : 'Copy Dir'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="h-7 px-2.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition-colors"
+          >
+            {expanded ? 'Hide Files' : 'Show Files'}
+          </button>
+        </div>
       </div>
+      {expanded && (
+        <div className="p-4 pt-3 border-t border-slate-100 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+          {artifacts.map((art) => (
+            <div
+              key={art.rel_path}
+              className="border border-slate-200 rounded-md p-2.5 flex items-center justify-between gap-2 hover:border-slate-300 transition-colors"
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-mono font-medium text-slate-900 truncate">
+                  {art.name}
+                </div>
+                <div className="text-[11px] text-slate-500 truncate">{art.description}</div>
+                <div className="text-[11px] font-mono text-slate-400 mt-0.5 tabular-nums">
+                  {formatBytes(art.size_bytes)}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onInspect(art)}
+                className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded shrink-0"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                Inspect
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
 function CliPreviewBar({ command }: { command: string }) {
   const [copied, setCopied] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const handleCopy = () => {
     void navigator.clipboard?.writeText(command).then(() => {
       setCopied(true);
@@ -286,19 +311,44 @@ function CliPreviewBar({ command }: { command: string }) {
     });
   };
   return (
-    <div className="bg-slate-900 text-slate-100 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-3">
-      <div className="flex items-center gap-2 min-w-0">
-        <Terminal className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-        <code className="text-xs font-mono text-slate-100 truncate select-all">{command}</code>
+    <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+      <div className="px-3.5 py-2 flex items-center justify-between gap-3">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          className="flex items-center gap-2 text-xs font-medium text-slate-700 hover:text-slate-900 min-w-0"
+        >
+          <Terminal className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+          <span className="whitespace-nowrap">Power-User CLI</span>
+          <span className="text-slate-400 hidden sm:inline truncate font-mono text-[11px]">
+            {expanded ? 'Hide command' : 'Click to inspect exact module command'}
+          </span>
+        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded transition-colors"
+          >
+            {copied ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+            {copied ? 'Copied' : 'Copy CLI'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="h-7 px-2 inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition-colors"
+          >
+            <span>{expanded ? 'Hide' : 'Show'}</span>
+            {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+          </button>
+        </div>
       </div>
-      <button
-        type="button"
-        onClick={handleCopy}
-        className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 rounded transition-colors shrink-0"
-      >
-        {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-        {copied ? 'Copied' : 'Copy CLI'}
-      </button>
+      {expanded && (
+        <div className="bg-slate-900 text-slate-100 px-3.5 py-2.5 border-t border-slate-800">
+          <code className="text-xs font-mono text-slate-100 break-all select-all">{command}</code>
+        </div>
+      )}
     </div>
   );
 }

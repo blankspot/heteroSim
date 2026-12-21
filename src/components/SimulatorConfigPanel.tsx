@@ -97,10 +97,10 @@ export function profileEntryToCustomOverrides(entry?: ProfileEntry): CustomProfi
 
 const SUBMENU_TABS: Array<{ id: ConfigLayerTab; short: string; label: string }> = [
   { id: 'overall', short: 'Sys', label: 'Overall' },
+  { id: 'l4', short: 'L4', label: 'Serving' },
   { id: 'l3', short: 'L3', label: 'Framework' },
   { id: 'l2', short: 'L2', label: 'Kernel ISA' },
   { id: 'l1', short: 'L1', label: 'Microarch' },
-  { id: 'l4', short: 'L4', label: 'Serving' },
 ];
 
 const LAYER_META: Array<{
@@ -109,10 +109,10 @@ const LAYER_META: Array<{
   name: string;
   cycleHint: string;
 }> = [
+  { key: 'serving', layer: 'L4', name: 'Serving Engine', cycleHint: 'Discrete-event scheduler (DES)' },
   { key: 'framework_graph', layer: 'L3', name: 'Framework Graph', cycleHint: 'Strict launch/AST parse & DAG' },
   { key: 'kernel_isa', layer: 'L2', name: 'Kernel ISA', cycleHint: 'Real .co disassembly oracle' },
   { key: 'microarch', layer: 'L1', name: 'Microarch', cycleHint: 'Cycle VGPR/HBM/SIMT stalls' },
-  { key: 'serving', layer: 'L4', name: 'Serving Engine', cycleHint: 'Discrete-event scheduler (DES)' },
 ];
 
 function safeParseInt(raw: string, fallback: number): number {

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Compass,
   Cpu,
   GitCompare,
   History,
@@ -32,6 +33,7 @@ import { CompareView } from './components/CompareView';
 import { AlignmentView } from './components/AlignmentView';
 import { CatalogView } from './components/CatalogView';
 import { IoModelingView } from './components/IoModelingView';
+import { StackArchitectureView } from './components/StackArchitectureView';
 import { DEFAULT_CUSTOM_PROFILE } from './components/SimulatorConfigPanel';
 import { cancelBackendJob, runAsyncJob, useElapsedSeconds } from './utils/asyncJobs';
 import {
@@ -41,17 +43,50 @@ import {
 } from './utils/hwPresets';
 import { validateSimulationConfig } from './utils/simValidation';
 
-type TabId = 'simulator' | 'results' | 'layers' | 'io_modeling' | 'compare' | 'alignment' | 'catalog';
+type TabId =
+  | 'overview'
+  | 'simulator'
+  | 'io_modeling'
+  | 'layers'
+  | 'results'
+  | 'compare'
+  | 'alignment'
+  | 'catalog';
 
-const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.FC<{ className?: string }> }> = [
-  { id: 'simulator', label: 'Simulator', icon: SlidersHorizontal },
-  { id: 'results', label: 'Simulation Results', icon: History },
-  { id: 'layers', label: 'Layer Runners (L1–L4)', icon: Cpu },
-  { id: 'io_modeling', label: 'IO Co-Sim (S0–S7)', icon: Network },
-  { id: 'compare', label: 'Mode Comparison', icon: GitCompare },
-  { id: 'alignment', label: '8-Axis Alignment', icon: Activity },
-  { id: 'catalog', label: 'Profiles & Kernels', icon: Layers },
+interface NavItemDef {
+  id: TabId;
+  label: string;
+  section: string;
+  icon: React.FC<{ className?: string }>;
+}
+
+const NAV_SECTIONS: Array<{ title: string; items: NavItemDef[] }> = [
+  {
+    title: 'Guide',
+    items: [
+      { id: 'overview', label: 'Architecture & Guide', section: 'Guide', icon: Compass },
+    ],
+  },
+  {
+    title: 'Simulation',
+    items: [
+      { id: 'simulator', label: 'E2E Simulator', section: 'Simulation', icon: SlidersHorizontal },
+      { id: 'io_modeling', label: 'Scale-Up IO Co-Sim', section: 'Simulation', icon: Network },
+      { id: 'layers', label: 'Layer Sandbox (L4–L1)', section: 'Simulation', icon: Cpu },
+    ],
+  },
+  {
+    title: 'Analysis & Assets',
+    items: [
+      { id: 'results', label: 'Results History', section: 'Analysis & Assets', icon: History },
+      { id: 'compare', label: 'Mode Comparison', section: 'Analysis & Assets', icon: GitCompare },
+      { id: 'alignment', label: '8-Axis Alignment', section: 'Analysis & Assets', icon: Activity },
+      { id: 'catalog', label: 'Profiles & Kernels', section: 'Analysis & Assets', icon: Layers },
+    ],
+  },
 ];
+
+const ALL_NAV_ITEMS: NavItemDef[] = NAV_SECTIONS.flatMap((s) => s.items);
 
 export const PROFILE_DEFAULTS: Record<string, Partial<SimulationRequest>> = {
   inferencex_dsr1_mi300x_sglang_v0519: {
@@ -167,10 +202,10 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
 };
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<TabId>('simulator');
+  const [activeTab, setActiveTab] = useState<TabId>('overview');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  const [standaloneLayer, setStandaloneLayer] = useState<StandaloneLayerId>('l1');
+  const [standaloneLayer, setStandaloneLayer] = useState<StandaloneLayerId>('l4');
   const [standaloneBundlePath, setStandaloneBundlePath] = useState<string>('');
 
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
@@ -453,7 +488,8 @@ export function App() {
     };
   }, [runSimulation, loadSavedAlignment]);
 
-  const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? 'Simulator';
+  const activeNavItem = ALL_NAV_ITEMS.find((n) => n.id === activeTab) ?? ALL_NAV_ITEMS[0];
+  const activeNavLabel = activeNavItem.label;
 
   const handleSelectProfileFromCatalog = (profileId: string) => {
     const defaults = PROFILE_DEFAULTS[profileId] ?? {};
@@ -523,10 +559,10 @@ export function App() {
       <aside className="hidden lg:flex lg:flex-col w-64 bg-white border-r border-slate-200 shrink-0">
         <div className="h-14 px-5 border-b border-slate-200 flex items-center">
           <a
-            href="#simulator"
+            href="#overview"
             onClick={(e) => {
               e.preventDefault();
-              setActiveTab('simulator');
+              setActiveTab('overview');
             }}
             className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap"
           >
@@ -534,44 +570,44 @@ export function App() {
           </a>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1" aria-label="Primary navigation">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
-                  active
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
+        <nav className="flex-1 p-3 space-y-5 overflow-y-auto" aria-label="Primary navigation">
+          {NAV_SECTIONS.map((section) => (
+            <div key={section.title} className="space-y-1">
+              <div className="px-3 text-[11px] font-medium text-slate-400">
+                {section.title}
+              </div>
+              {section.items.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
         <div className="p-4 border-t border-slate-200 text-xs text-slate-500 space-y-1">
           <div className="font-mono text-slate-700">
             Version {catalog?.version ?? '—'} · 4-Layer Stack
           </div>
-          <div>
+          <div className="tabular-nums">
             {catalog
               ? `${catalog.profiles.length} profiles · ${catalog.kernels.total_co_files} .co kernels`
               : 'Loading workspace...'}
           </div>
-          {catalog?.host_resources && (
-            <div className="font-mono text-[11px] text-slate-500 pt-0.5 tabular-nums">
-              {catalog.host_resources.effective_cpus} CPUs ·{' '}
-              {catalog.host_resources.available_mem_gb.toFixed(1)} GB free ·{' '}
-              {catalog.host_resources.worker_concurrency}w×{catalog.host_resources.threads_per_sim}t
-            </div>
-          )}
         </div>
       </aside>
 
@@ -594,27 +630,34 @@ export function App() {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <nav className="p-3 space-y-1">
-              {NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                const active = activeTab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveTab(item.id);
-                      setMobileNavOpen(false);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-sm font-medium rounded-md ${
-                      active ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
+            <nav className="p-3 space-y-4 overflow-y-auto">
+              {NAV_SECTIONS.map((section) => (
+                <div key={section.title} className="space-y-1">
+                  <div className="px-3 text-[11px] font-medium text-slate-400">
+                    {section.title}
+                  </div>
+                  {section.items.map((item) => {
+                    const Icon = item.icon;
+                    const active = activeTab === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setActiveTab(item.id);
+                          setMobileNavOpen(false);
+                        }}
+                        className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-sm font-medium rounded-md ${
+                          active ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span>{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
             </nav>
           </aside>
         </div>
@@ -633,7 +676,7 @@ export function App() {
               <Menu className="w-4 h-4" />
             </button>
             <div className="flex items-center gap-2 text-sm truncate">
-              <span className="text-slate-500 hidden sm:inline">Workbench</span>
+              <span className="text-slate-500 hidden sm:inline">{activeNavItem.section}</span>
               <span className="text-slate-300 hidden sm:inline">/</span>
               <h1 className="font-semibold text-slate-900 truncate">{activeNavLabel}</h1>
             </div>
@@ -676,6 +719,25 @@ export function App() {
             </div>
           ) : (
             <>
+              {activeTab === 'overview' && (
+                <StackArchitectureView
+                  catalog={catalog}
+                  simConfig={simConfig}
+                  latestRun={simRunPayload}
+                  simLoading={simLoading}
+                  onRunQuickSim={() => {
+                    setActiveTab('simulator');
+                    runSimulation(simConfig);
+                  }}
+                  onNavigateTab={(tab, opts) => {
+                    if (opts?.standaloneLayer) {
+                      setStandaloneLayer(opts.standaloneLayer);
+                    }
+                    setActiveTab(tab);
+                  }}
+                />
+              )}
+
               {activeTab === 'simulator' && (
                 <SimulatorView
                   catalog={catalog}

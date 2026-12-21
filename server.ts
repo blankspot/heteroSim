@@ -3886,7 +3886,12 @@ print(json.dumps({"entries": entries}))
   app.get('/api/io-modeling/m0-inventory', async (_req, res) => {
     try {
       const gtPath = path.join(REPO_ROOT, 'modules', 'kernel_isa', 'config', 'io_image_ground_truth.json');
-      const gt = fs.existsSync(gtPath) ? JSON.parse(await fs.promises.readFile(gtPath, 'utf-8')) : null;
+      let gt: Record<string, any> | null = null;
+      try {
+        gt = JSON.parse(await fs.readFile(gtPath, 'utf-8'));
+      } catch (readErr: any) {
+        if (readErr?.code !== 'ENOENT') throw readErr;
+      }
       const inv = gt?.m0_inventory ?? null;
       res.json({
         schema: 'hsim.m0_inventory_summary.v1',

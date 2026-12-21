@@ -1,5 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, ArrowUpRight, Check, Copy, History, Terminal } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  History,
+  Play,
+  Terminal,
+} from 'lucide-react';
 import type {
   ApiErrorState,
   CatalogResponse,
@@ -47,6 +57,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
 }) => {
   const [cliText, setCliText] = useState(() => formatOrchestratorCli(config));
   const [cliEditing, setCliEditing] = useState(false);
+  const [cliDrawerOpen, setCliDrawerOpen] = useState(false);
   const [cliFeedback, setCliFeedback] = useState<string | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
@@ -153,12 +164,30 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             })}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <div className="text-xs font-mono text-slate-500">
-              L3={config.modes.framework_graph} · L2={config.modes.kernel_isa} · L1=
-              {config.modes.kernel_isa === 'fast' ? 'analytic' : config.modes.microarch} · L4=
-              {config.modes.serving}
+              L4={config.modes.serving} · L3={config.modes.framework_graph} · L2=
+              {config.modes.kernel_isa} · L1=
+              {config.modes.kernel_isa === 'fast' ? 'analytic' : config.modes.microarch}
             </div>
+            <button
+              type="button"
+              aria-expanded={cliDrawerOpen}
+              onClick={() => setCliDrawerOpen((v) => !v)}
+              className={`px-2.5 py-1.5 text-xs font-medium rounded-md inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                cliDrawerOpen
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-700 bg-slate-100 hover:bg-slate-200'
+              }`}
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              <span>CLI</span>
+              {cliDrawerOpen ? (
+                <ChevronDown className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" />
+              )}
+            </button>
             <button
               type="button"
               onClick={() => onOpenResultsHistory(runPayload?.run_id)}
@@ -170,48 +199,57 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           </div>
         </div>
 
-        {/* Bidirectional CLI Command Bar */}
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-          <div className="flex-1 flex items-center gap-2 bg-slate-50 border border-slate-300 rounded-md px-3 py-1.5 focus-within:ring-2 focus-within:ring-slate-900/15">
-            <Terminal className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-            <input
-              type="text"
-              aria-label="Orchestrator CLI command input"
-              value={cliText}
-              onFocus={() => setCliEditing(true)}
-              onChange={(e) => {
-                setCliEditing(true);
-                setCliText(e.target.value);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  handleApplyCli();
-                }
-              }}
-              className="w-full bg-transparent text-xs font-mono text-slate-800 focus:outline-none"
-              placeholder="Paste or edit: python3 -m orchestrator run --profile ... --serving-mode cycle ..."
-            />
+        {/* Collapsible Bidirectional Power-User CLI Bar (Collapsed by Default) */}
+        {cliDrawerOpen && (
+          <div className="pt-3 border-t border-slate-100 space-y-2">
+            <div className="flex items-center justify-between text-[11px] text-slate-500">
+              <span>
+                Bidirectional Orchestrator CLI — edit flags and click Apply CLI to sync all 5 layers, or copy to run in terminal.
+              </span>
+            </div>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <div className="flex-1 flex items-center gap-2 bg-slate-50 border border-slate-300 rounded-md px-3 py-1.5 focus-within:ring-2 focus-within:ring-slate-900/15">
+                <Terminal className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                <input
+                  type="text"
+                  aria-label="Orchestrator CLI command input"
+                  value={cliText}
+                  onFocus={() => setCliEditing(true)}
+                  onChange={(e) => {
+                    setCliEditing(true);
+                    setCliText(e.target.value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleApplyCli();
+                    }
+                  }}
+                  className="w-full bg-transparent text-xs font-mono text-slate-800 focus:outline-none"
+                  placeholder="Paste or edit: python3 -m orchestrator run --profile ... --serving-mode cycle ..."
+                />
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleApplyCli}
+                  className="h-9 px-3 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
+                >
+                  Apply CLI
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyCli}
+                  className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap"
+                >
+                  {copiedCli ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedCli ? 'Copied' : 'Copy CLI'}
+                </button>
+              </div>
+            </div>
+            {cliFeedback && <div className="text-xs text-emerald-800 font-medium">{cliFeedback}</div>}
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={handleApplyCli}
-              className="h-9 px-3 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
-            >
-              Apply CLI
-            </button>
-            <button
-              type="button"
-              onClick={handleCopyCli}
-              className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap"
-            >
-              {copiedCli ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-              {copiedCli ? 'Copied' : 'Copy CLI'}
-            </button>
-          </div>
-        </div>
-        {cliFeedback && <div className="text-xs text-emerald-800 font-medium">{cliFeedback}</div>}
+        )}
       </section>
 
       {/* Main 2-Column Simulator Workbench */}
@@ -254,10 +292,52 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           )}
 
           {!runPayload ? (
-            <div className="bg-white border border-slate-200 rounded-lg py-16 px-6 text-center text-sm text-slate-500">
-              {loading
-                ? `Executing 4-layer simulation (${elapsedS}s)...`
-                : 'Configure the 5 layers on the left (including Compute GPU, IO Fabric & Multi-Dim Sweep Matrix) and click Run 4-Layer Simulation.'}
+            <div className="bg-white border border-slate-200 rounded-lg p-8 space-y-5">
+              <div className="space-y-1">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  {loading
+                    ? `Executing 4-Layer Simulation (${elapsedS}s)...`
+                    : 'Ready to Run End-to-End Simulation'}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {loading
+                    ? progress?.stage ?? 'Running L4 Serving → L3 Framework → L2 Kernel ISA → L1 Microarch'
+                    : 'Review your top-down configuration on the left (Overall → L4 Serving → L3 Framework → L2 Kernel ISA → L1 Microarch) and start the simulation.'}
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs border-t border-slate-100 pt-4">
+                <div>
+                  <div className="text-slate-500">Target Workload</div>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                    {config.model} · ISL {config.isl}/OSL {config.osl}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Cluster &amp; Parallelism</div>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                    {config.gpu.toUpperCase()} · {config.parallel} · {config.deployment_mode}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Stack Fidelity (L4 → L1)</div>
+                  <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                    {config.modes.serving} / {config.modes.framework_graph} / {config.modes.kernel_isa} /{' '}
+                    {config.modes.kernel_isa === 'fast' ? 'analytic' : config.modes.microarch}
+                  </div>
+                </div>
+              </div>
+              {!loading && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => onRun(config)}
+                    className="h-9 px-4 inline-flex items-center gap-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    Run 4-Layer Simulation
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             <SimulationResultViewer

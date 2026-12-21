@@ -11,7 +11,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { CheckCircle2, XCircle } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronRight, XCircle } from 'lucide-react';
 import type { ArtifactEntry, CatalogResponse, SimulationRunPayload } from '../types';
 import {
   computeHbmBreakdown,
@@ -46,6 +46,8 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
   const [resultTab, setResultTab] = useState<ResultSubmenuTab>(initialTab);
   const [trendMode, setTrendMode] = useState<'perf' | 'latency'>('perf');
   const [selectedBucketFilter, setSelectedBucketFilter] = useState<string>('all');
+  const [showSweepTable, setShowSweepTable] = useState(false);
+  const [showRefTable, setShowRefTable] = useState(false);
   const [inspectArtifact, setInspectArtifact] = useState<ArtifactEntry | null>(null);
 
   const [sweepSort, setSweepSort] = useState<
@@ -191,10 +193,10 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
 
   const resultTabs: Array<{ id: ResultSubmenuTab; label: string; short: string }> = [
     { id: 'overall', label: 'E2E Overall', short: 'E2E' },
-    { id: 'l3', label: 'L3 Model & Graphs', short: 'L3' },
+    { id: 'l4', label: 'L4 Serving', short: 'L4' },
+    { id: 'l3', label: 'L3 Framework', short: 'L3' },
     { id: 'l2', label: 'L2 Kernel & IO', short: 'L2' },
     { id: 'l1', label: 'L1 Microarch', short: 'L1' },
-    { id: 'l4', label: 'L4 Serving', short: 'L4' },
     { id: 'files', label: `Artifacts (${runPayload.artifacts?.length ?? 0})`, short: 'Files' },
   ];
 
@@ -438,118 +440,144 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
             </div>
           </section>
 
-          {/* Sortable Multi-Dimensional Sweep Metrics Table */}
+          {/* Collapsible Multi-Dimensional Sweep Metrics Table (Collapsed by Default) */}
           <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-slate-900">
-                Multi-Dimensional Sweep Metrics Table
-              </h3>
-              <span className="text-xs font-mono text-slate-500 tabular-nums">
-                {sortedSweepResults.length} point(s) · {report.serving_report.mode}
-              </span>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                  <tr>
-                    {uniqueBuckets.length > 1 && (
-                      <SortableTh label="ISL/OSL" sortKey="bucket" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-2 whitespace-nowrap" />
-                    )}
-                    <SortableTh label="Point" sortKey="point" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-2 whitespace-nowrap" />
-                    <SortableTh label="TTFT P50" sortKey="ttft50" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
-                    <SortableTh label="TTFT P99" sortKey="ttft99" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
-                    <SortableTh label="ITL Mean" sortKey="itl" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
-                    <SortableTh label="Inter" sortKey="inter" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
-                    <SortableTh label="Tot/GPU" sortKey="tot" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
-                    <SortableTh label="Comm%" sortKey="comm" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
-                    {sloEnabled && (
-                      <SortableTh label="SLO" sortKey="slo" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
-                    )}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
-                  {sortedSweepResults.map((r, idx) => (
-                    <tr key={idx} className="hover:bg-slate-50/70">
-                      {uniqueBuckets.length > 1 && (
-                        <td className="py-2 px-2 text-slate-600 whitespace-nowrap">
-                          {r.isl ?? '—'}/{r.osl ?? '—'}
-                        </td>
-                      )}
-                      <td className="py-2 px-2 font-semibold text-slate-900 whitespace-nowrap">
-                        {r.point_label ??
-                          (r.concurrency != null ? `C=${r.concurrency}` : `QPS=${formatFixed(r.qps, 1)}`)}
-                      </td>
-                      <td className="py-2 px-2 text-right whitespace-nowrap">{formatFixed(r.ttft_p50_ms, 0)} ms</td>
-                      <td className="py-2 px-2 text-right whitespace-nowrap">{formatFixed(r.ttft_p99_ms, 0)} ms</td>
-                      <td className="py-2 px-2 text-right whitespace-nowrap">{formatFixed(r.itl_mean_ms, 1)} ms</td>
-                      <td className="py-2 px-2 text-right font-semibold text-slate-900 whitespace-nowrap">
-                        {formatFixed(r.interactivity, 1)}
-                      </td>
-                      <td className="py-2 px-2 text-right font-semibold text-rose-700 whitespace-nowrap">
-                        {formatFixed(r.tot_tok_s_gpu, 1)}
-                      </td>
-                      <td className="py-2 px-2 text-right whitespace-nowrap">{formatFixed(r.avg_comm_share_pct, 1)}%</td>
-                      {sloEnabled && (
-                        <td className="py-2 px-2 text-right whitespace-nowrap" title={(r.slo_violations ?? []).join('; ')}>
-                          {r.slo_pass ? (
-                            <span className="inline-flex items-center gap-0.5 text-emerald-700 font-semibold">
-                              <CheckCircle2 className="w-3 h-3" />
-                              PASS
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-0.5 text-rose-700 font-semibold">
-                              <XCircle className="w-3 h-3" />
-                              FAIL
-                            </span>
-                          )}
-                        </td>
-                      )}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
-
-          {/* Sortable Public Reference Alignment Table */}
-          {hasRefPoints && refComp && (
-            <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              aria-expanded={showSweepTable}
+              onClick={() => setShowSweepTable((v) => !v)}
+              className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors"
+            >
+              <div>
                 <h3 className="text-sm font-semibold text-slate-900">
-                  Measured Reference Alignment ({refComp.reference})
+                  Detailed Sweep Metrics Table
                 </h3>
-                <span className="text-xs font-mono text-slate-600 tabular-nums">
-                  Inter MAPE {refComp.inter_mape_pct}% · Tot MAPE {refComp.tot_mape_pct}%
-                </span>
+                <div className="text-xs font-mono text-slate-500 tabular-nums mt-0.5">
+                  {sortedSweepResults.length} point(s) · {report.serving_report.mode} · TTFT / ITL / Interactivity / Tot/GPU / Comm%
+                </div>
               </div>
-              <div className="overflow-x-auto">
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 shrink-0">
+                <span>{showSweepTable ? 'Hide Details' : 'Show Details'}</span>
+                {showSweepTable ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+              </span>
+            </button>
+            {showSweepTable && (
+              <div className="overflow-x-auto border-t border-slate-200">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
-                      <SortableTh label="Conc" sortKey="conc" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-3" />
-                      <SortableTh label="Ref Inter" sortKey="refInter" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
-                      <SortableTh label="Sim Inter" sortKey="simInter" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
-                      <SortableTh label="Inter Err" sortKey="interErr" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
-                      <SortableTh label="Ref Tot/GPU" sortKey="refTot" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
-                      <SortableTh label="Sim Tot/GPU" sortKey="simTot" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
-                      <SortableTh label="Tot Err" sortKey="totErr" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
+                      {uniqueBuckets.length > 1 && (
+                        <SortableTh label="ISL/OSL" sortKey="bucket" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-2 whitespace-nowrap" />
+                      )}
+                      <SortableTh label="Point" sortKey="point" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-2 whitespace-nowrap" />
+                      <SortableTh label="TTFT P50" sortKey="ttft50" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                      <SortableTh label="TTFT P99" sortKey="ttft99" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                      <SortableTh label="ITL Mean" sortKey="itl" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                      <SortableTh label="Inter" sortKey="inter" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                      <SortableTh label="Tot/GPU" sortKey="tot" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                      <SortableTh label="Comm%" sortKey="comm" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                      {sloEnabled && (
+                        <SortableTh label="SLO" sortKey="slo" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                      )}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
-                    {sortedRefPoints.map((pt) => (
-                      <tr key={pt.concurrency} className="hover:bg-slate-50/70">
-                        <td className="py-2 px-3 font-semibold text-slate-900">C={pt.concurrency}</td>
-                        <td className="py-2 px-3 text-right">{formatFixed(pt.ref_interactivity, 1)}</td>
-                        <td className="py-2 px-3 text-right">{formatFixed(pt.sim_interactivity, 2)}</td>
-                        <td className="py-2 px-3 text-right">{formatSignedPct(pt.inter_err_pct, 1)}</td>
-                        <td className="py-2 px-3 text-right">{formatFixed(pt.ref_tot_tok_s_gpu, 0)}</td>
-                        <td className="py-2 px-3 text-right">{formatFixed(pt.sim_tot_tok_s_gpu, 1)}</td>
-                        <td className="py-2 px-3 text-right">{formatSignedPct(pt.tot_err_pct, 1)}</td>
+                    {sortedSweepResults.map((r, idx) => (
+                      <tr key={idx} className="hover:bg-slate-50/70">
+                        {uniqueBuckets.length > 1 && (
+                          <td className="py-2 px-2 text-slate-600 whitespace-nowrap">
+                            {r.isl ?? '—'}/{r.osl ?? '—'}
+                          </td>
+                        )}
+                        <td className="py-2 px-2 font-semibold text-slate-900 whitespace-nowrap">
+                          {r.point_label ??
+                            (r.concurrency != null ? `C=${r.concurrency}` : `QPS=${formatFixed(r.qps, 1)}`)}
+                        </td>
+                        <td className="py-2 px-2 text-right whitespace-nowrap">{formatFixed(r.ttft_p50_ms, 0)} ms</td>
+                        <td className="py-2 px-2 text-right whitespace-nowrap">{formatFixed(r.ttft_p99_ms, 0)} ms</td>
+                        <td className="py-2 px-2 text-right whitespace-nowrap">{formatFixed(r.itl_mean_ms, 1)} ms</td>
+                        <td className="py-2 px-2 text-right font-semibold text-slate-900 whitespace-nowrap">
+                          {formatFixed(r.interactivity, 1)}
+                        </td>
+                        <td className="py-2 px-2 text-right font-semibold text-rose-700 whitespace-nowrap">
+                          {formatFixed(r.tot_tok_s_gpu, 1)}
+                        </td>
+                        <td className="py-2 px-2 text-right whitespace-nowrap">{formatFixed(r.avg_comm_share_pct, 1)}%</td>
+                        {sloEnabled && (
+                          <td className="py-2 px-2 text-right whitespace-nowrap" title={(r.slo_violations ?? []).join('; ')}>
+                            {r.slo_pass ? (
+                              <span className="inline-flex items-center gap-0.5 text-emerald-700 font-semibold">
+                                <CheckCircle2 className="w-3 h-3" />
+                                PASS
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-0.5 text-rose-700 font-semibold">
+                                <XCircle className="w-3 h-3" />
+                                FAIL
+                              </span>
+                            )}
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
+            )}
+          </section>
+
+          {/* Collapsible Public Reference Alignment Table (Collapsed by Default) */}
+          {hasRefPoints && refComp && (
+            <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <button
+                type="button"
+                aria-expanded={showRefTable}
+                onClick={() => setShowRefTable((v) => !v)}
+                className="w-full px-5 py-3.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors"
+              >
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Measured Reference Alignment ({refComp.reference})
+                  </h3>
+                  <div className="text-xs font-mono text-slate-500 mt-0.5 tabular-nums">
+                    Interactivity MAPE {refComp.inter_mape_pct}% · Throughput MAPE {refComp.tot_mape_pct}% · {sortedRefPoints.length} point(s)
+                  </div>
+                </div>
+                <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 shrink-0">
+                  <span>{showRefTable ? 'Hide Details' : 'Show Details'}</span>
+                  {showRefTable ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                </span>
+              </button>
+              {showRefTable && (
+                <div className="overflow-x-auto border-t border-slate-200">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                      <tr>
+                        <SortableTh label="Conc" sortKey="conc" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-3" />
+                        <SortableTh label="Ref Inter" sortKey="refInter" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
+                        <SortableTh label="Sim Inter" sortKey="simInter" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
+                        <SortableTh label="Inter Err" sortKey="interErr" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
+                        <SortableTh label="Ref Tot/GPU" sortKey="refTot" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
+                        <SortableTh label="Sim Tot/GPU" sortKey="simTot" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
+                        <SortableTh label="Tot Err" sortKey="totErr" sort={refSort} onSort={(k, d) => setRefSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-3" />
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
+                      {sortedRefPoints.map((pt) => (
+                        <tr key={pt.concurrency} className="hover:bg-slate-50/70">
+                          <td className="py-2 px-3 font-semibold text-slate-900">C={pt.concurrency}</td>
+                          <td className="py-2 px-3 text-right">{formatFixed(pt.ref_interactivity, 1)}</td>
+                          <td className="py-2 px-3 text-right">{formatFixed(pt.sim_interactivity, 2)}</td>
+                          <td className="py-2 px-3 text-right">{formatSignedPct(pt.inter_err_pct, 1)}</td>
+                          <td className="py-2 px-3 text-right">{formatFixed(pt.ref_tot_tok_s_gpu, 0)}</td>
+                          <td className="py-2 px-3 text-right">{formatFixed(pt.sim_tot_tok_s_gpu, 1)}</td>
+                          <td className="py-2 px-3 text-right">{formatSignedPct(pt.tot_err_pct, 1)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </section>
           )}
         </div>
