@@ -54,6 +54,10 @@ class KernelStoreEntry:
     sha256: str = ""
     symbol: str = ""
     catalog_id: str = "builtin"
+    max_flat_workgroup_size: int = 0
+    reqd_workgroup_size: List[int] = field(default_factory=list)
+    kernarg_segment_size: int = 0
+    waves_per_block: int = 0
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -364,6 +368,11 @@ class KernelStore:
                                 sha256=str(item.get("sha256") or ""),
                                 symbol=str(item.get("symbol") or ""),
                                 catalog_id=cid,
+                                max_flat_workgroup_size=int(item.get("max_flat_workgroup_size") or 0),
+                                reqd_workgroup_size=[int(x) for x in (item.get("reqd_workgroup_size") or []) if isinstance(x, (int, float))],
+                                kernarg_segment_size=int(item.get("kernarg_segment_size") or 0),
+                                waves_per_block=int(item.get("waves_per_block") or 0),
+                                extra=dict(item.get("extra") or {}) if isinstance(item.get("extra"), dict) else {},
                             )
                         )
                 except Exception:
@@ -628,3 +637,372 @@ class KernelStore:
             "matches": matches,
             "missing_requests": missing_requests,
         }
+
+
+# ---------------------------------------------------------------------------
+# Unified Host-Launch Spec Loader & Lookup Helpers (Compute + IO)
+# Consumed by L3 dryrun_tracer (`compute_l3_launch_geometry`) & L2 cfg_inspector.
+# ---------------------------------------------------------------------------
+_HOST_SPECS_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def _load_io_ground_truth_fallback() -> Dict[str, Any]:
+    gt_path = os.path.join(MODULE_DIR, "config", "io_image_ground_truth.json")
+    if not os.path.isfile(gt_path):
+        return {}
+    try:
+        with open(gt_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def load_host_launch_specs(catalog_dir: str = "", include_io_ground_truth: bool = True) -> Dict[str, Any]:
+    """Load extracted Compute + IO `host_launch_specs` from the active Image Catalog (with optional IO ground-truth merge)."""
+    eff_dir = (catalog_dir or os.environ.get("HSIM_IMAGE_CATALOG_DIR") or "").strip()
+    cache_key = f"{eff_dir}|gt={int(include_io_ground_truth)}"
+    cat_path = os.path.join(eff_dir, "image_catalog.json") if (eff_dir and os.path.isdir(eff_dir)) else ""
+    mtime = os.path.getmtime(cat_path) if (cat_path and os.path.isfile(cat_path)) else -1.0
+
+    cached = _HOST_SPECS_CACHE.get(cache_key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+
+    specs: Dict[str, Any] = {"schema": "hsim.host_launch_specs.v1", "io": {}, "compute": {}, "catalog_id": ""}
+    if cat_path and os.path.isfile(cat_path):
+        try:
+            with open(cat_path, "r", encoding="utf-8") as f:
+                cat = json.load(f)
+            if isinstance(cat, dict):
+                specs["catalog_id"] = str(cat.get("catalog_id") or os.path.basename(eff_dir))
+                hls = cat.get("host_launch_specs")
+                if isinstance(hls, dict):
+                    specs["io"] = dict(hls.get("io") or {})
+                    specs["compute"] = dict(hls.get("compute") or {})
+        except Exception:
+            pass
+
+    if include_io_ground_truth:
+        gt = _load_io_ground_truth_fallback()
+        if isinstance(gt, dict):
+            io_sec = specs.setdefault("io", {})
+            if not (isinstance(io_sec.get("flydsl_megamoe"), dict) and (io_sec["flydsl_megamoe"].get("dispatch") or io_sec["flydsl_megamoe"].get("combine"))):
+                ft = gt.get("flydsl_megamoe_tuning")
+                if isinstance(ft, dict) and (ft.get("dispatch") or ft.get("combine")):
+                    io_sec["flydsl_megamoe"] = {
+                        "present": True,
+                        "files": ["io_image_ground_truth.json"],
+                        "dispatch": list(ft.get("dispatch") or []),
+                        "combine": list(ft.get("combine") or []),
+                    }
+            hlp = gt.get("host_launch_params")
+            if isinstance(hlp, dict):
+                if not (isinstance(io_sec.get("mori_ep"), dict) and io_sec["mori_ep"].get("block_num_default")):
+                    gt_mori = hlp.get("mori_ep")
+                    if isinstance(gt_mori, dict) and gt_mori.get("block_num_default"):
+                        merged = dict(io_sec.get("mori_ep") or {})
+                        merged.update({k: v for k, v in gt_mori.items() if v})
+                        merged["present"] = True
+                        io_sec["mori_ep"] = merged
+                if not (isinstance(io_sec.get("custom_all_reduce"), dict) and io_sec["custom_all_reduce"].get("max_blocks")):
+                    gt_ar = hlp.get("custom_all_reduce")
+                    if isinstance(gt_ar, dict) and (gt_ar.get("max_blocks") or gt_ar.get("threads_per_block")):
+                        merged = dict(io_sec.get("custom_all_reduce") or {})
+                        merged.update({k: v for k, v in gt_ar.items() if v})
+                        merged["present"] = True
+                        io_sec["custom_all_reduce"] = merged
+
+    _HOST_SPECS_CACHE[cache_key] = (mtime, specs)
+    return specs
+
+
+def lookup_mori_launch_config(
+    phase: str = "dispatch",
+    ngpu: int = 8,
+    batch_tokens: int = 16,
+    catalog_dir: str = "",
+    host_specs: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve real MORI-EP / FlyDSL MegaMoE launch geometry (CTAs, warps/block, threads/block) from extracted host specs."""
+    specs = host_specs if isinstance(host_specs, dict) else load_host_launch_specs(catalog_dir)
+    io_sec = specs.get("io") if isinstance(specs, dict) else {}
+    if not isinstance(io_sec, dict):
+        return None
+
+    mori = io_sec.get("mori_ep") if isinstance(io_sec.get("mori_ep"), dict) else {}
+    is_combine = "combine" in str(phase or "").lower()
+    is_prefill = batch_tokens > 128
+
+    # Priority 1: Direct MORI host-code config (`moriep.py` / `dispatch_combine.py` / C++ headers)
+    if mori.get("present"):
+        ctas = 0
+        warps = int(mori.get("warp_num_per_block") or 0)
+        cfg_mode = mori.get("configs_by_mode") if isinstance(mori.get("configs_by_mode"), dict) else {}
+        mode_order = ("prefill", "intranode", "internode", "default") if is_prefill else ("decode", "low_latency", "intranode", "default")
+        picked_mode = ""
+        for mk in mode_order:
+            mc = cfg_mode.get(mk)
+            if isinstance(mc, dict) and int(mc.get("block_num") or 0) > 0:
+                ctas = int(mc["block_num"])
+                if int(mc.get("warp_num_per_block") or 0) > 0:
+                    warps = int(mc["warp_num_per_block"])
+                picked_mode = mk
+                break
+        if ctas <= 0:
+            ctas = int((mori.get("block_num_combine") if is_combine else mori.get("block_num_dispatch")) or mori.get("block_num_default") or 0)
+        if ctas > 0:
+            eff_warps = max(1, min(16, warps if warps > 0 else 4))
+            return {
+                "ctas": ctas,
+                "waves_per_block": eff_warps,
+                "threads_per_block": eff_warps * 64,
+                "shmem_heap_gb": float(mori.get("shmem_heap_gb") or 0.0),
+                "rdma_block_num": int(mori.get("rdma_block_num") or 0),
+                "source": "image_host_mori",
+                "detail": f"mori_ep({picked_mode or 'default'}: block_num={ctas}, warps={eff_warps})",
+            }
+
+    # Priority 2: FlyDSL MegaMoE tuning JSON bucket (exact token-bucket match)
+    flydsl = io_sec.get("flydsl_megamoe") if isinstance(io_sec.get("flydsl_megamoe"), dict) else {}
+    rows = flydsl.get("combine" if is_combine else "dispatch") if isinstance(flydsl, dict) else None
+    if isinstance(rows, list) and rows:
+        best_row = None
+        best_dist = 10**12
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            bn = int(r.get("block_num") or r.get("num_blocks") or r.get("ctas") or 0)
+            if bn <= 0:
+                continue
+            tok_bucket = int(r.get("tokens") or r.get("num_tokens") or r.get("max_tokens") or r.get("bs") or 0)
+            dist = abs(tok_bucket - int(batch_tokens)) if tok_bucket > 0 else 10**6
+            if dist < best_dist:
+                best_dist = dist
+                best_row = r
+        if best_row is not None:
+            ctas = int(best_row.get("block_num") or best_row.get("num_blocks") or best_row.get("ctas"))
+            warps = int(best_row.get("warp_num_per_block") or best_row.get("warps") or 4)
+            eff_warps = max(1, min(16, warps))
+            return {
+                "ctas": ctas,
+                "waves_per_block": eff_warps,
+                "threads_per_block": eff_warps * 64,
+                "source": "image_flydsl_tuning",
+                "detail": f"flydsl_tuning(block_num={ctas}, warps={eff_warps}, tokens={best_row.get('tokens', best_row.get('num_tokens', '?'))})",
+            }
+
+    return None
+
+
+def lookup_allreduce_launch_config(
+    msg_bytes: int = 0,
+    ngpu: int = 8,
+    catalog_dir: str = "",
+    host_specs: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve real AITER/SGLang Custom All-Reduce launch geometry (blocks, threads, 1-stage vs 2-stage)."""
+    specs = host_specs if isinstance(host_specs, dict) else load_host_launch_specs(catalog_dir)
+    io_sec = specs.get("io") if isinstance(specs, dict) else {}
+    ar = io_sec.get("custom_all_reduce") if isinstance(io_sec, dict) else None
+    if not isinstance(ar, dict) or not ar.get("present"):
+        return None
+    max_b = int(ar.get("max_blocks") or 0)
+    thrs = int(ar.get("threads_per_block") or 0)
+    if max_b <= 0 and thrs <= 0:
+        return None
+    ctas = max_b if max_b > 0 else min(64, max(8, ngpu * 4))
+    tpb = thrs if thrs > 0 else 512
+    thresh = int(ar.get("two_stage_threshold_bytes") or 0)
+    stage_mode = "2stage" if (thresh > 0 and msg_bytes > thresh) else ("1stage" if thresh > 0 else "auto")
+    return {
+        "ctas": ctas,
+        "threads_per_block": tpb,
+        "waves_per_block": max(1, tpb // 64),
+        "stage_mode": stage_mode,
+        "two_stage_threshold_bytes": thresh,
+        "source": "image_host_allreduce",
+        "detail": f"custom_all_reduce(blocks={ctas}, threads={tpb}, stage={stage_mode})",
+    }
+
+
+def lookup_aiter_gemm_rule(
+    M: int,
+    N: int,
+    K: int,
+    catalog_dir: str = "",
+    host_specs: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Find best matching AITER tuned GEMM CSV rule `(splitK, block_m, kernel_name)` for `(M, N, K)`."""
+    specs = host_specs if isinstance(host_specs, dict) else load_host_launch_specs(catalog_dir)
+    comp = specs.get("compute") if isinstance(specs, dict) else {}
+    ag = comp.get("aiter_gemm") if isinstance(comp, dict) else None
+    rules = ag.get("rules") if isinstance(ag, dict) else None
+    if not isinstance(rules, list) or not rules:
+        return None
+
+    best = None
+    best_score = -1.0
+    for r in rules:
+        if not isinstance(r, dict):
+            continue
+        rn, rk, rm = int(r.get("n") or 0), int(r.get("k") or 0), int(r.get("m") or 0)
+        if rn != N or rk != K:
+            continue
+        dist = abs(rm - M)
+        score = 1000.0 - float(dist)
+        if rm == M:
+            score += 500.0
+        if score > best_score:
+            best_score = score
+            best = r
+    if best is None:
+        return None
+    sk = int(best.get("splitk") or 0)
+    bm = int(best.get("block_m") or 0)
+    kname = str(best.get("kernel_name") or "")
+    if sk <= 0 and bm <= 0 and not kname:
+        return None
+    return {
+        "split_k": max(1, sk) if sk > 0 else 0,
+        "block_m": bm,
+        "kernel_name": kname,
+        "matched_m": int(best.get("m") or 0),
+        "source": "image_aiter_tuned_csv",
+        "detail": f"tuned_gemm(M={best.get('m')},N={N},K={K},splitK={sk or 1})",
+    }
+
+
+def lookup_aiter_fmoe_rule(
+    M: int,
+    H: int,
+    inter_dim: int,
+    experts: int = 0,
+    topk: int = 0,
+    catalog_dir: str = "",
+    host_specs: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Find best matching AITER tuned FMoE CSV / host rule `(block_m, ksplit, run_1stage, kernel_name)`."""
+    specs = host_specs if isinstance(host_specs, dict) else load_host_launch_specs(catalog_dir)
+    comp = specs.get("compute") if isinstance(specs, dict) else {}
+    af = comp.get("aiter_fmoe") if isinstance(comp, dict) else {}
+    fmh = comp.get("fused_moe_host") if isinstance(comp, dict) else {}
+
+    rules = af.get("rules") if isinstance(af, dict) else None
+    if isinstance(rules, list) and rules:
+        best = None
+        best_score = -1.0
+        for r in rules:
+            if not isinstance(r, dict):
+                continue
+            rmd = int(r.get("model_dim") or 0)
+            rid = int(r.get("inter_dim") or 0)
+            rtok = int(r.get("token") or 0)
+            score = 0.0
+            if rmd > 0 and rmd == H:
+                score += 400.0
+            elif rmd > 0:
+                continue
+            if rid > 0 and rid == inter_dim:
+                score += 400.0
+            elif rid > 0:
+                continue
+            if experts > 0 and int(r.get("expert") or 0) == experts:
+                score += 100.0
+            if topk > 0 and int(r.get("topk") or 0) == topk:
+                score += 50.0
+            score -= min(300.0, float(abs(rtok - M)))
+            if score > best_score:
+                best_score = score
+                best = r
+        if best is not None:
+            return {
+                "block_m": int(best.get("block_m") or af.get("median_block_m") or 0),
+                "ksplit": int(best.get("ksplit") or 0),
+                "run_1stage": best.get("run_1stage"),
+                "kernel_name": str(best.get("kernel_name") or ""),
+                "source": "image_aiter_tuned_csv",
+                "detail": f"tuned_fmoe(tok={best.get('token')},block_m={best.get('block_m')},ksplit={best.get('ksplit')})",
+            }
+
+    # Fallback to CSV median_block_m or FusedMoE Python host default
+    med_bm = int(af.get("median_block_m") or 0) if isinstance(af, dict) else 0
+    if med_bm > 0:
+        return {
+            "block_m": med_bm,
+            "ksplit": 0,
+            "run_1stage": 0 if af.get("default_2stage") else None,
+            "kernel_name": "",
+            "source": "image_aiter_tuned_csv",
+            "detail": f"tuned_fmoe_median(block_m={med_bm})",
+        }
+    if isinstance(fmh, dict) and fmh.get("present") and int(fmh.get("default_block_m") or 0) > 0:
+        return {
+            "block_m": int(fmh["default_block_m"]),
+            "ksplit": int(fmh.get("ksplit_default") or 0),
+            "run_1stage": None,
+            "kernel_name": "",
+            "source": "image_host_fmoe",
+            "detail": f"fused_moe_host(block_m={fmh['default_block_m']})",
+        }
+    return None
+
+
+def lookup_mla_launch_config(
+    M: int = 16,
+    seq_len: int = 2048,
+    catalog_dir: str = "",
+    host_specs: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve real MLA / FlashAttention host launch config (`num_kv_splits`, `page_size`, `threads_per_block`)."""
+    specs = host_specs if isinstance(host_specs, dict) else load_host_launch_specs(catalog_dir)
+    comp = specs.get("compute") if isinstance(specs, dict) else {}
+    mla = comp.get("mla_attention") if isinstance(comp, dict) else None
+    if not isinstance(mla, dict) or not mla.get("present"):
+        return None
+    kv_s = int(mla.get("num_kv_splits_default") or 0)
+    max_s = int(mla.get("max_kv_splits") or 0)
+    tpb = int(mla.get("threads_per_block") or 0)
+    ps = int(mla.get("page_size") or 0)
+    if kv_s <= 0 and max_s <= 0 and tpb <= 0:
+        return None
+    eff_splits = kv_s if kv_s > 0 else max(1, min(max_s or 16, math.ceil(seq_len / 512.0)))
+    if M > 64:
+        eff_splits = 1
+    elif max_s > 0:
+        eff_splits = min(eff_splits, max_s)
+    return {
+        "num_kv_splits": eff_splits,
+        "page_size": ps,
+        "threads_per_block": tpb,
+        "source": "image_aiter_mla_host",
+        "detail": f"mla_host(num_kv_splits={eff_splits}, threads={tpb or 'auto'}, page_size={ps or 'auto'})",
+    }
+
+
+def lookup_elementwise_threads(
+    op_name: str = "",
+    op_type: str = "",
+    catalog_dir: str = "",
+    host_specs: Optional[Dict[str, Any]] = None,
+) -> Optional[Tuple[int, str]]:
+    """Resolve real threads_per_block for RMSNorm / RoPE / TopK / Quant from extracted host code."""
+    specs = host_specs if isinstance(host_specs, dict) else load_host_launch_specs(catalog_dir)
+    comp = specs.get("compute") if isinstance(specs, dict) else {}
+    ew = comp.get("elementwise_host") if isinstance(comp, dict) else None
+    if not isinstance(ew, dict):
+        return None
+    low = f"{op_name} {op_type}".lower()
+    if "topk" in low and int(ew.get("topk_threads_per_block") or 0) > 0:
+        t = int(ew["topk_threads_per_block"])
+        return t, f"elementwise_host(topk_threads={t})"
+    if ("rmsnorm" in low or "norm" in low) and int(ew.get("rmsnorm_threads_per_block") or 0) > 0:
+        t = int(ew["rmsnorm_threads_per_block"])
+        return t, f"elementwise_host(rmsnorm_threads={t})"
+    if ("rope" in low or "rotary" in low) and int(ew.get("rope_threads_per_block") or 0) > 0:
+        t = int(ew["rope_threads_per_block"])
+        return t, f"elementwise_host(rope_threads={t})"
+    if "quant" in low and int(ew.get("quant_threads_per_block") or 0) > 0:
+        t = int(ew["quant_threads_per_block"])
+        return t, f"elementwise_host(quant_threads={t})"
+    return None
+

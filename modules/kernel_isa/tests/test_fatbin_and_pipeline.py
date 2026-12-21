@@ -466,7 +466,345 @@ class TestFatbinAndPipeline(unittest.TestCase):
         self.assertIsInstance(meta.get("available_kernels"), list)
         self.assertGreaterEqual(len(meta["available_kernels"]), 1)
         self.assertTrue(meta["kernel_name"])
+        self.assertIn("loop_diagnostics", meta)
+        self.assertTrue(result["blocks"])
+        for blk in result["blocks"]:
+            self.assertTrue(blk.get("semantic_title"))
+            self.assertTrue(blk.get("semantic_title_zh"))
+            self.assertTrue(blk.get("semantic_summary_zh"))
+
+    def test_cfg_loop_refinement_folds_spin_wait_and_caps_aux_loops(self):
+        from modules.kernel_isa.src.cfg_inspector import _refine_loops_and_semantics
+
+        blocks = [
+            {
+                "id": "bb_0",
+                "idx": 0,
+                "label": "bb_entry",
+                "aliases": [],
+                "inst_count": 4,
+                "inst_mix": {"MFMA": 0, "VMEM": 0, "LDS": 0, "ALU": 1, "SALU": 3, "SYNC": 0, "CTRL": 0, "OTHER": 0},
+                "weighted_cost": 4.0,
+                "in_primary_loop": False,
+                "is_entry": True,
+                "is_exit": False,
+                "is_loop_header": False,
+                "is_loop_latch": False,
+                "terminator": {"kind": "fallthrough", "target_label": "", "target_block_id": "", "trip": 0, "prob": 0.0, "is_exit_guard": False, "div": False},
+                "sample_ops": [{"pc": "0x0000", "op": "SALU", "group": "SALU", "detail": "s_load", "bytes": 0}],
+            },
+            {
+                "id": "bb_1",
+                "idx": 1,
+                "label": "bb_put_loop",
+                "aliases": [],
+                "inst_count": 12,
+                "inst_mix": {"MFMA": 0, "VMEM": 8, "LDS": 0, "ALU": 2, "SALU": 1, "SYNC": 0, "CTRL": 1, "OTHER": 0},
+                "weighted_cost": 36.0,
+                "in_primary_loop": True,
+                "is_entry": False,
+                "is_exit": False,
+                "is_loop_header": True,
+                "is_loop_latch": True,
+                "terminator": {"kind": "cbr_loop", "target_label": "bb_put_loop", "target_block_id": "bb_1", "trip": 8, "prob": 0.0, "is_exit_guard": False, "div": False},
+                "sample_ops": [
+                    {"pc": "0x0010", "op": "ST", "group": "VMEM", "detail": "peer_put", "bytes": 16},
+                    {"pc": "0x0014", "op": "CBR", "group": "CTRL", "detail": "bb_put_loop trip=8", "bytes": 0},
+                ],
+            },
+            {
+                "id": "bb_2",
+                "idx": 2,
+                "label": "bb_spin_wait",
+                "aliases": [],
+                "inst_count": 4,
+                "inst_mix": {"MFMA": 0, "VMEM": 1, "LDS": 0, "ALU": 0, "SALU": 1, "SYNC": 1, "CTRL": 1, "OTHER": 0},
+                "weighted_cost": 8.0,
+                "in_primary_loop": False,
+                "is_entry": False,
+                "is_exit": False,
+                "is_loop_header": True,
+                "is_loop_latch": True,
+                "terminator": {"kind": "cbr_loop", "target_label": "bb_spin_wait", "target_block_id": "bb_2", "trip": 8, "prob": 0.0, "is_exit_guard": False, "div": False},
+                "sample_ops": [
+                    {"pc": "0x0040", "op": "LD", "group": "VMEM", "detail": "poll_flag", "bytes": 4},
+                    {"pc": "0x0044", "op": "WAITCNT", "group": "SYNC", "detail": "vmcnt(0)", "bytes": 0},
+                    {"pc": "0x0048", "op": "CBR", "group": "CTRL", "detail": "bb_spin_wait trip=8", "bytes": 0},
+                ],
+            },
+            {
+                "id": "bb_3",
+                "idx": 3,
+                "label": "bb_aux_tail",
+                "aliases": [],
+                "inst_count": 5,
+                "inst_mix": {"MFMA": 0, "VMEM": 1, "LDS": 0, "ALU": 2, "SALU": 1, "SYNC": 0, "CTRL": 1, "OTHER": 0},
+                "weighted_cost": 6.0,
+                "in_primary_loop": False,
+                "is_entry": False,
+                "is_exit": False,
+                "is_loop_header": True,
+                "is_loop_latch": True,
+                "terminator": {"kind": "cbr_loop", "target_label": "bb_aux_tail", "target_block_id": "bb_3", "trip": 8, "prob": 0.0, "is_exit_guard": False, "div": False},
+                "sample_ops": [
+                    {"pc": "0x0060", "op": "ST", "group": "VMEM", "detail": "tail_store", "bytes": 4},
+                    {"pc": "0x0064", "op": "CBR", "group": "CTRL", "detail": "bb_aux_tail trip=8", "bytes": 0},
+                ],
+            },
+        ]
+        edges = [
+            {"id": "e0", "src": "bb_0", "dst": "bb_1", "src_idx": 0, "dst_idx": 1, "kind": "fallthrough", "label": "", "prob": 1.0, "trip": 0, "is_back_edge": False},
+            {"id": "e_put", "src": "bb_1", "dst": "bb_1", "src_idx": 1, "dst_idx": 1, "kind": "loop_back", "label": "×8", "prob": 0.0, "trip": 8, "is_back_edge": True},
+            {"id": "e1", "src": "bb_1", "dst": "bb_2", "src_idx": 1, "dst_idx": 2, "kind": "fallthrough", "label": "", "prob": 1.0, "trip": 0, "is_back_edge": False},
+            {"id": "e_spin", "src": "bb_2", "dst": "bb_2", "src_idx": 2, "dst_idx": 2, "kind": "loop_back", "label": "×8", "prob": 0.0, "trip": 8, "is_back_edge": True},
+            {"id": "e2", "src": "bb_2", "dst": "bb_3", "src_idx": 2, "dst_idx": 3, "kind": "fallthrough", "label": "", "prob": 1.0, "trip": 0, "is_back_edge": False},
+            {"id": "e_aux", "src": "bb_3", "dst": "bb_3", "src_idx": 3, "dst_idx": 3, "kind": "loop_back", "label": "×8", "prob": 0.0, "trip": 8, "is_back_edge": True},
+        ]
+        ops = [
+            {"op": "LABEL", "name": "bb_put_loop"},
+            {"op": "ST", "bytes": 16},
+            {"op": "CBR", "target": "bb_put_loop", "trip": 8},
+            {"op": "LABEL", "name": "bb_spin_wait"},
+            {"op": "LD", "bytes": 4},
+            {"op": "CBR", "target": "bb_spin_wait", "trip": 8},
+            {"op": "LABEL", "name": "bb_aux_tail"},
+            {"op": "ST", "bytes": 4},
+            {"op": "CBR", "target": "bb_aux_tail", "trip": 8},
+        ]
+        comm_ir = {
+            "kernel_family": "mori_ep_dispatch",
+            "annotations": [
+                {"block_id": "bb_1", "primitive": "put", "opcode": "ST"},
+                {"block_id": "bb_2", "primitive": "wait", "opcode": "LD"},
+            ],
+            "folded_waits": [{"block_id": "bb_2", "cmp": "ge"}],
+        }
+
+        diag = _refine_loops_and_semantics(
+            ops=ops,
+            blocks=blocks,
+            edges=edges,
+            comm_ir=comm_ir,
+            loop_iters=8,
+            primary_loop_only=False,
+            co_filename="mori_ep_dispatch.co",
+        )
+        self.assertEqual(diag["primary_loops"], 1)
+        self.assertEqual(diag["spin_wait_loops"], 1)
+        self.assertEqual(diag["aux_loops"], 1)
+
+        edge_by_id = {e["id"]: e for e in edges}
+        self.assertEqual(edge_by_id["e_put"]["loop_kind"], "comm_payload")
+        self.assertEqual(edge_by_id["e_put"]["trip"], 8)
+        self.assertEqual(edge_by_id["e_spin"]["loop_kind"], "spin_wait")
+        self.assertEqual(edge_by_id["e_spin"]["trip"], 1)
+        self.assertEqual(edge_by_id["e_aux"]["loop_kind"], "aux_loop")
+        self.assertLessEqual(edge_by_id["e_aux"]["trip"], 2)
+
+        # Verify emitted HTR CBR ops received the refined trip counts (no longer all 8!)
+        cbr_by_target = {o["target"]: o["trip"] for o in ops if o["op"] == "CBR"}
+        self.assertEqual(cbr_by_target["bb_put_loop"], 8)
+        self.assertEqual(cbr_by_target["bb_spin_wait"], 1)
+        self.assertLessEqual(cbr_by_target["bb_aux_tail"], 2)
+
+        # Verify human-readable semantic roles
+        self.assertEqual(blocks[1]["semantic_role"], "comm_put")
+        self.assertEqual(blocks[2]["semantic_role"], "comm_sync")
+
+    def test_host_launch_specs_extraction_and_l3_consumption(self):
+        from modules.framework_graph.src.dryrun_tracer import compute_l3_launch_geometry
+        from modules.kernel_isa.src.kernel_store import load_host_launch_specs
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "rootfs"
+            # 1. IO Host Code: SGLang moriep.py + MORI C++ header + Custom All-Reduce + FlyDSL JSON
+            moriep_p = root / "sgl-workspace" / "sglang" / "python" / "sglang" / "srt" / "layers" / "moe" / "token_dispatcher" / "moriep.py"
+            moriep_p.parent.mkdir(parents=True)
+            moriep_p.write_text(
+                'import os\n'
+                'SGLANG_MORI_SHMEM_HEAP_SIZE = os.getenv("SGLANG_MORI_SHMEM_HEAP_SIZE", "6G")\n'
+                'def build_mori_cfg():\n'
+                '    # decode low_latency config\n'
+                '    cfg = EpDispatchCombineConfig(\n'
+                '        kernel_type=EpDispatchCombineKernelType.IntraNode,\n'
+                '        block_num=64,\n'
+                '        warp_num_per_block=8,\n'
+                '        rdma_block_num=32,\n'
+                '        num_qp_per_pe=2,\n'
+                '        max_num_inp_token_per_rank=4096,\n'
+                '        max_token_type_size=2,\n'
+                '        use_external_inp_buf=True,\n'
+                '        quant_type="fp8",\n'
+                '    )\n'
+                '    return cfg\n',
+                encoding="utf-8",
+            )
+            mori_hpp = root / "sgl-workspace" / "mori" / "src" / "ops" / "dispatch_combine_v2" / "ep_intranode_kernel.hpp"
+            mori_hpp.parent.mkdir(parents=True)
+            mori_hpp.write_text(
+                'void launch_ep(int blockNum, int warpNumPerBlock) {\n'
+                '  hipLaunchKernelGGL(EpDispatchIntraNodeKernel, dim3(blockNum), dim3(warpNumPerBlock * 64), 0, stream, args);\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            ar_py = root / "sgl-workspace" / "aiter" / "aiter" / "ops" / "communication" / "custom_all_reduce.py"
+            ar_py.parent.mkdir(parents=True)
+            ar_py.write_text(
+                'max_blocks = 56\n'
+                'threads_per_block = 512\n'
+                'two_stage_threshold = 512 * 1024\n',
+                encoding="utf-8",
+            )
+            fly_json = root / "sgl-workspace" / "aiter" / "aiter" / "ops" / "flydsl" / "kernels" / "mega_moe_tuning_config" / "flydsl_gfx942_ep8.json"
+            fly_json.parent.mkdir(parents=True)
+            fly_json.write_text(
+                json.dumps({
+                    "dispatch": [{"tokens": 16, "block_num": 48, "warp_num_per_block": 8}],
+                    "combine": [{"tokens": 16, "block_num": 48, "warp_num_per_block": 8}],
+                }),
+                encoding="utf-8",
+            )
+
+            # 2. Compute Host Code: AITER tuned GEMM & FMoE CSVs, MLA host, FusedMoE host, RMSNorm/TopK host
+            cfg_dir = root / "sgl-workspace" / "aiter" / "aiter" / "configs"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "tuned_gemm.csv").write_text(
+                "cu_num,M,N,K,splitK,block_m,dtype,kernelName\n"
+                "304,16,7168,7168,4,64,fp8,Cijk_Alik_Bljk_FP8_splitK4\n"
+                "304,2048,7168,7168,1,128,fp8,Cijk_Alik_Bljk_FP8_128x128\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "tuned_fmoe.csv").write_text(
+                "cu_num,token,model_dim,inter_dim,expert,topk,block_m,ksplit,run_1stage,kernelName1\n"
+                "304,16,7168,2048,256,8,32,2,0,fmoe_fp8_g1u1_2stage_bm32\n",
+                encoding="utf-8",
+            )
+            (root / "sgl-workspace" / "aiter" / "aiter" / "mla.py").write_text(
+                "def mla_decode_fwd(num_kv_splits: int = 16, page_size: int = 1):\n"
+                "    max_kv_splits = 32\n"
+                "    threads_per_block = 256\n",
+                encoding="utf-8",
+            )
+            (root / "sgl-workspace" / "aiter" / "aiter" / "fused_moe.py").write_text(
+                "def fused_moe(block_size_M: int = 32, doweight_stage1: bool = False, use_nt: bool = True):\n"
+                "    pass\n",
+                encoding="utf-8",
+            )
+            ops_dir = root / "sgl-workspace" / "aiter" / "aiter" / "ops"
+            ops_dir.mkdir(parents=True, exist_ok=True)
+            (ops_dir / "rmsnorm.py").write_text("threads_per_block = 512\n", encoding="utf-8")
+            (ops_dir / "topk.py").write_text("threads_per_block = 256\n", encoding="utf-8")
+
+            # 3. AMDGPU .co with explicit .max_flat_workgroup_size & .reqd_workgroup_size
+            co_bytes = _build_amdgpu_co(
+                [{
+                    ".name": "mori_ep_dispatch_v2",
+                    ".vgpr_count": 88,
+                    ".sgpr_count": 64,
+                    ".agpr_count": 0,
+                    ".group_segment_fixed_size": 16384,
+                    ".max_flat_workgroup_size": 512,
+                    ".reqd_workgroup_size": [512, 1, 1],
+                    ".kernarg_segment_size": 128,
+                }],
+                e_flags=0x4C,
+            )
+            (root / "sgl-workspace" / "mori" / "mori_ep_dispatch_v2_gfx942.co").write_bytes(co_bytes)
+
+            out_dir = Path(td) / "cat_out"
+            out_dir.mkdir()
+            ingest._scan_local_rootfs(
+                rootfs=str(root),
+                out_dir=str(out_dir),
+                arch="gfx942",
+                pack_mode="full",
+                max_co_files=32,
+                max_co_mb=32,
+                catalog_id="test_host_specs_cat",
+            )
+
+            # Verify image_catalog.json & kernel_store.json extracted fields
+            cat = json.loads((out_dir / "image_catalog.json").read_text(encoding="utf-8"))
+            ks = json.loads((out_dir / "kernel_store.json").read_text(encoding="utf-8"))
+            self.assertEqual(cat["comm_inventory"]["init_params"]["mori_shmem_static_heap_gb"], 6.0)
+            self.assertEqual(cat["comm_inventory"]["init_params"]["mori_shmem_heap_source"], "image_host_code")
+
+            hls = cat["host_launch_specs"]
+            self.assertEqual(hls["io"]["mori_ep"]["block_num_default"], 64)
+            self.assertEqual(hls["io"]["mori_ep"]["warp_num_per_block"], 8)
+            self.assertEqual(hls["io"]["mori_ep"]["rdma_block_num"], 32)
+            self.assertEqual(hls["io"]["mori_ep"]["num_qp_per_pe"], 2)
+            self.assertTrue(hls["io"]["mori_ep"]["hip_launches"])
+            self.assertEqual(hls["io"]["custom_all_reduce"]["max_blocks"], 56)
+            self.assertEqual(hls["io"]["custom_all_reduce"]["threads_per_block"], 512)
+            self.assertEqual(hls["io"]["custom_all_reduce"]["two_stage_threshold_bytes"], 524288)
+            self.assertEqual(hls["compute"]["aiter_gemm"]["total_rows"], 2)
+            self.assertEqual(hls["compute"]["aiter_fmoe"]["total_rows"], 1)
+            self.assertEqual(hls["compute"]["mla_attention"]["num_kv_splits_default"], 16)
+            self.assertEqual(hls["compute"]["fused_moe_host"]["default_block_m"], 32)
+            self.assertEqual(hls["compute"]["elementwise_host"]["rmsnorm_threads_per_block"], 512)
+
+            mori_co_entry = next(e for e in ks["entries"] if e["role"] == "mori_comm")
+            self.assertEqual(mori_co_entry["max_flat_workgroup_size"], 512)
+            self.assertEqual(mori_co_entry["reqd_workgroup_size"], [512, 1, 1])
+            self.assertEqual(mori_co_entry["kernarg_segment_size"], 128)
+            self.assertEqual(mori_co_entry["waves_per_block"], 8)
+
+            # Verify L3 compute_l3_launch_geometry consumes every extracted Compute & IO host spec!
+            loaded_specs = load_host_launch_specs(catalog_dir=str(out_dir), include_io_ground_truth=False)
+            model_stub = {"H": 7168, "n_heads": 16, "n_routed_experts": 256, "topk": 8, "moe_inter": 2048}
+
+            g_mori = compute_l3_launch_geometry(
+                {"name": "ep_dispatch", "op_type": "comm_ep_dispatch", "params": {"ngpu": 8}},
+                model=model_stub, batch_tokens=16, host_specs=loaded_specs,
+            )
+            self.assertEqual(g_mori["grid"], [64, 1, 1])
+            self.assertEqual(g_mori["block"], [512, 1, 1])
+            self.assertEqual(g_mori["waves_per_block"], 8)
+            self.assertEqual(g_mori["source"], "image_host_mori")
+
+            g_ar = compute_l3_launch_geometry(
+                {"name": "tp_allreduce", "op_type": "comm_tp_allreduce", "params": {"ngpu": 8}},
+                model=model_stub, batch_tokens=16, host_specs=loaded_specs,
+            )
+            self.assertEqual(g_ar["grid"], [56, 1, 1])
+            self.assertEqual(g_ar["block"], [512, 1, 1])
+            self.assertEqual(g_ar["source"], "image_host_allreduce")
+
+            g_gemm = compute_l3_launch_geometry(
+                {"name": "o_proj", "op_type": "gemm", "params": {"N": 7168, "K": 7168, "precision": "fp8"}},
+                model=model_stub, batch_tokens=16, host_specs=loaded_specs,
+            )
+            self.assertEqual(g_gemm["grid"][2], 4)
+            self.assertEqual(g_gemm["tile"][0], 64)
+            self.assertEqual(g_gemm["source"], "image_aiter_tuned_csv")
+            self.assertEqual(g_gemm.get("tuned_kernel"), "Cijk_Alik_Bljk_FP8_splitK4")
+
+            g_fmoe = compute_l3_launch_geometry(
+                {"name": "moe_stage1", "op_type": "fmoe", "params": {"experts_per_gpu": 32, "topk": 8, "moe_inter_local": 2048}},
+                model=model_stub, batch_tokens=16, host_specs=loaded_specs,
+            )
+            self.assertEqual(g_fmoe["tile"][0], 32)
+            self.assertEqual(g_fmoe["grid"][2], 2)
+            self.assertEqual(g_fmoe["source"], "image_aiter_tuned_csv")
+
+            g_mla = compute_l3_launch_geometry(
+                {"name": "mla_decode", "op_type": "mla_attn", "params": {"heads_local": 16}},
+                model=model_stub, batch_tokens=16, seq_len=2048, host_specs=loaded_specs,
+            )
+            self.assertEqual(g_mla["grid"][2], 16)
+            self.assertEqual(g_mla["block"], [256, 1, 1])
+            self.assertEqual(g_mla["source"], "image_aiter_mla_host")
+
+            g_norm = compute_l3_launch_geometry(
+                {"name": "input_rmsnorm", "op_type": "glue", "params": {"H": 2048}},
+                model=model_stub, batch_tokens=16, host_specs=loaded_specs,
+            )
+            self.assertEqual(g_norm["block"], [512, 1, 1])
+            self.assertEqual(g_norm["source"], "image_host_elementwise")
 
 
 if __name__ == "__main__":
     unittest.main()
+
+

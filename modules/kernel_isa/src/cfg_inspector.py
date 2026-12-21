@@ -486,6 +486,477 @@ def _parse_extra_l1_counters(raw_stdout: str) -> Dict[str, int]:
     return out
 
 
+def _classify_block_semantics(
+    b: Dict[str, Any],
+    comm_anns: List[Dict[str, Any]],
+    is_spin_wait: bool,
+    is_comm_kernel: bool,
+    loop_kind: str = "",
+) -> Tuple[str, str, str, str, str]:
+    """Return (semantic_role, title_en, title_zh, summary_en, summary_zh) for a CFG basic block."""
+    mix = b.get("inst_mix", {})
+    mfma = int(mix.get("MFMA", 0))
+    vmem = int(mix.get("VMEM", 0))
+    lds = int(mix.get("LDS", 0))
+    alu = int(mix.get("ALU", 0))
+    salu = int(mix.get("SALU", 0))
+    sync = int(mix.get("SYNC", 0))
+    insts = int(b.get("inst_count", 0))
+    prims = [str(a.get("primitive", "")) for a in comm_anns]
+    has_put = any(p in ("put", "put_signal", "sdma_put", "atomic_add") for p in prims)
+    has_get = any(p in ("get", "peer_load", "ld_peer") for p in prims)
+    has_sig = any(p in ("put_signal", "signal", "fence", "atomic_ret") for p in prims)
+    has_wait = is_spin_wait or any(p == "wait_until" for p in prims)
+
+    # Check raw ops in sample_ops for ST vs LD/ATOMIC hints
+    sample_ops = b.get("sample_ops") or []
+    n_st = sum(1 for o in sample_ops if o.get("op") == "ST")
+    n_ld = sum(1 for o in sample_ops if o.get("op") in ("LD", "ASYNC"))
+    n_atom = sum(1 for o in sample_ops if o.get("op") == "ATOMIC")
+    n_bar = sum(1 for o in sample_ops if o.get("op") == "BARRIER")
+
+    if has_wait:
+        return (
+            "comm_sync",
+            "Spin-Wait Sync Poll",
+            "跨卡同步轮询等待",
+            f"Polls readiness flag/counter ({insts} insts) until peer GPU signals arrival; folded to ×1 causal wait in HTR.",
+            f"轮询对端 GPU 就绪标志/计数器（{insts} 条指令），等待数据到达；在 HTR 中折叠为 ×1 因果等待。",
+        )
+
+    if b.get("is_entry") and mfma == 0 and not has_put and not has_get:
+        return (
+            "prologue",
+            "Prologue & Arg Setup",
+            "入口参数与地址初始化",
+            f"Reads kernarg pointers, computes CTA/wave tile offsets ({salu} SALU, {alu} VALU, {vmem} VMEM).",
+            f"读取 kernarg 指针并计算线程块/Tile 地址偏移（{salu} 条标量、{alu} 条向量、{vmem} 条访存）。",
+        )
+
+    if b.get("is_exit") and mfma == 0 and (n_st > 0 or insts <= 32):
+        if n_st > 0:
+            return (
+                "epilogue",
+                "Output Store & Exit",
+                "结果写回显存与退出",
+                f"Writes final tile results to HBM ({n_st} stores, {sync} syncs) and terminates wave (s_endpgm).",
+                f"将计算结果写回显存（{n_st} 条 Store，{sync} 条同步）并结束 Wave 执行（s_endpgm）。",
+            )
+        return (
+            "epilogue",
+            "Kernel Epilogue & Exit",
+            "尾部收尾与退出",
+            f"Finalizes wave state ({insts} insts) and exits kernel cleanly.",
+            f"完成尾部状态清理（{insts} 条指令）并退出 Kernel。",
+        )
+
+    if mfma >= 4 or (mfma > 0 and b.get("in_primary_loop")):
+        overlap_parts_en = []
+        overlap_parts_zh = []
+        if vmem > 0:
+            overlap_parts_en.append(f"{vmem} HBM ops")
+            overlap_parts_zh.append(f"{vmem} 条 HBM 访存")
+        if lds > 0:
+            overlap_parts_en.append(f"{lds} LDS ops")
+            overlap_parts_zh.append(f"{lds} 条 LDS 共享内存")
+        ov_en = f" overlapped with {', '.join(overlap_parts_en)}" if overlap_parts_en else ""
+        ov_zh = f"，并与 {'、'.join(overlap_parts_zh)} 重叠隐藏延迟" if overlap_parts_zh else ""
+        return (
+            "compute_mfma",
+            "MFMA Tensor Compute",
+            "MFMA 矩阵核心计算",
+            f"Executes {mfma} matrix-core MFMA instructions{ov_en}.",
+            f"执行 {mfma} 条矩阵核心 MFMA 乘加指令{ov_zh}。",
+        )
+
+    if is_comm_kernel or has_put or has_get or has_sig or n_atom > 0:
+        if has_put or (is_comm_kernel and n_st > 0 and n_st >= n_ld):
+            return (
+                "comm_put",
+                "Peer Dispatch / Put",
+                "跨卡数据发送 (Put)",
+                f"Writes token/activation payload to peer GPU buffer ({vmem} VMEM, {n_atom} atomics, {sync} syncs).",
+                f"向目标 GPU 对端缓冲区写入 Token/激活载荷（{vmem} 条访存，{n_atom} 条原子操作，{sync} 条同步）。",
+            )
+        if has_get or (is_comm_kernel and n_ld > 0):
+            return (
+                "comm_get",
+                "Peer Gather / Reduce",
+                "跨卡数据拉取与规约",
+                f"Fetches remote peer buffers ({n_ld} loads) and performs local vector reduction ({alu} VALU).",
+                f"从对端 GPU 拉取数据（{n_ld} 条 Load）并执行本地向量规约（{alu} 条 VALU）。",
+            )
+        if has_sig or n_atom > 0 or n_bar > 0:
+            return (
+                "comm_sync",
+                "Atomic Signal & Fence",
+                "原子信号通知与栅栏",
+                f"Flushes memory visibility and signals peer completion ({n_atom} atomics, {sync} wait/barrier).",
+                f"刷新内存可见性并向对端发送完成信号（{n_atom} 条原子操作，{sync} 条栅栏/等待）。",
+            )
+
+    if lds >= 4 and lds >= vmem:
+        return (
+            "lds_stage",
+            "LDS Shared-Mem Stage",
+            "LDS 共享内存数据重排",
+            f"Stages/transposes data tiles through on-chip LDS ({lds} LDS ops, {sync} sync/barriers).",
+            f"通过片上 LDS 共享内存进行 Tile 暂存与重排（{lds} 条 LDS 指令，{sync} 条同步/屏障）。",
+        )
+
+    if vmem >= 4 and n_st > n_ld:
+        return (
+            "epilogue",
+            "HBM Tile Writeback",
+            "HBM 结果写回",
+            f"Stores computed output tiles back to HBM ({n_st} stores, {alu} VALU epilogue ops).",
+            f"将计算完成的输出 Tile 写回 HBM（{n_st} 条写指令，{alu} 条后处理向量指令）。",
+        )
+
+    if vmem >= 3:
+        return (
+            "mem_load",
+            "HBM Load / Prefetch",
+            "显存数据加载与预取",
+            f"Prefetches weights/activations from HBM into registers/LDS ({vmem} VMEM, {sync} waitcnt).",
+            f"从 HBM 预取权重或激活数据至寄存器/LDS（{vmem} 条访存，{sync} 条等待）。",
+        )
+
+    if alu >= 4:
+        return (
+            "compute_mfma",
+            "Vector ALU / Norm / Quant",
+            "向量计算 / 归一化 / 量化",
+            f"Runs elementwise vector math, normalization, or quantization ({alu} VALU, {salu} SALU).",
+            f"执行逐元素向量运算、归一化或量化转换（{alu} 条 VALU，{salu} 条 SALU）。",
+        )
+
+    if loop_kind == "aux_loop":
+        return (
+            "branch_ctrl",
+            "Auxiliary Control Loop",
+            "辅助控制/收尾循环",
+            f"Lightweight control/index update block ({insts} insts: {salu} SALU, {sync} sync).",
+            f"轻量级控制与索引更新块（{insts} 条指令：{salu} 条标量，{sync} 条同步）。",
+        )
+
+    return (
+        "branch_ctrl",
+        "Control & Bounds Check",
+        "分支判断与边界检查",
+        f"Evaluates branch condition, tile bounds, or barrier synchronization ({insts} insts).",
+        f"执行分支条件判断、Tile 边界检查或同步控制（{insts} 条指令）。",
+    )
+
+
+def _refine_loops_and_semantics(
+    ops: List[Dict[str, Any]],
+    blocks: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+    comm_ir: Optional[Dict[str, Any]],
+    loop_iters: int,
+    primary_loop_only: bool,
+    co_filename: str,
+) -> Dict[str, Any]:
+    """
+    Distinguish spin-wait polling loops, primary compute/comm payload loops, and auxiliary
+    tail loops BEFORE emitting `.htr`, and attach plain-language semantics to every BB.
+    """
+    is_comm_kernel = bool(
+        comm_ir and comm_ir.get("kernel_family") not in (None, "", "generic_compute", "pure_compute")
+    ) or any(k in co_filename.lower() for k in ("mori", "rccl", "nccl", "allreduce", "deepep", "rocshmem", "ep_"))
+
+    folded_wait_ids = {
+        str(fw.get("block_id", ""))
+        for fw in (comm_ir.get("folded_waits") or [])
+        if isinstance(fw, dict) and fw.get("block_id")
+    } if isinstance(comm_ir, dict) else set()
+
+    anns_by_block: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    if isinstance(comm_ir, dict):
+        for ann in comm_ir.get("annotations") or []:
+            if isinstance(ann, dict) and ann.get("block_id"):
+                anns_by_block[str(ann["block_id"])].append(ann)
+
+    # Identify all loop back-edges and score their payload work
+    back_edges = [e for e in edges if e.get("kind") == "loop_back" and e.get("is_back_edge")]
+    block_by_id = {b["id"]: b for b in blocks}
+
+    # Map block index & label/target -> terminating loop CBR op in `ops`
+    block_cbr_op_ref: Dict[int, Dict[str, Any]] = {}
+    cbr_by_target_label: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    cur_blk_idx = 0
+    in_ops = False
+    for ins in ops:
+        op_name = ins.get("op", "")
+        if op_name == "LABEL":
+            if in_ops:
+                cur_blk_idx += 1
+                in_ops = False
+            continue
+        in_ops = True
+        if op_name in ("BR", "CBR", "EXIT"):
+            if op_name == "CBR" and (ins.get("mode") == "loop" or "trip" in ins):
+                block_cbr_op_ref[cur_blk_idx] = ins
+                tgt = str(ins.get("target") or "")
+                if tgt:
+                    cbr_by_target_label[tgt].append(ins)
+            cur_blk_idx += 1
+            in_ops = False
+
+    def _is_spin_wait_loop(h_idx: int, l_idx: int) -> bool:
+        if h_idx > l_idx:
+            return False
+        span_blocks = blocks[h_idx : l_idx + 1]
+        if any(b["id"] in folded_wait_ids for b in span_blocks):
+            return True
+        if len(span_blocks) > 2:
+            return False
+        tot_insts = sum(int(b.get("inst_count", 0)) for b in span_blocks)
+        tot_mfma = sum(int(b.get("inst_mix", {}).get("MFMA", 0)) for b in span_blocks)
+        tot_vmem = sum(int(b.get("inst_mix", {}).get("VMEM", 0)) for b in span_blocks)
+        tot_sync = sum(int(b.get("inst_mix", {}).get("SYNC", 0)) for b in span_blocks)
+        n_st = sum(
+            1
+            for b in span_blocks
+            for o in (b.get("sample_ops") or [])
+            if o.get("op") == "ST"
+        )
+        n_ld_atom = sum(
+            1
+            for b in span_blocks
+            for o in (b.get("sample_ops") or [])
+            if o.get("op") in ("LD", "ATOMIC")
+        )
+        # Tight poll loop: small body, no MFMA, no bulk stores, reads/waits on flag
+        if tot_mfma == 0 and tot_insts <= 24 and n_st == 0 and (n_ld_atom > 0 or (is_comm_kernel and tot_vmem > 0 and tot_sync > 0)):
+            return True
+        return False
+
+    # First pass: detect spin-waits and pick the single dominant payload loop if no MFMA primary loop exists
+    spin_edge_ids = set()
+    non_spin_loops: List[Tuple[Dict[str, Any], float]] = []
+    for e in back_edges:
+        h_idx = int(e["dst_idx"])
+        l_idx = int(e["src_idx"])
+        if _is_spin_wait_loop(h_idx, l_idx):
+            spin_edge_ids.add(e["id"])
+        else:
+            span = blocks[h_idx : l_idx + 1] if h_idx <= l_idx else [blocks[l_idx]]
+            score = sum(
+                int(b["inst_mix"]["MFMA"]) * 8.0
+                + int(b["inst_mix"]["VMEM"]) * 3.0
+                + int(b["inst_mix"]["LDS"]) * 2.0
+                + int(b["inst_count"]) * 0.5
+                for b in span
+            )
+            non_spin_loops.append((e, score))
+
+    # Pick dominant primary loop edge
+    primary_edge_id: Optional[str] = None
+    for e, _sc in sorted(non_spin_loops, key=lambda x: -x[1]):
+        h_idx, l_idx = int(e["dst_idx"]), int(e["src_idx"])
+        if any(blocks[i].get("in_primary_loop") for i in range(min(h_idx, l_idx), max(h_idx, l_idx) + 1)):
+            primary_edge_id = e["id"]
+            break
+    if primary_edge_id is None and non_spin_loops:
+        primary_edge_id = max(non_spin_loops, key=lambda x: x[1])[0]["id"]
+        # Mark its blocks as in_primary_loop for comm kernels without MFMA
+        pe = next(e for e, _ in non_spin_loops if e["id"] == primary_edge_id)
+        for i in range(min(int(pe["dst_idx"]), int(pe["src_idx"])), max(int(pe["dst_idx"]), int(pe["src_idx"])) + 1):
+            blocks[i]["in_primary_loop"] = True
+
+    # Ensure spin-wait blocks are NOT erroneously flagged as primary compute loop
+    for e in back_edges:
+        if e["id"] in spin_edge_ids:
+            for i in range(min(int(e["dst_idx"]), int(e["src_idx"])), max(int(e["dst_idx"]), int(e["src_idx"])) + 1):
+                blocks[i]["in_primary_loop"] = False
+
+    loop_intervals_refined: List[Tuple[int, int, int]] = []
+    loop_records: List[Dict[str, Any]] = []
+    spin_block_ids = set(folded_wait_ids)
+    block_loop_kind: Dict[str, str] = {}
+
+    for e in back_edges:
+        h_idx = int(e["dst_idx"])
+        l_idx = int(e["src_idx"])
+        span = blocks[min(h_idx, l_idx) : max(h_idx, l_idx) + 1]
+        span_mfma = sum(int(b["inst_mix"]["MFMA"]) for b in span)
+        span_insts = sum(int(b["inst_count"]) for b in span)
+
+        if e["id"] in spin_edge_ids:
+            lkind = "spin_wait"
+            new_trip = 1
+            trip_src = "folded_spin_wait"
+            e_label = "spin-wait ×1"
+            exp_en = "Peer sync polling loop — folded to ×1 causal wait instead of repeating fixed iterations."
+            exp_zh = "对端同步轮询等待循环 —— 自动折叠为 ×1 因果等待，不再机械套用 8 次迭代。"
+            for b in span:
+                spin_block_ids.add(b["id"])
+                block_loop_kind[b["id"]] = lkind
+        elif e["id"] == primary_edge_id:
+            lkind = "primary_compute" if span_mfma > 0 else ("comm_payload" if is_comm_kernel else "primary_compute")
+            new_trip = loop_iters
+            trip_src = "runtime_kernarg_param"
+            e_label = f"{'K-loop' if lkind == 'primary_compute' else 'payload'} ×{new_trip}"
+            if lkind == "comm_payload":
+                exp_en = (
+                    f"Main MoE/comm payload transfer loop — static ELF reads token/hidden bounds from runtime kernarg; "
+                    f"using Loop Iters={new_trip}."
+                )
+                exp_zh = (
+                    f"主通信载荷搬运循环 —— 静态 .co 二进制的循环次数来自运行时 kernarg（token 数/隐藏维），"
+                    f"当前按左侧 Loop Iters={new_trip} 展开。"
+                )
+            else:
+                exp_en = (
+                    f"Primary compute mainloop — static ELF reads K/KV reduction bound from runtime kernarg; "
+                    f"using Loop Iters={new_trip}."
+                )
+                exp_zh = (
+                    f"核心计算主循环 —— 静态 .co 的规约维度来自运行时 kernarg，当前按 Loop Iters={new_trip} 展开。"
+                )
+            for b in span:
+                block_loop_kind[b["id"]] = lkind
+        else:
+            lkind = "aux_loop"
+            # Non-primary helper/tail/reduction loops should NOT all inherit loop_iters=8
+            if primary_loop_only or span_insts <= 14:
+                new_trip = 1
+            else:
+                new_trip = min(2, max(1, loop_iters))
+            trip_src = "inferred_aux_tail"
+            e_label = f"aux ×{new_trip}"
+            exp_en = f"Auxiliary/tail loop ({span_insts} insts) — capped at ×{new_trip} so non-hot cleanup loops do not distort trace weight."
+            exp_zh = f"辅助/收尾循环（{span_insts} 条指令）—— 自动限制为 ×{new_trip}，避免非热点循环误用主循环迭代次数。"
+            for b in span:
+                block_loop_kind.setdefault(b["id"], lkind)
+
+        e["trip"] = new_trip
+        e["loop_kind"] = lkind
+        e["trip_source"] = trip_src
+        e["label"] = e_label
+        e["prob"] = round(new_trip / float(new_trip + 1), 4)
+
+        latch_blk = blocks[l_idx]
+        if latch_blk["terminator"]["kind"] == "cbr_loop":
+            latch_blk["terminator"]["trip"] = new_trip
+            latch_blk["terminator"]["prob"] = e["prob"]
+            latch_blk["terminator"]["loop_kind"] = lkind
+            latch_blk["terminator"]["trip_source"] = trip_src
+        updated_cbr = False
+        if l_idx in block_cbr_op_ref:
+            cand = block_cbr_op_ref[l_idx]
+            hdr_labels = {blocks[h_idx]["label"], *(blocks[h_idx].get("aliases") or [])}
+            if not cand.get("target") or cand.get("target") in hdr_labels:
+                cand["trip"] = new_trip
+                cand["loop_kind"] = lkind
+                updated_cbr = True
+        if not updated_cbr:
+            hdr_labels = [blocks[h_idx]["label"], *(blocks[h_idx].get("aliases") or [])]
+            for lbl in hdr_labels:
+                for cand in cbr_by_target_label.get(lbl, []):
+                    cand["trip"] = new_trip
+                    cand["loop_kind"] = lkind
+                    updated_cbr = True
+
+        if h_idx <= l_idx:
+            loop_intervals_refined.append((h_idx, l_idx, new_trip))
+
+        loop_records.append({
+            "edge_id": e["id"],
+            "header_id": blocks[h_idx]["id"],
+            "header_label": blocks[h_idx]["label"],
+            "latch_id": latch_blk["id"],
+            "latch_label": latch_blk["label"],
+            "loop_kind": lkind,
+            "trip": new_trip,
+            "trip_source": trip_src,
+            "explanation_en": exp_en,
+            "explanation_zh": exp_zh,
+        })
+
+    # Recompute est_exec_count and est_cycle_share_pct using refined loop trips
+    n_blocks = len(blocks)
+    fwd_out: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for e in edges:
+        if not e.get("is_back_edge"):
+            fwd_out[int(e["src_idx"])].append(e)
+
+    base_prob = [0.0] * n_blocks
+    if n_blocks > 0:
+        base_prob[0] = 1.0
+        for i in range(n_blocks):
+            p_i = base_prob[i]
+            if p_i <= 1e-9:
+                continue
+            outs = fwd_out.get(i, [])
+            if blocks[i]["terminator"]["kind"] == "cbr_loop":
+                for e in outs:
+                    base_prob[int(e["dst_idx"])] = min(1.0, base_prob[int(e["dst_idx"])] + p_i)
+            else:
+                for e in outs:
+                    ep = float(e.get("prob", 1.0))
+                    base_prob[int(e["dst_idx"])] = min(1.0, base_prob[int(e["dst_idx"])] + p_i * ep)
+
+    loop_mult = [1.0] * n_blocks
+    for h_idx, l_idx, trip in loop_intervals_refined:
+        factor = float(trip + 1)
+        for i in range(h_idx, l_idx + 1):
+            loop_mult[i] = min(10000.0, loop_mult[i] * factor)
+
+    total_weighted_work = 0.0
+    for i, b in enumerate(blocks):
+        est_exec = round(base_prob[i] * loop_mult[i], 3)
+        b["est_exec_count"] = est_exec
+        total_weighted_work += est_exec * max(1.0, float(b["weighted_cost"]))
+
+    for b in blocks:
+        work = b["est_exec_count"] * max(1.0, float(b["weighted_cost"]))
+        b["est_cycle_share_pct"] = round((work / total_weighted_work) * 100.0, 2) if total_weighted_work > 0 else 0.0
+        role, title_en, title_zh, sum_en, sum_zh = _classify_block_semantics(
+            b,
+            anns_by_block.get(b["id"], []),
+            is_spin_wait=(b["id"] in spin_block_ids),
+            is_comm_kernel=is_comm_kernel,
+            loop_kind=block_loop_kind.get(b["id"], ""),
+        )
+        b["semantic_role"] = role
+        b["semantic_title"] = title_en
+        b["semantic_title_zh"] = title_zh
+        b["semantic_summary"] = sum_en
+        b["semantic_summary_zh"] = sum_zh
+
+    for e in edges:
+        s_idx = int(e["src_idx"])
+        if e.get("kind") == "loop_back":
+            trip = max(1, int(e.get("trip", 1)))
+            outer_mult = loop_mult[s_idx] / float(trip + 1) if loop_mult[s_idx] >= (trip + 1) else 1.0
+            e["est_traversals"] = round(base_prob[s_idx] * outer_mult * trip, 2)
+        elif blocks[s_idx]["terminator"]["kind"] == "cbr_loop":
+            trip = max(1, int(blocks[s_idx]["terminator"]["trip"]))
+            outer_mult = loop_mult[s_idx] / float(trip + 1) if loop_mult[s_idx] >= (trip + 1) else 1.0
+            e["est_traversals"] = round(base_prob[s_idx] * outer_mult, 2)
+        else:
+            e["est_traversals"] = round(blocks[s_idx]["est_exec_count"] * float(e.get("prob", 1.0)), 2)
+
+    return {
+        "total_loops": len(loop_records),
+        "primary_loops": sum(1 for r in loop_records if r["loop_kind"] in ("primary_compute", "comm_payload")),
+        "spin_wait_loops": sum(1 for r in loop_records if r["loop_kind"] == "spin_wait"),
+        "aux_loops": sum(1 for r in loop_records if r["loop_kind"] == "aux_loop"),
+        "why_runtime_param_en": (
+            "Static AMDGPU .co ELFs read dynamic loop bounds (tokens, hidden_dim, K tiles) from runtime kernarg registers. "
+            "Spin-wait polls are auto-folded to ×1 and auxiliary/tail loops to ×1–2; only the primary loop uses Loop Iters."
+        ),
+        "why_runtime_param_zh": (
+            "静态 .co 二进制中循环次数由运行时 kernarg 参数决定（如 token 数、隐藏维或 K 分块）。"
+            "现已自动将轮询等待循环折叠为 ×1、辅助收尾循环压为 ×1–2，仅主循环采用左侧 Loop Iters 运行时参数。"
+        ),
+        "loops": loop_records,
+    }
+
+
 def extract_kernel_cfg(
     co_path: str,
     loop_iters: int = 8,
@@ -515,7 +986,7 @@ def extract_kernel_cfg(
     ctas = max(1, min(256, int(ctas)))
     waves_per_cta = max(1, min(16, int(waves_per_cta)))
 
-    meta, ops, summary = parse_co_file_cached(
+    meta, cached_ops, summary = parse_co_file_cached(
         resolved,
         loop_iters=loop_iters,
         cfg_mode=True,
@@ -523,6 +994,8 @@ def extract_kernel_cfg(
         primary_loop_only=bool(primary_loop_only),
         kernel_filter=kernel_filter,
     )
+    # Copy ops before per-loop semantic refinement so we never mutate the LRU cache
+    ops = [dict(o) for o in cached_ops]
 
     try:
         primary_loop_info = inspect_co_primary_loop(resolved, kernel_filter=kernel_filter)
@@ -537,7 +1010,32 @@ def extract_kernel_cfg(
         out_comm_ops=block_comm_ops,
     )
 
-    # Emit compact .htr CFG trace (to out_dir if given, otherwise temp file)
+    hsaco_meta = parse_hsaco_metadata(resolved)
+    hsaco_summary = summarize_hsaco_meta(hsaco_meta)
+    real_lds_bytes = int(meta.get("lds_bytes", 0)) or int(hsaco_summary.get("lds_bytes", 0))
+
+    comm_ir = annotate_cfg_with_comm_ir(
+        blocks,
+        edges,
+        co_filename=os.path.basename(resolved),
+        kernel_role=str(meta.get("kernel_name", os.path.basename(resolved)) or ""),
+        lds_bytes=real_lds_bytes,
+        has_dwarf=bool(hsaco_summary.get("has_dwarf")),
+        block_ops_map=block_comm_ops,
+        hsaco_meta=hsaco_meta,
+    )
+
+    loop_diagnostics = _refine_loops_and_semantics(
+        ops=ops,
+        blocks=blocks,
+        edges=edges,
+        comm_ir=comm_ir,
+        loop_iters=loop_iters,
+        primary_loop_only=bool(primary_loop_only),
+        co_filename=os.path.basename(resolved),
+    )
+
+    # Emit compact .htr CFG trace AFTER loop refinement (to out_dir if given, otherwise temp file)
     cleanup_tmp = False
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
@@ -639,9 +1137,6 @@ def extract_kernel_cfg(
         p_end = max(b["end_pc_int"] for b in primary_blocks)
         primary_loop_pc = f"0x{p_start:04x}..0x{p_end:04x}"
 
-    hsaco_meta = parse_hsaco_metadata(resolved)
-    hsaco_summary = summarize_hsaco_meta(hsaco_meta)
-    real_lds_bytes = int(meta.get("lds_bytes", 0)) or int(hsaco_summary.get("lds_bytes", 0))
     avail_kernels: List[str] = []
     for km in (hsaco_meta.get("kernels") or []):
         if isinstance(km, dict):
@@ -658,6 +1153,44 @@ def extract_kernel_cfg(
                     avail_kernels.append(clean_fn)
         except Exception:
             pass
+
+    # Derive recommended CTA/wave launch geometry from AMDHSA ELF metadata + extracted image host specs
+    rec_ctas = ctas
+    rec_waves = waves_per_cta
+    rec_threads = int(hsaco_summary.get("max_flat_workgroup_size") or 0)
+    rec_wf = int(hsaco_summary.get("wavefront_size") or 64)
+    rec_source = "user_param"
+    rec_detail = ""
+    if rec_threads > 0:
+        rec_waves = max(1, min(16, rec_threads // max(1, rec_wf)))
+        rec_source = "hsaco_elf_metadata"
+        rec_detail = f"AMDHSA max_flat_workgroup_size={rec_threads} (wf={rec_wf})"
+    try:
+        from .kernel_store import (
+            infer_kernel_metadata,
+            lookup_allreduce_launch_config,
+            lookup_mori_launch_config,
+        )
+        km_role = infer_kernel_metadata(os.path.basename(resolved), symbol=str(meta.get("kernel_name") or "")).get("role", "")
+        if km_role == "mori_comm":
+            ph = "combine" if "combine" in f"{os.path.basename(resolved)} {meta.get('kernel_name', '')}".lower() else "dispatch"
+            mc = lookup_mori_launch_config(phase=ph)
+            if mc:
+                rec_ctas = int(mc["ctas"])
+                rec_waves = int(mc["waves_per_block"])
+                rec_threads = int(mc["threads_per_block"])
+                rec_source = str(mc["source"])
+                rec_detail = str(mc.get("detail") or "")
+        elif km_role in ("comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt"):
+            ac = lookup_allreduce_launch_config()
+            if ac:
+                rec_ctas = int(ac["ctas"])
+                rec_waves = int(ac["waves_per_block"])
+                rec_threads = int(ac["threads_per_block"])
+                rec_source = str(ac["source"])
+                rec_detail = str(ac.get("detail") or "")
+    except Exception:
+        pass
 
     result: Dict[str, Any] = {
         "metadata": {
@@ -683,6 +1216,15 @@ def extract_kernel_cfg(
             "prim_exit_guards": int((primary_loop_info or {}).get("prim_exit_guards", 0)),
             "raw_edges": int(summary.get("raw_edges", 0)),
             "summary": {k: int(v) for k, v in summary.items() if isinstance(v, (int, float))},
+            "loop_diagnostics": loop_diagnostics,
+            "recommended_launch": {
+                "ctas": rec_ctas,
+                "waves_per_cta": rec_waves,
+                "threads_per_block": rec_threads if rec_threads > 0 else rec_waves * rec_wf,
+                "max_flat_workgroup_size": int(hsaco_summary.get("max_flat_workgroup_size") or 0),
+                "source": rec_source,
+                "detail": rec_detail,
+            },
             "params": {
                 "loop_iters": loop_iters,
                 "branch_prob": branch_prob,
@@ -697,16 +1239,7 @@ def extract_kernel_cfg(
         "blocks": blocks,
         "edges": edges,
         "kernarg_metadata": hsaco_summary,
-        "comm_ir": annotate_cfg_with_comm_ir(
-            blocks,
-            edges,
-            co_filename=os.path.basename(resolved),
-            kernel_role=str(meta.get("kernel_name", os.path.basename(resolved)) or ""),
-            lds_bytes=real_lds_bytes,
-            has_dwarf=bool(hsaco_summary.get("has_dwarf")),
-            block_ops_map=block_comm_ops,
-            hsaco_meta=hsaco_meta,
-        ),
+        "comm_ir": comm_ir,
         "l1_overlay": l1_overlay,
         "l1_error": l1_error,
         "htr_preview": {

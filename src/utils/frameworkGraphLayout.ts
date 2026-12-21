@@ -256,12 +256,12 @@ export function computePyTorchDagLayout(
     };
   }
 
-  const NODE_W = 228;
-  const NODE_H = 88;
-  const COL_GAP = 42;
-  const ROW_GAP = 32;
+  const NODE_W = 188;
+  const NODE_H = 54;
+  const COL_GAP = 44;
+  const ROW_GAP = 26;
   const PAD_X = 24;
-  const PAD_Y = 26;
+  const PAD_Y = 24;
 
   // Assign stable IDs
   const idList = ops.map((op, idx) => op.op_id || `op_${idx}_${op.name}`);
@@ -295,10 +295,9 @@ export function computePyTorchDagLayout(
     byLayer.set(d, list);
   });
 
-  // Wrap long DAG chains cleanly into 4-column horizontal bands so all operators are visible
-  // at 100% zoom on desktop without 5x horizontal scrolling, while parallel forks occupy distinct lanes within each band.
-  const COLS_PER_BAND = 4;
-  const BAND_GAP = 42;
+  // Wrap long DAG chains cleanly into 5-column horizontal bands for a sleek node-and-arrow diagram
+  const COLS_PER_BAND = 5;
+  const BAND_GAP = 38;
   const maxLayer = Math.max(...depths, 0);
   const numBands = Math.floor(maxLayer / COLS_PER_BAND) + 1;
 
@@ -682,3 +681,394 @@ export function buildModelArchitectureDiagram(
     stages,
   };
 }
+
+// ============================================================================
+// Pure-SVG Node-and-Arrow Layout for Model Architecture
+// ============================================================================
+
+export interface ModelArchSvgNode {
+  id: string;
+  stageId: string;
+  title: string;
+  shortLabel: string;
+  subLabel: string;
+  category: ModelArchSubBlock['category'];
+  block: ModelArchSubBlock;
+  stageTitle: string;
+  stageBadge: string;
+  repeatCount: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ModelArchSvgEdge {
+  id: string;
+  fromId: string;
+  toId: string;
+  kind: 'main' | 'residual' | 'stage_link' | 'branch';
+  label?: string;
+  path: string;
+  labelX?: number;
+  labelY?: number;
+}
+
+export interface ModelArchSvgGroup {
+  id: string;
+  title: string;
+  badge: string;
+  accent: ModelArchStage['accent'];
+  repeatCount: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ModelArchSvgGraph {
+  nodes: ModelArchSvgNode[];
+  edges: ModelArchSvgEdge[];
+  groups: ModelArchSvgGroup[];
+  width: number;
+  height: number;
+}
+
+function compactArchNodeTitle(blk: ModelArchSubBlock): { shortLabel: string; subLabel: string } {
+  const id = blk.id;
+  if (id === 'embed_lookup') return { shortLabel: 'Token Embed + Norm', subLabel: blk.dims };
+  if (id === 'dense_proj' || id === 'moe_proj') return { shortLabel: 'QKV / O Proj', subLabel: blk.dims };
+  if (id === 'arch_attn') {
+    const isMla = blk.title.includes('MLA');
+    return { shortLabel: isMla ? 'MLA Attention' : 'GQA Attention', subLabel: isMla ? 'KV-LoRA latent' : blk.dims };
+  }
+  if (id === 'dense_ffn') return { shortLabel: 'Dense SwiGLU MLP', subLabel: blk.dims };
+  if (id === 'moe_comm') return { shortLabel: 'Router + EP A2A', subLabel: blk.dims };
+  if (id === 'moe_ffn') return { shortLabel: 'Fused MoE Experts', subLabel: blk.subtitle.split('·')[0].trim() };
+  if (id === 'lm_head') return { shortLabel: 'RMSNorm + LM Head', subLabel: blk.dims };
+  if (id === 'mtp_head') return { shortLabel: 'MTP Draft Verify', subLabel: blk.subtitle.split('·')[0].trim() };
+  return { shortLabel: blk.title.slice(0, 22), subLabel: blk.dims.slice(0, 24) };
+}
+
+export function buildModelArchSvgGraph(diagram: ModelArchitectureDiagram): ModelArchSvgGraph {
+  const NODE_W = 164;
+  const NODE_H = 52;
+  const H_GAP = 42;
+  const STAGE_GAP = 40;
+  const FRAME_PAD_X = 20;
+  const FRAME_PAD_TOP = 38;
+  const FRAME_PAD_BOTTOM = 18;
+  const PAD_X = 28;
+  const PAD_Y = 20;
+
+  const nodes: ModelArchSvgNode[] = [];
+  const edges: ModelArchSvgEdge[] = [];
+  const groups: ModelArchSvgGroup[] = [];
+
+  // Determine widest stage so all stages center nicely on one canvas
+  const maxCols = Math.max(...diagram.stages.map((s) => Math.max(1, s.subBlocks.length)), 1);
+  const maxInnerW = maxCols * NODE_W + Math.max(0, maxCols - 1) * H_GAP;
+  const canvasW = Math.max(760, PAD_X * 2 + FRAME_PAD_X * 2 + maxInnerW);
+
+  let cursorY = PAD_Y;
+  let prevStageExitNode: ModelArchSvgNode | null = null;
+
+  for (const stage of diagram.stages) {
+    const count = stage.subBlocks.length;
+    if (count === 0) continue;
+
+    const isRepeatStage = stage.repeatCount > 1;
+    const hasResidualArcs = stage.id === 'stage_dense' || stage.id === 'stage_moe';
+    const topExtra = hasResidualArcs ? 18 : 0;
+    const innerW = count * NODE_W + Math.max(0, count - 1) * H_GAP;
+    const frameW = Math.max(innerW + FRAME_PAD_X * 2, isRepeatStage ? maxInnerW + FRAME_PAD_X * 2 : innerW + FRAME_PAD_X * 2);
+    const frameX = Math.round((canvasW - frameW) / 2);
+    const frameH = (isRepeatStage ? FRAME_PAD_TOP : 28) + topExtra + NODE_H + FRAME_PAD_BOTTOM;
+
+    if (isRepeatStage || stage.subBlocks.length > 1) {
+      groups.push({
+        id: stage.id,
+        title: stage.title,
+        badge: stage.badge,
+        accent: stage.accent,
+        repeatCount: stage.repeatCount,
+        x: frameX,
+        y: cursorY,
+        width: frameW,
+        height: frameH,
+      });
+    }
+
+    const rowStartX = Math.round(frameX + (frameW - innerW) / 2);
+    const nodeY = cursorY + (isRepeatStage ? FRAME_PAD_TOP : 28) + topExtra;
+    const stageNodes: ModelArchSvgNode[] = [];
+
+    stage.subBlocks.forEach((blk, idx) => {
+      const uid = `${stage.id}__${blk.id}`;
+      const { shortLabel, subLabel } = compactArchNodeTitle(blk);
+      const node: ModelArchSvgNode = {
+        id: uid,
+        stageId: stage.id,
+        title: blk.title,
+        shortLabel,
+        subLabel,
+        category: blk.category,
+        block: blk,
+        stageTitle: stage.title,
+        stageBadge: stage.badge,
+        repeatCount: stage.repeatCount,
+        x: rowStartX + idx * (NODE_W + H_GAP),
+        y: nodeY,
+        width: NODE_W,
+        height: NODE_H,
+      };
+      nodes.push(node);
+      stageNodes.push(node);
+
+      if (idx > 0) {
+        const prev = stageNodes[idx - 1];
+        const sx = prev.x + prev.width;
+        const sy = prev.y + prev.height / 2;
+        const tx = node.x;
+        const ty = node.y + node.height / 2;
+        const isBranch = blk.id === 'mtp_head';
+        edges.push({
+          id: `e_${prev.id}_${node.id}`,
+          fromId: prev.id,
+          toId: node.id,
+          kind: isBranch ? 'branch' : 'main',
+          label: isBranch ? 'draft' : undefined,
+          path: `M ${sx} ${sy} L ${tx} ${ty}`,
+          labelX: (sx + tx) / 2,
+          labelY: sy - 7,
+        });
+      }
+    });
+
+    // Residual skip-connection arcs over Attention and FFN/MoE inside transformer layers
+    if (hasResidualArcs && stageNodes.length >= 3) {
+      // Arc 1: over Attention (nodes[0] -> nodes[1])
+      const a0 = stageNodes[0];
+      const a1 = stageNodes[1];
+      const arc1StartX = a0.x + 18;
+      const arc1EndX = a1.x + a1.width - 14;
+      const arc1Y = a0.y;
+      const arc1Peak = arc1Y - 18;
+      edges.push({
+        id: `res_${stage.id}_attn`,
+        fromId: a0.id,
+        toId: a1.id,
+        kind: 'residual',
+        label: '+ residual',
+        path: `M ${arc1StartX} ${arc1Y} C ${arc1StartX} ${arc1Peak}, ${arc1EndX} ${arc1Peak}, ${arc1EndX} ${arc1Y}`,
+        labelX: (arc1StartX + arc1EndX) / 2,
+        labelY: arc1Peak - 2,
+      });
+
+      // Arc 2: over FFN / MoE (nodes[2] -> last node)
+      const f0 = stageNodes[2];
+      const f1 = stageNodes[stageNodes.length - 1];
+      const arc2StartX = f0.x + 18;
+      const arc2EndX = f1.x + f1.width - 14;
+      const arc2Y = f0.y;
+      const arc2Peak = arc2Y - 18;
+      edges.push({
+        id: `res_${stage.id}_ffn`,
+        fromId: f0.id,
+        toId: f1.id,
+        kind: 'residual',
+        label: stage.id === 'stage_moe' ? '+ residual / shared' : '+ residual',
+        path: `M ${arc2StartX} ${arc2Y} C ${arc2StartX} ${arc2Peak}, ${arc2EndX} ${arc2Peak}, ${arc2EndX} ${arc2Y}`,
+        labelX: (arc2StartX + arc2EndX) / 2,
+        labelY: arc2Peak - 2,
+      });
+    }
+
+    // Inter-stage arrow from previous stage's exit node to current stage's entry node
+    if (prevStageExitNode && stageNodes.length > 0) {
+      const entryNode = stageNodes[0];
+      const sx = prevStageExitNode.x + prevStageExitNode.width / 2;
+      const sy = prevStageExitNode.y + prevStageExitNode.height;
+      const tx = entryNode.x + entryNode.width / 2;
+      const ty = entryNode.y;
+      const midY = cursorY - STAGE_GAP * 0.45;
+      edges.push({
+        id: `stage_${prevStageExitNode.id}_${entryNode.id}`,
+        fromId: prevStageExitNode.id,
+        toId: entryNode.id,
+        kind: 'stage_link',
+        label: `[M, ${diagram.hiddenSize}]`,
+        path:
+          Math.abs(sx - tx) < 8
+            ? `M ${sx} ${sy} L ${tx} ${ty}`
+            : `M ${sx} ${sy} L ${sx} ${midY} L ${tx} ${midY} L ${tx} ${ty}`,
+        labelX: Math.abs(sx - tx) < 8 ? sx + 38 : (sx + tx) / 2,
+        labelY: midY - 5,
+      });
+    }
+
+    prevStageExitNode = stageNodes[stageNodes.length - 1];
+    cursorY += frameH + STAGE_GAP;
+  }
+
+  return {
+    nodes,
+    edges,
+    groups,
+    width: canvasW,
+    height: Math.max(240, cursorY - STAGE_GAP + PAD_Y),
+  };
+}
+
+// ============================================================================
+// Pure-SVG Node-and-Arrow Layout for CUDA / HIP Graph Capture Topology
+// ============================================================================
+
+export interface CudaHipSvgNode {
+  op: PyTorchDagNode;
+  segmentId: string;
+  segmentKind: CudaHipGraphSegment['kind'];
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CudaHipSvgFrame {
+  segment: CudaHipGraphSegment;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CudaHipSvgEdge {
+  id: string;
+  fromId: string;
+  toId: string;
+  isBreak: boolean;
+  isSdma: boolean;
+  path: string;
+}
+
+export interface CudaHipSvgLayout {
+  frames: CudaHipSvgFrame[];
+  nodes: CudaHipSvgNode[];
+  edges: CudaHipSvgEdge[];
+  width: number;
+  height: number;
+}
+
+export function buildCudaHipSvgLayout(diagram: CudaHipGraphDiagram): CudaHipSvgLayout {
+  const NODE_W = 168;
+  const NODE_H = 48;
+  const H_GAP = 32;
+  const V_GAP = 22;
+  const MAX_COLS = 4;
+  const FRAME_PAD_X = 18;
+  const FRAME_PAD_TOP = 34;
+  const FRAME_PAD_BOTTOM = 16;
+  const FRAME_GAP = 34;
+  const PAD_X = 24;
+  const PAD_Y = 20;
+
+  const frames: CudaHipSvgFrame[] = [];
+  const nodes: CudaHipSvgNode[] = [];
+  const edges: CudaHipSvgEdge[] = [];
+
+  const innerMaxW = MAX_COLS * NODE_W + (MAX_COLS - 1) * H_GAP;
+  const frameW = innerMaxW + FRAME_PAD_X * 2;
+  const canvasW = frameW + PAD_X * 2;
+
+  let cursorY = PAD_Y;
+  let prevLastNode: CudaHipSvgNode | null = null;
+
+  for (const seg of diagram.segments) {
+    if (seg.ops.length === 0) continue;
+    const rows = Math.ceil(seg.ops.length / MAX_COLS);
+    const frameH = FRAME_PAD_TOP + rows * NODE_H + Math.max(0, rows - 1) * V_GAP + FRAME_PAD_BOTTOM;
+
+    frames.push({
+      segment: seg,
+      x: PAD_X,
+      y: cursorY,
+      width: frameW,
+      height: frameH,
+    });
+
+    const segNodes: CudaHipSvgNode[] = [];
+    seg.ops.forEach((op, i) => {
+      const r = Math.floor(i / MAX_COLS);
+      const c = i % MAX_COLS;
+      const x = PAD_X + FRAME_PAD_X + c * (NODE_W + H_GAP);
+      const y = cursorY + FRAME_PAD_TOP + r * (NODE_H + V_GAP);
+      const item: CudaHipSvgNode = {
+        op,
+        segmentId: seg.id,
+        segmentKind: seg.kind,
+        x,
+        y,
+        width: NODE_W,
+        height: NODE_H,
+      };
+      nodes.push(item);
+      segNodes.push(item);
+
+      if (i > 0) {
+        const prev = segNodes[i - 1];
+        const prevRow = Math.floor((i - 1) / MAX_COLS);
+        let path: string;
+        if (prevRow === r) {
+          path = `M ${prev.x + prev.width} ${prev.y + prev.height / 2} L ${x} ${y + NODE_H / 2}`;
+        } else {
+          const sx = prev.x + prev.width / 2;
+          const sy = prev.y + prev.height;
+          const tx = x + NODE_W / 2;
+          const ty = y;
+          const midY = sy + V_GAP * 0.5;
+          path = `M ${sx} ${sy} L ${sx} ${midY} L ${tx} ${midY} L ${tx} ${ty}`;
+        }
+        edges.push({
+          id: `cg_${prev.op.id}_${op.id}`,
+          fromId: prev.op.id,
+          toId: op.id,
+          isBreak: false,
+          isSdma: seg.kind === 'sdma_overlap',
+          path,
+        });
+      }
+    });
+
+    if (prevLastNode && segNodes.length > 0) {
+      const first = segNodes[0];
+      const sx = prevLastNode.x + prevLastNode.width / 2;
+      const sy = prevLastNode.y + prevLastNode.height;
+      const tx = first.x + first.width / 2;
+      const ty = first.y;
+      const midY = cursorY - FRAME_GAP * 0.48;
+      edges.push({
+        id: `cg_seg_${prevLastNode.op.id}_${first.op.id}`,
+        fromId: prevLastNode.op.id,
+        toId: first.op.id,
+        isBreak: seg.kind === 'eager_split' || prevLastNode.segmentKind === 'eager_split',
+        isSdma: seg.kind === 'sdma_overlap',
+        path:
+          Math.abs(sx - tx) < 8
+            ? `M ${sx} ${sy} L ${tx} ${ty}`
+            : `M ${sx} ${sy} L ${sx} ${midY} L ${tx} ${midY} L ${tx} ${ty}`,
+      });
+    }
+
+    prevLastNode = segNodes[segNodes.length - 1];
+    cursorY += frameH + FRAME_GAP;
+  }
+
+  return {
+    frames,
+    nodes,
+    edges,
+    width: canvasW,
+    height: Math.max(200, cursorY - FRAME_GAP + PAD_Y),
+  };
+}
+

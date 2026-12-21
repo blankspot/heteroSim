@@ -11,6 +11,7 @@ import {
   Cpu,
   FileCode2,
   GitBranch,
+  HelpCircle,
   Layers,
   Loader2,
   Maximize2,
@@ -19,6 +20,7 @@ import {
   RefreshCw,
   Search,
   Terminal,
+  Workflow,
   X,
   ZoomIn,
   ZoomOut,
@@ -33,6 +35,14 @@ import type {
   LayerMode,
 } from '../types';
 import { computeCfgLayout, filterCfgGraph } from '../utils/cfgLayout';
+import {
+  fallbackBlockSemantics,
+  getLoopKindBadge,
+  glossIrOp,
+  mapHtrLinesByBlock,
+  type AnnotatedHtrLine,
+} from '../utils/htrAnnotator';
+import { useI18n } from '../i18n/I18nContext';
 
 export interface KernelCfgPanelProps {
   availableCoFiles: string[];
@@ -74,19 +84,24 @@ const OP_TEXT_CLASS: Record<string, string> = {
   OTHER: 'text-slate-400',
 };
 
-function edgeStrokeStyle(kind: CfgEdgeKind, highlighted: boolean): {
+function edgeStrokeStyle(edge: KernelCfgEdge, highlighted: boolean, isZh: boolean): {
   stroke: string;
   strokeWidth: number;
   dash?: string;
   markerId: string;
   textColor: string;
+  label: string;
 } {
+  const kind: CfgEdgeKind = edge.kind;
   if (kind === 'loop_back') {
+    const lk = getLoopKindBadge(edge, isZh);
     return {
-      stroke: '#be123c',
-      strokeWidth: highlighted ? 2.6 : 1.9,
-      markerId: 'cfg-arrow-rose',
-      textColor: '#9f1239',
+      stroke: lk.stroke,
+      strokeWidth: highlighted ? 2.6 : edge.loop_kind === 'spin_wait' || edge.loop_kind === 'aux_loop' ? 1.6 : 2.0,
+      dash: lk.dash,
+      markerId: lk.markerId,
+      textColor: lk.textColor,
+      label: lk.label,
     };
   }
   if (kind === 'branch_taken') {
@@ -96,6 +111,7 @@ function edgeStrokeStyle(kind: CfgEdgeKind, highlighted: boolean): {
       dash: '5 3',
       markerId: 'cfg-arrow-amber',
       textColor: '#b45309',
+      label: edge.label,
     };
   }
   if (kind === 'exit_guard') {
@@ -105,6 +121,7 @@ function edgeStrokeStyle(kind: CfgEdgeKind, highlighted: boolean): {
       dash: '3 4',
       markerId: 'cfg-arrow-muted',
       textColor: '#64748b',
+      label: edge.label,
     };
   }
   return {
@@ -112,6 +129,7 @@ function edgeStrokeStyle(kind: CfgEdgeKind, highlighted: boolean): {
     strokeWidth: highlighted ? 2.2 : 1.4,
     markerId: highlighted ? 'cfg-arrow-dark' : 'cfg-arrow-slate',
     textColor: '#334155',
+    label: edge.label,
   };
 }
 
@@ -144,6 +162,7 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
   onInspectArtifact,
   compact = false,
 }) => {
+  const { isZh } = useI18n();
   const effectiveCoFiles = useMemo(() => {
     if (initialCoFile && !availableCoFiles.includes(initialCoFile)) {
       return [initialCoFile, ...availableCoFiles];
@@ -167,7 +186,9 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
   const [ctas, setCtas] = useState<number>(4);
 
   const [filterMode, setFilterMode] = useState<CfgFilterMode>('all');
+  const [graphViewMode, setGraphViewMode] = useState<'cfg' | 'htr_flow'>('cfg');
   const [zoom, setZoom] = useState<number>(0.92);
+  // Click-to-inspect: starts empty so user sees the clean node-and-arrow graph first
   const [selectedBlockId, setSelectedBlockId] = useState<string>('');
   const [inspectorTab, setInspectorTab] = useState<'block' | 'htr'>('block');
 
@@ -178,6 +199,9 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
   const [copiedCli, setCopiedCli] = useState<boolean>(false);
   const [copiedHtr, setCopiedHtr] = useState<boolean>(false);
   const [commIrOpen, setCommIrOpen] = useState<boolean>(false);
+  const [loopDiagOpen, setLoopDiagOpen] = useState<boolean>(false);
+  const [rawHtrOpen, setRawHtrOpen] = useState<boolean>(false);
+  const [cliOpen, setCliOpen] = useState<boolean>(false);
 
   const canvasViewportRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -272,12 +296,8 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
         }
         const data = payload as KernelCfgResponse;
         setResponse(data);
-        // Auto-select the first primary-loop header or entry block
-        const firstHot =
-          data.cfg.blocks.find((b) => b.in_primary_loop && b.is_loop_header) ??
-          data.cfg.blocks.find((b) => b.in_primary_loop) ??
-          data.cfg.blocks[0];
-        setSelectedBlockId(firstHot?.id ?? '');
+        // Reset selection so user gets a clean node-and-arrow overview before clicking into a block
+        setSelectedBlockId('');
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
         setError(err instanceof Error ? err.message : 'Failed to extract CFG');
@@ -322,9 +342,28 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
   );
 
   const selectedBlock = useMemo(() => {
-    if (!cfg) return null;
-    return cfg.blocks.find((b) => b.id === selectedBlockId) ?? cfg.blocks[0] ?? null;
+    if (!cfg || !selectedBlockId) return null;
+    return cfg.blocks.find((b) => b.id === selectedBlockId) ?? null;
   }, [cfg, selectedBlockId]);
+
+  const htrByBlock = useMemo(() => {
+    if (!cfg) {
+      return {
+        headerLines: [] as AnnotatedHtrLine[],
+        byBlockId: new Map<string, AnnotatedHtrLine[]>(),
+      };
+    }
+    return mapHtrLinesByBlock(cfg.htr_preview.lines, cfg.blocks);
+  }, [cfg]);
+
+  const loopDiagByBlockId = useMemo(() => {
+    const map = new Map<string, NonNullable<NonNullable<typeof cfg>['metadata']['loop_diagnostics']>['loops'][number]>();
+    for (const lp of cfg?.metadata?.loop_diagnostics?.loops ?? []) {
+      map.set(lp.latch_id, lp);
+      if (!map.has(lp.header_id)) map.set(lp.header_id, lp);
+    }
+    return map;
+  }, [cfg]);
 
   const incomingEdges = useMemo(() => {
     if (!cfg || !selectedBlock) return [];
@@ -1027,33 +1066,137 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
             </div>
           )}
 
-          {/* Main Split Canvas: Interactive CFG Graph (left) + Selected Block / .htr Inspector (right) */}
+          {/* Loop Trip Diagnostics Strip (Explains primary vs auto-folded spin-wait / aux loops) */}
+          {cfg.metadata.loop_diagnostics && cfg.metadata.loop_diagnostics.total_loops > 0 && (
+            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setLoopDiagOpen((v) => !v)}
+                aria-expanded={loopDiagOpen}
+                className="w-full px-4 py-2 bg-slate-50/70 hover:bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-left transition-colors"
+              >
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <HelpCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span className="font-semibold text-slate-900">
+                    {isZh ? 'HTR 循环次数识别' : 'HTR Loop Trip Resolution'}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+                    {isZh
+                      ? `主循环 ${cfg.metadata.loop_diagnostics.primary_loops} 个 (×${cfg.metadata.params.loop_iters} 运行时参数) · 轮询等待 ${cfg.metadata.loop_diagnostics.spin_wait_loops} 个 (自动折叠 ×1) · 辅助循环 ${cfg.metadata.loop_diagnostics.aux_loops} 个 (×1)`
+                      : `Primary ${cfg.metadata.loop_diagnostics.primary_loops} (×${cfg.metadata.params.loop_iters} runtime param) · Spin-wait ${cfg.metadata.loop_diagnostics.spin_wait_loops} (folded ×1) · Aux ${cfg.metadata.loop_diagnostics.aux_loops} (×1)`}
+                  </span>
+                </div>
+                <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                  {isZh ? (loopDiagOpen ? '收起说明' : '为何主循环由 Loop Iters 控制？') : loopDiagOpen ? 'Hide' : 'Why Loop Iters?'}
+                  {loopDiagOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                </span>
+              </button>
+              {loopDiagOpen && (
+                <div className="px-4 py-3 border-t border-slate-200 space-y-2.5 text-xs">
+                  <p className="text-slate-700 leading-relaxed">
+                    {isZh
+                      ? cfg.metadata.loop_diagnostics.why_runtime_param_zh
+                      : cfg.metadata.loop_diagnostics.why_runtime_param_en}
+                  </p>
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-md overflow-hidden">
+                    {cfg.metadata.loop_diagnostics.loops.map((lp) => (
+                      <button
+                        key={lp.edge_id}
+                        type="button"
+                        onClick={() => setSelectedBlockId(lp.latch_id)}
+                        className="w-full px-3 py-1.5 text-left hover:bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                      >
+                        <span className="font-mono text-slate-800">
+                          {lp.latch_label} → {lp.header_label}
+                        </span>
+                        <span className="text-slate-600 flex-1 min-w-[200px]">
+                          {isZh ? lp.explanation_zh : lp.explanation_en}
+                        </span>
+                        <span
+                          className={`font-mono font-semibold tabular-nums ${
+                            lp.loop_kind === 'spin_wait'
+                              ? 'text-amber-700'
+                              : lp.loop_kind === 'aux_loop'
+                                ? 'text-slate-600'
+                                : 'text-rose-700'
+                          }`}
+                        >
+                          trip={lp.trip} ({lp.loop_kind})
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Main Split Canvas: Interactive Node-and-Arrow Graph (left) + Click-to-Inspect Details (right) */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-            {/* Left: Interactive SVG CFG Canvas */}
+            {/* Left: Interactive SVG CFG / HTR Flow Canvas */}
             <div className="xl:col-span-7 2xl:col-span-8 bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col">
               {/* Graph Toolbar */}
               <div className="px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
-                <div className="flex items-center gap-1.5">
-                  {(
-                    [
-                      { id: 'all', label: `All (${cfg.blocks.length})` },
-                      { id: 'primary_loop', label: `Primary Loop (${cfg.metadata.primary_loop_blocks})` },
-                      { id: 'hot_path', label: 'Hot Path' },
-                    ] as const
-                  ).map((f) => (
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* View Mode Switch: CFG Flow vs HTR Flow */}
+                  <div className="inline-flex rounded border border-slate-200 bg-white p-0.5">
                     <button
-                      key={f.id}
                       type="button"
-                      onClick={() => setFilterMode(f.id)}
-                      className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
-                        filterMode === f.id
+                      onClick={() => setGraphViewMode('cfg')}
+                      className={`px-2 py-1 text-xs font-medium rounded inline-flex items-center gap-1 transition-colors ${
+                        graphViewMode === 'cfg'
                           ? 'bg-slate-900 text-white'
-                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
+                          : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
-                      {f.label}
+                      <GitBranch className="w-3 h-3" />
+                      {isZh ? 'CFG 控制流图' : 'CFG Flow'}
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGraphViewMode('htr_flow');
+                        setInspectorTab('htr');
+                      }}
+                      className={`px-2 py-1 text-xs font-medium rounded inline-flex items-center gap-1 transition-colors ${
+                        graphViewMode === 'htr_flow'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Workflow className="w-3 h-3" />
+                      {isZh ? 'HTR 指令流图' : 'HTR Flow'}
+                    </button>
+                  </div>
+
+                  {/* Scope Filter */}
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        { id: 'all', label: isZh ? `全部 (${cfg.blocks.length})` : `All (${cfg.blocks.length})` },
+                        {
+                          id: 'primary_loop',
+                          label: isZh
+                            ? `主循环 (${cfg.metadata.primary_loop_blocks})`
+                            : `Primary (${cfg.metadata.primary_loop_blocks})`,
+                        },
+                        { id: 'hot_path', label: isZh ? '热路径' : 'Hot Path' },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setFilterMode(f.id)}
+                        className={`px-2 py-1 text-xs font-medium rounded transition-colors ${
+                          filterMode === f.id
+                            ? 'bg-slate-200 text-slate-900'
+                            : 'text-slate-500 hover:text-slate-900 hover:bg-slate-100'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -1088,29 +1231,22 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                 </div>
               </div>
 
-              {/* Legend */}
-              <div className="px-4 py-2 border-b border-slate-100 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600 bg-white">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-3 h-2.5 rounded-xs bg-rose-50 border border-rose-500 inline-block" />
-                  Primary Loop BB
-                </span>
+              {/* Minimal Legend */}
+              <div className="px-4 py-1.5 border-b border-slate-100 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600 bg-white">
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-4 h-0.5 bg-rose-700 inline-block" />
-                  Loop Back-Edge
+                  {isZh ? '主循环 (×Loop Iters)' : 'Primary Loop'}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-4 h-0.5 border-t-2 border-dashed border-amber-600 inline-block" />
-                  Cond Branch
+                  {isZh ? '轮询等待 (折叠 ×1) / 条件分支' : 'Spin-Wait (×1) / Branch'}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-4 h-0.5 border-t border-dashed border-slate-400 inline-block" />
-                  Exit Guard (p=0)
+                  {isZh ? '辅助循环 / 退出保护' : 'Aux Loop / Exit Guard'}
                 </span>
-                <span className="inline-flex items-center gap-1.5 ml-auto font-mono text-[10px]">
-                  <span className="inline-flex items-center gap-1"><span className="w-2 h-2 bg-rose-700 inline-block" />MFMA</span>
-                  <span className="inline-flex items-center gap-1"><span className="w-2 h-2 bg-slate-700 inline-block" />VMEM</span>
-                  <span className="inline-flex items-center gap-1"><span className="w-2 h-2 bg-sky-600 inline-block" />LDS</span>
-                  <span className="inline-flex items-center gap-1"><span className="w-2 h-2 bg-emerald-600 inline-block" />ALU</span>
+                <span className="ml-auto text-slate-400">
+                  {isZh ? '点击节点查看指令详情' : 'Click any node to inspect'}
                 </span>
               </div>
 
@@ -1118,7 +1254,7 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
               <div
                 ref={canvasViewportRef}
                 data-testid="cfg-svg-canvas"
-                className={`overflow-auto bg-slate-50/40 ${compact ? 'h-[500px]' : 'h-[600px]'}`}
+                className={`overflow-auto bg-slate-50/40 ${compact ? 'h-[500px]' : 'h-[580px]'}`}
               >
                 <svg
                   width={Math.max(360, Math.round(layout.width * zoom))}
@@ -1148,8 +1284,10 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                   {layout.edges.map((le) => {
                     const isConnected =
                       selectedBlock && (le.edge.src === selectedBlock.id || le.edge.dst === selectedBlock.id);
-                    const style = edgeStrokeStyle(le.edge.kind, Boolean(isConnected));
-                    const opacity = selectedBlock ? (isConnected ? 1 : 0.42) : 0.85;
+                    const style = edgeStrokeStyle(le.edge, Boolean(isConnected), isZh);
+                    const opacity = selectedBlock ? (isConnected ? 1 : 0.35) : 0.88;
+                    const lbl = style.label;
+                    const pillW = Math.max(54, Math.min(104, lbl.length * 6.5 + 14));
                     return (
                       <g key={le.edge.id} opacity={opacity}>
                         <path
@@ -1160,28 +1298,34 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                           strokeDasharray={style.dash}
                           markerEnd={`url(#${style.markerId})`}
                         />
-                        {le.edge.label && (
+                        {lbl && (
                           <g transform={`translate(${le.labelX}, ${le.labelY})`}>
                             <rect
-                              x={-28}
+                              x={-pillW / 2}
                               y={-9}
-                              width={56}
+                              width={pillW}
                               height={16}
                               rx={3}
                               fill="#ffffff"
-                              fillOpacity={0.92}
-                              stroke={le.edge.kind === 'loop_back' ? '#fecdd3' : '#e2e8f0'}
+                              fillOpacity={0.94}
+                              stroke={
+                                le.edge.loop_kind === 'spin_wait'
+                                  ? '#fde68a'
+                                  : le.edge.kind === 'loop_back'
+                                    ? '#fecdd3'
+                                    : '#e2e8f0'
+                              }
                               strokeWidth={0.8}
                             />
                             <text
                               textAnchor="middle"
                               dominantBaseline="central"
-                              fontSize="9.5"
-                              fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                              fontSize="9"
+                              fontFamily="ui-sans-serif, system-ui, sans-serif"
                               fontWeight={le.edge.kind === 'loop_back' ? 700 : 500}
                               fill={style.textColor}
                             >
-                              {le.edge.label}
+                              {lbl}
                             </text>
                           </g>
                         )}
@@ -1189,26 +1333,38 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                     );
                   })}
 
-                  {/* Basic Block Nodes */}
+                  {/* Human-Readable Semantic Basic-Block / HTR Stage Nodes */}
                   {layout.nodes.map((node) => {
                     const b = node.block;
+                    const sem = fallbackBlockSemantics(b);
                     const isSelected = selectedBlock?.id === b.id;
+                    const isComm =
+                      sem.role === 'comm_put' || sem.role === 'comm_get' || sem.role === 'comm_sync';
                     const isHot = b.in_primary_loop || b.est_cycle_share_pct >= 10;
+
                     const fill = isSelected
-                      ? '#fff1f2'
-                      : b.in_primary_loop
-                        ? '#fff7f8'
-                        : b.is_entry || b.is_exit
-                          ? '#f8fafc'
-                          : '#ffffff';
+                      ? '#eff6ff'
+                      : sem.role === 'comm_sync'
+                        ? '#fffbeb'
+                        : isComm
+                          ? '#f5f3ff'
+                          : b.in_primary_loop
+                            ? '#fff7f8'
+                            : b.is_entry || b.is_exit
+                              ? '#f8fafc'
+                              : '#ffffff';
                     const stroke = isSelected
-                      ? '#be123c'
-                      : b.in_primary_loop
-                        ? '#e11d48'
-                        : b.is_entry || b.is_exit
-                          ? '#334155'
-                          : '#cbd5e1';
-                    const strokeWidth = isSelected ? 2.4 : b.in_primary_loop ? 1.5 : 1.1;
+                      ? '#2563eb'
+                      : sem.role === 'comm_sync'
+                        ? '#d97706'
+                        : isComm
+                          ? '#7c3aed'
+                          : b.in_primary_loop
+                            ? '#e11d48'
+                            : b.is_entry || b.is_exit
+                              ? '#475569'
+                              : '#cbd5e1';
+                    const strokeWidth = isSelected ? 2.2 : b.in_primary_loop || isComm ? 1.5 : 1.15;
 
                     const totalMix = Math.max(1, b.inst_count);
                     const mixOrder: Array<keyof KernelCfgBlock['inst_mix']> = [
@@ -1224,21 +1380,21 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                     const barWidth = node.width - 20;
                     let barX = 10;
 
-                    const badgeText = b.is_entry
-                      ? 'ENTRY'
-                      : b.is_exit
-                        ? 'EXIT'
-                        : b.is_loop_header
-                          ? 'LOOP HDR'
-                          : b.is_loop_latch
-                            ? 'LATCH'
-                            : b.in_primary_loop
-                              ? 'LOOP'
-                              : '';
+                    const titleText = isZh ? sem.titleZh : sem.titleEn;
+                    const truncTitle =
+                      titleText.length > (isZh ? 14 : 21)
+                        ? `${titleText.slice(0, isZh ? 13 : 20)}…`
+                        : titleText;
 
                     const hotLabel = cfg.l1_overlay
                       ? `${b.est_cycle_share_pct.toFixed(1)}%`
                       : `×${b.est_exec_count >= 10 ? Math.round(b.est_exec_count) : b.est_exec_count.toFixed(1)}`;
+
+                    const blockHtrLines = htrByBlock.byBlockId.get(b.id) ?? [];
+                    const subLine =
+                      graphViewMode === 'htr_flow'
+                        ? `${b.label} · HTR ${blockHtrLines.length > 0 ? `${blockHtrLines.length}L` : `${b.inst_count} ops`}`
+                        : `${b.label} · ${b.inst_count} ${isZh ? '条指令' : 'insts'}`;
 
                     return (
                       <g
@@ -1246,12 +1402,15 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                         transform={`translate(${node.x}, ${node.y})`}
                         role="button"
                         tabIndex={0}
-                        aria-label={`Basic block ${b.label}, ${b.inst_count} instructions, ${b.start_pc} to ${b.end_pc}`}
-                        onClick={() => setSelectedBlockId(b.id)}
+                        aria-label={`${titleText} (${b.label}), ${b.inst_count} instructions`}
+                        onClick={() => {
+                          setSelectedBlockId((prev) => (prev === b.id ? '' : b.id));
+                          if (graphViewMode === 'htr_flow') setInspectorTab('htr');
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault();
-                            setSelectedBlockId(b.id);
+                            setSelectedBlockId((prev) => (prev === b.id ? '' : b.id));
                           }
                         }}
                         className="cursor-pointer focus:outline-none"
@@ -1261,41 +1420,26 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                           y={0}
                           width={node.width}
                           height={node.height}
-                          rx={6}
+                          rx={7}
                           fill={fill}
                           stroke={stroke}
                           strokeWidth={strokeWidth}
                         />
 
-                        {/* Top Row: Label + Role Tag + Hotness */}
+                        {/* Row 1: Human-Readable Semantic Title + Hotness */}
                         <text
                           x={10}
-                          y={19}
+                          y={21}
                           fontSize="11.5"
-                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                          fontWeight={700}
-                          fill="#0f172a"
+                          fontFamily="ui-sans-serif, system-ui, sans-serif"
+                          fontWeight={600}
+                          fill={isSelected ? '#1d4ed8' : '#0f172a'}
                         >
-                          {b.label.length > 14 ? `${b.label.slice(0, 13)}…` : b.label}
+                          {truncTitle}
                         </text>
-
-                        {badgeText && (
-                          <text
-                            x={node.width - 54}
-                            y={18}
-                            textAnchor="end"
-                            fontSize="8.5"
-                            fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                            fontWeight={700}
-                            fill={b.in_primary_loop ? '#be123c' : '#475569'}
-                          >
-                            {badgeText}
-                          </text>
-                        )}
-
                         <text
                           x={node.width - 10}
-                          y={19}
+                          y={21}
                           textAnchor="end"
                           fontSize="10.5"
                           fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
@@ -1305,40 +1449,32 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                           {hotLabel}
                         </text>
 
-                        {/* Middle Row: PC Range + Inst Count */}
+                        {/* Row 2: Quiet Block ID + Inst / HTR Count */}
                         <text
                           x={10}
-                          y={37}
+                          y={40}
                           fontSize="9.5"
                           fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                           fill="#64748b"
                         >
-                          {b.start_pc}..{b.end_pc}
+                          {subLine.length > 26 ? `${subLine.slice(0, 25)}…` : subLine}
                         </text>
-                        <text
-                          x={node.width - 10}
-                          y={37}
-                          textAnchor="end"
-                          fontSize="9.5"
-                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                          fill="#334155"
-                        >
-                          {b.inst_count} insts
-                        </text>
+                        {(b.is_entry || b.is_exit || b.is_loop_header) && (
+                          <text
+                            x={node.width - 10}
+                            y={40}
+                            textAnchor="end"
+                            fontSize="8.5"
+                            fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                            fontWeight={600}
+                            fill={b.in_primary_loop ? '#be123c' : '#64748b'}
+                          >
+                            {b.is_entry ? 'ENTRY' : b.is_exit ? 'EXIT' : 'LOOP'}
+                          </text>
+                        )}
 
-                        {/* Sub-detail Row: Dominant ops */}
-                        <text
-                          x={10}
-                          y={54}
-                          fontSize="9"
-                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                          fill="#475569"
-                        >
-                          {`MFMA:${b.inst_mix.MFMA}  VMEM:${b.inst_mix.VMEM}  LDS:${b.inst_mix.LDS}  ALU:${b.inst_mix.ALU}`}
-                        </text>
-
-                        {/* Bottom Proportional ISA Mix Bar */}
-                        <rect x={10} y={64} width={barWidth} height={7} rx={2} fill="#e2e8f0" />
+                        {/* Thin Bottom Proportional ISA Mix Bar */}
+                        <rect x={10} y={54} width={barWidth} height={4.5} rx={2} fill="#e2e8f0" />
                         {mixOrder.map((k) => {
                           const cnt = b.inst_mix[k];
                           if (!cnt) return null;
@@ -1349,9 +1485,9 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                             <rect
                               key={k}
                               x={segX}
-                              y={64}
+                              y={54}
                               width={Math.max(1, segW)}
-                              height={7}
+                              height={4.5}
                               fill={MIX_COLORS[k]}
                             />
                           );
@@ -1363,7 +1499,7 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
               </div>
             </div>
 
-            {/* Right: Block Inspector & .htr Preview */}
+            {/* Right: Click-to-Inspect Semantic & HTR Detail Panel */}
             <div className="xl:col-span-5 2xl:col-span-4 bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col">
               {/* Sub-tabs */}
               <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/70">
@@ -1377,7 +1513,7 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                         : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
                     }`}
                   >
-                    Block Inspector
+                    {isZh ? '节点详情' : 'Block Details'}
                   </button>
                   <button
                     type="button"
@@ -1389,87 +1525,154 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                     }`}
                   >
                     <FileCode2 className="w-3.5 h-3.5" />
-                    .htr Trace ({cfg.htr_preview.total_lines})
+                    {isZh ? 'HTR 语义指令' : 'HTR Trace'} ({cfg.htr_preview.total_lines})
                   </button>
                 </div>
-                <span className="text-[11px] font-mono text-slate-500">
-                  {cfg.metadata.arch_hint}
-                </span>
+                {selectedBlock && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedBlockId('')}
+                    className="p-1 text-slate-400 hover:text-slate-700 rounded hover:bg-slate-200/60"
+                    title={isZh ? '返回执行总览' : 'Clear selection'}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
 
-              {inspectorTab === 'block' && selectedBlock ? (
-                <div className={`p-4 space-y-4 overflow-y-auto ${compact ? 'h-[540px]' : 'h-[640px]'}`}>
-                  {/* Selected Block Header */}
-                  <div className="space-y-1.5 pb-3 border-b border-slate-100">
-                    <div className="flex items-center justify-between gap-2">
-                      <h4 className="text-sm font-mono font-bold text-slate-900">
-                        {selectedBlock.label}
-                        <span className="ml-2 text-xs font-normal text-slate-500">
-                          (#{selectedBlock.idx})
-                        </span>
-                      </h4>
-                      <span className="text-xs font-mono text-slate-600">
-                        {selectedBlock.start_pc}..{selectedBlock.end_pc}
-                      </span>
+              {/* Empty Selection State: Calm Human-Readable Execution Story */}
+              {!selectedBlock && inspectorTab === 'block' ? (
+                <div className={`p-4 space-y-4 overflow-y-auto ${compact ? 'h-[536px]' : 'h-[616px]'}`}>
+                  <div className="space-y-1">
+                    <div className="text-xs font-semibold text-slate-900">
+                      {isZh ? '核函数执行流程导览' : 'Kernel Execution Overview'}
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono text-slate-600 tabular-nums">
-                      <span>{selectedBlock.inst_count} insts</span>
-                      <span>
-                        Est exec: ×
-                        {selectedBlock.est_exec_count >= 10
-                          ? Math.round(selectedBlock.est_exec_count)
-                          : selectedBlock.est_exec_count.toFixed(1)}
-                      </span>
-                      <span className="text-rose-700 font-semibold">
-                        Share: {selectedBlock.est_cycle_share_pct.toFixed(1)}%
-                      </span>
-                      {cfg.l1_overlay && (
-                        <span>~{selectedBlock.est_cycles.toLocaleString()} cyc</span>
-                      )}
-                    </div>
-                    <div className="text-[11px] text-slate-500 font-mono">
-                      Terminator:{' '}
-                      <span className="text-slate-800 font-semibold">
-                        {selectedBlock.terminator.kind}
-                      </span>
-                      {selectedBlock.terminator.target_label
-                        ? ` -> ${selectedBlock.terminator.target_label}`
-                        : ''}
-                      {selectedBlock.terminator.trip > 0
-                        ? ` (trip=${selectedBlock.terminator.trip})`
-                        : ''}
-                      {selectedBlock.terminator.kind === 'cbr_prob'
-                        ? ` (p=${selectedBlock.terminator.prob.toFixed(2)})`
-                        : ''}
-                    </div>
+                    <p className="text-xs text-slate-500 leading-relaxed">
+                      {isZh
+                        ? '点击左侧图中的任意节点（或下方任一阶段），查看这段指令具体在做什么、循环跳数来源以及逐条反汇编/HTR 语义。'
+                        : 'Click any node in the graph (or any stage below) to inspect what its instructions do, its loop trip source, and decoded IR / HTR trace.'}
+                    </p>
                   </div>
+
+                  {/* Ordered clickable semantic stages */}
+                  <div className="space-y-1.5">
+                    {cfg.blocks.slice(0, 12).map((blk) => {
+                      const sem = fallbackBlockSemantics(blk);
+                      const lp = loopDiagByBlockId.get(blk.id);
+                      return (
+                        <button
+                          key={blk.id}
+                          type="button"
+                          onClick={() => setSelectedBlockId(blk.id)}
+                          className="w-full text-left px-3 py-2 rounded-md border border-slate-200 hover:border-blue-300 hover:bg-blue-50/30 transition-colors space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-slate-900">
+                              {blk.idx + 1}. {isZh ? sem.titleZh : sem.titleEn}
+                            </span>
+                            <span className="text-[11px] font-mono text-slate-500 tabular-nums shrink-0">
+                              {blk.inst_count} ops · ×{blk.est_exec_count >= 10 ? Math.round(blk.est_exec_count) : blk.est_exec_count.toFixed(1)}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-600 line-clamp-2">
+                            {isZh ? sem.summaryZh : sem.summaryEn}
+                          </div>
+                          {lp && (
+                            <div className="text-[10px] font-mono text-amber-700 pt-0.5">
+                              {isZh ? lp.explanation_zh : lp.explanation_en}
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                    {cfg.blocks.length > 12 && (
+                      <div className="text-[11px] text-slate-400 text-center pt-1">
+                        {isZh
+                          ? `共 ${cfg.blocks.length} 个基本块，可直接点击左侧画布中的节点查看`
+                          : `${cfg.blocks.length} total blocks — click any node on the canvas to inspect`}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : inspectorTab === 'block' && selectedBlock ? (
+                <div className={`p-4 space-y-4 overflow-y-auto ${compact ? 'h-[536px]' : 'h-[616px]'}`}>
+                  {/* Plain-language "What This Block Does" Box */}
+                  {(() => {
+                    const sem = fallbackBlockSemantics(selectedBlock);
+                    const lp = loopDiagByBlockId.get(selectedBlock.id);
+                    return (
+                      <div className="space-y-2 pb-3 border-b border-slate-100">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <h4 className="text-sm font-semibold text-slate-900">
+                              {isZh ? sem.titleZh : sem.titleEn}
+                            </h4>
+                            <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                              {selectedBlock.label} (#{selectedBlock.idx}) · {selectedBlock.start_pc}..{selectedBlock.end_pc}
+                            </div>
+                          </div>
+                          <span className="text-xs font-mono font-semibold text-rose-700 tabular-nums shrink-0">
+                            {selectedBlock.est_cycle_share_pct.toFixed(1)}%
+                          </span>
+                        </div>
+
+                        <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 text-xs text-slate-700 leading-relaxed">
+                          <span className="font-semibold text-slate-900">
+                            {isZh ? '这段指令在做什么：' : 'What this block does: '}
+                          </span>
+                          {isZh ? sem.summaryZh : sem.summaryEn}
+                        </div>
+
+                        {lp && (
+                          <div className="p-2 rounded-md bg-amber-50/70 border border-amber-200 text-[11px] text-amber-900">
+                            {isZh ? lp.explanation_zh : lp.explanation_en}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-600 tabular-nums">
+                          <span>{selectedBlock.inst_count} insts</span>
+                          <span>
+                            exec ×
+                            {selectedBlock.est_exec_count >= 10
+                              ? Math.round(selectedBlock.est_exec_count)
+                              : selectedBlock.est_exec_count.toFixed(1)}
+                          </span>
+                          {cfg.l1_overlay && <span>~{selectedBlock.est_cycles.toLocaleString()} cyc</span>}
+                          <span>
+                            term: {selectedBlock.terminator.kind}
+                            {selectedBlock.terminator.target_label ? ` → ${selectedBlock.terminator.target_label}` : ''}
+                            {selectedBlock.terminator.trip > 0 ? ` (trip=${selectedBlock.terminator.trip})` : ''}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* Predecessors & Successors Navigation */}
                   <div className="grid grid-cols-2 gap-3">
                     <div className="space-y-1.5">
                       <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1">
                         <ArrowUpLeft className="w-3 h-3" />
-                        Incoming ({incomingEdges.length})
+                        {isZh ? '前驱节点' : 'Incoming'} ({incomingEdges.length})
                       </div>
                       {incomingEdges.length === 0 ? (
-                        <div className="text-[11px] text-slate-400 font-mono">Entry (none)</div>
+                        <div className="text-[11px] text-slate-400 font-mono">{isZh ? '入口（无）' : 'Entry (none)'}</div>
                       ) : (
                         <div className="space-y-1">
                           {incomingEdges.map((e) => {
                             const srcB = blockById.get(e.src);
+                            const srcSem = srcB ? fallbackBlockSemantics(srcB) : null;
                             return (
                               <button
                                 key={e.id}
                                 type="button"
                                 onClick={() => setSelectedBlockId(e.src)}
-                                className="w-full text-left px-2 py-1 rounded border border-slate-200 hover:border-rose-300 hover:bg-rose-50/50 text-[11px] font-mono flex items-center justify-between gap-1"
+                                className="w-full text-left px-2 py-1 rounded border border-slate-200 hover:border-blue-300 hover:bg-blue-50/40 text-[11px] flex items-center justify-between gap-1"
                               >
-                                <span className="text-slate-900 truncate">{srcB?.label ?? e.src}</span>
-                                <span
-                                  className={
-                                    e.kind === 'loop_back' ? 'text-rose-700 font-semibold' : 'text-slate-500'
-                                  }
-                                >
+                                <span className="text-slate-900 truncate">
+                                  {srcSem ? (isZh ? srcSem.titleZh : srcSem.titleEn) : e.src}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-500 shrink-0">
                                   {e.label || e.kind}
                                 </span>
                               </button>
@@ -1482,27 +1685,26 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                     <div className="space-y-1.5">
                       <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1">
                         <ArrowDownRight className="w-3 h-3" />
-                        Outgoing ({outgoingEdges.length})
+                        {isZh ? '后继节点' : 'Outgoing'} ({outgoingEdges.length})
                       </div>
                       {outgoingEdges.length === 0 ? (
-                        <div className="text-[11px] text-slate-400 font-mono">Exit (none)</div>
+                        <div className="text-[11px] text-slate-400 font-mono">{isZh ? '退出（无）' : 'Exit (none)'}</div>
                       ) : (
                         <div className="space-y-1">
                           {outgoingEdges.map((e) => {
                             const dstB = blockById.get(e.dst);
+                            const dstSem = dstB ? fallbackBlockSemantics(dstB) : null;
                             return (
                               <button
                                 key={e.id}
                                 type="button"
                                 onClick={() => setSelectedBlockId(e.dst)}
-                                className="w-full text-left px-2 py-1 rounded border border-slate-200 hover:border-rose-300 hover:bg-rose-50/50 text-[11px] font-mono flex items-center justify-between gap-1"
+                                className="w-full text-left px-2 py-1 rounded border border-slate-200 hover:border-blue-300 hover:bg-blue-50/40 text-[11px] flex items-center justify-between gap-1"
                               >
-                                <span className="text-slate-900 truncate">{dstB?.label ?? e.dst}</span>
-                                <span
-                                  className={
-                                    e.kind === 'loop_back' ? 'text-rose-700 font-semibold' : 'text-slate-500'
-                                  }
-                                >
+                                <span className="text-slate-900 truncate">
+                                  {dstSem ? (isZh ? dstSem.titleZh : dstSem.titleEn) : e.dst}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-500 shrink-0">
                                   {e.label || e.kind}
                                 </span>
                               </button>
@@ -1513,60 +1715,53 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                     </div>
                   </div>
 
-                  {/* Per-Block ISA Mix */}
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                      Instruction Mix
-                    </div>
-                    <div className="grid grid-cols-4 gap-1.5 text-[11px] font-mono tabular-nums">
-                      {(
-                        ['MFMA', 'VMEM', 'LDS', 'ALU', 'SALU', 'SYNC', 'CTRL', 'OTHER'] as const
-                      ).map((k) => (
-                        <div
-                          key={k}
-                          className="border border-slate-200 rounded px-2 py-1 flex items-center justify-between"
-                        >
-                          <span className="text-slate-500">{k}</span>
-                          <span className="font-semibold text-slate-900">
-                            {selectedBlock.inst_mix[k]}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Decoded IR Instructions Table */}
+                  {/* Decoded IR Instructions Table with Human-Readable Gloss */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
                       <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                        Decoded L2 IR Instructions
+                        {isZh ? '反汇编指令与语义说明' : 'Decoded Instructions & Meaning'}
                       </span>
                       {selectedBlock.ops_truncated && (
                         <span className="text-[10px] font-mono text-slate-400">
-                          first {selectedBlock.sample_ops.length} of {selectedBlock.inst_count}
+                          {selectedBlock.sample_ops.length} / {selectedBlock.inst_count}
                         </span>
                       )}
                     </div>
                     <div className="border border-slate-200 rounded-md overflow-hidden">
                       <div className="max-h-64 overflow-y-auto">
-                        <table className="w-full text-[11px] font-mono">
+                        <table className="w-full text-[11px]">
                           <thead className="bg-slate-50 text-slate-500 sticky top-0 border-b border-slate-200">
                             <tr>
-                              <th className="text-left px-2 py-1.5 font-medium">PC</th>
-                              <th className="text-left px-2 py-1.5 font-medium">Op</th>
-                              <th className="text-left px-2 py-1.5 font-medium">Operands / Target</th>
+                              <th className="text-left px-2 py-1.5 font-medium font-mono">Op</th>
+                              <th className="text-left px-2 py-1.5 font-medium">
+                                {isZh ? '作用说明' : 'Meaning'}
+                              </th>
+                              <th className="text-left px-2 py-1.5 font-medium font-mono">
+                                {isZh ? '操作数' : 'Operands'}
+                              </th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
-                            {selectedBlock.sample_ops.map((op, i) => (
-                              <tr key={`${op.pc}-${i}`} className="hover:bg-slate-50/80">
-                                <td className="px-2 py-1 text-slate-400 whitespace-nowrap">{op.pc || '—'}</td>
-                                <td className={`px-2 py-1 whitespace-nowrap ${OP_TEXT_CLASS[op.group] ?? 'text-slate-800'}`}>
-                                  {op.op}
-                                </td>
-                                <td className="px-2 py-1 text-slate-700 break-all">{op.detail}</td>
-                              </tr>
-                            ))}
+                            {selectedBlock.sample_ops.map((op, i) => {
+                              const g = glossIrOp(op.op, op.group);
+                              return (
+                                <tr key={`${op.pc}-${i}`} className="hover:bg-slate-50/80">
+                                  <td
+                                    className={`px-2 py-1 font-mono whitespace-nowrap ${
+                                      OP_TEXT_CLASS[op.group] ?? 'text-slate-800'
+                                    }`}
+                                  >
+                                    {op.op}
+                                  </td>
+                                  <td className="px-2 py-1 text-slate-600 whitespace-nowrap">
+                                    {isZh ? g.zh : g.en}
+                                  </td>
+                                  <td className="px-2 py-1 font-mono text-slate-500 break-all text-[10px]">
+                                    {op.detail}
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
@@ -1574,31 +1769,116 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                   </div>
                 </div>
               ) : (
-                <div className={`p-4 flex flex-col gap-3 ${compact ? 'h-[540px]' : 'h-[640px]'}`}>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-xs text-slate-600">
-                      Compact L2 → L1 <code className="font-mono">.htr</code> CFG trace (
-                      {cfg.htr_preview.total_lines} lines)
+                /* HTR Annotated View + Collapsible Raw .htr Trace */
+                <div className={`p-4 flex flex-col gap-3 overflow-y-auto ${compact ? 'h-[536px]' : 'h-[616px]'}`}>
+                  {selectedBlock ? (
+                    (() => {
+                      const sem = fallbackBlockSemantics(selectedBlock);
+                      const lines = htrByBlock.byBlockId.get(selectedBlock.id) ?? [];
+                      return (
+                        <div className="space-y-2.5">
+                          <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-slate-900">
+                                {isZh ? sem.titleZh : sem.titleEn}
+                              </span>
+                              <span className="text-[11px] font-mono text-slate-500">
+                                {selectedBlock.label} · {lines.length} HTR lines
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-600 leading-relaxed">
+                              {isZh ? sem.summaryZh : sem.summaryEn}
+                            </p>
+                          </div>
+
+                          {lines.length > 0 ? (
+                            <div className="border border-slate-200 rounded-md overflow-hidden">
+                              <div className="max-h-72 overflow-y-auto">
+                                <table className="w-full text-[11px]">
+                                  <thead className="bg-slate-50 text-slate-500 sticky top-0 border-b border-slate-200">
+                                    <tr>
+                                      <th className="text-left px-2 py-1.5 font-mono font-medium">HTR</th>
+                                      <th className="text-left px-2 py-1.5 font-medium">
+                                        {isZh ? '人类可读语义' : 'What it does'}
+                                      </th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100">
+                                    {lines.slice(0, 80).map((ln) => (
+                                      <tr key={ln.lineNo} className="hover:bg-slate-50/70">
+                                        <td
+                                          className={`px-2 py-1 font-mono text-[10.5px] whitespace-nowrap ${
+                                            ln.isComm
+                                              ? 'text-violet-700 font-semibold'
+                                              : ln.isControl
+                                                ? 'text-rose-700 font-semibold'
+                                                : 'text-slate-800'
+                                          }`}
+                                        >
+                                          {ln.raw.length > 34 ? `${ln.raw.slice(0, 33)}…` : ln.raw}
+                                        </td>
+                                        <td className="px-2 py-1 text-slate-600">
+                                          {isZh ? ln.glossZh : ln.glossEn}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="text-xs text-slate-500 p-2 border border-slate-200 rounded bg-slate-50/50">
+                              {isZh
+                                ? '该基本块在截断预览范围之外或已被折叠，可展开下方完整 .htr 查看。'
+                                : 'This block falls outside the preview slice or was folded; expand raw .htr below.'}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    <div className="p-3 rounded-md bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
+                      {isZh
+                        ? '点击左侧图中的任意基本块节点，即可逐行对照查看该块生成的 .htr 指令及其通俗中文解释。'
+                        : 'Click any block node on the left to inspect its generated .htr instructions with plain-language explanations.'}
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleCopyHtr}
-                      className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded"
-                    >
-                      {copiedHtr ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-                      {copiedHtr ? 'Copied' : 'Copy'}
-                    </button>
+                  )}
+
+                  {/* Collapsible Full Raw .htr Trace (for power users) */}
+                  <div className="border border-slate-200 rounded-md overflow-hidden mt-auto">
+                    <div className="px-3 py-2 bg-slate-50 flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setRawHtrOpen((v) => !v)}
+                        className="flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900"
+                      >
+                        {rawHtrOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                        <span>
+                          {isZh ? '原始 cfg_trace.htr 文本（高级）' : 'Raw cfg_trace.htr (Power User)'} (
+                          {cfg.htr_preview.total_lines})
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCopyHtr}
+                        className="h-6 px-2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded"
+                      >
+                        {copiedHtr ? <Check className="w-3 h-3 text-emerald-700" /> : <Copy className="w-3 h-3" />}
+                        {copiedHtr ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                    {rawHtrOpen && (
+                      <pre className="max-h-56 p-3 text-[11px] font-mono text-slate-800 bg-white border-t border-slate-200 overflow-auto leading-relaxed">
+                        {cfg.htr_preview.lines.join('\n')}
+                        {cfg.htr_preview.truncated
+                          ? `\n... (${cfg.htr_preview.total_lines - cfg.htr_preview.lines.length} more lines in cfg_trace.htr)`
+                          : ''}
+                      </pre>
+                    )}
                   </div>
 
-                  <pre className="flex-1 p-3 text-[11px] font-mono text-slate-800 bg-slate-50 border border-slate-200 rounded-md overflow-auto leading-relaxed">
-                    {cfg.htr_preview.lines.join('\n')}
-                    {cfg.htr_preview.truncated
-                      ? `\n... (${cfg.htr_preview.total_lines - cfg.htr_preview.lines.length} more lines in cfg_trace.htr)`
-                      : ''}
-                  </pre>
-
                   {response?.artifacts && response.artifacts.length > 0 && onInspectArtifact && (
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <div className="flex flex-wrap items-center gap-2">
                       {response.artifacts.map((art) => (
                         <button
                           key={art.rel_path}
@@ -1616,23 +1896,35 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
             </div>
           </div>
 
-          {/* Reproducible CLI Bar */}
+          {/* Collapsible Reproducible CLI Bar (hidden by default for clean UI, 1-click for power users) */}
           {response?.cli_command && (
-            <div className="bg-slate-900 text-slate-100 rounded-lg px-3.5 py-2 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2 min-w-0">
-                <Terminal className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                <code className="text-xs font-mono text-slate-100 truncate select-all">
-                  {response.cli_command}
-                </code>
-              </div>
+            <div className="border border-slate-200 rounded-lg overflow-hidden bg-white">
               <button
                 type="button"
-                onClick={handleCopyCli}
-                className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 rounded shrink-0"
+                onClick={() => setCliOpen((v) => !v)}
+                className="w-full px-3.5 py-2 flex items-center justify-between text-xs text-slate-600 hover:bg-slate-50"
               >
-                {copiedCli ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedCli ? 'Copied' : 'Copy CLI'}
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <Terminal className="w-3.5 h-3.5 text-slate-500" />
+                  {isZh ? '可复现命令行 (Power User CLI)' : 'Reproducible CLI Command (Power User)'}
+                </span>
+                {cliOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
               </button>
+              {cliOpen && (
+                <div className="bg-slate-900 text-slate-100 px-3.5 py-2 flex items-center justify-between gap-3">
+                  <code className="text-xs font-mono text-slate-100 truncate select-all">
+                    {response.cli_command}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={handleCopyCli}
+                    className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 rounded shrink-0"
+                  >
+                    {copiedCli ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedCli ? 'Copied' : 'Copy CLI'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </>

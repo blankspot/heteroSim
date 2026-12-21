@@ -1498,6 +1498,8 @@ export interface KernelCfgTerminator {
   prob: number;
   is_exit_guard: boolean;
   div: boolean;
+  loop_kind?: 'primary_compute' | 'comm_payload' | 'spin_wait' | 'aux_loop' | string;
+  trip_source?: string;
 }
 
 export interface KernelCfgBlock {
@@ -1523,6 +1525,11 @@ export interface KernelCfgBlock {
   est_exec_count: number;
   est_cycle_share_pct: number;
   est_cycles: number;
+  semantic_role?: string;
+  semantic_title?: string;
+  semantic_title_zh?: string;
+  semantic_summary?: string;
+  semantic_summary_zh?: string;
 }
 
 export interface KernelCfgEdge {
@@ -1537,6 +1544,31 @@ export interface KernelCfgEdge {
   trip: number;
   is_back_edge: boolean;
   est_traversals: number;
+  loop_kind?: 'primary_compute' | 'comm_payload' | 'spin_wait' | 'aux_loop' | string;
+  trip_source?: string;
+}
+
+export interface KernelCfgLoopDiagItem {
+  edge_id: string;
+  header_id: string;
+  header_label: string;
+  latch_id: string;
+  latch_label: string;
+  loop_kind: 'primary_compute' | 'comm_payload' | 'spin_wait' | 'aux_loop' | string;
+  trip: number;
+  trip_source: string;
+  explanation_en: string;
+  explanation_zh: string;
+}
+
+export interface KernelCfgLoopDiagnostics {
+  total_loops: number;
+  primary_loops: number;
+  spin_wait_loops: number;
+  aux_loops: number;
+  why_runtime_param_en: string;
+  why_runtime_param_zh: string;
+  loops: KernelCfgLoopDiagItem[];
 }
 
 export interface KernelCfgL1Overlay {
@@ -1597,6 +1629,7 @@ export interface KernelCfgData {
     prim_exit_guards: number;
     raw_edges: number;
     summary: Record<string, number>;
+    loop_diagnostics?: KernelCfgLoopDiagnostics;
     params: {
       loop_iters: number;
       branch_prob: number;

@@ -584,7 +584,7 @@ def extract_vllm_from_tree(root_dir):
 
 
 def extract_aiter_configs_from_tree(root_dir):
-    """Parse AITER tuned GEMM / FMoE CSV tables inside image to extract tile & 2-stage rules."""
+    """Parse AITER tuned GEMM / FMoE CSV tables inside image to extract tile, splitK, & 2-stage rules."""
     out = {}
     prov = {}
     if not root_dir or not os.path.isdir(root_dir):
@@ -595,7 +595,16 @@ def extract_aiter_configs_from_tree(root_dir):
     fmoe_2stage_votes = 0
     fmoe_1stage_votes = 0
     fmoe_block_m_vals = []
+    gemm_rules = []
+    fmoe_rules = []
     csv_files_seen = []
+
+    def _to_int(v, default=0):
+        try:
+            s = str(v).strip()
+            return int(float(s)) if s else default
+        except Exception:
+            return default
 
     for dirpath, _, fnames in os.walk(root_dir):
         for fn in sorted(fnames):
@@ -605,7 +614,7 @@ def extract_aiter_configs_from_tree(root_dir):
             dir_low = dirpath.lower()
             if "aiter" not in dir_low and not low.startswith("tuned_"):
                 continue
-            if not any(k in low for k in ("tuned_gemm", "tuned_fmoe", "fmoe", "gemm_a8w8")):
+            if not any(k in low for k in ("tuned_gemm", "tuned_fmoe", "fmoe", "gemm_a8w8", "gemm_a4w4")):
                 continue
             full = os.path.join(dirpath, fn)
             csv_files_seen.append(fn)
@@ -617,8 +626,10 @@ def extract_aiter_configs_from_tree(root_dir):
                             fmoe_rows += 1
                             # v0.5.19+ AITER tuned_fmoe.csv uses explicit `run_1stage` (0 = 2-stage kernel pair)
                             r1 = row.get("run_1stage")
+                            run_1s = None
                             if r1 is not None and str(r1).strip() in ("0", "1"):
-                                if str(r1).strip() == "0":
+                                run_1s = int(str(r1).strip())
+                                if run_1s == 0:
                                     fmoe_2stage_votes += 1
                                 else:
                                     fmoe_1stage_votes += 1
@@ -626,11 +637,43 @@ def extract_aiter_configs_from_tree(root_dir):
                                 st = str(row.get("stage", row.get("is_2stage", row.get("kernelName", "")))).lower()
                                 if "2stage" in st or st in ("2", "true", "1"):
                                     fmoe_2stage_votes += 1
-                            bm = row.get("block_m") or row.get("block_size_M") or row.get("BM")
-                            if bm and str(bm).isdigit():
-                                fmoe_block_m_vals.append(int(bm))
+                                    run_1s = 0
+                            bm = _to_int(row.get("block_m") or row.get("block_size_M") or row.get("BM"), 0)
+                            if bm > 0:
+                                fmoe_block_m_vals.append(bm)
+                            if len(fmoe_rules) < 300:
+                                kspl = _to_int(row.get("ksplit") or row.get("splitK") or row.get("split_k"), 0)
+                                kname = str(row.get("kernelName1") or row.get("kernelName") or "").strip()[:120]
+                                if bm > 0 or kspl > 0 or kname:
+                                    fmoe_rules.append({
+                                        "token": _to_int(row.get("token") or row.get("M") or row.get("m"), 0),
+                                        "model_dim": _to_int(row.get("model_dim") or row.get("H"), 0),
+                                        "inter_dim": _to_int(row.get("inter_dim") or row.get("N"), 0),
+                                        "expert": _to_int(row.get("expert") or row.get("E"), 0),
+                                        "topk": _to_int(row.get("topk") or row.get("top_k"), 0),
+                                        "block_m": bm,
+                                        "ksplit": kspl,
+                                        "run_1stage": run_1s,
+                                        "kernel_name": kname,
+                                    })
                         elif "gemm" in low:
                             gemm_rows += 1
+                            if len(gemm_rules) < 300:
+                                m_v = _to_int(row.get("M") or row.get("m"), 0)
+                                n_v = _to_int(row.get("N") or row.get("n"), 0)
+                                k_v = _to_int(row.get("K") or row.get("k"), 0)
+                                sk_v = _to_int(row.get("splitK") or row.get("split_k") or row.get("ksplit"), 0)
+                                bm_v = _to_int(row.get("block_m") or row.get("BM"), 0)
+                                kname = str(row.get("kernelName") or row.get("kernel") or "").strip()[:120]
+                                if m_v > 0 or n_v > 0:
+                                    gemm_rules.append({
+                                        "m": m_v,
+                                        "n": n_v,
+                                        "k": k_v,
+                                        "splitk": sk_v,
+                                        "block_m": bm_v,
+                                        "kernel_name": kname,
+                                    })
             except Exception:
                 continue
 
@@ -639,6 +682,10 @@ def extract_aiter_configs_from_tree(root_dir):
         _record(out, prov, "use_aiter", True, src_tag)
         _record(out, prov, "aiter_tuned_gemm_entries", gemm_rows, src_tag)
         _record(out, prov, "aiter_tuned_fmoe_entries", fmoe_rows, src_tag)
+        if gemm_rules:
+            _record(out, prov, "aiter_gemm_rules", gemm_rules, src_tag)
+        if fmoe_rules:
+            _record(out, prov, "aiter_fmoe_rules", fmoe_rules, src_tag)
         if fmoe_rows > 0:
             if fmoe_1stage_votes > 0:
                 _record(out, prov, "aiter_fmoe_2stage", fmoe_2stage_votes > fmoe_1stage_votes, src_tag)

@@ -1,12 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
-  ArrowDown,
   Box,
   Cpu,
   GitBranch,
   Network,
   Workflow,
+  X,
   Zap,
   ZoomIn,
   ZoomOut,
@@ -19,12 +19,17 @@ import type {
 } from '../types';
 import {
   buildCudaHipGraphDiagram,
+  buildCudaHipSvgLayout,
+  buildModelArchSvgGraph,
   buildModelArchitectureDiagram,
   computePyTorchDagLayout,
   type FineGrainedRef,
+  type ModelArchSubBlock,
+  type ModelArchSvgNode,
   type PyTorchDagNode,
 } from '../utils/frameworkGraphLayout';
 import { formatCompactCount, formatGridBlockSummary } from '../utils/tableSort';
+import { useI18n } from '../i18n/I18nContext';
 
 export type FrameworkGraphTab = 'model' | 'pytorch' | 'cudagraph';
 
@@ -42,33 +47,30 @@ function FineGrainedRefIcons({
   opLabel,
   onOpenCfg,
   onNavigateLayer,
-  compact = false,
 }: {
   refs: FineGrainedRef;
   opLabel: string;
   onOpenCfg?: (coFile: string, opLabel?: string) => void;
   onNavigateLayer?: (layer: 'l2' | 'l1' | 'l4', focusOp?: string) => void;
-  compact?: boolean;
 }) {
   const hasAny = Boolean(
     refs.l2LatencyUs !== undefined || refs.cfgCoFile || refs.ioMakespanUs !== undefined || refs.hasL1Telemetry
   );
   if (!hasAny) return null;
 
-  const btnBase = compact
-    ? 'inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-mono rounded border transition-colors'
-    : 'inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-mono rounded border transition-colors';
+  const btnBase =
+    'inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono rounded border transition-colors';
 
   return (
-    <div className="flex flex-wrap items-center gap-1" onClick={(e) => e.stopPropagation()}>
+    <div className="flex flex-wrap items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
       {refs.l2LatencyUs !== undefined && (
         <button
           type="button"
           onClick={() => onNavigateLayer?.('l2', refs.l2OpName)}
-          title={`L2 Operator: ${refs.l2OpName} (${refs.l2LatencyUs.toFixed(1)} µs, ${refs.l2Bottleneck ?? 'n/a'} bound) — click to view L2`}
+          title={`L2 Operator: ${refs.l2OpName} (${refs.l2LatencyUs.toFixed(1)} µs, ${refs.l2Bottleneck ?? 'n/a'} bound)`}
           className={`${btnBase} bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100`}
         >
-          <Cpu className="w-2.5 h-2.5 shrink-0" />
+          <Cpu className="w-3 h-3 shrink-0" />
           <span>L2 {refs.l2LatencyUs.toFixed(1)}µs</span>
         </button>
       )}
@@ -76,21 +78,21 @@ function FineGrainedRefIcons({
         <button
           type="button"
           onClick={() => onOpenCfg(refs.cfgCoFile!, opLabel)}
-          title={`Inspect L2/L1 ISA Control Flow Graph (.co): ${refs.cfgCoFile}`}
+          title={`Inspect ISA CFG (.co): ${refs.cfgCoFile}`}
           className={`${btnBase} bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100`}
         >
-          <GitBranch className="w-2.5 h-2.5 shrink-0" />
-          <span>CFG</span>
+          <GitBranch className="w-3 h-3 shrink-0" />
+          <span>ISA CFG</span>
         </button>
       )}
       {refs.ioMakespanUs !== undefined && (
         <button
           type="button"
           onClick={() => onNavigateLayer?.('l2', refs.ioCollective)}
-          title={`L2-IO Collective: ${refs.ioCollective} (${refs.ioMakespanUs.toFixed(1)} µs · ${refs.ioEffBwGbs?.toFixed(1) ?? '—'} GB/s) — click to view IO`}
+          title={`L2-IO Collective: ${refs.ioCollective} (${refs.ioMakespanUs.toFixed(1)} µs · ${refs.ioEffBwGbs?.toFixed(1) ?? '—'} GB/s)`}
           className={`${btnBase} bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100`}
         >
-          <Network className="w-2.5 h-2.5 shrink-0" />
+          <Network className="w-3 h-3 shrink-0" />
           <span>IO {refs.ioMakespanUs.toFixed(0)}µs</span>
         </button>
       )}
@@ -100,12 +102,12 @@ function FineGrainedRefIcons({
           onClick={() => onNavigateLayer('l1', refs.l2OpName)}
           title={
             refs.l1Cycles
-              ? `L1 Microarch: ${refs.l1Cycles.toLocaleString()} cycles, ${refs.l1WavesPerCu ?? '—'} waves/CU — click to view L1`
+              ? `L1 Microarch: ${refs.l1Cycles.toLocaleString()} cycles, ${refs.l1WavesPerCu ?? '—'} waves/CU`
               : 'View L1 Microarch telemetry'
           }
           className={`${btnBase} bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100`}
         >
-          <Activity className="w-2.5 h-2.5 shrink-0" />
+          <Activity className="w-3 h-3 shrink-0" />
           <span>L1</span>
         </button>
       )}
@@ -113,53 +115,48 @@ function FineGrainedRefIcons({
   );
 }
 
-const NODE_STYLE_MAP: Record<
-  PyTorchDagNode['category'],
-  { border: string; bg: string; tagBg: string; tagText: string; stroke: string }
+const ARCH_CATEGORY_SVG: Record<
+  ModelArchSubBlock['category'],
+  { fill: string; stroke: string; text: string; sub: string }
 > = {
-  gemm: {
-    border: 'border-blue-200',
-    bg: 'bg-white',
-    tagBg: 'bg-blue-50',
-    tagText: 'text-blue-700',
-    stroke: '#93c5fd',
-  },
-  attn: {
-    border: 'border-indigo-300',
-    bg: 'bg-indigo-50/30',
-    tagBg: 'bg-indigo-100',
-    tagText: 'text-indigo-800',
-    stroke: '#818cf8',
-  },
-  moe: {
-    border: 'border-violet-300',
-    bg: 'bg-violet-50/30',
-    tagBg: 'bg-violet-100',
-    tagText: 'text-violet-800',
-    stroke: '#a78bfa',
-  },
-  comm: {
-    border: 'border-amber-300',
-    bg: 'bg-amber-50/40',
-    tagBg: 'bg-amber-100',
-    tagText: 'text-amber-800',
-    stroke: '#f59e0b',
-  },
-  glue: {
-    border: 'border-slate-200',
-    bg: 'bg-slate-50/70',
-    tagBg: 'bg-slate-200/70',
-    tagText: 'text-slate-700',
-    stroke: '#cbd5e1',
-  },
-  other: {
-    border: 'border-slate-200',
-    bg: 'bg-white',
-    tagBg: 'bg-slate-100',
-    tagText: 'text-slate-700',
-    stroke: '#cbd5e1',
-  },
+  norm: { fill: '#f8fafc', stroke: '#94a3b8', text: '#0f172a', sub: '#64748b' },
+  ffn: { fill: '#eff6ff', stroke: '#60a5fa', text: '#1e3a8a', sub: '#3b82f6' },
+  attn: { fill: '#eef2ff', stroke: '#818cf8', text: '#312e81', sub: '#4f46e5' },
+  comm: { fill: '#fffbeb', stroke: '#f59e0b', text: '#78350f', sub: '#b45309' },
+  moe: { fill: '#f5f3ff', stroke: '#a78bfa', text: '#4c1d95', sub: '#6d28d9' },
+  head: { fill: '#ecfdf5', stroke: '#34d399', text: '#064e3b', sub: '#047857' },
 };
+
+const DAG_CATEGORY_SVG: Record<
+  PyTorchDagNode['category'],
+  { fill: string; stroke: string; text: string; sub: string; tag: string }
+> = {
+  gemm: { fill: '#ffffff', stroke: '#93c5fd', text: '#0f172a', sub: '#3b82f6', tag: 'GEMM' },
+  attn: { fill: '#eef2ff', stroke: '#818cf8', text: '#1e1b4b', sub: '#4f46e5', tag: 'ATTN' },
+  moe: { fill: '#f5f3ff', stroke: '#a78bfa', text: '#2e1065', sub: '#6d28d9', tag: 'MoE' },
+  comm: { fill: '#fffbeb', stroke: '#f59e0b', text: '#78350f', sub: '#b45309', tag: 'COMM' },
+  glue: { fill: '#f8fafc', stroke: '#cbd5e1', text: '#334155', sub: '#64748b', tag: 'GLUE' },
+  other: { fill: '#ffffff', stroke: '#cbd5e1', text: '#0f172a', sub: '#64748b', tag: 'OP' },
+};
+
+function truncateSvgText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars - 1)}…`;
+}
+
+function localizedArchLabel(node: ModelArchSvgNode, isZh: boolean): string {
+  if (!isZh) return node.shortLabel;
+  const id = node.block.id;
+  if (id === 'embed_lookup') return '词嵌入 + RMSNorm';
+  if (id === 'dense_proj' || id === 'moe_proj') return 'QKV / O 线性投影';
+  if (id === 'arch_attn') return node.block.title.includes('MLA') ? 'MLA 潜变量注意力' : 'GQA 分组注意力';
+  if (id === 'dense_ffn') return '稠密 SwiGLU MLP';
+  if (id === 'moe_comm') return '路由 + EP 跨卡通信';
+  if (id === 'moe_ffn') return '融合 MoE 专家计算';
+  if (id === 'lm_head') return 'LM Head + 采样';
+  if (id === 'mtp_head') return 'MTP 投机草稿验证';
+  return node.shortLabel;
+}
 
 export const FrameworkGraphsPanel: React.FC<FrameworkGraphsPanelProps> = ({
   bundle,
@@ -169,6 +166,7 @@ export const FrameworkGraphsPanel: React.FC<FrameworkGraphsPanelProps> = ({
   onNavigateLayer,
   defaultTab = 'model',
 }) => {
+  const { isZh } = useI18n();
   const [activeTab, setActiveTab] = useState<FrameworkGraphTab>(defaultTab);
   const hasMoe = (bundle.moe_layer_ops?.length ?? 0) > 0;
   const hasDense = (bundle.dense_layer_ops?.length ?? 0) > 0;
@@ -179,6 +177,8 @@ export const FrameworkGraphsPanel: React.FC<FrameworkGraphsPanelProps> = ({
     hasMoe ? 'moe' : 'dense'
   );
   const [zoom, setZoom] = useState(1.0);
+  // Click-to-inspect: nothing expanded by default so the canvas stays clean
+  const [selectedArchNodeId, setSelectedArchNodeId] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
 
   const l2Ops = computeProbe?.l2_summary?.operators ?? [];
@@ -212,6 +212,8 @@ export const FrameworkGraphsPanel: React.FC<FrameworkGraphsPanelProps> = ({
     [bundle, primaryOps, l2Ops, ioProbe, hasL1]
   );
 
+  const modelSvg = useMemo(() => buildModelArchSvgGraph(modelDiagram), [modelDiagram]);
+
   const dagLayout = useMemo(
     () => computePyTorchDagLayout(activeOps, l2Ops, ioProbe, hasL1),
     [activeOps, l2Ops, ioProbe, hasL1]
@@ -230,232 +232,401 @@ export const FrameworkGraphsPanel: React.FC<FrameworkGraphsPanelProps> = ({
     [activeOps, bundle.framework, bundle.framework_features, bundle.framework_profile, l2Ops, ioProbe, hasL1]
   );
 
+  const cudaSvg = useMemo(() => buildCudaHipSvgLayout(cudaGraphDiagram), [cudaGraphDiagram]);
+
+  const selectedArchNode = useMemo(
+    () => (selectedArchNodeId ? modelSvg.nodes.find((n) => n.id === selectedArchNodeId) ?? null : null),
+    [modelSvg.nodes, selectedArchNodeId]
+  );
+
   const selectedNode = useMemo(
-    () => dagLayout.nodes.find((n) => n.id === selectedNodeId) ?? dagLayout.nodes[0] ?? null,
+    () => (selectedNodeId ? dagLayout.nodes.find((n) => n.id === selectedNodeId) ?? null : null),
     [dagLayout.nodes, selectedNodeId]
+  );
+
+  const renderOpDetailPanel = (node: PyTorchDagNode) => (
+    <div className="p-3.5 rounded-md border border-slate-200 bg-white flex flex-wrap items-start justify-between gap-4">
+      <div className="space-y-1.5 min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+          <span className="text-xs font-mono font-semibold text-slate-900">
+            #{node.index + 1} {node.name}
+          </span>
+          <span className="text-[11px] font-mono text-slate-500">
+            {node.opType} · {node.stream} · {node.graphCapture}
+            {node.overlapGroup ? ` · ${node.overlapGroup}` : ''}
+          </span>
+        </div>
+        {node.shapeSummary && (
+          <div className="text-[11px] font-mono text-slate-600">
+            {isZh ? '张量 / 参数' : 'Shape / Params'}: {node.shapeSummary}
+          </div>
+        )}
+        {node.launchGeometry && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-slate-700 tabular-nums">
+            <span>
+              Grid [{node.launchGeometry.grid.join(', ')}] ({node.launchGeometry.total_blocks} blocks)
+            </span>
+            <span>
+              Block [{node.launchGeometry.block.join(', ')}] ({node.launchGeometry.threads_per_block}T /{' '}
+              {node.launchGeometry.waves_per_block} waves)
+            </span>
+            <span>
+              {isZh ? '总线程' : 'Threads'}: {node.launchGeometry.total_threads.toLocaleString()}
+            </span>
+            <span className="text-blue-700">{node.launchGeometry.source}</span>
+          </div>
+        )}
+        {node.refs.cfgCoFile && (
+          <div className="text-[11px] font-mono text-indigo-700 truncate">
+            Kernel .co: {node.refs.cfgCoFile}
+          </div>
+        )}
+      </div>
+      <div className="flex items-start gap-2 shrink-0">
+        <FineGrainedRefIcons
+          refs={node.refs}
+          opLabel={node.name}
+          onOpenCfg={onOpenCfg}
+          onNavigateLayer={onNavigateLayer}
+        />
+        <button
+          type="button"
+          onClick={() => setSelectedNodeId(null)}
+          className="p-1 text-slate-400 hover:text-slate-700 rounded hover:bg-slate-100"
+          title={isZh ? '收起详情' : 'Close details'}
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </div>
   );
 
   return (
     <div className="bg-white border border-slate-200 rounded-md overflow-hidden">
-      {/* Top Bar: Graph Mode Switcher + Legend */}
+      {/* Top Bar: Graph Mode Switcher */}
       <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <div className="inline-flex rounded border border-slate-200 bg-white p-0.5" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'model'}
-              onClick={() => setActiveTab('model')}
-              className={`px-2.5 py-1 text-xs font-medium rounded flex items-center gap-1.5 transition-colors ${
-                activeTab === 'model'
-                  ? 'bg-slate-900 text-white'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
-              }`}
-            >
-              <Box className="w-3.5 h-3.5" />
-              Model Architecture
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'pytorch'}
-              onClick={() => setActiveTab('pytorch')}
-              className={`px-2.5 py-1 text-xs font-medium rounded flex items-center gap-1.5 transition-colors ${
-                activeTab === 'pytorch'
-                  ? 'bg-slate-900 text-white'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
-              }`}
-            >
-              <Workflow className="w-3.5 h-3.5" />
-              PyTorch Compute Graph
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'cudagraph'}
-              onClick={() => setActiveTab('cudagraph')}
-              className={`px-2.5 py-1 text-xs font-medium rounded flex items-center gap-1.5 transition-colors ${
-                activeTab === 'cudagraph'
-                  ? 'bg-slate-900 text-white'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
-              }`}
-            >
-              <Zap className="w-3.5 h-3.5" />
-              CUDA / HIP Graph
-            </button>
-          </div>
+        <div className="inline-flex rounded border border-slate-200 bg-white p-0.5" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'model'}
+            onClick={() => setActiveTab('model')}
+            className={`px-2.5 py-1 text-xs font-medium rounded flex items-center gap-1.5 transition-colors ${
+              activeTab === 'model'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+            }`}
+          >
+            <Box className="w-3.5 h-3.5" />
+            {isZh ? '模型架构图' : 'Model Architecture'}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'pytorch'}
+            onClick={() => setActiveTab('pytorch')}
+            className={`px-2.5 py-1 text-xs font-medium rounded flex items-center gap-1.5 transition-colors ${
+              activeTab === 'pytorch'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+            }`}
+          >
+            <Workflow className="w-3.5 h-3.5" />
+            {isZh ? 'PyTorch 计算图' : 'PyTorch Compute Graph'}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'cudagraph'}
+            onClick={() => setActiveTab('cudagraph')}
+            className={`px-2.5 py-1 text-xs font-medium rounded flex items-center gap-1.5 transition-colors ${
+              activeTab === 'cudagraph'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5" />
+            {isZh ? 'CUDA / HIP 图捕获' : 'CUDA / HIP Graph'}
+          </button>
         </div>
 
-        {/* Fine-Grained Cross-Link Legend */}
-        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
-          <span className="font-medium text-slate-600">Cross-Links:</span>
-          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-700 font-mono text-[10px]">
-            <Cpu className="w-2.5 h-2.5" /> L2 Op
-          </span>
-          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-mono text-[10px]">
-            <GitBranch className="w-2.5 h-2.5" /> ISA CFG
-          </span>
-          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-mono text-[10px]">
-            <Network className="w-2.5 h-2.5" /> L2-IO
-          </span>
-          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-mono text-[10px]">
-            <Activity className="w-2.5 h-2.5" /> L1 Microarch
-          </span>
-        </div>
+        <span className="text-[11px] text-slate-500">
+          {isZh ? '点击任意节点查看维度与 L2/CFG/IO 详情' : 'Click any node to inspect specs & L2/CFG/IO links'}
+        </span>
       </div>
 
       {/* ================================================================ */}
-      {/* TAB 1: MODEL ARCHITECTURE DIAGRAM                                */}
+      {/* TAB 1: MODEL ARCHITECTURE (PURE SVG NODE-AND-ARROW GRAPH)        */}
       {/* ================================================================ */}
       {activeTab === 'model' && (
-        <div className="p-4 space-y-4">
-          {/* Model Spec Header Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
-            <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70">
-              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Model</div>
-              <div className="text-xs font-semibold text-slate-900 truncate mt-0.5" title={modelDiagram.modelName}>
-                {modelDiagram.modelName}
-              </div>
-              <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                {modelDiagram.totalParamsB > 0 ? `${modelDiagram.totalParamsB}B params` : `${modelDiagram.totalLayers}L`}
-              </div>
-            </div>
-            <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70">
-              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Layer Stack</div>
-              <div className="text-xs font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
-                {modelDiagram.totalLayers} Layers
-              </div>
-              <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+        <div className="p-4 space-y-3">
+          {/* Clean Unboxed Metadata Line (Zero-Pill) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono tabular-nums">
+              <span className="font-semibold text-slate-900 font-sans">{modelDiagram.modelName}</span>
+              <span className="text-slate-300">·</span>
+              <span>
+                {modelDiagram.totalParamsB > 0 ? `${modelDiagram.totalParamsB}B` : `${modelDiagram.totalLayers}L`}
+              </span>
+              <span className="text-slate-300">·</span>
+              <span>
                 {modelDiagram.denseLayers} Dense + {modelDiagram.moeLayers} MoE
-              </div>
-            </div>
-            <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70">
-              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Hidden / Vocab</div>
-              <div className="text-xs font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
-                H={modelDiagram.hiddenSize.toLocaleString()}
-              </div>
-              <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                V={modelDiagram.vocabSize.toLocaleString()}
-              </div>
-            </div>
-            <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70">
-              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Attention</div>
-              <div className="text-xs font-mono font-semibold text-indigo-700 mt-0.5">
-                {modelDiagram.attnType}
-              </div>
-              <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                W:{modelDiagram.precision} · KV:{modelDiagram.kvDtype}
-              </div>
-            </div>
-            <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70">
-              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Sharding</div>
-              <div className="text-xs font-mono font-semibold text-slate-900 mt-0.5 uppercase">
-                {modelDiagram.parallel}
-              </div>
-              <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                {bundle.framework} · {bundle.gfx_arch}
-              </div>
-            </div>
-            <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70">
-              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Per-GPU HBM</div>
-              <div className="text-xs font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
-                {modelDiagram.weightsPerGpuGb.toFixed(1)} GB W
-              </div>
-              <div className="text-[10px] font-mono text-emerald-700 mt-0.5 tabular-nums">
-                {modelDiagram.kvPoolPerGpuGb.toFixed(1)} GB KV Pool
-              </div>
+              </span>
+              <span className="text-slate-300">·</span>
+              <span>
+                H={modelDiagram.hiddenSize.toLocaleString()} / V={modelDiagram.vocabSize.toLocaleString()}
+              </span>
+              <span className="text-slate-300">·</span>
+              <span className="text-indigo-700 font-semibold">{modelDiagram.attnType}</span>
+              <span className="text-slate-300">·</span>
+              <span>
+                W:{modelDiagram.precision} KV:{modelDiagram.kvDtype}
+              </span>
+              <span className="text-slate-300">·</span>
+              <span className="uppercase">{modelDiagram.parallel}</span>
+              <span className="text-slate-300">·</span>
+              <span>
+                {modelDiagram.weightsPerGpuGb.toFixed(1)}GB W / {modelDiagram.kvPoolPerGpuGb.toFixed(1)}GB KV
+              </span>
             </div>
           </div>
 
-          {/* Architectural Pipeline Flow */}
-          <div className="space-y-2">
-            {modelDiagram.stages.map((stage, idx) => {
-              const headerBorder =
-                stage.accent === 'violet'
-                  ? 'border-violet-200 bg-violet-50/50'
-                  : stage.accent === 'blue'
-                    ? 'border-blue-200 bg-blue-50/50'
-                    : stage.accent === 'emerald'
-                      ? 'border-emerald-200 bg-emerald-50/50'
-                      : 'border-slate-200 bg-slate-50';
-              const badgeCls =
-                stage.accent === 'violet'
-                  ? 'bg-violet-100 text-violet-800 border-violet-200'
-                  : stage.accent === 'blue'
-                    ? 'bg-blue-100 text-blue-800 border-blue-200'
-                    : stage.accent === 'emerald'
-                      ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
-                      : 'bg-slate-200/80 text-slate-700 border-slate-300';
+          {/* Interactive SVG Node-and-Arrow Model Architecture Canvas */}
+          <div className="border border-slate-200 rounded-md bg-slate-50/40 overflow-x-auto">
+            <svg
+              width={modelSvg.width}
+              height={modelSvg.height}
+              viewBox={`0 0 ${modelSvg.width} ${modelSvg.height}`}
+              className="block mx-auto select-none"
+            >
+              <defs>
+                <marker id="arch-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#64748b" />
+                </marker>
+                <marker id="arch-arrow-res" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#94a3b8" />
+                </marker>
+                <marker id="arch-arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#2563eb" />
+                </marker>
+              </defs>
 
-              return (
-                <React.Fragment key={stage.id}>
-                  <div className="border border-slate-200 rounded-md overflow-hidden">
-                    <div className={`px-3.5 py-2 border-b flex flex-wrap items-center justify-between gap-2 ${headerBorder}`}>
-                      <div className="flex items-center gap-2">
-                        <span className={`px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border ${badgeCls}`}>
-                          {stage.badge}
-                        </span>
-                        <span className="text-xs font-semibold text-slate-900">{stage.title}</span>
-                      </div>
-                      <span className="text-[11px] font-mono text-slate-600">{stage.summary}</span>
-                    </div>
-                    <div
-                      className={`p-3 grid gap-2.5 ${
-                        stage.subBlocks.length >= 4
-                          ? 'grid-cols-1 md:grid-cols-2 xl:grid-cols-4'
-                          : stage.subBlocks.length === 3
-                            ? 'grid-cols-1 md:grid-cols-3'
-                            : stage.subBlocks.length === 2
-                              ? 'grid-cols-1 md:grid-cols-2'
-                              : 'grid-cols-1'
-                      }`}
+              {/* Dashed Repeat Stage Frames */}
+              {modelSvg.groups.map((grp) => {
+                const stroke =
+                  grp.accent === 'violet'
+                    ? '#c4b5fd'
+                    : grp.accent === 'blue'
+                      ? '#93c5fd'
+                      : grp.accent === 'emerald'
+                        ? '#6ee7b7'
+                        : '#cbd5e1';
+                const labelColor =
+                  grp.accent === 'violet'
+                    ? '#5b21b6'
+                    : grp.accent === 'blue'
+                      ? '#1d4ed8'
+                      : grp.accent === 'emerald'
+                        ? '#047857'
+                        : '#475569';
+                return (
+                  <g key={grp.id}>
+                    <rect
+                      x={grp.x}
+                      y={grp.y}
+                      width={grp.width}
+                      height={grp.height}
+                      rx={8}
+                      fill="#ffffff"
+                      fillOpacity={0.55}
+                      stroke={stroke}
+                      strokeWidth={1.25}
+                      strokeDasharray={grp.repeatCount > 1 ? '5 4' : undefined}
+                    />
+                    <text
+                      x={grp.x + 12}
+                      y={grp.y + 17}
+                      fontSize={11}
+                      fontWeight={600}
+                      fill={labelColor}
+                      fontFamily="ui-sans-serif, system-ui, sans-serif"
                     >
-                      {stage.subBlocks.map((blk) => (
-                        <div
-                          key={blk.id}
-                          className="p-2.5 rounded border border-slate-200 bg-white flex flex-col justify-between gap-2 hover:border-slate-300 transition-colors"
-                        >
-                          <div>
-                            <div className="text-xs font-semibold text-slate-900">{blk.title}</div>
-                            <div className="text-[11px] text-slate-600 mt-0.5">{blk.subtitle}</div>
-                            <div className="text-[10px] font-mono text-slate-500 mt-1 bg-slate-50 px-1.5 py-0.5 rounded border border-slate-100 inline-block">
-                              {blk.dims}
-                            </div>
-                          </div>
-                          <FineGrainedRefIcons
-                            refs={blk.refs}
-                            opLabel={blk.title}
-                            onOpenCfg={onOpenCfg}
-                            onNavigateLayer={onNavigateLayer}
-                            compact
-                          />
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                  {idx < modelDiagram.stages.length - 1 && (
-                    <div className="flex justify-center">
-                      <div className="flex items-center gap-1 text-slate-400">
-                        <ArrowDown className="w-4 h-4" />
-                        <span className="text-[10px] font-mono">
-                          residual stream [M, {modelDiagram.hiddenSize}]
-                        </span>
-                      </div>
-                    </div>
-                  )}
-                </React.Fragment>
-              );
-            })}
+                      {grp.repeatCount > 1 ? `×${grp.repeatCount}  ` : ''}
+                      {grp.title}
+                    </text>
+                  </g>
+                );
+              })}
+
+              {/* Edges & Residual Skip-Connection Arrows */}
+              {modelSvg.edges.map((edge) => {
+                const isConnected =
+                  selectedArchNodeId !== null &&
+                  (edge.fromId === selectedArchNodeId || edge.toId === selectedArchNodeId);
+                const isResidual = edge.kind === 'residual';
+                const isBranch = edge.kind === 'branch';
+                return (
+                  <g key={edge.id}>
+                    <path
+                      d={edge.path}
+                      fill="none"
+                      stroke={
+                        isConnected
+                          ? '#2563eb'
+                          : isResidual
+                            ? '#94a3b8'
+                            : isBranch
+                              ? '#8b5cf6'
+                              : '#64748b'
+                      }
+                      strokeWidth={isConnected ? 2 : isResidual ? 1.2 : 1.6}
+                      strokeDasharray={isResidual ? '3 3' : isBranch ? '4 3' : undefined}
+                      markerEnd={
+                        isConnected
+                          ? 'url(#arch-arrow-active)'
+                          : isResidual
+                            ? 'url(#arch-arrow-res)'
+                            : 'url(#arch-arrow)'
+                      }
+                    />
+                    {edge.label && edge.labelX !== undefined && edge.labelY !== undefined && (
+                      <text
+                        x={edge.labelX}
+                        y={edge.labelY}
+                        textAnchor="middle"
+                        fontSize={9.5}
+                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                        fill={isConnected ? '#2563eb' : '#64748b'}
+                      >
+                        {edge.label}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+
+              {/* Minimal Clickable Nodes */}
+              {modelSvg.nodes.map((node) => {
+                const pal = ARCH_CATEGORY_SVG[node.category];
+                const isSelected = selectedArchNodeId === node.id;
+                const titleText = localizedArchLabel(node, isZh);
+                const hasLinks = Boolean(
+                  node.block.refs.l2LatencyUs !== undefined ||
+                    node.block.refs.cfgCoFile ||
+                    node.block.refs.ioMakespanUs !== undefined
+                );
+                return (
+                  <g
+                    key={node.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setSelectedArchNodeId((prev) => (prev === node.id ? null : node.id))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedArchNodeId((prev) => (prev === node.id ? null : node.id));
+                      }
+                    }}
+                    className="cursor-pointer"
+                  >
+                    <rect
+                      x={node.x}
+                      y={node.y}
+                      width={node.width}
+                      height={node.height}
+                      rx={7}
+                      fill={isSelected ? '#eff6ff' : pal.fill}
+                      stroke={isSelected ? '#2563eb' : pal.stroke}
+                      strokeWidth={isSelected ? 2 : 1.3}
+                    />
+                    <text
+                      x={node.x + node.width / 2}
+                      y={node.y + 22}
+                      textAnchor="middle"
+                      fontSize={11.5}
+                      fontWeight={600}
+                      fill={isSelected ? '#1d4ed8' : pal.text}
+                      fontFamily="ui-sans-serif, system-ui, sans-serif"
+                    >
+                      {truncateSvgText(titleText, 20)}
+                    </text>
+                    <text
+                      x={node.x + node.width / 2}
+                      y={node.y + 39}
+                      textAnchor="middle"
+                      fontSize={9.5}
+                      fill={pal.sub}
+                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                    >
+                      {truncateSvgText(
+                        node.block.refs.l2LatencyUs !== undefined
+                          ? `${node.block.refs.l2LatencyUs.toFixed(1)} µs · ${node.subLabel}`
+                          : node.subLabel,
+                        24
+                      )}
+                    </text>
+                    {hasLinks && (
+                      <circle cx={node.x + node.width - 9} cy={node.y + 9} r={2.5} fill={pal.stroke} opacity={0.85} />
+                    )}
+                  </g>
+                );
+              })}
+            </svg>
           </div>
+
+          {/* Click-to-Inspect Detail Panel (hidden until a node is clicked) */}
+          {selectedArchNode ? (
+            <div className="p-3.5 rounded-md border border-slate-200 bg-white flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-1 min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-slate-900">{selectedArchNode.title}</span>
+                  <span className="text-[11px] font-mono text-slate-500">
+                    {selectedArchNode.stageBadge} · {selectedArchNode.stageTitle}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-600">{selectedArchNode.block.subtitle}</div>
+                <div className="text-[11px] font-mono text-slate-500">
+                  {isZh ? '张量维度' : 'Tensor dims'}: {selectedArchNode.block.dims}
+                </div>
+                {selectedArchNode.block.refs.cfgCoFile && (
+                  <div className="text-[11px] font-mono text-indigo-700 truncate">
+                    Kernel .co: {selectedArchNode.block.refs.cfgCoFile}
+                  </div>
+                )}
+              </div>
+              <div className="flex items-start gap-2 shrink-0">
+                <FineGrainedRefIcons
+                  refs={selectedArchNode.block.refs}
+                  opLabel={selectedArchNode.title}
+                  onOpenCfg={onOpenCfg}
+                  onNavigateLayer={onNavigateLayer}
+                />
+                <button
+                  type="button"
+                  onClick={() => setSelectedArchNodeId(null)}
+                  className="p-1 text-slate-400 hover:text-slate-700 rounded hover:bg-slate-100"
+                  title={isZh ? '收起详情' : 'Close details'}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="text-[11px] text-slate-500 px-1">
+              {isZh
+                ? '提示：点击上方架构图中的任意模块节点，即可展开维度、切分策略以及 L2 / ISA CFG / IO 跳转入口。'
+                : 'Tip: Click any node in the architecture graph above to view tensor dimensions, sharding details, and L2 / ISA CFG / IO links.'}
+            </div>
+          )}
         </div>
       )}
 
       {/* ================================================================ */}
-      {/* TAB 2: PYTORCH COMPUTE GRAPH (INTERACTIVE SVG DAG)               */}
+      {/* TAB 2: PYTORCH COMPUTE GRAPH (PURE SVG NODE-AND-ARROW DAG)       */}
       {/* ================================================================ */}
       {activeTab === 'pytorch' && (
         <div className="p-4 space-y-3">
-          {/* Controls Strip */}
+          {/* Scope & Zoom Strip */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
               {hasMoe && (
@@ -467,11 +638,11 @@ export const FrameworkGraphsPanel: React.FC<FrameworkGraphsPanelProps> = ({
                   }}
                   className={`px-2.5 py-1 text-xs rounded border font-medium transition-colors ${
                     graphScope === 'moe'
-                      ? 'bg-violet-50 border-violet-300 text-violet-900'
+                      ? 'bg-slate-900 border-slate-900 text-white'
                       : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                   }`}
                 >
-                  MoE Layer ({bundle.moe_layer_ops.length} ops)
+                  {isZh ? 'MoE 层' : 'MoE Layer'} ({bundle.moe_layer_ops.length})
                 </button>
               )}
               {hasDense && (
@@ -483,11 +654,11 @@ export const FrameworkGraphsPanel: React.FC<FrameworkGraphsPanelProps> = ({
                   }}
                   className={`px-2.5 py-1 text-xs rounded border font-medium transition-colors ${
                     graphScope === 'dense'
-                      ? 'bg-blue-50 border-blue-300 text-blue-900'
+                      ? 'bg-slate-900 border-slate-900 text-white'
                       : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                   }`}
                 >
-                  Dense Layer ({bundle.dense_layer_ops.length} ops)
+                  {isZh ? '稠密层' : 'Dense Layer'} ({bundle.dense_layer_ops.length})
                 </button>
               )}
               {hasTail && (
@@ -499,11 +670,11 @@ export const FrameworkGraphsPanel: React.FC<FrameworkGraphsPanelProps> = ({
                   }}
                   className={`px-2.5 py-1 text-xs rounded border font-medium transition-colors ${
                     graphScope === 'tail'
-                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                      ? 'bg-slate-900 border-slate-900 text-white'
                       : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                   }`}
                 >
-                  LM Head / Tail ({bundle.tail_ops?.length ?? 0} ops)
+                  {isZh ? '输出头' : 'LM Head'} ({bundle.tail_ops?.length ?? 0})
                 </button>
               )}
               {hasMtp && (
@@ -515,18 +686,18 @@ export const FrameworkGraphsPanel: React.FC<FrameworkGraphsPanelProps> = ({
                   }}
                   className={`px-2.5 py-1 text-xs rounded border font-medium transition-colors ${
                     graphScope === 'mtp'
-                      ? 'bg-amber-50 border-amber-300 text-amber-900'
+                      ? 'bg-slate-900 border-slate-900 text-white'
                       : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                   }`}
                 >
-                  MTP Draft ({bundle.mtp_draft_ops?.length ?? 0} ops)
+                  MTP ({bundle.mtp_draft_ops?.length ?? 0})
                 </button>
               )}
             </div>
 
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] font-mono text-slate-500">
-                {dagLayout.totalOps} ops · {dagLayout.edges.length} edges · {dagLayout.cfgBoundCount} CFG-bound
+            <div className="flex items-center gap-3">
+              <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                {dagLayout.totalOps} ops · {dagLayout.edges.length} edges · {dagLayout.cfgBoundCount} .co
               </span>
               <div className="inline-flex items-center border border-slate-200 rounded bg-white">
                 <button
@@ -556,352 +727,377 @@ export const FrameworkGraphsPanel: React.FC<FrameworkGraphsPanelProps> = ({
             </div>
           </div>
 
-          {/* Scrollable Interactive DAG Canvas */}
-          <div className="border border-slate-200 rounded bg-slate-50/60 overflow-x-auto">
+          {/* Pure SVG Node-and-Arrow DAG Canvas */}
+          <div className="border border-slate-200 rounded-md bg-slate-50/40 overflow-x-auto">
             <div
               style={{
                 width: Math.round(dagLayout.width * zoom),
                 height: Math.round(dagLayout.height * zoom),
               }}
-              className="relative"
+              className="relative mx-auto"
             >
               <svg
                 width={dagLayout.width}
                 height={dagLayout.height}
                 viewBox={`0 0 ${dagLayout.width} ${dagLayout.height}`}
                 style={{ transform: `scale(${zoom})`, transformOrigin: 'top left' }}
-                className="block"
+                className="block select-none"
               >
                 <defs>
-                  <marker
-                    id="dag-arrow"
-                    viewBox="0 0 10 10"
-                    refX="9"
-                    refY="5"
-                    markerWidth="6"
-                    markerHeight="6"
-                    orient="auto-start-reverse"
-                  >
-                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8" />
+                  <marker id="dag-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#94a3b8" />
                   </marker>
-                  <marker
-                    id="dag-arrow-amber"
-                    viewBox="0 0 10 10"
-                    refX="9"
-                    refY="5"
-                    markerWidth="6"
-                    markerHeight="6"
-                    orient="auto-start-reverse"
-                  >
-                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706" />
+                  <marker id="dag-arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#d97706" />
+                  </marker>
+                  <marker id="dag-arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#2563eb" />
                   </marker>
                 </defs>
 
-                {/* Edges */}
-                {dagLayout.edges.map((e, i) => (
-                  <path
-                    key={`${e.fromId}-${e.toId}-${i}`}
-                    d={e.path}
-                    fill="none"
-                    stroke={e.isCommEdge ? '#d97706' : e.isParallelFork ? '#6366f1' : '#94a3b8'}
-                    strokeWidth={e.isParallelFork || e.isCommEdge ? 1.8 : 1.5}
-                    strokeDasharray={e.isParallelFork ? '5 3' : undefined}
-                    markerEnd={e.isCommEdge ? 'url(#dag-arrow-amber)' : 'url(#dag-arrow)'}
-                  />
-                ))}
-
-                {/* Nodes rendered via foreignObject for crisp typography + interactive cross-ref buttons */}
-                {dagLayout.nodes.map((node) => {
-                  const st = NODE_STYLE_MAP[node.category];
-                  const isSelected = selectedNode?.id === node.id;
+                {/* Directional Edges */}
+                {dagLayout.edges.map((e, i) => {
+                  const isConnected =
+                    selectedNodeId !== null && (e.fromId === selectedNodeId || e.toId === selectedNodeId);
                   return (
-                    <foreignObject
+                    <path
+                      key={`${e.fromId}-${e.toId}-${i}`}
+                      d={e.path}
+                      fill="none"
+                      stroke={
+                        isConnected
+                          ? '#2563eb'
+                          : e.isCommEdge
+                            ? '#d97706'
+                            : e.isParallelFork
+                              ? '#6366f1'
+                              : '#94a3b8'
+                      }
+                      strokeWidth={isConnected ? 2.2 : e.isCommEdge || e.isParallelFork ? 1.6 : 1.4}
+                      strokeDasharray={e.isParallelFork ? '4 3' : undefined}
+                      opacity={selectedNodeId && !isConnected ? 0.35 : 1}
+                      markerEnd={
+                        isConnected
+                          ? 'url(#dag-arrow-active)'
+                          : e.isCommEdge
+                            ? 'url(#dag-arrow-amber)'
+                            : 'url(#dag-arrow)'
+                      }
+                    />
+                  );
+                })}
+
+                {/* Clean Minimal SVG Nodes (no nested HTML card walls) */}
+                {dagLayout.nodes.map((node) => {
+                  const st = DAG_CATEGORY_SVG[node.category];
+                  const isSelected = selectedNodeId === node.id;
+                  const subText =
+                    node.refs.l2LatencyUs !== undefined
+                      ? `${st.tag} · ${node.refs.l2LatencyUs.toFixed(1)}µs${node.refs.cfgCoFile ? ' · .co' : ''}`
+                      : node.refs.cfgCoFile
+                        ? `${st.tag} · .co`
+                        : `${st.tag} · ${node.stream === 'comm_sdma' ? 'SDMA' : node.opType}`;
+                  return (
+                    <g
                       key={node.id}
-                      x={node.x}
-                      y={node.y}
-                      width={node.width}
-                      height={node.height}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedNodeId((prev) => (prev === node.id ? null : node.id))}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedNodeId((prev) => (prev === node.id ? null : node.id));
+                        }
+                      }}
+                      className="cursor-pointer"
                     >
-                      <div
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => setSelectedNodeId(node.id)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            setSelectedNodeId(node.id);
-                          }
-                        }}
-                        className={`w-full h-full rounded border px-2 py-1.5 flex flex-col justify-between cursor-pointer transition-all ${
-                          st.bg
-                        } ${
-                          isSelected
-                            ? 'border-blue-600 ring-2 ring-blue-200 shadow-sm'
-                            : `${st.border} hover:border-slate-400`
-                        }`}
+                      <rect
+                        x={node.x}
+                        y={node.y}
+                        width={node.width}
+                        height={node.height}
+                        rx={7}
+                        fill={isSelected ? '#eff6ff' : st.fill}
+                        stroke={isSelected ? '#2563eb' : st.stroke}
+                        strokeWidth={isSelected ? 2 : 1.3}
+                      />
+                      <text
+                        x={node.x + 11}
+                        y={node.y + 22}
+                        fontSize={11}
+                        fontWeight={600}
+                        fill={isSelected ? '#1d4ed8' : st.text}
+                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                       >
-                        {/* Row 1: Op Name & Type */}
-                        <div className="flex items-center justify-between gap-1 min-w-0">
-                          <span
-                            className="text-[11px] font-semibold text-slate-900 truncate font-mono"
-                            title={node.name}
-                          >
-                            {node.index + 1}. {node.name}
-                          </span>
-                          <span
-                            className={`px-1 py-0.2 text-[9px] font-mono uppercase rounded shrink-0 ${st.tagBg} ${st.tagText}`}
-                          >
-                            {node.opType}
-                          </span>
-                        </div>
-
-                        {/* Row 2: Launch Geometry (L3) & Shape */}
-                        <div className="text-[10px] font-mono text-slate-600 truncate leading-tight">
-                          {node.launchGeometry ? (
-                            <span title={`L3 Launch Geometry (${node.launchGeometry.source})`}>
-                              {formatGridBlockSummary(node.launchGeometry)} ·{' '}
-                              {formatCompactCount(node.launchGeometry.total_threads)}T
-                            </span>
-                          ) : (
-                            <span>{node.shapeSummary || node.parallelScope}</span>
-                          )}
-                        </div>
-
-                        {/* Row 3: Fine-Grained Cross-Reference Icons */}
-                        <div className="flex items-center justify-between gap-1 overflow-hidden">
-                          <FineGrainedRefIcons
-                            refs={node.refs}
-                            opLabel={node.name}
-                            onOpenCfg={onOpenCfg}
-                            onNavigateLayer={onNavigateLayer}
-                            compact
-                          />
-                        </div>
-                      </div>
-                    </foreignObject>
+                        {truncateSvgText(`${node.index + 1}. ${node.name}`, 23)}
+                      </text>
+                      <text
+                        x={node.x + 11}
+                        y={node.y + 40}
+                        fontSize={9.5}
+                        fill={st.sub}
+                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                      >
+                        {truncateSvgText(subText, 26)}
+                      </text>
+                      {node.refs.cfgCoFile && (
+                        <circle cx={node.x + node.width - 10} cy={node.y + 10} r={2.5} fill="#4f46e5" />
+                      )}
+                    </g>
                   );
                 })}
               </svg>
             </div>
           </div>
 
-          {/* Selected Operator Detail Strip */}
-          {selectedNode && (
-            <div className="p-3 rounded border border-slate-200 bg-slate-50/70 flex flex-wrap items-start justify-between gap-4">
-              <div className="space-y-1 min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-mono font-semibold text-slate-900">{selectedNode.name}</span>
-                  <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-200/80 text-slate-700">
-                    {selectedNode.opType}
-                  </span>
-                  <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-white border border-slate-200 text-slate-600">
-                    capture: {selectedNode.graphCapture}
-                  </span>
-                  <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-white border border-slate-200 text-slate-600">
-                    stream: {selectedNode.stream}
-                  </span>
-                </div>
-                {selectedNode.shapeSummary && (
-                  <div className="text-[11px] font-mono text-slate-600">Params: {selectedNode.shapeSummary}</div>
-                )}
-                {selectedNode.launchGeometry && (
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-slate-700">
-                    <span>
-                      Grid: [{selectedNode.launchGeometry.grid.join(', ')}] ({selectedNode.launchGeometry.total_blocks}{' '}
-                      blocks)
-                    </span>
-                    <span>
-                      Block: [{selectedNode.launchGeometry.block.join(', ')}] (
-                      {selectedNode.launchGeometry.threads_per_block} threads /{' '}
-                      {selectedNode.launchGeometry.waves_per_block} waves)
-                    </span>
-                    <span>Total Threads: {selectedNode.launchGeometry.total_threads.toLocaleString()}</span>
-                    <span className="text-blue-700 font-semibold">
-                      Source: {selectedNode.launchGeometry.source}
-                    </span>
-                  </div>
-                )}
-              </div>
-              <div className="shrink-0">
-                <FineGrainedRefIcons
-                  refs={selectedNode.refs}
-                  opLabel={selectedNode.name}
-                  onOpenCfg={onOpenCfg}
-                  onNavigateLayer={onNavigateLayer}
-                />
-              </div>
+          {/* Click-to-Inspect Operator Details */}
+          {selectedNode ? (
+            renderOpDetailPanel(selectedNode)
+          ) : (
+            <div className="text-[11px] text-slate-500 px-1">
+              {isZh
+                ? '提示：点击图中任意算子节点查看 Launch Geometry、参数形状与 L2 / ISA CFG / IO 链接（蓝色圆点表示已绑定真实 .co 内核）。'
+                : 'Tip: Click any operator node to inspect launch geometry, shape params, and L2 / ISA CFG / IO links (indigo dot = bound .co kernel).'}
             </div>
           )}
         </div>
       )}
 
       {/* ================================================================ */}
-      {/* TAB 3: CUDA / HIP GRAPH CAPTURE TOPOLOGY                         */}
+      {/* TAB 3: CUDA / HIP GRAPH CAPTURE (PURE SVG NODE-AND-ARROW FLOW)   */}
       {/* ================================================================ */}
       {activeTab === 'cudagraph' && (
-        <div className="p-4 space-y-4">
-          {/* Capture Summary KPIs */}
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5">
-            <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70">
-              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Framework / Mode</div>
-              <div className="text-xs font-mono font-semibold text-slate-900 mt-0.5">
-                {cudaGraphDiagram.framework} · {cudaGraphDiagram.hipGraphMode}
-              </div>
-            </div>
-            <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70">
-              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Captured vs Eager</div>
-              <div className="text-xs font-mono font-semibold text-emerald-700 mt-0.5 tabular-nums">
-                {cudaGraphDiagram.capturedOpCount} captured / {cudaGraphDiagram.eagerOpCount} eager
-              </div>
-            </div>
-            <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70">
-              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Graph Pieces / Breaks</div>
-              <div className="text-xs font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
-                {cudaGraphDiagram.piecesPerLayer} pieces/L · {cudaGraphDiagram.graphBreakCount} splits
-              </div>
-            </div>
-            <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70">
-              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Async Overlap</div>
-              <div className="text-xs font-mono font-semibold text-violet-700 mt-0.5">
-                {cudaGraphDiagram.tboEnabled
-                  ? 'SGLang TBO (SDMA)'
-                  : cudaGraphDiagram.dboEnabled
-                    ? 'vLLM DBO Dual-Batch'
-                    : 'Serial Stream'}
-              </div>
-            </div>
-            <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70">
-              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Capture BS Buckets</div>
-              <div className="text-[11px] font-mono text-slate-700 mt-0.5 truncate">
-                [{cudaGraphDiagram.captureBuckets.join(', ')}]
-              </div>
-            </div>
-          </div>
-
-          {/* Scope selector */}
+        <div className="p-4 space-y-3">
+          {/* Unboxed Metadata + Scope Strip */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {hasMoe && (
                 <button
                   type="button"
-                  onClick={() => setGraphScope('moe')}
+                  onClick={() => {
+                    setGraphScope('moe');
+                    setSelectedNodeId(null);
+                  }}
                   className={`px-2.5 py-1 text-xs rounded border font-medium ${
                     graphScope === 'moe'
-                      ? 'bg-violet-50 border-violet-300 text-violet-900'
+                      ? 'bg-slate-900 border-slate-900 text-white'
                       : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                   }`}
                 >
-                  MoE Layer Capture
+                  {isZh ? 'MoE 层捕获' : 'MoE Capture'}
                 </button>
               )}
               {hasDense && (
                 <button
                   type="button"
-                  onClick={() => setGraphScope('dense')}
+                  onClick={() => {
+                    setGraphScope('dense');
+                    setSelectedNodeId(null);
+                  }}
                   className={`px-2.5 py-1 text-xs rounded border font-medium ${
                     graphScope === 'dense'
-                      ? 'bg-blue-50 border-blue-300 text-blue-900'
+                      ? 'bg-slate-900 border-slate-900 text-white'
                       : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                   }`}
                 >
-                  Dense Layer Capture
+                  {isZh ? '稠密层捕获' : 'Dense Capture'}
                 </button>
               )}
             </div>
-            <span className="text-[11px] text-slate-500">
-              {cudaGraphDiagram.graphBreakCount > 0
-                ? 'Piecewise capture splits at Attention ops for dynamic paged-KV dispatch.'
-                : 'Full decode layer captured in a single CUDA/HIP Graph replay boundary.'}
-            </span>
+
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono text-slate-600 tabular-nums">
+              <span>
+                {cudaGraphDiagram.framework} · {cudaGraphDiagram.hipGraphMode}
+              </span>
+              <span className="text-slate-300">·</span>
+              <span className="text-emerald-700 font-semibold">
+                {cudaGraphDiagram.capturedOpCount} {isZh ? '已捕获' : 'captured'}
+              </span>
+              <span>/</span>
+              <span>
+                {cudaGraphDiagram.eagerOpCount} {isZh ? 'Eager' : 'eager'}
+              </span>
+              <span className="text-slate-300">·</span>
+              <span>
+                {cudaGraphDiagram.piecesPerLayer} {isZh ? '分段/层' : 'pieces/L'} · {cudaGraphDiagram.graphBreakCount}{' '}
+                {isZh ? '断点' : 'splits'}
+              </span>
+              <span className="text-slate-300">·</span>
+              <span className="text-violet-700">
+                {cudaGraphDiagram.tboEnabled
+                  ? 'SGLang TBO (SDMA)'
+                  : cudaGraphDiagram.dboEnabled
+                    ? 'vLLM DBO'
+                    : isZh
+                      ? '单流串行'
+                      : 'Serial Stream'}
+              </span>
+            </div>
           </div>
 
-          {/* Visual Capture Segments */}
-          <div className="space-y-3">
-            {cudaGraphDiagram.segments.map((seg) => {
-              const isCaptured = seg.kind === 'captured';
-              const isSplit = seg.kind === 'eager_split';
-              const isSdma = seg.kind === 'sdma_overlap';
-              const frameCls = isCaptured
-                ? 'border-emerald-300 bg-emerald-50/20'
-                : isSplit
-                  ? 'border-amber-300 border-dashed bg-amber-50/30'
-                  : isSdma
-                    ? 'border-violet-300 bg-violet-50/25'
-                    : 'border-slate-300 border-dashed bg-slate-50/50';
-              const badgeCls = isCaptured
-                ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
-                : isSplit
-                  ? 'bg-amber-100 text-amber-800 border-amber-200'
-                  : isSdma
-                    ? 'bg-violet-100 text-violet-800 border-violet-200'
-                    : 'bg-slate-200 text-slate-700 border-slate-300';
+          {/* Pure SVG Node-and-Arrow Capture Flow */}
+          <div className="border border-slate-200 rounded-md bg-slate-50/40 overflow-x-auto">
+            <svg
+              width={cudaSvg.width}
+              height={cudaSvg.height}
+              viewBox={`0 0 ${cudaSvg.width} ${cudaSvg.height}`}
+              className="block mx-auto select-none"
+            >
+              <defs>
+                <marker id="cg-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#64748b" />
+                </marker>
+                <marker id="cg-arrow-break" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#d97706" />
+                </marker>
+              </defs>
 
-              return (
-                <div key={seg.id} className={`rounded-md border p-3 ${frameCls}`}>
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-                    <div className="flex items-center gap-2">
-                      <span className={`px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border ${badgeCls}`}>
-                        {isCaptured
-                          ? 'GRAPH REPLAY'
-                          : isSplit
-                            ? 'EAGER GRAPH BREAK'
-                            : isSdma
-                              ? 'ASYNC SDMA STREAM'
-                              : 'EAGER HOST LAUNCH'}
-                      </span>
-                      <span className="text-xs font-semibold text-slate-900">{seg.title}</span>
-                      <span className="text-[11px] font-mono text-slate-500">
-                        stream: {seg.stream}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-3 text-[11px] font-mono text-slate-600 tabular-nums">
-                      <span>{seg.ops.length} kernels</span>
-                      {seg.cfgBoundCount > 0 && (
-                        <span className="text-indigo-700">{seg.cfgBoundCount} .co CFG</span>
-                      )}
-                      {seg.estLatencyUs > 0 && (
-                        <span className="font-semibold text-slate-800">~{seg.estLatencyUs.toFixed(1)} µs</span>
-                      )}
-                    </div>
-                  </div>
+              {/* Capture Boundary Frames */}
+              {cudaSvg.frames.map(({ segment: seg, x, y, width, height }) => {
+                const isCaptured = seg.kind === 'captured';
+                const isSplit = seg.kind === 'eager_split';
+                const isSdma = seg.kind === 'sdma_overlap';
+                const stroke = isCaptured
+                  ? '#34d399'
+                  : isSplit
+                    ? '#f59e0b'
+                    : isSdma
+                      ? '#a78bfa'
+                      : '#94a3b8';
+                const titleColor = isCaptured
+                  ? '#047857'
+                  : isSplit
+                    ? '#b45309'
+                    : isSdma
+                      ? '#6d28d9'
+                      : '#475569';
+                const tag = isCaptured
+                  ? 'GRAPH REPLAY'
+                  : isSplit
+                    ? 'EAGER BREAK'
+                    : isSdma
+                      ? 'ASYNC SDMA'
+                      : 'EAGER';
+                return (
+                  <g key={seg.id}>
+                    <rect
+                      x={x}
+                      y={y}
+                      width={width}
+                      height={height}
+                      rx={8}
+                      fill="#ffffff"
+                      fillOpacity={0.65}
+                      stroke={stroke}
+                      strokeWidth={1.3}
+                      strokeDasharray={isCaptured ? undefined : '5 4'}
+                    />
+                    <text
+                      x={x + 12}
+                      y={y + 19}
+                      fontSize={10.5}
+                      fontWeight={600}
+                      fill={titleColor}
+                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                    >
+                      [{tag}] {seg.title}
+                    </text>
+                    <text
+                      x={x + width - 12}
+                      y={y + 19}
+                      textAnchor="end"
+                      fontSize={10}
+                      fill="#64748b"
+                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                    >
+                      {seg.stream} · {seg.ops.length} ops
+                      {seg.estLatencyUs > 0 ? ` · ~${seg.estLatencyUs.toFixed(1)}µs` : ''}
+                    </text>
+                  </g>
+                );
+              })}
 
-                  {/* Kernels inside this segment */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
-                    {seg.ops.map((op) => (
-                      <div
-                        key={op.id}
-                        className="p-2 rounded border border-slate-200 bg-white flex flex-col justify-between gap-1.5"
-                      >
-                        <div>
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-[11px] font-mono font-semibold text-slate-900 truncate" title={op.name}>
-                              {op.index + 1}. {op.name}
-                            </span>
-                            <span className="text-[9px] font-mono uppercase px-1 py-0.5 rounded bg-slate-100 text-slate-600 shrink-0">
-                              {op.opType}
-                            </span>
-                          </div>
-                          {op.launchGeometry && (
-                            <div className="text-[10px] font-mono text-slate-500 mt-0.5 truncate">
-                              {formatGridBlockSummary(op.launchGeometry)} ·{' '}
-                              {formatCompactCount(op.launchGeometry.total_threads)}T
-                            </div>
-                          )}
-                        </div>
-                        <FineGrainedRefIcons
-                          refs={op.refs}
-                          opLabel={op.name}
-                          onOpenCfg={onOpenCfg}
-                          onNavigateLayer={onNavigateLayer}
-                          compact
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
+              {/* Edges */}
+              {cudaSvg.edges.map((e) => (
+                <path
+                  key={e.id}
+                  d={e.path}
+                  fill="none"
+                  stroke={e.isBreak ? '#d97706' : e.isSdma ? '#7c3aed' : '#94a3b8'}
+                  strokeWidth={e.isBreak ? 1.8 : 1.4}
+                  strokeDasharray={e.isBreak ? '4 3' : undefined}
+                  markerEnd={e.isBreak ? 'url(#cg-arrow-break)' : 'url(#cg-arrow)'}
+                />
+              ))}
+
+              {/* Minimal Clickable Kernel Nodes */}
+              {cudaSvg.nodes.map((item) => {
+                const op = item.op;
+                const st = DAG_CATEGORY_SVG[op.category];
+                const isSelected = selectedNodeId === op.id;
+                return (
+                  <g
+                    key={op.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setSelectedNodeId((prev) => (prev === op.id ? null : op.id))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedNodeId((prev) => (prev === op.id ? null : op.id));
+                      }
+                    }}
+                    className="cursor-pointer"
+                  >
+                    <rect
+                      x={item.x}
+                      y={item.y}
+                      width={item.width}
+                      height={item.height}
+                      rx={6}
+                      fill={isSelected ? '#eff6ff' : st.fill}
+                      stroke={isSelected ? '#2563eb' : st.stroke}
+                      strokeWidth={isSelected ? 2 : 1.2}
+                    />
+                    <text
+                      x={item.x + 10}
+                      y={item.y + 20}
+                      fontSize={10.5}
+                      fontWeight={600}
+                      fill={isSelected ? '#1d4ed8' : st.text}
+                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                    >
+                      {truncateSvgText(`${op.index + 1}. ${op.name}`, 21)}
+                    </text>
+                    <text
+                      x={item.x + 10}
+                      y={item.y + 36}
+                      fontSize={9}
+                      fill={st.sub}
+                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                    >
+                      {op.launchGeometry
+                        ? truncateSvgText(
+                            `${formatGridBlockSummary(op.launchGeometry)} · ${formatCompactCount(op.launchGeometry.total_threads)}T`,
+                            24
+                          )
+                        : `${st.tag}${op.refs.cfgCoFile ? ' · .co' : ''}`}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
           </div>
+
+          {selectedNode ? (
+            renderOpDetailPanel(selectedNode)
+          ) : (
+            <div className="text-[11px] text-slate-500 px-1">
+              {isZh
+                ? '提示：点击捕获段内的任意核函数节点，展开 Launch Geometry 与 L2 / ISA CFG 详情。'
+                : 'Tip: Click any kernel node inside a capture segment to inspect launch geometry and L2 / ISA CFG links.'}
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -84,11 +84,11 @@ export function computeCfgLayout(
     return { nodes: [], edges: [], width: 400, height: 200, rankCount: 0 };
   }
 
-  const nodeWidth = options.nodeWidth ?? 220;
-  const nodeHeight = options.nodeHeight ?? 84;
+  const nodeWidth = options.nodeWidth ?? 228;
+  const nodeHeight = options.nodeHeight ?? 68;
   const colGap = options.colGap ?? 44;
-  const rowGap = options.rowGap ?? 54;
-  const padY = options.padY ?? 36;
+  const rowGap = options.rowGap ?? 48;
+  const padY = options.padY ?? 32;
 
   // Order blocks deterministically by original idx
   const ordered = [...blocks].sort((a, b) => a.idx - b.idx);

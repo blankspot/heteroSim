@@ -39,7 +39,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
-SCRIPT_VERSION = "1.4.0"
+SCRIPT_VERSION = "1.5.0"
 CATALOG_SCHEMA = "hsim.image_catalog.v1"
 STORE_SCHEMA = "hsim.kernel_store.v1"
 
@@ -195,6 +195,10 @@ def inspect_amdgpu_co_bytes(raw_bytes):
         "agpr_count": 0,
         "sgpr_count": 0,
         "wave_size": 64,
+        "max_flat_workgroup_size": 0,
+        "reqd_workgroup_size": [],
+        "kernarg_segment_size": 0,
+        "waves_per_block": 0,
         "kernels": [],
     }
     if not raw_bytes or len(raw_bytes) < 64 or raw_bytes[:4] != b"\x7fELF" or raw_bytes[4] != 2 or raw_bytes[5] != 1:
@@ -264,6 +268,19 @@ def inspect_amdgpu_co_bytes(raw_bytes):
                             ksym = str(k.get(".symbol") or kname).replace(".kd", "")
                             if not kname:
                                 continue
+                            reqd_wg = k.get(".reqd_workgroup_size")
+                            reqd_list = [int(x) for x in reqd_wg if isinstance(x, (int, float))] if isinstance(reqd_wg, (list, tuple)) else []
+                            max_wg = int(k.get(".max_flat_workgroup_size", 0) or 0)
+                            karg_sz = int(k.get(".kernarg_segment_size", 0) or 0)
+                            wsize = int(k.get(".wavefront_size", 64) or 64)
+                            eff_threads = 0
+                            if reqd_list:
+                                p_t = 1
+                                for d in reqd_list:
+                                    p_t *= max(1, d)
+                                eff_threads = p_t
+                            elif max_wg > 0:
+                                eff_threads = max_wg
                             kernels.append({
                                 "name": kname,
                                 "symbol": ksym,
@@ -271,7 +288,11 @@ def inspect_amdgpu_co_bytes(raw_bytes):
                                 "agpr_count": int(k.get(".agpr_count", 0) or 0),
                                 "sgpr_count": int(k.get(".sgpr_count", 0) or 0),
                                 "lds_bytes": int(k.get(".group_segment_fixed_size", 0) or 0),
-                                "wave_size": int(k.get(".wavefront_size", 64) or 64),
+                                "wave_size": wsize,
+                                "max_flat_workgroup_size": max_wg,
+                                "reqd_workgroup_size": reqd_list,
+                                "kernarg_segment_size": karg_sz,
+                                "waves_per_block": max(1, eff_threads // max(1, wsize)) if eff_threads > 0 else 0,
                             })
                 except Exception:
                     pass
@@ -300,6 +321,10 @@ def inspect_amdgpu_co_bytes(raw_bytes):
                                     "sgpr_count": 0,
                                     "lds_bytes": 0,
                                     "wave_size": 64,
+                                    "max_flat_workgroup_size": 0,
+                                    "reqd_workgroup_size": [],
+                                    "kernarg_segment_size": 0,
+                                    "waves_per_block": 0,
                                 })
                 if kernels:
                     break
@@ -311,6 +336,13 @@ def inspect_amdgpu_co_bytes(raw_bytes):
         info["sgpr_count"] = max(k["sgpr_count"] for k in kernels)
         info["lds_bytes"] = max(k["lds_bytes"] for k in kernels)
         info["wave_size"] = kernels[0].get("wave_size", 64) or 64
+        info["max_flat_workgroup_size"] = max(k.get("max_flat_workgroup_size", 0) for k in kernels)
+        info["kernarg_segment_size"] = max(k.get("kernarg_segment_size", 0) for k in kernels)
+        for k in kernels:
+            if k.get("reqd_workgroup_size"):
+                info["reqd_workgroup_size"] = k["reqd_workgroup_size"]
+                break
+        info["waves_per_block"] = max(k.get("waves_per_block", 0) for k in kernels)
     return info
 
 
@@ -674,6 +706,706 @@ def extract_all_fatbin_cos_for_arch(filepath: str, target_arch: str, max_cos: in
 
 
 # ---------------------------------------------------------------------------
+# Shared stdlib-only Host-Code & Config Extractor (Compute + IO).
+# Extracts real launch geometry (CTAs / block_num / warp_num_per_block /
+# threads_per_block / splitK / num_kv_splits / block_m / shmem_heap_gb)
+# directly from SGLang / vLLM / AITER / MORI / FlyDSL host Python, C++/HIP,
+# CSV tuning tables, and JSON configs inside the inference image.
+# Runs identically inside Docker container probes AND local rootfs scans.
+# ---------------------------------------------------------------------------
+_HOST_SPEC_HELPER_PY = r'''
+import csv as _hs_csv
+import json as _hs_json
+import os as _hs_os
+import re as _hs_re
+
+_HS_SKIP_DIRS = {"__pycache__", ".git", "tests", "test", "docs", "examples", "benchmarks", "benchmark", "node_modules"}
+
+_HS_COMMON_LLM_DIMS = {
+    128, 256, 512, 576, 768, 1024, 1536, 2048, 2560, 3072, 3584, 4096,
+    5120, 6144, 7168, 8192, 10240, 12288, 14336, 16384, 18432, 24576, 28672,
+}
+
+
+def _hs_safe_int(val, default=0):
+    try:
+        s = str(val).strip()
+        if not s:
+            return default
+        if s.lower().startswith("0x"):
+            return int(s, 16)
+        return int(float(s))
+    except Exception:
+        return default
+
+
+def _hs_parse_bytes_expr(expr):
+    """Parse common Python/C++ byte-size expressions like `4 * 1024**3`, `6 << 30`, `'8G'`, `4294967296` -> GB."""
+    if not expr:
+        return 0.0
+    s = str(expr).strip().strip("'\"")
+    if not s:
+        return 0.0
+    m_unit = _hs_re.match(r"^(\d+(?:\.\d+)?)\s*([gGmMkK][iI]?[bB]?)$", s)
+    if m_unit:
+        num = float(m_unit.group(1))
+        u = m_unit.group(2).lower()
+        if u.startswith("g"):
+            return round(num, 3)
+        if u.startswith("m"):
+            return round(num / 1024.0, 3)
+        if u.startswith("k"):
+            return round(num / (1024.0 * 1024.0), 6)
+    m_pow = _hs_re.search(r"(\d+(?:\.\d+)?)\s*\*\s*(?:1024\s*\*\*\s*3|1024\s*\*\s*1024\s*\*\s*1024|1\s*<<\s*30)", s)
+    if m_pow:
+        return round(float(m_pow.group(1)), 3)
+    m_sh = _hs_re.search(r"(\d+)\s*<<\s*30", s)
+    if m_sh:
+        return round(float(m_sh.group(1)), 3)
+    m_mb = _hs_re.search(r"(\d+(?:\.\d+)?)\s*\*\s*(?:1024\s*\*\*\s*2|1024\s*\*\s*1024|1\s*<<\s*20)", s)
+    if m_mb:
+        return round(float(m_mb.group(1)) / 1024.0, 3)
+    m_num = _hs_re.match(r"^(\d+(?:\.\d+)?)$", s)
+    if m_num:
+        v = float(m_num.group(1))
+        if v >= 1e8:  # raw bytes
+            return round(v / float(1024 ** 3), 3)
+        if 128 <= v <= 131072:  # MB
+            return round(v / 1024.0, 3)
+        if 0.25 <= v <= 64.0:  # GB
+            return round(v, 3)
+    return 0.0
+
+
+def _hs_parse_hip_launches(txt, rel_path, max_hits=16):
+    """Extract hipLaunchKernelGGL(...) and kernel<<<grid, block>>> launch expressions from C++/HIP host code."""
+    hits = []
+    # Pattern 1: hipLaunchKernelGGL(kernel, dim3(gx...), dim3(bx...), smem, stream, ...)
+    for m in _hs_re.finditer(
+        r"hipLaunchKernelGGL\s*\(\s*([^,\n]+?)\s*,\s*([^,\n]+?)\s*,\s*([^,\n]+?)\s*,",
+        txt,
+    ):
+        hits.append({
+            "kernel": m.group(1).strip()[:96],
+            "grid_expr": m.group(2).strip()[:96],
+            "block_expr": m.group(3).strip()[:96],
+            "file": rel_path,
+        })
+        if len(hits) >= max_hits:
+            return hits
+    # Pattern 2: KernelName<<<grid, block...>>>
+    for m in _hs_re.finditer(
+        r"([A-Za-z_][A-Za-z0-9_:<>]*)\s*<<<\s*([^,>\n]+?)\s*,\s*([^,>\n]+?)(?:,[^>\n]*)?>>>",
+        txt,
+    ):
+        hits.append({
+            "kernel": m.group(1).strip()[:96],
+            "grid_expr": m.group(2).strip()[:96],
+            "block_expr": m.group(3).strip()[:96],
+            "file": rel_path,
+        })
+        if len(hits) >= max_hits:
+            return hits
+    return hits
+
+
+def _hs_extract_int_assignments(txt, key_patterns):
+    """Return list of positive ints assigned to any matching variable/kwarg name."""
+    vals = []
+    for pat in key_patterns:
+        for m in _hs_re.finditer(pat, txt):
+            v = _hs_safe_int(m.group(1), 0)
+            if v > 0:
+                vals.append(v)
+    return vals
+
+
+def extract_host_launch_specs(search_roots, target_arch="gfx942"):
+    """
+    Scan inference-image host source trees (Python, C++/HIP, CSV, JSON) to extract real
+    Compute and IO launch geometry and runtime parameters.
+    """
+    t_arch = str(target_arch or "gfx942").lower().strip()
+    mori_ep = {
+        "present": False,
+        "block_num_default": 0,
+        "block_num_dispatch": 0,
+        "block_num_combine": 0,
+        "warp_num_per_block": 0,
+        "rdma_block_num": 0,
+        "num_qp_per_pe": 0,
+        "max_num_inp_token_per_rank": 0,
+        "max_token_type_size": 0,
+        "use_external_inp_buf": None,
+        "quant_type": "",
+        "shmem_heap_gb": 0.0,
+        "kernel_types": [],
+        "configs_by_mode": {},
+        "hip_launches": [],
+        "sources": [],
+    }
+    custom_ar = {
+        "present": False,
+        "max_blocks": 0,
+        "threads_per_block": 0,
+        "two_stage_threshold_bytes": 0,
+        "quick_reduce_quant_modes": [],
+        "hip_launches": [],
+        "sources": [],
+    }
+    flydsl_mm = {
+        "present": False,
+        "files": [],
+        "dispatch": [],
+        "combine": [],
+    }
+    aiter_gemm = {
+        "present": False,
+        "total_rows": 0,
+        "files": [],
+        "rules": [],
+    }
+    aiter_fmoe = {
+        "present": False,
+        "total_rows": 0,
+        "files": [],
+        "default_2stage": None,
+        "median_block_m": 0,
+        "rules": [],
+    }
+    mla_attn = {
+        "present": False,
+        "num_kv_splits_default": 0,
+        "max_kv_splits": 0,
+        "page_size": 0,
+        "threads_per_block": 0,
+        "qo_tile": 0,
+        "kv_tile": 0,
+        "sources": [],
+    }
+    fused_moe_host = {
+        "present": False,
+        "default_block_m": 0,
+        "block_m_candidates": [],
+        "doweight_stage1": None,
+        "use_nt": None,
+        "ksplit_default": 0,
+        "sources": [],
+    }
+    elem_host = {
+        "rmsnorm_threads_per_block": 0,
+        "rope_threads_per_block": 0,
+        "topk_threads_per_block": 0,
+        "quant_threads_per_block": 0,
+        "sources": [],
+    }
+
+    seen_real = set()
+    fmoe_2stage_votes = 0
+    fmoe_1stage_votes = 0
+    fmoe_bm_samples = []
+    gemm_seen_keys = set()
+    fmoe_seen_keys = set()
+    mori_ktypes = set()
+    qr_modes = set()
+    fmoe_bm_cands = set()
+
+    def _read_bounded(fp, max_bytes=2 * 1024 * 1024):
+        try:
+            if _hs_os.path.getsize(fp) > max_bytes:
+                return ""
+            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                return f.read()
+        except Exception:
+            return ""
+
+    for root in (search_roots or []):
+        if not root or not _hs_os.path.isdir(root):
+            continue
+        rp = _hs_os.path.realpath(root)
+        if rp in seen_real:
+            continue
+        seen_real.add(rp)
+
+        for dp, dnames, fnames in _hs_os.walk(rp):
+            dnames[:] = [d for d in dnames if d not in _HS_SKIP_DIRS]
+            dp_low = dp.lower()
+            for fn in sorted(fnames):
+                low = fn.lower()
+                fp = _hs_os.path.join(dp, fn)
+                if _hs_os.path.islink(fp):
+                    continue
+                rel = _hs_os.path.relpath(fp, rp).replace("\\", "/")
+
+                # ----------------------------------------------------------
+                # 1. IO: MORI-EP host Python & C++/HIP dispatch_combine
+                # ----------------------------------------------------------
+                is_mori_file = (
+                    low.endswith((".py", ".hpp", ".h", ".cpp", ".hip", ".cu"))
+                    and (
+                        "moriep" in low
+                        or "mori_ep" in low
+                        or ("mori" in dp_low and ("dispatch_combine" in low or "dispatch_combine" in dp_low or "ep_" in low or "shmem" in low))
+                    )
+                )
+                if is_mori_file:
+                    txt = _read_bounded(fp)
+                    if txt:
+                        mori_ep["present"] = True
+                        if len(mori_ep["sources"]) < 24 and rel not in mori_ep["sources"]:
+                            mori_ep["sources"].append(rel)
+
+                        for kt in _hs_re.findall(r"EpDispatchCombineKernelType\.([A-Za-z0-9_]+)", txt):
+                            mori_ktypes.add(kt)
+
+                        # Extract named EpDispatchCombineConfig(...) / mode-specific blocks
+                        for m_cfg in _hs_re.finditer(r"EpDispatchCombineConfig\s*\(([^)]{1,1200})\)", txt, flags=_hs_re.DOTALL):
+                            body = m_cfg.group(1)
+                            bnum = _hs_extract_int_assignments(body, [r"\bblock_num\s*=\s*(\d+)", r"\bblockNum\s*=\s*(\d+)"])
+                            wnum = _hs_extract_int_assignments(body, [r"\bwarp_num_per_block\s*=\s*(\d+)", r"\bwarpNumPerBlock\s*=\s*(\d+)"])
+                            rnum = _hs_extract_int_assignments(body, [r"\brdma_block_num\s*=\s*(\d+)", r"\brdmaBlockNum\s*=\s*(\d+)"])
+                            qnum = _hs_extract_int_assignments(body, [r"\bnum_qp_per_pe\s*=\s*(\d+)", r"\bnumQpPerPe\s*=\s*(\d+)"])
+                            m_kt = _hs_re.search(r"EpDispatchCombineKernelType\.([A-Za-z0-9_]+)", body)
+                            mode_key = m_kt.group(1).lower() if m_kt else "default"
+                            # Detect decode/prefill/low_latency context lines before call
+                            ctx_start = max(0, m_cfg.start() - 240)
+                            ctx = txt[ctx_start:m_cfg.start()].lower()
+                            if mode_key == "default":
+                                if "low_latency" in ctx or "decode" in ctx:
+                                    mode_key = "decode"
+                                elif "prefill" in ctx or "normal" in ctx:
+                                    mode_key = "prefill"
+                            entry_cfg = mori_ep["configs_by_mode"].get(mode_key, {})
+                            if bnum:
+                                entry_cfg["block_num"] = bnum[0]
+                            if wnum:
+                                entry_cfg["warp_num_per_block"] = wnum[0]
+                            if rnum:
+                                entry_cfg["rdma_block_num"] = rnum[0]
+                            if qnum:
+                                entry_cfg["num_qp_per_pe"] = qnum[0]
+                            entry_cfg["source"] = rel
+                            if any(k in entry_cfg for k in ("block_num", "warp_num_per_block", "rdma_block_num")):
+                                mori_ep["configs_by_mode"][mode_key] = entry_cfg
+
+                        # General field extraction across Python & C++ headers
+                        disp_b = _hs_extract_int_assignments(txt, [
+                            r"\bdispatch_block_num\s*[:=]\s*(\d+)",
+                            r"\bdispatchBlockNum\s*[:=]\s*(\d+)",
+                        ])
+                        comb_b = _hs_extract_int_assignments(txt, [
+                            r"\bcombine_block_num\s*[:=]\s*(\d+)",
+                            r"\bcombineBlockNum\s*[:=]\s*(\d+)",
+                        ])
+                        gen_b = _hs_extract_int_assignments(txt, [
+                            r"\bblock_num\s*(?::\s*int\s*)?=\s*(\d+)",
+                            r"\bblockNum\s*=\s*(\d+)",
+                            r"\bblock_num\s*,\s*(\d+)",
+                        ])
+                        if disp_b and not mori_ep["block_num_dispatch"]:
+                            mori_ep["block_num_dispatch"] = disp_b[0]
+                        if comb_b and not mori_ep["block_num_combine"]:
+                            mori_ep["block_num_combine"] = comb_b[0]
+                        if gen_b and not mori_ep["block_num_default"]:
+                            # Prefer SGLang moriep.py override over generic C++ default
+                            mori_ep["block_num_default"] = gen_b[0]
+                        elif gen_b and "moriep" in low:
+                            mori_ep["block_num_default"] = gen_b[0]
+
+                        warps = _hs_extract_int_assignments(txt, [
+                            r"\bwarp_num_per_block\s*(?::\s*int\s*)?=\s*(\d+)",
+                            r"\bwarpNumPerBlock\s*=\s*(\d+)",
+                        ])
+                        if warps and (not mori_ep["warp_num_per_block"] or "moriep" in low):
+                            mori_ep["warp_num_per_block"] = warps[0]
+
+                        rdma_b = _hs_extract_int_assignments(txt, [
+                            r"\brdma_block_num\s*(?::\s*int\s*)?=\s*(\d+)",
+                            r"\brdmaBlockNum\s*=\s*(\d+)",
+                        ])
+                        if rdma_b and not mori_ep["rdma_block_num"]:
+                            mori_ep["rdma_block_num"] = rdma_b[0]
+
+                        qps = _hs_extract_int_assignments(txt, [
+                            r"\bnum_qp_per_pe\s*(?::\s*int\s*)?=\s*(\d+)",
+                            r"\bnumQpPerPe\s*=\s*(\d+)",
+                        ])
+                        if qps and not mori_ep["num_qp_per_pe"]:
+                            mori_ep["num_qp_per_pe"] = qps[0]
+
+                        max_tok = _hs_extract_int_assignments(txt, [
+                            r"\bmax_num_inp_token_per_rank\s*(?::\s*int\s*)?=\s*(\d+)",
+                            r"\bmaxNumInpTokenPerRank\s*=\s*(\d+)",
+                        ])
+                        if max_tok and not mori_ep["max_num_inp_token_per_rank"]:
+                            mori_ep["max_num_inp_token_per_rank"] = max_tok[0]
+
+                        tok_sz = _hs_extract_int_assignments(txt, [
+                            r"\bmax_token_type_size\s*(?::\s*int\s*)?=\s*(\d+)",
+                            r"\bmaxTokenTypeSize\s*=\s*(\d+)",
+                        ])
+                        if tok_sz and not mori_ep["max_token_type_size"]:
+                            mori_ep["max_token_type_size"] = tok_sz[0]
+
+                        m_ext = _hs_re.search(r"\buse_external_inp_buf\s*=\s*(True|False|true|false)", txt)
+                        if m_ext and mori_ep["use_external_inp_buf"] is None:
+                            mori_ep["use_external_inp_buf"] = m_ext.group(1).lower() == "true"
+
+                        m_qt = _hs_re.search(r"\bquant_type\s*=\s*['\"]([A-Za-z0-9_]+)['\"]", txt)
+                        if m_qt and not mori_ep["quant_type"]:
+                            mori_ep["quant_type"] = m_qt.group(1)
+
+                        # SHMEM heap size extraction (env var default or constant)
+                        if mori_ep["shmem_heap_gb"] <= 0:
+                            for _hp_pat in (
+                                r"(?:getenv|environ\.get)\s*\(\s*['\"](?:SGLANG_MORI_SHMEM_HEAP_SIZE|MORI_SHMEM_HEAP_SIZE|SHMEM_HEAP_SIZE)['\"]\s*,\s*([^)\n]+)\)",
+                                r"(?:SGLANG_MORI_SHMEM_HEAP_SIZE|MORI_SHMEM_HEAP_SIZE|SHMEM_HEAP_SIZE|shmem_heap_size|static_heap_size)\s*[:=]\s*([^\n,);]+)",
+                            ):
+                                for m_hp in _hs_re.finditer(_hp_pat, txt):
+                                    gb = _hs_parse_bytes_expr(m_hp.group(1))
+                                    if gb > 0:
+                                        mori_ep["shmem_heap_gb"] = gb
+                                        break
+                                if mori_ep["shmem_heap_gb"] > 0:
+                                    break
+
+                        if low.endswith((".hpp", ".h", ".cpp", ".hip", ".cu")) and len(mori_ep["hip_launches"]) < 16:
+                            mori_ep["hip_launches"].extend(
+                                _hs_parse_hip_launches(txt, rel, max_hits=16 - len(mori_ep["hip_launches"]))
+                            )
+
+                # ----------------------------------------------------------
+                # 2. IO: AITER / SGLang Custom All-Reduce & QuickReduce
+                # ----------------------------------------------------------
+                is_ar_file = (
+                    low.endswith((".py", ".cu", ".hip", ".cpp", ".h", ".hpp"))
+                    and any(k in low for k in ("custom_all_reduce", "quick_all_reduce", "all_reduce"))
+                    and any(k in (dp_low + "/" + low) for k in ("aiter", "sglang", "vllm", "communication", "distributed", "kernels"))
+                )
+                if is_ar_file:
+                    txt = _read_bounded(fp)
+                    if txt:
+                        custom_ar["present"] = True
+                        if len(custom_ar["sources"]) < 16 and rel not in custom_ar["sources"]:
+                            custom_ar["sources"].append(rel)
+                        blks = _hs_extract_int_assignments(txt, [
+                            r"\bmax_blocks\s*=\s*(\d+)",
+                            r"\bkMaxBlocks\s*=\s*(\d+)",
+                            r"\bMAX_BLOCKS\s*=\s*(\d+)",
+                            r"\bblocks\s*=\s*min\s*\([^,\n]+,\s*(\d+)\)",
+                            r"\bblocks\s*=\s*(\d+)",
+                            r"dim3\s+grid\s*\(\s*(\d+)\s*[,)]",
+                        ])
+                        if blks and not custom_ar["max_blocks"]:
+                            custom_ar["max_blocks"] = blks[0]
+                        thrs = _hs_extract_int_assignments(txt, [
+                            r"\bthreads_per_block\s*=\s*(\d+)",
+                            r"\bthreads\s*=\s*(\d+)",
+                            r"\bkThreads\s*=\s*(\d+)",
+                            r"\bBLOCK_SIZE\s*=\s*(\d+)",
+                            r"dim3\s+block\s*\(\s*(\d+)\s*[,)]",
+                        ])
+                        for t in thrs:
+                            if 64 <= t <= 1024 and t % 64 == 0:
+                                if not custom_ar["threads_per_block"]:
+                                    custom_ar["threads_per_block"] = t
+                                break
+                        for m_th in _hs_re.finditer(
+                            r"(?:two_stage_threshold|one_stage_max_bytes|max_size_for_1stage|MAX_ALLREDUCE_SIZE|2stage_threshold)\s*=\s*([^\n;#]+)",
+                            txt,
+                        ):
+                            expr = m_th.group(1).strip()
+                            m_mul = _hs_re.match(r"^(\d+)\s*\*\s*(\d+)(?:\s*\*\s*(\d+))?", expr)
+                            if m_mul:
+                                v = int(m_mul.group(1)) * int(m_mul.group(2)) * (int(m_mul.group(3)) if m_mul.group(3) else 1)
+                                if v >= 1024 and not custom_ar["two_stage_threshold_bytes"]:
+                                    custom_ar["two_stage_threshold_bytes"] = v
+                            else:
+                                v = _hs_safe_int(expr, 0)
+                                if v >= 1024 and not custom_ar["two_stage_threshold_bytes"]:
+                                    custom_ar["two_stage_threshold_bytes"] = v
+                        for qm in _hs_re.findall(r"\b(FP8|INT8|INT6|INT4|FP16|BF16)\b", txt):
+                            if "quick" in low or "qr_" in txt.lower():
+                                qr_modes.add(qm)
+                        if low.endswith((".cu", ".hip", ".cpp", ".hpp", ".h")) and len(custom_ar["hip_launches"]) < 12:
+                            custom_ar["hip_launches"].extend(
+                                _hs_parse_hip_launches(txt, rel, max_hits=12 - len(custom_ar["hip_launches"]))
+                            )
+
+                # ----------------------------------------------------------
+                # 3. IO: FlyDSL MegaMoE Tuning JSON
+                # ----------------------------------------------------------
+                if low.endswith(".json") and ("flydsl" in low or "mega_moe" in dp_low or "megamoe" in low):
+                    txt = _read_bounded(fp)
+                    if txt:
+                        try:
+                            jobj = _hs_json.loads(txt)
+                        except Exception:
+                            jobj = None
+                        if isinstance(jobj, dict) and (isinstance(jobj.get("dispatch"), list) or isinstance(jobj.get("combine"), list)):
+                            flydsl_mm["present"] = True
+                            if rel not in flydsl_mm["files"]:
+                                flydsl_mm["files"].append(rel)
+                            # Prefer target_arch file if multiple exist
+                            prefer = (t_arch in low) or (not flydsl_mm["dispatch"] and not flydsl_mm["combine"])
+                            if prefer:
+                                if isinstance(jobj.get("dispatch"), list):
+                                    flydsl_mm["dispatch"] = jobj["dispatch"][:64]
+                                if isinstance(jobj.get("combine"), list):
+                                    flydsl_mm["combine"] = jobj["combine"][:64]
+
+                # ----------------------------------------------------------
+                # 4. Compute: AITER Tuned GEMM & FMoE CSV Tables
+                # ----------------------------------------------------------
+                if low.endswith(".csv") and (
+                    any(k in low for k in ("tuned_gemm", "tuned_fmoe", "gemm_a8w8", "gemm_a4w4", "a8w8_blockscale"))
+                    or ("aiter" in dp_low and ("gemm" in low or "fmoe" in low))
+                ):
+                    try:
+                        if _hs_os.path.getsize(fp) <= 8 * 1024 * 1024:
+                            with open(fp, "r", encoding="utf-8", errors="ignore", newline="") as cf:
+                                reader = _hs_csv.DictReader(cf)
+                                is_fmoe_csv = "fmoe" in low
+                                if is_fmoe_csv:
+                                    aiter_fmoe["present"] = True
+                                    if rel not in aiter_fmoe["files"]:
+                                        aiter_fmoe["files"].append(rel)
+                                else:
+                                    aiter_gemm["present"] = True
+                                    if rel not in aiter_gemm["files"]:
+                                        aiter_gemm["files"].append(rel)
+                                for row in reader:
+                                    if not isinstance(row, dict):
+                                        continue
+                                    if is_fmoe_csv:
+                                        aiter_fmoe["total_rows"] += 1
+                                        r1_raw = row.get("run_1stage")
+                                        run_1stage = None
+                                        if r1_raw is not None and str(r1_raw).strip() in ("0", "1"):
+                                            run_1stage = int(str(r1_raw).strip())
+                                            if run_1stage == 0:
+                                                fmoe_2stage_votes += 1
+                                            else:
+                                                fmoe_1stage_votes += 1
+                                        else:
+                                            st = str(row.get("stage", row.get("is_2stage", row.get("kernelName", row.get("kernelName1", ""))))).lower()
+                                            if "2stage" in st or st in ("2", "true"):
+                                                fmoe_2stage_votes += 1
+                                                run_1stage = 0
+                                        bm = _hs_safe_int(row.get("block_m") or row.get("block_size_M") or row.get("BM"), 0)
+                                        if bm > 0:
+                                            fmoe_bm_samples.append(bm)
+                                        if len(aiter_fmoe["rules"]) < 500:
+                                            tok = _hs_safe_int(row.get("token") or row.get("M") or row.get("m"), 0)
+                                            mdim = _hs_safe_int(row.get("model_dim") or row.get("H") or row.get("hidden_size"), 0)
+                                            idim = _hs_safe_int(row.get("inter_dim") or row.get("N") or row.get("intermediate_size"), 0)
+                                            exp = _hs_safe_int(row.get("expert") or row.get("E") or row.get("num_experts"), 0)
+                                            topk = _hs_safe_int(row.get("topk") or row.get("top_k"), 0)
+                                            kspl = _hs_safe_int(row.get("ksplit") or row.get("splitK") or row.get("split_k"), 0)
+                                            cu_n = _hs_safe_int(row.get("cu_num"), 0)
+                                            kname = str(row.get("kernelName1") or row.get("kernelName") or "").strip()[:120]
+                                            fkey = (tok, mdim, idim, exp, topk)
+                                            if (bm > 0 or kspl > 0 or kname) and fkey not in fmoe_seen_keys:
+                                                fmoe_seen_keys.add(fkey)
+                                                aiter_fmoe["rules"].append({
+                                                    "token": tok,
+                                                    "model_dim": mdim,
+                                                    "inter_dim": idim,
+                                                    "expert": exp,
+                                                    "topk": topk,
+                                                    "block_m": bm,
+                                                    "ksplit": kspl,
+                                                    "run_1stage": run_1stage,
+                                                    "cu_num": cu_n,
+                                                    "kernel_name": kname,
+                                                    "file": fn,
+                                                })
+                                    else:
+                                        aiter_gemm["total_rows"] += 1
+                                        if len(aiter_gemm["rules"]) < 500:
+                                            m_v = _hs_safe_int(row.get("M") or row.get("m"), 0)
+                                            n_v = _hs_safe_int(row.get("N") or row.get("n"), 0)
+                                            k_v = _hs_safe_int(row.get("K") or row.get("k"), 0)
+                                            sk_v = _hs_safe_int(row.get("splitK") or row.get("split_k") or row.get("ksplit"), 0)
+                                            bm_v = _hs_safe_int(row.get("block_m") or row.get("BM"), 0)
+                                            cu_n = _hs_safe_int(row.get("cu_num"), 0)
+                                            kname = str(row.get("kernelName") or row.get("kernel") or "").strip()[:120]
+                                            dtype_s = str(row.get("dtype") or row.get("in_dtype") or "").strip()[:24]
+                                            gkey = (m_v, n_v, k_v, dtype_s)
+                                            interesting = (
+                                                sk_v > 1
+                                                or bm_v > 0
+                                                or (n_v in _HS_COMMON_LLM_DIMS or k_v in _HS_COMMON_LLM_DIMS)
+                                                or len(aiter_gemm["rules"]) < 120
+                                            )
+                                            if interesting and (m_v > 0 or n_v > 0) and gkey not in gemm_seen_keys:
+                                                gemm_seen_keys.add(gkey)
+                                                aiter_gemm["rules"].append({
+                                                    "m": m_v,
+                                                    "n": n_v,
+                                                    "k": k_v,
+                                                    "splitk": sk_v,
+                                                    "block_m": bm_v,
+                                                    "cu_num": cu_n,
+                                                    "dtype": dtype_s,
+                                                    "kernel_name": kname,
+                                                    "file": fn,
+                                                })
+                    except Exception:
+                        pass
+
+                # ----------------------------------------------------------
+                # 5. Compute: MLA / FlashAttention Host Launch Parameters
+                # ----------------------------------------------------------
+                is_mla_file = (
+                    low.endswith((".py", ".cu", ".hip", ".cpp", ".hpp"))
+                    and ("mla" in low or ("aiter_backend" in low and "attention" in dp_low))
+                )
+                if is_mla_file:
+                    txt = _read_bounded(fp)
+                    if txt:
+                        mla_attn["present"] = True
+                        if len(mla_attn["sources"]) < 16 and rel not in mla_attn["sources"]:
+                            mla_attn["sources"].append(rel)
+                        kvs = _hs_extract_int_assignments(txt, [
+                            r"\bnum_kv_splits\s*(?::\s*int\s*)?=\s*(\d+)",
+                            r"\bkv_splits\s*=\s*(\d+)",
+                        ])
+                        if kvs and not mla_attn["num_kv_splits_default"]:
+                            mla_attn["num_kv_splits_default"] = kvs[0]
+                        mkvs = _hs_extract_int_assignments(txt, [
+                            r"\bmax_kv_splits\s*=\s*(\d+)",
+                            r"\bMAX_KV_SPLITS\s*=\s*(\d+)",
+                            r"min\s*\([^,\n]*kv_splits[^,\n]*,\s*(\d+)\)",
+                        ])
+                        if mkvs and not mla_attn["max_kv_splits"]:
+                            mla_attn["max_kv_splits"] = mkvs[0]
+                        ps = _hs_extract_int_assignments(txt, [r"\bpage_size\s*(?::\s*int\s*)?=\s*(\d+)"])
+                        if ps and not mla_attn["page_size"]:
+                            mla_attn["page_size"] = ps[0]
+                        thrs = _hs_extract_int_assignments(txt, [
+                            r"\bthreads_per_block\s*=\s*(\d+)",
+                            r"\bBLOCK_SIZE\s*=\s*(\d+)",
+                            r"dim3\s+block\s*\(\s*(\d+)",
+                        ])
+                        for t in thrs:
+                            if 64 <= t <= 1024 and t % 64 == 0 and not mla_attn["threads_per_block"]:
+                                mla_attn["threads_per_block"] = t
+                                break
+                        qo = _hs_extract_int_assignments(txt, [r"\b(?:qo_tile|BLOCK_M|sub_q)\s*=\s*(\d+)"])
+                        if qo and not mla_attn["qo_tile"]:
+                            mla_attn["qo_tile"] = qo[0]
+                        kv = _hs_extract_int_assignments(txt, [r"\b(?:kv_tile|BLOCK_N)\s*=\s*(\d+)"])
+                        if kv and not mla_attn["kv_tile"]:
+                            mla_attn["kv_tile"] = kv[0]
+
+                # ----------------------------------------------------------
+                # 6. Compute: FusedMoE Host Launch Parameters
+                # ----------------------------------------------------------
+                is_fmoe_host = (
+                    low.endswith(".py")
+                    and ("fused_moe" in low or "fmoe" in low)
+                    and any(k in (dp_low + "/" + low) for k in ("aiter", "sglang", "vllm", "moe"))
+                )
+                if is_fmoe_host:
+                    txt = _read_bounded(fp)
+                    if txt:
+                        fused_moe_host["present"] = True
+                        if len(fused_moe_host["sources"]) < 16 and rel not in fused_moe_host["sources"]:
+                            fused_moe_host["sources"].append(rel)
+                        bms = _hs_extract_int_assignments(txt, [
+                            r"\bblock_size_M\s*(?::\s*int\s*)?=\s*(\d+)",
+                            r"\bblock_m\s*(?::\s*int\s*)?=\s*(\d+)",
+                        ])
+                        for b in bms:
+                            if b in (16, 32, 64, 128, 256):
+                                fmoe_bm_cands.add(b)
+                                if not fused_moe_host["default_block_m"]:
+                                    fused_moe_host["default_block_m"] = b
+                        m_dw = _hs_re.search(r"\bdoweight_stage1\s*(?::\s*bool\s*)?=\s*(True|False)", txt)
+                        if m_dw and fused_moe_host["doweight_stage1"] is None:
+                            fused_moe_host["doweight_stage1"] = m_dw.group(1) == "True"
+                        m_nt = _hs_re.search(r"\buse_nt\s*(?::\s*bool\s*)?=\s*(True|False)", txt)
+                        if m_nt and fused_moe_host["use_nt"] is None:
+                            fused_moe_host["use_nt"] = m_nt.group(1) == "True"
+                        ks = _hs_extract_int_assignments(txt, [r"\bksplit\s*(?::\s*int\s*)?=\s*(\d+)"])
+                        if ks and not fused_moe_host["ksplit_default"]:
+                            fused_moe_host["ksplit_default"] = ks[0]
+
+                # ----------------------------------------------------------
+                # 7. Compute: Elementwise / RMSNorm / RoPE / TopK / Quant Host
+                # ----------------------------------------------------------
+                is_elem_file = (
+                    low.endswith((".py", ".cu", ".hip", ".cpp"))
+                    and any(k in low for k in ("rmsnorm", "rms_norm", "rotary", "rope", "topk", "quant"))
+                    and any(k in (dp_low + "/" + low) for k in ("aiter", "sglang", "vllm", "kernels", "ops"))
+                )
+                if is_elem_file:
+                    txt = _read_bounded(fp)
+                    if txt:
+                        thrs = _hs_extract_int_assignments(txt, [
+                            r"\bthreads_per_block\s*=\s*(\d+)",
+                            r"\bBLOCK_SIZE\s*=\s*(\d+)",
+                            r"\bnum_threads\s*=\s*(\d+)",
+                            r"dim3\s+block\s*\(\s*(\d+)",
+                        ])
+                        valid_t = [t for t in thrs if 64 <= t <= 1024 and t % 64 == 0]
+                        if valid_t:
+                            t0 = valid_t[0]
+                            if ("rmsnorm" in low or "rms_norm" in low) and not elem_host["rmsnorm_threads_per_block"]:
+                                elem_host["rmsnorm_threads_per_block"] = t0
+                                elem_host["sources"].append(rel)
+                            elif ("rope" in low or "rotary" in low) and not elem_host["rope_threads_per_block"]:
+                                elem_host["rope_threads_per_block"] = t0
+                                elem_host["sources"].append(rel)
+                            elif "topk" in low and not elem_host["topk_threads_per_block"]:
+                                elem_host["topk_threads_per_block"] = t0
+                                elem_host["sources"].append(rel)
+                            elif "quant" in low and not elem_host["quant_threads_per_block"]:
+                                elem_host["quant_threads_per_block"] = t0
+                                elem_host["sources"].append(rel)
+
+    # Finalize derived summaries
+    if not mori_ep["block_num_dispatch"]:
+        mori_ep["block_num_dispatch"] = mori_ep["block_num_default"]
+    if not mori_ep["block_num_combine"]:
+        mori_ep["block_num_combine"] = mori_ep["block_num_default"]
+    mori_ep["kernel_types"] = sorted(mori_ktypes)
+    custom_ar["quick_reduce_quant_modes"] = sorted(qr_modes)
+    fused_moe_host["block_m_candidates"] = sorted(fmoe_bm_cands)
+    if fmoe_bm_samples:
+        fmoe_bm_samples.sort()
+        aiter_fmoe["median_block_m"] = fmoe_bm_samples[len(fmoe_bm_samples) // 2]
+    if fmoe_1stage_votes > 0 or fmoe_2stage_votes > 0:
+        aiter_fmoe["default_2stage"] = (fmoe_2stage_votes >= fmoe_1stage_votes)
+
+    return {
+        "schema": "hsim.host_launch_specs.v1",
+        "target_arch": t_arch,
+        "io": {
+            "mori_ep": mori_ep,
+            "custom_all_reduce": custom_ar,
+            "flydsl_megamoe": flydsl_mm,
+        },
+        "compute": {
+            "aiter_gemm": aiter_gemm,
+            "aiter_fmoe": aiter_fmoe,
+            "mla_attention": mla_attn,
+            "fused_moe_host": fused_moe_host,
+            "elementwise_host": elem_host,
+        },
+    }
+'''
+
+_HOST_SPEC_NS: Dict[str, Any] = {}
+exec(compile(_HOST_SPEC_HELPER_PY, "<hsim_host_spec_helper>", "exec"), _HOST_SPEC_NS)
+
+
+def extract_host_launch_specs(search_roots: List[str], target_arch: str = "gfx942") -> Dict[str, Any]:
+    return _HOST_SPEC_NS["extract_host_launch_specs"](search_roots, target_arch=target_arch)
+
+
+# ---------------------------------------------------------------------------
 # Embedded container-side probe script (runs inside `docker run --rm ...`)
 # Uses ONLY Python stdlib + optional container packages (sglang/aiter/triton).
 # NEVER initializes GPU / HIP / ROCR runtime — 100% CPU-safe!
@@ -964,6 +1696,8 @@ def scan_so_symbols_fast(filepath, max_hits=24):
 
 __HSIM_FATBIN_HELPER__
 
+__HSIM_HOST_SPEC_HELPER__
+
 
 def find_pkg_dir(pkg_name):
     """Resolve package directory even for PEP 660 editable installs & common ROCm container workspaces."""
@@ -1059,6 +1793,10 @@ def _inspect_elf_dwarf_and_meta(raw_bytes):
         "agpr_count": int(einfo.get("agpr_count", 0)),
         "sgpr_count": int(einfo.get("sgpr_count", 0)),
         "wave_size": int(einfo.get("wave_size", 64) or 64),
+        "max_flat_workgroup_size": int(einfo.get("max_flat_workgroup_size", 0)),
+        "reqd_workgroup_size": list(einfo.get("reqd_workgroup_size") or []),
+        "kernarg_segment_size": int(einfo.get("kernarg_segment_size", 0)),
+        "waves_per_block": int(einfo.get("waves_per_block", 0)),
         "kernels": einfo.get("kernels") or [],
     }
 
@@ -1288,6 +2026,39 @@ def _scan_comm_stack_inventory():
     }
 
 comm_inventory = _scan_comm_stack_inventory()
+
+# 1b. Unified Compute + IO Host-Code & Config Extraction
+log("Step 1b/5: Extracting Compute & IO host launch configs (MORI-EP, AllReduce, FlyDSL, AITER CSVs, MLA, FusedMoE)...")
+host_spec_roots = []
+for _r in (
+    sgl_dir,
+    aiter_dir,
+    os.path.dirname(aiter_dir) if aiter_dir else "",
+    aiter_meta_dir,
+    mori_dir,
+    os.path.dirname(os.path.dirname(mori_dir)) if (mori_dir and os.path.basename(os.path.dirname(mori_dir)) == "python") else (os.path.dirname(mori_dir) if mori_dir else ""),
+    sglk_dir,
+    "/sgl-workspace/mori",
+    "/sgl-workspace/aiter",
+    "/sgl-workspace/sglang/python/sglang",
+):
+    if _r and os.path.isdir(_r):
+        _rp = os.path.realpath(_r)
+        if _rp not in host_spec_roots:
+            host_spec_roots.append(_rp)
+host_launch_specs = extract_host_launch_specs(host_spec_roots, target_arch=TARGET_ARCH)
+_extracted_shmem_gb = float((host_launch_specs.get("io") or {}).get("mori_ep", {}).get("shmem_heap_gb") or 0.0)
+if _extracted_shmem_gb > 0:
+    comm_inventory["init_params"]["mori_shmem_static_heap_gb"] = _extracted_shmem_gb
+    comm_inventory["init_params"]["mori_shmem_heap_source"] = "image_host_code"
+else:
+    comm_inventory["init_params"]["mori_shmem_heap_source"] = "default_fallback"
+log(
+    f"  Host specs: MORI(block_num={host_launch_specs['io']['mori_ep']['block_num_default']}, warps={host_launch_specs['io']['mori_ep']['warp_num_per_block']}), "
+    f"AR(blocks={host_launch_specs['io']['custom_all_reduce']['max_blocks']}, thr={host_launch_specs['io']['custom_all_reduce']['threads_per_block']}), "
+    f"GEMM_CSV={host_launch_specs['compute']['aiter_gemm']['total_rows']}, FMoE_CSV={host_launch_specs['compute']['aiter_fmoe']['total_rows']}, "
+    f"MLA(kv_splits={host_launch_specs['compute']['mla_attention']['num_kv_splits_default']})"
+)
 
 # 2. ServerArgs AST extraction (CPU-safe, no GPU import)
 log("Step 2/5: Extracting ServerArgs defaults & operator registry...")
@@ -1780,6 +2551,10 @@ if PACK_MODE in ("curated", "full") and co_candidates:
             e["vgpr_count"] = elf_meta["vgpr_count"]
             e["sgpr_count"] = elf_meta["sgpr_count"]
             e["wave_size"] = elf_meta["wave_size"]
+            e["max_flat_workgroup_size"] = elf_meta["max_flat_workgroup_size"]
+            e["reqd_workgroup_size"] = elf_meta["reqd_workgroup_size"]
+            e["kernarg_segment_size"] = elf_meta["kernarg_segment_size"]
+            e["waves_per_block"] = elf_meta["waves_per_block"]
             if not e.get("symbol") and elf_meta.get("kernels"):
                 e["symbol"] = elf_meta["kernels"][0].get("name", "")
             selected_co_files.append((fp, safe_fn, inline_bytes))
@@ -1815,6 +2590,10 @@ if PACK_MODE in ("curated", "full") and co_candidates:
                     "vgpr_count": elf_meta["vgpr_count"],
                     "sgpr_count": elf_meta["sgpr_count"],
                     "wave_size": elf_meta["wave_size"],
+                    "max_flat_workgroup_size": elf_meta["max_flat_workgroup_size"],
+                    "reqd_workgroup_size": elf_meta["reqd_workgroup_size"],
+                    "kernarg_segment_size": elf_meta["kernarg_segment_size"],
+                    "waves_per_block": elf_meta["waves_per_block"],
                     "extra": e.get("extra", {}),
                 })
 
@@ -1840,6 +2619,7 @@ catalog_meta = {
     "server_args_count": len(server_args_defaults),
     "server_args_defaults": server_args_defaults,
     "comm_inventory": comm_inventory,
+    "host_launch_specs": host_launch_specs,
     "stats": {
         "total_indexed_kernels": len(entries),
         "packed_co_binaries": packed_co_count,
@@ -1848,6 +2628,8 @@ catalog_meta = {
         "role_counts": role_counts,
         "packed_role_counts": packed_role_counts,
         "dwarf_enabled_co": sum(1 for e in entries if e.get("has_dwarf")),
+        "gemm_tuned_rules": len(host_launch_specs["compute"]["aiter_gemm"]["rules"]),
+        "fmoe_tuned_rules": len(host_launch_specs["compute"]["aiter_fmoe"]["rules"]),
     },
 }
 
@@ -2401,7 +3183,9 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
             f"{out_dir}:/hsim_out",
             args.image,
             "-c",
-            _CONTAINER_INGEST_PY.replace("__HSIM_FATBIN_HELPER__", _FATBIN_HELPER_PY),
+            _CONTAINER_INGEST_PY
+            .replace("__HSIM_FATBIN_HELPER__", _FATBIN_HELPER_PY)
+            .replace("__HSIM_HOST_SPEC_HELPER__", _HOST_SPEC_HELPER_PY),
             "/hsim_out",
             out_basename,
             arch,
@@ -2574,6 +3358,10 @@ def _scan_local_rootfs(
                 "vgpr_count": int(einfo.get("vgpr_count", 0)),
                 "sgpr_count": int(einfo.get("sgpr_count", 0)),
                 "wave_size": int(einfo.get("wave_size", 64) or 64),
+                "max_flat_workgroup_size": int(einfo.get("max_flat_workgroup_size", 0)),
+                "reqd_workgroup_size": list(einfo.get("reqd_workgroup_size") or []),
+                "kernarg_segment_size": int(einfo.get("kernarg_segment_size", 0)),
+                "waves_per_block": int(einfo.get("waves_per_block", 0)),
                 "extra": {
                     "source_kind": "hip_fatbin" if tu_idx >= 0 else "native_co",
                     "tu_index": tu_idx,
@@ -2623,28 +3411,41 @@ def _scan_local_rootfs(
                     co_fn = f"{stem_base}{suffix}_{arch}_fb.co"
                     _emit_packed_co(raw_co, co_fn, src_tag, rel_origin, tu_idx=tu_idx)
 
-    has_ar = any(e["role"] in ("allreduce_rmsnorm", "allreduce_rmsnorm_qnt", "comm_allreduce") or "allreduce" in e["filename"].lower() for e in entries)
-    has_mori = any(e["role"] == "mori_comm" or "mori" in e["filename"].lower() for e in entries)
+    host_launch_specs = extract_host_launch_specs([rootfs], target_arch=arch)
+    mori_spec = (host_launch_specs.get("io") or {}).get("mori_ep") or {}
+    ar_spec = (host_launch_specs.get("io") or {}).get("custom_all_reduce") or {}
+    flydsl_spec = (host_launch_specs.get("io") or {}).get("flydsl_megamoe") or {}
+
+    has_ar = bool(ar_spec.get("present")) or any(
+        e["role"] in ("allreduce_rmsnorm", "allreduce_rmsnorm_qnt", "comm_allreduce") or "allreduce" in e["filename"].lower()
+        for e in entries
+    )
+    has_mori = bool(mori_spec.get("present")) or any(
+        e["role"] == "mori_comm" or "mori" in e["filename"].lower()
+        for e in entries
+    )
+    has_megamoe = bool(flydsl_spec.get("present"))
+    shmem_gb = float(mori_spec.get("shmem_heap_gb") or 0.0)
     comm_components = [
         {
             "component": "AITER Custom All-Reduce",
             "role": "1-stage / 2-stage peer load/store & fused All-Reduce + RMSNorm",
-            "form": "binary" if has_ar else "absent",
+            "form": "source+binary" if (ar_spec.get("present") and has_ar) else ("binary" if has_ar else "absent"),
             "version_or_commit": "rootfs-scan",
             "involves_comm": True,
             "transports": ["LSA (peer load/store)"] if has_ar else [],
-            "extract_method": "ISA-fatbin" if has_ar else "ISA-fallback",
+            "extract_method": "Source+ISA-fatbin" if (ar_spec.get("present") and has_ar) else ("ISA-fatbin" if has_ar else "ISA-fallback"),
             "confidence": "high" if has_ar else "none",
             "api_hits": [],
         },
         {
             "component": "MORI-EP / MoE All-to-All",
             "role": "EP dispatch/combine & symmetric-heap collective kernels",
-            "form": "binary" if has_mori else "absent",
+            "form": "source+binary" if (mori_spec.get("present") and has_mori) else ("binary" if has_mori else "absent"),
             "version_or_commit": "rootfs-scan",
             "involves_comm": True,
             "transports": ["LSA / SDMA / RDMA"] if has_mori else [],
-            "extract_method": "ISA-fatbin" if has_mori else "ISA-fallback",
+            "extract_method": "Source+ISA-fatbin" if (mori_spec.get("present") and has_mori) else ("ISA-fatbin" if has_mori else "ISA-fallback"),
             "confidence": "high" if has_mori else "none",
             "api_hits": [],
         },
@@ -2663,8 +3464,14 @@ def _scan_local_rootfs(
         "comm_inventory": {
             "schema": "hsim.comm_inventory.v1",
             "components": comm_components,
-            "init_params": {"mori_shmem_static_heap_gb": 4.0, "recommended_transport": "LSA", "megamoe_detected": False},
+            "init_params": {
+                "mori_shmem_static_heap_gb": shmem_gb if shmem_gb > 0 else 4.0,
+                "mori_shmem_heap_source": "image_host_code" if shmem_gb > 0 else "default_fallback",
+                "recommended_transport": "LSA+SDMA" if has_mori else "LSA",
+                "megamoe_detected": has_megamoe,
+            },
         },
+        "host_launch_specs": host_launch_specs,
         "stats": {
             "total_indexed_kernels": len(entries),
             "packed_co_binaries": packed_files,
@@ -2672,6 +3479,8 @@ def _scan_local_rootfs(
             "fatbin_unpacked_cos": fatbin_unpacked_cos,
             "registry_ops_count": 0,
             "dwarf_enabled_co": sum(1 for e in entries if e.get("has_dwarf")),
+            "gemm_tuned_rules": len(host_launch_specs["compute"]["aiter_gemm"]["rules"]),
+            "fmoe_tuned_rules": len(host_launch_specs["compute"]["aiter_fmoe"]["rules"]),
         },
     }
     with open(os.path.join(out_dir, "image_catalog.json"), "w", encoding="utf-8") as f:

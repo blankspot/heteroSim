@@ -742,6 +742,32 @@ with tempfile.TemporaryDirectory() as td:
                 dwarf_ir.update({"counts": mc, "anchors": anchors[:24], "dwarf_anchor_count": len(anchors), "isa_match_count": agree, "cross_check_agreement_pct": round(100.0 * agree / max(1, checked), 1) if checked else 0.0, "unresolved_mem_ops": unresolved[:10]})
 
 moriep_text = read_text("/sgl-workspace/sglang/python/sglang/srt/layers/moe/token_dispatcher/moriep.py")
+mori_py_dc = read_text("/sgl-workspace/mori/python/mori/ops/dispatch_combine.py")
+ar_py = read_text("/sgl-workspace/aiter/aiter/ops/communication/custom_all_reduce.py") or read_text("/sgl-workspace/sglang/python/sglang/srt/distributed/device_communicators/custom_all_reduce.py")
+ar_cu = read_text("/sgl-workspace/aiter/csrc/kernels/custom_all_reduce.cu")
+
+def _rx_ints(txt, pats):
+    out = []
+    for p in pats:
+        for m in re.finditer(p, txt or ""):
+            try:
+                v = int(m.group(1))
+                if v > 0:
+                    out.append(v)
+            except Exception:
+                pass
+    return out
+
+mori_combined = (moriep_text or "") + "\n" + (mori_py_dc or "") + "\n" + (ep2 or "")
+mori_block_nums = _rx_ints(mori_combined, [r"\bblock_num\s*(?::\s*int\s*)?=\s*(\d+)", r"\bblockNum\s*=\s*(\d+)"])
+mori_warps = _rx_ints(mori_combined, [r"\bwarp_num_per_block\s*(?::\s*int\s*)?=\s*(\d+)", r"\bwarpNumPerBlock\s*=\s*(\d+)"])
+mori_rdma_blocks = _rx_ints(mori_combined, [r"\brdma_block_num\s*(?::\s*int\s*)?=\s*(\d+)", r"\brdmaBlockNum\s*=\s*(\d+)"])
+mori_qps = _rx_ints(mori_combined, [r"\bnum_qp_per_pe\s*(?::\s*int\s*)?=\s*(\d+)", r"\bnumQpPerPe\s*=\s*(\d+)"])
+mori_max_tok = _rx_ints(mori_combined, [r"\bmax_num_inp_token_per_rank\s*(?::\s*int\s*)?=\s*(\d+)", r"\bmaxNumInpTokenPerRank\s*=\s*(\d+)"])
+ar_combined = (ar_py or "") + "\n" + (ar_cu or "")
+ar_blocks = _rx_ints(ar_combined, [r"\bmax_blocks\s*=\s*(\d+)", r"\bkMaxBlocks\s*=\s*(\d+)", r"\bblocks\s*=\s*min\s*\([^,\n]+,\s*(\d+)\)", r"\bblocks\s*=\s*(\d+)"])
+ar_threads = [t for t in _rx_ints(ar_combined, [r"\bthreads_per_block\s*=\s*(\d+)", r"\bthreads\s*=\s*(\d+)", r"\bkThreads\s*=\s*(\d+)"]) if 64 <= t <= 1024 and t % 64 == 0]
+
 print(json.dumps({
     "source_commits": {"sglang": git_rev("/sgl-workspace/sglang"), "aiter": git_rev("/sgl-workspace/aiter"), "mori": git_rev("/sgl-workspace/mori")},
     "m0_inventory": m0,
@@ -773,6 +799,20 @@ print(json.dumps({
     },
     "all_reduce_co": ar_info,
     "mori_epv2_dwarf": dwarf_ir,
+    "host_launch_params": {
+        "mori_ep": {
+            "block_num_default": mori_block_nums[0] if mori_block_nums else 0,
+            "block_num_candidates": sorted(set(mori_block_nums))[:12],
+            "warp_num_per_block": mori_warps[0] if mori_warps else 0,
+            "rdma_block_num": mori_rdma_blocks[0] if mori_rdma_blocks else 0,
+            "num_qp_per_pe": mori_qps[0] if mori_qps else 0,
+            "max_num_inp_token_per_rank": mori_max_tok[0] if mori_max_tok else 0,
+        },
+        "custom_all_reduce": {
+            "max_blocks": ar_blocks[0] if ar_blocks else 0,
+            "threads_per_block": ar_threads[0] if ar_threads else 0,
+        },
+    },
     "sglang_mori_audit": {
         "source_path": "/sgl-workspace/sglang/python/sglang/srt/layers/moe/token_dispatcher/moriep.py",
         "present": bool(moriep_text),

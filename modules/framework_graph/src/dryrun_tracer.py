@@ -346,21 +346,35 @@ def compute_l3_launch_geometry(
     batch_tokens: int = 16,
     seq_len: int = 2048,
     cus: int = 304,
+    host_specs: Optional[Dict[str, Any]] = None,
+    catalog_dir: str = "",
 ) -> Dict[str, Any]:
     """Compute authoritative L3 launch geometry (grid, block, threads, waves) for an op.
 
-    Exported on every L3 execution_graph OperatorNode so downstream L2/L1 engines consume
-    grid/block/thread counts from L3 rather than fabricating them locally (unless L2 runs
-    standalone without an L3 FrameworkBundle).
+    Consults extracted image host configs (`host_launch_specs` from active Image Catalog /
+    `io_image_ground_truth.json`) for MORI-EP, Custom All-Reduce, AITER tuned GEMM/FMoE CSVs,
+    MLA Attention, and Elementwise ops before falling back to analytical L3 derivations.
     """
     # Preserve already-captured dry-run trace launch geometry if present
     existing = op.get("launch_geometry")
     if isinstance(existing, dict) and existing.get("source") == "l3_dryrun_trace":
         return dict(existing)
 
+    # Lazily load active image host launch specs (cached by catalog mtime)
+    _ks = None
+    _specs = host_specs
+    try:
+        from modules.kernel_isa.src import kernel_store as _ks  # type: ignore
+        if _specs is None:
+            _specs = _ks.load_host_launch_specs(catalog_dir=catalog_dir)
+    except Exception:
+        _ks = None
+        _specs = None
+
     is_cuda = str(gfx_arch or "").lower().startswith(("sm_", "h100", "h200", "b200", "gb200"))
     wf_size = 32 if is_cuda else 64
     otype = str(op.get("op_type") or "")
+    op_name = str(op.get("name") or "")
     params = op.get("params") if isinstance(op.get("params"), dict) else {}
     m_spec = model or {}
     H = max(1, int(params.get("H") or op.get("H") or m_spec.get("H", 7168)))
@@ -371,17 +385,35 @@ def compute_l3_launch_geometry(
     gx, gy, gz = 1, 1, 1
     bx, by, bz = 256, 1, 1
     smem = 32768
+    geom_source = "l3_framework_graph"
+    host_detail = ""
+    tuned_kernel = ""
 
     if otype == "gemm":
         N = max(1, int(params.get("N") or op.get("N") or H))
         K = max(1, int(params.get("K") or op.get("K") or H))
+        gemm_rule = _ks.lookup_aiter_gemm_rule(M, N, K, host_specs=_specs) if (_ks and _specs) else None
+        if gemm_rule:
+            if gemm_rule.get("block_m", 0) > 0:
+                bm = int(gemm_rule["block_m"])
+                tile = [bm, bn, bk]
+            if gemm_rule.get("kernel_name"):
+                tuned_kernel = str(gemm_rule["kernel_name"])
         m_tiles = max(1, math.ceil(M / float(bm)))
         n_tiles = max(1, math.ceil(N / float(bn)))
         base_ctas = m_tiles * n_tiles
         base_k = max(1, math.ceil(K / float(bk)))
-        split_k = 1
-        if M <= 16 and base_ctas < cus and base_k >= 8:
-            split_k = min(8, max(1, cus // max(1, base_ctas)), max(1, base_k // 2))
+        if gemm_rule and int(gemm_rule.get("split_k") or 0) > 0:
+            split_k = int(gemm_rule["split_k"])
+            geom_source = str(gemm_rule["source"])
+            host_detail = str(gemm_rule.get("detail") or "")
+        else:
+            split_k = 1
+            if M <= 16 and base_ctas < cus and base_k >= 8:
+                split_k = min(8, max(1, cus // max(1, base_ctas)), max(1, base_k // 2))
+            if gemm_rule:
+                geom_source = str(gemm_rule["source"])
+                host_detail = str(gemm_rule.get("detail") or "")
         gx, gy, gz = m_tiles, n_tiles, split_k
         bx = 256
         prec_s = str(params.get("precision") or op.get("precision") or "").lower()
@@ -390,21 +422,41 @@ def compute_l3_launch_geometry(
         n_exp = max(1, int(params.get("experts_per_gpu") or op.get("experts_per_gpu") or 16))
         topk = max(1, int(params.get("topk") or op.get("topk") or m_spec.get("topk", 8)))
         inter = max(1, int(params.get("moe_inter_local") or op.get("moe_inter_local") or m_spec.get("moe_inter", 2048)))
+        total_exp = int(m_spec.get("n_routed_experts") or n_exp)
+        fmoe_rule = _ks.lookup_aiter_fmoe_rule(M, H, inter, experts=total_exp, topk=topk, host_specs=_specs) if (_ks and _specs) else None
+        ksplit = 1
+        if fmoe_rule:
+            if int(fmoe_rule.get("block_m") or 0) > 0:
+                bm = int(fmoe_rule["block_m"])
+                tile = [bm, bn, bk]
+            if int(fmoe_rule.get("ksplit") or 0) > 1:
+                ksplit = int(fmoe_rule["ksplit"])
+            if fmoe_rule.get("kernel_name"):
+                tuned_kernel = str(fmoe_rule["kernel_name"])
+            geom_source = str(fmoe_rule["source"])
+            host_detail = str(fmoe_rule.get("detail") or "")
         n_dim = (2 * inter) if otype == "fmoe" else H
         active_exp = min(n_exp, max(1, M * topk))
         toks_per_exp = max(1, math.ceil((M * topk) / float(active_exp)))
         gx = max(1, active_exp * math.ceil(toks_per_exp / float(bm)))
         gy = max(1, math.ceil(n_dim / float(bn)))
-        gz = 1
+        gz = ksplit
         bx = 256
         smem = 65536
     elif otype in ("mla_attn", "gqa_attn"):
         heads_local = max(1, int(params.get("heads_local") or op.get("heads_local") or m_spec.get("n_heads", 16)))
-        split_kv = max(1, min(16, math.ceil(seq_len / 512.0))) if M <= 64 else 1
+        mla_cfg = (_ks.lookup_mla_launch_config(M, seq_len, host_specs=_specs) if (_ks and _specs and otype == "mla_attn") else None)
+        if mla_cfg:
+            split_kv = max(1, int(mla_cfg["num_kv_splits"]))
+            bx = int(mla_cfg["threads_per_block"]) if int(mla_cfg.get("threads_per_block") or 0) > 0 else (256 if M > 64 else 128)
+            geom_source = str(mla_cfg["source"])
+            host_detail = str(mla_cfg.get("detail") or "")
+        else:
+            split_kv = max(1, min(16, math.ceil(seq_len / 512.0))) if M <= 64 else 1
+            bx = 256 if M > 64 else 128
         gx = max(1, M)
         gy = heads_local
         gz = split_kv
-        bx = 256 if M > 64 else 128
         smem = 65536 if M > 64 else 32768
     elif otype in ("mla_absorb", "bmm"):
         heads_local = max(1, int(params.get("heads_local") or params.get("B") or op.get("heads_local") or m_spec.get("n_heads", 16)))
@@ -414,29 +466,61 @@ def compute_l3_launch_geometry(
         gz = heads_local
         bx = 256
         smem = 32768
-    elif otype in ("comm_ep_dispatch", "comm_ep_combine", "comm_tp_allreduce"):
+    elif otype in ("comm_ep_dispatch", "comm_ep_combine"):
         ngpu = max(2, int(params.get("ngpu") or op.get("ngpu") or 8))
-        gx = min(64, max(8, ngpu * 4))
+        phase = "combine" if "combine" in otype else "dispatch"
+        mori_cfg = _ks.lookup_mori_launch_config(phase=phase, ngpu=ngpu, batch_tokens=M, host_specs=_specs) if (_ks and _specs) else None
+        if mori_cfg:
+            gx = max(1, int(mori_cfg["ctas"]))
+            bx = max(64, int(mori_cfg["threads_per_block"]))
+            geom_source = str(mori_cfg["source"])
+            host_detail = str(mori_cfg.get("detail") or "")
+        else:
+            gx = min(64, max(8, ngpu * 4))
+            bx = 256
         gy, gz = 1, 1
-        bx = 256
+        smem = 16384
+    elif otype in ("comm_tp_allreduce", "comm_allreduce"):
+        ngpu = max(2, int(params.get("ngpu") or op.get("ngpu") or 8))
+        msg_bytes = int(M * H * 2)
+        ar_cfg = _ks.lookup_allreduce_launch_config(msg_bytes=msg_bytes, ngpu=ngpu, host_specs=_specs) if (_ks and _specs) else None
+        if ar_cfg:
+            gx = max(1, int(ar_cfg["ctas"]))
+            bx = max(64, int(ar_cfg["threads_per_block"]))
+            geom_source = str(ar_cfg["source"])
+            host_detail = str(ar_cfg.get("detail") or "")
+        else:
+            gx = min(64, max(8, ngpu * 4))
+            bx = 256
+        gy, gz = 1, 1
         smem = 16384
     elif otype == "topk":
         gx = max(1, M)
         gy, gz = 1, 1
-        bx = 256
+        ew_hit = _ks.lookup_elementwise_threads(op_name, otype, host_specs=_specs) if (_ks and _specs) else None
+        if ew_hit:
+            bx, host_detail = ew_hit
+            geom_source = "image_host_elementwise"
+        else:
+            bx = 256
         smem = 8192
     else:
         # Elementwise / RMSNorm / RoPE / Quant / Layout copy
         gx = max(1, M)
         gy = max(1, math.ceil(H / 4096.0))
         gz = 1
-        bx = 512 if H >= 4096 else 256
+        ew_hit = _ks.lookup_elementwise_threads(op_name, otype, host_specs=_specs) if (_ks and _specs) else None
+        if ew_hit:
+            bx, host_detail = ew_hit
+            geom_source = "image_host_elementwise"
+        else:
+            bx = 512 if H >= 4096 else 256
         smem = 8192
 
     threads_per_block = int(bx * by * bz)
     total_blocks = int(gx * gy * gz)
     waves_per_block = max(1, math.ceil(threads_per_block / float(wf_size)))
-    return {
+    out_geom: Dict[str, Any] = {
         "grid": [int(gx), int(gy), int(gz)],
         "block": [int(bx), int(by), int(bz)],
         "threads_per_block": threads_per_block,
@@ -447,8 +531,13 @@ def compute_l3_launch_geometry(
         "tile": tile,
         "shared_mem_bytes": int(smem),
         "ref_batch_tokens": M,
-        "source": "l3_framework_graph",
+        "source": geom_source,
     }
+    if host_detail:
+        out_geom["host_spec_detail"] = host_detail
+    if tuned_kernel:
+        out_geom["tuned_kernel"] = tuned_kernel
+    return out_geom
 
 
 def resolve_l3_launch_geometry_for_batch(
