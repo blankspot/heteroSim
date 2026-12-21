@@ -243,16 +243,13 @@ python3 -m modules.kernel_isa.src.io_modeling_studio --action verify --engine mi
 python3 -m modules.kernel_isa.src.io_modeling_studio --action astrasim3 --engine microarch
 python3 -m modules.kernel_isa.src.io_modeling_studio --action inventory
 
-# 2) 从本地 ROCm 推理镜像刷新 M0 盘点、FlyDSL/MORI 调优缓存与 DWARF Comm-IR 缓存
-python3 tools/io_m0_inventory.py
-python3 modules/kernel_isa/src/mori_megamoe_extractor.py --extract-from-image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915
-python3 modules/kernel_isa/src/dwarf_comm_extractor.py --extract-from-image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915
+# 2) 从本地 ROCm 推理镜像刷新统一 ground-truth 缓存（M0 + FlyDSL/MORI + DWARF Comm-IR）
+python3 modules/kernel_isa/src/io_image_extractor.py --extract-from-image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915
 
-# 3) 生成 M5/M6 综合验证报告与 Scale-Up 架构 DSE 报告
-python3 tools/io_m6_validation_report.py
-python3 tools/io_dse_report.py
+# 3) 运行统一 IO 验证与 DSE 套件（m0 | validate | dse | all）
+python3 tools/io_suite.py all
 
-# 4) 真机标定接口 CLI（详见 docs/IO_REAL_HARDWARE_INTERFACES.md）
+# 4) 真机标定接口 CLI（详见 docs/IO_CALIBRATION_RUNBOOK.md 第 5–9 节）
 python3 tools/calibrate_io.py --scaleup-template --arch mi355x
 python3 tools/calibrate_io.py --fit-va modules/kernel_isa/assets/sample_rocprofv3/omniprobe_addr_coalesced.csv
 python3 tools/calibrate_io.py --parse-att modules/kernel_isa/assets/sample_rocprofv3/real_rcv_att/code.json

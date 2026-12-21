@@ -343,7 +343,7 @@ export const IoModelingView: React.FC = () => {
               <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono">
                 FlyDSL EP8: {m0Inventory.extracted_profiles_summary.flydsl_dispatch_rules ?? 0}D/{m0Inventory.extracted_profiles_summary.flydsl_combine_rules ?? 0}C
               </span>
-              <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-mono" title="See docs/IO_REAL_HARDWARE_INTERFACES.md">
+              <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-mono" title="See docs/IO_CALIBRATION_RUNBOOK.md">
                 uncalibrated_estimate
               </span>
             </div>

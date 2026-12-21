@@ -895,7 +895,7 @@ def run_io_cosim_study(raw_config: Optional[Dict[str, Any]] = None) -> Dict[str,
     # Enrich MegaMoE runs with real extracted FlyDSL MI355X EP8 tuning rules (offline JSON)
     if cfg.kernel_path == "aiter_megamoe_fused":
         try:
-            from modules.kernel_isa.src.mori_megamoe_extractor import lookup_flydsl_megamoe_tuning
+            from modules.kernel_isa.src.io_image_extractor import lookup_flydsl_megamoe_tuning
             local_experts = max(1, cfg.num_experts // max(1, cfg.num_ranks))
             primary["extracted_tuning"] = {
                 "dispatch": lookup_flydsl_megamoe_tuning(
@@ -1677,7 +1677,7 @@ def run_microarch_verification_suite(raw_config: Optional[Dict[str, Any]] = None
 
     # 10. Real container-extracted all_reduce.co Comm-IR lowered to .htr & executed on heterosim_cpu
     import tempfile
-    from modules.kernel_isa.src.dwarf_comm_extractor import lower_comm_ir_to_htr
+    from modules.kernel_isa.src.io_image_extractor import lower_comm_ir_to_htr
     from modules.microarch import MicroarchRunner
     from contracts import TraceJob
     runner_ar = MicroarchRunner(threads=2)
@@ -1736,14 +1736,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     sim_scale = str(raw_cfg.get("sim_scale") or "full")
 
     if args.action == "inventory":
-        import os
-        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-        inv_path = os.path.join(repo_root, "docs", "IO_M0_INVENTORY.json")
-        inv_data: Dict[str, Any] = {}
-        if os.path.exists(inv_path):
-            with open(inv_path, "r", encoding="utf-8") as f:
-                inv_data = json.load(f)
-        from modules.kernel_isa.src.mori_megamoe_extractor import load_extracted_image_profiles
+        from modules.kernel_isa.src.io_image_extractor import (
+            load_extracted_image_profiles,
+            load_m0_inventory,
+        )
+        inv_data = load_m0_inventory()
         ext = load_extracted_image_profiles()
         out = {
             "schema": "hsim.m0_inventory_summary.v1",

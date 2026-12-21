@@ -1,0 +1,2258 @@
+{
+  "schema": "hsim.io_validation_and_dse.v1",
+  "generated_at": "2026-12-21T05:55:12.227504+00:00",
+  "status": "uncalibrated_estimate",
+  "m0_summary": {
+    "source_image": "lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915",
+    "source_commits": {
+      "sglang": "832ec39cc0",
+      "aiter": "4ad998328",
+      "mori": "879983bd"
+    },
+    "dispatch_rules": 41,
+    "combine_rules": 45,
+    "m0_inventory": {
+      "schema": "hsim.io_m0_inventory.v1",
+      "generated_at": "2026-12-21T05:39:07.906884+00:00",
+      "image": "lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915",
+      "image_id": "sha256:567ced20e39ddb931d3d49a5a4fe9819e854ea6a7d1433b19d279d978be50121",
+      "image_digest": "lmsysorg/sglang-rocm@sha256:567ced20e39ddb931d3d49a5a4fe9819e854ea6a7d1433b19d279d978be50121",
+      "image_created": "2026-09-15T14:08:16.728087513Z",
+      "packages": {
+        "sglang": {
+          "installed": true,
+          "version": "0.5.19.dev20260915+g1895cabfa8",
+          "location": "/sgl-workspace/sglang"
+        },
+        "aiter": {
+          "installed": true,
+          "version": null,
+          "location": "/sgl-workspace/aiter/aiter"
+        },
+        "mori": {
+          "installed": true,
+          "version": null,
+          "location": "/sgl-workspace/mori/python/mori"
+        },
+        "deep_ep": {
+          "installed": false,
+          "version": null,
+          "location": null
+        },
+        "triton": {
+          "installed": true,
+          "version": "3.4.0+git02502c86",
+          "location": "/opt/venv/lib/python3.10/site-packages/triton"
+        },
+        "torch": {
+          "installed": true,
+          "version": "2.9.0a0+git7bcbafe",
+          "location": "/opt/venv/lib/python3.10/site-packages/torch"
+        }
+      },
+      "git_commits": {
+        "sglang": "832ec39cc0324cb0e7823dc8385e27a30c356bdd 2026-09-15 [Intra-node PD][DSV4] Pack all layers into one batch for INTRA_NODE_NVLINK path (#38984)",
+        "aiter": "4ad99832823dde2315b361cbd3b54b1c5c12acd5 2026-08-29 [Tune] Add GLM-5.3 BF16 GEMM configs for gfx950 (#5060)",
+        "mori": "879983bdbd8c65c52e9f79ad836a61cbffef98b6 2026-09-07 docs(known-issues): add the two ROCm 7.2.x clr bugs (hipMemSetAccess + uncached VMM) (#640)"
+      },
+      "tools": {
+        "hipcc": true,
+        "llvm-objdump": true,
+        "llvm-readobj": true,
+        "llvm-dwarfdump": true,
+        "clang-offload-bundler": true,
+        "roc-obj-ls": true
+      },
+      "comm_components": [
+        {
+          "component": "MORI-EP (EPv1 / EPv2)",
+          "form": "source + .so (build/src/ops)",
+          "version": "879983bdbd8c65c52e9f79ad836a61cbffef98b6 2026-09-07 docs(known-issues): add the two ROCm 7.2.x clr bugs (hipMemSetAccess + uncached VMM) (#640)",
+          "tags": [
+            "EPv1 (dispatch_combine)",
+            "EPv2 (dispatch_combine_v2)",
+            "MORI-CCO",
+            "MORI-SHMEM",
+            "SDMA"
+          ],
+          "comm_involved": true,
+          "extraction_method": "source API + hipcc -g offline / HSACO metadata",
+          "confidence": "high"
+        },
+        {
+          "component": "MORI-CCO",
+          "form": "source + .so (with DWARF)",
+          "version": "879983bdbd8c65c52e9f79ad836a61cbffef98b6 2026-09-07 docs(known-issues): add the two ROCm 7.2.x clr bugs (hipMemSetAccess + uncached VMM) (#640)",
+          "comm_involved": true,
+          "extraction_method": "source API + DWARF/HSACO metadata",
+          "confidence": "high"
+        },
+        {
+          "component": "ROCm DeepEP",
+          "form": "absent",
+          "version": "None",
+          "comm_involved": false,
+          "extraction_method": "N/A (not present in image)",
+          "confidence": "high"
+        },
+        {
+          "component": "AITER MegaMoE (FlyDSL)",
+          "form": "Python/FlyDSL JIT source + tuning JSON",
+          "version": "4ad99832823dde2315b361cbd3b54b1c5c12acd5 2026-08-29 [Tune] Add GLM-5.3 BF16 GEMM configs for gfx950 (#5060)",
+          "file_count": 23,
+          "comm_involved": true,
+          "extraction_method": "FlyDSL source + tuning config + persistent-kernel HTR primitives",
+          "confidence": "medium"
+        },
+        {
+          "component": "AITER Custom All-Reduce",
+          "form": "source (.cu) + precompiled .co + JIT .so",
+          "version": "4ad99832823dde2315b361cbd3b54b1c5c12acd5 2026-08-29 [Tune] Add GLM-5.3 BF16 GEMM configs for gfx950 (#5060)",
+          "co_count": 4,
+          "comm_involved": true,
+          "extraction_method": "HSACO NT_AMDGPU_METADATA + source + ISA CFG",
+          "confidence": "high"
+        }
+      ],
+      "sglang_mori_hip_graph_refs": [
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/token_dispatcher/standard.py:115:        # - flashinfer_megamoe routes by global expert ID inside the mega kernel",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/token_dispatcher/standard.py:123:            or backend.is_flashinfer_megamoe()",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/mega_moe.py:49:    return \"mxf4xmxf4\" if get_exec().moe.enable_w4a4_mxfp4_megamoe else \"fp8xfp4\"",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/mega_moe.py:128:    if not get_moe_a2a_backend().is_megamoe():",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:129:            self.mega_forward = _select_megamoe_forward(self.mega)",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:132:def _forward_megamoe_with_workspace_view(mega: Any, tensors: Any) -> torch.Tensor:",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:136:def _forward_megamoe_legacy(mega: Any, tensors: Any) -> torch.Tensor:",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:140:def _select_megamoe_forward(mega: Any) -> Callable[[Any, Any], torch.Tensor]:",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:144:        return _forward_megamoe_with_workspace_view",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:145:    return _forward_megamoe_legacy",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:165:def resolve_flashinfer_megamoe_combine_dtype() -> str:",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:242:def _init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> None:",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:243:    layer._flashinfer_megamoe_layer = None",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:244:    layer._flashinfer_megamoe_forward = None",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:245:    layer._flashinfer_megamoe_input_norm_const = None",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:248:def _get_or_init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> Any:",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:249:    if not hasattr(layer, \"_flashinfer_megamoe_layer\"):",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:250:        _init_flashinfer_megamoe_layer_state(layer)",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:251:    return layer._flashinfer_megamoe_layer",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:254:def _ensure_flashinfer_megamoe_layer(",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:261:    mega = _get_or_init_flashinfer_megamoe_layer_state(layer)",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:308:    layer._flashinfer_megamoe_layer = mega",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:309:    layer._flashinfer_megamoe_forward = _select_megamoe_forward(mega)",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:313:def ensure_fp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:314:    mega = _get_or_init_flashinfer_megamoe_layer_state(layer)",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:320:    return _ensure_flashinfer_megamoe_layer(",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:332:def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:333:    mega = _get_or_init_flashinfer_megamoe_layer_state(layer)",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:339:    input_norm_const = layer._flashinfer_megamoe_input_norm_const",
+        "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:354:        layer._flashinfer_megamoe_input_norm_const = input_norm_const"
+      ],
+      "aiter_comm_co_files": [
+        "/sgl-workspace/aiter/hsa/gfx942/all_reduce.co",
+        "/sgl-workspace/aiter/hsa/gfx942/allreduce_layernorm_N8192.co",
+        "/sgl-workspace/aiter/hsa/gfx942/allreduce_rmsnorm_N8192.co",
+        "/sgl-workspace/aiter/hsa/gfx942/allreduce_rmsnorm_qnt_N8192.co"
+      ],
+      "mori_so_files": [
+        "/sgl-workspace/mori/build/src/application/libmori_application.so",
+        "/sgl-workspace/mori/build/src/cco/libmori_cco.so",
+        "/sgl-workspace/mori/build/src/collective/libmori_collective.so",
+        "/sgl-workspace/mori/build/src/io/libmori_io.so",
+        "/sgl-workspace/mori/build/src/jit/v2/libmori_jit.so",
+        "/sgl-workspace/mori/build/src/metrics/libmori_metrics.so",
+        "/sgl-workspace/mori/build/src/ops/dispatch_combine_v2/libmori_ops_v2.so",
+        "/sgl-workspace/mori/build/src/ops/libmori_ops.so",
+        "/sgl-workspace/mori/build/src/pybind/libmori_pybinds.so",
+        "/sgl-workspace/mori/build/src/shmem/libmori_shmem.so"
+      ],
+      "mori_ep_versions": [
+        "EPv1 (dispatch_combine)",
+        "EPv2 (dispatch_combine_v2)",
+        "MORI-CCO",
+        "MORI-SHMEM",
+        "SDMA"
+      ],
+      "megamoe_files": [
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/flydsl_dispatch_combine_intranode_kernel.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/flydsl_dispatch_combine_intranode_op.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/__init__.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/dispatch.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/gemm1.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/gemm2.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/mega_moe_stage1.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/mega_moe_stage2.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/mega_moe_v2.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/quant.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/__init__.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/combine.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/config.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/dispatch.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/mega_moe.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/tdm_gather_shim.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/types.py",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_tuning_config",
+        "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_tuning_config/flydsl_gfx950_mi355x_IntraNode_ep8.json"
+      ],
+      "offline_dwarf_test": {
+        "compile_rc": 0,
+        "compile_err": "",
+        "unbundled_elf": true,
+        "debug_section_count": 10,
+        "has_debug_sections": true,
+        "has_inlined_subroutine": true,
+        "inlined_fn_name_found": true,
+        "cco_so_has_dwarf": true
+      },
+      "bundled_comm_co_audit": [
+        {
+          "has_metadata": true,
+          "has_dwarf": false,
+          "kernel_count": 1,
+          "primary_kernel": "allreduce_kernel_func",
+          "ptr_form": "pointer_table",
+          "role_counts": {
+            "symmetric_heap": 1,
+            "flag_region": 8,
+            "scalar": 5
+          },
+          "lds_bytes": 65536,
+          "vgpr_count": 512,
+          "sgpr_count": 96,
+          "wavefront_size": 64,
+          "max_flat_workgroup_size": 256,
+          "kernarg_segment_size": 224,
+          "args": [
+            {
+              "name": "GPU_DATA_ADDR",
+              "offset": 0,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_write",
+              "inferred_role": "symmetric_heap"
+            },
+            {
+              "name": "GPU_0_SIG",
+              "offset": 16,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_1_SIG",
+              "offset": 32,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_2_SIG",
+              "offset": 48,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_3_SIG",
+              "offset": 64,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_4_SIG",
+              "offset": 80,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_5_SIG",
+              "offset": 96,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_6_SIG",
+              "offset": 112,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_7_SIG",
+              "offset": 128,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_ID",
+              "offset": 144,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "STRIDE_GPU",
+              "offset": 160,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "STRIDE_TG",
+              "offset": 176,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "STRIDE_WV",
+              "offset": 192,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "LOOP_CNT",
+              "offset": 208,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            }
+          ],
+          "co_file": "all_reduce.co"
+        },
+        {
+          "has_metadata": true,
+          "has_dwarf": false,
+          "kernel_count": 1,
+          "primary_kernel": "allreduce_rmsnorm_N8192_kernel",
+          "ptr_form": "pointer_table",
+          "role_counts": {
+            "symmetric_heap": 1,
+            "flag_region": 8,
+            "local_buffer": 4,
+            "scalar": 6
+          },
+          "lds_bytes": 65536,
+          "vgpr_count": 512,
+          "sgpr_count": 96,
+          "wavefront_size": 64,
+          "max_flat_workgroup_size": 256,
+          "kernarg_segment_size": 304,
+          "args": [
+            {
+              "name": "GPU_DATA_ADDR",
+              "offset": 0,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_write",
+              "inferred_role": "symmetric_heap"
+            },
+            {
+              "name": "GPU_0_SIG",
+              "offset": 16,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_1_SIG",
+              "offset": 32,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_2_SIG",
+              "offset": 48,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_3_SIG",
+              "offset": 64,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_4_SIG",
+              "offset": 80,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_5_SIG",
+              "offset": 96,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_6_SIG",
+              "offset": 112,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_7_SIG",
+              "offset": 128,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "RESI_IN",
+              "offset": 144,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "local_buffer"
+            },
+            {
+              "name": "WEIGHT_IN",
+              "offset": 160,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "local_buffer"
+            },
+            {
+              "name": "BIAS_IN",
+              "offset": 176,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "local_buffer"
+            },
+            {
+              "name": "XSCALE_IN",
+              "offset": 192,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "local_buffer"
+            },
+            {
+              "name": "GPU_ID",
+              "offset": 208,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "STRIDE_GPU",
+              "offset": 224,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "N",
+              "offset": 240,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "EPSILON",
+              "offset": 256,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "TGS",
+              "offset": 272,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "LOOP_CNT",
+              "offset": 288,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            }
+          ],
+          "co_file": "allreduce_rmsnorm_N8192.co"
+        },
+        {
+          "has_metadata": true,
+          "has_dwarf": false,
+          "kernel_count": 1,
+          "primary_kernel": "allreduce_rmsnorm_qnt_N8192_kernel",
+          "ptr_form": "pointer_table",
+          "role_counts": {
+            "symmetric_heap": 1,
+            "flag_region": 8,
+            "local_buffer": 4,
+            "scalar": 6
+          },
+          "lds_bytes": 65536,
+          "vgpr_count": 512,
+          "sgpr_count": 96,
+          "wavefront_size": 64,
+          "max_flat_workgroup_size": 256,
+          "kernarg_segment_size": 304,
+          "args": [
+            {
+              "name": "GPU_DATA_ADDR",
+              "offset": 0,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_write",
+              "inferred_role": "symmetric_heap"
+            },
+            {
+              "name": "GPU_0_SIG",
+              "offset": 16,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_1_SIG",
+              "offset": 32,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_2_SIG",
+              "offset": 48,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_3_SIG",
+              "offset": 64,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_4_SIG",
+              "offset": 80,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_5_SIG",
+              "offset": 96,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_6_SIG",
+              "offset": 112,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_7_SIG",
+              "offset": 128,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "RESI_IN",
+              "offset": 144,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "local_buffer"
+            },
+            {
+              "name": "WEIGHT_IN",
+              "offset": 160,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "local_buffer"
+            },
+            {
+              "name": "BIAS_IN",
+              "offset": 176,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "local_buffer"
+            },
+            {
+              "name": "XSCALE_IN",
+              "offset": 192,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "local_buffer"
+            },
+            {
+              "name": "GPU_ID",
+              "offset": 208,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "STRIDE_GPU",
+              "offset": 224,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "N",
+              "offset": 240,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "EPSILON",
+              "offset": 256,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "TGS",
+              "offset": 272,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "LOOP_CNT",
+              "offset": 288,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            }
+          ],
+          "co_file": "allreduce_rmsnorm_qnt_N8192.co"
+        },
+        {
+          "has_metadata": true,
+          "has_dwarf": false,
+          "kernel_count": 1,
+          "primary_kernel": "allreduce_layernorm_N8192_kernel",
+          "ptr_form": "pointer_table",
+          "role_counts": {
+            "symmetric_heap": 1,
+            "flag_region": 8,
+            "local_buffer": 4,
+            "scalar": 6
+          },
+          "lds_bytes": 65536,
+          "vgpr_count": 512,
+          "sgpr_count": 96,
+          "wavefront_size": 64,
+          "max_flat_workgroup_size": 256,
+          "kernarg_segment_size": 304,
+          "args": [
+            {
+              "name": "GPU_DATA_ADDR",
+              "offset": 0,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_write",
+              "inferred_role": "symmetric_heap"
+            },
+            {
+              "name": "GPU_0_SIG",
+              "offset": 16,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_1_SIG",
+              "offset": 32,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_2_SIG",
+              "offset": 48,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_3_SIG",
+              "offset": 64,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_4_SIG",
+              "offset": 80,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_5_SIG",
+              "offset": 96,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_6_SIG",
+              "offset": 112,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "GPU_7_SIG",
+              "offset": 128,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "flag_region"
+            },
+            {
+              "name": "RESI_IN",
+              "offset": 144,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "local_buffer"
+            },
+            {
+              "name": "WEIGHT_IN",
+              "offset": 160,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "local_buffer"
+            },
+            {
+              "name": "BIAS_IN",
+              "offset": 176,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "local_buffer"
+            },
+            {
+              "name": "XSCALE_IN",
+              "offset": 192,
+              "size": 8,
+              "value_kind": "global_buffer",
+              "address_space": "global",
+              "actual_access": "read_only",
+              "inferred_role": "local_buffer"
+            },
+            {
+              "name": "GPU_ID",
+              "offset": 208,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "STRIDE_GPU",
+              "offset": 224,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "N",
+              "offset": 240,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "EPSILON",
+              "offset": 256,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "TGS",
+              "offset": 272,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            },
+            {
+              "name": "LOOP_CNT",
+              "offset": 288,
+              "size": 4,
+              "value_kind": "by_value",
+              "address_space": "",
+              "actual_access": "",
+              "inferred_role": "scalar"
+            }
+          ],
+          "co_file": "gfx942_allreduce_layernorm_N8192.co"
+        }
+      ],
+      "present": true
+    },
+    "real_container_ir": {
+      "schema": "hsim.io_image_ground_truth.v1",
+      "present": true,
+      "extracted_at": "2026-12-21T04:10:40.114999+00:00",
+      "source_image": "lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915",
+      "all_reduce_co": {
+        "source_path": "/sgl-workspace/aiter/hsa/gfx942/all_reduce.co",
+        "present": true,
+        "kernels": [
+          "allreduce_kernel_func",
+          "label_0153",
+          "label_0156",
+          "label_015B",
+          "label_0160",
+          "label_0165",
+          "label_016A",
+          "label_016F"
+        ],
+        "counts": {
+          "total_insts": 763,
+          "s_load_dwordx2": 17,
+          "s_load_other": 21,
+          "buffer_or_global_load": 8,
+          "buffer_or_global_store": 8,
+          "atomic": 16,
+          "waitcnt": 14,
+          "barrier": 1,
+          "valu_add_reduce": 77,
+          "valu_other": 171,
+          "cbranch_spin": 49,
+          "srd_const_setup": 18
+        },
+        "pointer_forms_detected": [
+          "pointer_table",
+          "srd_buffer_desc"
+        ],
+        "est_peer_ops_per_wave": 32,
+        "est_peer_bytes_per_wave_128b": 2048,
+        "provenance": "real_precompiled_co_isa",
+        "confidence": "medium_high"
+      },
+      "mori_epv2_dwarf": {
+        "source_path": "/sgl-workspace/mori/src/ops/dispatch_combine_v2/ep_intranode_kernel.hpp",
+        "source_present": true,
+        "compile_mode": "mirrored_inline_device_wrapper",
+        "unbundled": true,
+        "dwarf_anchor_count": 8,
+        "isa_match_count": 8,
+        "cross_check_agreement_pct": 100.0,
+        "unresolved_mem_ops": [],
+        "anchors": [
+          {
+            "src_line": 36,
+            "isa_op": "flat_atomic_add",
+            "semantic": "atomic_slot_claim",
+            "addr_class": "peer",
+            "provenance": "dwarf_inline_anchor"
+          },
+          {
+            "src_line": 38,
+            "isa_op": "global_load_dword",
+            "semantic": "peer_dispatch_put",
+            "addr_class": "peer",
+            "provenance": "dwarf_inline_anchor"
+          },
+          {
+            "src_line": 38,
+            "isa_op": "flat_store_dword",
+            "semantic": "peer_dispatch_put",
+            "addr_class": "peer",
+            "provenance": "dwarf_inline_anchor"
+          },
+          {
+            "src_line": 39,
+            "isa_op": "flat_store_dword",
+            "semantic": "signal_release",
+            "addr_class": "peer",
+            "provenance": "dwarf_inline_anchor"
+          },
+          {
+            "src_line": 16,
+            "isa_op": "flat_load_dword",
+            "semantic": "spin_wait_eq",
+            "addr_class": "sync_flag",
+            "provenance": "dwarf_inline_anchor"
+          },
+          {
+            "src_line": 24,
+            "isa_op": "flat_load_dword",
+            "semantic": "spin_wait_gt",
+            "addr_class": "sync_flag",
+            "provenance": "dwarf_inline_anchor"
+          },
+          {
+            "src_line": 44,
+            "isa_op": "flat_load_dword",
+            "semantic": "peer_combine_get",
+            "addr_class": "peer",
+            "provenance": "dwarf_inline_anchor"
+          },
+          {
+            "src_line": 44,
+            "isa_op": "global_store_dword",
+            "semantic": "peer_combine_get",
+            "addr_class": "peer",
+            "provenance": "dwarf_inline_anchor"
+          }
+        ],
+        "counts": {
+          "global_load": 4,
+          "global_store": 3,
+          "atomic": 1,
+          "waitcnt": 6,
+          "cbranch": 3,
+          "total_insts": 339
+        }
+      },
+      "sglang_mori_audit": {
+        "source_path": "/sgl-workspace/sglang/python/sglang/srt/layers/moe/token_dispatcher/moriep.py",
+        "present": true,
+        "active_mori_generation": "EPv1_shmem",
+        "kernel_types_referenced": [
+          "AsyncLL",
+          "InterNodeV1",
+          "InterNodeV1LL",
+          "IntraNode"
+        ],
+        "uses_async_comm_stream_events": true,
+        "cuda_graph_capture_note": "moriep.py uses _capture_event_if_async() on _comm_stream; no explicit HIP-graph-only restriction found in file.",
+        "mori_epv2_combine_mode": "p2p_read_gather",
+        "mori_epv2_combine_evidence": "ep_intranode_kernel.hpp:399-400 (EpPeer<T>(win, destPe, args.offOutTok))"
+      }
+    }
+  },
+  "validation": {
+    "verification_10": {
+      "schema": "hsim.io_microarch_verification.v1",
+      "engine": "microarch",
+      "checks": [
+        {
+          "id": "zero_io_limit",
+          "title": "Extreme Limit (--zero-io-limit 1)",
+          "status": "pass",
+          "measured": "base=15852 cyc (remote=1728) vs zero_io=6888 cyc (fab_stall=0, fab_q=0)"
+        },
+        {
+          "id": "peer_to_local_ablation",
+          "title": "Peer-to-Local Ablation (--force-peer-local 1)",
+          "status": "pass",
+          "measured": "peer=15852 cyc (remote=1728) vs local=7928 cyc (remote=0)"
+        },
+        {
+          "id": "fence_write_through_vs_release",
+          "title": "Write-Through WG Fence vs Agent Release Fence (Dirty L2 WB)",
+          "status": "pass",
+          "measured": "wt=23696 cyc (wb=0) vs rel=26345 cyc (wb=132, fence_stall=5837)"
+        },
+        {
+          "id": "causal_sync_and_persistent_claims",
+          "title": "Causal Signal Delivery & Persistent Ticket/Tile Claims",
+          "status": "pass",
+          "measured": "waits=52 wakes=52 timeouts=0 | tickets=64 tiles=160"
+        },
+        {
+          "id": "megamoe_fused_vs_staged_real",
+          "title": "MegaMoE Fused vs MORI-EP Staged (Real C++ Execution)",
+          "status": "pass",
+          "measured": "fused=23696 cyc (9.87 us) vs staged=55839 cyc (23.27 us) -> 2.36x"
+        },
+        {
+          "id": "qos_vc_isolation_kv_bulk",
+          "title": "QoS VC Isolation Under Concurrent Bulk KV SDMA",
+          "status": "pass",
+          "measured": "iso=169603 cyc (vc0_q=16080410) vs shared=173191 cyc (vc0_q=20034204)"
+        },
+        {
+          "id": "nuna_4iod_vs_2iod_dispersion",
+          "title": "NUNA 4-IOD (MI300X) vs 2-IOD (MI355X) & Locality-Aware Hash",
+          "status": "pass",
+          "measured": "MI300X_4IOD(cyc=109714, cross=384, hop=30720) vs MI355X_2IOD(cyc=123552, cross=256, hop=15360) vs loc_hash(cyc=106974, cross=0)"
+        },
+        {
+          "id": "sdma_4stage_crossover_and_cmds",
+          "title": "SDMA 4-Stage Non-Copy Share, LSA->SDMA Crossover & BCST/ATOMIC",
+          "status": "pass",
+          "measured": "4KB(LSA=9240 vs SDMA=10724, nc=63.5%) | 2MB(LSA=1676760 vs SDMA=132512, nc=3.5%) | bcst=4 atomic=4"
+        },
+        {
+          "id": "routing_skew_and_eplb_real",
+          "title": "Routing Skew (Hot 4@75% vs Uniform) & EPLB Incast Drop",
+          "status": "pass",
+          "measured": "incast hot=4.27x vs uni=1.08x | expert skew hot=30.69x -> eplb=12.87x"
+        },
+        {
+          "id": "real_allreduce_co_ir_execution",
+          "title": "Real Container all_reduce.co Comm-IR Lowered & Executed",
+          "status": "pass",
+          "measured": "all_reduce_co base=13031 cyc vs zero_io=7011 cyc | waits=0 wakes=0 timeouts=0"
+        }
+      ],
+      "summary": {
+        "passed": 10,
+        "total": 10
+      }
+    },
+    "sdma_4stage_sweep": [
+      {
+        "msg_bytes": 4096,
+        "sdma_cycles": 10724,
+        "lsa_cycles": 9240,
+        "winner": "LSA",
+        "sdma_speedup_vs_lsa": 0.862,
+        "ctrl_cycles": 1200,
+        "sched_cycles": 7200,
+        "copy_cycles": 6888,
+        "sync_cycles": 3600,
+        "non_copy_pct": 63.5
+      },
+      {
+        "msg_bytes": 16384,
+        "sdma_cycles": 11300,
+        "lsa_cycles": 18948,
+        "winner": "SDMA",
+        "sdma_speedup_vs_lsa": 1.677,
+        "ctrl_cycles": 1200,
+        "sched_cycles": 7200,
+        "copy_cycles": 9192,
+        "sync_cycles": 3600,
+        "non_copy_pct": 56.6
+      },
+      {
+        "msg_bytes": 65536,
+        "sdma_cycles": 13604,
+        "lsa_cycles": 57780,
+        "winner": "SDMA",
+        "sdma_speedup_vs_lsa": 4.247,
+        "ctrl_cycles": 1200,
+        "sched_cycles": 7200,
+        "copy_cycles": 18408,
+        "sync_cycles": 3600,
+        "non_copy_pct": 39.5
+      },
+      {
+        "msg_bytes": 262144,
+        "sdma_cycles": 22820,
+        "lsa_cycles": 213600,
+        "winner": "SDMA",
+        "sdma_speedup_vs_lsa": 9.36,
+        "ctrl_cycles": 1200,
+        "sched_cycles": 7200,
+        "copy_cycles": 55272,
+        "sync_cycles": 3600,
+        "non_copy_pct": 17.8
+      },
+      {
+        "msg_bytes": 1048576,
+        "sdma_cycles": 59684,
+        "lsa_cycles": 840720,
+        "winner": "SDMA",
+        "sdma_speedup_vs_lsa": 14.086,
+        "ctrl_cycles": 1200,
+        "sched_cycles": 7200,
+        "copy_cycles": 202728,
+        "sync_cycles": 3600,
+        "non_copy_pct": 5.6
+      },
+      {
+        "msg_bytes": 2097152,
+        "sdma_cycles": 108836,
+        "lsa_cycles": 1676760,
+        "winner": "SDMA",
+        "sdma_speedup_vs_lsa": 15.406,
+        "ctrl_cycles": 1200,
+        "sched_cycles": 7200,
+        "copy_cycles": 399336,
+        "sync_cycles": 3600,
+        "non_copy_pct": 2.9
+      }
+    ],
+    "sdma_crossover_bytes_measured": 16384,
+    "nuna_matrix": [
+      {
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "iods": 4,
+        "port_hash": "low_bits_baseline",
+        "nps": "NPS1",
+        "cycles": 109714,
+        "wall_us": 52.24,
+        "local_iod_reqs": 128,
+        "cross_iod_reqs": 384,
+        "hop_cycles": 30720,
+        "lat_p50": 1011,
+        "lat_p99": 1083,
+        "lat_max": 1101,
+        "dispersion": 1.158
+      },
+      {
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "iods": 4,
+        "port_hash": "low_bits_baseline",
+        "nps": "NPS2",
+        "cycles": 108334,
+        "wall_us": 51.59,
+        "local_iod_reqs": 256,
+        "cross_iod_reqs": 256,
+        "hop_cycles": 15360,
+        "lat_p50": 1011,
+        "lat_p99": 1023,
+        "lat_max": 1053,
+        "dispersion": 1.107
+      },
+      {
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "iods": 4,
+        "port_hash": "nuna_locality_aware",
+        "nps": "NPS1",
+        "cycles": 106974,
+        "wall_us": 50.94,
+        "local_iod_reqs": 512,
+        "cross_iod_reqs": 0,
+        "hop_cycles": 0,
+        "lat_p50": 951,
+        "lat_p99": 965,
+        "lat_max": 993,
+        "dispersion": 1.044
+      },
+      {
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "iods": 4,
+        "port_hash": "nuna_locality_aware",
+        "nps": "NPS2",
+        "cycles": 106974,
+        "wall_us": 50.94,
+        "local_iod_reqs": 512,
+        "cross_iod_reqs": 0,
+        "hop_cycles": 0,
+        "lat_p50": 951,
+        "lat_p99": 965,
+        "lat_max": 993,
+        "dispersion": 1.044
+      },
+      {
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "iods": 2,
+        "port_hash": "low_bits_baseline",
+        "nps": "NPS1",
+        "cycles": 123552,
+        "wall_us": 51.48,
+        "local_iod_reqs": 256,
+        "cross_iod_reqs": 256,
+        "hop_cycles": 15360,
+        "lat_p50": 1146,
+        "lat_p99": 1166,
+        "lat_max": 1188,
+        "dispersion": 1.094
+      },
+      {
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "iods": 2,
+        "port_hash": "low_bits_baseline",
+        "nps": "NPS2",
+        "cycles": 122232,
+        "wall_us": 50.93,
+        "local_iod_reqs": 512,
+        "cross_iod_reqs": 0,
+        "hop_cycles": 0,
+        "lat_p50": 1086,
+        "lat_p99": 1108,
+        "lat_max": 1128,
+        "dispersion": 1.039
+      },
+      {
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "iods": 2,
+        "port_hash": "nuna_locality_aware",
+        "nps": "NPS1",
+        "cycles": 122232,
+        "wall_us": 50.93,
+        "local_iod_reqs": 512,
+        "cross_iod_reqs": 0,
+        "hop_cycles": 0,
+        "lat_p50": 1086,
+        "lat_p99": 1108,
+        "lat_max": 1128,
+        "dispersion": 1.039
+      },
+      {
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "iods": 2,
+        "port_hash": "nuna_locality_aware",
+        "nps": "NPS2",
+        "cycles": 122232,
+        "wall_us": 50.93,
+        "local_iod_reqs": 512,
+        "cross_iod_reqs": 0,
+        "hop_cycles": 0,
+        "lat_p50": 1086,
+        "lat_p99": 1108,
+        "lat_max": 1128,
+        "dispersion": 1.039
+      }
+    ],
+    "dual_batch_overlap": {
+      "overlap_cycles": 31405,
+      "overlap_us": 13.09,
+      "sequential_cycles": 56524,
+      "sequential_us": 23.55,
+      "speedup": 1.8
+    },
+    "sensitivity_sweep": {
+      "nuna_hop_sweep": [
+        {
+          "nuna_hop_cyc": 30,
+          "low_bits_cycles": 108358,
+          "locality_aware_cycles": 106974,
+          "locality_wins": true
+        },
+        {
+          "nuna_hop_cyc": 60,
+          "low_bits_cycles": 109714,
+          "locality_aware_cycles": 106974,
+          "locality_wins": true
+        },
+        {
+          "nuna_hop_cyc": 120,
+          "low_bits_cycles": 112594,
+          "locality_aware_cycles": 106974,
+          "locality_wins": true
+        }
+      ],
+      "sdma_doorbell_sweep": [
+        {
+          "sdma_doorbell_cyc": 900,
+          "non_copy_4kb_pct": 54.9,
+          "non_copy_2mb_pct": 2.1,
+          "trend_holds": true
+        },
+        {
+          "sdma_doorbell_cyc": 1800,
+          "non_copy_4kb_pct": 63.5,
+          "non_copy_2mb_pct": 2.9,
+          "trend_holds": true
+        },
+        {
+          "sdma_doorbell_cyc": 3600,
+          "non_copy_4kb_pct": 73.6,
+          "non_copy_2mb_pct": 4.6,
+          "trend_holds": true
+        }
+      ],
+      "megamoe_fusion_sweep": [
+        {
+          "sync_mode": "write_through",
+          "fused_cycles": 23696,
+          "staged_cycles": 55839,
+          "speedup": 2.36,
+          "fused_wins": true
+        },
+        {
+          "sync_mode": "agent_release",
+          "fused_cycles": 26345,
+          "staged_cycles": 55839,
+          "speedup": 2.12,
+          "fused_wins": true
+        }
+      ],
+      "all_invariants_hold": true
+    },
+    "astrasim3_crosscheck": {
+      "rows": [
+        {
+          "kernel_path": "custom_allreduce_1stage",
+          "transport": "lsa",
+          "heterosim_cpu_cycles": 15852,
+          "heterosim_cpu_us": 6.61,
+          "analytic_us": 12.7,
+          "astrasim3_primitives_per_rank": 4,
+          "astrasim3_bytes_per_rank": 688128
+        },
+        {
+          "kernel_path": "custom_allreduce_2stage",
+          "transport": "lsa",
+          "heterosim_cpu_cycles": 18792,
+          "heterosim_cpu_us": 7.83,
+          "analytic_us": 15.71,
+          "astrasim3_primitives_per_rank": 4,
+          "astrasim3_bytes_per_rank": 344064
+        },
+        {
+          "kernel_path": "aiter_megamoe_fused",
+          "transport": "lsa",
+          "heterosim_cpu_cycles": 23696,
+          "heterosim_cpu_us": 9.87,
+          "analytic_us": 391.39,
+          "astrasim3_primitives_per_rank": 4,
+          "astrasim3_bytes_per_rank": 9956557
+        },
+        {
+          "kernel_path": "mori_ep_staged",
+          "transport": "lsa",
+          "heterosim_cpu_cycles": 55839,
+          "heterosim_cpu_us": 23.27,
+          "analytic_us": 484.01,
+          "astrasim3_primitives_per_rank": 4,
+          "astrasim3_bytes_per_rank": 9956557
+        },
+        {
+          "kernel_path": "mori_ep_staged",
+          "transport": "sdma",
+          "heterosim_cpu_cycles": 121732,
+          "heterosim_cpu_us": 50.72,
+          "analytic_us": 487.48,
+          "astrasim3_primitives_per_rank": 5,
+          "astrasim3_bytes_per_rank": 9956557
+        }
+      ],
+      "spearman_cpp_vs_analytic_rank": 1.0
+    }
+  },
+  "dse": {
+    "topology_model_matrix": [
+      {
+        "model_id": "deepseek-v3-r1",
+        "phase": "decode",
+        "tokens_per_rank": 32,
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "fused_cycles": 20754,
+        "fused_us": 9.88,
+        "staged_cycles": 54433,
+        "staged_us": 25.92,
+        "fusion_speedup": 2.62,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "deepseek-v3-r1",
+        "phase": "decode",
+        "tokens_per_rank": 32,
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "fused_cycles": 23696,
+        "fused_us": 9.87,
+        "staged_cycles": 55839,
+        "staged_us": 23.27,
+        "fusion_speedup": 2.36,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "deepseek-v3-r1",
+        "phase": "decode",
+        "tokens_per_rank": 32,
+        "hardware_id": "scaleup_nvlink_switch",
+        "fused_cycles": 52475,
+        "fused_us": 21.86,
+        "staged_cycles": 76766,
+        "staged_us": 31.99,
+        "fusion_speedup": 1.46,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "deepseek-v3-r1",
+        "phase": "prefill",
+        "tokens_per_rank": 512,
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "fused_cycles": 28641,
+        "fused_us": 13.64,
+        "staged_cycles": 66689,
+        "staged_us": 31.76,
+        "fusion_speedup": 2.33,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "deepseek-v3-r1",
+        "phase": "prefill",
+        "tokens_per_rank": 512,
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "fused_cycles": 32541,
+        "fused_us": 13.56,
+        "staged_cycles": 70107,
+        "staged_us": 29.21,
+        "fusion_speedup": 2.15,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "deepseek-v3-r1",
+        "phase": "prefill",
+        "tokens_per_rank": 512,
+        "hardware_id": "scaleup_nvlink_switch",
+        "fused_cycles": 52501,
+        "fused_us": 21.88,
+        "staged_cycles": 96199,
+        "staged_us": 40.08,
+        "fusion_speedup": 1.83,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "deepseek-v4-flash",
+        "phase": "decode",
+        "tokens_per_rank": 32,
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "fused_cycles": 20754,
+        "fused_us": 9.88,
+        "staged_cycles": 54433,
+        "staged_us": 25.92,
+        "fusion_speedup": 2.62,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "deepseek-v4-flash",
+        "phase": "decode",
+        "tokens_per_rank": 32,
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "fused_cycles": 23696,
+        "fused_us": 9.87,
+        "staged_cycles": 55839,
+        "staged_us": 23.27,
+        "fusion_speedup": 2.36,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "deepseek-v4-flash",
+        "phase": "decode",
+        "tokens_per_rank": 32,
+        "hardware_id": "scaleup_nvlink_switch",
+        "fused_cycles": 52475,
+        "fused_us": 21.86,
+        "staged_cycles": 76766,
+        "staged_us": 31.99,
+        "fusion_speedup": 1.46,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "deepseek-v4-flash",
+        "phase": "prefill",
+        "tokens_per_rank": 512,
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "fused_cycles": 28641,
+        "fused_us": 13.64,
+        "staged_cycles": 66689,
+        "staged_us": 31.76,
+        "fusion_speedup": 2.33,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "deepseek-v4-flash",
+        "phase": "prefill",
+        "tokens_per_rank": 512,
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "fused_cycles": 32541,
+        "fused_us": 13.56,
+        "staged_cycles": 70107,
+        "staged_us": 29.21,
+        "fusion_speedup": 2.15,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "deepseek-v4-flash",
+        "phase": "prefill",
+        "tokens_per_rank": 512,
+        "hardware_id": "scaleup_nvlink_switch",
+        "fused_cycles": 52501,
+        "fused_us": 21.88,
+        "staged_cycles": 96199,
+        "staged_us": 40.08,
+        "fusion_speedup": 1.83,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "kimi-k2.5",
+        "phase": "decode",
+        "tokens_per_rank": 32,
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "fused_cycles": 20754,
+        "fused_us": 9.88,
+        "staged_cycles": 54433,
+        "staged_us": 25.92,
+        "fusion_speedup": 2.62,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "kimi-k2.5",
+        "phase": "decode",
+        "tokens_per_rank": 32,
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "fused_cycles": 23696,
+        "fused_us": 9.87,
+        "staged_cycles": 55839,
+        "staged_us": 23.27,
+        "fusion_speedup": 2.36,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "kimi-k2.5",
+        "phase": "decode",
+        "tokens_per_rank": 32,
+        "hardware_id": "scaleup_nvlink_switch",
+        "fused_cycles": 52475,
+        "fused_us": 21.86,
+        "staged_cycles": 76766,
+        "staged_us": 31.99,
+        "fusion_speedup": 1.46,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "kimi-k2.5",
+        "phase": "prefill",
+        "tokens_per_rank": 512,
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "fused_cycles": 28641,
+        "fused_us": 13.64,
+        "staged_cycles": 66689,
+        "staged_us": 31.76,
+        "fusion_speedup": 2.33,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "kimi-k2.5",
+        "phase": "prefill",
+        "tokens_per_rank": 512,
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "fused_cycles": 32541,
+        "fused_us": 13.56,
+        "staged_cycles": 70107,
+        "staged_us": 29.21,
+        "fusion_speedup": 2.15,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "kimi-k2.5",
+        "phase": "prefill",
+        "tokens_per_rank": 512,
+        "hardware_id": "scaleup_nvlink_switch",
+        "fused_cycles": 52501,
+        "fused_us": 21.88,
+        "staged_cycles": 96199,
+        "staged_us": 40.08,
+        "fusion_speedup": 1.83,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "qwen3-235b",
+        "phase": "decode",
+        "tokens_per_rank": 32,
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "fused_cycles": 20722,
+        "fused_us": 9.87,
+        "staged_cycles": 54005,
+        "staged_us": 25.72,
+        "fusion_speedup": 2.61,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "qwen3-235b",
+        "phase": "decode",
+        "tokens_per_rank": 32,
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "fused_cycles": 23664,
+        "fused_us": 9.86,
+        "staged_cycles": 55839,
+        "staged_us": 23.27,
+        "fusion_speedup": 2.36,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "qwen3-235b",
+        "phase": "decode",
+        "tokens_per_rank": 32,
+        "hardware_id": "scaleup_nvlink_switch",
+        "fused_cycles": 52443,
+        "fused_us": 21.85,
+        "staged_cycles": 76766,
+        "staged_us": 31.99,
+        "fusion_speedup": 1.46,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "qwen3-235b",
+        "phase": "prefill",
+        "tokens_per_rank": 512,
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "fused_cycles": 28545,
+        "fused_us": 13.59,
+        "staged_cycles": 59165,
+        "staged_us": 28.17,
+        "fusion_speedup": 2.07,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "qwen3-235b",
+        "phase": "prefill",
+        "tokens_per_rank": 512,
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "fused_cycles": 32445,
+        "fused_us": 13.52,
+        "staged_cycles": 61495,
+        "staged_us": 25.62,
+        "fusion_speedup": 1.9,
+        "s2_comm_nodes": 1
+      },
+      {
+        "model_id": "qwen3-235b",
+        "phase": "prefill",
+        "tokens_per_rank": 512,
+        "hardware_id": "scaleup_nvlink_switch",
+        "fused_cycles": 52469,
+        "fused_us": 21.86,
+        "staged_cycles": 83654,
+        "staged_us": 34.86,
+        "fusion_speedup": 1.59,
+        "s2_comm_nodes": 1
+      }
+    ],
+    "link_scaling": {
+      "bw_sweep": [
+        {
+          "phase": "decode",
+          "hardware_id": "cdna4_mi355x_xgmi",
+          "bw_scale": 0.5,
+          "cycles": 23720,
+          "wall_us": 9.88
+        },
+        {
+          "phase": "decode",
+          "hardware_id": "cdna4_mi355x_xgmi",
+          "bw_scale": 1.0,
+          "cycles": 23696,
+          "wall_us": 9.87
+        },
+        {
+          "phase": "decode",
+          "hardware_id": "cdna4_mi355x_xgmi",
+          "bw_scale": 1.5,
+          "cycles": 23692,
+          "wall_us": 9.87
+        },
+        {
+          "phase": "decode",
+          "hardware_id": "scaleup_nvlink_switch",
+          "bw_scale": 0.5,
+          "cycles": 52475,
+          "wall_us": 21.86
+        },
+        {
+          "phase": "decode",
+          "hardware_id": "scaleup_nvlink_switch",
+          "bw_scale": 1.0,
+          "cycles": 52475,
+          "wall_us": 21.86
+        },
+        {
+          "phase": "decode",
+          "hardware_id": "scaleup_nvlink_switch",
+          "bw_scale": 1.5,
+          "cycles": 52475,
+          "wall_us": 21.86
+        },
+        {
+          "phase": "prefill",
+          "hardware_id": "cdna4_mi355x_xgmi",
+          "bw_scale": 0.5,
+          "cycles": 32629,
+          "wall_us": 13.6
+        },
+        {
+          "phase": "prefill",
+          "hardware_id": "cdna4_mi355x_xgmi",
+          "bw_scale": 1.0,
+          "cycles": 32541,
+          "wall_us": 13.56
+        },
+        {
+          "phase": "prefill",
+          "hardware_id": "cdna4_mi355x_xgmi",
+          "bw_scale": 1.5,
+          "cycles": 32525,
+          "wall_us": 13.55
+        },
+        {
+          "phase": "prefill",
+          "hardware_id": "scaleup_nvlink_switch",
+          "bw_scale": 0.5,
+          "cycles": 52501,
+          "wall_us": 21.88
+        },
+        {
+          "phase": "prefill",
+          "hardware_id": "scaleup_nvlink_switch",
+          "bw_scale": 1.0,
+          "cycles": 52501,
+          "wall_us": 21.88
+        },
+        {
+          "phase": "prefill",
+          "hardware_id": "scaleup_nvlink_switch",
+          "bw_scale": 1.5,
+          "cycles": 52501,
+          "wall_us": 21.88
+        }
+      ],
+      "lat_sweep": [
+        {
+          "phase": "decode",
+          "hardware_id": "cdna4_mi355x_xgmi",
+          "lat_scale": 0.5,
+          "cycles": 21536,
+          "wall_us": 8.97
+        },
+        {
+          "phase": "decode",
+          "hardware_id": "cdna4_mi355x_xgmi",
+          "lat_scale": 1.0,
+          "cycles": 23696,
+          "wall_us": 9.87
+        },
+        {
+          "phase": "decode",
+          "hardware_id": "cdna4_mi355x_xgmi",
+          "lat_scale": 2.0,
+          "cycles": 30920,
+          "wall_us": 12.88
+        },
+        {
+          "phase": "decode",
+          "hardware_id": "scaleup_nvlink_switch",
+          "lat_scale": 0.5,
+          "cycles": 31523,
+          "wall_us": 13.13
+        },
+        {
+          "phase": "decode",
+          "hardware_id": "scaleup_nvlink_switch",
+          "lat_scale": 1.0,
+          "cycles": 52475,
+          "wall_us": 21.86
+        },
+        {
+          "phase": "decode",
+          "hardware_id": "scaleup_nvlink_switch",
+          "lat_scale": 2.0,
+          "cycles": 97731,
+          "wall_us": 40.72
+        },
+        {
+          "phase": "prefill",
+          "hardware_id": "cdna4_mi355x_xgmi",
+          "lat_scale": 0.5,
+          "cycles": 29301,
+          "wall_us": 12.21
+        },
+        {
+          "phase": "prefill",
+          "hardware_id": "cdna4_mi355x_xgmi",
+          "lat_scale": 1.0,
+          "cycles": 32541,
+          "wall_us": 13.56
+        },
+        {
+          "phase": "prefill",
+          "hardware_id": "cdna4_mi355x_xgmi",
+          "lat_scale": 2.0,
+          "cycles": 43167,
+          "wall_us": 17.99
+        },
+        {
+          "phase": "prefill",
+          "hardware_id": "scaleup_nvlink_switch",
+          "lat_scale": 0.5,
+          "cycles": 31548,
+          "wall_us": 13.14
+        },
+        {
+          "phase": "prefill",
+          "hardware_id": "scaleup_nvlink_switch",
+          "lat_scale": 1.0,
+          "cycles": 52501,
+          "wall_us": 21.88
+        },
+        {
+          "phase": "prefill",
+          "hardware_id": "scaleup_nvlink_switch",
+          "lat_scale": 2.0,
+          "cycles": 97781,
+          "wall_us": 40.74
+        }
+      ]
+    },
+    "megamoe_heatmap": [
+      {
+        "tokens_per_rank": 8,
+        "phase": "decode",
+        "routing_mode": "uniform",
+        "rank_incast_max_mean": 1.12,
+        "fused_cycles": 27206,
+        "fused_us": 11.34,
+        "staged_cycles": 59035,
+        "staged_us": 24.6,
+        "speedup": 2.17
+      },
+      {
+        "tokens_per_rank": 8,
+        "phase": "decode",
+        "routing_mode": "zipf",
+        "rank_incast_max_mean": 2.91,
+        "fused_cycles": 23696,
+        "fused_us": 9.87,
+        "staged_cycles": 55839,
+        "staged_us": 23.27,
+        "speedup": 2.36
+      },
+      {
+        "tokens_per_rank": 8,
+        "phase": "decode",
+        "routing_mode": "hot_experts",
+        "rank_incast_max_mean": 2.45,
+        "fused_cycles": 23696,
+        "fused_us": 9.87,
+        "staged_cycles": 55839,
+        "staged_us": 23.27,
+        "speedup": 2.36
+      },
+      {
+        "tokens_per_rank": 8,
+        "phase": "decode",
+        "routing_mode": "hot_experts_eplb",
+        "rank_incast_max_mean": 1.28,
+        "fused_cycles": 29400,
+        "fused_us": 12.25,
+        "staged_cycles": 61743,
+        "staged_us": 25.73,
+        "speedup": 2.1
+      },
+      {
+        "tokens_per_rank": 32,
+        "phase": "decode",
+        "routing_mode": "uniform",
+        "rank_incast_max_mean": 1.04,
+        "fused_cycles": 27197,
+        "fused_us": 11.33,
+        "staged_cycles": 58543,
+        "staged_us": 24.39,
+        "speedup": 2.15
+      },
+      {
+        "tokens_per_rank": 32,
+        "phase": "decode",
+        "routing_mode": "zipf",
+        "rank_incast_max_mean": 2.96,
+        "fused_cycles": 23696,
+        "fused_us": 9.87,
+        "staged_cycles": 55839,
+        "staged_us": 23.27,
+        "speedup": 2.36
+      },
+      {
+        "tokens_per_rank": 32,
+        "phase": "decode",
+        "routing_mode": "hot_experts",
+        "rank_incast_max_mean": 2.44,
+        "fused_cycles": 23696,
+        "fused_us": 9.87,
+        "staged_cycles": 55839,
+        "staged_us": 23.27,
+        "speedup": 2.36
+      },
+      {
+        "tokens_per_rank": 32,
+        "phase": "decode",
+        "routing_mode": "hot_experts_eplb",
+        "rank_incast_max_mean": 1.23,
+        "fused_cycles": 27197,
+        "fused_us": 11.33,
+        "staged_cycles": 61743,
+        "staged_us": 25.73,
+        "speedup": 2.27
+      },
+      {
+        "tokens_per_rank": 128,
+        "phase": "prefill",
+        "routing_mode": "uniform",
+        "rank_incast_max_mean": 1.03,
+        "fused_cycles": 29076,
+        "fused_us": 12.12,
+        "staged_cycles": 64695,
+        "staged_us": 26.96,
+        "speedup": 2.23
+      },
+      {
+        "tokens_per_rank": 128,
+        "phase": "prefill",
+        "routing_mode": "zipf",
+        "rank_incast_max_mean": 2.99,
+        "fused_cycles": 27197,
+        "fused_us": 11.33,
+        "staged_cycles": 58791,
+        "staged_us": 24.5,
+        "speedup": 2.16
+      },
+      {
+        "tokens_per_rank": 128,
+        "phase": "prefill",
+        "routing_mode": "hot_experts",
+        "rank_incast_max_mean": 2.42,
+        "fused_cycles": 27197,
+        "fused_us": 11.33,
+        "staged_cycles": 58791,
+        "staged_us": 24.5,
+        "speedup": 2.16
+      },
+      {
+        "tokens_per_rank": 128,
+        "phase": "prefill",
+        "routing_mode": "hot_experts_eplb",
+        "rank_incast_max_mean": 1.2,
+        "fused_cycles": 32546,
+        "fused_us": 13.56,
+        "staged_cycles": 64447,
+        "staged_us": 26.85,
+        "speedup": 1.98
+      },
+      {
+        "tokens_per_rank": 512,
+        "phase": "prefill",
+        "routing_mode": "uniform",
+        "rank_incast_max_mean": 1.02,
+        "fused_cycles": 37922,
+        "fused_us": 15.8,
+        "staged_cycles": 75763,
+        "staged_us": 31.57,
+        "speedup": 2.0
+      },
+      {
+        "tokens_per_rank": 512,
+        "phase": "prefill",
+        "routing_mode": "zipf",
+        "rank_incast_max_mean": 2.97,
+        "fused_cycles": 32541,
+        "fused_us": 13.56,
+        "staged_cycles": 70107,
+        "staged_us": 29.21,
+        "speedup": 2.15
+      },
+      {
+        "tokens_per_rank": 512,
+        "phase": "prefill",
+        "routing_mode": "hot_experts",
+        "rank_incast_max_mean": 2.43,
+        "fused_cycles": 32541,
+        "fused_us": 13.56,
+        "staged_cycles": 70107,
+        "staged_us": 29.21,
+        "speedup": 2.15
+      },
+      {
+        "tokens_per_rank": 512,
+        "phase": "prefill",
+        "routing_mode": "hot_experts_eplb",
+        "rank_incast_max_mean": 1.21,
+        "fused_cycles": 43334,
+        "fused_us": 18.06,
+        "staged_cycles": 78715,
+        "staged_us": 32.8,
+        "speedup": 1.82
+      },
+      {
+        "tokens_per_rank": 2048,
+        "phase": "prefill",
+        "routing_mode": "uniform",
+        "rank_incast_max_mean": 1.02,
+        "fused_cycles": 40156,
+        "fused_us": 16.73,
+        "staged_cycles": 78715,
+        "staged_us": 32.8,
+        "speedup": 1.96
+      },
+      {
+        "tokens_per_rank": 2048,
+        "phase": "prefill",
+        "routing_mode": "zipf",
+        "rank_incast_max_mean": 2.97,
+        "fused_cycles": 34776,
+        "fused_us": 14.49,
+        "staged_cycles": 78715,
+        "staged_us": 32.8,
+        "speedup": 2.26
+      },
+      {
+        "tokens_per_rank": 2048,
+        "phase": "prefill",
+        "routing_mode": "hot_experts",
+        "rank_incast_max_mean": 2.43,
+        "fused_cycles": 34776,
+        "fused_us": 14.49,
+        "staged_cycles": 78715,
+        "staged_us": 32.8,
+        "speedup": 2.26
+      },
+      {
+        "tokens_per_rank": 2048,
+        "phase": "prefill",
+        "routing_mode": "hot_experts_eplb",
+        "rank_incast_max_mean": 1.21,
+        "fused_cycles": 43995,
+        "fused_us": 18.33,
+        "staged_cycles": 78715,
+        "staged_us": 32.8,
+        "speedup": 1.79
+      }
+    ],
+    "qos_kv_boundary": [
+      {
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "bg_kv_gbps": 0.0,
+        "shared_cycles": 18559,
+        "isolated_cycles": 18559,
+        "shared_vc0_queue": 86368,
+        "isolated_vc0_queue": 86368,
+        "vc0_queue_reduction_pct": 0.0,
+        "shared_p99": 2369,
+        "isolated_p99": 2369
+      },
+      {
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "bg_kv_gbps": 100.0,
+        "shared_cycles": 57771,
+        "isolated_cycles": 54371,
+        "shared_vc0_queue": 5282876,
+        "isolated_vc0_queue": 3869210,
+        "vc0_queue_reduction_pct": 26.8,
+        "shared_p99": 42212,
+        "isolated_p99": 38702
+      },
+      {
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "bg_kv_gbps": 200.0,
+        "shared_cycles": 96171,
+        "isolated_cycles": 92803,
+        "shared_vc0_queue": 10198596,
+        "isolated_vc0_queue": 7939610,
+        "vc0_queue_reduction_pct": 22.1,
+        "shared_p99": 80612,
+        "isolated_p99": 77102
+      },
+      {
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "bg_kv_gbps": 400.0,
+        "shared_cycles": 173191,
+        "isolated_cycles": 169603,
+        "shared_vc0_queue": 20034204,
+        "isolated_vc0_queue": 16080410,
+        "vc0_queue_reduction_pct": 19.7,
+        "shared_p99": 157412,
+        "isolated_p99": 153902
+      },
+      {
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "bg_kv_gbps": 600.0,
+        "shared_cycles": 249771,
+        "isolated_cycles": 246371,
+        "shared_vc0_queue": 29859396,
+        "isolated_vc0_queue": 24221210,
+        "vc0_queue_reduction_pct": 18.9,
+        "shared_p99": 234212,
+        "isolated_p99": 230702
+      },
+      {
+        "hardware_id": "scaleup_nvlink_switch",
+        "bg_kv_gbps": 0.0,
+        "shared_cycles": 20851,
+        "isolated_cycles": 20851,
+        "shared_vc0_queue": 20682,
+        "isolated_vc0_queue": 20682,
+        "vc0_queue_reduction_pct": 0.0,
+        "shared_p99": 3655,
+        "isolated_p99": 3655
+      },
+      {
+        "hardware_id": "scaleup_nvlink_switch",
+        "bg_kv_gbps": 100.0,
+        "shared_cycles": 29243,
+        "isolated_cycles": 29115,
+        "shared_vc0_queue": 1094258,
+        "isolated_vc0_queue": 1078020,
+        "vc0_queue_reduction_pct": 1.5,
+        "shared_p99": 12042,
+        "isolated_p99": 11915
+      },
+      {
+        "hardware_id": "scaleup_nvlink_switch",
+        "bg_kv_gbps": 200.0,
+        "shared_cycles": 35383,
+        "isolated_cycles": 35127,
+        "shared_vc0_queue": 1880178,
+        "isolated_vc0_queue": 1847712,
+        "vc0_queue_reduction_pct": 1.7,
+        "shared_p99": 18182,
+        "isolated_p99": 17928
+      },
+      {
+        "hardware_id": "scaleup_nvlink_switch",
+        "bg_kv_gbps": 400.0,
+        "shared_cycles": 47663,
+        "isolated_cycles": 47155,
+        "shared_vc0_queue": 3452028,
+        "isolated_vc0_queue": 3386994,
+        "vc0_queue_reduction_pct": 1.9,
+        "shared_p99": 30462,
+        "isolated_p99": 29954
+      },
+      {
+        "hardware_id": "scaleup_nvlink_switch",
+        "bg_kv_gbps": 600.0,
+        "shared_cycles": 59943,
+        "isolated_cycles": 59568,
+        "shared_vc0_queue": 5023858,
+        "isolated_vc0_queue": 4926370,
+        "vc0_queue_reduction_pct": 1.9,
+        "shared_p99": 42742,
+        "isolated_p99": 41980
+      }
+    ]
+  }
+}

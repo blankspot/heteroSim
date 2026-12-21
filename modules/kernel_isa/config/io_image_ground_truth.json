@@ -1,0 +1,2015 @@
+{
+  "schema": "hsim.io_image_ground_truth.v1",
+  "extracted_at": "2026-12-21T04:10:40.114999+00:00",
+  "source_image": "lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915",
+  "source_commits": {
+    "sglang": "832ec39cc0",
+    "aiter": "4ad998328",
+    "mori": "879983bd"
+  },
+  "m0_inventory": {
+    "schema": "hsim.io_m0_inventory.v1",
+    "generated_at": "2026-12-21T05:39:07.906884+00:00",
+    "image": "lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915",
+    "image_id": "sha256:567ced20e39ddb931d3d49a5a4fe9819e854ea6a7d1433b19d279d978be50121",
+    "image_digest": "lmsysorg/sglang-rocm@sha256:567ced20e39ddb931d3d49a5a4fe9819e854ea6a7d1433b19d279d978be50121",
+    "image_created": "2026-09-15T14:08:16.728087513Z",
+    "packages": {
+      "sglang": {
+        "installed": true,
+        "version": "0.5.19.dev20260915+g1895cabfa8",
+        "location": "/sgl-workspace/sglang"
+      },
+      "aiter": {
+        "installed": true,
+        "version": null,
+        "location": "/sgl-workspace/aiter/aiter"
+      },
+      "mori": {
+        "installed": true,
+        "version": null,
+        "location": "/sgl-workspace/mori/python/mori"
+      },
+      "deep_ep": {
+        "installed": false,
+        "version": null,
+        "location": null
+      },
+      "triton": {
+        "installed": true,
+        "version": "3.4.0+git02502c86",
+        "location": "/opt/venv/lib/python3.10/site-packages/triton"
+      },
+      "torch": {
+        "installed": true,
+        "version": "2.9.0a0+git7bcbafe",
+        "location": "/opt/venv/lib/python3.10/site-packages/torch"
+      }
+    },
+    "git_commits": {
+      "sglang": "832ec39cc0324cb0e7823dc8385e27a30c356bdd 2026-09-15 [Intra-node PD][DSV4] Pack all layers into one batch for INTRA_NODE_NVLINK path (#38984)",
+      "aiter": "4ad99832823dde2315b361cbd3b54b1c5c12acd5 2026-08-29 [Tune] Add GLM-5.3 BF16 GEMM configs for gfx950 (#5060)",
+      "mori": "879983bdbd8c65c52e9f79ad836a61cbffef98b6 2026-09-07 docs(known-issues): add the two ROCm 7.2.x clr bugs (hipMemSetAccess + uncached VMM) (#640)"
+    },
+    "tools": {
+      "hipcc": true,
+      "llvm-objdump": true,
+      "llvm-readobj": true,
+      "llvm-dwarfdump": true,
+      "clang-offload-bundler": true,
+      "roc-obj-ls": true
+    },
+    "comm_components": [
+      {
+        "component": "MORI-EP (EPv1 / EPv2)",
+        "form": "source + .so (build/src/ops)",
+        "version": "879983bdbd8c65c52e9f79ad836a61cbffef98b6 2026-09-07 docs(known-issues): add the two ROCm 7.2.x clr bugs (hipMemSetAccess + uncached VMM) (#640)",
+        "tags": [
+          "EPv1 (dispatch_combine)",
+          "EPv2 (dispatch_combine_v2)",
+          "MORI-CCO",
+          "MORI-SHMEM",
+          "SDMA"
+        ],
+        "comm_involved": true,
+        "extraction_method": "source API + hipcc -g offline / HSACO metadata",
+        "confidence": "high"
+      },
+      {
+        "component": "MORI-CCO",
+        "form": "source + .so (with DWARF)",
+        "version": "879983bdbd8c65c52e9f79ad836a61cbffef98b6 2026-09-07 docs(known-issues): add the two ROCm 7.2.x clr bugs (hipMemSetAccess + uncached VMM) (#640)",
+        "comm_involved": true,
+        "extraction_method": "source API + DWARF/HSACO metadata",
+        "confidence": "high"
+      },
+      {
+        "component": "ROCm DeepEP",
+        "form": "absent",
+        "version": "None",
+        "comm_involved": false,
+        "extraction_method": "N/A (not present in image)",
+        "confidence": "high"
+      },
+      {
+        "component": "AITER MegaMoE (FlyDSL)",
+        "form": "Python/FlyDSL JIT source + tuning JSON",
+        "version": "4ad99832823dde2315b361cbd3b54b1c5c12acd5 2026-08-29 [Tune] Add GLM-5.3 BF16 GEMM configs for gfx950 (#5060)",
+        "file_count": 23,
+        "comm_involved": true,
+        "extraction_method": "FlyDSL source + tuning config + persistent-kernel HTR primitives",
+        "confidence": "medium"
+      },
+      {
+        "component": "AITER Custom All-Reduce",
+        "form": "source (.cu) + precompiled .co + JIT .so",
+        "version": "4ad99832823dde2315b361cbd3b54b1c5c12acd5 2026-08-29 [Tune] Add GLM-5.3 BF16 GEMM configs for gfx950 (#5060)",
+        "co_count": 4,
+        "comm_involved": true,
+        "extraction_method": "HSACO NT_AMDGPU_METADATA + source + ISA CFG",
+        "confidence": "high"
+      }
+    ],
+    "sglang_mori_hip_graph_refs": [
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/token_dispatcher/standard.py:115:        # - flashinfer_megamoe routes by global expert ID inside the mega kernel",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/token_dispatcher/standard.py:123:            or backend.is_flashinfer_megamoe()",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/mega_moe.py:49:    return \"mxf4xmxf4\" if get_exec().moe.enable_w4a4_mxfp4_megamoe else \"fp8xfp4\"",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/mega_moe.py:128:    if not get_moe_a2a_backend().is_megamoe():",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:129:            self.mega_forward = _select_megamoe_forward(self.mega)",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:132:def _forward_megamoe_with_workspace_view(mega: Any, tensors: Any) -> torch.Tensor:",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:136:def _forward_megamoe_legacy(mega: Any, tensors: Any) -> torch.Tensor:",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:140:def _select_megamoe_forward(mega: Any) -> Callable[[Any, Any], torch.Tensor]:",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:144:        return _forward_megamoe_with_workspace_view",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:145:    return _forward_megamoe_legacy",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:165:def resolve_flashinfer_megamoe_combine_dtype() -> str:",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:242:def _init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> None:",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:243:    layer._flashinfer_megamoe_layer = None",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:244:    layer._flashinfer_megamoe_forward = None",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:245:    layer._flashinfer_megamoe_input_norm_const = None",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:248:def _get_or_init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> Any:",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:249:    if not hasattr(layer, \"_flashinfer_megamoe_layer\"):",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:250:        _init_flashinfer_megamoe_layer_state(layer)",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:251:    return layer._flashinfer_megamoe_layer",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:254:def _ensure_flashinfer_megamoe_layer(",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:261:    mega = _get_or_init_flashinfer_megamoe_layer_state(layer)",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:308:    layer._flashinfer_megamoe_layer = mega",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:309:    layer._flashinfer_megamoe_forward = _select_megamoe_forward(mega)",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:313:def ensure_fp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:314:    mega = _get_or_init_flashinfer_megamoe_layer_state(layer)",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:320:    return _ensure_flashinfer_megamoe_layer(",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:332:def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:333:    mega = _get_or_init_flashinfer_megamoe_layer_state(layer)",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:339:    input_norm_const = layer._flashinfer_megamoe_input_norm_const",
+      "/sgl-workspace/sglang/python/sglang/srt/layers/moe/flashinfer_megamoe.py:354:        layer._flashinfer_megamoe_input_norm_const = input_norm_const"
+    ],
+    "aiter_comm_co_files": [
+      "/sgl-workspace/aiter/hsa/gfx942/all_reduce.co",
+      "/sgl-workspace/aiter/hsa/gfx942/allreduce_layernorm_N8192.co",
+      "/sgl-workspace/aiter/hsa/gfx942/allreduce_rmsnorm_N8192.co",
+      "/sgl-workspace/aiter/hsa/gfx942/allreduce_rmsnorm_qnt_N8192.co"
+    ],
+    "mori_so_files": [
+      "/sgl-workspace/mori/build/src/application/libmori_application.so",
+      "/sgl-workspace/mori/build/src/cco/libmori_cco.so",
+      "/sgl-workspace/mori/build/src/collective/libmori_collective.so",
+      "/sgl-workspace/mori/build/src/io/libmori_io.so",
+      "/sgl-workspace/mori/build/src/jit/v2/libmori_jit.so",
+      "/sgl-workspace/mori/build/src/metrics/libmori_metrics.so",
+      "/sgl-workspace/mori/build/src/ops/dispatch_combine_v2/libmori_ops_v2.so",
+      "/sgl-workspace/mori/build/src/ops/libmori_ops.so",
+      "/sgl-workspace/mori/build/src/pybind/libmori_pybinds.so",
+      "/sgl-workspace/mori/build/src/shmem/libmori_shmem.so"
+    ],
+    "mori_ep_versions": [
+      "EPv1 (dispatch_combine)",
+      "EPv2 (dispatch_combine_v2)",
+      "MORI-CCO",
+      "MORI-SHMEM",
+      "SDMA"
+    ],
+    "megamoe_files": [
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/flydsl_dispatch_combine_intranode_kernel.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/flydsl_dispatch_combine_intranode_op.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/__init__.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/dispatch.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/gemm1.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/gemm2.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/mega_moe_stage1.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/mega_moe_stage2.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/mega_moe_v2.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe/quant.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/__init__.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/combine.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/config.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/dispatch.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/mega_moe.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/tdm_gather_shim.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_gfx1250/types.py",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_tuning_config",
+      "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/mega_moe_tuning_config/flydsl_gfx950_mi355x_IntraNode_ep8.json"
+    ],
+    "offline_dwarf_test": {
+      "compile_rc": 0,
+      "compile_err": "",
+      "unbundled_elf": true,
+      "debug_section_count": 10,
+      "has_debug_sections": true,
+      "has_inlined_subroutine": true,
+      "inlined_fn_name_found": true,
+      "cco_so_has_dwarf": true
+    },
+    "bundled_comm_co_audit": [
+      {
+        "has_metadata": true,
+        "has_dwarf": false,
+        "kernel_count": 1,
+        "primary_kernel": "allreduce_kernel_func",
+        "ptr_form": "pointer_table",
+        "role_counts": {
+          "symmetric_heap": 1,
+          "flag_region": 8,
+          "scalar": 5
+        },
+        "lds_bytes": 65536,
+        "vgpr_count": 512,
+        "sgpr_count": 96,
+        "wavefront_size": 64,
+        "max_flat_workgroup_size": 256,
+        "kernarg_segment_size": 224,
+        "args": [
+          {
+            "name": "GPU_DATA_ADDR",
+            "offset": 0,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_write",
+            "inferred_role": "symmetric_heap"
+          },
+          {
+            "name": "GPU_0_SIG",
+            "offset": 16,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_1_SIG",
+            "offset": 32,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_2_SIG",
+            "offset": 48,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_3_SIG",
+            "offset": 64,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_4_SIG",
+            "offset": 80,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_5_SIG",
+            "offset": 96,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_6_SIG",
+            "offset": 112,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_7_SIG",
+            "offset": 128,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_ID",
+            "offset": 144,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "STRIDE_GPU",
+            "offset": 160,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "STRIDE_TG",
+            "offset": 176,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "STRIDE_WV",
+            "offset": 192,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "LOOP_CNT",
+            "offset": 208,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          }
+        ],
+        "co_file": "all_reduce.co"
+      },
+      {
+        "has_metadata": true,
+        "has_dwarf": false,
+        "kernel_count": 1,
+        "primary_kernel": "allreduce_rmsnorm_N8192_kernel",
+        "ptr_form": "pointer_table",
+        "role_counts": {
+          "symmetric_heap": 1,
+          "flag_region": 8,
+          "local_buffer": 4,
+          "scalar": 6
+        },
+        "lds_bytes": 65536,
+        "vgpr_count": 512,
+        "sgpr_count": 96,
+        "wavefront_size": 64,
+        "max_flat_workgroup_size": 256,
+        "kernarg_segment_size": 304,
+        "args": [
+          {
+            "name": "GPU_DATA_ADDR",
+            "offset": 0,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_write",
+            "inferred_role": "symmetric_heap"
+          },
+          {
+            "name": "GPU_0_SIG",
+            "offset": 16,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_1_SIG",
+            "offset": 32,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_2_SIG",
+            "offset": 48,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_3_SIG",
+            "offset": 64,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_4_SIG",
+            "offset": 80,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_5_SIG",
+            "offset": 96,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_6_SIG",
+            "offset": 112,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_7_SIG",
+            "offset": 128,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "RESI_IN",
+            "offset": 144,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "local_buffer"
+          },
+          {
+            "name": "WEIGHT_IN",
+            "offset": 160,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "local_buffer"
+          },
+          {
+            "name": "BIAS_IN",
+            "offset": 176,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "local_buffer"
+          },
+          {
+            "name": "XSCALE_IN",
+            "offset": 192,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "local_buffer"
+          },
+          {
+            "name": "GPU_ID",
+            "offset": 208,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "STRIDE_GPU",
+            "offset": 224,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "N",
+            "offset": 240,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "EPSILON",
+            "offset": 256,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "TGS",
+            "offset": 272,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "LOOP_CNT",
+            "offset": 288,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          }
+        ],
+        "co_file": "allreduce_rmsnorm_N8192.co"
+      },
+      {
+        "has_metadata": true,
+        "has_dwarf": false,
+        "kernel_count": 1,
+        "primary_kernel": "allreduce_rmsnorm_qnt_N8192_kernel",
+        "ptr_form": "pointer_table",
+        "role_counts": {
+          "symmetric_heap": 1,
+          "flag_region": 8,
+          "local_buffer": 4,
+          "scalar": 6
+        },
+        "lds_bytes": 65536,
+        "vgpr_count": 512,
+        "sgpr_count": 96,
+        "wavefront_size": 64,
+        "max_flat_workgroup_size": 256,
+        "kernarg_segment_size": 304,
+        "args": [
+          {
+            "name": "GPU_DATA_ADDR",
+            "offset": 0,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_write",
+            "inferred_role": "symmetric_heap"
+          },
+          {
+            "name": "GPU_0_SIG",
+            "offset": 16,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_1_SIG",
+            "offset": 32,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_2_SIG",
+            "offset": 48,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_3_SIG",
+            "offset": 64,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_4_SIG",
+            "offset": 80,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_5_SIG",
+            "offset": 96,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_6_SIG",
+            "offset": 112,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_7_SIG",
+            "offset": 128,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "RESI_IN",
+            "offset": 144,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "local_buffer"
+          },
+          {
+            "name": "WEIGHT_IN",
+            "offset": 160,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "local_buffer"
+          },
+          {
+            "name": "BIAS_IN",
+            "offset": 176,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "local_buffer"
+          },
+          {
+            "name": "XSCALE_IN",
+            "offset": 192,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "local_buffer"
+          },
+          {
+            "name": "GPU_ID",
+            "offset": 208,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "STRIDE_GPU",
+            "offset": 224,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "N",
+            "offset": 240,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "EPSILON",
+            "offset": 256,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "TGS",
+            "offset": 272,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "LOOP_CNT",
+            "offset": 288,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          }
+        ],
+        "co_file": "allreduce_rmsnorm_qnt_N8192.co"
+      },
+      {
+        "has_metadata": true,
+        "has_dwarf": false,
+        "kernel_count": 1,
+        "primary_kernel": "allreduce_layernorm_N8192_kernel",
+        "ptr_form": "pointer_table",
+        "role_counts": {
+          "symmetric_heap": 1,
+          "flag_region": 8,
+          "local_buffer": 4,
+          "scalar": 6
+        },
+        "lds_bytes": 65536,
+        "vgpr_count": 512,
+        "sgpr_count": 96,
+        "wavefront_size": 64,
+        "max_flat_workgroup_size": 256,
+        "kernarg_segment_size": 304,
+        "args": [
+          {
+            "name": "GPU_DATA_ADDR",
+            "offset": 0,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_write",
+            "inferred_role": "symmetric_heap"
+          },
+          {
+            "name": "GPU_0_SIG",
+            "offset": 16,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_1_SIG",
+            "offset": 32,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_2_SIG",
+            "offset": 48,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_3_SIG",
+            "offset": 64,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_4_SIG",
+            "offset": 80,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_5_SIG",
+            "offset": 96,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_6_SIG",
+            "offset": 112,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "GPU_7_SIG",
+            "offset": 128,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "flag_region"
+          },
+          {
+            "name": "RESI_IN",
+            "offset": 144,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "local_buffer"
+          },
+          {
+            "name": "WEIGHT_IN",
+            "offset": 160,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "local_buffer"
+          },
+          {
+            "name": "BIAS_IN",
+            "offset": 176,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "local_buffer"
+          },
+          {
+            "name": "XSCALE_IN",
+            "offset": 192,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only",
+            "inferred_role": "local_buffer"
+          },
+          {
+            "name": "GPU_ID",
+            "offset": 208,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "STRIDE_GPU",
+            "offset": 224,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "N",
+            "offset": 240,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "EPSILON",
+            "offset": 256,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "TGS",
+            "offset": 272,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          },
+          {
+            "name": "LOOP_CNT",
+            "offset": 288,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": "",
+            "actual_access": "",
+            "inferred_role": "scalar"
+          }
+        ],
+        "co_file": "gfx942_allreduce_layernorm_N8192.co"
+      }
+    ]
+  },
+  "flydsl_megamoe_tuning": {
+    "version": "1.1",
+    "gpu_arch": "gfx950",
+    "gpu_model": "mi355x",
+    "kernel_type": "IntraNode",
+    "ep_size": 8,
+    "std_moe": false,
+    "quant_type": "none",
+    "combine_dtype": "bf16",
+    "notes": "FlyDSL best (block_num, warp_num_per_block) per phase, from the 'best config per phase' tables of dispatch_combine_{dsv4_pro,dsv4_flash,mixed_dtype,bf16_dispatch_*}_sweep_cudagraph.md. DISPATCH rules: 'dtype' is the real dispatch dtype (fp4 / fp8_ocp / bf16); dispatch is zero_copy-agnostic so the zc=False picks are used. COMBINE rules: combine_dtype is ALWAYS bf16 (all sweeps fix combine_dtype=bf16); combine performance depends on the bf16 input + hidden_dim + the weighted-reduce topk + zero_copy, NOT on the upstream dispatch dtype, so combine rules carry 'dtype':'bf16' and are keyed by (hidden_dim, topk, local_expert_num, zero_copy). num_tokens = per-rank token bucket (dispatch: input.shape[0]; combine: cur_tok); lookup rounds up to the smallest bucket >= runtime count. NOTE: bf16 combine was not separately swept; combine rules are reused from the fp4/fp8_ocp pipelines (combine_dtype=bf16 in all of them).",
+    "dispatch": [
+      {
+        "dtype": "fp4",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 8,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 32,
+        "block_num": 80,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 64,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 128,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 256,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 8192,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 16,
+        "block_num": 80,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 4096,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 8192,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 16,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 64,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 2048,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 4096,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "fp8_ocp",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 4,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp8_ocp",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 8,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp8_ocp",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp8_ocp",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 1024,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp8_ocp",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 2048,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "fp8_ocp",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 4096,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 4,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 32,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 64,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 1024,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 2048,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 4096,
+        "block_num": 80,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 4,
+        "block_num": 80,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 16,
+        "block_num": 80,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 32,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 64,
+        "block_num": 256,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 4096,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 8,
+        "block_num": 80,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 32,
+        "block_num": 80,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 64,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 128,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 4096,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      }
+    ],
+    "combine": [
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": false,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": false,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": false,
+        "num_tokens": 64,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": false,
+        "num_tokens": 512,
+        "block_num": 128,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": false,
+        "num_tokens": 1024,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": false,
+        "num_tokens": 8192,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": true,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": true,
+        "num_tokens": 64,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": true,
+        "num_tokens": 128,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": true,
+        "num_tokens": 2048,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": true,
+        "num_tokens": 4096,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": true,
+        "num_tokens": 8192,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 64,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 512,
+        "block_num": 128,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 1024,
+        "block_num": 256,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 2048,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 8192,
+        "block_num": 256,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 128,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 256,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 2048,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 4096,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 8192,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 32,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 64,
+        "block_num": 256,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 1024,
+        "block_num": 256,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 4096,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 512,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 4096,
+        "block_num": 128,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 32,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 128,
+        "block_num": 256,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 1024,
+        "block_num": 128,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 8192,
+        "block_num": 256,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 64,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 8192,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      }
+    ]
+  },
+  "flydsl_kernel_signatures": {
+    "source_path": "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/flydsl_dispatch_combine_intranode_kernel.py",
+    "present": true,
+    "uses_atomic_add_grid_barrier": true,
+    "uses_epoch_formula": true,
+    "has_release_fence": true,
+    "has_acquire_fence": true,
+    "barrier_symbols": [
+      "addr_comb_bar",
+      "addr_disp_bar",
+      "addr_disp_grid_bar"
+    ],
+    "sync_snippets": [
+      "atomic_add_global_at,",
+      "fence_system_acquire,",
+      "addr_disp_grid_bar: fx.Int64,  # i32[1]",
+      "dest_tok_lane0 = atomic_add_global_at(",
+      "atomic_add_global_at(dest_ctr_addr, 1)",
+      "atomic_add_global_at(addr_disp_bar, 1)",
+      "# Acquire fence pairs with the per-block release atomic_add",
+      "fence_system_acquire()",
+      "atomic_add_global_at(addr_out_total_recv, peer_recv_count)",
+      "_ticket_raw = atomic_add_global_at(addr_disp_grid_bar, _one_i64)",
+      "mori_shmem.int64_wait_until_equals(addr_disp_grid_bar, _target)",
+      "# Acquire fence pairs with the release atomic_add tickets; makes",
+      "fence_system_acquire()",
+      "packed_slot_lane0 = atomic_add_global_at(count_addr, 1)",
+      "atomic_add_global_at(addr_comb_bar, 1)",
+      "# Acquire fence pairs with the per-block release atomic_add on",
+      "fence_system_acquire()",
+      "atomic_add_global_at(addr_xdb_flag, fx.Int64(1))"
+    ]
+  },
+  "mori_epv2_signatures": {
+    "source_path": "/sgl-workspace/mori/src/ops/dispatch_combine_v2/ep_intranode_kernel.hpp",
+    "present": true,
+    "uses_cco_window": true,
+    "peer_helper": true,
+    "local_helper": true,
+    "spin_wait_helpers": [
+      "EpWaitEq",
+      "EpWaitGt"
+    ],
+    "uses_system_scope_relaxed_wait": true,
+    "uses_warp_copy": true,
+    "window_offset_fields": [
+      "offDispOut",
+      "offOutIdx",
+      "offOutScales",
+      "offOutTok",
+      "offOutWts",
+      "offRecvNum",
+      "offRecvToSrc",
+      "offTokOff",
+      "offXdb"
+    ],
+    "has_grid_barrier": true,
+    "has_fetch_add_token_slot": true,
+    "combine_modes": [
+      "combine",
+      "combine_in_view",
+      "kHidden",
+      "kTopk"
+    ]
+  },
+  "mori_cco_present": true,
+  "mori_sdma_signatures": {
+    "sdma_examples_dir": "/sgl-workspace/mori/examples/sdma",
+    "sdma_example_files": [
+      "CLI11.hpp",
+      "common.cpp",
+      "common.hpp",
+      "run_bandwidth_multi_producer.sh",
+      "run_bandwidth_single_producer.sh",
+      "run_contention_multi_queue.sh",
+      "run_contention_single_queue.sh",
+      "run_latency_breakdown_single_producer.sh",
+      "run_packet_rate.sh",
+      "sdma_bw.cpp",
+      "sdma_bw_allgather.cpp",
+      "sdma_bw_kernel.cpp",
+      "sdma_bw_kernel.h",
+      "sdma_latency.cpp",
+      "sdma_latency_kernel.cpp",
+      "sdma_latency_kernel.h",
+      "sdma_queue_host.hpp",
+      "sdma_rate.cpp",
+      "sdma_rate_kernel.cpp",
+      "sdma_rate_kernel.h"
+    ],
+    "sdma_collective_files": [
+      "sdma_all2all_example.cpp",
+      "sdma_allgather_example.cpp",
+      "sdma_allreduce_example.cpp",
+      "sdma_allreduce_sync_example.cpp"
+    ],
+    "bw_kernel_present": true,
+    "latency_kernel_present": true,
+    "uses_put_or_copy_api": [
+      "put",
+      "submitPacket"
+    ]
+  },
+  "dwarf_probe": {
+    "clang_offload_bundler_present": true,
+    "hipcc_present": true,
+    "sample_bundle_list": "hipv4-amdgcn-amd-amdhsa--gfx942\nhost-x86_64-unknown-linux-gnu-",
+    "device_dwarf_unbundle_note": "Code object (unbundled) contains 9 .debug_* sections.",
+    "device_dwarf_sections": [
+      "[12] .debug_loclists   PROGBITS        0000000000000000 000ab0 00001f 00      0   0  1",
+      "[13] .debug_abbrev     PROGBITS        0000000000000000 000acf 00035c 00      0   0  1",
+      "[14] .debug_info       PROGBITS        0000000000000000 000e2b 0034b2 00      0   0  1",
+      "[15] .debug_str_offsets PROGBITS       0000000000000000 0042dd 0009f0 00      0   0  1",
+      "[16] .debug_str        PROGBITS        0000000000000000 004ccd 001844 01  MS  0   0  1",
+      "[17] .debug_addr       PROGBITS        0000000000000000 006511 000018 00      0   0  1",
+      "[19] .debug_frame      PROGBITS        0000000000000000 006668 000040 00      0   0  8",
+      "[20] .debug_line       PROGBITS        0000000000000000 0066a8 00015b 00      0   0  1",
+      "[21] .debug_line_str   PROGBITS        0000000000000000 006803 0003e6 01  MS  0   0  1"
+    ]
+  },
+  "all_reduce_co": {
+    "source_path": "/sgl-workspace/aiter/hsa/gfx942/all_reduce.co",
+    "present": true,
+    "kernels": [
+      "allreduce_kernel_func",
+      "label_0153",
+      "label_0156",
+      "label_015B",
+      "label_0160",
+      "label_0165",
+      "label_016A",
+      "label_016F"
+    ],
+    "counts": {
+      "total_insts": 763,
+      "s_load_dwordx2": 17,
+      "s_load_other": 21,
+      "buffer_or_global_load": 8,
+      "buffer_or_global_store": 8,
+      "atomic": 16,
+      "waitcnt": 14,
+      "barrier": 1,
+      "valu_add_reduce": 77,
+      "valu_other": 171,
+      "cbranch_spin": 49,
+      "srd_const_setup": 18
+    },
+    "pointer_forms_detected": [
+      "pointer_table",
+      "srd_buffer_desc"
+    ],
+    "est_peer_ops_per_wave": 32,
+    "est_peer_bytes_per_wave_128b": 2048,
+    "provenance": "real_precompiled_co_isa",
+    "confidence": "medium_high"
+  },
+  "mori_epv2_dwarf": {
+    "source_path": "/sgl-workspace/mori/src/ops/dispatch_combine_v2/ep_intranode_kernel.hpp",
+    "source_present": true,
+    "compile_mode": "mirrored_inline_device_wrapper",
+    "unbundled": true,
+    "dwarf_anchor_count": 8,
+    "isa_match_count": 8,
+    "cross_check_agreement_pct": 100.0,
+    "unresolved_mem_ops": [],
+    "anchors": [
+      {
+        "src_line": 36,
+        "isa_op": "flat_atomic_add",
+        "semantic": "atomic_slot_claim",
+        "addr_class": "peer",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 38,
+        "isa_op": "global_load_dword",
+        "semantic": "peer_dispatch_put",
+        "addr_class": "peer",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 38,
+        "isa_op": "flat_store_dword",
+        "semantic": "peer_dispatch_put",
+        "addr_class": "peer",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 39,
+        "isa_op": "flat_store_dword",
+        "semantic": "signal_release",
+        "addr_class": "peer",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 16,
+        "isa_op": "flat_load_dword",
+        "semantic": "spin_wait_eq",
+        "addr_class": "sync_flag",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 24,
+        "isa_op": "flat_load_dword",
+        "semantic": "spin_wait_gt",
+        "addr_class": "sync_flag",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 44,
+        "isa_op": "flat_load_dword",
+        "semantic": "peer_combine_get",
+        "addr_class": "peer",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 44,
+        "isa_op": "global_store_dword",
+        "semantic": "peer_combine_get",
+        "addr_class": "peer",
+        "provenance": "dwarf_inline_anchor"
+      }
+    ],
+    "counts": {
+      "global_load": 4,
+      "global_store": 3,
+      "atomic": 1,
+      "waitcnt": 6,
+      "cbranch": 3,
+      "total_insts": 339
+    }
+  },
+  "sglang_mori_audit": {
+    "source_path": "/sgl-workspace/sglang/python/sglang/srt/layers/moe/token_dispatcher/moriep.py",
+    "present": true,
+    "active_mori_generation": "EPv1_shmem",
+    "kernel_types_referenced": [
+      "AsyncLL",
+      "InterNodeV1",
+      "InterNodeV1LL",
+      "IntraNode"
+    ],
+    "uses_async_comm_stream_events": true,
+    "cuda_graph_capture_note": "moriep.py uses _capture_event_if_async() on _comm_stream; no explicit HIP-graph-only restriction found in file.",
+    "mori_epv2_combine_mode": "p2p_read_gather",
+    "mori_epv2_combine_evidence": "ep_intranode_kernel.hpp:399-400 (EpPeer<T>(win, destPe, args.offOutTok))"
+  }
+}

@@ -47,12 +47,15 @@ from .src.io_modeling_studio import (
     run_microarch_io_study,
     run_microarch_verification_suite,
 )
-from .src.mori_megamoe_extractor import (
+from .src.io_image_extractor import (
     build_model_layer_graph,
     load_extracted_image_profiles,
+    load_extracted_real_comm_ir,
+    load_io_image_ground_truth,
+    load_m0_inventory,
     lookup_flydsl_megamoe_tuning,
+    lower_comm_ir_to_htr,
 )
-from .src.dwarf_comm_extractor import load_extracted_real_comm_ir, lower_comm_ir_to_htr
 from .src.io_calibration_interfaces import (
     export_astrasim3_workload,
     fit_va_trace_csv,
@@ -108,6 +111,8 @@ __all__ = [
     "run_microarch_io_study",
     "run_microarch_verification_suite",
     "build_perfetto_trace",
+    "load_io_image_ground_truth",
+    "load_m0_inventory",
     "load_extracted_image_profiles",
     "lookup_flydsl_megamoe_tuning",
     "build_model_layer_graph",

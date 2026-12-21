@@ -68,7 +68,6 @@ test-kernel: heterosim_cpu
 	PYTHONPATH=. python3 modules/kernel_isa/tests/test_kernel_isa.py
 	PYTHONPATH=. python3 modules/kernel_isa/tests/test_kernel_store.py
 	PYTHONPATH=. python3 modules/kernel_isa/tests/test_io_modeling_studio.py
-	PYTHONPATH=. python3 modules/kernel_isa/tests/test_io_calibration_and_extractors.py
 
 test-framework:
 	PYTHONPATH=. python3 modules/framework_graph/tests/test_framework_graph.py

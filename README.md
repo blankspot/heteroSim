@@ -52,7 +52,7 @@ npm run dev
 | `make check-golden` / `check-invariance` | 7 组黄金基线精确校验 / 8 组窗口与线程不变性校验 |
 | `make check-order` / `asan` / `ubsan` | 因果序检查构建 / ASan / UBSan 内存安全检查 |
 | `make test-microarch` | 运行 `test_microarch.py` 与 `test_io_enhancements.py` |
-| `make test-kernel` | 运行 `test_kernel_isa.py`、`test_kernel_store.py`、`test_io_modeling_studio.py` 与 `test_io_calibration_and_extractors.py` |
+| `make test-kernel` | 运行 `test_kernel_isa.py`、`test_kernel_store.py` 与 `test_io_modeling_studio.py` |
 | `make test-framework` / `test-serving` / `test-orchestrator` | 各层独立单元与集成测试 |
 | `make test-layers` | 运行 `tests/test_layer_coverage.py`（含 `R-01..R-10` 与 AST 跨层导入护栏） |
 | `make test-frontend` | 若存在 `node_modules`，执行 `npm run lint && npm test` |
@@ -62,14 +62,12 @@ npm run dev
 
 ## 4. `tools/` 工具分类表
 
-### 独立工具脚本（7 个）
+### 独立工具脚本（5 个）
 
 | 脚本 | 职责 |
 | :--- | :--- |
 | `tools/calibrate_io.py` | 导入微基准至 `calibration_io.json`；支持 `--template`、`--sharp-template`、`--scaleup-template`、`--validate-scaleup`、`--fit-va`、`--parse-att`、`--regress-axis2-axis7` |
-| `tools/io_m0_inventory.py` | 从本地 ROCm 推理镜像生成 M0 通信栈盘点与离线 DWARF 解包验证报告（`docs/IO_M0_INVENTORY.{json,md}`） |
-| `tools/io_m6_validation_report.py` | 运行真实 `heterosim_cpu` 生成 10 项机制验证、SDMA 交叉、NUNA B1 矩阵、敏感性扫描与 ASTRA-sim 3.0 对齐报告（`docs/IO_M6_VALIDATION_REPORT.{json,md}`） |
-| `tools/io_dse_report.py` | 生成 Scale-Up 架构 DSE 报告（4 模型×3 拓扑、链路缩放、MegaMoE 热力图、QoS KV 混跑边界：`docs/IO_SCALEUP_DSE_REPORT.{json,md}`） |
+| `tools/io_suite.py` | 统一 IO 验证与 DSE 入口（`m0 \| validate \| dse \| all`）：输出 `docs/IO_VALIDATION_AND_DSE.md` 与 `modules/kernel_isa/config/io_validation_and_dse.json` |
 | `tools/dryrun_pack.py` | 无 GPU 打包框架 Profile、执行图、SGLang registry 盘点与全执行路径 ISA 采集 |
 | `tools/hsim_image_ingest.py` | 零依赖离线 Docker 镜像 Tier-1 核能力库提取（`image-ingest`）与 Tier-2 缺失算子回填（`model-bind`） |
 | `tools/safe_catalog_unpack.py` | Web 工作台上传离线 Catalog 包的安全解包与校验工具 |
@@ -88,9 +86,6 @@ npm run dev
 - [ARCHITECTURE_REVIEW.md](docs/ARCHITECTURE_REVIEW.md)：架构审视与 `R-01..R-10` 闭环记录（可视化版：`docs/ARCHITECTURE_REVIEW.html`）
 - [ORCHESTRATOR_USAGE.md](docs/ORCHESTRATOR_USAGE.md)：`orchestrator` CLI、预设矩阵、8 轴对齐与离线 KernelStore 联调
 - [IO_NETWORK_DESIGN.md](docs/IO_NETWORK_DESIGN.md)：L1/L2 Compute/IO 拆分与五轮网络仿真设计
-- [IO_CALIBRATION_RUNBOOK.md](docs/IO_CALIBRATION_RUNBOOK.md)：`calibration_io.json` 真机标定操作手册
-- [IO_REAL_HARDWARE_INTERFACES.md](docs/IO_REAL_HARDWARE_INTERFACES.md)：B1–B7 微基准、VA 拟合、ATT 解析、GDA/NIC 与 CPU Proxy 扩展接口文档
-- [IO_M0_INVENTORY.md](docs/IO_M0_INVENTORY.md)：M0 推理镜像通信栈与工具链盘点报告（数据：`docs/IO_M0_INVENTORY.json`）
-- [IO_M6_VALIDATION_REPORT.md](docs/IO_M6_VALIDATION_REPORT.md)：M5/M6 真实 C++ 10 项验证、LSA/SDMA 交叉、NUNA B1 与敏感性报告（数据：`docs/IO_M6_VALIDATION_REPORT.json`）
-- [IO_SCALEUP_DSE_REPORT.md](docs/IO_SCALEUP_DSE_REPORT.md)：Scale-Up 拓扑、链路缩放、MegaMoE 热力图与 QoS 混跑 DSE 报告（数据：`docs/IO_SCALEUP_DSE_REPORT.json`）
+- [IO_CALIBRATION_RUNBOOK.md](docs/IO_CALIBRATION_RUNBOOK.md)：`calibration_io.json` 真机标定操作手册（含 B1–B7 微基准、VA 拟合、ATT 解析、GDA/NIC 与 CPU Proxy 扩展接口）
+- [IO_VALIDATION_AND_DSE.md](docs/IO_VALIDATION_AND_DSE.md)：统一 IO 报告（Part I M0 盘点 · Part II M5/M6 真实 C++ 验证 · Part III Scale-Up DSE；数据：`modules/kernel_isa/config/io_validation_and_dse.json`）
 - [SIMULATOR_ALIGNMENT_GUIDE.md](docs/SIMULATOR_ALIGNMENT_GUIDE.md)：仿真器物理对齐指南

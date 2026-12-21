@@ -507,7 +507,7 @@ def build_comm_htr_bundle(
     flydsl_tuning = None
     if cfg.kernel_path == "aiter_megamoe_fused":
         try:
-            from modules.kernel_isa.src.mori_megamoe_extractor import lookup_flydsl_megamoe_tuning
+            from modules.kernel_isa.src.io_image_extractor import lookup_flydsl_megamoe_tuning
             local_experts = max(1, int(cfg.num_experts) // max(1, R))
             flydsl_tuning = {
                 "dispatch": lookup_flydsl_megamoe_tuning(

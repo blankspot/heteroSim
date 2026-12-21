@@ -3885,34 +3885,33 @@ print(json.dumps({"entries": entries}))
 
   app.get('/api/io-modeling/m0-inventory', async (_req, res) => {
     try {
-      const invPath = path.join(REPO_ROOT, 'docs', 'IO_M0_INVENTORY.json');
-      const extPath = path.join(REPO_ROOT, 'modules', 'kernel_isa', 'config', 'extracted_image_profiles.json');
-      const inv = fs.existsSync(invPath) ? JSON.parse(await fs.promises.readFile(invPath, 'utf-8')) : null;
-      const ext = fs.existsSync(extPath) ? JSON.parse(await fs.promises.readFile(extPath, 'utf-8')) : null;
+      const gtPath = path.join(REPO_ROOT, 'modules', 'kernel_isa', 'config', 'io_image_ground_truth.json');
+      const gt = fs.existsSync(gtPath) ? JSON.parse(await fs.promises.readFile(gtPath, 'utf-8')) : null;
+      const inv = gt?.m0_inventory ?? null;
       res.json({
         schema: 'hsim.m0_inventory_summary.v1',
         inventory: inv,
-        extracted_profiles_summary: ext
+        extracted_profiles_summary: gt
           ? {
               present: true,
-              source_image: ext.source_image ?? '',
-              source_commits: ext.source_commits ?? {},
-              flydsl_dispatch_rules: Array.isArray(ext.flydsl_megamoe_tuning?.dispatch)
-                ? ext.flydsl_megamoe_tuning.dispatch.length
+              source_image: gt.source_image ?? '',
+              source_commits: gt.source_commits ?? {},
+              flydsl_dispatch_rules: Array.isArray(gt.flydsl_megamoe_tuning?.dispatch)
+                ? gt.flydsl_megamoe_tuning.dispatch.length
                 : 0,
-              flydsl_combine_rules: Array.isArray(ext.flydsl_megamoe_tuning?.combine)
-                ? ext.flydsl_megamoe_tuning.combine.length
+              flydsl_combine_rules: Array.isArray(gt.flydsl_megamoe_tuning?.combine)
+                ? gt.flydsl_megamoe_tuning.combine.length
                 : 0,
-              flydsl_kernel_signatures: ext.flydsl_kernel_signatures
+              flydsl_kernel_signatures: gt.flydsl_kernel_signatures
                 ? {
-                    uses_atomic_add_grid_barrier: Boolean(ext.flydsl_kernel_signatures.uses_atomic_add_grid_barrier),
-                    uses_epoch_formula: Boolean(ext.flydsl_kernel_signatures.uses_epoch_formula),
-                    has_release_fence: Boolean(ext.flydsl_kernel_signatures.has_release_fence),
-                    has_acquire_fence: Boolean(ext.flydsl_kernel_signatures.has_acquire_fence),
+                    uses_atomic_add_grid_barrier: Boolean(gt.flydsl_kernel_signatures.uses_atomic_add_grid_barrier),
+                    uses_epoch_formula: Boolean(gt.flydsl_kernel_signatures.uses_epoch_formula),
+                    has_release_fence: Boolean(gt.flydsl_kernel_signatures.has_release_fence),
+                    has_acquire_fence: Boolean(gt.flydsl_kernel_signatures.has_acquire_fence),
                   }
                 : null,
-              mori_epv2_signatures: ext.mori_epv2_signatures ?? null,
-              dwarf_probe: ext.dwarf_probe ?? null,
+              mori_epv2_signatures: gt.mori_epv2_signatures ?? null,
+              dwarf_probe: gt.dwarf_probe ?? null,
             }
           : { present: false },
       });
