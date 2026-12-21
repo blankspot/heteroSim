@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .comm_ir import annotate_cfg_with_comm_ir
 from .gpu_registry import default_co_dir, resolve_co_path
+from .hsaco_meta import parse_hsaco_metadata, summarize_hsaco_meta
 from .isa_extractor import (
     emit_htr,
     inspect_co_primary_loop,
@@ -638,16 +639,21 @@ def extract_kernel_cfg(
         p_end = max(b["end_pc_int"] for b in primary_blocks)
         primary_loop_pc = f"0x{p_start:04x}..0x{p_end:04x}"
 
+    hsaco_meta = parse_hsaco_metadata(resolved)
+    hsaco_summary = summarize_hsaco_meta(hsaco_meta)
+    real_lds_bytes = int(meta.get("lds_bytes", 0)) or int(hsaco_summary.get("lds_bytes", 0))
+
     result: Dict[str, Any] = {
         "metadata": {
             "co_file": os.path.basename(resolved),
             "co_path": resolved,
             "kernel_name": meta.get("kernel_name", os.path.basename(resolved)),
             "arch_hint": "gfx950" if "gfx950" in os.path.basename(resolved) else ("gfx942" if "gfx942" in os.path.basename(resolved) else "shared"),
-            "vgprs": int(meta.get("vgprs", 0)),
+            "vgprs": int(meta.get("vgprs", 0)) or int(hsaco_summary.get("vgpr_count", 0)),
             "agprs": int(meta.get("agprs", 0)),
-            "sgprs": int(meta.get("sgprs", 0)),
-            "lds_bytes": int(meta.get("lds_bytes", 0)),
+            "sgprs": int(meta.get("sgprs", 0)) or int(hsaco_summary.get("sgpr_count", 0)),
+            "lds_bytes": real_lds_bytes,
+            "has_dwarf": bool(hsaco_summary.get("has_dwarf")),
             "total_insts": total_insts,
             "cfg_blocks": len(blocks),
             "cfg_edges": len(edges),
@@ -672,13 +678,16 @@ def extract_kernel_cfg(
         },
         "blocks": blocks,
         "edges": edges,
+        "kernarg_metadata": hsaco_summary,
         "comm_ir": annotate_cfg_with_comm_ir(
             blocks,
             edges,
             co_filename=os.path.basename(resolved),
             kernel_role=str(meta.get("kernel_name", os.path.basename(resolved)) or ""),
-            lds_bytes=int(meta.get("lds_bytes", 0)),
+            lds_bytes=real_lds_bytes,
+            has_dwarf=bool(hsaco_summary.get("has_dwarf")),
             block_ops_map=block_comm_ops,
+            hsaco_meta=hsaco_meta,
         ),
         "l1_overlay": l1_overlay,
         "l1_error": l1_error,

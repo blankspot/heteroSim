@@ -174,8 +174,71 @@ class TestIoModelingDesignV02(unittest.TestCase):
         res = extract_kernel_cfg(cos[0], loop_iters=2)
         self.assertIn("comm_ir", res)
         self.assertEqual(res["comm_ir"]["schema"], "hsim.comm_ir.v1")
+        self.assertIn("kernarg_metadata", res)
         self.assertIn("metadata", res)
         self.assertGreater(res["metadata"]["cfg_blocks"], 0)
+
+    def test_hsaco_meta_and_comm_ir_kernarg_attribution(self) -> None:
+        from modules.kernel_isa.src.cfg_inspector import default_co_dir
+        from modules.kernel_isa.src.hsaco_meta import parse_hsaco_metadata, summarize_hsaco_meta
+
+        ar_co = os.path.join(default_co_dir(), "all_reduce.co")
+        if not os.path.isfile(ar_co):
+            self.skipTest("all_reduce.co not present")
+        meta = parse_hsaco_metadata(ar_co)
+        self.assertTrue(meta["is_elf64"])
+        self.assertGreaterEqual(len(meta["kernels"]), 1)
+        s = summarize_hsaco_meta(meta)
+        self.assertTrue(s["has_metadata"])
+        self.assertEqual(s["ptr_form"], "pointer_table")
+        self.assertEqual(s["role_counts"].get("flag_region"), 8)
+        self.assertEqual(s["lds_bytes"], 65536)
+
+        # Upgraded comm_ir uses kernarg metadata provenance instead of blindly marking local loads as peer
+        blocks = [
+            {
+                "id": "bb_0",
+                "inst_count": 3,
+                "sample_ops": [
+                    {"op": "LD", "detail": "srd=1 off=0x0 lines=4"},
+                    {"op": "ST", "detail": "srd=2 off=0x0 lines=1 [sc1]"},
+                    {"op": "LD", "detail": "srd=3 off=0x0 lines=2 [sc0]"},
+                ],
+            }
+        ]
+        ir = annotate_cfg_with_comm_ir(blocks, [], co_filename="all_reduce.co", hsaco_meta=meta)
+        self.assertEqual(ir["provenance"], "hsaco_kernarg_meta")
+        self.assertEqual(ir["confidence"], "high")
+        self.assertEqual(ir["validation"]["peer_mem_ops_per_wave"], 2)
+        self.assertEqual(ir["validation"]["local_mem_ops_per_wave"], 1)
+
+    def test_hardware_profile_consistency(self) -> None:
+        from modules.kernel_isa.src.io_modeling_studio import HARDWARE_PROFILES
+
+        self.assertEqual(HARDWARE_PROFILES["cdna3_mi300x_xgmi"]["sdma_engines_per_gpu"], 16)
+        self.assertAlmostEqual(HARDWARE_PROFILES["cdna4_mi355x_xgmi"]["per_link_uni_gbps"], 76.8, places=2)
+
+    def test_microarch_io_study_and_verification_suite(self) -> None:
+        from modules.kernel_isa.src.io_modeling_studio import (
+            run_microarch_io_study,
+            run_microarch_verification_suite,
+        )
+
+        study = run_microarch_io_study({
+            "hardware_id": "cdna4_mi355x_xgmi",
+            "kernel_path": "aiter_megamoe_fused",
+            "num_ranks": 4,
+            "use_write_through_sync": True,
+        })
+        self.assertEqual(study["engine"], "microarch")
+        self.assertGreater(study["result"]["cycles"], 0)
+        self.assertGreater(study["result"]["fabric_telemetry"]["persistent"]["tickets"], 0)
+        self.assertGreater(study["result"]["fabric_telemetry"]["persistent"]["tiles"], 0)
+
+        ver = run_microarch_verification_suite({"hardware_id": "cdna4_mi355x_xgmi"})
+        self.assertEqual(ver["engine"], "microarch")
+        for chk in ver["checks"]:
+            self.assertEqual(chk["status"], "pass", f"Check failed: {chk}")
 
 
 if __name__ == "__main__":

@@ -199,16 +199,43 @@ def annotate_cfg_with_comm_ir(
     lds_bytes: int = 0,
     max_annotations: int = 240,
     block_ops_map: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    hsaco_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build S3 Communication IR annotations and validation diagnostics on decoded CFG blocks."""
+    from .hsaco_meta import summarize_hsaco_meta
+
+    hsaco_summary = summarize_hsaco_meta(hsaco_meta) if hsaco_meta else None
+    if hsaco_summary and hsaco_summary.get("has_metadata"):
+        if not has_dwarf:
+            has_dwarf = bool(hsaco_summary.get("has_dwarf"))
+        if lds_bytes <= 0 and int(hsaco_summary.get("lds_bytes", 0)) > 0:
+            lds_bytes = int(hsaco_summary["lds_bytes"])
+
     family = _infer_comm_family(co_filename, kernel_role)
     is_comm_kernel = family in ("aiter_megamoe", "rocm_deepep", "mori_ep", "custom_allreduce")
     norm_transport = transport.lower().strip() if transport else "lsa"
     if norm_transport not in ("lsa", "sdma", "gda"):
         norm_transport = "lsa"
 
-    provenance = "dwarf_inline" if has_dwarf else ("mlir_rocdl" if family == "aiter_megamoe" else "isa_pattern")
-    base_confidence = "high" if has_dwarf else ("medium" if is_comm_kernel else "high")
+    has_meta = bool(hsaco_summary and hsaco_summary.get("has_metadata"))
+    role_counts = (hsaco_summary.get("role_counts") or {}) if has_meta else {}
+    meta_ptr_form = str(hsaco_summary.get("ptr_form") or "") if has_meta else ""
+    meta_has_peer_args = any(
+        role_counts.get(r, 0) > 0 for r in ("flag_region", "peer_ptr_table", "symmetric_heap", "ring_buffer")
+    )
+
+    if has_dwarf:
+        provenance = "dwarf_inline"
+        base_confidence = "high"
+    elif has_meta:
+        provenance = "hsaco_kernarg_meta"
+        base_confidence = "high"
+    elif family == "aiter_megamoe":
+        provenance = "mlir_rocdl"
+        base_confidence = "medium"
+    else:
+        provenance = "isa_pattern"
+        base_confidence = "medium" if is_comm_kernel else "high"
 
     # Identify blocks participating in tight back-edge loops (spin-wait candidates)
     back_edge_targets: Set[str] = set()
@@ -388,10 +415,16 @@ def annotate_cfg_with_comm_ir(
                     )
 
             elif op in ("LD", "ST", "ASYNC"):
-                # Determine whether this memory op targets peer symmetric heap or local HBM
+                # Determine whether this memory op targets peer symmetric heap or local HBM.
+                # When HSACO kernarg metadata is available, require coherent modifiers (sc0/sc1)
+                # or explicit peer/flag kernarg presence instead of blindly classifying every op as peer.
                 is_peer_op = False
-                if is_comm_kernel and (("sc1" in mods) or ("sc0" in mods) or op == "ST" or family in ("custom_allreduce", "mori_ep")):
-                    is_peer_op = True
+                if is_comm_kernel:
+                    has_coh = ("sc1" in mods) or ("sc0" in mods)
+                    if has_meta:
+                        is_peer_op = has_coh or (op == "ST" and meta_has_peer_args and "nt" not in mods)
+                    else:
+                        is_peer_op = has_coh or op == "ST" or family in ("custom_allreduce", "mori_ep")
 
                 if is_peer_op:
                     is_sig_store = op == "ST" and ("sc1" in mods) and nlines <= 2
@@ -410,9 +443,13 @@ def annotate_cfg_with_comm_ir(
                         req_kind = "non_posted_load"
 
                     ptr_form = (
-                        "pointer_table"
-                        if family == "aiter_megamoe"
-                        else ("flat_va_arith" if family == "mori_ep" else "srd_buffer_desc")
+                        meta_ptr_form
+                        if (has_meta and meta_ptr_form)
+                        else (
+                            "pointer_table"
+                            if family == "aiter_megamoe"
+                            else ("flat_va_arith" if family == "mori_ep" else "srd_buffer_desc")
+                        )
                     )
                     buf_id = (
                         "flag_region"
@@ -524,6 +561,7 @@ def annotate_cfg_with_comm_ir(
         "provenance": provenance,
         "confidence": base_confidence,
         "has_dwarf": has_dwarf,
+        "kernarg_summary": hsaco_summary,
         "primitive_counts": primitive_counts,
         "wave_role_table": _build_wave_role_table(family),
         "folded_waits": folded_waits,

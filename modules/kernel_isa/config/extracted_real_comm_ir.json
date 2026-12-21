@@ -1,0 +1,132 @@
+{
+  "schema": "hsim.extracted_real_comm_ir.v1",
+  "extracted_at": "2026-12-21T04:21:06.847579+00:00",
+  "source_image": "lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915",
+  "all_reduce_co": {
+    "source_path": "/sgl-workspace/aiter/hsa/gfx942/all_reduce.co",
+    "present": true,
+    "kernels": [
+      "allreduce_kernel_func",
+      "label_0153",
+      "label_0156",
+      "label_015B",
+      "label_0160",
+      "label_0165",
+      "label_016A",
+      "label_016F"
+    ],
+    "counts": {
+      "total_insts": 763,
+      "s_load_dwordx2": 17,
+      "s_load_other": 21,
+      "buffer_or_global_load": 8,
+      "buffer_or_global_store": 8,
+      "atomic": 16,
+      "waitcnt": 14,
+      "barrier": 1,
+      "valu_add_reduce": 77,
+      "valu_other": 171,
+      "cbranch_spin": 49,
+      "srd_const_setup": 18
+    },
+    "pointer_forms_detected": [
+      "pointer_table",
+      "srd_buffer_desc"
+    ],
+    "est_peer_ops_per_wave": 32,
+    "est_peer_bytes_per_wave_128b": 2048,
+    "provenance": "real_precompiled_co_isa",
+    "confidence": "medium_high"
+  },
+  "mori_epv2_dwarf": {
+    "source_path": "/sgl-workspace/mori/src/ops/dispatch_combine_v2/ep_intranode_kernel.hpp",
+    "source_present": true,
+    "compile_mode": "mirrored_inline_device_wrapper",
+    "unbundled": true,
+    "dwarf_anchor_count": 8,
+    "isa_match_count": 8,
+    "cross_check_agreement_pct": 100.0,
+    "unresolved_mem_ops": [],
+    "anchors": [
+      {
+        "src_line": 36,
+        "isa_op": "flat_atomic_add",
+        "semantic": "atomic_slot_claim",
+        "addr_class": "peer",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 38,
+        "isa_op": "global_load_dword",
+        "semantic": "peer_dispatch_put",
+        "addr_class": "peer",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 38,
+        "isa_op": "flat_store_dword",
+        "semantic": "peer_dispatch_put",
+        "addr_class": "peer",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 39,
+        "isa_op": "flat_store_dword",
+        "semantic": "signal_release",
+        "addr_class": "peer",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 16,
+        "isa_op": "flat_load_dword",
+        "semantic": "spin_wait_eq",
+        "addr_class": "sync_flag",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 24,
+        "isa_op": "flat_load_dword",
+        "semantic": "spin_wait_gt",
+        "addr_class": "sync_flag",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 44,
+        "isa_op": "flat_load_dword",
+        "semantic": "peer_combine_get",
+        "addr_class": "peer",
+        "provenance": "dwarf_inline_anchor"
+      },
+      {
+        "src_line": 44,
+        "isa_op": "global_store_dword",
+        "semantic": "peer_combine_get",
+        "addr_class": "peer",
+        "provenance": "dwarf_inline_anchor"
+      }
+    ],
+    "counts": {
+      "global_load": 4,
+      "global_store": 3,
+      "atomic": 1,
+      "waitcnt": 6,
+      "cbranch": 3,
+      "total_insts": 339
+    }
+  },
+  "sglang_mori_audit": {
+    "source_path": "/sgl-workspace/sglang/python/sglang/srt/layers/moe/token_dispatcher/moriep.py",
+    "present": true,
+    "active_mori_generation": "EPv1_shmem",
+    "kernel_types_referenced": [
+      "AsyncLL",
+      "InterNodeV1",
+      "InterNodeV1LL",
+      "IntraNode"
+    ],
+    "uses_async_comm_stream_events": true,
+    "cuda_graph_capture_note": "moriep.py uses _capture_event_if_async() on _comm_stream; no explicit HIP-graph-only restriction found in file.",
+    "mori_epv2_combine_mode": "p2p_read_gather",
+    "mori_epv2_combine_evidence": "ep_intranode_kernel.hpp:399-400 (EpPeer<T>(win, destPe, args.offOutTok))"
+  }
+}

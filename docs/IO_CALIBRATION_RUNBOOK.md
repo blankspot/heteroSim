@@ -97,3 +97,13 @@ python3 tools/calibrate_io.py --regress-axis2-axis7 \
   1. `tools/calibrate_io.py --regress-axis2-axis7` 的 Axis 2（TP AllReduce vs DP/EP AllToAll）与 Axis 7（72 卡 PD KV 传输）指标有可解释变化；
   2. `pytest`/`test_kernel_isa.py` 全量通过；
   3. 如替换了默认文件，更新 `docs/IO_NETWORK_DESIGN.md` 记录测量平台与命令，并重跑既有 `orchestrator benchmark` 的 Axis 2 / Axis 7 检查。
+
+## 5. IO 增强方案 v0.2（Scale-Up B1–B7、VA 拟合、ATT 标定与外部扩展接口）
+
+针对单机 Scale-Up 通信融合（AITER MegaMoE / MORI-EP / SDMA / QoS VC）的扩展真机标定接口、JSON Schema、采集命令与范围外扩展桩（GDA/NIC、CPU Proxy、ASTRA-sim 3.0 导出、RTL 报文对比），详见 [IO_REAL_HARDWARE_INTERFACES.md](./IO_REAL_HARDWARE_INTERFACES.md)。
+
+`tools/calibrate_io.py` 新增参数速查：
+- `--scaleup-template [--arch mi355x]`：输出 B1–B7 Scale-Up IO 微基准模板（`hsim.scaleup_io_benchmarks.v1`）；
+- `--validate-scaleup <json>`：校验 B1–B7 实测文件并输出派生标定参数；
+- `--fit-va <csv>`：从 `omniprobe` / `rocprofv3` 地址 CSV 拟合 S4 虚拟地址参数（`hsim.va_calibration.v1`）；
+- `--parse-att <code.json>`：解析 `rocprofv3 --att` `code.json` 的停顿/延迟统计（`hsim.att_calibration.v1`）。

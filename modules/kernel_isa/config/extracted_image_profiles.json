@@ -1,0 +1,965 @@
+{
+  "schema": "hsim.extracted_image_profiles.v1",
+  "extracted_at": "2026-12-21T04:10:40.114999+00:00",
+  "source_image": "lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915",
+  "provenance": "docker_image_static_extraction",
+  "source_commits": {
+    "sglang": "832ec39cc0",
+    "aiter": "4ad998328",
+    "mori": "879983bd"
+  },
+  "flydsl_megamoe_tuning": {
+    "version": "1.1",
+    "gpu_arch": "gfx950",
+    "gpu_model": "mi355x",
+    "kernel_type": "IntraNode",
+    "ep_size": 8,
+    "std_moe": false,
+    "quant_type": "none",
+    "combine_dtype": "bf16",
+    "notes": "FlyDSL best (block_num, warp_num_per_block) per phase, from the 'best config per phase' tables of dispatch_combine_{dsv4_pro,dsv4_flash,mixed_dtype,bf16_dispatch_*}_sweep_cudagraph.md. DISPATCH rules: 'dtype' is the real dispatch dtype (fp4 / fp8_ocp / bf16); dispatch is zero_copy-agnostic so the zc=False picks are used. COMBINE rules: combine_dtype is ALWAYS bf16 (all sweeps fix combine_dtype=bf16); combine performance depends on the bf16 input + hidden_dim + the weighted-reduce topk + zero_copy, NOT on the upstream dispatch dtype, so combine rules carry 'dtype':'bf16' and are keyed by (hidden_dim, topk, local_expert_num, zero_copy). num_tokens = per-rank token bucket (dispatch: input.shape[0]; combine: cur_tok); lookup rounds up to the smallest bucket >= runtime count. NOTE: bf16 combine was not separately swept; combine rules are reused from the fp4/fp8_ocp pipelines (combine_dtype=bf16 in all of them).",
+    "dispatch": [
+      {
+        "dtype": "fp4",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 8,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 32,
+        "block_num": 80,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 64,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 128,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 256,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 8192,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 16,
+        "block_num": 80,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 4096,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 8192,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 16,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 64,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 2048,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp4",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 4096,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "fp8_ocp",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 4,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp8_ocp",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 8,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp8_ocp",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp8_ocp",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 1024,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "fp8_ocp",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 2048,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "fp8_ocp",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 4096,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 4,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 32,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 64,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 1024,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 2048,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "num_tokens": 4096,
+        "block_num": 80,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 4,
+        "block_num": 80,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 16,
+        "block_num": 80,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 32,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 64,
+        "block_num": 256,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "num_tokens": 4096,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 8,
+        "block_num": 80,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 32,
+        "block_num": 80,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 64,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 128,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "num_tokens": 4096,
+        "block_num": 128,
+        "warp_num_per_block": 4
+      }
+    ],
+    "combine": [
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": false,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": false,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": false,
+        "num_tokens": 64,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": false,
+        "num_tokens": 512,
+        "block_num": 128,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": false,
+        "num_tokens": 1024,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": false,
+        "num_tokens": 8192,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": true,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": true,
+        "num_tokens": 64,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": true,
+        "num_tokens": 128,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": true,
+        "num_tokens": 2048,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": true,
+        "num_tokens": 4096,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 6,
+        "local_expert_num": 48,
+        "zero_copy": true,
+        "num_tokens": 8192,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 64,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 512,
+        "block_num": 128,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 1024,
+        "block_num": 256,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 2048,
+        "block_num": 256,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 8192,
+        "block_num": 256,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 128,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 256,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 2048,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 4096,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 4096,
+        "topk": 6,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 8192,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 32,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 64,
+        "block_num": 256,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 1024,
+        "block_num": 256,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 4096,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 512,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 3584,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 4096,
+        "block_num": 128,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 8,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 32,
+        "block_num": 128,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 128,
+        "block_num": 256,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 1024,
+        "block_num": 128,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": false,
+        "num_tokens": 8192,
+        "block_num": 256,
+        "warp_num_per_block": 16
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 16,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 32,
+        "block_num": 64,
+        "warp_num_per_block": 8
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 64,
+        "block_num": 64,
+        "warp_num_per_block": 4
+      },
+      {
+        "dtype": "bf16",
+        "hidden_dim": 7168,
+        "topk": 8,
+        "local_expert_num": 32,
+        "zero_copy": true,
+        "num_tokens": 8192,
+        "block_num": 64,
+        "warp_num_per_block": 16
+      }
+    ]
+  },
+  "flydsl_kernel_signatures": {
+    "source_path": "/sgl-workspace/aiter/aiter/ops/flydsl/kernels/flydsl_dispatch_combine_intranode_kernel.py",
+    "present": true,
+    "uses_atomic_add_grid_barrier": true,
+    "uses_epoch_formula": true,
+    "has_release_fence": true,
+    "has_acquire_fence": true,
+    "barrier_symbols": [
+      "addr_comb_bar",
+      "addr_disp_bar",
+      "addr_disp_grid_bar"
+    ],
+    "sync_snippets": [
+      "atomic_add_global_at,",
+      "fence_system_acquire,",
+      "addr_disp_grid_bar: fx.Int64,  # i32[1]",
+      "dest_tok_lane0 = atomic_add_global_at(",
+      "atomic_add_global_at(dest_ctr_addr, 1)",
+      "atomic_add_global_at(addr_disp_bar, 1)",
+      "# Acquire fence pairs with the per-block release atomic_add",
+      "fence_system_acquire()",
+      "atomic_add_global_at(addr_out_total_recv, peer_recv_count)",
+      "_ticket_raw = atomic_add_global_at(addr_disp_grid_bar, _one_i64)",
+      "mori_shmem.int64_wait_until_equals(addr_disp_grid_bar, _target)",
+      "# Acquire fence pairs with the release atomic_add tickets; makes",
+      "fence_system_acquire()",
+      "packed_slot_lane0 = atomic_add_global_at(count_addr, 1)",
+      "atomic_add_global_at(addr_comb_bar, 1)",
+      "# Acquire fence pairs with the per-block release atomic_add on",
+      "fence_system_acquire()",
+      "atomic_add_global_at(addr_xdb_flag, fx.Int64(1))"
+    ]
+  },
+  "mori_epv2_signatures": {
+    "source_path": "/sgl-workspace/mori/src/ops/dispatch_combine_v2/ep_intranode_kernel.hpp",
+    "present": true,
+    "uses_cco_window": true,
+    "peer_helper": true,
+    "local_helper": true,
+    "spin_wait_helpers": [
+      "EpWaitEq",
+      "EpWaitGt"
+    ],
+    "uses_system_scope_relaxed_wait": true,
+    "uses_warp_copy": true,
+    "window_offset_fields": [
+      "offDispOut",
+      "offOutIdx",
+      "offOutScales",
+      "offOutTok",
+      "offOutWts",
+      "offRecvNum",
+      "offRecvToSrc",
+      "offTokOff",
+      "offXdb"
+    ],
+    "has_grid_barrier": true,
+    "has_fetch_add_token_slot": true,
+    "combine_modes": [
+      "combine",
+      "combine_in_view",
+      "kHidden",
+      "kTopk"
+    ]
+  },
+  "mori_cco_present": true,
+  "mori_sdma_signatures": {
+    "sdma_examples_dir": "/sgl-workspace/mori/examples/sdma",
+    "sdma_example_files": [
+      "CLI11.hpp",
+      "common.cpp",
+      "common.hpp",
+      "run_bandwidth_multi_producer.sh",
+      "run_bandwidth_single_producer.sh",
+      "run_contention_multi_queue.sh",
+      "run_contention_single_queue.sh",
+      "run_latency_breakdown_single_producer.sh",
+      "run_packet_rate.sh",
+      "sdma_bw.cpp",
+      "sdma_bw_allgather.cpp",
+      "sdma_bw_kernel.cpp",
+      "sdma_bw_kernel.h",
+      "sdma_latency.cpp",
+      "sdma_latency_kernel.cpp",
+      "sdma_latency_kernel.h",
+      "sdma_queue_host.hpp",
+      "sdma_rate.cpp",
+      "sdma_rate_kernel.cpp",
+      "sdma_rate_kernel.h"
+    ],
+    "sdma_collective_files": [
+      "sdma_all2all_example.cpp",
+      "sdma_allgather_example.cpp",
+      "sdma_allreduce_example.cpp",
+      "sdma_allreduce_sync_example.cpp"
+    ],
+    "bw_kernel_present": true,
+    "latency_kernel_present": true,
+    "uses_put_or_copy_api": [
+      "put",
+      "submitPacket"
+    ]
+  },
+  "dwarf_probe": {
+    "clang_offload_bundler_present": true,
+    "hipcc_present": true,
+    "sample_bundle_list": "hipv4-amdgcn-amd-amdhsa--gfx942\nhost-x86_64-unknown-linux-gnu-",
+    "device_dwarf_unbundle_note": "Code object (unbundled) contains 9 .debug_* sections.",
+    "device_dwarf_sections": [
+      "[12] .debug_loclists   PROGBITS        0000000000000000 000ab0 00001f 00      0   0  1",
+      "[13] .debug_abbrev     PROGBITS        0000000000000000 000acf 00035c 00      0   0  1",
+      "[14] .debug_info       PROGBITS        0000000000000000 000e2b 0034b2 00      0   0  1",
+      "[15] .debug_str_offsets PROGBITS       0000000000000000 0042dd 0009f0 00      0   0  1",
+      "[16] .debug_str        PROGBITS        0000000000000000 004ccd 001844 01  MS  0   0  1",
+      "[17] .debug_addr       PROGBITS        0000000000000000 006511 000018 00      0   0  1",
+      "[19] .debug_frame      PROGBITS        0000000000000000 006668 000040 00      0   0  8",
+      "[20] .debug_line       PROGBITS        0000000000000000 0066a8 00015b 00      0   0  1",
+      "[21] .debug_line_str   PROGBITS        0000000000000000 006803 0003e6 01  MS  0   0  1"
+    ]
+  }
+}

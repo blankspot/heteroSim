@@ -1,0 +1,487 @@
+"""
+modules/kernel_isa/src/comm_htr_builder.py — Multi-Rank Instruction-Level Comm Trace Builder.
+
+Translates `(IoStudyConfig, routing_schedule, va_layout)` into real executable `.htr` traces,
+`routing_plan.json`, and `fabric_routes.json` for `heterosim_cpu`:
+  - M1: `custom_allreduce_1stage` / `custom_allreduce_2stage`
+        Real multi-rank peer LD/ST, causal `ST signal=1`, `CBR wait=`, `FENCE scope=wg|agent`.
+  - M3: `mori_ep_staged` (LSA vs SDMA transport switching) & `deepep_intranode` (ring buffer).
+  - M4: `aiter_megamoe_fused` persistent kernel (`CLAIM_TICKET` + XCD-striped `CLAIM_TILE`,
+        `lds=157696`, causal `ATOMIC signal=1`, `CBR wait=`, write-through `sc0` + WG fence
+        vs agent release fence, MFMA/LDS compute tiles).
+  - M5: `mixed_kv_interference` (latency-sensitive decode EP `vc=lat` + concurrent bulk SDMA
+        KV cache transfer `vc=bulk` to test QoS VC isolation on unified scale-up fabric).
+"""
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Dict, List, Optional, Tuple
+
+from contracts import build_scaleup_switch_topology, build_system_topology
+from modules.microarch.python.fabric_topology import write_fabric_topology
+
+GPU_SHIFT = 40
+LINE_BYTES = 128
+
+# Canonical base offsets inside each GPU's 1 TB flat VA window (matches synthesize_va_layout)
+SYMM_HEAP_OFF = 0x0800000000  # symmetric heap
+FLAG_BASE_OFF = 0x0FC0000000  # causal sync flags / counters
+RING_BASE_OFF = 0x0FD0000000  # ring buffer data & head/tail
+WEIGHT_OFF    = 0x0100000000  # local expert weights
+LOCAL_ACT_OFF = 0x0200000000  # local activations (dirty L2 lines for release fence test)
+KV_BULK_OFF   = 0x0300000000  # KV cache bulk transfer source/dst
+
+
+def _gpu_arch_for_hw(hw_id: str) -> Tuple[str, str]:
+    """Return (contracts.topology arch, heterosim_cpu --arch preset)."""
+    if hw_id == "cdna3_mi300x_xgmi":
+        return "mi300x", "mi300x-8g"
+    if hw_id == "scaleup_nvlink_switch":
+        return "mi355x", "mi355x-8g"
+    return "mi355x", "mi355x-8g"
+
+
+def _active_ranks_for_scale(num_ranks: int, routing: Dict[str, Any], sim_scale: str) -> List[int]:
+    if sim_scale == "hybrid_2rep" and num_ranks > 2:
+        recv = routing.get("rank_recv_tokens") or [1] * num_ranks
+        hot_rank = max(range(num_ranks), key=lambda r: recv[r] if r < len(recv) else 0)
+        order = sorted(range(num_ranks), key=lambda r: recv[r] if r < len(recv) else 0)
+        med_rank = order[len(order) // 2]
+        if med_rank == hot_rank:
+            med_rank = (hot_rank + 1) % num_ranks
+        return sorted([hot_rank, med_rank])
+    return list(range(num_ranks))
+
+
+def _write_fabric_routes(path: str, hw_id: str, num_ranks: int, qos_vc_isolation: bool) -> Dict[str, Any]:
+    topo_arch, _ = _gpu_arch_for_hw(hw_id)
+    if hw_id == "scaleup_nvlink_switch":
+        topo = build_scaleup_switch_topology(arch=topo_arch, gpus=num_ranks, no_io_cal=False)
+    else:
+        topo = build_system_topology(
+            arch=topo_arch,
+            gpus=num_ranks,
+            gpus_per_node=min(8, max(2, num_ranks)),
+            include_scale_out=False,
+        )
+    table = write_fabric_topology(path, topo)
+    table["params"]["qos_vc_isolation"] = bool(qos_vc_isolation)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(table, f, indent=1)
+    return table
+
+
+def _build_routing_plan(num_tiles: int, num_ranks: int, routing: Dict[str, Any]) -> List[Dict[str, Any]]:
+    recv = routing.get("rank_recv_tokens") or [1] * num_ranks
+    tot = max(1, sum(recv))
+    tiles: List[Dict[str, Any]] = []
+    for t in range(num_tiles):
+        dst = t % num_ranks
+        sends = max(1, int(round((recv[dst] / tot) * num_ranks * 2)))
+        tiles.append({
+            "expected_sends": sends,
+            "dst_gpu": dst,
+            "weight_off": WEIGHT_OFF + (t * 64 * LINE_BYTES),
+        })
+    return tiles
+
+
+def build_comm_htr_bundle(
+    cfg: Any,
+    hw: Dict[str, Any],
+    routing: Dict[str, Any],
+    va: Dict[str, Any],
+    out_dir: str,
+    *,
+    sim_scale: str = "full",
+    max_ranks: int = 4,
+    max_wgs_per_rank: int = 8,
+    waves_per_wg: int = 4,
+    sdma_msg_bytes: Optional[int] = None,
+    include_sdma_cmds: bool = False,
+    dual_batch_sequential: bool = False,
+) -> Dict[str, Any]:
+    """Generate `.htr`, `fabric_routes.json`, `routing_plan.json`, and optional `signal_events.json`."""
+    os.makedirs(out_dir, exist_ok=True)
+    R = max(2, min(int(cfg.num_ranks), max_ranks))
+    active_ranks = _active_ranks_for_scale(R, routing, sim_scale)
+    _, cpu_arch = _gpu_arch_for_hw(cfg.hardware_id)
+    kpath = str(cfg.kernel_path)
+    transport = str(cfg.transport).lower()
+    use_wt = bool(cfg.use_write_through_sync)
+    sync_fence = "FENCE scope=wg sem=rel" if use_wt else "FENCE scope=agent sem=rel"
+    store_mod = "sc0" if use_wt else ""
+    sig_store_mod = "sc1"
+
+    routes_path = os.path.join(out_dir, "fabric_routes.json")
+    _write_fabric_routes(routes_path, cfg.hardware_id, R, bool(cfg.qos_vc_isolation))
+
+    # Derive scaled payload lines so microarch simulation runs fast while preserving real contention
+    row_bytes = int(cfg.hidden_dim) * (1 if cfg.dtype == "fp8" else 2)
+    payload_lines = max(2, min(8, (int(cfg.tokens_per_rank) * row_bytes) // (LINE_BYTES * R * 4) + 2))
+    gemm_iters = max(2, min(8, 2 + (int(cfg.tokens_per_rank) // 64)))
+    sdma_bytes = max(65536, min(4 * 1024 * 1024, int(cfg.tokens_per_rank) * row_bytes))
+    dirty_lines_per_wg = 4  # local write-back stores dirtied before release fence
+
+    tiles_per_rank = max(4, min(16, max_wgs_per_rank * 2))
+    plan_tiles = _build_routing_plan(tiles_per_rank * R, R, routing)
+    plan_path = os.path.join(out_dir, "routing_plan.json")
+    with open(plan_path, "w", encoding="utf-8") as f:
+        json.dump({"tiles": plan_tiles}, f, indent=1)
+
+    htr_path = os.path.join(out_dir, f"{kpath}.htr")
+    ext_events: List[Dict[str, Any]] = []
+    lines: List[str] = [
+        f"# HeteroSim-GPU Instruction-Level Comm Trace (path={kpath}, hw={cfg.hardware_id}, "
+        f"transport={transport}, ranks={R}, active={active_ranks}, wt_sync={use_wt})"
+    ]
+
+    if kpath in ("custom_allreduce_1stage", "custom_allreduce_2stage"):
+        wgs = max(2, min(4, max_wgs_per_rank))
+        for r in active_ranks:
+            next_r = (r + 1) % R
+            for u in range(wgs):
+                xcd = u % max(1, int(hw.get("xcds_per_gpu", 2)))
+                lines.append(f"WG gpu={r} xcd={xcd} vgprs=64 lds=16384 granularity=fine")
+                for w in range(min(4, waves_per_wg)):
+                    flag_self = FLAG_BASE_OFF + (r * 64 + u) * LINE_BYTES
+                    flag_self_va = (r << GPU_SHIFT) | flag_self
+                    flag_peer = FLAG_BASE_OFF + (next_r * 64 + u) * LINE_BYTES
+                    lines.append("  WAVE")
+                    if not use_wt:
+                        for d in range(dirty_lines_per_wg):
+                            lines.append(f"    ST 0x{LOCAL_ACT_OFF + (r * 16 + u * 4 + d) * LINE_BYTES:x} 1")
+                    # Signal peer on wave 0, peer waves wait causally for sender wave 0
+                    if w == 0:
+                        lines.append(f"    ST 0x{SYMM_HEAP_OFF + (u * 8) * LINE_BYTES:x} {payload_lines} {store_mod} peer={next_r} vc=lat".strip())
+                        lines.append(f"    {sync_fence}")
+                        lines.append(f"    ST 0x{flag_peer:x} 1 {sig_store_mod} peer={next_r} signal=1 vc=lat")
+                        if next_r not in active_ranks:
+                            ext_events.append({"cycle": 600, "addr": hex(flag_self_va), "value": 1, "op": "set"})
+                    lines.append(f"    LABEL spin_ar_{r}_{u}_{w}")
+                    lines.append(f"    CBR spin_ar_{r}_{u}_{w} wait=0x{flag_self_va:x} until=1 op=ge")
+                    # Peer gather + reduction compute
+                    for p in range(1, R):
+                        peer = (r + p) % R
+                        lines.append(f"    LD 0x{SYMM_HEAP_OFF + (u * 8 + w) * LINE_BYTES:x} {payload_lines} sc0 peer={peer} vc=lat")
+                    lines.append("    WAITCNT 0 -1")
+                    if kpath == "custom_allreduce_2stage":
+                        lines.append("    ALU 4 0 1")
+                        lines.append(f"    ST 0x{SYMM_HEAP_OFF + (u * 8 + w + 32) * LINE_BYTES:x} {payload_lines} {store_mod} peer={next_r} vc=lat".strip())
+                        lines.append(f"    {sync_fence}")
+                        lines.append("    WAITCNT 0 -1")
+                    else:
+                        lines.append("    ALU 4 0 1")
+                    lines.append(f"    ST 0x{LOCAL_ACT_OFF + (r * 32 + u * 4 + w) * LINE_BYTES:x} 1")
+                    lines.append("    WAITCNT 0 -1")
+                    lines.append("    EXIT")
+                    lines.append("  ENDWAVE")
+                lines.append("ENDWG")
+
+    elif kpath == "mori_ep_staged":
+        # Staged Dispatch -> Release Fence -> GEMM -> Combine (separate phases, hard barriers)
+        wgs = max(2, min(max_wgs_per_rank, 6))
+        for r in active_ranks:
+            next_r = (r + 1) % R
+            for u in range(wgs):
+                xcd = u % max(1, int(hw.get("xcds_per_gpu", 2)))
+                lines.append(f"WG gpu={r} xcd={xcd} vgprs=96 lds=32768 granularity=fine")
+                flag_self = FLAG_BASE_OFF + (r * 128 + u) * LINE_BYTES
+                flag_self_va = (r << GPU_SHIFT) | flag_self
+                flag_peer = FLAG_BASE_OFF + (next_r * 128 + u) * LINE_BYTES
+                for w in range(min(4, waves_per_wg)):
+                    lines.append("  WAVE")
+                    # Phase 1: Dispatch (LSA or SDMA)
+                    for d in range(dirty_lines_per_wg):
+                        lines.append(f"    ST 0x{LOCAL_ACT_OFF + (r * 64 + u * 8 + d) * LINE_BYTES:x} 1")
+                    if w == 0:
+                        if transport == "sdma":
+                            lines.append(
+                                f"    SDMA 0x{LOCAL_ACT_OFF:x} 0x{SYMM_HEAP_OFF + u * 4096:x} {sdma_bytes} "
+                                f"peer={next_r} vc=bulk signal=0x{(next_r << GPU_SHIFT) | flag_peer:x}:1"
+                            )
+                            lines.append("    SDMA_QUIET")
+                        else:
+                            lines.append(f"    ST 0x{SYMM_HEAP_OFF + u * 8 * LINE_BYTES:x} {payload_lines} {store_mod} peer={next_r} vc=lat".strip())
+                            lines.append("    FENCE scope=agent sem=rel")
+                            lines.append(f"    ATOMIC 0x{flag_peer:x} 1 sc1 op=add dtype=i32 scope=system peer={next_r} signal=1 vc=lat")
+                            lines.append("    WAITCNT 0 -1")
+                        if next_r not in active_ranks:
+                            ext_events.append({"cycle": 800, "addr": hex(flag_self_va), "value": 1, "op": "set"})
+                    lines.append(f"    LABEL spin_mori_{r}_{u}_{w}")
+                    lines.append(f"    CBR spin_mori_{r}_{u}_{w} wait=0x{flag_self_va:x} until=1 op=ge")
+                    lines.append("    BARRIER")
+                    # Inter-kernel launch boundary gap (dispatch -> GEMM1/2 kernel launch)
+                    freq_ghz = 2.1 if cfg.hardware_id == "cdna3_mi300x_xgmi" else 2.4
+                    launch_gap_cyc = int(round(float(hw.get("kernel_launch_us", 7.0)) * freq_ghz * 1000.0))
+                    lines.append(f"    NOP {launch_gap_cyc}")
+                    # Phase 2: Staged GEMM1 + GEMM2 (starts only AFTER dispatch fence + barrier + kernel launch)
+                    lines.append(f"    LOOP {gemm_iters} 512")
+                    lines.append(f"      LD 0x{WEIGHT_OFF + u * 4096 + w * 512:x} 4 nt")
+                    lines.append("      WAITCNT 0 -1")
+                    lines.append("      LDS 4 2 -1 -1 r128")
+                    lines.append("      WAITCNT -1 0")
+                    lines.append("      MFMA 5 6 0 2")
+                    lines.append("      MFMA 5 7 0 2")
+                    lines.append("    ENDLOOP")
+                    lines.append("    FENCE scope=agent sem=rel")
+                    lines.append("    BARRIER")
+                    # Inter-kernel launch boundary gap (GEMM1/2 -> combine kernel launch)
+                    lines.append(f"    NOP {launch_gap_cyc}")
+                    # Phase 3: Combine (P2P read or SDMA)
+                    if transport == "sdma" and w == 0:
+                        lines.append(f"    SDMA 0x{SYMM_HEAP_OFF + u * 4096:x} 0x{LOCAL_ACT_OFF + u * 4096:x} {sdma_bytes} peer={next_r} vc=bulk")
+                        lines.append("    SDMA_QUIET")
+                    else:
+                        lines.append(f"    LD 0x{SYMM_HEAP_OFF + (u * 8 + w) * LINE_BYTES:x} {payload_lines} sc0 peer={next_r} vc=lat")
+                        lines.append("    WAITCNT 0 -1")
+                    lines.append("    EXIT")
+                    lines.append("  ENDWAVE")
+                lines.append("ENDWG")
+
+    elif kpath == "deepep_intranode":
+        # Channel producer/consumer ring buffer with head/tail wait_until(>=)
+        wgs = max(2, min(4, max_wgs_per_rank))
+        for r in active_ranks:
+            next_r = (r + 1) % R
+            for u in range(wgs):
+                xcd = u % max(1, int(hw.get("xcds_per_gpu", 2)))
+                head_addr = RING_BASE_OFF + (r * 64 + u * 2) * LINE_BYTES
+                head_addr_va = (r << GPU_SHIFT) | head_addr
+                tail_addr = RING_BASE_OFF + (r * 64 + u * 2 + 1) * LINE_BYTES
+                peer_head = RING_BASE_OFF + (next_r * 64 + u * 2) * LINE_BYTES
+                lines.append(f"WG gpu={r} xcd={xcd} vgprs=80 lds=32768 granularity=fine")
+                for w in range(min(4, waves_per_wg)):
+                    lines.append("  WAVE")
+                    if w % 2 == 0:
+                        # Producer wave: put payload, advance peer head
+                        lines.append(f"    ST 0x{RING_BASE_OFF + (u * 16 + w) * LINE_BYTES:x} {payload_lines} sc0 peer={next_r} vc=lat")
+                        lines.append(f"    {sync_fence}")
+                        lines.append(f"    ATOMIC 0x{peer_head:x} 1 sc1 op=add dtype=i32 scope=system peer={next_r} signal=1 vc=lat")
+                        lines.append("    WAITCNT 0 -1")
+                        if next_r not in active_ranks:
+                            ext_events.append({"cycle": 700, "addr": hex(head_addr_va), "value": 1, "op": "set"})
+                    else:
+                        # Consumer wave: wait on local head >= 1, consume, release tail
+                        lines.append(f"    LABEL ring_wait_{r}_{u}_{w}")
+                        lines.append(f"    CBR ring_wait_{r}_{u}_{w} wait=0x{head_addr_va:x} until=1 op=ge")
+                        lines.append(f"    LD 0x{RING_BASE_OFF + (u * 16 + w) * LINE_BYTES:x} {payload_lines} sc0")
+                        lines.append("    WAITCNT 0 -1")
+                        lines.append("    MFMA 5 6 0 2")
+                        lines.append(f"    ATOMIC 0x{tail_addr:x} 1 sc1 op=add dtype=i32 scope=system signal=1 vc=lat")
+                        lines.append("    WAITCNT 0 -1")
+                    lines.append("    EXIT")
+                    lines.append("  ENDWAVE")
+                lines.append("ENDWG")
+
+    elif kpath == "aiter_megamoe_fused":
+        # Persistent MegaMoE kernel:
+        #   - 154 KiB LDS (blocks concurrent co-residency on CDNA4 160 KiB LDS)
+        #   - CLAIM_TICKET assigns owner (0) / producer (1..P) / consumer (rest)
+        #   - CLAIM_TILE dynamically claims GEMM1/2 tiles striped per XCD
+        #   - Write-through sc0 + WG fence vs legacy agent release fence
+        wgs = max(3, min(max_wgs_per_rank, 6))
+        for r in active_ranks:
+            next_r = (r + 1) % R
+            ticket_addr = FLAG_BASE_OFF + (r * 256) * LINE_BYTES
+            tile_cnt_addr = FLAG_BASE_OFF + (r * 256 + 1) * LINE_BYTES
+            ready_flag_self = FLAG_BASE_OFF + (r * 256 + 2) * LINE_BYTES
+            ready_flag_self_va = (r << GPU_SHIFT) | ready_flag_self
+            ready_flag_peer = FLAG_BASE_OFF + (next_r * 256 + 2) * LINE_BYTES
+            # Note: owner/producer/consumer share deterministic labels inside each WG
+            for u in range(wgs):
+                xcd = u % max(1, int(hw.get("xcds_per_gpu", 2)))
+                lines.append(f"WG gpu={r} xcd={xcd} vgprs=128 lds=157696 granularity=fine")
+                for w in range(min(4, waves_per_wg)):
+                    lines.append("  WAVE")
+                    if not use_wt:
+                        # Dirty local L2 lines to make device release fence flush real writebacks
+                        for d in range(dirty_lines_per_wg):
+                            lines.append(f"    ST 0x{LOCAL_ACT_OFF + (r * 64 + u * 8 + d) * LINE_BYTES:x} 1")
+                    # Thread/wave 0 claims role ticket dynamically
+                    lines.append(
+                        f"    CLAIM_TICKET 0x{ticket_addr:x} owner=role_owner_{r}_{u}_{w} "
+                        f"producer=role_prod_{r}_{u}_{w} consumer=role_cons_{r}_{u}_{w} producers=2"
+                    )
+                    lines.append(f"    LABEL role_owner_{r}_{u}_{w}")
+                    lines.append(f"    ATOMIC 0x{ready_flag_peer:x} 1 sc1 op=add dtype=i32 scope=system peer={next_r} signal=1 vc=lat")
+                    if next_r not in active_ranks:
+                        ext_events.append({"cycle": 500, "addr": hex(ready_flag_self_va), "value": 1, "op": "set"})
+                    lines.append(f"    BR claim_loop_{r}_{u}_{w}")
+                    lines.append(f"    LABEL role_prod_{r}_{u}_{w}")
+                    lines.append(f"    ST 0x{SYMM_HEAP_OFF + u * 4 * LINE_BYTES:x} {max(2, payload_lines // 2)} {store_mod} peer={next_r} vc=lat".strip())
+                    lines.append(f"    {sync_fence}")
+                    lines.append(f"    ATOMIC 0x{ready_flag_peer:x} 1 sc1 op=add dtype=i32 scope=system peer={next_r} signal=1 vc=lat")
+                    lines.append(f"    BR claim_loop_{r}_{u}_{w}")
+                    lines.append(f"    LABEL role_cons_{r}_{u}_{w}")
+                    lines.append(f"    LABEL spin_mm_{r}_{u}_{w}")
+                    lines.append(f"    CBR spin_mm_{r}_{u}_{w} wait=0x{ready_flag_self_va:x} until=1 op=ge")
+                    lines.append(f"    LABEL claim_loop_{r}_{u}_{w}")
+                    lines.append(
+                        f"    CLAIM_TILE 0x{tile_cnt_addr:x} done=tile_done_{r}_{u}_{w} "
+                        f"tiles={max(2, wgs)} stride=8192 xcd_stripe={1 if cfg.cu_placement == 'xcd_striped' else 0}"
+                    )
+                    lines.append(f"    LD 0x{WEIGHT_OFF + u * 4096 + w * 512:x} 4 nt")
+                    lines.append("    WAITCNT 0 -1")
+                    lines.append("    LDS 4 2 -1 -1 r128")
+                    lines.append("    WAITCNT -1 0")
+                    lines.append("    MFMA 5 6 0 2")
+                    lines.append("    MFMA 5 7 0 2")
+                    lines.append(f"    BR claim_loop_{r}_{u}_{w}")
+                    lines.append(f"    LABEL tile_done_{r}_{u}_{w}")
+                    lines.append(f"    {sync_fence}")
+                    lines.append("    WAITCNT 0 -1")
+                    lines.append("    EXIT")
+                    lines.append("  ENDWAVE")
+                lines.append("ENDWG")
+
+    elif kpath == "sdma_4stage_bench":
+        # Parameterized single-message-size LSA vs 4-stage SDMA microbenchmark (§5.11, §5.12)
+        mbytes = int(sdma_msg_bytes if sdma_msg_bytes is not None else sdma_bytes)
+        n_lines = max(1, min(128, mbytes // LINE_BYTES))
+        for r in active_ranks:
+            next_r = (r + 1) % R
+            peer2 = (r + 2) % R if R > 2 else next_r
+            lines.append(f"WG gpu={r} xcd=0 vgprs=64 lds=8192 granularity=fine")
+            lines.append("  WAVE")
+            if transport == "sdma":
+                sig_va = ((next_r << GPU_SHIFT) | (FLAG_BASE_OFF + 0x500))
+                lines.append(
+                    f"    SDMA 0x{KV_BULK_OFF:x} 0x{SYMM_HEAP_OFF:x} {mbytes} "
+                    f"peer={next_r} vc=bulk signal=0x{sig_va:x}:1"
+                )
+                if include_sdma_cmds:
+                    lines.append(
+                        f"    SDMA_BCST 0x{KV_BULK_OFF:x} 0x{SYMM_HEAP_OFF + 0x10000:x} "
+                        f"0x{SYMM_HEAP_OFF + 0x20000:x} {max(4096, mbytes // 4)} peer={next_r} peer2={peer2} vc=bulk"
+                    )
+                    lines.append(f"    SDMA_ATOMIC 0x{FLAG_BASE_OFF + 0x600:x} peer={next_r} signal=1 vc=lat")
+                lines.append("    SDMA_QUIET")
+            else:
+                # LSA load/store path occupying CU issue slots
+                for i in range(n_lines):
+                    lines.append(f"    ST 0x{SYMM_HEAP_OFF + i * LINE_BYTES:x} 1 sc0 peer={next_r} vc=lat")
+                lines.append("    WAITCNT 0 -1")
+                lines.append("    FENCE scope=wg sem=rel")
+            lines.append("    EXIT")
+            lines.append("  ENDWAVE")
+            lines.append("ENDWG")
+
+    elif kpath == "dual_batch_overlap":
+        # M5 dual-batch: micro-batch A GEMM MFMA overlapped with micro-batch B SDMA EP comm
+        wgs = max(2, min(4, max_wgs_per_rank))
+        comm_bytes = max(131072, min(2 * 1024 * 1024, sdma_bytes))
+        for r in active_ranks:
+            next_r = (r + 1) % R
+            if dual_batch_sequential:
+                # Sequential: GEMM completes fully, then launch gap, then comm runs
+                for u in range(wgs):
+                    xcd = u % max(1, int(hw.get("xcds_per_gpu", 2)))
+                    lines.append(f"WG gpu={r} xcd={xcd} vgprs=96 lds=32768 granularity=fine")
+                    for w in range(min(4, waves_per_wg)):
+                        lines.append("  WAVE")
+                        lines.append(f"    LOOP {gemm_iters} 256")
+                        lines.append(f"      LD 0x{WEIGHT_OFF + (u * 4 + w) * 1024:x} 4 nt")
+                        lines.append("      WAITCNT 0 -1")
+                        lines.append("      MFMA 5 6 0 2")
+                        lines.append("      MFMA 5 7 0 2")
+                        lines.append("    ENDLOOP")
+                        lines.append("    BARRIER")
+                        if u == 0 and w == 0:
+                            lines.append(f"    NOP {max(500, int(float(hw.get('kernel_launch_us', 3.0)) * float(hw.get('clock_ghz', 2.4)) * 1000))}")
+                            lines.append(f"    SDMA 0x{SYMM_HEAP_OFF:x} 0x{SYMM_HEAP_OFF:x} {comm_bytes} peer={next_r} vc=bulk")
+                            lines.append("    SDMA_QUIET")
+                        lines.append("    EXIT")
+                        lines.append("  ENDWAVE")
+                    lines.append("ENDWG")
+            else:
+                # Dual-batch overlapped: WG 0 issues SDMA immediately while other WGs run GEMM MFMA
+                for u in range(wgs):
+                    xcd = u % max(1, int(hw.get("xcds_per_gpu", 2)))
+                    lines.append(f"WG gpu={r} xcd={xcd} vgprs=96 lds=32768 granularity=fine")
+                    for w in range(min(4, waves_per_wg)):
+                        lines.append("  WAVE")
+                        if u == 0 and w == 0:
+                            lines.append(f"    SDMA 0x{SYMM_HEAP_OFF:x} 0x{SYMM_HEAP_OFF:x} {comm_bytes} peer={next_r} vc=bulk")
+                        lines.append(f"    LOOP {gemm_iters} 256")
+                        lines.append(f"      LD 0x{WEIGHT_OFF + (u * 4 + w) * 1024:x} 4 nt")
+                        lines.append("      WAITCNT 0 -1")
+                        lines.append("      MFMA 5 6 0 2")
+                        lines.append("      MFMA 5 7 0 2")
+                        lines.append("    ENDLOOP")
+                        if u == 0 and w == 0:
+                            lines.append("    SDMA_QUIET")
+                        lines.append("    EXIT")
+                        lines.append("  ENDWAVE")
+                    lines.append("ENDWG")
+
+    else:  # mixed_kv_interference
+        # Decode latency-sensitive EP packets (vc=lat) running alongside heavy bulk SDMA KV transfer (vc=bulk)
+        wgs = max(2, min(4, max_wgs_per_rank))
+        kv_bytes = max(262144, int(max(64.0, float(cfg.bg_kv_gbps or 200.0)) * 2048))
+        for r in active_ranks:
+            next_r = (r + 1) % R
+            for u in range(wgs):
+                xcd = u % max(1, int(hw.get("xcds_per_gpu", 2)))
+                lines.append(f"WG gpu={r} xcd={xcd} vgprs=64 lds=16384 granularity=fine")
+                for w in range(min(4, waves_per_wg)):
+                    lines.append("  WAVE")
+                    if u == 0 and w == 0:
+                        # Background bulk KV transfer saturating VC_BULK
+                        for b in range(4):
+                            lines.append(
+                                f"    SDMA 0x{KV_BULK_OFF + b * kv_bytes:x} 0x{KV_BULK_OFF + b * kv_bytes:x} "
+                                f"{kv_bytes} peer={next_r} vc=bulk"
+                            )
+                    # Latency-sensitive decode EP peer load/store (VC_LATENCY)
+                    lines.append("    LOOP 4 128")
+                    lines.append(f"      ST 0x{SYMM_HEAP_OFF + (u * 8 + w) * LINE_BYTES:x} 2 sc0 peer={next_r} vc=lat")
+                    lines.append(f"      LD 0x{SYMM_HEAP_OFF + (u * 8 + w) * LINE_BYTES:x} 2 sc0 peer={next_r} vc=lat")
+                    lines.append("      WAITCNT 0 -1")
+                    lines.append("    ENDLOOP")
+                    if u == 0 and w == 0:
+                        lines.append("    SDMA_QUIET")
+                    lines.append("    EXIT")
+                    lines.append("  ENDWAVE")
+                lines.append("ENDWG")
+
+    with open(htr_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+    sig_path = ""
+    if ext_events:
+        sig_path = os.path.join(out_dir, "signal_events.json")
+        with open(sig_path, "w", encoding="utf-8") as f:
+            json.dump(ext_events, f, indent=1)
+
+    flydsl_tuning = None
+    if cfg.kernel_path == "aiter_megamoe_fused":
+        try:
+            from modules.kernel_isa.src.mori_megamoe_extractor import lookup_flydsl_megamoe_tuning
+            local_experts = max(1, int(cfg.num_experts) // max(1, R))
+            flydsl_tuning = {
+                "dispatch": lookup_flydsl_megamoe_tuning(
+                    "dispatch", cfg.dtype, cfg.hidden_dim, cfg.top_k, cfg.tokens_per_rank,
+                    local_expert_num=local_experts,
+                ),
+                "combine": lookup_flydsl_megamoe_tuning(
+                    "combine", cfg.dtype, cfg.hidden_dim, cfg.top_k, cfg.tokens_per_rank,
+                    local_expert_num=local_experts,
+                ),
+            }
+        except Exception:
+            flydsl_tuning = None
+
+    return {
+        "htr_path": htr_path,
+        "routes_path": routes_path,
+        "plan_path": plan_path,
+        "signal_events_path": sig_path,
+        "cpu_arch": cpu_arch,
+        "num_ranks_simulated": len(active_ranks),
+        "total_ranks": R,
+        "active_ranks": active_ranks,
+        "sim_scale": sim_scale,
+        "flydsl_tuning": flydsl_tuning,
+    }

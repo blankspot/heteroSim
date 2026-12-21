@@ -47,7 +47,7 @@ HARDWARE_PROFILES: Dict[str, Dict[str, Any]] = {
         "lds_kib_per_cu": 160,
         "inter_gpu_topo": "xgmi_full_mesh",
         "links_per_gpu": 7,
-        "per_link_uni_gbps": 107.0,  # ~750 GB/s uni aggregate across 7 peer links
+        "per_link_uni_gbps": 76.8,   # 153.6 GB/s bidi per link -> 76.8 GB/s uni (aligned with topology.py & §7.8)
         "wire_efficiency": 0.86,
         "base_fabric_rtt_us": 2.4,
         "intra_iod_lat_ns": 165.0,
@@ -88,7 +88,7 @@ HARDWARE_PROFILES: Dict[str, Dict[str, Any]] = {
         "nuna_cu_dispersion": 4.85,    # ~5x CU placement dispersion on 4-IOD MI300X
         "device_release_us": 6.4,
         "wg_write_through_fence_us": 0.48,
-        "sdma_engines_per_gpu": 8,
+        "sdma_engines_per_gpu": 16,  # MI300X has 16 sDMA engines (AMD DMA Collectives paper §5.11)
         "sdma_per_engine_gbps": 115.0,
         "sdma_queue_depth": 64,
         "sdma_launch_overhead_us": 1.45,
@@ -172,6 +172,20 @@ KERNEL_PATH_META: Dict[str, Dict[str, Any]] = {
         "default_transport": "lsa",
         "uses_persistent_wg": True,
         "description": "Latency-sensitive decode EP/TP small packets sharing scale-up fabric with concurrent bulk KV cache transfer (tests QoS/VC isolation).",
+    },
+    "sdma_4stage_bench": {
+        "label": "SDMA 4-Stage Latency & LSA Crossover Benchmark",
+        "milestone": "M5",
+        "default_transport": "sdma",
+        "uses_persistent_wg": False,
+        "description": "Single-message-size sweep comparing LSA CU load/store vs 4-stage SDMA (ctrl/sched/copy/sync) plus SDMA_BCST/SDMA_ATOMIC.",
+    },
+    "dual_batch_overlap": {
+        "label": "Dual-Batch Overlap (GEMM A + SDMA EP B)",
+        "milestone": "M5",
+        "default_transport": "sdma",
+        "uses_persistent_wg": False,
+        "description": "Overlaps micro-batch A GEMM MFMA with micro-batch B SDMA EP communication on shared CUs and scale-up fabric.",
     },
 }
 
@@ -871,6 +885,24 @@ def run_io_cosim_study(raw_config: Optional[Dict[str, Any]] = None) -> Dict[str,
         "speedup_vs_primary": round(alt_hw_res["total_us"] / max(0.1, primary["total_us"]), 2),
     })
 
+    # Enrich MegaMoE runs with real extracted FlyDSL MI355X EP8 tuning rules (offline JSON)
+    if cfg.kernel_path == "aiter_megamoe_fused":
+        try:
+            from modules.kernel_isa.src.mori_megamoe_extractor import lookup_flydsl_megamoe_tuning
+            local_experts = max(1, cfg.num_experts // max(1, cfg.num_ranks))
+            primary["extracted_tuning"] = {
+                "dispatch": lookup_flydsl_megamoe_tuning(
+                    "dispatch", cfg.dtype, cfg.hidden_dim, cfg.top_k, cfg.tokens_per_rank,
+                    local_expert_num=local_experts,
+                ),
+                "combine": lookup_flydsl_megamoe_tuning(
+                    "combine", cfg.dtype, cfg.hidden_dim, cfg.top_k, cfg.tokens_per_rank,
+                    local_expert_num=local_experts,
+                ),
+            }
+        except Exception:
+            pass
+
     return {
         "schema": "hsim.io_cosim_study.v1",
         "config": cfg.to_dict(),
@@ -1057,8 +1089,138 @@ def run_verification_suite(raw_config: Optional[Dict[str, Any]] = None) -> Dict[
 # ---------------------------------------------------------------------------
 # Perfetto / Chrome Trace JSON Export (Design §9)
 # ---------------------------------------------------------------------------
-def build_perfetto_trace(raw_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Generate a Perfetto-compatible Chrome traceEvents timeline for multi-rank IO & persistent WGs."""
+def build_perfetto_trace(
+    raw_config: Optional[Dict[str, Any]] = None,
+    *,
+    engine: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Generate a Perfetto-compatible Chrome traceEvents timeline for multi-rank IO & persistent WGs.
+
+    When `engine == "microarch"`, runs `heterosim_cpu` and grounds event durations and metadata
+    directly in real C++ cycle counts, stalls, fence writebacks, event wakes, persistent claims,
+    and fabric QoS/topology telemetry.
+    """
+    eff_engine = engine or str((raw_config or {}).get("engine") or "analytic")
+    if eff_engine == "microarch":
+        sim_scale = str((raw_config or {}).get("sim_scale") or "full")
+        study = run_microarch_io_study(raw_config, sim_scale=sim_scale)
+        cfg = IoStudyConfig.from_dict(raw_config)
+        res = study["result"]
+        stalls = res.get("stalls") or {}
+        ft = res.get("fabric_telemetry") or {}
+        fence = ft.get("fence") or {}
+        ev = ft.get("events") or {}
+        pers = ft.get("persistent") or {}
+        qos = ft.get("qos") or {}
+        topo = ft.get("topology") or {}
+        active_ranks = list((res.get("bundle_meta") or {}).get("active_ranks") or list(range(min(cfg.num_ranks, 4))))
+        total_us = max(0.1, float(res.get("wall_us", 0.1)))
+        hw = HARDWARE_PROFILES[cfg.hardware_id]
+        freq_ghz = float(hw.get("clock_ghz", 2.4))
+        cyc_to_us = 1.0 / max(1e-6, freq_ghz * 1000.0)
+        wall_cyc = max(1, int(res.get("cycles", 1)))
+
+        def _frac_us(cyc_val: Any) -> float:
+            raw_us = max(0.0, float(cyc_val or 0.0) * cyc_to_us)
+            return round(min(total_us, raw_us), 3)
+
+        events: List[Dict[str, Any]] = []
+        for r in active_ranks:
+            pid = int(r) + 1
+            events.append({"name": "process_name", "ph": "M", "pid": pid, "args": {"name": f"GPU Rank {r} ({cfg.hardware_id}, microarch)"}})
+            for tid, tname in (
+                (1, "CU Execution (heterosim_cpu)"),
+                (2, f"Fabric {cfg.transport.upper()} / QoS VC"),
+                (3, "Causal Sync / Fence / Persistent"),
+                (4, "Memory & Fabric Stalls"),
+            ):
+                events.append({"name": "thread_name", "ph": "M", "pid": pid, "tid": tid, "args": {"name": tname}})
+
+            events.append({
+                "name": f"{cfg.kernel_path}_exec",
+                "cat": "compute",
+                "ph": "X",
+                "pid": pid,
+                "tid": 1,
+                "ts": 0.0,
+                "dur": round(total_us, 3),
+                "args": {
+                    "cycles": wall_cyc,
+                    "insts": res.get("insts", 0),
+                    "ctas": res.get("ctas", 0),
+                    "remote_reqs": res.get("remote", 0),
+                    "l1_hit": res.get("l1_hit", 0),
+                    "l2_hit": res.get("l2_hit", 0),
+                    "hbm": res.get("hbm", 0),
+                },
+            })
+            fab_stall_us = _frac_us(topo.get("scoreboard_stall_cycles", 0))
+            if fab_stall_us > 0.0:
+                events.append({
+                    "name": "fabric_scoreboard_stall",
+                    "cat": "fabric",
+                    "ph": "X",
+                    "pid": pid,
+                    "tid": 2,
+                    "ts": 0.0,
+                    "dur": fab_stall_us,
+                    "args": {
+                        "vc0_queue_cycles": qos.get("vc0_queue_cycles", 0),
+                        "vc1_queue_cycles": qos.get("vc1_queue_cycles", 0),
+                        "topology_queue_cycles": topo.get("queue_cycles", 0),
+                    },
+                })
+            fence_us = _frac_us(fence.get("stall_cycles", 0))
+            events.append({
+                "name": "causal_sync_and_fence",
+                "cat": "sync",
+                "ph": "X",
+                "pid": pid,
+                "tid": 3,
+                "ts": 0.0,
+                "dur": round(max(0.05, fence_us), 3),
+                "args": {
+                    "waits": ev.get("waits", 0),
+                    "wakes": ev.get("wakes", 0),
+                    "timeouts": ev.get("timeouts", 0),
+                    "fence_insts": fence.get("insts", 0),
+                    "fence_wb_lines": fence.get("wb_lines", 0),
+                    "tickets_claimed": pers.get("tickets", 0),
+                    "tiles_claimed": pers.get("tiles", 0),
+                },
+            })
+            wait_us = _frac_us(stalls.get("waitcnt", 0) or stalls.get("stall_waitcnt", 0))
+            if wait_us > 0.0:
+                events.append({
+                    "name": "waitcnt_memory_stall",
+                    "cat": "mem",
+                    "ph": "X",
+                    "pid": pid,
+                    "tid": 4,
+                    "ts": 0.0,
+                    "dur": wait_us,
+                    "args": {"stalls": stalls},
+                })
+
+        return {
+            "displayTimeUnit": "ns",
+            "metadata": {
+                "generator": "HeteroSim-GPU IO Modeling Studio (S4-S7)",
+                "engine": "microarch",
+                "sim_scale": sim_scale,
+                "hardware": cfg.hardware_id,
+                "kernel_path": cfg.kernel_path,
+                "cycles": wall_cyc,
+                "total_us": round(total_us, 3),
+                "microarch_telemetry": {
+                    "stalls": stalls,
+                    "fabric_telemetry": ft,
+                    "bundle_meta": res.get("bundle_meta", {}),
+                },
+            },
+            "traceEvents": events,
+        }
+
     study = run_io_cosim_study(raw_config)
     cfg = IoStudyConfig.from_dict(raw_config)
     res = study["result"]
@@ -1178,9 +1340,370 @@ def build_perfetto_trace(raw_config: Optional[Dict[str, Any]] = None) -> Dict[st
     }
 
 
+# ---------------------------------------------------------------------------
+# Instruction-Level Microarch Co-Simulation Mode (backed by heterosim_cpu)
+# ---------------------------------------------------------------------------
+def _run_one_microarch_case(
+    cfg: IoStudyConfig,
+    *,
+    sim_scale: str = "full",
+    max_ranks: int = 4,
+    max_wgs_per_rank: int = 4,
+    waves_per_wg: int = 4,
+    extra_cli_args: Optional[List[str]] = None,
+    fidelity: str = "fast",
+    sdma_msg_bytes: Optional[int] = None,
+    include_sdma_cmds: bool = False,
+    dual_batch_sequential: bool = False,
+    enable_nuna: bool = True,
+    enable_sdma_4stage: bool = True,
+) -> Dict[str, Any]:
+    import tempfile
+    from modules.kernel_isa.src.comm_htr_builder import build_comm_htr_bundle
+    from modules.microarch import MicroarchRunner
+    from contracts import TraceJob
+
+    hw = HARDWARE_PROFILES[cfg.hardware_id]
+    routing = generate_routing_schedule(cfg)
+    va = synthesize_va_layout(cfg, hw, routing)
+    runner = MicroarchRunner(threads=2)
+
+    with tempfile.TemporaryDirectory() as td:
+        bundle = build_comm_htr_bundle(
+            cfg, hw, routing, va, td,
+            sim_scale=sim_scale,
+            max_ranks=max_ranks,
+            max_wgs_per_rank=max_wgs_per_rank,
+            waves_per_wg=waves_per_wg,
+            sdma_msg_bytes=sdma_msg_bytes,
+            include_sdma_cmds=include_sdma_cmds,
+            dual_batch_sequential=dual_batch_sequential,
+        )
+        args = [
+            "--fabric-topology", bundle["routes_path"],
+            "--routing-plan", bundle["plan_path"],
+            "--sdma-engines", str(int(hw.get("sdma_engines_per_gpu", 16))),
+            "--qos-vc-isolation", "1" if cfg.qos_vc_isolation else "0",
+            "--remote-lat-stats", "1",
+        ]
+        if enable_nuna and int(hw.get("iods_per_gpu", 1)) > 1:
+            nps_val = 2 if cfg.memory_partition == "NPS2" else (4 if cfg.memory_partition == "NPS4" else 1)
+            hash_val = 1 if cfg.address_port_hash == "nuna_locality_aware" else 0
+            args += [
+                "--nuna-iods", str(int(hw.get("iods_per_gpu", 1))),
+                "--nuna-port-hash", str(hash_val),
+                "--nuna-nps", str(nps_val),
+            ]
+        if enable_sdma_4stage:
+            args += [
+                "--sdma-ctrl-cyc", "300",
+                "--sdma-doorbell", "1800",
+                "--sdma-tlb-cyc", "450",
+                "--sdma-signal-cyc", "900",
+            ]
+        if bundle.get("signal_events_path"):
+            args += ["--signal-events", bundle["signal_events_path"]]
+        if extra_cli_args:
+            args += list(extra_cli_args)
+
+        m = runner.run(TraceJob(
+            arch=bundle["cpu_arch"],
+            mode=fidelity,
+            htr_path=bundle["htr_path"],
+            extra_args=args,
+        ))
+        return {
+            "cycles": int(m.cycles),
+            "wall_us": round(float(m.wall_us), 3),
+            "insts": int(m.insts),
+            "ctas": int(m.ctas),
+            "reqs": int(m.reqs),
+            "remote": int(m.remote),
+            "l1_hit": int(m.l1_hit),
+            "l1_miss": int(m.l1_miss),
+            "l2_hit": int(m.l2_hit),
+            "l2_wb": int(m.l2_wb),
+            "ic_hit": int(m.ic_hit),
+            "hbm": int(m.hbm),
+            "stalls": dict(m.stalls or {}),
+            "fabric_telemetry": dict(m.fabric_telemetry or {}),
+            "bundle_meta": {
+                "cpu_arch": bundle["cpu_arch"],
+                "num_ranks_simulated": bundle["num_ranks_simulated"],
+                "active_ranks": bundle["active_ranks"],
+                "sim_scale": bundle["sim_scale"],
+            },
+        }
+
+
+def run_microarch_io_study(
+    raw_config: Optional[Dict[str, Any]] = None,
+    *,
+    sim_scale: str = "full",
+    max_ranks: int = 4,
+    fidelity: str = "fast",
+) -> Dict[str, Any]:
+    """Execute real instruction-level scale-up IO simulation via `heterosim_cpu`."""
+    cfg = IoStudyConfig.from_dict(raw_config)
+    hw = HARDWARE_PROFILES[cfg.hardware_id]
+    routing = generate_routing_schedule(cfg)
+    va = synthesize_va_layout(cfg, hw, routing)
+    primary = _run_one_microarch_case(
+        cfg, sim_scale=sim_scale, max_ranks=max_ranks, fidelity=fidelity
+    )
+    return {
+        "schema": "hsim.io_microarch_study.v1",
+        "engine": "microarch",
+        "config": cfg.to_dict(),
+        "hardware": hw,
+        "kernel_meta": KERNEL_PATH_META[cfg.kernel_path],
+        "routing": routing,
+        "va_layout": va,
+        "result": primary,
+    }
+
+
+def run_microarch_verification_suite(raw_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Execute 6 real C++ microarchitectural mechanism checks (no analytic formulas)."""
+    cfg = IoStudyConfig.from_dict(raw_config)
+    base_ar = IoStudyConfig.from_dict({
+        **cfg.to_dict(),
+        "kernel_path": "custom_allreduce_1stage",
+        "num_ranks": 4,
+        "use_write_through_sync": True,
+    })
+
+    # 1. Extreme limit: --zero-io-limit 1
+    m_base = _run_one_microarch_case(base_ar)
+    m_zero = _run_one_microarch_case(base_ar, extra_cli_args=["--zero-io-limit", "1"])
+
+    # 2. Peer-to-local ablation: --force-peer-local 1
+    m_local = _run_one_microarch_case(base_ar, extra_cli_args=["--force-peer-local", "1"])
+
+    # 3. Write-through (sc0 + WG fence) vs Device Release (agent release fence flushing dirty L2)
+    mm_wt = IoStudyConfig.from_dict({
+        **cfg.to_dict(),
+        "kernel_path": "aiter_megamoe_fused",
+        "num_ranks": 4,
+        "use_write_through_sync": True,
+    })
+    mm_rel = IoStudyConfig.from_dict({
+        **mm_wt.to_dict(),
+        "use_write_through_sync": False,
+    })
+    m_mm_wt = _run_one_microarch_case(mm_wt)
+    m_mm_rel = _run_one_microarch_case(mm_rel)
+    rel_fence = (m_mm_rel["fabric_telemetry"].get("fence") or {})
+    wt_fence = (m_mm_wt["fabric_telemetry"].get("fence") or {})
+    mm_ev = (m_mm_wt["fabric_telemetry"].get("events") or {})
+    mm_pers = (m_mm_wt["fabric_telemetry"].get("persistent") or {})
+
+    # 4. MegaMoE Fused (persistent CLAIM_TICKET + CLAIM_TILE) vs Staged (mori_ep_staged)
+    staged_cfg = IoStudyConfig.from_dict({
+        **mm_wt.to_dict(),
+        "kernel_path": "mori_ep_staged",
+        "use_write_through_sync": False,
+    })
+    m_staged = _run_one_microarch_case(staged_cfg)
+
+    # 5. QoS VC isolation under concurrent KV bulk SDMA load
+    kv_iso = IoStudyConfig.from_dict({
+        **cfg.to_dict(),
+        "kernel_path": "mixed_kv_interference",
+        "num_ranks": 2,
+        "qos_vc_isolation": True,
+        "bg_kv_gbps": 400.0,
+    })
+    kv_shared = IoStudyConfig.from_dict({**kv_iso.to_dict(), "qos_vc_isolation": False})
+    m_kv_iso = _run_one_microarch_case(kv_iso)
+    m_kv_shared = _run_one_microarch_case(kv_shared)
+    q_iso = (m_kv_iso["fabric_telemetry"].get("qos") or {})
+    q_sh = (m_kv_shared["fabric_telemetry"].get("qos") or {})
+
+    z_topo = (m_zero["fabric_telemetry"].get("topology") or {})
+    checks = [
+        {
+            "id": "zero_io_limit",
+            "title": "Extreme Limit (--zero-io-limit 1)",
+            "status": "pass" if (
+                m_zero["cycles"] < m_base["cycles"]
+                and int(z_topo.get("scoreboard_stall_cycles", 0)) == 0
+                and int(z_topo.get("queue_cycles", 0)) == 0
+            ) else "fail",
+            "measured": f"base={m_base['cycles']} cyc (remote={m_base['remote']}) vs zero_io={m_zero['cycles']} cyc (fab_stall={z_topo.get('scoreboard_stall_cycles', 0)}, fab_q={z_topo.get('queue_cycles', 0)})",
+        },
+        {
+            "id": "peer_to_local_ablation",
+            "title": "Peer-to-Local Ablation (--force-peer-local 1)",
+            "status": "pass" if (m_local["remote"] == 0 and m_local["cycles"] < m_base["cycles"]) else "fail",
+            "measured": f"peer={m_base['cycles']} cyc (remote={m_base['remote']}) vs local={m_local['cycles']} cyc (remote={m_local['remote']})",
+        },
+        {
+            "id": "fence_write_through_vs_release",
+            "title": "Write-Through WG Fence vs Agent Release Fence (Dirty L2 WB)",
+            "status": "pass" if (int(rel_fence.get("wb_lines", 0)) > 0 and m_mm_rel["cycles"] > m_mm_wt["cycles"]) else "fail",
+            "measured": f"wt={m_mm_wt['cycles']} cyc (wb={wt_fence.get('wb_lines', 0)}) vs rel={m_mm_rel['cycles']} cyc (wb={rel_fence.get('wb_lines', 0)}, fence_stall={rel_fence.get('stall_cycles', 0)})",
+        },
+        {
+            "id": "causal_sync_and_persistent_claims",
+            "title": "Causal Signal Delivery & Persistent Ticket/Tile Claims",
+            "status": "pass" if (
+                int(mm_ev.get("wakes", 0)) == int(mm_ev.get("waits", 0))
+                and int(mm_ev.get("timeouts", 0)) == 0
+                and int(mm_pers.get("tickets", 0)) > 0
+                and int(mm_pers.get("tiles", 0)) > 0
+            ) else "fail",
+            "measured": f"waits={mm_ev.get('waits', 0)} wakes={mm_ev.get('wakes', 0)} timeouts={mm_ev.get('timeouts', 0)} | tickets={mm_pers.get('tickets', 0)} tiles={mm_pers.get('tiles', 0)}",
+        },
+        {
+            "id": "megamoe_fused_vs_staged_real",
+            "title": "MegaMoE Fused vs MORI-EP Staged (Real C++ Execution)",
+            "status": "pass" if m_mm_wt["cycles"] < m_staged["cycles"] else "fail",
+            "measured": f"fused={m_mm_wt['cycles']} cyc ({m_mm_wt['wall_us']} us) vs staged={m_staged['cycles']} cyc ({m_staged['wall_us']} us) -> {m_staged['cycles']/max(1, m_mm_wt['cycles']):.2f}x",
+        },
+        {
+            "id": "qos_vc_isolation_kv_bulk",
+            "title": "QoS VC Isolation Under Concurrent Bulk KV SDMA",
+            "status": "pass" if (
+                int(q_iso.get("vc0_queue_cycles", 0)) <= int(q_sh.get("vc0_queue_cycles", 0))
+                and m_kv_iso["cycles"] <= m_kv_shared["cycles"]
+            ) else "fail",
+            "measured": f"iso={m_kv_iso['cycles']} cyc (vc0_q={q_iso.get('vc0_queue_cycles', 0)}) vs shared={m_kv_shared['cycles']} cyc (vc0_q={q_sh.get('vc0_queue_cycles', 0)})",
+        },
+    ]
+
+    # 7. NUNA 4-IOD (MI300X) vs 2-IOD (MI355X) vs locality_aware port hash
+    nuna_base = IoStudyConfig.from_dict({
+        **cfg.to_dict(),
+        "kernel_path": "custom_allreduce_1stage",
+        "num_ranks": 4,
+        "address_port_hash": "low_bits_baseline",
+        "memory_partition": "NPS1",
+    })
+    m_nu_300 = _run_one_microarch_case(IoStudyConfig.from_dict({**nuna_base.to_dict(), "hardware_id": "cdna3_mi300x_xgmi"}))
+    m_nu_355 = _run_one_microarch_case(IoStudyConfig.from_dict({**nuna_base.to_dict(), "hardware_id": "cdna4_mi355x_xgmi"}))
+    m_nu_loc = _run_one_microarch_case(IoStudyConfig.from_dict({
+        **nuna_base.to_dict(),
+        "hardware_id": "cdna3_mi300x_xgmi",
+        "address_port_hash": "nuna_locality_aware",
+    }))
+    nu_300 = (m_nu_300["fabric_telemetry"].get("nuna") or {})
+    nu_355 = (m_nu_355["fabric_telemetry"].get("nuna") or {})
+    nu_loc = (m_nu_loc["fabric_telemetry"].get("nuna") or {})
+    checks.append({
+        "id": "nuna_4iod_vs_2iod_dispersion",
+        "title": "NUNA 4-IOD (MI300X) vs 2-IOD (MI355X) & Locality-Aware Hash",
+        "status": "pass" if (
+            int(nu_300.get("cross", 0)) > 0
+            and int(nu_loc.get("cross", 0)) == 0
+            and int(nu_300.get("hop_cycles", 0)) > int(nu_355.get("hop_cycles", 0))
+        ) else "fail",
+        "measured": (
+            f"MI300X_4IOD(cross={nu_300.get('cross', 0)}, hop={nu_300.get('hop_cycles', 0)}) vs "
+            f"MI355X_2IOD(cross={nu_355.get('cross', 0)}, hop={nu_355.get('hop_cycles', 0)}) vs "
+            f"loc_hash(cross={nu_loc.get('cross', 0)})"
+        ),
+    })
+
+    # 8. SDMA 4-stage breakdown (4 KB vs 2 MB) + SDMA_BCST / SDMA_ATOMIC commands
+    sdma_4k_cfg = IoStudyConfig.from_dict({
+        **cfg.to_dict(),
+        "kernel_path": "sdma_4stage_bench",
+        "transport": "sdma",
+        "num_ranks": 4,
+    })
+    m_sd_4k = _run_one_microarch_case(sdma_4k_cfg, sdma_msg_bytes=4096, include_sdma_cmds=False)
+    m_sd_2m = _run_one_microarch_case(sdma_4k_cfg, sdma_msg_bytes=2 * 1024 * 1024, include_sdma_cmds=True)
+    ss_4k = (m_sd_4k["fabric_telemetry"].get("sdma_stages") or {})
+    ss_2m = (m_sd_2m["fabric_telemetry"].get("sdma_stages") or {})
+
+    def _non_copy_frac(ss: Dict[str, Any]) -> float:
+        tot = max(1, sum(int(ss.get(k, 0)) for k in ("ctrl", "sched", "copy", "sync")))
+        return (int(ss.get("ctrl", 0)) + int(ss.get("sched", 0)) + int(ss.get("sync", 0))) / tot
+
+    nc_4k = _non_copy_frac(ss_4k)
+    nc_2m = _non_copy_frac(ss_2m)
+    checks.append({
+        "id": "sdma_4stage_crossover_and_cmds",
+        "title": "SDMA 4-Stage Non-Copy Share (4KB vs 2MB) & BCST/ATOMIC",
+        "status": "pass" if (
+            nc_4k > 0.5
+            and nc_2m < 0.3
+            and int(ss_2m.get("bcst", 0)) >= 1
+            and int(ss_2m.get("atomic", 0)) >= 1
+        ) else "fail",
+        "measured": f"4KB_non_copy={nc_4k*100:.1f}% vs 2MB_non_copy={nc_2m*100:.1f}% | bcst={ss_2m.get('bcst', 0)} atomic={ss_2m.get('atomic', 0)}",
+    })
+
+    # 9. Routing skew (hot_experts vs uniform) & EPLB redundant experts
+    rt_hot = generate_routing_schedule(IoStudyConfig.from_dict({
+        **cfg.to_dict(), "tokens_per_rank": 64, "routing_dist": "hot_experts", "eplb_enabled": False
+    }))
+    rt_uni = generate_routing_schedule(IoStudyConfig.from_dict({
+        **cfg.to_dict(), "tokens_per_rank": 64, "routing_dist": "uniform", "eplb_enabled": False
+    }))
+    rt_eplb = generate_routing_schedule(IoStudyConfig.from_dict({
+        **cfg.to_dict(), "tokens_per_rank": 64, "routing_dist": "hot_experts", "eplb_enabled": True, "redundant_experts": 32
+    }))
+    checks.append({
+        "id": "routing_skew_and_eplb_real",
+        "title": "Routing Skew (Hot 4@75% vs Uniform) & EPLB Incast Drop",
+        "status": "pass" if (
+            rt_hot["rank_incast_max_mean"] > rt_uni["rank_incast_max_mean"]
+            and rt_eplb["physical_expert_max_mean"] < rt_hot["physical_expert_max_mean"]
+        ) else "fail",
+        "measured": (
+            f"incast hot={rt_hot['rank_incast_max_mean']}x vs uni={rt_uni['rank_incast_max_mean']}x | "
+            f"expert skew hot={rt_hot['physical_expert_max_mean']}x -> eplb={rt_eplb['physical_expert_max_mean']}x"
+        ),
+    })
+
+    # 10. Real container-extracted all_reduce.co Comm-IR lowered to .htr & executed on heterosim_cpu
+    import tempfile
+    from modules.kernel_isa.src.dwarf_comm_extractor import lower_comm_ir_to_htr
+    from modules.microarch import MicroarchRunner
+    from contracts import TraceJob
+    runner_ar = MicroarchRunner(threads=2)
+    with tempfile.TemporaryDirectory() as td_ar:
+        b_ar = lower_comm_ir_to_htr("all_reduce_co", td_ar, num_ranks=4, hw_id=cfg.hardware_id)
+        m_ar = runner_ar.run(TraceJob(
+            arch=b_ar["cpu_arch"], mode="fast", htr_path=b_ar["htr_path"],
+            extra_args=["--fabric-topology", b_ar["routes_path"]],
+        ))
+        m_ar_z = runner_ar.run(TraceJob(
+            arch=b_ar["cpu_arch"], mode="fast", htr_path=b_ar["htr_path"],
+            extra_args=["--fabric-topology", b_ar["routes_path"], "--zero-io-limit", "1"],
+        ))
+    ar_ev = ((m_ar.fabric_telemetry or {}).get("events") or {})
+    checks.append({
+        "id": "real_allreduce_co_ir_execution",
+        "title": "Real Container all_reduce.co Comm-IR Lowered & Executed",
+        "status": "pass" if (
+            int(ar_ev.get("wakes", 0)) == int(ar_ev.get("waits", 0))
+            and int(ar_ev.get("timeouts", 0)) == 0
+            and int(m_ar_z.cycles) < int(m_ar.cycles)
+        ) else "fail",
+        "measured": (
+            f"all_reduce_co base={m_ar.cycles} cyc vs zero_io={m_ar_z.cycles} cyc | "
+            f"waits={ar_ev.get('waits', 0)} wakes={ar_ev.get('wakes', 0)} timeouts={ar_ev.get('timeouts', 0)}"
+        ),
+    })
+
+    return {
+        "schema": "hsim.io_microarch_verification.v1",
+        "engine": "microarch",
+        "checks": checks,
+        "summary": {
+            "passed": sum(1 for c in checks if c["status"] == "pass"),
+            "total": len(checks),
+        },
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="HeteroSim-GPU S4-S7 Unified Scale-Up IO Modeling CLI")
-    ap.add_argument("--action", choices=["run", "verify", "perfetto"], default="run")
+    ap.add_argument("--action", choices=["run", "verify", "perfetto", "astrasim3", "inventory"], default="run")
+    ap.add_argument("--engine", choices=["analytic", "microarch"], default=None)
     ap.add_argument("--config-json", default="", help="JSON string or file path with IoStudyConfig")
     args = ap.parse_args(argv)
 
@@ -1192,12 +1715,53 @@ def main(argv: Optional[List[str]] = None) -> int:
             with open(args.config_json, "r", encoding="utf-8") as f:
                 raw_cfg = json.load(f)
 
-    if args.action == "verify":
-        out = run_verification_suite(raw_cfg)
-    elif args.action == "perfetto":
-        out = build_perfetto_trace(raw_cfg)
+    eff_engine = args.engine or str(raw_cfg.get("engine") or "analytic")
+    sim_scale = str(raw_cfg.get("sim_scale") or "full")
+
+    if args.action == "inventory":
+        import os
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        inv_path = os.path.join(repo_root, "docs", "IO_M0_INVENTORY.json")
+        inv_data: Dict[str, Any] = {}
+        if os.path.exists(inv_path):
+            with open(inv_path, "r", encoding="utf-8") as f:
+                inv_data = json.load(f)
+        from modules.kernel_isa.src.mori_megamoe_extractor import load_extracted_image_profiles
+        ext = load_extracted_image_profiles()
+        out = {
+            "schema": "hsim.m0_inventory_summary.v1",
+            "inventory": inv_data,
+            "extracted_profiles_summary": {
+                "present": ext.get("present", True),
+                "source_image": ext.get("source_image", ""),
+                "source_commits": ext.get("source_commits", {}),
+                "flydsl_dispatch_rules": len((ext.get("flydsl_megamoe_tuning") or {}).get("dispatch") or []),
+                "flydsl_combine_rules": len((ext.get("flydsl_megamoe_tuning") or {}).get("combine") or []),
+                "flydsl_kernel_signatures": {
+                    k: v for k, v in (ext.get("flydsl_kernel_signatures") or {}).items() if k != "sync_snippets"
+                },
+                "mori_epv2_signatures": ext.get("mori_epv2_signatures") or {},
+                "dwarf_probe": ext.get("dwarf_probe") or {},
+            },
+        }
+    elif args.action == "astrasim3":
+        from modules.kernel_isa.src.io_calibration_interfaces import export_astrasim3_workload
+        study = run_microarch_io_study(raw_cfg, sim_scale=sim_scale) if eff_engine == "microarch" else run_io_cosim_study(raw_cfg)
+        out = export_astrasim3_workload(study)
+    elif eff_engine == "microarch":
+        if args.action == "verify":
+            out = run_microarch_verification_suite(raw_cfg)
+        elif args.action == "perfetto":
+            out = build_perfetto_trace(raw_cfg, engine="microarch")
+        else:
+            out = run_microarch_io_study(raw_cfg, sim_scale=sim_scale)
     else:
-        out = run_io_cosim_study(raw_cfg)
+        if args.action == "verify":
+            out = run_verification_suite(raw_cfg)
+        elif args.action == "perfetto":
+            out = build_perfetto_trace(raw_cfg, engine="analytic")
+        else:
+            out = run_io_cosim_study(raw_cfg)
 
     print(json.dumps(out))
     return 0

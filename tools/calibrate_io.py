@@ -259,6 +259,10 @@ def main(argv=None) -> int:
     ap.add_argument("--template", action="store_true", help="Print a measurements template JSON and exit")
     ap.add_argument("--template-arch", default="mi355x")
     ap.add_argument("--sharp-template", action="store_true", help="Print SHARP fabric microbenchmark template JSON and exit")
+    ap.add_argument("--scaleup-template", action="store_true", help="Print B1-B7 scale-up IO microbenchmark template JSON and exit")
+    ap.add_argument("--validate-scaleup", default="", help="Validate a B1-B7 scale-up IO benchmark JSON file and exit")
+    ap.add_argument("--fit-va", default="", help="Fit S4 VA parameters from an omniprobe/rocprofv3 address CSV and exit")
+    ap.add_argument("--parse-att", default="", help="Parse rocprofv3 --att code.json into stall calibration JSON and exit")
     ap.add_argument("--regress-axis2-axis7", action="store_true", help="Run IO-level Axis 2/7 regression")
     ap.add_argument("--io-cal-file", default="", help="Calibration file for --regress-axis2-axis7")
     ap.add_argument("--no-io-cal", action="store_true")
@@ -270,12 +274,31 @@ def main(argv=None) -> int:
     if args.sharp_template:
         print(json.dumps(sharp_microbenchmark_template(args.template_arch), indent=2, ensure_ascii=False))
         return 0
+    if args.scaleup_template:
+        from modules.kernel_isa.src.io_calibration_interfaces import scaleup_b1_b7_template
+        print(json.dumps(scaleup_b1_b7_template(args.arch or args.template_arch), indent=2, ensure_ascii=False))
+        return 0
+    if args.validate_scaleup:
+        from modules.kernel_isa.src.io_calibration_interfaces import validate_b1_b7_measurements
+        with open(args.validate_scaleup, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        res = validate_b1_b7_measurements(payload)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("valid") else 1
+    if args.fit_va:
+        from modules.kernel_isa.src.io_calibration_interfaces import fit_va_trace_csv
+        print(json.dumps(fit_va_trace_csv(args.fit_va), indent=2, ensure_ascii=False))
+        return 0
+    if args.parse_att:
+        from modules.kernel_isa.src.io_calibration_interfaces import parse_rocprof_att_code_json
+        print(json.dumps(parse_rocprof_att_code_json(args.parse_att), indent=2, ensure_ascii=False))
+        return 0
     if args.regress_axis2_axis7:
         res = axis2_axis7_io_regression(args.io_cal_file or None, no_io_cal=bool(args.no_io_cal))
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
     if not args.measurements:
-        ap.error("--measurements is required unless --template/--sharp-template/--regress-axis2-axis7 is used")
+        ap.error("--measurements is required unless --template/--sharp-template/--scaleup-template/--validate-scaleup/--fit-va/--parse-att/--regress-axis2-axis7 is used")
     if not args.out and not args.dry_run:
         ap.error("--out is required (or pass --dry-run)")
     with open(args.base, "r", encoding="utf-8") as f:
