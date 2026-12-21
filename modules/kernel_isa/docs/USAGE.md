@@ -233,3 +233,27 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
 - ATen 特化是“按 dtype/模板符号匹配到的真实实例”；同一 op 多个 dtype 时 `aten_ops[*].variants` 给出每个变体的 co/htr/指令数（如 `_to_copy` 的 bf16/fp32 两份）。ATen `add_.Scalar` 的 630 条指令中约 3 条为未识别编码（99.5%），其余均 100%。
 - Triton 绑定按实际 `group_size=128`（DeepSeek-R1 FP8 blockwise 默认）实例化；不同 hidden/group_size 会改变 `BLOCK` 展开。
 - 所有 `.htr` 可被 `heterosim_cpu --trace <htr>` 直接加载；`isa_path.json` 的 `context` 记录全部派生参数，`gaps` 列出未解析项及原因。
+
+## 9. Scale-Up IO 增强（v0.2）Studio、提取与验证工具
+
+```bash
+# 1) S4-S7 IO Modeling Studio（--engine analytic|microarch；--action run|verify|perfetto|astrasim3|inventory）
+python3 -m modules.kernel_isa.src.io_modeling_studio --action run --engine microarch --config-json '{"hardware_id":"cdna4_mi355x_xgmi","kernel_path":"aiter_megamoe_fused","num_ranks":4}'
+python3 -m modules.kernel_isa.src.io_modeling_studio --action verify --engine microarch
+python3 -m modules.kernel_isa.src.io_modeling_studio --action astrasim3 --engine microarch
+python3 -m modules.kernel_isa.src.io_modeling_studio --action inventory
+
+# 2) 从本地 ROCm 推理镜像刷新 M0 盘点、FlyDSL/MORI 调优缓存与 DWARF Comm-IR 缓存
+python3 tools/io_m0_inventory.py
+python3 modules/kernel_isa/src/mori_megamoe_extractor.py --extract-from-image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915
+python3 modules/kernel_isa/src/dwarf_comm_extractor.py --extract-from-image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915
+
+# 3) 生成 M5/M6 综合验证报告与 Scale-Up 架构 DSE 报告
+python3 tools/io_m6_validation_report.py
+python3 tools/io_dse_report.py
+
+# 4) 真机标定接口 CLI（详见 docs/IO_REAL_HARDWARE_INTERFACES.md）
+python3 tools/calibrate_io.py --scaleup-template --arch mi355x
+python3 tools/calibrate_io.py --fit-va modules/kernel_isa/assets/sample_rocprofv3/omniprobe_addr_coalesced.csv
+python3 tools/calibrate_io.py --parse-att modules/kernel_isa/assets/sample_rocprofv3/real_rcv_att/code.json
+```

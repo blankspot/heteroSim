@@ -1,6 +1,6 @@
 # HeteroSim-GPU IO 增强方案（v0.2）M5/M6 综合验证报告
 
-> 生成时间：2026-12-21T05:11:04.639482+00:00  
+> 生成时间：2026-12-21T05:39:33.428577+00:00  
 > 数据状态：`status = uncalibrated_estimate`（全部由真实 C++ `heterosim_cpu` 与本地推理镜像静态提取生成）  
 > **边界声明**：在未导入目标平台真实 B1–B7 微基准前，本报告仅验证**相对加速比、瓶颈排序与方向性趋势**，不承诺真机绝对微秒精度。
 
@@ -10,9 +10,9 @@
 | :--- | :--- | :---: | :--- |
 | `zero_io_limit` | Extreme Limit (--zero-io-limit 1) | **PASS** | `base=15852 cyc (remote=1728) vs zero_io=6888 cyc (fab_stall=0, fab_q=0)` |
 | `peer_to_local_ablation` | Peer-to-Local Ablation (--force-peer-local 1) | **PASS** | `peer=15852 cyc (remote=1728) vs local=7928 cyc (remote=0)` |
-| `fence_write_through_vs_release` | Write-Through WG Fence vs Agent Release Fence (Dirty L2 WB) | **PASS** | `wt=23664 cyc (wb=0) vs rel=26345 cyc (wb=131, fence_stall=5621)` |
-| `causal_sync_and_persistent_claims` | Causal Signal Delivery & Persistent Ticket/Tile Claims | **PASS** | `waits=52 wakes=52 timeouts=0 | tickets=64 tiles=128` |
-| `megamoe_fused_vs_staged_real` | MegaMoE Fused vs MORI-EP Staged (Real C++ Execution) | **PASS** | `fused=23664 cyc (9.86 us) vs staged=55839 cyc (23.27 us) -> 2.36x` |
+| `fence_write_through_vs_release` | Write-Through WG Fence vs Agent Release Fence (Dirty L2 WB) | **PASS** | `wt=23696 cyc (wb=0) vs rel=26345 cyc (wb=132, fence_stall=5837)` |
+| `causal_sync_and_persistent_claims` | Causal Signal Delivery & Persistent Ticket/Tile Claims | **PASS** | `waits=52 wakes=52 timeouts=0 | tickets=64 tiles=160` |
+| `megamoe_fused_vs_staged_real` | MegaMoE Fused vs MORI-EP Staged (Real C++ Execution) | **PASS** | `fused=23696 cyc (9.87 us) vs staged=55839 cyc (23.27 us) -> 2.36x` |
 | `qos_vc_isolation_kv_bulk` | QoS VC Isolation Under Concurrent Bulk KV SDMA | **PASS** | `iso=169603 cyc (vc0_q=16080410) vs shared=173191 cyc (vc0_q=20034204)` |
 | `nuna_4iod_vs_2iod_dispersion` | NUNA 4-IOD (MI300X) vs 2-IOD (MI355X) & Locality-Aware Hash | **PASS** | `MI300X_4IOD(cyc=109714, cross=384, hop=30720) vs MI355X_2IOD(cyc=123552, cross=256, hop=15360) vs loc_hash(cyc=106974, cross=0)` |
 | `sdma_4stage_crossover_and_cmds` | SDMA 4-Stage Non-Copy Share, LSA->SDMA Crossover & BCST/ATOMIC | **PASS** | `4KB(LSA=9240 vs SDMA=10724, nc=63.5%) | 2MB(LSA=1676760 vs SDMA=132512, nc=3.5%) | bcst=4 atomic=4` |
@@ -81,7 +81,7 @@
 
 | 同步模式 | Fused cyc | Staged cyc | 加速比 | Fused 更优 |
 | :--- | ---: | ---: | ---: | :---: |
-| `write_through` | 23664 | 55839 | 2.36× | PASS |
+| `write_through` | 23696 | 55839 | 2.36× | PASS |
 | `agent_release` | 26345 | 55839 | 2.12× | PASS |
 
 ## 7. M6 ASTRA-sim 3.0 原语对齐与定性交叉校验（Spearman ρ = `1.0`）
@@ -90,6 +90,6 @@
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | `custom_allreduce_1stage` | `lsa` | 6.61 | 12.7 | 4 | 688128 |
 | `custom_allreduce_2stage` | `lsa` | 7.83 | 15.71 | 4 | 344064 |
-| `aiter_megamoe_fused` | `lsa` | 9.86 | 391.39 | 4 | 9956557 |
+| `aiter_megamoe_fused` | `lsa` | 9.87 | 391.39 | 4 | 9956557 |
 | `mori_ep_staged` | `lsa` | 23.27 | 484.01 | 4 | 9956557 |
-| `mori_ep_staged` | `sdma` | 50.7 | 487.48 | 5 | 9956557 |
+| `mori_ep_staged` | `sdma` | 50.72 | 487.48 | 5 | 9956557 |

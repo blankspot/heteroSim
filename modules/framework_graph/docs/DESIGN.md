@@ -24,6 +24,8 @@ modules/framework_graph/
 │   ├── adapter.py           # BUILTIN_MODELS, FRAMEWORK_PROFILES, load_hf_config, compute_model_hbm_budget
 │   ├── image_extractor.py   # Docker/rootfs AST 提取 + SGLang/vLLM/AITER CLI & Env 完整解析器
 │   ├── dryrun_tracer.py     # PyTorch meta dry-run / rocprofv3 CSV / HF-config DAG 生成与 manifest 绑定
+│   ├── kernel_registry_probe.py # 无 GPU 枚举 SGLang sglang.kernels 注册表元数据
+│   ├── sglang_exec_probe.py # 无 GPU 静态提取 SGLang DeepSeek 前向路径、HIP Graph 与 sim_overrides
 │   └── pipeline.py          # build_framework_bundle(mode="cycle"|"fast") -> FrameworkBundle
 ├── assets/
 │   ├── profiles/            # 7 份标准化实测框架基准 Profile JSON

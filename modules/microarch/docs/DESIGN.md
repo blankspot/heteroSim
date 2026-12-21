@@ -32,18 +32,21 @@ modules/microarch/
 │   ├── hsim_trace.h            # .htr 指令流与 rocprofv3 动态地址流加载器
 │   ├── hsim_io_engine.h        # C++ Die 级 flow/packet IO 仿真与 DCQCN/QCN/PFC/共享缓冲引擎
 │   ├── hsim_cosim.h            # C++ 联合 compute/comm 时间轴与 scoreboard/cycle-clock 引擎
+│   ├── hsim_fabric.h           # TopologyFabric 多跳路由、QoS VC0/VC1 隔离与 IF 原子串行化
 │   └── main.cpp                # CLI 驱动、内置合成微基准与指标输出
 ├── config/
 │   ├── calibration.json        # 硬件机理级标定参数（非按算子拟合）
 │   └── calibration_io.json     # 独立 IO / 网络 / 一致性 / DCQCN / SHARP / 能耗标定参数（含 provenance）
 ├── python/
-│   ├── runner.py               # MicroarchRunner：TraceJob -> MicroarchMetrics
+│   ├── runner.py               # MicroarchRunner：TraceJob -> MicroarchMetrics（含全部 fabric_telemetry 解析）
 │   ├── analyzer.py             # 独立瓶颈分析与 cycle vs fast 对比器
 │   ├── compute.py              # L1-compute：按 Die 评估 ComputeTrace
 │   ├── memio.py                # L1-memio：Die 级内存/互联/网络仿真、一致性协议与 C++ 桥接
 │   ├── cosim.py                # L1-cosim：联合计算/通信时间轴、scoreboard 与 packet 固定点反馈
+│   ├── fabric_topology.py      # SystemTopology -> fabric_routes.json 导出器
+│   ├── htr_memio_bridge.py     # .htr -> MemRequestStream/FabricMessageStream 翻译桥
 │   └── cli.py                  # 独立 CLI 入口
-└── tests/                      # regress.sh, baseline.json, test_microarch.py 等
+└── tests/                      # regress.sh, baseline.json, test_microarch.py, test_io_enhancements.py 等
 ```
 
 ---
@@ -113,3 +116,13 @@ modules/microarch/
 - **Co-sim 周期时钟、Scoreboard 与 Packet 固定点反馈**：`python/cosim.py` + `src/hsim_cosim.h` 支持 `clock="us"|"cycle"`、`wait_flows`/`load_issue_us` 任务停顿统计以及 `fabric_fidelity="packet"` 迭代收敛反馈。
 - **一致性完整性**：`python/memio.py` 新增有界目录硬件队列与背压、L0 region + L1 line 多级 Probe Filter 以及 `sc|tso|rcpc|relaxed` 内存一致性模型与观测违例检查。
 - **QCN/PFC/交换机共享缓冲**：`python/memio.py` + `src/hsim_io_engine.h` 同步实现 QCN 状态机（active/fast_recovery/hyper_increase）、PFC 8 优先级隔离与 wait-for 环死锁检测、权威 `switch_dies` 共享缓冲池与 XOFF/XON 触发。
+
+## 10. 第五轮增强：Scale-Up 因果同步、Fence、Persistent 领取、4 阶段 SDMA、QoS VC 与 NUNA（2026-12-21）
+
+- **因果信号投递与空转快进**：`ST ... signal=<val>` 在 `apply_done()` 的真实到达周期 `d.t` 投递信号；当全部存活 wave 处于纯阻塞 `BR_EVENT` 时自动快进至下一个事件时刻。
+- **显式 Fence 与脏 L2 回写**：新增 `OP_FENCE`（`FENCE scope=wg|agent|system sem=acq|rel|acq_rel`）；`CpuBackend::flush_xcd_l2_dirty()` 扫描并冲刷脏 L2 行至 `REQ_WB`，输出 `[Fence] ops/wb_lines/stall_cycles`。
+- **Persistent Kernel 动态领取**：新增 `OP_CLAIM_TICKET` / `OP_CLAIM_TILE` 与 `--routing-plan <json>`，在单线程 `apply_done()` 按到达顺序确定性推进计数器与 XCD 分条带 tile，输出 `[Persistent] tickets/tiles`。
+- **多引擎 4 阶段 SDMA 与扩展指令**：每 GPU `sdma_engines` 引擎池（默认 16，最早空闲调度），新增 `OP_SDMA_POLL`、`OP_SDMA_BCST`、`OP_SDMA_ATOMIC` 及 4 阶段参数（`--sdma-ctrl-cyc`/`--sdma-doorbell`/`--sdma-tlb-cyc`/`--sdma-signal-cyc`），输出 `[SDMAStages] ctrl/sched/copy/sync | bcst/atomic`。
+- **QoS VC0/VC1 隔离**：`hsim_fabric.h` 支持 `qos_vc_isolation`（`--qos-vc-isolation 0|1`），按 `vc=lat` (VC0) 与 `vc=bulk` (VC1) 独立排队，输出 `[FabricQoS]`。
+- **NUNA 多 IOD 路由与远端延迟分布**：`FabricFeedbackBackend` 新增 `--nuna-iods 2|4`、`--nuna-port-hash 0|1`、`--nuna-nps 1|2|4`、`--nuna-hop-cyc` 与 `--remote-lat-stats 1`，输出 `[NunaStats]` 与 `[RemoteLatency]`（min/p50/p99/max/dispersion）。
+- **极端自检开关**：`--zero-io-limit 1` 与 `--force-peer-local 1`（所有新增开关默认 `0`，确保 7/7 golden 与窗口不变性完全一致）。

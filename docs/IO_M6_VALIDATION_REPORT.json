@@ -1,6 +1,6 @@
 {
   "schema": "hsim.io_m6_validation_report.v1",
-  "generated_at": "2026-12-21T05:11:04.639482+00:00",
+  "generated_at": "2026-12-21T05:39:33.428577+00:00",
   "status": "uncalibrated_estimate",
   "verification_10": {
     "schema": "hsim.io_microarch_verification.v1",
@@ -22,19 +22,19 @@
         "id": "fence_write_through_vs_release",
         "title": "Write-Through WG Fence vs Agent Release Fence (Dirty L2 WB)",
         "status": "pass",
-        "measured": "wt=23664 cyc (wb=0) vs rel=26345 cyc (wb=131, fence_stall=5621)"
+        "measured": "wt=23696 cyc (wb=0) vs rel=26345 cyc (wb=132, fence_stall=5837)"
       },
       {
         "id": "causal_sync_and_persistent_claims",
         "title": "Causal Signal Delivery & Persistent Ticket/Tile Claims",
         "status": "pass",
-        "measured": "waits=52 wakes=52 timeouts=0 | tickets=64 tiles=128"
+        "measured": "waits=52 wakes=52 timeouts=0 | tickets=64 tiles=160"
       },
       {
         "id": "megamoe_fused_vs_staged_real",
         "title": "MegaMoE Fused vs MORI-EP Staged (Real C++ Execution)",
         "status": "pass",
-        "measured": "fused=23664 cyc (9.86 us) vs staged=55839 cyc (23.27 us) -> 2.36x"
+        "measured": "fused=23696 cyc (9.87 us) vs staged=55839 cyc (23.27 us) -> 2.36x"
       },
       {
         "id": "qos_vc_isolation_kv_bulk",
@@ -463,7 +463,7 @@
     "megamoe_fusion_sweep": [
       {
         "sync_mode": "write_through",
-        "fused_cycles": 23664,
+        "fused_cycles": 23696,
         "staged_cycles": 55839,
         "speedup": 2.36,
         "fused_wins": true
@@ -501,8 +501,8 @@
       {
         "kernel_path": "aiter_megamoe_fused",
         "transport": "lsa",
-        "heterosim_cpu_cycles": 23664,
-        "heterosim_cpu_us": 9.86,
+        "heterosim_cpu_cycles": 23696,
+        "heterosim_cpu_us": 9.87,
         "analytic_us": 391.39,
         "astrasim3_primitives_per_rank": 4,
         "astrasim3_bytes_per_rank": 9956557
@@ -519,8 +519,8 @@
       {
         "kernel_path": "mori_ep_staged",
         "transport": "sdma",
-        "heterosim_cpu_cycles": 121668,
-        "heterosim_cpu_us": 50.7,
+        "heterosim_cpu_cycles": 121732,
+        "heterosim_cpu_us": 50.72,
         "analytic_us": 487.48,
         "astrasim3_primitives_per_rank": 5,
         "astrasim3_bytes_per_rank": 9956557

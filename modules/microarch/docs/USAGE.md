@@ -283,3 +283,27 @@ print(res["metadata"]["total_cycles"], res["metadata"]["scoreboard_stall_us"], r
 
 - 内存一致性模型可通过 `MemRequestStream.metadata["memory_model"]` 或 `calibration_io.json` 的 `defaults.coherence.memory_model` 配置（`none|relaxed|sc|tso|rcpc`）；`MemRequest.metadata["observed_after"]` 用于违例检测。
 - PFC 优先级通过 `FabricMessage.metadata["pfc_priority"]`（0..7）指定，配合 `calibration_io.json` 的 `defaults.dcqcn` 控制 QCN 状态机、死锁检测与交换机共享缓冲池。
+
+## 8. 第五轮新增 Scale-Up IO 增强参数与 `.htr` 原语（v0.2）
+
+```bash
+# 运行带 4 阶段 SDMA、QoS VC 隔离、NUNA 多 IOD 路由与远端延迟分位数统计的 .htr 轨迹
+./modules/microarch/heterosim_cpu --arch mi300x-8g --fidelity fast --threads 2 \
+  --trace comm.htr --fabric-topology /tmp/fabric_routes.json \
+  --routing-plan /tmp/routing_plan.json \
+  --sdma-engines 16 --sdma-ctrl-cyc 300 --sdma-doorbell 1800 --sdma-tlb-cyc 450 --sdma-signal-cyc 900 \
+  --qos-vc-isolation 1 \
+  --nuna-iods 4 --nuna-port-hash 0 --nuna-nps 1 --nuna-hop-cyc 60 \
+  --remote-lat-stats 1
+```
+
+| 类别 | CLI 参数 / `.htr` 原语 | 输出遥测块 |
+| :--- | :--- | :--- |
+| 显式 Fence | `FENCE scope=wg\|agent\|system sem=acq\|rel\|acq_rel` | `[Fence] ops=... wb_lines=... stall_cycles=...` |
+| Persistent 动态领取 | `CLAIM_TICKET`、`CLAIM_TILE` + `--routing-plan <json>` | `[Persistent] tickets=... tiles=...` |
+| 4 阶段 SDMA 与扩展指令 | `SDMA_POLL`、`SDMA_BCST`、`SDMA_ATOMIC`、`--sdma-engines`、`--sdma-ctrl-cyc`、`--sdma-doorbell`、`--sdma-tlb-cyc`、`--sdma-signal-cyc` | `[SDMAStages] ctrl=... sched=... copy=... sync=... \| bcst=... atomic=...` |
+| QoS VC 隔离 | `vc=lat\|bulk` + `--qos-vc-isolation 0\|1` | `[FabricQoS] isolation=... vc0_queue_cycles=... vc1_queue_cycles=...` |
+| NUNA 多 IOD 与延迟分位数 | `--nuna-iods 2\|4`、`--nuna-port-hash 0\|1`、`--nuna-nps 1\|2\|4`、`--nuna-hop-cyc`、`--remote-lat-stats 1` | `[NunaStats]` 与 `[RemoteLatency] count=... min=... p50=... p99=... max=... dispersion=...` |
+| 极端自检开关 | `--zero-io-limit 0\|1`、`--force-peer-local 0\|1` | （用于验证极限收敛与 peer→local 消融） |
+
+> 所有新增参数默认 `0`（不影响既有 7/7 golden 与窗口不变性）；`runner.py` 会自动把上述 stdout 块解析进 `MicroarchMetrics.fabric_telemetry`。

@@ -33,7 +33,21 @@ modules/kernel_isa/
 │   ├── operator_engine.py  # create_operator_oracle 工厂 + evaluate_operator_suite 评测器
 │   ├── layer_probe.py      # L2/L1 诊断探针（消费 L3 FrameworkBundle，输出逐算子 Roofline 与可选 L1 采样）
 │   ├── resource_planner.py # 主机 CPU/RAM 感知的并发 worker 与 OpenMP 线程规划器
+│   ├── kernel_store.py     # 离线 Docker Image Catalog 与 Shape-Aware 选核存储（Tier-1/Tier-2）
+│   ├── isa_path_pack.py    # 零 GPU 容器内全执行路径 ISA 采集打包器
+│   ├── io_oracle_mixin.py  # Fast/Cycle 双 Oracle 共享的 L2-io/Co-Sim/DI 混入层（R-01/03/05/09）
+│   ├── cfg_inspector.py    # .co CFG 控制流图提取器（含 HSACO kernarg_metadata）
+│   ├── hsaco_meta.py       # 纯 Python ELF64 NT_AMDGPU_METADATA / MessagePack 元数据解析器
+│   ├── comm_ir.py          # S3 通信 IR 标注层（整合 HSACO 元数据与置信度标注）
+│   ├── comm_htr_builder.py # 多 rank 指令级通信 .htr / routing_plan / fabric_routes 构建器
+│   ├── mori_megamoe_extractor.py  # MORI EPv2 / AITER FlyDSL MegaMoE 抽取器与 S2 模型层模板
+│   ├── dwarf_comm_extractor.py    # 真实 all_reduce.co + MORI EPv2 -g DWARF 锚点提取与 .htr 下沉
+│   ├── io_calibration_interfaces.py # S4 VA 拟合、ATT 解析、B1-B7 Schema、扩展桩与 ASTRA-sim/RTL 导出
+│   ├── io_modeling_studio.py      # S4-S7 Scale-Up IO Co-Sim Studio（analytic|microarch 双引擎）
 │   └── l2_io/              # L2-io 集合规划与网络评测子包（collectives.py, engine.py）
+├── config/
+│   ├── extracted_image_profiles.json # 离线缓存的 FlyDSL MI355X EP8 调优表与 MORI/FlyDSL 协议签名
+│   └── extracted_real_comm_ir.json   # 离线缓存的真实 all_reduce.co 与 MORI EPv2 DWARF Comm-IR
 ├── assets/
 │   ├── real_aiter_co/      # 50 份真实 gfx942 / gfx950 AITER .co 二进制
 │   ├── isa_kernels/        # 汇编 kernel 样本
@@ -43,7 +57,7 @@ modules/kernel_isa/
 ├── cli.py                  # 独立算子 CLI 入口
 ├── io_cli.py               # 独立 L2-io 集合与网络评测 CLI 入口
 ├── analyzer.py             # 独立算子分布分析与 cycle vs fast MAPE 对比
-└── tests/                  # test_kernel_isa.py, cfg_rocprofv3_eval.py, p2_profile_validation.py
+└── tests/                  # test_kernel_isa.py, test_kernel_store.py, test_io_modeling_studio.py, test_io_calibration_and_extractors.py, cfg_rocprofv3_eval.py, p2_profile_validation.py
 ```
 
 ---
@@ -125,3 +139,9 @@ Layer 2 在既有算子 Oracle 路径（`fast_oracle.py` / `cycle_oracle.py` / `
   - `contracts/oracle.py` 的 `OperatorOracle` 协议同步新增 `run_operator()`，`run_glue_stream()` 新增可选 `backend` / `op_meta` 参数（默认保持向后兼容）。
 - **CLI 与套件**：`evaluate_operator_suite(..., suite="extended"|"full")` / `evaluate_extended_operator_suite()` 可评测新增算子（`extended` 为 9 个供给链算子，`full` 为默认 7 算子 + 9 扩展算子）；CLI 支持 `--suite default|extended|full`、`--operator-backend`（含 `hip`）、`--profile-json`、`--catalog`、`--list-operators`（可配合 `--gpu` 过滤）、`--list-backends`。
 - **自定义硬件覆写与诊断探针**：`fast_oracle.py` 与 `layer_probe.py` 支持通过环境变量 `HSIM_CUSTOM_HW_JSON` 注入自定义 GPU 微架构与互联参数（schema `heterosim_custom_hw_v1`，顶层键 `"gpu"` / `"io"`）。`layer_probe.py` 为跨层诊断工具，消费 L3 `FrameworkBundle` 并借助 L2/L4 Oracle（及 `--l2-mode cycle` 时的可选 L1 `heterosim_cpu` 采样）生成逐算子 Roofline 与微架构遥测摘要。
+
+## 10. Scale-Up IO 增强（v0.2）与真机标定接口（2026-12-21）
+
+- **HSACO / DWARF / FlyDSL 提取链**：`hsaco_meta.py` 解析 `.note` (`NT_AMDGPU_METADATA`)；`mori_megamoe_extractor.py` 抽取并缓存 FlyDSL MI355X EP8 调优表（41D/45C）与 S2 模型层模板；`dwarf_comm_extractor.py` 提取真实 `all_reduce.co`（763 ISA）与 MORI EPv2 `-g` DWARF 内联锚点（8 锚点，100% 一致）并提供 `lower_comm_ir_to_htr()`。
+- **多 rank 指令级通信构建与 Studio**：`comm_htr_builder.py` 支持 `custom_allreduce_1stage/2stage`、`mori_ep_staged`（按 `hidden_dim`/`tokens_per_rank`/偏斜度动态缩放）、`deepep_intranode`、`aiter_megamoe_fused`（动态 `CLAIM_TILE` 与 `MFMA` 缩放）、`mixed_kv_interference`、`sdma_4stage_bench`、`dual_batch_overlap`、`nuna_b1_bench`；`io_modeling_studio.py` 提供 `analytic|microarch` 双引擎、10 项真实 C++ 验证与 `microarch` Perfetto/ASTRA-sim 3.0 导出。
+- **真机标定与扩展桩**：`io_calibration_interfaces.py` 实现 VA CSV 拟合、ATT `code.json` 解析（兼容 `thread_trace` 与 `pc_sampling`）、B1–B7 模板与溯源校验、`GdaNicTransportStub`、`CpuProxyEventSourceStub` 及 RTL 对比导出；详见 `docs/IO_REAL_HARDWARE_INTERFACES.md`。

@@ -182,8 +182,14 @@ def build_comm_htr_bundle(
     elif kpath == "mori_ep_staged":
         # Staged Dispatch -> Release Fence -> GEMM -> Combine (separate phases, hard barriers)
         wgs = max(2, min(max_wgs_per_rank, 6))
+        k_scale = max(1, min(4, int(round(int(cfg.hidden_dim) / 3584.0))))
+        recv = routing.get("rank_recv_tokens") or [max(1, int(cfg.tokens_per_rank))] * R
+        mean_tok = max(1.0, sum(recv[:R]) / max(1, min(R, len(recv))))
         for r in active_ranks:
             next_r = (r + 1) % R
+            r_tok = recv[r] if r < len(recv) else mean_tok
+            skew_mult = max(0.75, min(2.0, r_tok / mean_tok))
+            r_gemm_iters = max(2, min(10, int(round((2 + int(cfg.tokens_per_rank) // 128) * (0.5 + 0.5 * k_scale) * skew_mult))))
             for u in range(wgs):
                 xcd = u % max(1, int(hw.get("xcds_per_gpu", 2)))
                 lines.append(f"WG gpu={r} xcd={xcd} vgprs=96 lds=32768 granularity=fine")
@@ -217,7 +223,7 @@ def build_comm_htr_bundle(
                     launch_gap_cyc = int(round(float(hw.get("kernel_launch_us", 7.0)) * freq_ghz * 1000.0))
                     lines.append(f"    NOP {launch_gap_cyc}")
                     # Phase 2: Staged GEMM1 + GEMM2 (starts only AFTER dispatch fence + barrier + kernel launch)
-                    lines.append(f"    LOOP {gemm_iters} 512")
+                    lines.append(f"    LOOP {r_gemm_iters} 512")
                     lines.append(f"      LD 0x{WEIGHT_OFF + u * 4096 + w * 512:x} 4 nt")
                     lines.append("      WAITCNT 0 -1")
                     lines.append("      LDS 4 2 -1 -1 r128")
@@ -282,8 +288,15 @@ def build_comm_htr_bundle(
         #   - CLAIM_TILE dynamically claims GEMM1/2 tiles striped per XCD
         #   - Write-through sc0 + WG fence vs legacy agent release fence
         wgs = max(3, min(max_wgs_per_rank, 6))
+        k_scale = max(1, min(4, int(round(int(cfg.hidden_dim) / 3584.0))))
+        tok_scale = max(1, min(6, 1 + int(cfg.tokens_per_rank) // 128))
+        recv = routing.get("rank_recv_tokens") or [max(1, int(cfg.tokens_per_rank))] * R
+        mean_tok = max(1.0, sum(recv[:R]) / max(1, min(R, len(recv))))
         for r in active_ranks:
             next_r = (r + 1) % R
+            r_tok = recv[r] if r < len(recv) else mean_tok
+            skew_mult = max(0.75, min(2.0, r_tok / mean_tok))
+            rank_tiles = max(4, min(28, int(round((wgs + tok_scale * 2) * skew_mult))))
             ticket_addr = FLAG_BASE_OFF + (r * 256) * LINE_BYTES
             tile_cnt_addr = FLAG_BASE_OFF + (r * 256 + 1) * LINE_BYTES
             ready_flag_self = FLAG_BASE_OFF + (r * 256 + 2) * LINE_BYTES
@@ -320,14 +333,15 @@ def build_comm_htr_bundle(
                     lines.append(f"    LABEL claim_loop_{r}_{u}_{w}")
                     lines.append(
                         f"    CLAIM_TILE 0x{tile_cnt_addr:x} done=tile_done_{r}_{u}_{w} "
-                        f"tiles={max(2, wgs)} stride=8192 xcd_stripe={1 if cfg.cu_placement == 'xcd_striped' else 0}"
+                        f"tiles={rank_tiles} stride=8192 xcd_stripe={1 if cfg.cu_placement == 'xcd_striped' else 0}"
                     )
                     lines.append(f"    LD 0x{WEIGHT_OFF + u * 4096 + w * 512:x} 4 nt")
                     lines.append("    WAITCNT 0 -1")
                     lines.append("    LDS 4 2 -1 -1 r128")
                     lines.append("    WAITCNT -1 0")
-                    lines.append("    MFMA 5 6 0 2")
-                    lines.append("    MFMA 5 7 0 2")
+                    for _ in range(k_scale):
+                        lines.append("    MFMA 5 6 0 2")
+                        lines.append("    MFMA 5 7 0 2")
                     lines.append(f"    BR claim_loop_{r}_{u}_{w}")
                     lines.append(f"    LABEL tile_done_{r}_{u}_{w}")
                     lines.append(f"    {sync_fence}")

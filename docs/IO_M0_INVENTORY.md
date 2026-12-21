@@ -1,6 +1,6 @@
 # M0 推理镜像通信栈与工具链盘点报告
 
-- **生成时间**: `2026-12-21T03:48:35.247433+00:00`
+- **生成时间**: `2026-12-21T05:39:07.906884+00:00`
 - **镜像 Tag**: `lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915`
 - **镜像 Digest**: `lmsysorg/sglang-rocm@sha256:567ced20e39ddb931d3d49a5a4fe9819e854ea6a7d1433b19d279d978be50121`
 - **镜像创建时间**: `2026-09-15T14:08:16.728087513Z`
@@ -30,9 +30,11 @@
 ## 4. 离线 `hipcc -g` 内联 DWARF 实测（对应方案 §5.7 / M0 验收）
 
 - `compile_rc`: `0`
-- `has_debug_sections` (`.debug_info` + `.debug_line`): `False`
-- `DW_TAG_inlined_subroutine`: `False`
-- 内联函数名保留 (`my_put_signal`): `False`
+- `unbundled_elf` (`clang-offload-bundler --unbundle --type=o`): `True`
+- `debug_section_count`: `10`
+- `has_debug_sections` (`.debug_info` + `.debug_line`): `True`
+- `DW_TAG_inlined_subroutine`: `True`
+- 内联函数名保留 (`my_put_signal`): `True`
 - `libmori_cco.so` 含 DWARF: `True`
 
 ## 5. 仓内 AITER 通信 `.co` HSACO 元数据审计（`NT_AMDGPU_METADATA`）

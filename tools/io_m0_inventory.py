@@ -143,16 +143,32 @@ with tempfile.TemporaryDirectory() as td:
     has_dbg_sec = False
     has_inlined_tag = False
     inlined_name_found = False
+    unbundled_elf = False
+    debug_section_count = 0
     if rc == 0 and os.path.isfile(co):
-        rc2, sh_txt, _ = sh(["llvm-objdump", "--section-headers", co])
-        has_dbg_sec = (rc2 == 0 and ".debug_info" in sh_txt and ".debug_line" in sh_txt)
-        rc3, dw_txt, _ = sh(["llvm-dwarfdump", co])
+        target_elf = co
+        elf_out = os.path.join(td, "t_comm_gfx942.elf")
+        rc_unb, _, _ = sh([
+            "clang-offload-bundler", "--unbundle", "--type=o",
+            "--targets=hipv4-amdgcn-amd-amdhsa--gfx942",
+            f"--input={co}", f"--output={elf_out}",
+        ])
+        if rc_unb == 0 and os.path.isfile(elf_out):
+            target_elf = elf_out
+            unbundled_elf = True
+        rc2, sh_txt, _ = sh(["llvm-objdump", "--section-headers", target_elf])
+        if rc2 == 0:
+            debug_section_count = sum(1 for ln in sh_txt.splitlines() if ".debug_" in ln)
+            has_dbg_sec = (".debug_info" in sh_txt and ".debug_line" in sh_txt)
+        rc3, dw_txt, _ = sh(["llvm-dwarfdump", target_elf])
         if rc3 == 0:
             has_inlined_tag = "DW_TAG_inlined_subroutine" in dw_txt
             inlined_name_found = "my_put_signal" in dw_txt
     out["offline_dwarf_test"] = {
         "compile_rc": rc,
         "compile_err": err[:400] if rc != 0 else "",
+        "unbundled_elf": unbundled_elf,
+        "debug_section_count": debug_section_count,
         "has_debug_sections": has_dbg_sec,
         "has_inlined_subroutine": has_inlined_tag,
         "inlined_fn_name_found": inlined_name_found,
@@ -256,6 +272,8 @@ def _render_markdown(inv: Dict[str, Any]) -> str:
     dw = inv.get("offline_dwarf_test") or {}
     lines += [
         f"- `compile_rc`: `{dw.get('compile_rc')}`",
+        f"- `unbundled_elf` (`clang-offload-bundler --unbundle --type=o`): `{dw.get('unbundled_elf', False)}`",
+        f"- `debug_section_count`: `{dw.get('debug_section_count', 0)}`",
         f"- `has_debug_sections` (`.debug_info` + `.debug_line`): `{dw.get('has_debug_sections')}`",
         f"- `DW_TAG_inlined_subroutine`: `{dw.get('has_inlined_subroutine')}`",
         f"- 内联函数名保留 (`my_put_signal`): `{dw.get('inlined_fn_name_found')}`",

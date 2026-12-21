@@ -40,6 +40,26 @@ from .src.resource_planner import ResourcePlan, detect_host_resources, plan_simu
 from .analyzer import analyze_kernel_cost_report, compare_kernel_modes, format_markdown_report
 from .src.l2_io import L2IoEngine, format_io_report_markdown, plan_collective
 from .src.cfg_inspector import extract_kernel_cfg
+from .src.hsaco_meta import parse_hsaco_metadata
+from .src.io_modeling_studio import (
+    build_perfetto_trace,
+    run_io_cosim_study,
+    run_microarch_io_study,
+    run_microarch_verification_suite,
+)
+from .src.mori_megamoe_extractor import (
+    build_model_layer_graph,
+    load_extracted_image_profiles,
+    lookup_flydsl_megamoe_tuning,
+)
+from .src.dwarf_comm_extractor import load_extracted_real_comm_ir, lower_comm_ir_to_htr
+from .src.io_calibration_interfaces import (
+    export_astrasim3_workload,
+    fit_va_trace_csv,
+    parse_rocprof_att_code_json,
+    scaleup_b1_b7_template,
+    validate_b1_b7_measurements,
+)
 
 __all__ = [
     "ARCH_E2E_KERNEL_COUNTS",
@@ -83,4 +103,19 @@ __all__ = [
     "format_io_report_markdown",
     "plan_collective",
     "extract_kernel_cfg",
+    "parse_hsaco_metadata",
+    "run_io_cosim_study",
+    "run_microarch_io_study",
+    "run_microarch_verification_suite",
+    "build_perfetto_trace",
+    "load_extracted_image_profiles",
+    "lookup_flydsl_megamoe_tuning",
+    "build_model_layer_graph",
+    "load_extracted_real_comm_ir",
+    "lower_comm_ir_to_htr",
+    "fit_va_trace_csv",
+    "parse_rocprof_att_code_json",
+    "scaleup_b1_b7_template",
+    "validate_b1_b7_measurements",
+    "export_astrasim3_workload",
 ]

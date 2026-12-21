@@ -1,6 +1,6 @@
 {
   "schema": "hsim.io_m0_inventory.v1",
-  "generated_at": "2026-12-21T03:48:35.247433+00:00",
+  "generated_at": "2026-12-21T05:39:07.906884+00:00",
   "image": "lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915",
   "image_id": "sha256:567ced20e39ddb931d3d49a5a4fe9819e854ea6a7d1433b19d279d978be50121",
   "image_digest": "lmsysorg/sglang-rocm@sha256:567ced20e39ddb931d3d49a5a4fe9819e854ea6a7d1433b19d279d978be50121",
@@ -186,9 +186,11 @@
   "offline_dwarf_test": {
     "compile_rc": 0,
     "compile_err": "",
-    "has_debug_sections": false,
-    "has_inlined_subroutine": false,
-    "inlined_fn_name_found": false,
+    "unbundled_elf": true,
+    "debug_section_count": 10,
+    "has_debug_sections": true,
+    "has_inlined_subroutine": true,
+    "inlined_fn_name_found": true,
     "cco_so_has_dwarf": true
   },
   "bundled_comm_co_audit": [

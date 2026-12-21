@@ -80,6 +80,7 @@ sensitivity: heterosim_cpu
 
 test: check
 	PYTHONPATH=../.. python3 tests/test_microarch.py
+	PYTHONPATH=../.. python3 tests/test_io_enhancements.py
 
 clean:
 	rm -f heterosim_cpu heterosim_cpu_chk heterosim_gpu heterosim_gpu_chk heterosim_cpu_asan heterosim_cpu_ubsan

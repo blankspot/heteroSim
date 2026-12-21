@@ -101,3 +101,38 @@ Layer 1 与 Layer 2 已在保持既有 C++ 周期级引擎与标量 `OperatorOra
 
 - **自定义硬件与互联覆写**：Web 工作台（`server.ts`）在用户自定义 GPU 微架构或 IO 互联参数（或选择非原生 CDNA 预设）时，生成 `00_custom_hw_spec.json`（`HSIM_CUSTOM_HW_JSON`，含 `"gpu"` 与 `"io"` 字段）及基于 `calibration_io.json` 合并的 `00_custom_io_cal.json`（`HSIM_IO_CAL_FILE`），分别被 Layer 3 `adapter.py`（HBM 容量）、Layer 2 `fast_oracle.py`（算力/带宽/互联/CU 上限）与 `contracts/topology.py`（L2-io/L1-memio 链路参数）消费；未修改原生预设时不注入覆写，保持与 CLI 校准结果完全一致。
 - **跨层诊断探针**：`modules/kernel_isa/src/layer_probe.py` 是面向 Web UI 的诊断分析工具（非核心仿真依赖链路），消费 L3 `FrameworkBundle`，调用 L2 `OperatorOracle`、L4 `HeteroSimStepOracle` 与（当 `--l2-mode cycle` 时）L1 `MicroarchRunner` 采样，输出 L2 逐算子 Roofline 分解与 L1 微架构遥测摘要。
+
+---
+
+## 10. Scale-Up 指令级 IO 增强（v0.2，2026-12-21）
+
+面向单机 Scale-Up 域（CDNA3 4-IOD MI300X、CDNA4 2-IOD MI355X、单跳 NVLink-class Switch）完成了指令级通信与计算融合增强（未导入真机 B1–B7 实测值前，默认硬件参数均为 `uncalibrated_estimate`，结论仅用于相对趋势对比）：
+
+- **契约与拓扑**：`contracts/topology.py` 新增 `build_scaleup_switch_topology()`，与 xGMI Mesh 共用同一 `SystemTopology` / `TopologyFabric` 图。
+- **Layer 1 C++ 微架构引擎（`modules/microarch/`）**：因果信号投递（`ST ... signal=`）、显式 `OP_FENCE`（含脏 L2 回写刷出）、`OP_CLAIM_TICKET` / `OP_CLAIM_TILE`（`--routing-plan`）、多引擎 4 阶段 SDMA（`ctrl/sched/copy/sync` + `OP_SDMA_POLL` / `OP_SDMA_BCST` / `OP_SDMA_ATOMIC`）、QoS VC 隔离（`--qos-vc-isolation`）、NUNA 多 IOD 路由（`--nuna-iods` / `--nuna-port-hash` / `--nuna-nps` / `--nuna-hop-cyc`）、远端延迟分布（`--remote-lat-stats`）与极端自检开关（`--zero-io-limit` / `--force-peer-local`）。
+- **Layer 2 提取与联合仿真（`modules/kernel_isa/`）**：
+  - `hsaco_meta.py` / `comm_ir.py` / `cfg_inspector.py`：纯 Python HSACO `NT_AMDGPU_METADATA` kernarg 提取与置信度标注；
+  - `mori_megamoe_extractor.py` + `config/extracted_image_profiles.json`：离线缓存 AITER FlyDSL MI355X EP8 调优表（41D/45C）与 S2 模型层模板；
+  - `dwarf_comm_extractor.py` + `config/extracted_real_comm_ir.json`：真实 AITER `all_reduce.co`（763 条 ISA）与 MORI EPv2 `-g` 解包 DWARF 内联锚点（8 锚点，100% 一致）及 `.htr` 下沉；
+  - `comm_htr_builder.py` & `io_modeling_studio.py`：支持 `analytic|microarch` 双引擎、10 项真实 C++ 验证、`sdma_4stage_bench` 真实交叉曲线、`nuna_b1_bench` 端到端依赖链、`dual_batch_overlap`、动态缩放的 `aiter_megamoe_fused` / `mori_ep_staged` 与真实 `microarch` Perfetto/ASTRA-sim 3.0 导出；
+  - `io_calibration_interfaces.py`：S4 VA 轨迹拟合、ATT `code.json` 解析、B1–B7 微基准 Schema 与溯源校验、GDA/NIC 与 CPU Proxy 占位桩及 RTL 对比导出。
+- **Web API/UI**：`server.ts` 扩展 `/api/io-modeling/{run,verify,perfetto}` 透传 `--engine` 并新增 `/api/io-modeling/astrasim3` 与 `/api/io-modeling/m0-inventory`；`IoModelingView.tsx` 接入引擎切换与实时 C++ 遥测面板。
+
+---
+
+## 11. 全仓模块、工具脚本与文档完整映射表
+
+| 代码路径 | 职责摘要 | 对应文档 | 对应测试 / 报告 |
+| :--- | :--- | :--- | :--- |
+| `contracts/{system,topology,oracle,schemas,serving_helpers}.py` | 跨层契约、物理拓扑、IO 标定与共享辅助 | 本文档、[IO_NETWORK_DESIGN.md](IO_NETWORK_DESIGN.md) | `tests/test_layer_coverage.py` |
+| `modules/microarch/src/*.{h,cpp,cu}` & `python/*.py` | C++17 微架构/IO/Co-Sim/Fabric/NUNA/SDMA 引擎与 Python 桥 | [DESIGN](../modules/microarch/docs/DESIGN.md) · [USAGE](../modules/microarch/docs/USAGE.md) | `make test-microarch` · `check-golden` · `check-invariance` |
+| `modules/kernel_isa/src/*.py` & `cli.py` / `io_cli.py` | `.co` / HSACO / DWARF / FlyDSL 提取、Oracle、L2-io、Studio 与标定接口 | [DESIGN](../modules/kernel_isa/docs/DESIGN.md) · [USAGE](../modules/kernel_isa/docs/USAGE.md) | `make test-kernel` |
+| `modules/framework_graph/src/*.py` & `cli.py` | 镜像/AST/CLI/Dry-Run 提取、HBM/KV 预算与 DAG 构建 | [DESIGN](../modules/framework_graph/docs/DESIGN.md) · [USAGE](../modules/framework_graph/docs/USAGE.md) | `make test-framework` |
+| `modules/serving/src/*.py` & `cli.py` | DES/稳态服务仿真、PD 分离与 8 轴对齐套件 | [DESIGN](../modules/serving/docs/DESIGN.md) · [USAGE](../modules/serving/docs/USAGE.md) | `make test-serving` |
+| `orchestrator/*.py` | 端到端混合模式编排、跨模式对比与矩阵扫描 | [ORCHESTRATOR_USAGE.md](ORCHESTRATOR_USAGE.md) | `make test-orchestrator` |
+| `tools/calibrate_io.py` | 微基准导入、`--scaleup-template`、`--validate-scaleup`、`--fit-va`、`--parse-att` | [IO_CALIBRATION_RUNBOOK.md](IO_CALIBRATION_RUNBOOK.md) · [IO_REAL_HARDWARE_INTERFACES.md](IO_REAL_HARDWARE_INTERFACES.md) | `test_layer_coverage.py` · `test_io_calibration_and_extractors.py` |
+| `tools/io_m0_inventory.py` | 推理镜像通信栈盘点与离线 DWARF 解包验证 | [IO_M0_INVENTORY.md](IO_M0_INVENTORY.md) | `docs/IO_M0_INVENTORY.json` |
+| `tools/io_m6_validation_report.py` | 10 项 C++ 验证、SDMA 交叉、NUNA B1 与敏感性报告 | [IO_M6_VALIDATION_REPORT.md](IO_M6_VALIDATION_REPORT.md) | `docs/IO_M6_VALIDATION_REPORT.json` |
+| `tools/io_dse_report.py` | Scale-Up 拓扑/链路/MegaMoE/QoS 设计空间探索报告 | [IO_SCALEUP_DSE_REPORT.md](IO_SCALEUP_DSE_REPORT.md) | `docs/IO_SCALEUP_DSE_REPORT.json` |
+| `tools/{dryrun_pack,hsim_image_ingest,safe_catalog_unpack}.py` | 离线镜像打包、KernelStore 入库与安全解包 | [ORCHESTRATOR_USAGE.md](ORCHESTRATOR_USAGE.md) | `test_kernel_store.py` |
+| `tools/*.py`（18 个转发 shim） | 向后兼容历史入口脚本 | [README.md](../README.md) | `tests/test_layer_coverage.py` |

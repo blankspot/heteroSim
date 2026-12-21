@@ -248,3 +248,15 @@ flowchart TD
 
 - WSL Ubuntu-24.04：`check_golden` 7/7、`test_microarch`、`test_kernel_isa`（新增 `io_followup_round3` 覆盖上述 4 项与 C++/Python 对拍）、framework_graph/framework_image_extractor/serving/orchestrator 全部通过。
 - 典型数据：`--fabric-feedback "5,2.0,512,128"` 令 2 GPU 小规模 gemm 的 remote 请求 16/16 被 fabric 延迟，credit_stall_cycles=8163、scoreboard_stall_cycles=79188，kernel 周期 37420→51564；16 卡双向 incast 触发 `pfc_xoff_frames=2 / pfc_xon_frames=2 / switch_buffer_peak_bytes=2772992 / pfc_deadlock_events=19`，Python/C++ 完全一致。
+
+---
+
+## 11. 第五轮深化：Scale-Up 指令级 IO 增强与真机标定接口闭环（v0.2，2026-12-21）
+
+在第四轮基础上，进一步完成单机 Scale-Up 通信融合（AITER Custom All-Reduce / MORI-EP / FlyDSL MegaMoE）的指令级执行、真实镜像提取与无真机验证闭环：
+
+- **C++ L1 因果引擎与多 IOD/SDMA/QoS 扩展**：因果信号投递（`ST ... signal=`）、显式 `OP_FENCE`（含脏 L2 回写）、动态 `OP_CLAIM_TICKET` / `OP_CLAIM_TILE`、4 阶段 SDMA（`ctrl/sched/copy/sync`）+ `OP_SDMA_POLL`/`OP_SDMA_BCST`/`OP_SDMA_ATOMIC`、`TopologyFabric` VC0/VC1 QoS 隔离、`FabricFeedbackBackend` NUNA 多 IOD 路由（`NPS1/NPS2` × `low_bits_baseline`/`locality_aware`）及 `--remote-lat-stats` 延迟分布采集。
+- **单跳 NVLink-class Switch**：`contracts/topology.py::build_scaleup_switch_topology()` 复用同一 `SystemTopology` / `TopologyFabric` 图模型对比 xGMI Mesh 与单跳交换机。
+- **真实镜像ground-truth提取**：[IO_M0_INVENTORY.md](IO_M0_INVENTORY.md)（盘点 `lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915` 与离线 DWARF 解包验证）、`mori_megamoe_extractor.py`（FlyDSL MI355X EP8 41D/45C 调优表）、`dwarf_comm_extractor.py`（真实 `all_reduce.co` 763 ISA + MORI EPv2 `-g` 8 个 DWARF 内联锚点 100% 匹配）。
+- **验证报告与架构 DSE**：[IO_M6_VALIDATION_REPORT.md](IO_M6_VALIDATION_REPORT.md)（10/10 机制验证、真实 LSA→SDMA `16 KB` 交叉点、NUNA B1 端到端降周期、敏感性扫频与 ASTRA-sim 3.0 对齐）与 [IO_SCALEUP_DSE_REPORT.md](IO_SCALEUP_DSE_REPORT.md)（4 模型×3 拓扑、链路缩放、MegaMoE 热力图、QoS KV 混跑边界）。
+- **真机标定与范围外扩展接口**：详见 [IO_REAL_HARDWARE_INTERFACES.md](IO_REAL_HARDWARE_INTERFACES.md)（B1–B7 Schema、VA CSV 拟合、ATT 解析、`GdaNicTransportStub`、`CpuProxyEventSourceStub` 与 RTL 对比导出）。

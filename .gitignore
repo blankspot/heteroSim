@@ -31,3 +31,7 @@ htmlcov/
 
 # Generated run outputs (alignment reports under tools/alignment_out are tracked)
 runs/
+
+# Editor swap files
+*.swp
+*.swo
