@@ -3816,8 +3816,12 @@ print(json.dumps({"entries": entries}))
   // -------------------------------------------------------------------------
   // S4-S7 Unified Scale-Up IO Modeling Studio Endpoints (Design v0.2)
   // -------------------------------------------------------------------------
-  const runIoModelingAction = async (action: 'run' | 'verify' | 'perfetto', configPayload: unknown) => {
-    const safeCfg = configPayload && typeof configPayload === 'object' ? configPayload : {};
+  const runIoModelingAction = async (
+    action: 'run' | 'verify' | 'perfetto' | 'astrasim3' | 'inventory',
+    configPayload: unknown
+  ) => {
+    const safeCfg = configPayload && typeof configPayload === 'object' ? (configPayload as Record<string, unknown>) : {};
+    const engine = safeCfg.engine === 'microarch' ? 'microarch' : 'analytic';
     const { stdout } = await execFileAsync(
       'python3',
       [
@@ -3825,13 +3829,15 @@ print(json.dumps({"entries": entries}))
         'modules.kernel_isa.src.io_modeling_studio',
         '--action',
         action,
+        '--engine',
+        engine,
         '--config-json',
         JSON.stringify(safeCfg),
       ],
       {
         cwd: REPO_ROOT,
         maxBuffer: 24 * 1024 * 1024,
-        timeout: 30_000,
+        timeout: engine === 'microarch' ? 90_000 : 30_000,
       }
     );
     return JSON.parse(stdout);
@@ -3864,6 +3870,54 @@ print(json.dumps({"entries": entries}))
     } catch (err) {
       const formatted = formatPythonError(err, 'Perfetto trace generation failed');
       res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  app.post('/api/io-modeling/astrasim3', async (req, res) => {
+    try {
+      const data = await runIoModelingAction('astrasim3', req.body);
+      res.json(data);
+    } catch (err) {
+      const formatted = formatPythonError(err, 'ASTRA-sim 3.0 export failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  app.get('/api/io-modeling/m0-inventory', async (_req, res) => {
+    try {
+      const invPath = path.join(REPO_ROOT, 'docs', 'IO_M0_INVENTORY.json');
+      const extPath = path.join(REPO_ROOT, 'modules', 'kernel_isa', 'config', 'extracted_image_profiles.json');
+      const inv = fs.existsSync(invPath) ? JSON.parse(await fs.promises.readFile(invPath, 'utf-8')) : null;
+      const ext = fs.existsSync(extPath) ? JSON.parse(await fs.promises.readFile(extPath, 'utf-8')) : null;
+      res.json({
+        schema: 'hsim.m0_inventory_summary.v1',
+        inventory: inv,
+        extracted_profiles_summary: ext
+          ? {
+              present: true,
+              source_image: ext.source_image ?? '',
+              source_commits: ext.source_commits ?? {},
+              flydsl_dispatch_rules: Array.isArray(ext.flydsl_megamoe_tuning?.dispatch)
+                ? ext.flydsl_megamoe_tuning.dispatch.length
+                : 0,
+              flydsl_combine_rules: Array.isArray(ext.flydsl_megamoe_tuning?.combine)
+                ? ext.flydsl_megamoe_tuning.combine.length
+                : 0,
+              flydsl_kernel_signatures: ext.flydsl_kernel_signatures
+                ? {
+                    uses_atomic_add_grid_barrier: Boolean(ext.flydsl_kernel_signatures.uses_atomic_add_grid_barrier),
+                    uses_epoch_formula: Boolean(ext.flydsl_kernel_signatures.uses_epoch_formula),
+                    has_release_fence: Boolean(ext.flydsl_kernel_signatures.has_release_fence),
+                    has_acquire_fence: Boolean(ext.flydsl_kernel_signatures.has_acquire_fence),
+                  }
+                : null,
+              mori_epv2_signatures: ext.mori_epv2_signatures ?? null,
+              dwarf_probe: ext.dwarf_probe ?? null,
+            }
+          : { present: false },
+      });
+    } catch (err) {
+      res.status(500).json({ error: 'Failed to load M0 inventory', details: String(err) });
     }
   });
 

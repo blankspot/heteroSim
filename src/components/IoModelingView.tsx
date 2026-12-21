@@ -17,7 +17,14 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import type { IoStudyConfigDto, IoStudyPayload, IoVerificationPayload } from '../types';
+import type {
+  IoM0InventoryDto,
+  IoMicroarchStudyPayload,
+  IoMicroarchVerificationPayload,
+  IoStudyConfigDto,
+  IoStudyPayload,
+  IoVerificationPayload,
+} from '../types';
 import { triggerBlobDownload } from '../utils/download';
 
 const DEFAULT_IO_CONFIG: IoStudyConfigDto = {
@@ -49,6 +56,8 @@ const DEFAULT_IO_CONFIG: IoStudyConfigDto = {
   fuse_shared_expert: false,
   bg_kv_gbps: 0,
   qos_vc_isolation: true,
+  engine: 'analytic',
+  sim_scale: 'full',
 };
 
 type SubTabId = 'stalls' | 'routing_va' | 'verification';
@@ -67,13 +76,18 @@ const STALL_LABELS: Array<{ key: keyof IoStudyPayload['result']['stall_breakdown
 export const IoModelingView: React.FC = () => {
   const [cfg, setCfg] = useState<IoStudyConfigDto>(DEFAULT_IO_CONFIG);
   const [study, setStudy] = useState<IoStudyPayload | null>(null);
+  const [microStudy, setMicroStudy] = useState<IoMicroarchStudyPayload | null>(null);
   const [verification, setVerification] = useState<IoVerificationPayload | null>(null);
+  const [microVerification, setMicroVerification] = useState<IoMicroarchVerificationPayload | null>(null);
+  const [m0Inventory, setM0Inventory] = useState<IoM0InventoryDto | null>(null);
   const [subTab, setSubTab] = useState<SubTabId>('stalls');
   const [loading, setLoading] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+
+  const isMicroarch = cfg.engine === 'microarch';
 
   const runStudy = useCallback(async (nextCfg: IoStudyConfigDto) => {
     setLoading(true);
@@ -86,7 +100,11 @@ export const IoModelingView: React.FC = () => {
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-      setStudy(data as IoStudyPayload);
+      if (nextCfg.engine === 'microarch' || data.engine === 'microarch') {
+        setMicroStudy(data as IoMicroarchStudyPayload);
+      } else {
+        setStudy(data as IoStudyPayload);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to run unified IO co-simulation');
     } finally {
@@ -105,7 +123,11 @@ export const IoModelingView: React.FC = () => {
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-      setVerification(data as IoVerificationPayload);
+      if (nextCfg.engine === 'microarch' || data.engine === 'microarch') {
+        setMicroVerification(data as IoMicroarchVerificationPayload);
+      } else {
+        setVerification(data as IoVerificationPayload);
+      }
       setSubTab('verification');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Verification suite failed');
@@ -125,7 +147,7 @@ export const IoModelingView: React.FC = () => {
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-      const fname = `hsim_io_${cfg.hardware_id}_${cfg.kernel_path}_${cfg.phase}.perfetto.json`;
+      const fname = `hsim_io_${cfg.engine ?? 'analytic'}_${cfg.hardware_id}_${cfg.kernel_path}_${cfg.phase}.perfetto.json`;
       triggerBlobDownload(JSON.stringify(data, null, 2), fname, 'application/json;charset=utf-8');
       setExportNotice(`Exported ${fname} (${Array.isArray(data.traceEvents) ? data.traceEvents.length : 0} events) — open in ui.perfetto.dev`);
     } catch (err) {
@@ -135,8 +157,35 @@ export const IoModelingView: React.FC = () => {
     }
   }, [cfg]);
 
+  const exportAstraSim3 = useCallback(async () => {
+    setExporting(true);
+    setExportNotice(null);
+    try {
+      const resp = await fetch('/api/io-modeling/astrasim3', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(cfg),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      const fname = `hsim_io_${cfg.engine ?? 'analytic'}_${cfg.hardware_id}_${cfg.kernel_path}.astrasim3.json`;
+      triggerBlobDownload(JSON.stringify(data, null, 2), fname, 'application/json;charset=utf-8');
+      setExportNotice(`Exported ${fname} (ASTRA-sim 3.0 device-initiated primitive tracks)`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ASTRA-sim 3.0 export failed');
+    } finally {
+      setExporting(false);
+    }
+  }, [cfg]);
+
   useEffect(() => {
     runStudy(DEFAULT_IO_CONFIG);
+    fetch('/api/io-modeling/m0-inventory')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setM0Inventory(d as IoM0InventoryDto);
+      })
+      .catch(() => {});
   }, [runStudy]);
 
   const stallChartData = useMemo(() => {
@@ -222,7 +271,83 @@ export const IoModelingView: React.FC = () => {
               <Download className="w-3.5 h-3.5" />
               {exporting ? 'Exporting...' : 'Perfetto JSON'}
             </button>
+            <button
+              type="button"
+              onClick={exportAstraSim3}
+              disabled={exporting}
+              className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              ASTRA-sim 3.0
+            </button>
           </div>
+        </div>
+
+        {/* Engine Toggle & M0 Container Ground-Truth Status */}
+        <div className="px-5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-slate-500 font-medium">Engine:</span>
+            <div className="inline-flex items-center gap-0.5 p-0.5 bg-slate-200/80 rounded-md">
+              <button
+                type="button"
+                onClick={() => {
+                  const next: IoStudyConfigDto = { ...cfg, engine: 'analytic' };
+                  setCfg(next);
+                  runStudy(next);
+                }}
+                className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
+                  !isMicroarch ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Analytic S4–S7
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next: IoStudyConfigDto = { ...cfg, engine: 'microarch' };
+                  setCfg(next);
+                  runStudy(next);
+                }}
+                className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
+                  isMicroarch ? 'bg-rose-700 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                C++ Microarch (heterosim_cpu)
+              </button>
+            </div>
+            {isMicroarch && (
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600">
+                <span>Sim Scale:</span>
+                <select
+                  value={cfg.sim_scale ?? 'full'}
+                  onChange={(e) => {
+                    const next: IoStudyConfigDto = {
+                      ...cfg,
+                      sim_scale: e.target.value as 'full' | 'hybrid_2rep',
+                    };
+                    setCfg(next);
+                  }}
+                  className="h-6 px-1.5 text-[11px] bg-white border border-slate-300 rounded"
+                >
+                  <option value="full">full</option>
+                  <option value="hybrid_2rep">hybrid_2rep</option>
+                </select>
+              </label>
+            )}
+          </div>
+          {m0Inventory?.extracted_profiles_summary?.present && (
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+              <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono">
+                M0 · sglang {m0Inventory.extracted_profiles_summary.source_commits?.sglang ?? '-'} · aiter {m0Inventory.extracted_profiles_summary.source_commits?.aiter ?? '-'} · mori {m0Inventory.extracted_profiles_summary.source_commits?.mori ?? '-'}
+              </span>
+              <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono">
+                FlyDSL EP8: {m0Inventory.extracted_profiles_summary.flydsl_dispatch_rules ?? 0}D/{m0Inventory.extracted_profiles_summary.flydsl_combine_rules ?? 0}C
+              </span>
+              <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-mono" title="See docs/IO_REAL_HARDWARE_INTERFACES.md">
+                uncalibrated_estimate
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Quick Scenario Presets */}
@@ -458,6 +583,121 @@ export const IoModelingView: React.FC = () => {
           </div>
         )}
       </section>
+
+      {/* C++ Microarch (heterosim_cpu) Real Execution Telemetry */}
+      {isMicroarch && microStudy && (
+        <section className="bg-white border border-rose-200 rounded-lg overflow-hidden">
+          <div className="px-5 py-3 bg-rose-50/60 border-b border-rose-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-rose-900">
+              Real C++ Microarchitecture Execution (heterosim_cpu · {microStudy.result.bundle_meta.cpu_arch})
+            </div>
+            <div className="text-[11px] font-mono text-rose-800">
+              Ranks simulated: [{microStudy.result.bundle_meta.active_ranks.join(', ')}] · scale={microStudy.result.bundle_meta.sim_scale}
+            </div>
+          </div>
+          <div className="p-5 space-y-4">
+            <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+              <div className="border border-slate-200 rounded-md px-3 py-2">
+                <div className="text-[11px] text-slate-500">Cycles</div>
+                <div className="text-base font-semibold font-mono tabular-nums text-slate-900">{microStudy.result.cycles.toLocaleString()}</div>
+              </div>
+              <div className="border border-slate-200 rounded-md px-3 py-2">
+                <div className="text-[11px] text-slate-500">Wall Time</div>
+                <div className="text-base font-semibold font-mono tabular-nums text-slate-900">{microStudy.result.wall_us.toFixed(2)} µs</div>
+              </div>
+              <div className="border border-slate-200 rounded-md px-3 py-2">
+                <div className="text-[11px] text-slate-500">Insts / CTAs</div>
+                <div className="text-base font-semibold font-mono tabular-nums text-slate-900">
+                  {microStudy.result.insts.toLocaleString()} / {microStudy.result.ctas}
+                </div>
+              </div>
+              <div className="border border-slate-200 rounded-md px-3 py-2">
+                <div className="text-[11px] text-slate-500">Remote Reqs</div>
+                <div className="text-base font-semibold font-mono tabular-nums text-rose-700">{microStudy.result.remote.toLocaleString()}</div>
+              </div>
+              <div className="border border-slate-200 rounded-md px-3 py-2">
+                <div className="text-[11px] text-slate-500">L1 / L2 Hits</div>
+                <div className="text-base font-semibold font-mono tabular-nums text-slate-900">
+                  {microStudy.result.l1_hit} / {microStudy.result.l2_hit}
+                </div>
+              </div>
+              <div className="border border-slate-200 rounded-md px-3 py-2">
+                <div className="text-[11px] text-slate-500">HBM / L2 WB</div>
+                <div className="text-base font-semibold font-mono tabular-nums text-slate-900">
+                  {microStudy.result.hbm} / {microStudy.result.l2_wb}
+                </div>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-5 gap-3 text-[11px] font-mono">
+              <div className="bg-slate-50 border border-slate-200 rounded px-3 py-2">
+                <div className="text-slate-500 mb-0.5">[Fence]</div>
+                <div>insts={microStudy.result.fabric_telemetry.fence?.insts ?? 0}</div>
+                <div>wb_lines={microStudy.result.fabric_telemetry.fence?.wb_lines ?? 0}</div>
+                <div>stall={microStudy.result.fabric_telemetry.fence?.stall_cycles ?? 0} cyc</div>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded px-3 py-2">
+                <div className="text-slate-500 mb-0.5">[Events]</div>
+                <div>waits={microStudy.result.fabric_telemetry.events?.waits ?? 0}</div>
+                <div>wakes={microStudy.result.fabric_telemetry.events?.wakes ?? 0}</div>
+                <div>timeouts={microStudy.result.fabric_telemetry.events?.timeouts ?? 0}</div>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded px-3 py-2">
+                <div className="text-slate-500 mb-0.5">[Persistent]</div>
+                <div>tickets={microStudy.result.fabric_telemetry.persistent?.tickets ?? 0}</div>
+                <div>tiles={microStudy.result.fabric_telemetry.persistent?.tiles ?? 0}</div>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded px-3 py-2">
+                <div className="text-slate-500 mb-0.5">[FabricQoS]</div>
+                <div>vc0_q={microStudy.result.fabric_telemetry.qos?.vc0_queue_cycles ?? 0}</div>
+                <div>vc1_q={microStudy.result.fabric_telemetry.qos?.vc1_queue_cycles ?? 0}</div>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded px-3 py-2">
+                <div className="text-slate-500 mb-0.5">[Topology]</div>
+                <div>fab_stall={microStudy.result.fabric_telemetry.topology?.scoreboard_stall_cycles ?? 0}</div>
+                <div>fab_q={microStudy.result.fabric_telemetry.topology?.queue_cycles ?? 0}</div>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Real C++ Verification Suite (when engine=microarch) */}
+      {isMicroarch && microVerification && (
+        <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold text-slate-900">
+              C++ Microarchitecture Mechanism Verification (heterosim_cpu)
+            </h3>
+            <span className="font-mono text-xs font-semibold text-emerald-700">
+              {microVerification.summary.passed}/{microVerification.summary.total} PASS
+            </span>
+          </div>
+          <div className="overflow-x-auto border border-slate-200 rounded-md">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600">
+                <tr>
+                  <th className="py-2 px-3 text-left font-medium">Check</th>
+                  <th className="py-2 px-3 text-left font-medium">Status</th>
+                  <th className="py-2 px-3 text-left font-medium">Measured Output</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {microVerification.checks.map((c) => (
+                  <tr key={c.id}>
+                    <td className="py-2 px-3 font-medium text-slate-900 whitespace-nowrap">{c.title}</td>
+                    <td className="py-2 px-3 whitespace-nowrap">
+                      <span className={`font-mono text-[11px] font-semibold ${c.status === 'pass' ? 'text-emerald-700' : 'text-rose-700'}`}>
+                        {c.status.toUpperCase()}
+                      </span>
+                    </td>
+                    <td className="py-2 px-3 font-mono text-[11px] text-slate-700">{c.measured}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {study && (
         <>

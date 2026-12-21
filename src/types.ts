@@ -1874,6 +1874,8 @@ export interface IoStudyConfigDto {
   fuse_shared_expert: boolean;
   bg_kv_gbps: number;
   qos_vc_isolation: boolean;
+  engine?: 'analytic' | 'microarch';
+  sim_scale?: 'full' | 'hybrid_2rep';
 }
 
 export interface IoStudyPayload {
@@ -2028,6 +2030,82 @@ export interface IoVerificationPayload {
     self_checks_total: number;
     anchors_aligned: number;
     anchors_total: number;
+  };
+}
+
+export interface IoMicroarchResultDto {
+  cycles: number;
+  wall_us: number;
+  insts: number;
+  ctas: number;
+  reqs: number;
+  remote: number;
+  l1_hit: number;
+  l1_miss: number;
+  l2_hit: number;
+  l2_wb: number;
+  ic_hit: number;
+  hbm: number;
+  stalls: Record<string, number>;
+  fabric_telemetry: {
+    fence?: { insts?: number; wb_lines?: number; stall_cycles?: number };
+    events?: { waits?: number; wakes?: number; timeouts?: number };
+    persistent?: { tickets?: number; tiles?: number };
+    qos?: { vc0_queue_cycles?: number; vc1_queue_cycles?: number };
+    topology?: { scoreboard_stall_cycles?: number; queue_cycles?: number; credit_stall_cycles?: number };
+    [k: string]: unknown;
+  };
+  bundle_meta: {
+    cpu_arch: string;
+    num_ranks_simulated: number;
+    active_ranks: number[];
+    sim_scale: string;
+  };
+}
+
+export interface IoMicroarchStudyPayload {
+  schema: string;
+  engine: 'microarch';
+  config: IoStudyConfigDto;
+  hardware: IoStudyPayload['hardware'];
+  kernel_meta: IoStudyPayload['kernel_meta'];
+  routing: IoStudyPayload['routing'];
+  va_layout: IoStudyPayload['va_layout'];
+  result: IoMicroarchResultDto;
+}
+
+export interface IoMicroarchVerificationPayload {
+  schema: string;
+  engine: 'microarch';
+  checks: Array<{
+    id: string;
+    title: string;
+    status: 'pass' | 'fail';
+    measured: string;
+  }>;
+  summary: {
+    passed: number;
+    total: number;
+  };
+}
+
+export interface IoM0InventoryDto {
+  schema: string;
+  inventory: Record<string, unknown> | null;
+  extracted_profiles_summary: {
+    present: boolean;
+    source_image?: string;
+    source_commits?: Record<string, string>;
+    flydsl_dispatch_rules?: number;
+    flydsl_combine_rules?: number;
+    flydsl_kernel_signatures?: {
+      uses_atomic_add_grid_barrier: boolean;
+      uses_epoch_formula: boolean;
+      has_release_fence: boolean;
+      has_acquire_fence: boolean;
+    } | null;
+    mori_epv2_signatures?: Record<string, unknown> | null;
+    dwarf_probe?: Record<string, unknown> | null;
   };
 }
 
