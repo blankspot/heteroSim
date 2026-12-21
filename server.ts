@@ -1,6 +1,6 @@
 import express from 'express';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,6 +36,8 @@ const REPO_ROOT = process.env.HETEROSIM_REPO_ROOT
   ? path.resolve(process.env.HETEROSIM_REPO_ROOT)
   : process.cwd();
 const RUNS_UI_ROOT = path.join(REPO_ROOT, 'runs', 'ui');
+const IMAGE_CATALOGS_ROOT = path.join(REPO_ROOT, 'runs', 'image_catalogs');
+const SAFE_CATALOG_ID_RE = /^[a-zA-Z0-9._-]{1,96}$/;
 const PORT = Number.parseInt(process.env.PORT ?? process.env.HETEROSIM_PORT ?? '3000', 10) || 3000;
 const HOST = process.env.HETEROSIM_HOST ?? '0.0.0.0';
 const WEB_ORACLE_CACHE_JSON = path.join(os.tmpdir(), 'heterosim_web_oracle_cache.json');
@@ -187,6 +189,19 @@ function resolveSafeArtifactPath(rawPath: string): string | null {
     return null;
   }
   return resolved;
+}
+
+function resolveSafeImageCatalogDir(rawId: unknown): { catalogId: string; absDir: string } | null {
+  const cid = typeof rawId === 'string' ? rawId.trim() : '';
+  if (!cid || cid === 'builtin' || !SAFE_CATALOG_ID_RE.test(cid)) {
+    return null;
+  }
+  const rootAbs = path.resolve(IMAGE_CATALOGS_ROOT);
+  const resolved = path.resolve(rootAbs, cid);
+  if (!resolved.startsWith(rootAbs + path.sep)) {
+    return null;
+  }
+  return { catalogId: cid, absDir: resolved };
 }
 
 async function createRunArtifactDir(prefix: string): Promise<{
@@ -1195,7 +1210,14 @@ print(json.dumps({"models": models, "gpus": gpus, "host_resources": host_resourc
 
 async function createServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  const defaultJsonParser = express.json({ limit: '2mb' });
+  app.use((req, res, next) => {
+    if (req.path === '/api/image-catalogs/upload') {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', service: 'heterosim-gpu-workbench' });
@@ -1496,6 +1518,7 @@ async function createServer() {
     const rocprofv3Csv = sanitizeSafeText(body.rocprofv3_csv, 256);
     const dryrunPackDir = sanitizeSafeText(body.dryrun_pack_dir, 256);
     const enablePytorchDryrun = Boolean(body.enable_pytorch_dryrun);
+    const imageCatalogResolved = resolveSafeImageCatalogDir(body.image_catalog_id);
     const manifestPath = sanitizeSafeText(body.manifest_path, 256);
     const cacheJsonOverride = sanitizeSafeText(body.cache_json, 256);
     const ioMode: SimulationRequest['io_mode'] =
@@ -2044,6 +2067,15 @@ async function createServer() {
           if (safeCal) layerProbeArgs.push('--cal-file', safeCal);
         }
         if (noCal) layerProbeArgs.push('--no-cal');
+        if (imageCatalogResolved) {
+          const catExists = await fs
+            .stat(imageCatalogResolved.absDir)
+            .then((st) => st.isDirectory())
+            .catch(() => false);
+          if (catExists) {
+            layerProbeArgs.push('--image-catalog-dir', imageCatalogResolved.absDir);
+          }
+        }
 
         const { stdout: probeOut } = await runPythonStreamed(layerProbeArgs, {
           timeoutMs: usesCycleKernel ? 90_000 : 25_000,
@@ -2794,12 +2826,28 @@ async function createServer() {
     const body = req.body ?? {};
     const rawCoFile = String(body.co_file ?? '').trim();
     const coBase = path.basename(rawCoFile);
-    if (!coBase || !coBase.endsWith('.co') || !/^[a-zA-Z0-9._-]+$/.test(coBase)) {
+    if (!coBase || !/\.(co|hsaco)$/i.test(coBase) || !/^[a-zA-Z0-9._-]+$/.test(coBase)) {
       res.status(400).json({ error: 'Invalid or missing .co kernel filename.' });
       return;
     }
-    const coDir = path.join(REPO_ROOT, 'modules', 'kernel_isa', 'assets', 'real_aiter_co');
-    const coAbsPath = path.join(coDir, coBase);
+    const builtinCoDir = path.join(REPO_ROOT, 'modules', 'kernel_isa', 'assets', 'real_aiter_co');
+    let coArgForCli = coBase;
+    let coAbsPath = path.join(builtinCoDir, coBase);
+    const catRef = resolveSafeImageCatalogDir(body.catalog_id);
+    if (catRef) {
+      const catCoDir = path.resolve(catRef.absDir, 'co');
+      const cand = path.resolve(catCoDir, coBase);
+      if (cand.startsWith(catCoDir + path.sep)) {
+        const existsInCat = await fs
+          .access(cand)
+          .then(() => true)
+          .catch(() => false);
+        if (existsInCat) {
+          coAbsPath = cand;
+          coArgForCli = cand;
+        }
+      }
+    }
     try {
       await fs.access(coAbsPath);
     } catch {
@@ -2830,7 +2878,7 @@ async function createServer() {
         '-m',
         'modules.kernel_isa.src.cfg_inspector',
         '--co',
-        coBase,
+        coArgForCli,
         '--loop-iters',
         String(loopIters),
         '--branch-prob',
@@ -3514,6 +3562,307 @@ async function createServer() {
       res.json(result);
     } catch (err) {
       const formatted = formatPythonError(err, 'Dry-run pack build failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Offline Image Catalog & Decoupled KernelStore Endpoints (Direct Upload/Download)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/image-catalogs/download-extractor', async (req, res) => {
+    const scriptPath = path.join(REPO_ROOT, 'tools', 'hsim_image_ingest.py');
+    try {
+      const content = await fs.readFile(scriptPath, 'utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      if (String(req.query.format ?? '').toLowerCase() === 'json') {
+        const sha256 = createHash('sha256').update(content, 'utf-8').digest('hex');
+        res.json({
+          filename: 'hsim_image_ingest.py',
+          content,
+          size_bytes: Buffer.byteLength(content, 'utf-8'),
+          lines: content.split(/\r?\n/).length,
+          sha256,
+        });
+        return;
+      }
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="hsim_image_ingest.py"');
+      res.send(content);
+    } catch (err) {
+      res.status(404).json({
+        error: 'Extractor script hsim_image_ingest.py not found.',
+        details: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get('/api/image-catalogs', async (_req, res) => {
+    try {
+      await fs.mkdir(IMAGE_CATALOGS_ROOT, { recursive: true });
+      const entries = await fs.readdir(IMAGE_CATALOGS_ROOT, { withFileTypes: true });
+      const uploaded: Array<Record<string, unknown>> = [];
+      for (const ent of entries) {
+        if (!ent.isDirectory() || !SAFE_CATALOG_ID_RE.test(ent.name)) continue;
+        const catPath = path.join(IMAGE_CATALOGS_ROOT, ent.name, 'image_catalog.json');
+        try {
+          const parsed = JSON.parse(await fs.readFile(catPath, 'utf-8')) as Record<string, unknown>;
+          uploaded.push({
+            ...parsed,
+            catalog_id: ent.name,
+            is_builtin: false,
+          });
+        } catch {
+          // ignore incomplete catalog dirs
+        }
+      }
+      uploaded.sort((a, b) =>
+        String(b.updated_at || b.uploaded_at || b.created_at || '').localeCompare(
+          String(a.updated_at || a.uploaded_at || a.created_at || '')
+        )
+      );
+
+      // Include built-in 50 AITER .co summary as baseline catalog
+      const builtinCoDir = path.join(REPO_ROOT, 'modules', 'kernel_isa', 'assets', 'real_aiter_co');
+      let builtinCount = 0;
+      let builtinBytes = 0;
+      try {
+        const files = (await fs.readdir(builtinCoDir)).filter((f) => /\.(co|hsaco)$/i.test(f));
+        builtinCount = files.length;
+        for (const fn of files) {
+          const st = await fs.stat(path.join(builtinCoDir, fn)).catch(() => null);
+          if (st) builtinBytes += st.size;
+        }
+      } catch {
+        // ignore
+      }
+
+      const builtinSummary = {
+        schema: 'hsim.image_catalog.v1',
+        pack_kind: 'builtin',
+        catalog_id: 'builtin',
+        image_ref: 'HeteroSim Built-in AITER .co Library (gfx942 + gfx950)',
+        gfx_arch: 'gfx942 / gfx950',
+        pack_mode: 'builtin',
+        framework: 'sglang / aiter',
+        versions: { aiter: 'bundled-50-co' },
+        is_builtin: true,
+        stats: {
+          total_indexed_kernels: builtinCount,
+          packed_co_binaries: builtinCount,
+          packed_co_mb: Number((builtinBytes / (1024 * 1024)).toFixed(2)),
+          registry_ops_count: 0,
+        },
+      };
+
+      res.json({
+        catalogs: [...uploaded, builtinSummary],
+        uploaded_count: uploaded.length,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: 'Failed to list image catalogs',
+        details: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post(
+    '/api/image-catalogs/upload',
+    express.json({ limit: '68mb' }),
+    async (req, res) => {
+      const body = req.body ?? {};
+      const origFilename = path.basename(sanitizeSafeText(body.filename, 180));
+      const base64Raw = typeof body.content_base64 === 'string' ? body.content_base64.trim() : '';
+      const mergeIntoRaw = typeof body.merge_into_catalog_id === 'string' ? body.merge_into_catalog_id.trim() : '';
+
+      if (!origFilename || !/\.(tar\.gz|tgz|tar|zip|json)$/i.test(origFilename)) {
+        res.status(400).json({ error: 'Unsupported file type. Upload .tar.gz, .tgz, .zip, or .json.' });
+        return;
+      }
+      if (!base64Raw) {
+        res.status(400).json({ error: 'Missing content_base64 payload.' });
+        return;
+      }
+      if (mergeIntoRaw && !SAFE_CATALOG_ID_RE.test(mergeIntoRaw)) {
+        res.status(400).json({ error: 'Invalid target merge_into_catalog_id.' });
+        return;
+      }
+
+      const buf = Buffer.from(base64Raw, 'base64');
+      if (buf.length === 0 || buf.length > 50 * 1024 * 1024) {
+        res.status(400).json({ error: 'Upload payload must be between 1 byte and 50 MB.' });
+        return;
+      }
+
+      await fs.mkdir(IMAGE_CATALOGS_ROOT, { recursive: true });
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-cat-up-'));
+      const tmpInput = path.join(tmpDir, 'upload_blob');
+      try {
+        await fs.writeFile(tmpInput, buf);
+        const args = [
+          'tools/safe_catalog_unpack.py',
+          '--input',
+          tmpInput,
+          '--orig-name',
+          origFilename,
+          '--catalogs-root',
+          IMAGE_CATALOGS_ROOT,
+        ];
+        if (mergeIntoRaw) {
+          args.push('--merge-catalog-id', mergeIntoRaw);
+        }
+        const { stdout } = await execFileAsync('python3', args, {
+          cwd: REPO_ROOT,
+          timeout: 60_000,
+          maxBuffer: 8 * 1024 * 1024,
+        });
+        const installed = JSON.parse(stdout.trim());
+        res.status(201).json({ catalog: installed });
+      } catch (err) {
+        const rec = err as { code?: number; stderr?: string; message?: string };
+        let errMsg = 'Failed to unpack uploaded image catalog.';
+        if (rec?.stderr) {
+          try {
+            const parsed = JSON.parse(rec.stderr.trim()) as { error?: string };
+            if (parsed.error) errMsg = parsed.error;
+          } catch {
+            errMsg = rec.stderr.trim().split('\n').pop() || errMsg;
+          }
+        }
+        const status = rec?.code === 2 ? 400 : 500;
+        res.status(status).json({ error: errMsg });
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  );
+
+  app.get('/api/image-catalogs/:id', async (req, res) => {
+    const rawId = String(req.params.id || '').trim();
+    if (rawId === 'builtin') {
+      try {
+        const py = `
+import json
+from modules.kernel_isa.src.kernel_store import KernelStore
+store = KernelStore.load(include_builtin=True)
+entries = []
+for e in store.entries:
+    d = e.to_dict()
+    d.pop("abs_path", None)
+    entries.append(d)
+print(json.dumps({"entries": entries}))
+`;
+        const { stdout } = await runPython(['-c', py], 15_000);
+        const parsed = JSON.parse(stdout.trim()) as { entries: unknown[] };
+        res.json({
+          catalog: {
+            catalog_id: 'builtin',
+            image_ref: 'HeteroSim Built-in AITER .co Library (gfx942 + gfx950)',
+            gfx_arch: 'gfx942 / gfx950',
+            framework: 'sglang / aiter',
+            is_builtin: true,
+            stats: {
+              total_indexed_kernels: parsed.entries.length,
+              packed_co_binaries: parsed.entries.length,
+              packed_co_mb: 0,
+              registry_ops_count: 0,
+            },
+          },
+          entries: parsed.entries,
+        });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: 'Failed to inspect built-in KernelStore', details: String(err) });
+        return;
+      }
+    }
+
+    const resolved = resolveSafeImageCatalogDir(rawId);
+    if (!resolved) {
+      res.status(400).json({ error: 'Invalid catalog id' });
+      return;
+    }
+    try {
+      const cat = JSON.parse(await fs.readFile(path.join(resolved.absDir, 'image_catalog.json'), 'utf-8'));
+      const ks = JSON.parse(await fs.readFile(path.join(resolved.absDir, 'kernel_store.json'), 'utf-8')) as {
+        entries?: Array<Record<string, unknown>>;
+      };
+      const safeEntries = (Array.isArray(ks.entries) ? ks.entries : []).map((e) => {
+        const copy = { ...e };
+        delete copy.abs_path;
+        return copy;
+      });
+      res.json({ catalog: { ...cat, catalog_id: resolved.catalogId, is_builtin: false }, entries: safeEntries });
+    } catch {
+      res.status(404).json({ error: `Image catalog '${resolved.catalogId}' not found.` });
+    }
+  });
+
+  app.delete('/api/image-catalogs/:id', async (req, res) => {
+    const resolved = resolveSafeImageCatalogDir(req.params.id);
+    if (!resolved) {
+      res.status(400).json({ error: 'Invalid or non-deletable catalog id.' });
+      return;
+    }
+    try {
+      await fs.rm(resolved.absDir, { recursive: true, force: true });
+      res.json({ ok: true, catalog_id: resolved.catalogId });
+    } catch (err) {
+      res.status(500).json({ error: 'Failed to delete image catalog', details: String(err) });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // S4-S7 Unified Scale-Up IO Modeling Studio Endpoints (Design v0.2)
+  // -------------------------------------------------------------------------
+  const runIoModelingAction = async (action: 'run' | 'verify' | 'perfetto', configPayload: unknown) => {
+    const safeCfg = configPayload && typeof configPayload === 'object' ? configPayload : {};
+    const { stdout } = await execFileAsync(
+      'python3',
+      [
+        '-m',
+        'modules.kernel_isa.src.io_modeling_studio',
+        '--action',
+        action,
+        '--config-json',
+        JSON.stringify(safeCfg),
+      ],
+      {
+        cwd: REPO_ROOT,
+        maxBuffer: 24 * 1024 * 1024,
+        timeout: 30_000,
+      }
+    );
+    return JSON.parse(stdout);
+  };
+
+  app.post('/api/io-modeling/run', async (req, res) => {
+    try {
+      const data = await runIoModelingAction('run', req.body);
+      res.json(data);
+    } catch (err) {
+      const formatted = formatPythonError(err, 'Unified IO co-simulation failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  app.post('/api/io-modeling/verify', async (req, res) => {
+    try {
+      const data = await runIoModelingAction('verify', req.body);
+      res.json(data);
+    } catch (err) {
+      const formatted = formatPythonError(err, 'IO verification suite failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
+    }
+  });
+
+  app.post('/api/io-modeling/perfetto', async (req, res) => {
+    try {
+      const data = await runIoModelingAction('perfetto', req.body);
+      res.json(data);
+    } catch (err) {
+      const formatted = formatPythonError(err, 'Perfetto trace generation failed');
       res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
     }
   });

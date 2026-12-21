@@ -618,6 +618,7 @@ export interface LayerComputeProbeResult {
     dominant_decode_bottleneck: string;
     dominant_decode_bottleneck_pct: number;
     launch_geometry_source?: string;
+    kernel_store_audit?: KernelStoreAudit;
     operators: LayerOperatorTelemetry[];
   };
   l1_summary: {
@@ -684,6 +685,7 @@ export interface SimulationRequest {
   enable_pytorch_dryrun: boolean;
 
   // L2 Kernel ISA & Closed-Loop IO / Co-Sim (R-01, R-05)
+  image_catalog_id?: string;
   manifest_path: string;
   cache_json: string;
   io_mode?: IoModeOption;
@@ -1603,6 +1605,7 @@ export interface KernelCfgData {
   };
   blocks: KernelCfgBlock[];
   edges: KernelCfgEdge[];
+  comm_ir?: CommIrPayload | null;
   l1_overlay: KernelCfgL1Overlay | null;
   l1_error: string | null;
   htr_preview: {
@@ -1614,6 +1617,7 @@ export interface KernelCfgData {
 
 export interface KernelCfgRequest {
   co_file: string;
+  catalog_id?: string;
   loop_iters: number;
   branch_prob: number;
   primary_loop_only: boolean;
@@ -1631,4 +1635,401 @@ export interface KernelCfgResponse {
   cli_command: string;
   cfg: KernelCfgData;
 }
+
+// Offline Image Catalog & Decoupled KernelStore Types
+
+export interface KernelStoreEntryDto {
+  id: string;
+  filename: string;
+  arch: string;
+  role: string;
+  precision: string;
+  source: string;
+  rel_path?: string;
+  has_binary: boolean;
+  tile_m: number;
+  tile_n: number;
+  tile_k: number;
+  split_k: boolean;
+  head_dim: number;
+  q_seqlen: number;
+  gqa_ratio: number;
+  size_bytes: number;
+  sha256?: string;
+  symbol?: string;
+  catalog_id: string;
+}
+
+export interface ImageCatalogSummary {
+  schema?: string;
+  pack_kind?: string;
+  catalog_id: string;
+  image_ref: string;
+  image_digest?: string;
+  gfx_arch: string;
+  pack_mode?: string;
+  framework: string;
+  versions?: Record<string, string>;
+  created_at?: string;
+  uploaded_at?: string;
+  updated_at?: string;
+  server_args_count?: number;
+  is_builtin?: boolean;
+  comm_inventory?: CommInventory | null;
+  last_merge?: {
+    merged_at?: string;
+    pack_kind?: string;
+    added_entries?: number;
+    upgraded_binaries?: number;
+  };
+  stats: {
+    total_indexed_kernels: number;
+    packed_co_binaries: number;
+    packed_co_mb: number;
+    registry_ops_count: number;
+    role_counts?: Record<string, number>;
+    packed_role_counts?: Record<string, number>;
+    dwarf_enabled_co?: number;
+  };
+}
+
+export interface KernelLookupResultDto {
+  op_name: string;
+  role: string;
+  arch: string;
+  precision: string;
+  match_tier: 'exact_co' | 'approx_tile_co' | 'index_only' | 'missing_co';
+  score: number;
+  co_filename: string;
+  co_path?: string;
+  source: string;
+  catalog_id: string;
+  has_binary: boolean;
+  tile: [number, number, number];
+  reason: string;
+}
+
+export interface MissingKernelRequest {
+  op_name: string;
+  op_type: string;
+  role: string;
+  precision: string;
+  arch: string;
+  match_tier: 'approx_tile_co' | 'index_only' | 'missing_co';
+  sample_shape: {
+    M: number;
+    N: number;
+    K: number;
+    head_dim: number;
+  };
+  current_fallback: string;
+  suggested_source: string;
+}
+
+export interface KernelStoreAudit {
+  arch: string;
+  catalog_id: string;
+  image_ref: string;
+  store_total_entries: number;
+  store_binary_entries: number;
+  unique_dag_ops: number;
+  counts: {
+    exact_co: number;
+    approx_tile_co: number;
+    index_only: number;
+    missing_co: number;
+  };
+  real_binary_coverage_pct: number;
+  exact_coverage_pct: number;
+  matches: KernelLookupResultDto[];
+  missing_requests: MissingKernelRequest[];
+}
+
+// S0 Comm Stack Inventory, S3 Comm IR Annotations, and S4-S7 Unified IO Modeling Types
+
+export interface CommInventoryComponent {
+  component: string;
+  role: string;
+  form: string;
+  version_or_commit: string;
+  involves_comm: boolean;
+  transports: string[];
+  extract_method: string;
+  confidence: string;
+  ep_variant?: string;
+  api_hits: string[];
+}
+
+export interface CommInventory {
+  schema: string;
+  components: CommInventoryComponent[];
+  init_params?: {
+    mori_shmem_static_heap_gb?: number;
+    recommended_transport?: string;
+    megamoe_detected?: boolean;
+    sglang_distributed_api_hits?: string[];
+  };
+}
+
+export interface CommIrAnnotationDto {
+  block_id: string;
+  op_index: number;
+  opcode: string;
+  primitive: string;
+  buffer_id: string;
+  addr_class: string;
+  access_pattern: Record<string, unknown>;
+  peer_rank: string;
+  sync_id: string;
+  req_kind: string;
+  scope: string;
+  mem_type: string;
+  cache_policy: string;
+  transport: string;
+  coop_scope: string;
+  sig_op: string;
+  cmp: string;
+  epoch_enabled: boolean;
+  xcc_id_read: boolean;
+  tag: string;
+  provenance: string;
+  confidence: string;
+  bytes_per_wave: number;
+}
+
+export interface CommIrPayload {
+  schema: string;
+  kernel_family: string;
+  is_comm_kernel: boolean;
+  transport_config: string;
+  provenance: string;
+  confidence: string;
+  has_dwarf: boolean;
+  primitive_counts: Record<string, number>;
+  wave_role_table: Array<{
+    role: string;
+    assignment: string;
+    waves: string;
+    primitives: string[];
+    notes: string;
+  }>;
+  folded_waits: Array<{
+    block_id: string;
+    sync_id: string;
+    cmp: string;
+    epoch_enabled: boolean;
+    coop_scope: string;
+    folded_inst_count: number;
+    semantics: string;
+  }>;
+  annotations: CommIrAnnotationDto[];
+  unresolved_mem_ops: Array<{
+    block_id: string;
+    op_index: number;
+    opcode: string;
+    detail: string;
+    reason: string;
+  }>;
+  validation: {
+    peer_mem_ops_per_wave: number;
+    peer_bytes_per_wave: number;
+    local_mem_ops_per_wave: number;
+    local_bytes_per_wave: number;
+    write_through_stores: number;
+    wg_fences_barriers: number;
+    folded_spin_waits: number;
+    unresolved_count: number;
+    lds_kib: number;
+    co_residency_warning: string;
+    write_through_saves_device_release: boolean;
+  };
+}
+
+export interface IoStudyConfigDto {
+  hardware_id: string;
+  kernel_path: string;
+  phase: 'decode' | 'prefill';
+  transport: 'lsa' | 'sdma' | 'gda';
+  num_ranks: number;
+  num_experts: number;
+  top_k: number;
+  tokens_per_rank: number;
+  hidden_dim: number;
+  moe_inter_dim: number;
+  dtype: 'fp8' | 'bf16';
+  routing_dist: 'uniform' | 'hot_experts' | 'zipf';
+  hot_experts_count: number;
+  hot_experts_share: number;
+  zipf_alpha: number;
+  eplb_enabled: boolean;
+  redundant_experts: number;
+  seed: number;
+  va_mode: 'structured' | 'random_offset';
+  page_size_kb: number;
+  compute_partition: 'SPX' | 'DPX' | 'QPX' | 'CPX';
+  memory_partition: 'NPS1' | 'NPS2' | 'NPS4';
+  address_port_hash: 'low_bits_baseline' | 'nuna_locality_aware';
+  cu_placement: 'round_robin' | 'xcd_striped';
+  use_write_through_sync: boolean;
+  fuse_shared_expert: boolean;
+  bg_kv_gbps: number;
+  qos_vc_isolation: boolean;
+}
+
+export interface IoStudyPayload {
+  schema: string;
+  config: IoStudyConfigDto;
+  hardware: Record<string, unknown> & {
+    id: string;
+    label: string;
+    arch: string;
+    iods_per_gpu: number;
+    xcds_per_gpu: number;
+    lds_kib_per_cu: number;
+    inter_gpu_topo: string;
+  };
+  kernel_meta: {
+    label: string;
+    milestone: string;
+    default_transport: string;
+    uses_persistent_wg: boolean;
+    description: string;
+  };
+  routing: {
+    distribution: string;
+    eplb_enabled: boolean;
+    redundant_experts: number;
+    logical_experts: number;
+    physical_expert_slots: number;
+    tokens_per_rank: number;
+    top_k: number;
+    total_routed_assignments: number;
+    remote_assignments: number;
+    remote_fraction_pct: number;
+    rank_recv_tokens: number[];
+    rank_incast_max_mean: number;
+    physical_expert_max_mean: number;
+    top_hot_experts: Array<{ expert_id: number; tokens: number; replicas: number }>;
+    temporal_drift: {
+      lag_1_overlap_pct: number;
+      lag_100_overlap_pct: number;
+      lag_500_overlap_pct: number;
+    };
+  };
+  va_layout: {
+    va_mode: string;
+    page_size_kb: number;
+    compute_partition: string;
+    memory_partition: string;
+    address_port_hash: string;
+    symm_heap_total_gb: number;
+    mori_static_heap_gb: number;
+    heap_warning: string;
+    regions: Array<{
+      buffer_id: string;
+      base_va: string;
+      size_mb: number;
+      aligned_across_ranks: boolean;
+      cache_policy: string;
+    }>;
+    hbm_stack_imbalance_max_mean: number;
+    cross_iod_traffic_pct: number;
+    mall_hit_rate_pct: number;
+    unbound_symbols: string[];
+  };
+  result: {
+    total_us: number;
+    compute_active_us: number;
+    exposed_comm_us: number;
+    overlap_ratio_pct: number;
+    wire_bytes_per_rank_kb: number;
+    eff_fabric_gbps: number;
+    fabric_port_util_pct: number;
+    sdma_util_pct: number;
+    nuna_lat_mult: number;
+    nuna_dispersion: number;
+    kv_degradation_pct: number;
+    stall_breakdown_us: {
+      compute_active: number;
+      wait_vmcnt: number;
+      wait_release_ack: number;
+      wait_flag_spin: number;
+      wait_credit: number;
+      wait_hbm: number;
+      wait_inter_iod: number;
+      kernel_launch: number;
+    };
+    latency_summary_us: {
+      p50: number;
+      p99: number;
+      max: number;
+    };
+    per_tag_latencies: Array<{
+      tag: string;
+      p50_us: number;
+      p99_us: number;
+      max_us: number;
+      bytes_kb: number;
+    }>;
+    per_iod_metrics: Array<{
+      iod_id: string;
+      xcds_attached: number;
+      traffic_share_pct: number;
+      cross_iod_pct: number;
+      mall_hit_pct: number;
+      hbm_util_pct: number;
+    }>;
+    shadow_sync_audit: {
+      sync_signals_issued: number;
+      sync_waits_resolved: number;
+      wait_match_rate_pct: number;
+      epoch_transitions: number;
+      external_event_ratio_pct: number;
+      deadlock_detected: boolean;
+      livelock_detected: boolean;
+      persistent_wg_count: number;
+      waves_per_wg: number;
+      lds_kib_used: number;
+      lds_kib_limit: number;
+      co_residency_blocked: boolean;
+    };
+  };
+  comparisons: Array<{
+    label: string;
+    kernel_path: string;
+    total_us: number;
+    exposed_comm_us: number;
+    overlap_ratio_pct: number;
+    speedup_vs_primary: number;
+  }>;
+  available_hardware: Array<{ id: string; label: string; arch: string }>;
+  available_kernel_paths: Array<{ id: string; label: string; milestone: string }>;
+}
+
+export interface IoVerificationPayload {
+  schema: string;
+  disclaimer: string;
+  self_checks: Array<{
+    id: string;
+    title: string;
+    status: 'pass' | 'warn' | 'fail';
+    measured: string;
+    expectation: string;
+  }>;
+  public_anchors: Array<{
+    id: string;
+    reference: string;
+    published_trend: string;
+    sim_result: string;
+    aligned: boolean;
+  }>;
+  summary: {
+    self_checks_passed: number;
+    self_checks_total: number;
+    anchors_aligned: number;
+    anchors_total: number;
+  };
+}
+
+
 

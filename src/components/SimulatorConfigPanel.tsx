@@ -12,6 +12,7 @@ import {
 import type {
   CatalogResponse,
   CustomProfileOverrides,
+  ImageCatalogSummary,
   JobProgress,
   KvDtypeOption,
   LayerMode,
@@ -160,10 +161,26 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
   onCancel,
 }) => {
   const [activeLayer, setActiveLayer] = useState<ConfigLayerTab>('overall');
+  const [imageCatalogs, setImageCatalogs] = useState<ImageCatalogSummary[]>([]);
   const [concText, setConcText] = useState(config.concurrencies.join(', '));
   const [qpsText, setQpsText] = useState(
     (config.qps_points && config.qps_points.length > 0 ? config.qps_points : [config.qps]).join(', ')
   );
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/image-catalogs')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (active && d && Array.isArray(d.catalogs)) {
+          setImageCatalogs(d.catalogs);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeLayer, config.image_catalog_id]);
 
   const concKey = config.concurrencies.join(', ');
   useEffect(() => {
@@ -1240,12 +1257,34 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
             </div>
 
-            <div className="p-3 bg-slate-50 border border-slate-200 rounded-md text-xs space-y-1">
-              <div className="font-medium text-slate-800">Local .co Kernel Asset Inventory</div>
-              <div className="font-mono text-[11px] text-slate-600 tabular-nums">
-                {catalog.kernels.total_co_files} .co binaries · {catalog.kernels.gfx942_count} gfx942 (MI300X/325X) ·{' '}
-                {catalog.kernels.gfx950_count} gfx950 (MI350X/355X) · manifest{' '}
-                {catalog.kernels.manifest_exists ? 'present' : 'missing'}
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-md text-xs space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="l2-image-catalog" className="font-medium text-slate-800">
+                  Active Image Catalog / KernelStore (Non-Blocking)
+                </label>
+                <span className="font-mono text-[10px] text-slate-500">
+                  {imageCatalogs.filter((c) => !c.is_builtin).length} uploaded
+                </span>
+              </div>
+              <select
+                id="l2-image-catalog"
+                value={config.image_catalog_id ?? ''}
+                onChange={(e) => onConfigChange({ ...config, image_catalog_id: e.target.value })}
+                className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
+              >
+                <option value="">
+                  Built-in 50 AITER .co Library ({catalog.kernels.gfx942_count} gfx942 · {catalog.kernels.gfx950_count} gfx950)
+                </option>
+                {imageCatalogs
+                  .filter((c) => !c.is_builtin)
+                  .map((c) => (
+                    <option key={c.catalog_id} value={c.catalog_id}>
+                      {c.catalog_id} ({c.gfx_arch} · {c.stats?.packed_co_binaries ?? 0} .co / {c.stats?.total_indexed_kernels ?? 0} ops)
+                    </option>
+                  ))}
+              </select>
+              <div className="font-mono text-[11px] text-slate-500 tabular-nums">
+                Zero Docker blocking at simulation startup — resolves local .co binaries &amp; audits missing ops for Tier-2 backfill.
               </div>
             </div>
 

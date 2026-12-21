@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""
+tools/safe_catalog_unpack.py — Secure Archive & JSON Unpacker for Uploaded Image Catalogs.
+
+Enforces strict security invariants on user-uploaded `.tar.gz`, `.tgz`, `.zip`, or `.json` bundles:
+  - Rejects absolute paths, `..` traversal, symlinks, hardlinks, FIFOs, and device nodes.
+  - Confines every extracted file via `os.path.realpath(dest).startswith(os.path.realpath(dest_dir) + os.sep)`.
+  - Enforces extension allowlist (`.json`, `.co`, `.hsaco`, `.htr`, `.txt`, `.md`).
+  - Enforces file count cap (1500), single-file size cap (32 MB), and total uncompressed cap (128 MB).
+  - Supports Tier-1 fresh catalog creation AND Tier-2 `model_bind` incremental merge into an existing catalog.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import os
+import re
+import shutil
+import sys
+import tarfile
+import tempfile
+import zipfile
+from typing import Any, Dict, List, Tuple
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from modules.kernel_isa.src.kernel_store import (
+    CATALOG_SCHEMA,
+    STORE_SCHEMA,
+    infer_kernel_metadata,
+)
+
+ALLOWED_EXTS = {".json", ".co", ".hsaco", ".htr", ".txt", ".md"}
+MAX_FILES = 1500
+MAX_SINGLE_FILE_BYTES = 32 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
+SAFE_CATALOG_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,96}$")
+
+
+class UnsafeArchiveError(ValueError):
+    """Raised when an uploaded archive violates path, link, extension, or size invariants."""
+
+
+def _validate_member_path(raw_name: str, dest_root: str) -> str:
+    if not raw_name or "\x00" in raw_name:
+        raise UnsafeArchiveError("Archive contains empty or NUL-byte filename.")
+    norm = raw_name.replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[a-zA-Z]:", norm):
+        raise UnsafeArchiveError(f"Absolute path rejected: {raw_name}")
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        raise UnsafeArchiveError(f"Path traversal rejected: {raw_name}")
+    ext = os.path.splitext(parts[-1])[1].lower()
+    if ext not in ALLOWED_EXTS:
+        raise UnsafeArchiveError(f"Disallowed file extension '{ext}' in archive: {raw_name}")
+
+    base_real = os.path.realpath(dest_root)
+    candidate = os.path.realpath(os.path.join(base_real, *parts))
+    if not candidate.startswith(base_real + os.sep):
+        raise UnsafeArchiveError(f"Escaped target directory: {raw_name}")
+    return candidate
+
+
+def safe_extract_archive(src_file: str, dest_dir: str, orig_filename: str = "") -> List[str]:
+    """Safely extract .tar.gz/.tgz/.zip or parse a single .json catalog bundle into dest_dir."""
+    os.makedirs(dest_dir, exist_ok=True)
+    name_low = (orig_filename or os.path.basename(src_file)).lower()
+
+    # Case 1: Single JSON upload (image_catalog + kernel_store combined OR bare kernel_store.json)
+    if name_low.endswith(".json"):
+        sz = os.path.getsize(src_file)
+        if sz > MAX_SINGLE_FILE_BYTES:
+            raise UnsafeArchiveError("JSON payload exceeds 32 MB limit.")
+        with open(src_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise UnsafeArchiveError("Uploaded JSON must be a JSON object.")
+
+        if isinstance(data.get("image_catalog"), dict) and isinstance(data.get("kernel_store"), dict):
+            with open(os.path.join(dest_dir, "image_catalog.json"), "w", encoding="utf-8") as f:
+                json.dump(data["image_catalog"], f, indent=2, ensure_ascii=False)
+            with open(os.path.join(dest_dir, "kernel_store.json"), "w", encoding="utf-8") as f:
+                json.dump(data["kernel_store"], f, indent=2, ensure_ascii=False)
+            if isinstance(data.get("sglang_kernels_registry"), dict):
+                with open(os.path.join(dest_dir, "sglang_kernels_registry.json"), "w", encoding="utf-8") as f:
+                    json.dump(data["sglang_kernels_registry"], f, indent=2, ensure_ascii=False)
+        elif isinstance(data.get("entries"), list):
+            with open(os.path.join(dest_dir, "kernel_store.json"), "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+        elif data.get("schema") == CATALOG_SCHEMA or data.get("image_ref"):
+            with open(os.path.join(dest_dir, "image_catalog.json"), "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+        else:
+            raise UnsafeArchiveError("Unrecognized JSON schema; expected hsim.image_catalog.v1 or hsim.kernel_store.v1.")
+        return ["image_catalog.json", "kernel_store.json"]
+
+    extracted: List[str] = []
+    total_bytes = 0
+    file_count = 0
+
+    # Case 2: .tar.gz / .tgz / .tar
+    if name_low.endswith((".tar.gz", ".tgz", ".tar")):
+        try:
+            tf = tarfile.open(src_file, "r:*")
+        except tarfile.TarError as exc:
+            raise UnsafeArchiveError(f"Invalid tar archive: {exc}") from exc
+        with tf:
+            for member in tf.getmembers():
+                if member.isdir():
+                    continue
+                if member.issym() or member.islnk() or not member.isfile():
+                    raise UnsafeArchiveError(f"Symlink, hardlink, or special file rejected: {member.name}")
+                if member.size < 0 or member.size > MAX_SINGLE_FILE_BYTES:
+                    raise UnsafeArchiveError(f"File exceeds size limit: {member.name}")
+                file_count += 1
+                if file_count > MAX_FILES:
+                    raise UnsafeArchiveError(f"Archive exceeds max {MAX_FILES} files.")
+                dest_path = _validate_member_path(member.name, dest_dir)
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                src_stream = tf.extractfile(member)
+                if src_stream is None:
+                    continue
+                written = 0
+                with src_stream, open(dest_path, "wb") as out_f:
+                    while True:
+                        chunk = src_stream.read(65536)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        total_bytes += len(chunk)
+                        if written > MAX_SINGLE_FILE_BYTES or total_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                            raise UnsafeArchiveError("Archive exceeds uncompressed size limit (128 MB).")
+                        out_f.write(chunk)
+                extracted.append(os.path.relpath(dest_path, dest_dir).replace(os.sep, "/"))
+        return extracted
+
+    # Case 3: .zip
+    if name_low.endswith(".zip"):
+        try:
+            zf = zipfile.ZipFile(src_file, "r")
+        except zipfile.BadZipFile as exc:
+            raise UnsafeArchiveError(f"Invalid zip archive: {exc}") from exc
+        with zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                # Detect POSIX symlinks stored in zip external_attr (mode 0120000)
+                unix_mode = (info.external_attr >> 16) & 0o170000
+                if unix_mode == 0o120000:
+                    raise UnsafeArchiveError(f"Symlink in zip rejected: {info.filename}")
+                if info.file_size > MAX_SINGLE_FILE_BYTES:
+                    raise UnsafeArchiveError(f"File exceeds size limit: {info.filename}")
+                file_count += 1
+                if file_count > MAX_FILES:
+                    raise UnsafeArchiveError(f"Archive exceeds max {MAX_FILES} files.")
+                dest_path = _validate_member_path(info.filename, dest_dir)
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                written = 0
+                with zf.open(info, "r") as src_stream, open(dest_path, "wb") as out_f:
+                    while True:
+                        chunk = src_stream.read(65536)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        total_bytes += len(chunk)
+                        if written > MAX_SINGLE_FILE_BYTES or total_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                            raise UnsafeArchiveError("Archive exceeds uncompressed size limit (128 MB).")
+                        out_f.write(chunk)
+                extracted.append(os.path.relpath(dest_path, dest_dir).replace(os.sep, "/"))
+        return extracted
+
+    raise UnsafeArchiveError("Unsupported file type. Upload .tar.gz, .tgz, .zip, or .json.")
+
+
+def _sanitize_catalog_id(raw: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9._-]+", "_", (raw or "").strip())
+    s = re.sub(r"_+", "_", s).strip("._-")[:90]
+    if not s or not SAFE_CATALOG_ID_RE.match(s):
+        return f"catalog_{_dt.datetime.now(_dt.timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+    return s
+
+
+_NOISE_SYMBOL_SUBSTRS = (
+    "pyproperty",
+    "pybind11",
+    "pyinit_",
+    "hipgetdeviceproperties",
+    "hiplaunch",
+    "__cxa_",
+    "_zgv",
+    "_zti",
+    "_zts",
+    "_ztv",
+)
+
+
+def _is_noise_so_symbol(sym: str) -> bool:
+    if not sym:
+        return False
+    low = sym.lower()
+    if any(tok in low for tok in _NOISE_SYMBOL_SUBSTRS):
+        return True
+    if sym.endswith(("D0Ev", "D1Ev", "D2Ev", "C2ERKS_")):
+        return True
+    return False
+
+
+def _normalize_entries(raw_entries: List[Dict[str, Any]], catalog_dir: str, catalog_id: str, default_arch: str) -> List[Dict[str, Any]]:
+    base_real = os.path.realpath(catalog_dir)
+    out: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    seen_fn_sym: set[Tuple[str, str]] = set()
+    for idx, item in enumerate(raw_entries):
+        if not isinstance(item, dict):
+            continue
+        sym = str(item.get("symbol") or "")
+        if sym and _is_noise_so_symbol(sym):
+            continue
+        rel_p = str(item.get("rel_path") or "").replace("\\", "/").lstrip("/")
+        fn = os.path.basename(str(item.get("filename") or rel_p or sym or f"kernel_{idx}.co"))
+        dedup_key = (fn, sym)
+        if dedup_key in seen_fn_sym:
+            continue
+        seen_fn_sym.add(dedup_key)
+        has_bin = False
+        actual_rel = ""
+        size_b = int(item.get("size_bytes") or 0)
+        for cand in (rel_p, f"co/{fn}", fn):
+            if not cand:
+                continue
+            cand_abs = os.path.realpath(os.path.join(base_real, cand))
+            if cand_abs.startswith(base_real + os.sep) and os.path.isfile(cand_abs) and cand_abs.lower().endswith((".co", ".hsaco")):
+                has_bin = True
+                actual_rel = os.path.relpath(cand_abs, base_real).replace(os.sep, "/")
+                size_b = os.path.getsize(cand_abs)
+                break
+        inferred = infer_kernel_metadata(fn, sym, str(item.get("arch") or default_arch))
+        eid = str(item.get("id") or f"{catalog_id}:{fn}:{idx}")
+        if eid in seen:
+            eid = f"{eid}_{idx}"
+        seen.add(eid)
+        entry_dict: Dict[str, Any] = {
+            "id": eid,
+            "filename": fn,
+            "arch": str(item.get("arch") or inferred["arch"]),
+            "role": str(item.get("role") or inferred["role"]),
+            "precision": str(item.get("precision") or inferred["precision"]),
+            "source": str(item.get("source") or "aiter_co"),
+            "rel_path": actual_rel,
+            "has_binary": has_bin,
+            "tile_m": int(item.get("tile_m") or inferred["tile_m"]),
+            "tile_n": int(item.get("tile_n") or inferred["tile_n"]),
+            "tile_k": int(item.get("tile_k") or inferred["tile_k"]),
+            "split_k": bool(item.get("split_k", inferred["split_k"])),
+            "head_dim": int(item.get("head_dim") or inferred["head_dim"]),
+            "q_seqlen": int(item.get("q_seqlen") or inferred["q_seqlen"]),
+            "gqa_ratio": int(item.get("gqa_ratio") or inferred["gqa_ratio"]),
+            "size_bytes": size_b,
+            "sha256": str(item.get("sha256") or ""),
+            "symbol": sym,
+            "catalog_id": catalog_id,
+        }
+        if item.get("origin_path"):
+            entry_dict["origin_path"] = str(item["origin_path"])
+        if "has_dwarf" in item:
+            entry_dict["has_dwarf"] = bool(item["has_dwarf"])
+        for num_k in ("lds_bytes", "vgpr_count", "sgpr_count", "wave_size"):
+            if item.get(num_k) is not None:
+                try:
+                    entry_dict[num_k] = int(item[num_k])
+                except (TypeError, ValueError):
+                    pass
+        out.append(entry_dict)
+    return out
+
+
+def install_or_merge_catalog(
+    src_file: str,
+    orig_filename: str,
+    catalogs_root: str,
+    merge_catalog_id: str = "",
+) -> Dict[str, Any]:
+    os.makedirs(catalogs_root, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="hsim_unpack_") as tmp:
+        safe_extract_archive(src_file, tmp, orig_filename=orig_filename)
+
+        # Handle archives wrapped in a single top-level directory
+        root_entries = os.listdir(tmp)
+        work_dir = tmp
+        if len(root_entries) == 1 and os.path.isdir(os.path.join(tmp, root_entries[0])):
+            cand = os.path.join(tmp, root_entries[0])
+            if os.path.isfile(os.path.join(cand, "image_catalog.json")) or os.path.isfile(os.path.join(cand, "kernel_store.json")):
+                work_dir = cand
+
+        cat_path = os.path.join(work_dir, "image_catalog.json")
+        ks_path = os.path.join(work_dir, "kernel_store.json")
+        reg_path = os.path.join(work_dir, "sglang_kernels_registry.json")
+
+        cat_meta: Dict[str, Any] = {}
+        if os.path.isfile(cat_path):
+            with open(cat_path, "r", encoding="utf-8") as f:
+                cat_meta = json.load(f)
+        ks_raw: Dict[str, Any] = {}
+        if os.path.isfile(ks_path):
+            with open(ks_path, "r", encoding="utf-8") as f:
+                ks_raw = json.load(f)
+
+        new_entries_raw = ks_raw.get("entries") if isinstance(ks_raw, dict) else (ks_raw if isinstance(ks_raw, list) else [])
+        if not cat_meta and not new_entries_raw:
+            # Also allow pure `.co` archive uploads by auto-indexing extracted `.co` files
+            co_found = []
+            for dp, _, fns in os.walk(work_dir):
+                for fn in sorted(fns):
+                    if fn.lower().endswith((".co", ".hsaco")):
+                        rel = os.path.relpath(os.path.join(dp, fn), work_dir).replace(os.sep, "/")
+                        co_found.append({"filename": fn, "rel_path": rel, "source": "uploaded_co"})
+            if not co_found:
+                raise UnsafeArchiveError("Archive contains neither image_catalog.json, kernel_store.json, nor .co binaries.")
+            new_entries_raw = co_found
+
+        now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        default_arch = str(cat_meta.get("gfx_arch") or "gfx942")
+
+        # Determine target catalog directory (merge vs fresh)
+        if merge_catalog_id:
+            if not SAFE_CATALOG_ID_RE.match(merge_catalog_id):
+                raise UnsafeArchiveError("Invalid target merge catalog_id.")
+            target_dir = os.path.realpath(os.path.join(catalogs_root, merge_catalog_id))
+            root_real = os.path.realpath(catalogs_root)
+            if not target_dir.startswith(root_real + os.sep) or not os.path.isdir(target_dir):
+                raise UnsafeArchiveError(f"Target catalog '{merge_catalog_id}' does not exist for merge.")
+            catalog_id = merge_catalog_id
+            with open(os.path.join(target_dir, "image_catalog.json"), "r", encoding="utf-8") as f:
+                existing_cat = json.load(f)
+            with open(os.path.join(target_dir, "kernel_store.json"), "r", encoding="utf-8") as f:
+                existing_ks = json.load(f)
+            existing_entries = list(existing_ks.get("entries") or [])
+
+            # Copy new .co files into target_dir/co/
+            os.makedirs(os.path.join(target_dir, "co"), exist_ok=True)
+            for dp, _, fns in os.walk(work_dir):
+                for fn in fns:
+                    if fn.lower().endswith((".co", ".hsaco")):
+                        safe_fn = re.sub(r"[^a-zA-Z0-9._-]", "_", fn)
+                        shutil.copy2(os.path.join(dp, fn), os.path.join(target_dir, "co", safe_fn))
+
+            norm_new = _normalize_entries(new_entries_raw, target_dir, catalog_id, str(existing_cat.get("gfx_arch") or default_arch))
+            by_key = {(e.get("filename"), e.get("symbol", "")): e for e in existing_entries}
+            added = 0
+            upgraded = 0
+            for ne in norm_new:
+                k = (ne["filename"], ne.get("symbol", ""))
+                if k in by_key:
+                    if ne["has_binary"] and not by_key[k].get("has_binary"):
+                        by_key[k] = ne
+                        upgraded += 1
+                else:
+                    by_key[k] = ne
+                    added += 1
+
+            merged_entries = list(by_key.values())
+            role_counts: Dict[str, int] = {}
+            packed_role_counts: Dict[str, int] = {}
+            for e in merged_entries:
+                r = str(e.get("role") or "other")
+                role_counts[r] = role_counts.get(r, 0) + 1
+                if e.get("has_binary"):
+                    packed_role_counts[r] = packed_role_counts.get(r, 0) + 1
+            packed_bins = [e for e in merged_entries if e.get("has_binary")]
+            dwarf_count = sum(1 for e in packed_bins if e.get("has_dwarf"))
+            existing_cat["updated_at"] = now_iso
+            if isinstance(cat_meta.get("comm_inventory"), dict):
+                existing_cat["comm_inventory"] = cat_meta["comm_inventory"]
+            existing_cat["last_merge"] = {
+                "merged_at": now_iso,
+                "pack_kind": str(cat_meta.get("pack_kind") or "model_bind"),
+                "added_entries": added,
+                "upgraded_binaries": upgraded,
+            }
+            existing_cat["stats"] = {
+                **(existing_cat.get("stats") or {}),
+                "total_indexed_kernels": len(merged_entries),
+                "packed_co_binaries": len(packed_bins),
+                "packed_co_mb": round(sum(int(e.get("size_bytes") or 0) for e in packed_bins) / (1024.0 * 1024.0), 2),
+                "role_counts": role_counts,
+                "packed_role_counts": packed_role_counts,
+                "dwarf_enabled_co": dwarf_count,
+            }
+            with open(os.path.join(target_dir, "image_catalog.json"), "w", encoding="utf-8") as f:
+                json.dump(existing_cat, f, indent=2, ensure_ascii=False)
+            with open(os.path.join(target_dir, "kernel_store.json"), "w", encoding="utf-8") as f:
+                json.dump({"schema": STORE_SCHEMA, "catalog_id": catalog_id, "entries": merged_entries}, f, indent=2, ensure_ascii=False)
+            return existing_cat
+
+        # Fresh Tier-1 catalog install
+        raw_id = str(cat_meta.get("catalog_id") or os.path.splitext(os.path.basename(orig_filename))[0].replace(".tar", ""))
+        catalog_id = _sanitize_catalog_id(raw_id)
+        root_real = os.path.realpath(catalogs_root)
+        target_dir = os.path.realpath(os.path.join(root_real, catalog_id))
+        if not target_dir.startswith(root_real + os.sep):
+            raise UnsafeArchiveError("Resolved catalog path escaped catalogs root.")
+        if os.path.exists(target_dir):
+            shutil.rmtree(target_dir)
+        os.makedirs(os.path.join(target_dir, "co"), exist_ok=True)
+
+        for dp, _, fns in os.walk(work_dir):
+            for fn in fns:
+                if fn.lower().endswith((".co", ".hsaco")):
+                    safe_fn = re.sub(r"[^a-zA-Z0-9._-]", "_", fn)
+                    shutil.copy2(os.path.join(dp, fn), os.path.join(target_dir, "co", safe_fn))
+        if os.path.isfile(reg_path):
+            shutil.copy2(reg_path, os.path.join(target_dir, "sglang_kernels_registry.json"))
+
+        norm_entries = _normalize_entries(new_entries_raw, target_dir, catalog_id, default_arch)
+        role_counts = {}
+        packed_role_counts = {}
+        for e in norm_entries:
+            r = str(e.get("role") or "other")
+            role_counts[r] = role_counts.get(r, 0) + 1
+            if e.get("has_binary"):
+                packed_role_counts[r] = packed_role_counts.get(r, 0) + 1
+        packed_bins = [e for e in norm_entries if e.get("has_binary")]
+        dwarf_count = sum(1 for e in packed_bins if e.get("has_dwarf"))
+        if dwarf_count == 0 and isinstance((cat_meta.get("stats") or {}).get("dwarf_enabled_co"), int):
+            dwarf_count = int(cat_meta["stats"]["dwarf_enabled_co"])
+
+        reg_count = int((cat_meta.get("stats") or {}).get("registry_ops_count") or 0)
+        if os.path.isfile(os.path.join(target_dir, "sglang_kernels_registry.json")):
+            try:
+                reg_doc = json.load(open(os.path.join(target_dir, "sglang_kernels_registry.json"), "r", encoding="utf-8"))
+                reg_count = len(reg_doc.get("ops") or [])
+            except Exception:
+                pass
+
+        final_cat: Dict[str, Any] = {
+            "schema": CATALOG_SCHEMA,
+            "pack_kind": str(cat_meta.get("pack_kind") or "image_ingest"),
+            "catalog_id": catalog_id,
+            "image_ref": str(cat_meta.get("image_ref") or orig_filename or catalog_id),
+            "image_digest": str(cat_meta.get("image_digest") or ""),
+            "gfx_arch": default_arch,
+            "pack_mode": str(cat_meta.get("pack_mode") or ("curated" if packed_bins else "index")),
+            "framework": str(cat_meta.get("framework") or "sglang"),
+            "versions": cat_meta.get("versions") if isinstance(cat_meta.get("versions"), dict) else {},
+            "created_at": str(cat_meta.get("created_at") or now_iso),
+            "uploaded_at": now_iso,
+            "server_args_count": int(cat_meta.get("server_args_count") or len(cat_meta.get("server_args_defaults") or {})),
+            "server_args_defaults": cat_meta.get("server_args_defaults") if isinstance(cat_meta.get("server_args_defaults"), dict) else {},
+            "stats": {
+                "total_indexed_kernels": len(norm_entries),
+                "packed_co_binaries": len(packed_bins),
+                "packed_co_mb": round(sum(int(e.get("size_bytes") or 0) for e in packed_bins) / (1024.0 * 1024.0), 2),
+                "registry_ops_count": reg_count,
+                "role_counts": role_counts,
+                "packed_role_counts": packed_role_counts,
+                "dwarf_enabled_co": dwarf_count,
+            },
+        }
+        if isinstance(cat_meta.get("elapsed_s"), (int, float)):
+            final_cat["elapsed_s"] = cat_meta["elapsed_s"]
+        if isinstance(cat_meta.get("comm_inventory"), dict):
+            final_cat["comm_inventory"] = cat_meta["comm_inventory"]
+        with open(os.path.join(target_dir, "image_catalog.json"), "w", encoding="utf-8") as f:
+            json.dump(final_cat, f, indent=2, ensure_ascii=False)
+        with open(os.path.join(target_dir, "kernel_store.json"), "w", encoding="utf-8") as f:
+            json.dump({"schema": STORE_SCHEMA, "catalog_id": catalog_id, "entries": norm_entries}, f, indent=2, ensure_ascii=False)
+        return final_cat
+
+
+def main(argv: List[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Safe unpacker for HeteroSim Image Catalogs")
+    ap.add_argument("--input", required=True)
+    ap.add_argument("--orig-name", required=True)
+    ap.add_argument("--catalogs-root", required=True)
+    ap.add_argument("--merge-catalog-id", default="")
+    args = ap.parse_args(argv)
+    try:
+        res = install_or_merge_catalog(
+            src_file=args.input,
+            orig_filename=args.orig_name,
+            catalogs_root=args.catalogs_root,
+            merge_catalog_id=args.merge_catalog_id,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    except UnsafeArchiveError as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(json.dumps({"error": f"Failed to unpack catalog: {exc}"}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

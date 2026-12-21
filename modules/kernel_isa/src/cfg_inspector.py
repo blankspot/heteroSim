@@ -19,6 +19,7 @@ import tempfile
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
+from .comm_ir import annotate_cfg_with_comm_ir
 from .gpu_registry import default_co_dir, resolve_co_path
 from .isa_extractor import (
     emit_htr,
@@ -72,7 +73,14 @@ def _format_op_detail(ins: Dict[str, Any]) -> str:
     if op in ("LDS", "LDS_ATOMIC"):
         return f"{ins.get('width', 'b32')} stride={ins.get('stride', 1)} dst=v{ins.get('dst', -1)}"
     if op == "WAITCNT":
-        return f"vmcnt={ins.get('vmcnt', 63)} lgkmcnt={ins.get('lgkmcnt', 15)}"
+        vm = ins.get("vm", ins.get("vmcnt", -1))
+        lg = ins.get("lg", ins.get("lgkmcnt", -1))
+        parts = []
+        if vm is not None and int(vm) >= 0:
+            parts.append(f"vmcnt={int(vm)}")
+        if lg is not None and int(lg) >= 0:
+            parts.append(f"lgkmcnt={int(lg)}")
+        return " ".join(parts) if parts else "vmcnt=0 lgkmcnt=0"
     if op == "CBR":
         mode = ins.get("mode", "prob")
         tgt = ins.get("target", "")
@@ -111,6 +119,7 @@ def _build_basic_blocks(
     ops: List[Dict[str, Any]],
     primary_loop_info: Optional[Dict[str, Any]],
     max_ops_per_block: int = 80,
+    out_comm_ops: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Partition CFG-mode IR ops into Basic Blocks and directed CFG edges."""
     raw_blocks: List[Dict[str, Any]] = []
@@ -333,6 +342,21 @@ def _build_basic_blocks(
                 "bytes": int(o.get("bytes", 4)),
             })
 
+        if out_comm_ops is not None:
+            full_comm: List[Dict[str, Any]] = []
+            for o in b_ops:
+                op_name = o.get("op", "")
+                if op_name in ("LD", "ST", "ASYNC", "ATOMIC", "WAITCNT", "BARRIER", "CBR", "BR", "MFMA"):
+                    pc_v = o.get("pc")
+                    full_comm.append({
+                        "pc": f"0x{int(pc_v):04x}" if pc_v is not None else "",
+                        "op": op_name,
+                        "group": _op_group(op_name),
+                        "detail": _format_op_detail(o),
+                        "bytes": int(o.get("bytes", 4)),
+                    })
+            out_comm_ops[src_id] = full_comm
+
         blocks.append({
             "id": src_id,
             "idx": idx,
@@ -504,10 +528,12 @@ def extract_kernel_cfg(
     except Exception:
         primary_loop_info = None
 
+    block_comm_ops: Dict[str, List[Dict[str, Any]]] = {}
     blocks, edges = _build_basic_blocks(
         ops=ops,
         primary_loop_info=primary_loop_info,
         max_ops_per_block=max_ops_per_block,
+        out_comm_ops=block_comm_ops,
     )
 
     # Emit compact .htr CFG trace (to out_dir if given, otherwise temp file)
@@ -646,6 +672,14 @@ def extract_kernel_cfg(
         },
         "blocks": blocks,
         "edges": edges,
+        "comm_ir": annotate_cfg_with_comm_ir(
+            blocks,
+            edges,
+            co_filename=os.path.basename(resolved),
+            kernel_role=str(meta.get("kernel_name", os.path.basename(resolved)) or ""),
+            lds_bytes=int(meta.get("lds_bytes", 0)),
+            block_ops_map=block_comm_ops,
+        ),
         "l1_overlay": l1_overlay,
         "l1_error": l1_error,
         "htr_preview": {

@@ -35,6 +35,7 @@ from modules.kernel_isa import (
 )
 from modules.framework_graph.src.dryrun_tracer import resolve_l3_launch_geometry_for_batch
 from modules.kernel_isa.src.fast_oracle import GPU_HW_SPECS
+from modules.kernel_isa.src.kernel_store import KernelStore
 from modules.serving.src.step_oracle import HeteroSimStepOracle
 
 
@@ -295,6 +296,7 @@ def run_layer_probe(
     threads: int = 4,
     cal_file: str = "",
     no_cal: bool = False,
+    image_catalog_dir: str = "",
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     bundle = FrameworkBundle.from_json(bundle_path)
@@ -513,7 +515,33 @@ def run_layer_probe(
             return "gemm_fp8"
         return "gemm_bf16"
 
-    gemm_co_name = str(gpu_cfg.get(_gemm_co_key(prec), gpu_cfg.get("gemm_bf16", "gemm")))
+    kstore = KernelStore.load(catalog_dir=image_catalog_dir, include_builtin=True)
+    gfx_arch = str(gpu_cfg.get("gfx_arch") or "gfx942")
+    kernel_store_audit = kstore.audit_execution_graph(
+        bundle.execution_graph or {},
+        arch=gfx_arch,
+        M_sample=dec_seqs_rank,
+        default_precision=prec,
+    )
+
+    def _pick_co(role: str, fallback: str, m_val: int = 16, qsl: int = 1) -> str:
+        res = kstore.select_kernel(
+            arch=gfx_arch,
+            role=role,
+            precision=prec,
+            M=m_val,
+            q_seqlen=qsl,
+            head_dim=head_dim,
+        )
+        if res.entry and res.entry.has_binary and res.entry.catalog_id != "builtin":
+            return res.entry.filename
+        return fallback
+
+    gemm_co_name = _pick_co(
+        _gemm_co_key(prec),
+        str(gpu_cfg.get(_gemm_co_key(prec), gpu_cfg.get("gemm_bf16", "gemm"))),
+        m_val=M_dec,
+    )
 
     # Projections (Decode & Prefill)
     proj_N_eff = (q_lora + kv_lora + qk_rope + heads_local * head_dim) if is_mla else ((2 * heads_local + 2 * kv_heads_local) * head_dim)
@@ -736,6 +764,7 @@ def run_layer_probe(
                 ),
                 "l3_framework_graph",
             ),
+            "kernel_store_audit": kernel_store_audit,
             "operators": operators,
         },
         "l1_summary": {
@@ -778,6 +807,7 @@ def main(argv=None) -> int:
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--cal-file", default="")
     ap.add_argument("--no-cal", action="store_true")
+    ap.add_argument("--image-catalog-dir", default="")
     ap.add_argument("--out", default="")
     args = ap.parse_args(argv)
 
@@ -793,6 +823,7 @@ def main(argv=None) -> int:
         threads=args.threads,
         cal_file=args.cal_file,
         no_cal=args.no_cal,
+        image_catalog_dir=args.image_catalog_dir,
     )
     text = json.dumps(res, indent=2, ensure_ascii=False)
     if args.out:

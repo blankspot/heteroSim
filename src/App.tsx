@@ -6,6 +6,7 @@ import {
   History,
   Layers,
   Menu,
+  Network,
   Play,
   SlidersHorizontal,
   X,
@@ -30,6 +31,7 @@ import {
 import { CompareView } from './components/CompareView';
 import { AlignmentView } from './components/AlignmentView';
 import { CatalogView } from './components/CatalogView';
+import { IoModelingView } from './components/IoModelingView';
 import { DEFAULT_CUSTOM_PROFILE } from './components/SimulatorConfigPanel';
 import { cancelBackendJob, runAsyncJob, useElapsedSeconds } from './utils/asyncJobs';
 import {
@@ -39,12 +41,13 @@ import {
 } from './utils/hwPresets';
 import { validateSimulationConfig } from './utils/simValidation';
 
-type TabId = 'simulator' | 'results' | 'layers' | 'compare' | 'alignment' | 'catalog';
+type TabId = 'simulator' | 'results' | 'layers' | 'io_modeling' | 'compare' | 'alignment' | 'catalog';
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.FC<{ className?: string }> }> = [
   { id: 'simulator', label: 'Simulator', icon: SlidersHorizontal },
   { id: 'results', label: 'Simulation Results', icon: History },
   { id: 'layers', label: 'Layer Runners (L1–L4)', icon: Cpu },
+  { id: 'io_modeling', label: 'IO Co-Sim (S0–S7)', icon: Network },
   { id: 'compare', label: 'Mode Comparison', icon: GitCompare },
   { id: 'alignment', label: '8-Axis Alignment', icon: Activity },
   { id: 'catalog', label: 'Profiles & Kernels', icon: Layers },
@@ -127,6 +130,7 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
   rocprofv3_csv: '',
   dryrun_pack_dir: '',
   enable_pytorch_dryrun: false,
+  image_catalog_id: '',
   manifest_path: '',
   cache_json: '',
   io_mode: 'scalar',
@@ -713,6 +717,8 @@ export function App() {
                 />
               )}
 
+              {activeTab === 'io_modeling' && <IoModelingView />}
+
               {activeTab === 'compare' && (
                 <CompareView
                   catalog={catalog}
@@ -743,7 +749,12 @@ export function App() {
               {activeTab === 'catalog' && (
                 <CatalogView
                   catalog={catalog}
+                  activeImageCatalogId={simConfig.image_catalog_id}
                   onSelectProfileForSim={handleSelectProfileFromCatalog}
+                  onSelectImageCatalogForSim={(catalogId) => {
+                    setSimConfig((prev) => ({ ...prev, image_catalog_id: catalogId }));
+                    setActiveTab('simulator');
+                  }}
                 />
               )}
             </>

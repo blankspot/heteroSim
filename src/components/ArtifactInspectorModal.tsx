@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Copy, Check, Download, FileCode2, X } from 'lucide-react';
 import type { ArtifactEntry } from '../types';
+import { downloadArtifactViaFetch, triggerBlobDownload } from '../utils/download';
 
 interface ArtifactInspectorModalProps {
   artifact: ArtifactEntry | null;
@@ -85,6 +86,18 @@ export const ArtifactInspectorModal: React.FC<ArtifactInspectorModalProps> = ({
     window.setTimeout(() => setCopiedContent(false), 1500);
   };
 
+  const handleDownload = async () => {
+    if (content && !truncated) {
+      triggerBlobDownload(content, artifact.name, 'text/plain;charset=utf-8');
+      return;
+    }
+    try {
+      await downloadArtifactViaFetch(artifact.rel_path, artifact.name);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Download failed');
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
@@ -129,13 +142,14 @@ export const ArtifactInspectorModal: React.FC<ArtifactInspectorModalProps> = ({
               {copiedContent ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
               {copiedContent ? 'Copied' : 'Copy Text'}
             </button>
-            <a
-              href={`/api/artifacts/read?path=${encodeURIComponent(artifact.rel_path)}&download=1`}
+            <button
+              type="button"
+              onClick={handleDownload}
               className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
               Download
-            </a>
+            </button>
             <button
               type="button"
               onClick={onClose}

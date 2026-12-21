@@ -5,6 +5,8 @@ import {
   ArrowDownRight,
   ArrowUpLeft,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Cpu,
   FileCode2,
@@ -12,6 +14,7 @@ import {
   Layers,
   Loader2,
   Maximize2,
+  Network,
   Play,
   RefreshCw,
   Search,
@@ -34,6 +37,7 @@ import { computeCfgLayout, filterCfgGraph } from '../utils/cfgLayout';
 export interface KernelCfgPanelProps {
   availableCoFiles: string[];
   initialCoFile?: string;
+  catalogId?: string;
   initialArch?: string;
   initialAutoRunL1?: boolean;
   onInspectArtifact?: (artifact: ArtifactEntry) => void;
@@ -132,6 +136,7 @@ function pickInitialCo(available: string[], preferred?: string): string {
 export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
   availableCoFiles,
   initialCoFile,
+  catalogId,
   initialArch = 'mi300x',
   initialAutoRunL1 = false,
   onInspectArtifact,
@@ -162,6 +167,7 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
   const [response, setResponse] = useState<KernelCfgResponse | null>(null);
   const [copiedCli, setCopiedCli] = useState<boolean>(false);
   const [copiedHtr, setCopiedHtr] = useState<boolean>(false);
+  const [commIrOpen, setCommIrOpen] = useState<boolean>(false);
 
   const canvasViewportRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -231,6 +237,7 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
           signal: ctrl.signal,
           body: JSON.stringify({
             co_file: targetCo,
+            catalog_id: catalogId,
             loop_iters: loopIters,
             branch_prob: branchProb,
             primary_loop_only: primaryLoopOnly,
@@ -779,6 +786,192 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
           {cfg.l1_error && (
             <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-2.5 text-xs text-amber-900 font-mono">
               L1 overlay warning: {cfg.l1_error}
+            </div>
+          )}
+
+          {/* S3 Communication IR Annotations (Collapsible) */}
+          {cfg.comm_ir && (
+            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setCommIrOpen((v) => !v)}
+                aria-expanded={commIrOpen}
+                className="w-full px-4 py-2.5 bg-slate-50/70 hover:bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-left transition-colors"
+              >
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <Network className="w-3.5 h-3.5 text-rose-700 shrink-0" />
+                  <span className="font-semibold text-slate-900">
+                    S3 Communication IR Annotations
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-600">
+                    family={cfg.comm_ir.kernel_family} · transport={cfg.comm_ir.transport_config} ·{' '}
+                    {cfg.comm_ir.annotations.length} ops · {cfg.comm_ir.folded_waits.length} folded waits
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 text-[11px] font-mono text-slate-500 tabular-nums">
+                  {cfg.comm_ir.validation?.co_residency_warning && (
+                    <span className="text-amber-700 font-semibold">LDS co-residency alert</span>
+                  )}
+                  {cfg.comm_ir.unresolved_mem_ops.length > 0 && (
+                    <span className="text-amber-700">
+                      {cfg.comm_ir.unresolved_mem_ops.length} unresolved mem
+                    </span>
+                  )}
+                  <span>
+                    {cfg.comm_ir.provenance} ({cfg.comm_ir.confidence})
+                  </span>
+                  {commIrOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-slate-500" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                  )}
+                </div>
+              </button>
+
+              {commIrOpen && (
+                <div className="p-4 border-t border-slate-200 space-y-3 text-xs">
+                  {cfg.comm_ir.validation?.co_residency_warning && (
+                    <div className="px-3 py-2 rounded-md bg-amber-50 border border-amber-200 text-amber-900 text-[11px]">
+                      {cfg.comm_ir.validation.co_residency_warning}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div className="border border-slate-200 rounded-md p-3 space-y-1.5">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        Primitive Breakdown
+                      </div>
+                      {Object.keys(cfg.comm_ir.primitive_counts).length === 0 ? (
+                        <div className="text-[11px] text-slate-500">
+                          Pure compute kernel (no inter-rank comm ops detected).
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] tabular-nums">
+                          {Object.entries(cfg.comm_ir.primitive_counts).map(([prim, cnt]) => (
+                            <div
+                              key={prim}
+                              className="flex items-center justify-between bg-slate-50 px-2 py-1 rounded"
+                            >
+                              <span className="text-slate-600 truncate">{prim}</span>
+                              <span className="font-semibold text-slate-900">{cnt}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="border border-slate-200 rounded-md p-3 space-y-1.5">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        Wave Role Table ({cfg.comm_ir.wave_role_table.length})
+                      </div>
+                      {cfg.comm_ir.wave_role_table.length === 0 ? (
+                        <div className="text-[11px] text-slate-500">
+                          Uniform wave role (no producer/consumer split).
+                        </div>
+                      ) : (
+                        <div className="space-y-1 font-mono text-[11px]">
+                          {cfg.comm_ir.wave_role_table.map((wr, idx) => (
+                            <div
+                              key={`${wr.role}-${idx}`}
+                              className="flex items-center justify-between gap-2 bg-slate-50 px-2 py-1 rounded"
+                            >
+                              <span className="font-semibold text-slate-900">{wr.role}</span>
+                              <span className="text-slate-600 truncate">
+                                waves {wr.waves} · {wr.assignment}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="border border-slate-200 rounded-md p-3 space-y-1.5">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        Spin-Wait Folding &amp; Guard (§5.7 / P3)
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-700 space-y-1 tabular-nums">
+                        <div>Folded spin loops: {cfg.comm_ir.folded_waits.length}</div>
+                        <div>
+                          Unresolved global mem ops:{' '}
+                          <span
+                            className={
+                              cfg.comm_ir.unresolved_mem_ops.length > 0
+                                ? 'text-amber-700 font-semibold'
+                                : 'text-emerald-700 font-semibold'
+                            }
+                          >
+                            {cfg.comm_ir.unresolved_mem_ops.length}
+                          </span>
+                        </div>
+                        {cfg.comm_ir.folded_waits.slice(0, 2).map((fw, idx) => (
+                          <div key={idx} className="text-[10px] text-slate-500 truncate">
+                            {fw.block_id}: wait_until({fw.cmp}, coop={fw.coop_scope})
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {cfg.comm_ir.annotations.length > 0 && (
+                    <div className="border border-slate-200 rounded-md overflow-hidden">
+                      <div className="max-h-52 overflow-y-auto overflow-x-auto">
+                        <table className="w-full text-left border-collapse text-[11px] font-mono">
+                          <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 sticky top-0">
+                            <tr>
+                              <th className="py-1.5 px-2.5 font-medium">BB / Op</th>
+                              <th className="py-1.5 px-2.5 font-medium">Primitive</th>
+                              <th className="py-1.5 px-2.5 font-medium">Addr Class</th>
+                              <th className="py-1.5 px-2.5 font-medium">Access Pattern</th>
+                              <th className="py-1.5 px-2.5 font-medium">Cache / Scope</th>
+                              <th className="py-1.5 px-2.5 font-medium">Coop</th>
+                              <th className="py-1.5 px-2.5 font-medium">Buffer / Peer</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {cfg.comm_ir.annotations.slice(0, 60).map((ann, idx) => {
+                              const patLabel =
+                                typeof ann.access_pattern?.kind === 'string'
+                                  ? ann.access_pattern.kind
+                                  : typeof ann.access_pattern?.mode === 'string'
+                                    ? ann.access_pattern.mode
+                                    : Object.values(ann.access_pattern || {})
+                                        .filter((v) => typeof v === 'string' || typeof v === 'number')
+                                        .slice(0, 2)
+                                        .join(':') || 'direct';
+                              return (
+                                <tr key={`${ann.block_id}-${ann.op_index}-${idx}`} className="hover:bg-slate-50/70">
+                                  <td className="py-1 px-2.5 text-slate-600 whitespace-nowrap">
+                                    {ann.block_id} · #{ann.op_index} ({ann.opcode})
+                                  </td>
+                                  <td className="py-1 px-2.5 font-semibold text-rose-700 whitespace-nowrap">
+                                    {ann.primitive}
+                                    {ann.sig_op ? `:${ann.sig_op}` : ''}
+                                  </td>
+                                  <td className="py-1 px-2.5 text-slate-700 whitespace-nowrap">
+                                    {ann.addr_class}
+                                  </td>
+                                  <td className="py-1 px-2.5 text-slate-600 whitespace-nowrap">
+                                    {patLabel}
+                                  </td>
+                                  <td className="py-1 px-2.5 text-slate-600 whitespace-nowrap">
+                                    {ann.cache_policy} / {ann.scope}
+                                  </td>
+                                  <td className="py-1 px-2.5 text-slate-600 whitespace-nowrap">
+                                    {ann.coop_scope}
+                                  </td>
+                                  <td className="py-1 px-2.5 text-slate-700 whitespace-nowrap">
+                                    {ann.buffer_id} · {ann.peer_rank}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -1400,6 +1593,7 @@ export interface KernelCfgModalProps {
   open: boolean;
   onClose: () => void;
   coFile: string;
+  catalogId?: string;
   availableCoFiles: string[];
   arch?: string;
   operatorLabel?: string;
@@ -1410,6 +1604,7 @@ export const KernelCfgModal: React.FC<KernelCfgModalProps> = ({
   open,
   onClose,
   coFile,
+  catalogId,
   availableCoFiles,
   arch = 'mi300x',
   operatorLabel,
@@ -1460,6 +1655,7 @@ export const KernelCfgModal: React.FC<KernelCfgModalProps> = ({
           <KernelCfgPanel
             availableCoFiles={availableCoFiles.length > 0 ? availableCoFiles : [coFile]}
             initialCoFile={coFile}
+            catalogId={catalogId}
             initialArch={arch}
             onInspectArtifact={onInspectArtifact}
             compact

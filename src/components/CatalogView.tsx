@@ -2,15 +2,20 @@ import React, { useMemo, useState } from 'react';
 import { GitBranch, Search } from 'lucide-react';
 import type { CatalogResponse } from '../types';
 import { KernelCfgModal } from './KernelCfgPanel';
+import { ImageCatalogManager } from './ImageCatalogManager';
 
 interface CatalogViewProps {
   catalog: CatalogResponse;
+  activeImageCatalogId?: string;
   onSelectProfileForSim: (profileId: string) => void;
+  onSelectImageCatalogForSim: (catalogId: string) => void;
 }
 
 export const CatalogView: React.FC<CatalogViewProps> = ({
   catalog,
+  activeImageCatalogId,
   onSelectProfileForSim,
+  onSelectImageCatalogForSim,
 }) => {
   const [selectedProfileId, setSelectedProfileId] = useState(
     catalog.profiles[0]?.profile_id ?? ''
@@ -40,6 +45,12 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Offline Docker Image Catalog & KernelStore Manager */}
+      <ImageCatalogManager
+        activeCatalogId={activeImageCatalogId}
+        onUseCatalogInSim={onSelectImageCatalogForSim}
+      />
+
       {/* Profiles Explorer */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-lg overflow-hidden">
