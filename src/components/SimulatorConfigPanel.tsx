@@ -49,6 +49,7 @@ import {
   syncPrimaryIslOsl,
 } from '../utils/workloadBuckets';
 import { L1MicroarchConfigSection } from './L1MicroarchConfigSection';
+import { useI18n } from '../i18n/I18nContext';
 
 export const DEFAULT_CUSTOM_PROFILE: CustomProfileOverrides = {
   base_framework: 'sglang',
@@ -95,24 +96,54 @@ export function profileEntryToCustomOverrides(entry?: ProfileEntry): CustomProfi
   };
 }
 
-const SUBMENU_TABS: Array<{ id: ConfigLayerTab; short: string; label: string }> = [
-  { id: 'overall', short: 'Sys', label: 'Overall' },
-  { id: 'l4', short: 'L4', label: 'Serving' },
-  { id: 'l3', short: 'L3', label: 'Framework' },
-  { id: 'l2', short: 'L2', label: 'Kernel ISA' },
-  { id: 'l1', short: 'L1', label: 'Microarch' },
+const SUBMENU_TABS: Array<{ id: ConfigLayerTab; short: string; label: string; labelZh: string }> = [
+  { id: 'overall', short: 'Sys', label: 'Overall', labelZh: '全局' },
+  { id: 'l4', short: 'L4', label: 'Serving', labelZh: '推理服务' },
+  { id: 'l3', short: 'L3', label: 'Framework', labelZh: '框架图' },
+  { id: 'l2', short: 'L2', label: 'Kernel ISA', labelZh: '算子 ISA' },
+  { id: 'l1', short: 'L1', label: 'Microarch', labelZh: '微架构' },
 ];
 
 const LAYER_META: Array<{
   key: keyof ModuleModes;
   layer: string;
   name: string;
+  nameZh: string;
   cycleHint: string;
+  cycleHintZh: string;
 }> = [
-  { key: 'serving', layer: 'L4', name: 'Serving Engine', cycleHint: 'Discrete-event scheduler (DES)' },
-  { key: 'framework_graph', layer: 'L3', name: 'Framework Graph', cycleHint: 'Strict launch/AST parse & DAG' },
-  { key: 'kernel_isa', layer: 'L2', name: 'Kernel ISA', cycleHint: 'Real .co disassembly oracle' },
-  { key: 'microarch', layer: 'L1', name: 'Microarch', cycleHint: 'Cycle VGPR/HBM/SIMT stalls' },
+  {
+    key: 'serving',
+    layer: 'L4',
+    name: 'Serving Engine',
+    nameZh: '推理服务调度引擎',
+    cycleHint: 'Discrete-event scheduler (DES)',
+    cycleHintZh: '离散事件调度仿真 (DES)',
+  },
+  {
+    key: 'framework_graph',
+    layer: 'L3',
+    name: 'Framework Graph',
+    nameZh: '框架计算图',
+    cycleHint: 'Strict launch/AST parse & DAG',
+    cycleHintZh: '严格启动参数/AST 解析与 DAG',
+  },
+  {
+    key: 'kernel_isa',
+    layer: 'L2',
+    name: 'Kernel ISA',
+    nameZh: '算子 ISA 预言机',
+    cycleHint: 'Real .co disassembly oracle',
+    cycleHintZh: '真实 .co 二进制反汇编预言机',
+  },
+  {
+    key: 'microarch',
+    layer: 'L1',
+    name: 'Microarch',
+    nameZh: 'GPU 微架构引擎',
+    cycleHint: 'Cycle VGPR/HBM/SIMT stalls',
+    cycleHintZh: '周期级 VGPR/HBM/SIMT 停顿仿真',
+  },
 ];
 
 function safeParseInt(raw: string, fallback: number): number {
@@ -160,6 +191,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
   onRun,
   onCancel,
 }) => {
+  const { isZh, t } = useI18n();
   const [activeLayer, setActiveLayer] = useState<ConfigLayerTab>('overall');
   const [imageCatalogs, setImageCatalogs] = useState<ImageCatalogSummary[]>([]);
   const [concText, setConcText] = useState(config.concurrencies.join(', '));
@@ -355,28 +387,30 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
       {/* Panel Header */}
       <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-slate-900">5-Layer Parameter Console</h2>
+          <h2 className="text-sm font-semibold text-slate-900">
+            {t('5-Layer Parameter Console', '5 层参数配置控制台')}
+          </h2>
           <p className="text-xs text-slate-500 mt-0.5">
             {config.input_source === 'public'
-              ? 'Public benchmark profile with optional reference overlay'
-              : 'Custom environment & workload sweep (trend-only, no public baseline)'}
+              ? t('Public benchmark profile with optional reference overlay', '公开基准配置（支持自动叠加实测基线）')
+              : t('Custom environment & workload sweep (trend-only, no public baseline)', '自定义环境与负载扫描（纯趋势仿真，无公开基线）')}
           </p>
         </div>
         <button
           type="button"
           onClick={onResetDefaults}
-          title="Reset all 5 layers to defaults"
+          title={t('Reset all 5 layers to defaults', '重置全部 5 层参数为默认值')}
           className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md whitespace-nowrap"
         >
           <RotateCcw className="w-3.5 h-3.5" />
-          Reset
+          {t('Reset', '重置')}
         </button>
       </div>
 
       {/* 5-Layer Submenu Navigation */}
       <div
         role="tablist"
-        aria-label="Simulation configuration layers"
+        aria-label={t('Simulation configuration layers', '仿真配置分层')}
         className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 grid grid-cols-5 gap-1"
       >
         {SUBMENU_TABS.map((tab) => {
@@ -399,7 +433,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 {tab.short}
                 {tabAlerts > 0 ? ` (${tabAlerts})` : ''}
               </span>
-              <span>{tab.label}</span>
+              <span>{isZh ? tab.labelZh : tab.label}</span>
             </button>
           );
         })}
@@ -413,7 +447,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             {/* Input Source Switch: Public Profile vs Custom Environment */}
             <div>
               <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                Simulation Input Source
+                {t('Simulation Input Source', '仿真输入来源')}
               </span>
               <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
                 <button
@@ -425,7 +459,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Public Profile
+                  {t('Public Profile', '公开基准配置')}
                 </button>
                 <button
                   type="button"
@@ -436,7 +470,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Custom Environment
+                  {t('Custom Environment', '自定义环境')}
                 </button>
               </div>
             </div>
@@ -447,7 +481,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   htmlFor="sim-profile"
                   className="block text-xs font-medium text-slate-700 mb-1"
                 >
-                  Public Benchmark Profile
+                  {t('Public Benchmark Profile', '公开基准配置文件')}
                 </label>
                 <select
                   id="sim-profile"
@@ -514,7 +548,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label htmlFor="sim-model" className="block text-xs font-medium text-slate-700 mb-1">
-                  Target Model
+                  {t('Target Model', '目标模型')}
                 </label>
                 <select
                   id="sim-model"
@@ -532,14 +566,16 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label htmlFor="sim-gpu" className="block text-xs font-medium text-slate-700">
-                    Target GPU
+                    {t('Target GPU', '目标 GPU')}
                   </label>
                   <button
                     type="button"
                     onClick={() => setActiveLayer('l1')}
                     className="text-[11px] font-medium text-slate-600 hover:text-slate-900 underline"
                   >
-                    {config.gpu_arch_mode === 'custom' ? 'Edit Custom GPU →' : 'Microarch & IO →'}
+                    {config.gpu_arch_mode === 'custom'
+                      ? t('Edit Custom GPU →', '编辑自定义 GPU →')
+                      : t('Microarch & IO →', '微架构与互联 →')}
                   </button>
                 </div>
                 <select
@@ -569,7 +605,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   ))}
                   {config.gpu_arch_mode === 'custom' && (
                     <option value="__custom__">
-                      Custom: {config.custom_gpu?.name || 'Custom GPU'} ({config.custom_gpu?.hbm_gb ?? 192}GB)
+                      {t('Custom:', '自定义：')} {config.custom_gpu?.name || 'Custom GPU'} ({config.custom_gpu?.hbm_gb ?? 192}GB)
                     </option>
                   )}
                 </select>
@@ -580,7 +616,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             <div className="grid grid-cols-3 gap-2.5">
               <div>
                 <label htmlFor="sim-parallel" className="block text-xs font-medium text-slate-700 mb-1">
-                  Parallelism
+                  {t('Parallelism', '并行切分')}
                 </label>
                 <select
                   id="sim-parallel"
@@ -597,7 +633,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
               <div>
                 <label htmlFor="sim-precision" className="block text-xs font-medium text-slate-700 mb-1">
-                  Weight Precision
+                  {t('Weight Precision', '权重精度')}
                 </label>
                 <select
                   id="sim-precision"
@@ -607,7 +643,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   }
                   className="w-full h-9 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
                 >
-                  <option value="auto">auto (model/prof)</option>
+                  <option value="auto">{t('auto (model/prof)', 'auto (随模型/配置)')}</option>
                   <option value="fp8">fp8</option>
                   <option value="fp4">fp4</option>
                   <option value="mxfp4">mxfp4</option>
@@ -618,7 +654,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
               <div>
                 <label htmlFor="sim-kv-dtype" className="block text-xs font-medium text-slate-700 mb-1">
-                  KV Cache Dtype
+                  {t('KV Cache Dtype', 'KV 缓存精度')}
                 </label>
                 <select
                   id="sim-kv-dtype"
@@ -640,7 +676,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             <div className="pt-3 border-t border-slate-100">
               <div className="flex items-center justify-between mb-2">
                 <span className="text-xs font-medium text-slate-700">
-                  4-Layer Fidelity Matrix (Fast vs Cycle)
+                  {t('4-Layer Fidelity Matrix (Fast vs Cycle)', '4 层保真度矩阵（Fast 快速 vs Cycle 精确）')}
                 </span>
                 <span className="text-[11px] font-mono text-slate-500">
                   {Object.values(config.modes).filter((m) => m === 'cycle').length}/4 cycle
@@ -659,14 +695,16 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                       <div className="min-w-0">
                         <div className="text-xs font-medium text-slate-900 flex items-center gap-1.5">
                           <span className="font-mono text-[11px] text-slate-500">{item.layer}</span>
-                          <span>{item.name}</span>
+                          <span>{isZh ? item.nameZh : item.name}</span>
                           {l1Bypassed && (
                             <span className="text-[10px] font-mono text-amber-700">
-                              · bypassed (L2=fast)
+                              {t('· bypassed (L2=fast)', '· 旁路（L2=fast）')}
                             </span>
                           )}
                         </div>
-                        <div className="text-[11px] text-slate-500 truncate">{item.cycleHint}</div>
+                        <div className="text-[11px] text-slate-500 truncate">
+                          {isZh ? item.cycleHintZh : item.cycleHint}
+                        </div>
                       </div>
                       <div className="inline-flex rounded-md bg-slate-100 p-0.5 shrink-0">
                         <button
@@ -701,12 +739,12 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             <div className="pt-3 border-t border-slate-100 space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-slate-700">
-                  Multi-Dimensional Workload Matrix (ISL / OSL Buckets)
+                  {t('Multi-Dimensional Workload Matrix (ISL / OSL Buckets)', '多维业务负载桶（ISL / OSL 长度组合）')}
                 </span>
                 <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                  {activeBuckets.length} bucket{activeBuckets.length > 1 ? 's' : ''} ×{' '}
+                  {activeBuckets.length} {t(activeBuckets.length > 1 ? 'buckets' : 'bucket', '个桶')} ×{' '}
                   {config.workload_mode === 'closed-loop'
-                    ? `${config.concurrencies.length} conc`
+                    ? `${config.concurrencies.length} ${t('conc', '并发点')}`
                     : `${(config.qps_points ?? [config.qps]).length} QPS`}
                 </span>
               </div>
@@ -775,7 +813,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               {!showCustomBucketForm ? (
                 <div className="flex items-center justify-between gap-2 pt-0.5">
                   <span className="text-[11px] text-slate-500">
-                    Checked buckets above are ready to run.
+                    {t('Checked buckets above are ready to run.', '已勾选上方负载桶，可直接运行。')}
                   </span>
                   <button
                     type="button"
@@ -787,7 +825,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     className="h-7 px-2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 border border-slate-300 rounded-md whitespace-nowrap"
                   >
                     <Plus className="w-3 h-3" />
-                    Add Custom ISL/OSL
+                    {t('Add Custom ISL/OSL', '添加自定义 ISL/OSL')}
                   </button>
                 </div>
               ) : (
@@ -795,7 +833,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   <div className="flex items-end gap-1.5">
                     <div className="flex-1">
                       <label htmlFor="sys-add-isl" className="block text-[10px] text-slate-500 mb-0.5">
-                        Custom ISL ({ISL_MIN}–{ISL_MAX.toLocaleString()})
+                        {t(`Custom ISL (${ISL_MIN}–${ISL_MAX.toLocaleString()})`, `自定义输入长度 ISL (${ISL_MIN}–${ISL_MAX.toLocaleString()})`)}
                       </label>
                       <input
                         id="sys-add-isl"
@@ -820,7 +858,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     </div>
                     <div className="flex-1">
                       <label htmlFor="sys-add-osl" className="block text-[10px] text-slate-500 mb-0.5">
-                        Custom OSL ({OSL_MIN}–{OSL_MAX.toLocaleString()})
+                        {t(`Custom OSL (${OSL_MIN}–${OSL_MAX.toLocaleString()})`, `自定义输出长度 OSL (${OSL_MIN}–${OSL_MAX.toLocaleString()})`)}
                       </label>
                       <input
                         id="sys-add-osl"
@@ -850,7 +888,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                       className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-40 rounded-md whitespace-nowrap"
                     >
                       <Plus className="w-3.5 h-3.5" />
-                      Add
+                      {t('Add', '添加')}
                     </button>
                     <button
                       type="button"
@@ -860,7 +898,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                       }}
                       className="h-8 px-2 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white border border-slate-300 rounded-md whitespace-nowrap"
                     >
-                      Cancel
+                      {t('Cancel', '取消')}
                     </button>
                   </div>
                   {customBucketError && (
@@ -872,7 +910,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               {/* Production SLO Targets */}
               <div className="pt-2 border-t border-slate-100 space-y-2">
                 <label className="flex items-center justify-between text-xs font-medium text-slate-700 cursor-pointer">
-                  <span>Evaluate Production SLO Frontier (Goodput)</span>
+                  <span>{t('Evaluate Production SLO Frontier (Goodput)', '评估线上 SLO 达标边界 (Goodput)')}</span>
                   <input
                     type="checkbox"
                     checked={slo.enabled}
@@ -934,10 +972,13 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
               <div>
                 <div className="text-xs font-semibold text-slate-900">
-                  L3 Framework Graph Parameters
+                  {t('L3 Framework Graph Parameters', 'L3 框架计算图参数')}
                 </div>
                 <div className="text-[11px] text-slate-500">
-                  Scheduler policies, HBM headroom, HIP Graph capture, and launch/AST extraction.
+                  {t(
+                    'Scheduler policies, HBM headroom, HIP Graph capture, and launch/AST extraction.',
+                    '调度策略、HBM 显存预留、HIP-Graph 捕获模式以及启动命令/AST 解析配置。'
+                  )}
                 </div>
               </div>
               <div className="inline-flex rounded-md bg-slate-100 p-0.5">
@@ -963,15 +1004,19 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             {config.input_source === 'public' && (
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-md flex items-center justify-between gap-3">
                 <span className="text-xs text-slate-600">
-                  Using locked public profile <code className="font-mono text-slate-900">{config.profile}</code>.
-                  Edit any runtime field below to fork into Custom Environment mode.
+                  {t('Using locked public profile', '当前锁定公开基准配置')}{' '}
+                  <code className="font-mono text-slate-900">{config.profile}</code>
+                  {t(
+                    '. Edit any runtime field below to fork into Custom Environment mode.',
+                    '。修改下方任意运行时参数将自动派生为自定义环境模式。'
+                  )}
                 </span>
                 <button
                   type="button"
                   onClick={() => switchInputSource('custom')}
                   className="px-2.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap shrink-0"
                 >
-                  Unlock Custom Edit
+                  {t('Unlock Custom Edit', '解锁自定义编辑')}
                 </button>
               </div>
             )}
@@ -1462,10 +1507,13 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
               <div>
                 <div className="text-xs font-semibold text-slate-900">
-                  L4 Serving Engine & Business Workload
+                  {t('L4 Serving Engine & Business Workload', 'L4 推理服务引擎与业务负载')}
                 </div>
                 <div className="text-[11px] text-slate-500">
-                  Cycle DES models queueing, chunked prefill, preemption, and HIP graph misses.
+                  {t(
+                    'Cycle DES models queueing, chunked prefill, preemption, and HIP graph misses.',
+                    'Cycle (DES) 模式精确仿真请求排队、分块 Prefill、显存抢占与 HIP-Graph 未命中开销。'
+                  )}
                 </div>
               </div>
               <div className="inline-flex rounded-md bg-slate-100 p-0.5">
@@ -1491,13 +1539,13 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             {/* Deployment Architecture (Colocated vs PD Disaggregated) */}
             <div>
               <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                Deployment Architecture
+                {t('Deployment Architecture', '推理部署架构')}
               </span>
               <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
                 {(
                   [
-                    { id: 'colocated', label: 'Colocated (Unified Pool)' },
-                    { id: 'pd_disaggregated', label: 'PD Disaggregated (Multi-Node)' },
+                    { id: 'colocated', label: t('Colocated (Unified Pool)', '同机混部 (Colocated)') },
+                    { id: 'pd_disaggregated', label: t('PD Disaggregated (Multi-Node)', 'PD 分离部署 (多机)') },
                   ] as const
                 ).map((dm) => (
                   <button
@@ -1614,7 +1662,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             {/* Workload Arrival Mode */}
             <div>
               <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                Workload Mode
+                {t('Workload Mode', '流量到达模式')}
               </span>
               <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
                 {(['closed-loop', 'open-loop'] as WorkloadMode[]).map((wm) => (
@@ -1628,7 +1676,9 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    {wm === 'closed-loop' ? 'Closed-Loop (Concurrency)' : 'Open-Loop (Poisson QPS)'}
+                    {wm === 'closed-loop'
+                      ? t('Closed-Loop (Concurrency)', '闭环并发 (Concurrency)')
+                      : t('Open-Loop (Poisson QPS)', '开环到达 (Poisson QPS)')}
                   </button>
                 ))}
               </div>
@@ -1637,7 +1687,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             {config.workload_mode === 'closed-loop' ? (
               <div>
                 <label htmlFor="l4-conc" className="block text-xs font-medium text-slate-700 mb-1">
-                  Concurrency Sweep Points (comma-separated)
+                  {t('Concurrency Sweep Points (comma-separated)', '并发扫描点（逗号分隔）')}
                 </label>
                 <input
                   id="l4-conc"
@@ -1655,7 +1705,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             ) : (
               <div>
                 <label htmlFor="l4-qps" className="block text-xs font-medium text-slate-700 mb-1">
-                  Offered QPS Sweep Points (req/s, comma-separated for trend)
+                  {t('Offered QPS Sweep Points (req/s, comma-separated for trend)', '到达速率 QPS 扫描点（req/s，逗号分隔）')}
                 </label>
                 <input
                   id="l4-qps"
@@ -1914,13 +1964,15 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
         {/* ======================== PRE-RUN CONSISTENCY & CONFLICT CHECKER ======================== */}
         <div className="pt-3 border-t border-slate-200 space-y-2">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-semibold text-slate-800">Pre-Run Consistency Check</span>
+            <span className="font-semibold text-slate-800">
+              {t('Pre-Run Consistency Check', '运行前一致性与物理可行性校验')}
+            </span>
             <span className="font-mono text-[11px] text-slate-600 tabular-nums">
               {errorCount > 0
-                ? `${errorCount} error(s) · ${warnCount} warning(s)`
+                ? t(`${errorCount} error(s) · ${warnCount} warning(s)`, `${errorCount} 项错误 · ${warnCount} 项警告`)
                 : warnCount > 0
-                  ? `Ready · ${warnCount} warning(s)`
-                  : 'All parameters consistent'}
+                  ? t(`Ready · ${warnCount} warning(s)`, `就绪 · ${warnCount} 项警告`)
+                  : t('All parameters consistent', '所有参数校验一致')}
             </span>
           </div>
 
@@ -1946,9 +1998,9 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                         <div className="font-medium">
                           [
                           {issue.category === 'physical'
-                            ? 'PHYSICAL INFEASIBLE'
+                            ? t('PHYSICAL INFEASIBLE', '物理不可行')
                             : issue.category === 'simulator_limit'
-                              ? 'SIMULATOR LIMIT'
+                              ? t('SIMULATOR LIMIT', '仿真器边界')
                               : issue.severity.toUpperCase()}{' '}
                           · {issue.layer.toUpperCase()}] {issue.title}
                         </div>
@@ -1984,10 +2036,10 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             >
               <Play className="w-3.5 h-3.5" />
               {loading
-                ? `Simulating (${elapsedS}s)...`
+                ? t(`Simulating (${elapsedS}s)...`, `仿真运行中 (${elapsedS}s)...`)
                 : blocking
-                  ? 'Resolve Errors to Run'
-                  : 'Run 4-Layer Simulation'}
+                  ? t('Resolve Errors to Run', '请先修复错误再运行')
+                  : t('Run 4-Layer Simulation', '运行 4 层端到端仿真')}
             </button>
             {loading && (
               <button
@@ -1996,7 +2048,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 className="h-10 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md whitespace-nowrap"
               >
                 <Square className="w-3.5 h-3.5" />
-                Stop
+                {t('Stop', '停止')}
               </button>
             )}
           </div>

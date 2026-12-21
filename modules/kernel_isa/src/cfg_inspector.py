@@ -642,12 +642,29 @@ def extract_kernel_cfg(
     hsaco_meta = parse_hsaco_metadata(resolved)
     hsaco_summary = summarize_hsaco_meta(hsaco_meta)
     real_lds_bytes = int(meta.get("lds_bytes", 0)) or int(hsaco_summary.get("lds_bytes", 0))
+    avail_kernels: List[str] = []
+    for km in (hsaco_meta.get("kernels") or []):
+        if isinstance(km, dict):
+            kn = str(km.get("name") or km.get("symbol") or "").replace(".kd", "").strip()
+            if kn and kn not in avail_kernels:
+                avail_kernels.append(kn)
+    if not avail_kernels:
+        try:
+            from .isa_extractor import _read_elf_text_and_funcs
+            _, _, elf_funcs = _read_elf_text_and_funcs(resolved)
+            for fn_name, _, _ in elf_funcs:
+                clean_fn = str(fn_name).replace(".kd", "").strip()
+                if clean_fn and clean_fn not in avail_kernels:
+                    avail_kernels.append(clean_fn)
+        except Exception:
+            pass
 
     result: Dict[str, Any] = {
         "metadata": {
             "co_file": os.path.basename(resolved),
             "co_path": resolved,
             "kernel_name": meta.get("kernel_name", os.path.basename(resolved)),
+            "available_kernels": avail_kernels[:64],
             "arch_hint": "gfx950" if "gfx950" in os.path.basename(resolved) else ("gfx942" if "gfx942" in os.path.basename(resolved) else "shared"),
             "vgprs": int(meta.get("vgprs", 0)) or int(hsaco_summary.get("vgpr_count", 0)),
             "agprs": int(meta.get("agprs", 0)),
@@ -670,6 +687,7 @@ def extract_kernel_cfg(
                 "loop_iters": loop_iters,
                 "branch_prob": branch_prob,
                 "primary_loop_only": bool(primary_loop_only),
+                "kernel_filter": str(kernel_filter or ""),
                 "ctas": ctas,
                 "waves_per_cta": waves_per_cta,
                 "arch": arch,

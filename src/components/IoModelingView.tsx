@@ -32,6 +32,7 @@ import type {
   IoVerificationPayload,
 } from '../types';
 import { triggerBlobDownload } from '../utils/download';
+import { useI18n } from '../i18n/I18nContext';
 
 const DEFAULT_IO_CONFIG: IoStudyConfigDto = {
   hardware_id: 'cdna4_mi355x_xgmi',
@@ -80,6 +81,7 @@ const STALL_LABELS: Array<{ key: keyof IoStudyPayload['result']['stall_breakdown
 ];
 
 export const IoModelingView: React.FC = () => {
+  const { t } = useI18n();
   const [cfg, setCfg] = useState<IoStudyConfigDto>(DEFAULT_IO_CONFIG);
   const [study, setStudy] = useState<IoStudyPayload | null>(null);
   const [microStudy, setMicroStudy] = useState<IoMicroarchStudyPayload | null>(null);
@@ -275,10 +277,13 @@ export const IoModelingView: React.FC = () => {
           <div>
             <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
               <Network className="w-4 h-4 text-rose-700" />
-              Unified Scale-Up IO Co-Simulation Studio (S4–S7)
+              {t('Unified Scale-Up IO Co-Simulation Studio (S4–S7)', '统一 Scale-Up IO 协同仿真工作台 (S4–S7)')}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Single-node 8-GPU xGMI / NVLink Switch unified graph · Persistent MegaMoE dynamic tiles · NUNA multi-IOD · SDMA vs LSA · Shadow Sync &amp; Verification
+              {t(
+                'Single-node 8-GPU xGMI / NVLink Switch unified graph · Persistent MegaMoE dynamic tiles · NUNA multi-IOD · SDMA vs LSA · Shadow Sync & Verification',
+                '单机 8 卡 xGMI / NVLink 交换统一拓扑 · Persistent MegaMoE 动态 Tile · NUNA 多 IOD · SDMA vs LSA · 影子同步与自动校验'
+              )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -289,7 +294,7 @@ export const IoModelingView: React.FC = () => {
               className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
             >
               <Play className="w-3.5 h-3.5" />
-              {loading ? 'Simulating...' : 'Run Co-Sim'}
+              {loading ? t('Simulating...', '仿真中...') : t('Run Co-Sim', '运行协同仿真')}
             </button>
             <button
               type="button"
@@ -298,7 +303,7 @@ export const IoModelingView: React.FC = () => {
               className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
             >
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
-              {verifying ? 'Verifying...' : 'Run Verification (§9)'}
+              {verifying ? t('Verifying...', '校验中...') : t('Run Verification (§9)', '运行机制校验 (§9)')}
             </button>
             <button
               type="button"
@@ -307,7 +312,7 @@ export const IoModelingView: React.FC = () => {
               className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
-              {exporting ? 'Exporting...' : 'Perfetto JSON'}
+              {exporting ? t('Exporting...', '导出中...') : 'Perfetto JSON'}
             </button>
             <button
               type="button"
@@ -324,7 +329,7 @@ export const IoModelingView: React.FC = () => {
         {/* Engine Toggle & M0 Container Ground-Truth Status */}
         <div className="px-5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex flex-wrap items-center gap-3">
-            <span className="text-slate-500 font-medium">Engine:</span>
+            <span className="text-slate-500 font-medium">{t('Engine:', '仿真引擎：')}</span>
             <div className="inline-flex items-center gap-0.5 p-0.5 bg-slate-200/80 rounded-md">
               <button
                 type="button"
@@ -337,7 +342,7 @@ export const IoModelingView: React.FC = () => {
                   !isMicroarch ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Analytic S4–S7
+                {t('Analytic S4–S7', '解析模型 S4–S7')}
               </button>
               <button
                 type="button"
@@ -350,7 +355,7 @@ export const IoModelingView: React.FC = () => {
                   isMicroarch ? 'bg-rose-700 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                C++ Microarch (heterosim_cpu)
+                {t('C++ Microarch (heterosim_cpu)', 'C++ 微架构引擎 (heterosim_cpu)')}
               </button>
             </div>
             {isMicroarch && (
@@ -392,34 +397,34 @@ export const IoModelingView: React.FC = () => {
 
         {/* Quick Scenario Presets */}
         <div className="px-5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center gap-2 text-xs">
-          <span className="text-slate-500 font-medium">Presets:</span>
+          <span className="text-slate-500 font-medium">{t('Presets:', '典型场景预设：')}</span>
           <button
             type="button"
             onClick={() => applyPreset('megamoe_decode')}
             className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:border-slate-400 rounded whitespace-nowrap"
           >
-            MI355X MegaMoE Decode (4@75%)
+            {t('MI355X MegaMoE Decode (4@75%)', 'MI355X MegaMoE 解码 (4热点@75%)')}
           </button>
           <button
             type="button"
             onClick={() => applyPreset('megamoe_prefill')}
             className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:border-slate-400 rounded whitespace-nowrap"
           >
-            MI355X MegaMoE Prefill (512 tok)
+            {t('MI355X MegaMoE Prefill (512 tok)', 'MI355X MegaMoE 预填充 (512 tok)')}
           </button>
           <button
             type="button"
             onClick={() => applyPreset('mi300x_nuna')}
             className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:border-slate-400 rounded whitespace-nowrap"
           >
-            MI300X 4-IOD NUNA Staged
+            {t('MI300X 4-IOD NUNA Staged', 'MI300X 4-IOD NUNA 分阶段')}
           </button>
           <button
             type="button"
             onClick={() => applyPreset('mixed_kv')}
             className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:border-slate-400 rounded whitespace-nowrap"
           >
-            Decode + 240 GB/s Bulk KV
+            {t('Decode + 240 GB/s Bulk KV', '解码 + 240 GB/s 背景 KV 干扰')}
           </button>
         </div>
 
@@ -427,7 +432,9 @@ export const IoModelingView: React.FC = () => {
         <div className="p-5 space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
             <div className="md:col-span-4">
-              <label className="block text-[11px] font-medium text-slate-600 mb-1">Unified IO Hardware Graph (§7.8)</label>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                {t('Unified IO Hardware Graph (§7.8)', '统一 IO 硬件互联图 (§7.8)')}
+              </label>
               <select
                 value={cfg.hardware_id}
                 onChange={(e) => updateCfg('hardware_id', e.target.value)}
@@ -439,7 +446,9 @@ export const IoModelingView: React.FC = () => {
               </select>
             </div>
             <div className="md:col-span-4">
-              <label className="block text-[11px] font-medium text-slate-600 mb-1">Kernel / Communication Path (M1–M4)</label>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                {t('Kernel / Communication Path (M1–M4)', '通信内核与执行路径 (M1–M4)')}
+              </label>
               <select
                 value={cfg.kernel_path}
                 onChange={(e) => updateCfg('kernel_path', e.target.value)}
@@ -454,7 +463,9 @@ export const IoModelingView: React.FC = () => {
               </select>
             </div>
             <div className="md:col-span-2">
-              <label className="block text-[11px] font-medium text-slate-600 mb-1">Transport (§5.10)</label>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                {t('Transport (§5.10)', '传输引擎 (§5.10)')}
+              </label>
               <select
                 value={cfg.transport}
                 onChange={(e) => updateCfg('transport', e.target.value as 'lsa' | 'sdma' | 'gda')}
@@ -466,7 +477,9 @@ export const IoModelingView: React.FC = () => {
               </select>
             </div>
             <div className="md:col-span-2">
-              <label className="block text-[11px] font-medium text-slate-600 mb-1">Phase / Tokens</label>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                {t('Phase / Tokens', '阶段 / 每卡 Token 数')}
+              </label>
               <div className="flex gap-1.5">
                 <select
                   value={cfg.phase}
@@ -490,7 +503,7 @@ export const IoModelingView: React.FC = () => {
                   value={cfg.tokens_per_rank}
                   onChange={(e) => updateCfg('tokens_per_rank', Math.max(1, Number(e.target.value) || 1))}
                   className="w-1/2 h-8 px-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md"
-                  title="Tokens per rank"
+                  title={t('Tokens per rank', '每张卡处理的 Token 数')}
                 />
               </div>
             </div>
@@ -506,7 +519,9 @@ export const IoModelingView: React.FC = () => {
                 className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 hover:text-slate-900"
               >
                 <SlidersHorizontal className="w-3.5 h-3.5 text-slate-500" />
-                <span>Advanced Fabric, Routing &amp; Mechanism Parameters</span>
+                <span>
+                  {t('Advanced Fabric, Routing & Mechanism Parameters', '高级互联、路由偏斜与机制开关参数')}
+                </span>
                 {showAdvanced ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
               </button>
               <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500">
@@ -526,7 +541,7 @@ export const IoModelingView: React.FC = () => {
                   }`}
                 >
                   <Terminal className="w-3 h-3" />
-                  <span>CLI</span>
+                  <span>{t('CLI', '命令行')}</span>
                 </button>
               </div>
             </div>
@@ -652,14 +667,19 @@ export const IoModelingView: React.FC = () => {
             {showCli && (
               <div className="bg-slate-900 text-slate-100 rounded-md p-3 space-y-2">
                 <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
-                  <span>Equivalent Scale-Up IO Co-Sim CLI (also see: python3 tools/io_suite.py all)</span>
+                  <span>
+                    {t(
+                      'Equivalent Scale-Up IO Co-Sim CLI (also see: python3 tools/io_suite.py all)',
+                      '等效 Scale-Up IO 协同仿真 CLI 命令（完整验证与 DSE 套件见：python3 tools/io_suite.py all）'
+                    )}
+                  </span>
                   <button
                     type="button"
                     onClick={handleCopyIoCli}
                     className="h-6 px-2 inline-flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-100 rounded text-[11px]"
                   >
                     {copiedCli ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                    {copiedCli ? 'Copied' : 'Copy CLI'}
+                    {copiedCli ? t('Copied', '已复制') : t('Copy CLI', '复制命令')}
                   </button>
                 </div>
                 <code className="block text-[11px] font-mono text-slate-100 break-all select-all">
@@ -738,8 +758,11 @@ export const IoModelingView: React.FC = () => {
                 {showCppDetails ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
                 <span>
                   {showCppDetails
-                    ? 'Hide Detailed C++ Fabric & Signal Sub-Counters'
-                    : 'Show Detailed C++ Fabric & Signal Sub-Counters (Fence / Events / Persistent / QoS / Topology)'}
+                    ? t('Hide Detailed C++ Fabric & Signal Sub-Counters', '收起 C++ 互联与信号微架构子计数器')
+                    : t(
+                        'Show Detailed C++ Fabric & Signal Sub-Counters (Fence / Events / Persistent / QoS / Topology)',
+                        '展开 C++ 互联与信号微架构子计数器（Fence / Events / Persistent / QoS / Topology）'
+                      )}
                 </span>
               </button>
               {showCppDetails && (
@@ -821,7 +844,7 @@ export const IoModelingView: React.FC = () => {
           {/* KPI Summary Strip */}
           <section className="grid grid-cols-2 md:grid-cols-6 gap-3">
             <div className="bg-white border border-slate-200 rounded-lg px-4 py-3">
-              <div className="text-[11px] text-slate-500">Total Layer Latency</div>
+              <div className="text-[11px] text-slate-500">{t('Total Layer Latency', '单层总耗时')}</div>
               <div className="text-lg font-semibold font-mono tabular-nums text-slate-900 mt-0.5">
                 {study.result.total_us.toFixed(1)} µs
               </div>
@@ -830,25 +853,28 @@ export const IoModelingView: React.FC = () => {
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg px-4 py-3">
-              <div className="text-[11px] text-slate-500">Exposed Comm</div>
+              <div className="text-[11px] text-slate-500">{t('Exposed Comm', '暴露通信耗时')}</div>
               <div className="text-lg font-semibold font-mono tabular-nums text-rose-700 mt-0.5">
                 {study.result.exposed_comm_us.toFixed(1)} µs
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
-                {((100 * study.result.exposed_comm_us) / Math.max(0.1, study.result.total_us)).toFixed(1)}% of total
+                {t(
+                  `${((100 * study.result.exposed_comm_us) / Math.max(0.1, study.result.total_us)).toFixed(1)}% of total`,
+                  `占总耗时 ${((100 * study.result.exposed_comm_us) / Math.max(0.1, study.result.total_us)).toFixed(1)}%`
+                )}
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg px-4 py-3">
-              <div className="text-[11px] text-slate-500">Compute-Comm Overlap</div>
+              <div className="text-[11px] text-slate-500">{t('Compute-Comm Overlap', '计算-通信重叠率')}</div>
               <div className="text-lg font-semibold font-mono tabular-nums text-emerald-700 mt-0.5">
                 {study.result.overlap_ratio_pct.toFixed(1)}%
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
-                Compute {study.result.compute_active_us.toFixed(1)} µs
+                {t(`Compute ${study.result.compute_active_us.toFixed(1)} µs`, `计算活跃 ${study.result.compute_active_us.toFixed(1)} µs`)}
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg px-4 py-3">
-              <div className="text-[11px] text-slate-500">Rank Incast / Expert Skew</div>
+              <div className="text-[11px] text-slate-500">{t('Rank Incast / Expert Skew', 'Rank Incast / 专家偏斜')}</div>
               <div className="text-lg font-semibold font-mono tabular-nums text-slate-900 mt-0.5">
                 {study.routing.rank_incast_max_mean.toFixed(2)}× / {study.routing.physical_expert_max_mean.toFixed(1)}×
               </div>
@@ -857,21 +883,21 @@ export const IoModelingView: React.FC = () => {
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg px-4 py-3">
-              <div className="text-[11px] text-slate-500">NUNA Dispersion</div>
+              <div className="text-[11px] text-slate-500">{t('NUNA Dispersion', 'NUNA 跨 IOD 色散')}</div>
               <div className="text-lg font-semibold font-mono tabular-nums text-slate-900 mt-0.5">
                 {study.result.nuna_dispersion.toFixed(2)}×
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
-                {study.hardware.iods_per_gpu} IOD · Cross-IOD {study.va_layout.cross_iod_traffic_pct}%
+                {study.hardware.iods_per_gpu} IOD · {t('Cross-IOD', '跨 IOD')} {study.va_layout.cross_iod_traffic_pct}%
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg px-4 py-3">
-              <div className="text-[11px] text-slate-500">Wire P99 / Port Util</div>
+              <div className="text-[11px] text-slate-500">{t('Wire P99 / Port Util', '链路 P99 / 端口利用率')}</div>
               <div className="text-lg font-semibold font-mono tabular-nums text-slate-900 mt-0.5">
                 {study.result.latency_summary_us.p99.toFixed(1)} µs
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
-                Util {study.result.fabric_port_util_pct.toFixed(1)}% · {study.result.wire_bytes_per_rank_kb} KB
+                {t('Util', '利用率')} {study.result.fabric_port_util_pct.toFixed(1)}% · {study.result.wire_bytes_per_rank_kb} KB
               </div>
             </div>
           </section>
@@ -887,7 +913,7 @@ export const IoModelingView: React.FC = () => {
                     subTab === 'stalls' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Stall Breakdown &amp; Fabric (S5/S7)
+                  {t('Stall Breakdown & Fabric (S5/S7)', '停顿归因与互联分析 (S5/S7)')}
                 </button>
                 <button
                   type="button"
@@ -896,7 +922,7 @@ export const IoModelingView: React.FC = () => {
                     subTab === 'routing_va' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Routing Schedule &amp; VA Layout (S4)
+                  {t('Routing Schedule & VA Layout (S4)', '路由偏斜与虚拟地址布局 (S4)')}
                 </button>
                 <button
                   type="button"
@@ -908,7 +934,7 @@ export const IoModelingView: React.FC = () => {
                     subTab === 'verification' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Verification &amp; Public Anchors (S6)
+                  {t('Verification & Public Anchors (S6)', '自动校验与公开趋势锚点 (S6)')}
                 </button>
               </div>
               <div className="text-xs text-slate-500">
@@ -922,9 +948,11 @@ export const IoModelingView: React.FC = () => {
                   {/* Left 7 cols: 6-way Stall Breakdown Chart */}
                   <div className="lg:col-span-7 space-y-2">
                     <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-semibold text-slate-900">6-Way Stall &amp; Active Time Breakdown (µs)</h3>
+                      <h3 className="text-xs font-semibold text-slate-900">
+                        {t('6-Way Stall & Active Time Breakdown (µs)', '6 路停顿与计算活跃时间拆解 (µs)')}
+                      </h3>
                       <span className="text-[11px] font-mono text-slate-500">
-                        Total {study.result.total_us.toFixed(2)} µs
+                        {t('Total', '总计')} {study.result.total_us.toFixed(2)} µs
                       </span>
                     </div>
                     <div className="h-64 w-full">
@@ -949,20 +977,24 @@ export const IoModelingView: React.FC = () => {
                   {/* Right 5 cols: Side-by-Side Comparison + Shadow Sync Audit */}
                   <div className="lg:col-span-5 space-y-4">
                     <div>
-                      <h3 className="text-xs font-semibold text-slate-900 mb-2">Side-by-Side Architecture Comparison</h3>
+                      <h3 className="text-xs font-semibold text-slate-900 mb-2">
+                        {t('Side-by-Side Architecture Comparison', '架构方案横向对比')}
+                      </h3>
                       <div className="overflow-x-auto border border-slate-200 rounded-md">
                         <table className="w-full text-xs">
                           <thead className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600">
                             <tr>
-                              <th className="py-2 px-3 text-left font-medium">Variant</th>
-                              <th className="py-2 px-2.5 text-right font-medium">Total µs</th>
-                              <th className="py-2 px-2.5 text-right font-medium">Overlap</th>
-                              <th className="py-2 px-3 text-right font-medium">vs Primary</th>
+                              <th className="py-2 px-3 text-left font-medium">{t('Variant', '对比方案')}</th>
+                              <th className="py-2 px-2.5 text-right font-medium">{t('Total µs', '总耗时 µs')}</th>
+                              <th className="py-2 px-2.5 text-right font-medium">{t('Overlap', '重叠率')}</th>
+                              <th className="py-2 px-3 text-right font-medium">{t('vs Primary', '相对当前')}</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
                             <tr className="bg-slate-50/70 font-medium">
-                              <td className="py-2 px-3 text-slate-900">Primary ({study.kernel_meta.milestone})</td>
+                              <td className="py-2 px-3 text-slate-900">
+                                {t(`Primary (${study.kernel_meta.milestone})`, `当前方案 (${study.kernel_meta.milestone})`)}
+                              </td>
                               <td className="py-2 px-2.5 text-right font-mono tabular-nums">{study.result.total_us.toFixed(1)}</td>
                               <td className="py-2 px-2.5 text-right font-mono tabular-nums">{study.result.overlap_ratio_pct.toFixed(0)}%</td>
                               <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-500">1.00×</td>
@@ -983,7 +1015,9 @@ export const IoModelingView: React.FC = () => {
                     </div>
 
                     <div className="border border-slate-200 rounded-md p-3.5 space-y-2 text-xs">
-                      <div className="font-semibold text-slate-900">Shadow Sync &amp; Persistent WG Audit</div>
+                      <div className="font-semibold text-slate-900">
+                        {t('Shadow Sync & Persistent WG Audit', '影子同步与持久化 WG 审计')}
+                      </div>
                       <div className="grid grid-cols-2 gap-y-1.5 gap-x-4 text-[11px]">
                         <div className="text-slate-500">Persistent Grid</div>
                         <div className="font-mono tabular-nums text-right text-slate-900">

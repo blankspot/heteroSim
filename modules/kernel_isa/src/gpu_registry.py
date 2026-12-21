@@ -204,12 +204,24 @@ def resolve_co_path(co_name: str, co_dir: str = "", repo_root: str = "") -> str:
         return co_name
     root = repo_root or REPO_ROOT
     cdir = co_dir or default_co_dir()
-    candidates = [
+    base = os.path.basename(co_name)
+    candidates: list[str] = []
+    # Highest priority: explicit co_dir if caller passed a non-default directory
+    if co_dir:
+        candidates.append(os.path.join(co_dir, co_name))
+        candidates.append(os.path.join(co_dir, base))
+    # Next priority: active uploaded Image Catalog directory via HSIM_IMAGE_CATALOG_DIR
+    cat_env = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip()
+    if cat_env and os.path.isdir(cat_env):
+        candidates.append(os.path.join(cat_env, "co", base))
+        candidates.append(os.path.join(cat_env, "co", co_name))
+        candidates.append(os.path.join(cat_env, co_name))
+    candidates.extend([
         os.path.join(cdir, co_name),
-        os.path.join(cdir, os.path.basename(co_name)),
+        os.path.join(cdir, base),
         os.path.join(root, co_name),
         os.path.join(MODULE_DIR, co_name),
-    ]
+    ])
     for p in candidates:
         if os.path.exists(p):
             return p

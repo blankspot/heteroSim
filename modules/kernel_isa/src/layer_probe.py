@@ -497,13 +497,23 @@ def run_layer_probe(
         co_kernel: str = "",
         cycles: int = 0,
         is_comm: bool = False,
+        co_symbol: str = "",
+        co_catalog_id: str = "",
+        co_source: str = "",
     ) -> None:
         geom, l3_oid = _l3_geom_for(name, op_type, phase)
-        operators.append(_classify_operator(
+        rec = _classify_operator(
             name, phase, op_type, role, latency_us, flops, hbm_bytes, hw,
             co_kernel=co_kernel, cycles=cycles, is_comm=is_comm,
             launch_geometry=geom, l3_op_id=l3_oid,
-        ))
+        )
+        if co_symbol:
+            rec["co_symbol"] = co_symbol
+        if co_catalog_id:
+            rec["co_catalog_id"] = co_catalog_id
+        if co_source:
+            rec["co_source"] = co_source
+        operators.append(rec)
 
     def _gemm_co_key(p: str) -> str:
         pl = p.lower()
@@ -515,6 +525,9 @@ def run_layer_probe(
             return "gemm_fp8"
         return "gemm_bf16"
 
+    if image_catalog_dir and os.path.isdir(image_catalog_dir):
+        os.environ["HSIM_IMAGE_CATALOG_DIR"] = image_catalog_dir
+
     kstore = KernelStore.load(catalog_dir=image_catalog_dir, include_builtin=True)
     gfx_arch = str(gpu_cfg.get("gfx_arch") or "gfx942")
     kernel_store_audit = kstore.audit_execution_graph(
@@ -524,20 +537,29 @@ def run_layer_probe(
         default_precision=prec,
     )
 
-    def _pick_co(role: str, fallback: str, m_val: int = 16, qsl: int = 1) -> str:
-        res = kstore.select_kernel(
-            arch=gfx_arch,
-            role=role,
-            precision=prec,
-            M=m_val,
-            q_seqlen=qsl,
-            head_dim=head_dim,
-        )
-        if res.entry and res.entry.has_binary and res.entry.catalog_id != "builtin":
-            return res.entry.filename
-        return fallback
+    def _pick_co_detail(roles: tuple[str, ...] | str, fallback: str, m_val: int = 16, qsl: int = 1) -> tuple[str, str, str, str]:
+        role_list = (roles,) if isinstance(roles, str) else tuple(roles)
+        best_builtin: Optional[tuple[str, str, str, str]] = None
+        for r in role_list:
+            res = kstore.select_kernel(
+                arch=gfx_arch,
+                role=r,
+                precision=prec,
+                M=m_val,
+                q_seqlen=qsl,
+                head_dim=head_dim,
+            )
+            if res.entry and res.entry.has_binary:
+                hit = (res.entry.filename, res.entry.symbol or "", res.entry.catalog_id or "", res.entry.source or "")
+                if res.entry.catalog_id != "builtin":
+                    return hit
+                if best_builtin is None:
+                    best_builtin = hit
+        if best_builtin is not None:
+            return best_builtin
+        return (fallback, "", "", "analytical")
 
-    gemm_co_name = _pick_co(
+    gemm_co_name, gemm_sym, gemm_cat, gemm_src = _pick_co_detail(
         _gemm_co_key(prec),
         str(gpu_cfg.get(_gemm_co_key(prec), gpu_cfg.get("gemm_bf16", "gemm"))),
         m_val=M_dec,
@@ -549,14 +571,16 @@ def run_layer_probe(
     proj_bytes_dec = proj_N_eff * H * w_bpe + M_dec * (H + proj_N_eff) * act_bpe
     _add_op(
         "qkv_o_proj_decode", "decode", "gemm", _gemm_co_key(prec),
-        dec_layer["proj"], proj_flops_dec, proj_bytes_dec, co_kernel=gemm_co_name,
+        dec_layer["proj"], proj_flops_dec, proj_bytes_dec,
+        co_kernel=gemm_co_name, co_symbol=gemm_sym, co_catalog_id=gemm_cat, co_source=gemm_src,
     )
 
     proj_flops_pf = 2.0 * M_pf * proj_N_eff * H
     proj_bytes_pf = proj_N_eff * H * w_bpe + M_pf * (H + proj_N_eff) * act_bpe
     _add_op(
         "qkv_o_proj_prefill", "prefill", "gemm", _gemm_co_key(prec),
-        pf_layer["proj"], proj_flops_pf, proj_bytes_pf, co_kernel=gemm_co_name,
+        pf_layer["proj"], proj_flops_pf, proj_bytes_pf,
+        co_kernel=gemm_co_name, co_symbol=gemm_sym, co_catalog_id=gemm_cat, co_source=gemm_src,
     )
 
     # Attention (Decode & Prefill)
@@ -565,24 +589,40 @@ def run_layer_probe(
         attn_bytes_dec = dec_seqs_rank * dec_kv * (kv_lora + qk_rope) * kv_bpe + M_dec * heads_local * (kv_lora + qk_rope) * 2.0
         attn_flops_pf = 2.0 * M_pf * heads_local * max(M_pf, int(isl // 2)) * (2 * head_dim + qk_rope)
         attn_bytes_pf = M_pf * heads_local * (2 * head_dim + qk_rope) * 2.0 + max(M_pf, int(isl // 2)) * (kv_lora + qk_rope) * kv_bpe
-        attn_role = "mla_decode"
-        attn_co = str(gpu_cfg.get("mla_decode", "mla_decode"))
+        attn_role = "mla_decode_mtp" if dec_q_len > 1 else "mla_decode"
+        attn_co, attn_sym, attn_cat, attn_src = _pick_co_detail(
+            (attn_role, "mla_decode"),
+            str(gpu_cfg.get("mla_decode", "mla_decode")),
+            m_val=M_dec,
+            qsl=dec_q_len,
+        )
     else:
         attn_flops_dec = 4.0 * M_dec * heads_local * dec_kv * head_dim
         attn_bytes_dec = 2.0 * dec_seqs_rank * dec_kv * kv_heads_local * head_dim * kv_bpe + M_dec * heads_local * head_dim * 2.0
         attn_flops_pf = 4.0 * M_pf * heads_local * max(M_pf, int(isl // 2)) * head_dim
         attn_bytes_pf = 2.0 * max(M_pf, int(isl // 2)) * kv_heads_local * head_dim * kv_bpe + M_pf * heads_local * head_dim * 4.0
         attn_role = "paged_attn"
-        attn_co = str(gpu_cfg.get("paged_attn", "paged_attn"))
+        attn_co, attn_sym, attn_cat, attn_src = _pick_co_detail(
+            "paged_attn",
+            str(gpu_cfg.get("paged_attn", "paged_attn")),
+            m_val=M_dec,
+        )
+
+    fmha_co, fmha_sym, fmha_cat, fmha_src = _pick_co_detail(
+        "fmha_prefill",
+        str(gpu_cfg.get("fmha_prefill", "fmha_prefill")),
+        m_val=M_pf,
+    )
 
     _add_op(
         "mla_decode" if is_mla else "paged_attn_decode", "decode", "attn", attn_role,
-        dec_layer["attn"], attn_flops_dec, attn_bytes_dec, co_kernel=attn_co,
+        dec_layer["attn"], attn_flops_dec, attn_bytes_dec,
+        co_kernel=attn_co, co_symbol=attn_sym, co_catalog_id=attn_cat, co_source=attn_src,
     )
     _add_op(
         f"{'mla' if is_mla else 'fmha'}_prefill", "prefill", "attn", "fmha_prefill",
         pf_layer["attn"], attn_flops_pf, attn_bytes_pf,
-        co_kernel=str(gpu_cfg.get("fmha_prefill", "fmha_prefill")),
+        co_kernel=fmha_co, co_symbol=fmha_sym, co_catalog_id=fmha_cat, co_source=fmha_src,
     )
 
     # FFN / MoE (Decode & Prefill)
@@ -597,22 +637,33 @@ def run_layer_probe(
         s1_bytes_dec = act_exp_dec * (2 * moe_inter) * H * w_bpe + toks_routed_dec * (H + 2 * moe_inter) * act_bpe
         s2_flops_dec = 2.0 * toks_routed_dec * H * moe_inter
         s2_bytes_dec = act_exp_dec * H * moe_inter * w_bpe + toks_routed_dec * (moe_inter + H) * act_bpe
+        fmoe_role_s1 = f"fmoe_{prec}" if prec in ("fp8", "bf16", "int4", "int8") else "fmoe_fp8"
+        fmoe_s1_co, fmoe_s1_sym, fmoe_s1_cat, fmoe_s1_src = _pick_co_detail(
+            (fmoe_role_s1, "fmoe_fp8"),
+            str(gpu_cfg.get("fmoe_fp8", "fmoe_stage1")),
+            m_val=toks_routed_dec,
+        )
+        fmoe_s2_co, fmoe_s2_sym, fmoe_s2_cat, fmoe_s2_src = _pick_co_detail(
+            (f"{fmoe_role_s1}_s2", "fmoe_fp8_s2", "fmoe_fp8"),
+            str(gpu_cfg.get("fmoe_fp8_s2", gpu_cfg.get("fmoe_fp8", "fmoe_stage2"))),
+            m_val=toks_routed_dec,
+        )
         _add_op(
             "fmoe_stage1_decode", "decode", "fmoe", "fmoe_s1",
             s1_us_dec, s1_flops_dec, s1_bytes_dec,
-            co_kernel=str(gpu_cfg.get("fmoe_fp8", "fmoe_stage1")),
+            co_kernel=fmoe_s1_co, co_symbol=fmoe_s1_sym, co_catalog_id=fmoe_s1_cat, co_source=fmoe_s1_src,
         )
         _add_op(
             "fmoe_stage2_decode", "decode", "fmoe", "fmoe_s2",
             s2_us_dec, s2_flops_dec, s2_bytes_dec,
-            co_kernel=str(gpu_cfg.get("fmoe_fp8_s2", gpu_cfg.get("fmoe_fp8", "fmoe_stage2"))),
+            co_kernel=fmoe_s2_co, co_symbol=fmoe_s2_sym, co_catalog_id=fmoe_s2_cat, co_source=fmoe_s2_src,
         )
         pf_moe_flops = 2.0 * toks_routed_pf * (3 * moe_inter) * H
         pf_moe_bytes = act_exp_pf * (3 * moe_inter) * H * w_bpe + toks_routed_pf * (H + 2 * moe_inter) * act_bpe
         _add_op(
             "fmoe_fused_prefill", "prefill", "fmoe", "fmoe_prefill",
             pf_layer["ffn"], pf_moe_flops, pf_moe_bytes,
-            co_kernel=str(gpu_cfg.get("fmoe_fp8", "fmoe_prefill")),
+            co_kernel=fmoe_s1_co, co_symbol=fmoe_s1_sym, co_catalog_id=fmoe_s1_cat, co_source=fmoe_s1_src,
         )
     else:
         ffn_flops_dec = 2.0 * M_dec * (3 * dense_inter) * H
@@ -621,39 +672,62 @@ def run_layer_probe(
         ffn_bytes_pf = (3 * dense_inter) * H * w_bpe + M_pf * (2 * H + 2 * dense_inter) * act_bpe
         _add_op(
             "dense_mlp_decode", "decode", "gemm", "dense_ffn",
-            dec_layer["ffn"], ffn_flops_dec, ffn_bytes_dec, co_kernel=gemm_co_name,
+            dec_layer["ffn"], ffn_flops_dec, ffn_bytes_dec,
+            co_kernel=gemm_co_name, co_symbol=gemm_sym, co_catalog_id=gemm_cat, co_source=gemm_src,
         )
         _add_op(
             "dense_mlp_prefill", "prefill", "gemm", "dense_ffn",
-            pf_layer["ffn"], ffn_flops_pf, ffn_bytes_pf, co_kernel=gemm_co_name,
+            pf_layer["ffn"], ffn_flops_pf, ffn_bytes_pf,
+            co_kernel=gemm_co_name, co_symbol=gemm_sym, co_catalog_id=gemm_cat, co_source=gemm_src,
         )
 
-    # Glue / Norm / RoPE / Quant (Decode & Prefill)
+    # Glue / Norm / RoPE / Quant (Decode & Prefill) — resolve from KernelStore before analytical fallback
+    glue_co, glue_sym, glue_cat, glue_src = _pick_co_detail(
+        ("glue_rmsnorm", "glue_rope_kv", "glue_quant", "glue_moe_align"),
+        "fused_rmsnorm_fp8_rope",
+        m_val=M_dec,
+    )
     glue_bytes_dec = M_dec * H * 6.0 * (2.0 if is_moe else 1.0)
     glue_bytes_pf = M_pf * H * 6.0 * (2.0 if is_moe else 1.0)
     _add_op(
         "rmsnorm_rope_quant_decode", "decode", "glue", "glue_fused",
-        dec_layer["glue"], glue_bytes_dec * 3.0, glue_bytes_dec, co_kernel="fused_rmsnorm_fp8_rope",
+        dec_layer["glue"], glue_bytes_dec * 3.0, glue_bytes_dec,
+        co_kernel=glue_co, co_symbol=glue_sym, co_catalog_id=glue_cat, co_source=glue_src,
     )
     _add_op(
         "rmsnorm_rope_quant_prefill", "prefill", "glue", "glue_fused",
-        pf_layer["glue"], glue_bytes_pf * 3.0, glue_bytes_pf, co_kernel="fused_rmsnorm_fp8_rope",
+        pf_layer["glue"], glue_bytes_pf * 3.0, glue_bytes_pf,
+        co_kernel=glue_co, co_symbol=glue_sym, co_catalog_id=glue_cat, co_source=glue_src,
     )
 
-    # Collective Communication (Decode & Prefill)
+    # Collective Communication (Decode & Prefill) — resolve unbundled MoRI / AllReduce .co from KernelStore!
     if dec_layer["comm"] > 0 or pf_layer["comm"] > 0:
         comm_label = "ep_alltoall_dispatch_combine" if ep_size > 1 else "tp_allreduce"
+        comm_roles = (
+            ("mori_comm", "comm_allreduce", "allreduce_rmsnorm")
+            if ep_size > 1
+            else ("allreduce_rmsnorm", "allreduce_rmsnorm_qnt", "comm_allreduce", "mori_comm")
+        )
+        comm_co, comm_sym, comm_cat, comm_src = _pick_co_detail(
+            comm_roles,
+            "rccl/mori_collective",
+            m_val=M_dec,
+        )
         comm_bytes_dec = (M_dec * topk * H * 2.0) if ep_size > 1 else (M_dec * H * 4.0)
         comm_bytes_pf = (M_pf * topk * H * 2.0) if ep_size > 1 else (M_pf * H * 4.0)
         if dec_layer["comm"] > 0:
             _add_op(
                 f"{comm_label}_decode", "decode", "comm", comm_label,
-                dec_layer["comm"], 0.0, comm_bytes_dec, co_kernel="rccl/mori_collective", is_comm=True,
+                dec_layer["comm"], 0.0, comm_bytes_dec,
+                co_kernel=comm_co, is_comm=True,
+                co_symbol=comm_sym, co_catalog_id=comm_cat, co_source=comm_src,
             )
         if pf_layer["comm"] > 0:
             _add_op(
                 f"{comm_label}_prefill", "prefill", "comm", comm_label,
-                pf_layer["comm"], 0.0, comm_bytes_pf, co_kernel="rccl/mori_collective", is_comm=True,
+                pf_layer["comm"], 0.0, comm_bytes_pf,
+                co_kernel=comm_co, is_comm=True,
+                co_symbol=comm_sym, co_catalog_id=comm_cat, co_source=comm_src,
             )
 
     # 3. Aggregate L1 Microarch Telemetry (Compute/HBM utilization, stall decomposition, power, optional cycle trace)

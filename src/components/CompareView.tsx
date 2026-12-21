@@ -23,6 +23,7 @@ import type {
 import { formatFixed, formatSignedPct, parseConcurrencies } from '../utils/simFormat';
 import { sortRows, toggleSort, type SortState } from '../utils/tableSort';
 import { SortableTh } from './SortableTh';
+import { useI18n } from '../i18n/I18nContext';
 
 interface CompareViewProps {
   catalog: CatalogResponse;
@@ -36,16 +37,17 @@ interface CompareViewProps {
   onCancel: () => void;
 }
 
-const LAYERS: Array<{ key: keyof ModuleModes; label: string }> = [
-  { key: 'framework_graph', label: 'L3 Framework' },
-  { key: 'kernel_isa', label: 'L2 Kernel ISA' },
-  { key: 'microarch', label: 'L1 Microarch' },
-  { key: 'serving', label: 'L4 Serving' },
+const LAYERS: Array<{ key: keyof ModuleModes; label: string; labelZh: string }> = [
+  { key: 'framework_graph', label: 'L3 Framework', labelZh: 'L3 框架图' },
+  { key: 'kernel_isa', label: 'L2 Kernel ISA', labelZh: 'L2 算子 ISA' },
+  { key: 'microarch', label: 'L1 Microarch', labelZh: 'L1 微架构' },
+  { key: 'serving', label: 'L4 Serving', labelZh: 'L4 推理服务' },
 ];
 
 const QUICK_PAIRS: Array<{
   id: string;
   title: string;
+  titleZh: string;
   labelA: string;
   modesA: ModuleModes;
   labelB: string;
@@ -55,6 +57,7 @@ const QUICK_PAIRS: Array<{
   {
     id: 'des-vs-fast',
     title: 'Fast + DES vs Full Fast',
+    titleZh: '快速 + DES 调度 vs 全快速模式',
     labelA: 'Fast-DES',
     modesA: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'cycle' },
     labelB: 'Full-Fast',
@@ -64,6 +67,7 @@ const QUICK_PAIRS: Array<{
   {
     id: 'hybrid-fast-vs-fast',
     title: 'Hybrid .co (Fast Serving) vs Full Fast',
+    titleZh: '混合 .co（快速服务）vs 全快速模式',
     labelA: 'Hybrid-.co-Fast',
     modesA: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'fast' },
     labelB: 'Full-Fast',
@@ -73,6 +77,7 @@ const QUICK_PAIRS: Array<{
   {
     id: 'hybrid-des-vs-hybrid-fast',
     title: 'Hybrid .co + DES vs Hybrid .co + Fast',
+    titleZh: '混合 .co + DES vs 混合 .co + 快速服务',
     labelA: 'Hybrid-.co-DES',
     modesA: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'cycle' },
     labelB: 'Hybrid-.co-Fast',
@@ -82,6 +87,7 @@ const QUICK_PAIRS: Array<{
   {
     id: 'full-cycle-vs-hybrid-des',
     title: 'Full Cycle vs Hybrid .co + DES',
+    titleZh: '全栈周期级 vs 混合 .co + DES',
     labelA: 'Full-Cycle',
     modesA: { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
     labelB: 'Hybrid-.co-DES',
@@ -111,6 +117,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
   onCompare,
   onCancel,
 }) => {
+  const { isZh, t } = useI18n();
   const [profile, setProfile] = useState('inferencex_dsr1_mi300x_sglang_v0519');
   const [model, setModel] = useState('deepseek-r1-671b');
   const [gpu, setGpu] = useState('mi300x');
@@ -215,13 +222,15 @@ export const CompareView: React.FC<CompareViewProps> = ({
                 l1Bypassed ? 'opacity-60' : ''
               }`}
             >
-              <span className={l1Bypassed ? 'text-slate-400' : 'text-slate-700'}>{l.label}</span>
+              <span className={l1Bypassed ? 'text-slate-400' : 'text-slate-700'}>
+                {isZh ? l.labelZh : l.label}
+              </span>
               {l1Bypassed ? (
                 <span
                   className="font-mono text-[11px] text-slate-400"
-                  title="Active only when L2 Kernel ISA = cycle"
+                  title={t('Active only when L2 Kernel ISA = cycle', '仅在 L2 算子 ISA = cycle 时生效')}
                 >
-                  bypassed
+                  {t('bypassed', '已旁路')}
                 </span>
               ) : (
                 <select
@@ -267,11 +276,13 @@ export const CompareView: React.FC<CompareViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              Cross-Mode Fidelity Comparison
+              {t('Cross-Mode Fidelity Comparison', '跨模式仿真精度与耗时对比')}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Run two per-layer mode combinations on the same hardware and workload to quantify
-              accuracy vs runtime speedup.
+              {t(
+                'Run two per-layer mode combinations on the same hardware and workload to quantify accuracy vs runtime speedup.',
+                '在同一硬件与业务负载下并排运行两组分层精度模式，量化精度偏差 (MAPE) 与仿真加速比。'
+              )}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -281,7 +292,9 @@ export const CompareView: React.FC<CompareViewProps> = ({
               className="h-9 px-4 inline-flex items-center gap-2 text-sm font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
             >
               <GitCompare className="w-4 h-4" />
-              {loading ? `Comparing (${elapsedS}s)...` : 'Run Comparison'}
+              {loading
+                ? t(`Comparing (${elapsedS}s)...`, `对比运行中 (${elapsedS}s)...`)
+                : t('Run Comparison', '运行对比')}
             </button>
             {loading && (
               <button
@@ -290,14 +303,14 @@ export const CompareView: React.FC<CompareViewProps> = ({
                 className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md transition-colors whitespace-nowrap"
               >
                 <Square className="w-3.5 h-3.5" />
-                Cancel
+                {t('Cancel', '取消')}
               </button>
             )}
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-xs text-slate-500 mr-1">Quick Pairs:</span>
+          <span className="text-xs text-slate-500 mr-1">{t('Quick Pairs:', '快捷对比组合：')}</span>
           {QUICK_PAIRS.map((pair) => (
             <button
               key={pair.id}
@@ -305,7 +318,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
               onClick={() => applyQuickPair(pair.id)}
               className="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 transition-colors whitespace-nowrap"
             >
-              {pair.title}
+              {isZh ? pair.titleZh : pair.title}
             </button>
           ))}
         </div>
@@ -313,7 +326,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-6 gap-3">
           <div className="md:col-span-2">
             <label htmlFor="cmp-profile" className="block text-xs font-medium text-slate-700 mb-1">
-              Profile
+              {t('Profile', '基准配置')}
             </label>
             <select
               id="cmp-profile"
@@ -409,7 +422,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
 
           <div>
             <label htmlFor="cmp-conc" className="block text-xs font-medium text-slate-700 mb-1">
-              Concurrencies
+              {t('Concurrencies', '并发度列表')}
             </label>
             <input
               id="cmp-conc"
@@ -422,8 +435,8 @@ export const CompareView: React.FC<CompareViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {renderModeGroup('Run A (Baseline)', labelA, setLabelA, modesA, setModesA)}
-          {renderModeGroup('Run B (Candidate)', labelB, setLabelB, modesB, setModesB)}
+          {renderModeGroup(t('Run A (Baseline)', '组 A（基准模式）'), labelA, setLabelA, modesA, setModesA)}
+          {renderModeGroup(t('Run B (Candidate)', '组 B（对比模式）'), labelB, setLabelB, modesB, setModesB)}
         </div>
 
         {loading && (
@@ -476,7 +489,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
         <>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <p className="text-xs text-slate-500">Runtime Speedup (B over A)</p>
+              <p className="text-xs text-slate-500">{t('Runtime Speedup (B over A)', '运行加速比 (B 相对 A)')}</p>
               <p className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
                 {result.speedup_b_over_a_x != null
                   ? `${formatFixed(result.speedup_b_over_a_x, 1)}x`
@@ -488,23 +501,23 @@ export const CompareView: React.FC<CompareViewProps> = ({
             </div>
 
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <p className="text-xs text-slate-500">Interactivity MAPE</p>
+              <p className="text-xs text-slate-500">{t('Interactivity MAPE', '单用户交互速度 MAPE')}</p>
               <p className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
                 {result.inter_mape_pct != null ? `${formatFixed(result.inter_mape_pct, 2)}%` : '—'}
               </p>
-              <p className="mt-1 text-xs text-slate-500">Mean abs % divergence</p>
+              <p className="mt-1 text-xs text-slate-500">{t('Mean abs % divergence', '平均绝对百分比偏差')}</p>
             </div>
 
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <p className="text-xs text-slate-500">Tot/GPU MAPE</p>
+              <p className="text-xs text-slate-500">{t('Tot/GPU MAPE', '单卡总吞吐 MAPE')}</p>
               <p className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
                 {result.tot_mape_pct != null ? `${formatFixed(result.tot_mape_pct, 2)}%` : '—'}
               </p>
-              <p className="mt-1 text-xs text-slate-500">Throughput divergence</p>
+              <p className="mt-1 text-xs text-slate-500">{t('Throughput divergence', '吞吐量平均偏差')}</p>
             </div>
 
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <p className="text-xs text-slate-500">Compared Points</p>
+              <p className="text-xs text-slate-500">{t('Compared Points', '对比并发点数')}</p>
               <p className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
                 {result.matched_points ?? result.rows.length}
               </p>
@@ -517,7 +530,10 @@ export const CompareView: React.FC<CompareViewProps> = ({
           <div className="bg-white border border-slate-200 rounded-lg p-5">
             <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
               <h3 className="text-sm font-semibold text-slate-900">
-                Total Throughput / GPU Comparison ({result.label_a} vs {result.label_b})
+                {t(
+                  `Total Throughput / GPU Comparison (${result.label_a} vs ${result.label_b})`,
+                  `单卡总吞吐量对比 (${result.label_a} vs ${result.label_b})`
+                )}
               </h3>
               <p className="text-[11px] font-mono text-slate-500">
                 A: {summarizeModes(result.modes_a)} · B: {summarizeModes(result.modes_b)}
@@ -689,10 +705,14 @@ export const CompareView: React.FC<CompareViewProps> = ({
         </>
       ) : (
         <div className="bg-white border border-slate-200 rounded-lg p-10 text-center space-y-2">
-          <p className="text-sm font-medium text-slate-800">Ready to run a cross-mode comparison</p>
+          <p className="text-sm font-medium text-slate-800">
+            {t('Ready to run a cross-mode comparison', '跨模式对比分析已就绪')}
+          </p>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Pick a quick pair above or customize Run A / Run B modes, then click &ldquo;Run
-            Comparison&rdquo; to evaluate accuracy vs runtime speedup.
+            {t(
+              'Pick a quick pair above or customize Run A / Run B modes, then click "Run Comparison" to evaluate accuracy vs runtime speedup.',
+              '选择上方的快捷对比组合，或自定义组 A / 组 B 的分层模式，然后点击「运行对比」量化精度与加速比。'
+            )}
           </p>
         </div>
       )}

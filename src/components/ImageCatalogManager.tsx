@@ -20,6 +20,7 @@ import { triggerBlobDownload, validatePythonScriptContent } from '../utils/downl
 import { sortRows, toggleSort, type SortState } from '../utils/tableSort';
 import { SortableTh } from './SortableTh';
 import { KernelCfgModal } from './KernelCfgPanel';
+import { useI18n } from '../i18n/I18nContext';
 
 const DEFAULT_TARGET_IMAGE = 'lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915';
 
@@ -43,6 +44,7 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
   activeCatalogId,
   onUseCatalogInSim,
 }) => {
+  const { t } = useI18n();
   const [catalogs, setCatalogs] = useState<ImageCatalogSummary[]>([]);
   const [loadingList, setLoadingList] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
@@ -75,7 +77,12 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
   const [ksQuery, setKsQuery] = useState('');
   const [ksBinaryFilter, setKsBinaryFilter] = useState<'all' | 'binary' | 'index'>('all');
   const [ksSort, setKsSort] = useState<SortState | null>({ key: 'has_binary', dir: 'desc' });
-  const [cfgTarget, setCfgTarget] = useState<{ coFile: string; catalogId?: string; arch: string } | null>(null);
+  const [cfgTarget, setCfgTarget] = useState<{
+    coFile: string;
+    catalogId?: string;
+    kernelFilter?: string;
+    arch: string;
+  } | null>(null);
 
   const fetchCatalogs = useCallback(async () => {
     setLoadingList(true);
@@ -331,10 +338,16 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
           <div>
             <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
               <Database className="w-4 h-4 text-rose-700" />
-              Offline Docker Image Catalog &amp; KernelStore (Direct Upload / Download)
+              {t(
+                'Offline Docker Image Catalog & KernelStore (Direct Upload / Download)',
+                '离线 Docker 镜像资产目录与算子库 KernelStore（直传 / 下载）'
+              )}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Extract image assets once on your CPU-only Docker host and upload directly here — simulations never block on Docker.
+              {t(
+                'Extract image assets once on your CPU-only Docker host and upload directly here — simulations never block on Docker.',
+                '在纯 CPU Docker 主机一次性提取镜像资产包并上传至此，后续所有仿真零阻塞运行。'
+              )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -349,7 +362,7 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
               }`}
             >
               <BookOpen className="w-3.5 h-3.5" />
-              使用流程说明
+              {t('Workflow Guide', '使用流程说明')}
               {showGuide ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
             </button>
             <button
@@ -359,25 +372,27 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
               className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
-              {downloadingScript ? 'Downloading...' : 'Download hsim_image_ingest.py'}
+              {downloadingScript
+                ? t('Downloading...', '下载中...')
+                : t('Download hsim_image_ingest.py', '下载 hsim_image_ingest.py')}
             </button>
             <button
               type="button"
               onClick={handleCopyExtractor}
               className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md transition-colors whitespace-nowrap"
-              title="Copy full Python script to clipboard"
+              title={t('Copy full Python script to clipboard', '复制完整 Python 脚本到剪贴板')}
             >
               {copiedScript ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-              {copiedScript ? 'Copied .py' : 'Copy .py'}
+              {copiedScript ? t('Copied .py', '已复制 .py') : t('Copy .py', '复制 .py')}
             </button>
             <button
               type="button"
               onClick={fetchCatalogs}
               disabled={loadingList}
-              className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors"
+              className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? 'animate-spin' : ''}`} />
-              Refresh
+              {t('Refresh', '刷新')}
             </button>
           </div>
         </div>
@@ -441,12 +456,15 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
           {/* Left 7 cols: Step 1 local command builder */}
           <div className="lg:col-span-7 space-y-3">
             <div className="text-xs font-semibold text-slate-800">
-              1. Run Tier-1 Extractor Locally (No GPU, Zero Host Dependencies)
+              {t(
+                '1. Run Tier-1 Extractor Locally (No GPU, Zero Host Dependencies)',
+                '1. 在本地主机运行 Tier-1 提取器（无需 GPU、零第三方依赖）'
+              )}
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
               <div className="sm:col-span-7">
                 <label htmlFor="ingest-image-ref" className="block text-[11px] font-medium text-slate-600 mb-1">
-                  Target ROCm Docker Image
+                  {t('Target ROCm Docker Image', '目标 ROCm Docker 镜像')}
                 </label>
                 <input
                   id="ingest-image-ref"
@@ -458,7 +476,7 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
               </div>
               <div className="sm:col-span-2">
                 <label htmlFor="ingest-arch" className="block text-[11px] font-medium text-slate-600 mb-1">
-                  Arch
+                  {t('Arch', '目标架构')}
                 </label>
                 <select
                   id="ingest-arch"
@@ -472,7 +490,7 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
               </div>
               <div className="sm:col-span-3">
                 <label htmlFor="ingest-mode" className="block text-[11px] font-medium text-slate-600 mb-1">
-                  Pack Mode
+                  {t('Pack Mode', '打包模式')}
                 </label>
                 <select
                   id="ingest-mode"
@@ -494,13 +512,14 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
                 className="absolute top-2 right-2 h-7 px-2 inline-flex items-center gap-1 text-[11px] font-sans font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 rounded border border-slate-700"
               >
                 {copiedCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                {copiedCmd ? 'Copied' : 'Copy'}
+                {copiedCmd ? t('Copied', '已复制') : t('Copy', '复制')}
               </button>
             </div>
             <p className="text-[11px] text-slate-500">
-              Extracts image digest, SGLang/ROCm/AITER versions, <code className="font-mono">ServerArgs</code> defaults,{' '}
-              <code className="font-mono">sglang.kernels</code> inventory, and all <code className="font-mono">.co</code>/
-              <code className="font-mono">.so</code> symbols for <code className="font-mono">{targetArch}</code>.
+              {t(
+                'Extracts image digest, SGLang/ROCm/AITER versions, ServerArgs defaults, sglang.kernels inventory, and all .co/.so symbols.',
+                '自动提取镜像摘要、SGLang/ROCm/AITER 版本、ServerArgs 默认值、sglang.kernels 清单及对应架构全部 .co/.so 算子符号。'
+              )}
             </p>
           </div>
 
@@ -508,7 +527,7 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
           <div className="lg:col-span-5 space-y-2.5 flex flex-col">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-slate-800">
-                2. Upload Catalog / Tier-2 Pack
+                {t('2. Upload Catalog / Tier-2 Pack', '2. 上传离线资产包 / Tier-2 增量包')}
               </span>
               <select
                 aria-label="Upload target mode"
@@ -516,7 +535,7 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
                 onChange={(e) => setMergeTargetId(e.target.value)}
                 className="h-7 px-2 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-700 max-w-[195px]"
               >
-                <option value="">New Catalog (Tier-1)</option>
+                <option value="">{t('New Catalog (Tier-1)', '新建目录 (Tier-1)')}</option>
                 {uploadedCatalogs.map((c) => (
                   <option key={c.catalog_id} value={c.catalog_id}>
                     Merge Tier-2 into: {c.catalog_id}
@@ -888,6 +907,7 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
                               setCfgTarget({
                                 coFile: entry.filename,
                                 catalogId: inspectingId === 'builtin' ? undefined : inspectingId,
+                                kernelFilter: entry.symbol || undefined,
                                 arch: entry.arch.includes('950') ? 'mi355x' : 'mi300x',
                               })
                             }
@@ -922,6 +942,7 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
           onClose={() => setCfgTarget(null)}
           coFile={cfgTarget.coFile}
           catalogId={cfgTarget.catalogId}
+          kernelFilter={cfgTarget.kernelFilter}
           availableCoFiles={
             availableInspectBinaryFiles.length > 0 ? availableInspectBinaryFiles : [cfgTarget.coFile]
           }

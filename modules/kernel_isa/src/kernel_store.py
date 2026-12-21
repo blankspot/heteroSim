@@ -81,6 +81,7 @@ class KernelLookupResult:
             "score": round(self.score, 2),
             "co_filename": self.entry.filename if self.entry else "",
             "co_path": self.entry.abs_path if (self.entry and self.entry.has_binary) else "",
+            "co_symbol": self.entry.symbol if self.entry else "",
             "source": self.entry.source if self.entry else "",
             "catalog_id": self.entry.catalog_id if self.entry else "",
             "has_binary": bool(self.entry and self.entry.has_binary),
@@ -121,17 +122,53 @@ def infer_kernel_metadata(filename: str, symbol: str = "", default_arch: str = "
     else:
         precision = "fp8"
 
-    # Role classification
+    # Role classification (check comm/collective before generic norm/quant/moe)
     role = "other"
-    if "allreduce" in raw or "all_reduce" in raw or "fused_ar_" in raw or "qr_all_reduce" in raw:
+    if any(
+        k in raw
+        for k in (
+            "allreduce",
+            "all_reduce",
+            "fused_ar_",
+            "qr_all_reduce",
+            "nccldevkernel_allreduce",
+            "cross_device_reduce",
+            "rccl_allreduce",
+        )
+    ):
         if "qnt" in raw or "quant" in raw:
             role = "allreduce_rmsnorm_qnt"
         elif "rmsnorm" in raw or "layernorm" in raw:
             role = "allreduce_rmsnorm"
         else:
             role = "comm_allreduce"
-    elif any(k in raw for k in ("mori", "deepep", "deep_ep", "megamoe", "alltoall", "ep_dispatch", "ep_combine")):
+    elif any(
+        k in raw
+        for k in (
+            "mori",
+            "deepep",
+            "deep_ep",
+            "megamoe",
+            "alltoall",
+            "all_to_all",
+            "ep_dispatch",
+            "ep_combine",
+            "dispatch_intra",
+            "dispatch_inter",
+            "combine_intra",
+            "combine_inter",
+            "rocshmem",
+            "shmem_put",
+            "shmem_get",
+            "nccldevkernel_sendrecv",
+            "nccldevkernel_allgather",
+            "nccldevkernel_reducescatter",
+            "nccldevkernel_broadcast",
+        )
+    ):
         role = "mori_comm"
+    elif "rccl" in raw or "nccldevkernel" in raw:
+        role = "comm_allreduce"
     elif "mla" in raw:
         m_qs = re.search(r"qseqlen(\d+)", raw)
         qsl = int(m_qs.group(1)) if m_qs else 1
@@ -147,19 +184,25 @@ def infer_kernel_metadata(filename: str, symbol: str = "", default_arch: str = "
             role = f"fmoe_{precision}_s1"
         else:
             role = f"fmoe_{precision}" if precision in ("fp8", "bf16", "int4", "int8") else "fmoe_fp8"
-    elif "topk" in raw:
+    elif "topk" in raw or "biased_grouped_topk" in raw:
         role = "topk"
-    elif "rmsnorm" in raw or "rms_norm" in raw or "layernorm" in raw:
+    elif "rmsnorm" in raw or "rms_norm" in raw or "layernorm" in raw or "fused_add_rms" in raw:
         role = "glue_rmsnorm"
-    elif re.search(r"(?:^|[^a-z])rope(?:[^a-z]|$)|_rope|rope_", raw) or "rotary" in raw or "kv_cache" in raw or "reshape_and_cache" in raw:
+    elif (
+        re.search(r"(?:^|[^a-z])rope(?:[^a-z]|$)|_rope|rope_", raw)
+        or "rotary" in raw
+        or "kv_cache" in raw
+        or "reshape_and_cache" in raw
+        or "concat_and_cache" in raw
+    ):
         role = "glue_rope_kv"
-    elif "moe_align" in raw or "align_block_size" in raw or "moe_sum" in raw or "moe_permute" in raw:
+    elif "moe_align" in raw or "align_block_size" in raw or "moe_sum" in raw or "moe_permute" in raw or "moe_sort" in raw:
         role = "glue_moe_align"
-    elif "quant" in raw or "per_token_group_quant" in raw:
+    elif any(k in raw for k in ("quant", "dequant", "per_token_group_quant", "scaled_fp8", "silu_and_mul", "gelu_and_mul")):
         role = "glue_quant"
-    elif "sampler" in raw or "verify_tree" in raw or "greedy" in raw:
+    elif any(k in raw for k in ("sampler", "verify_tree", "greedy", "top_k_top_p", "rejection_sample", "spec_decode")):
         role = "glue_sampler"
-    elif any(k in raw for k in ("gemm", "flatmm", "tensile", "cijk_", "bpreshuffle", "f8_block_scale", "a8w8_", "a16w8_")):
+    elif any(k in raw for k in ("gemm", "flatmm", "tensile", "cijk_", "bpreshuffle", "f8_block_scale", "a8w8_", "a16w8_", "w8a8")):
         if "splitk" in raw or "m128_splitk" in raw:
             role = f"gemm_{precision}_skinny" if precision == "fp8" else f"gemm_{precision}"
         else:

@@ -550,6 +550,9 @@ export interface LayerOperatorTelemetry {
   op_type: string;
   role: string;
   co_kernel: string;
+  co_symbol?: string;
+  co_catalog_id?: string;
+  co_source?: string;
   latency_us: number;
   cycles: number;
   flops_gflop: number;
@@ -1576,6 +1579,7 @@ export interface KernelCfgData {
     co_file: string;
     co_path: string;
     kernel_name: string;
+    available_kernels?: string[];
     arch_hint: 'gfx942' | 'gfx950' | 'shared';
     vgprs: number;
     agprs: number;
@@ -1601,6 +1605,7 @@ export interface KernelCfgData {
       waves_per_cta: number;
       arch: string;
       fidelity: LayerMode;
+      kernel_filter?: string;
     };
   };
   blocks: KernelCfgBlock[];
@@ -1618,6 +1623,7 @@ export interface KernelCfgData {
 export interface KernelCfgRequest {
   co_file: string;
   catalog_id?: string;
+  kernel_filter?: string;
   loop_iters: number;
   branch_prob: number;
   primary_loop_only: boolean;

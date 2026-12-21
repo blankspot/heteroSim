@@ -71,6 +71,7 @@ import { FrameworkGraphsPanel } from './FrameworkGraphsPanel';
 import { KernelCfgModal, KernelCfgPanel } from './KernelCfgPanel';
 import { L1FabricTelemetryPanel } from './L1FabricTelemetryPanel';
 import { SortableTh } from './SortableTh';
+import { useI18n } from '../i18n/I18nContext';
 
 export type StandaloneLayerId = 'l1' | 'l2' | 'l3' | 'l4';
 
@@ -86,12 +87,42 @@ const LAYER_TABS: Array<{
   id: StandaloneLayerId;
   short: string;
   label: string;
+  labelZh: string;
   desc: string;
+  descZh: string;
 }> = [
-  { id: 'l4', short: 'L4', label: 'Serving Engine', desc: 'Business traffic, DES/Steady-State batching & KV SLOs' },
-  { id: 'l3', short: 'L3', label: 'Framework Graph', desc: 'SGLang/vLLM AST, HBM budget & execution DAG' },
-  { id: 'l2', short: 'L2', label: 'Kernel ISA & I/O', desc: 'Operator .co oracle, S3 Comm IR, L2-IO & CFG' },
-  { id: 'l1', short: 'L1', label: 'Microarch', desc: 'C++17 GPU CU pipeline, cache/HBM, SDMA & Fabric' },
+  {
+    id: 'l4',
+    short: 'L4',
+    label: 'Serving Engine',
+    labelZh: '推理服务引擎',
+    desc: 'Business traffic, DES/Steady-State batching & KV SLOs',
+    descZh: '业务流量、DES/稳态批处理调度与 KV Cache SLO 仿真',
+  },
+  {
+    id: 'l3',
+    short: 'L3',
+    label: 'Framework Graph',
+    labelZh: '框架计算图',
+    desc: 'SGLang/vLLM AST, HBM budget & execution DAG',
+    descZh: 'SGLang/vLLM 启动参数解析、HBM 预算与执行 DAG 构建',
+  },
+  {
+    id: 'l2',
+    short: 'L2',
+    label: 'Kernel ISA & I/O',
+    labelZh: '算子 ISA 与 I/O',
+    desc: 'Operator .co oracle, S3 Comm IR, L2-IO & CFG',
+    descZh: '算子 .co 二进制选核、S3 通信 IR、L2-IO 集合通信与 CFG',
+  },
+  {
+    id: 'l1',
+    short: 'L1',
+    label: 'Microarch',
+    labelZh: 'GPU 微架构',
+    desc: 'C++17 GPU CU pipeline, cache/HBM, SDMA & Fabric',
+    descZh: 'C++17 CU 流水线、多级缓存/HBM、SDMA 与互联 Fabric',
+  },
 ];
 
 const L1_ARCHS = [
@@ -221,6 +252,7 @@ function ArtifactsStrip({
   artifacts: ArtifactEntry[];
   onInspect: (art: ArtifactEntry) => void;
 }) {
+  const { t } = useI18n();
   const [copiedDir, setCopiedDir] = useState(false);
   const [expanded, setExpanded] = useState(false);
 
@@ -247,7 +279,7 @@ function ArtifactsStrip({
           )}
           <FolderOpen className="w-4 h-4 text-slate-500 shrink-0" />
           <span className="text-xs font-semibold text-slate-800 whitespace-nowrap">
-            Saved Artifacts ({artifacts.length})
+            {t(`Saved Artifacts (${artifacts.length})`, `已保存产物 (${artifacts.length})`)}
           </span>
           <code className="text-xs font-mono text-slate-500 truncate">{artifactDir}</code>
         </button>
@@ -255,17 +287,17 @@ function ArtifactsStrip({
           <button
             type="button"
             onClick={handleCopyDir}
-            className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors"
+            className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors whitespace-nowrap"
           >
             {copiedDir ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-            {copiedDir ? 'Copied' : 'Copy Dir'}
+            {copiedDir ? t('Copied', '已复制') : t('Copy Dir', '复制目录')}
           </button>
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
-            className="h-7 px-2.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition-colors"
+            className="h-7 px-2.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition-colors whitespace-nowrap"
           >
-            {expanded ? 'Hide Files' : 'Show Files'}
+            {expanded ? t('Hide Files', '收起文件') : t('Show Files', '展开文件')}
           </button>
         </div>
       </div>
@@ -288,10 +320,10 @@ function ArtifactsStrip({
               <button
                 type="button"
                 onClick={() => onInspect(art)}
-                className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded shrink-0"
+                className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded shrink-0 whitespace-nowrap"
               >
                 <Eye className="w-3.5 h-3.5" />
-                Inspect
+                {t('Inspect', '查看')}
               </button>
             </div>
           ))}
@@ -302,6 +334,7 @@ function ArtifactsStrip({
 }
 
 function CliPreviewBar({ command }: { command: string }) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const handleCopy = () => {
@@ -320,26 +353,28 @@ function CliPreviewBar({ command }: { command: string }) {
           className="flex items-center gap-2 text-xs font-medium text-slate-700 hover:text-slate-900 min-w-0"
         >
           <Terminal className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-          <span className="whitespace-nowrap">Power-User CLI</span>
+          <span className="whitespace-nowrap">{t('Power-User CLI', '高阶命令行 CLI')}</span>
           <span className="text-slate-400 hidden sm:inline truncate font-mono text-[11px]">
-            {expanded ? 'Hide command' : 'Click to inspect exact module command'}
+            {expanded
+              ? t('Hide command', '收起命令')
+              : t('Click to inspect exact module command', '点击展开当前模块完整 CLI 命令')}
           </span>
         </button>
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={handleCopy}
-            className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded transition-colors"
+            className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded transition-colors whitespace-nowrap"
           >
             {copied ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-            {copied ? 'Copied' : 'Copy CLI'}
+            {copied ? t('Copied', '已复制') : t('Copy CLI', '复制 CLI')}
           </button>
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
-            className="h-7 px-2 inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition-colors"
+            className="h-7 px-2 inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition-colors whitespace-nowrap"
           >
-            <span>{expanded ? 'Hide' : 'Show'}</span>
+            <span>{expanded ? t('Hide', '收起') : t('Show', '展开')}</span>
             {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
           </button>
         </div>
@@ -433,6 +468,7 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
   initialBundlePath,
   profileDefaults,
 }) => {
+  const { isZh, t } = useI18n();
   const [inspectArtifact, setInspectArtifact] = useState<ArtifactEntry | null>(null);
 
   // --- L1 State ---
@@ -669,14 +705,16 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                 >
                   {tab.short}
                 </span>
-                <span className="text-sm font-semibold truncate">{tab.label}</span>
+                <span className="text-sm font-semibold truncate">
+                  {isZh ? tab.labelZh : tab.label}
+                </span>
               </div>
               <div
                 className={`text-[11px] mt-0.5 truncate ${
                   active ? 'text-slate-300' : 'text-slate-500'
                 }`}
               >
-                {tab.desc}
+                {isZh ? tab.descZh : tab.desc}
               </div>
             </button>
           );
@@ -690,8 +728,17 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-lg px-4 py-2.5">
             <div className="text-xs text-slate-600">
-              Need a real AMDGPU <code className="font-mono">.co</code> Control Flow Graph + L1{' '}
-              <code className="font-mono">.htr</code> cycle overlay?
+              {isZh ? (
+                <>
+                  需要查看真实 AMDGPU <code className="font-mono">.co</code> 控制流图 (CFG) 与 L1{' '}
+                  <code className="font-mono">.htr</code> 周期叠加热图？
+                </>
+              ) : (
+                <>
+                  Need a real AMDGPU <code className="font-mono">.co</code> Control Flow Graph + L1{' '}
+                  <code className="font-mono">.htr</code> cycle overlay?
+                </>
+              )}
             </div>
             <button
               type="button"
@@ -699,10 +746,10 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                 setL2ShowCfg(true);
                 onActiveLayerChange('l2');
               }}
-              className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors shrink-0"
+              className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors shrink-0 whitespace-nowrap"
             >
               <GitBranch className="w-3.5 h-3.5" />
-              Open L2/L1 CFG Inspector
+              {t('Open L2/L1 CFG Inspector', '打开 L2/L1 CFG 控制流分析器')}
               <ArrowRight className="w-3 h-3" />
             </button>
           </div>
@@ -713,9 +760,19 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
             <div className="xl:col-span-4 bg-white border border-slate-200 rounded-lg p-4 space-y-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <h2 className="text-sm font-semibold text-slate-900">L1 Microarch Simulator</h2>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    {t('L1 Microarch Simulator', 'L1 GPU 微架构仿真器')}
+                  </h2>
                   <p className="text-xs text-slate-500">
-                    Standalone C++ <code className="font-mono">heterosim_cpu</code> / GPU core model
+                    {isZh ? (
+                      <>
+                        独立 C++ <code className="font-mono">heterosim_cpu</code> / GPU 核心周期模型
+                      </>
+                    ) : (
+                      <>
+                        Standalone C++ <code className="font-mono">heterosim_cpu</code> / GPU core model
+                      </>
+                    )}
                   </p>
                 </div>
                 <ModeToggle
@@ -1025,16 +1082,18 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                   className="flex-1 h-9 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-md transition-colors"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  {l1Job.loading ? `Running L1 (${l1Job.elapsedS}s)...` : 'Run L1 Standalone'}
+                  {l1Job.loading
+                    ? t(`Running L1 (${l1Job.elapsedS}s)...`, `运行 L1 中 (${l1Job.elapsedS}s)...`)
+                    : t('Run L1 Standalone', '运行 L1 微架构仿真')}
                 </button>
                 {l1Job.loading && (
                   <button
                     type="button"
                     onClick={l1Job.cancel}
-                    className="h-9 px-3 inline-flex items-center gap-1 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md"
+                    className="h-9 px-3 inline-flex items-center gap-1 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md whitespace-nowrap"
                   >
                     <Square className="w-3 h-3" />
-                    Stop
+                    {t('Stop', '停止')}
                   </button>
                 )}
               </div>
@@ -1065,12 +1124,13 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
               {!l1Job.data ? (
                 <div className="bg-white border border-slate-200 rounded-lg p-10 text-center space-y-2">
                   <div className="text-sm font-semibold text-slate-900">
-                    L1 Microarchitecture Workspace Ready
+                    {t('L1 Microarchitecture Workspace Ready', 'L1 GPU 微架构工作台已就绪')}
                   </div>
                   <p className="text-xs text-slate-500 max-w-md mx-auto">
-                    Execute standalone cycle-level or fast GPU microarchitecture traces to inspect
-                    pipeline stalls, instruction mix, L1/L2/Infinity Cache hit rates, VGPR bank
-                    conflicts, and roofline classification.
+                    {t(
+                      'Execute standalone cycle-level or fast GPU microarchitecture traces to inspect pipeline stalls, instruction mix, L1/L2/Infinity Cache hit rates, VGPR bank conflicts, and roofline classification.',
+                      '独立执行周期级或快速 GPU 微架构轨迹仿真，查看 CU 流水线停顿、指令混合比、L1/L2/Infinity Cache 命中率、VGPR Bank 冲突及 Roofline 瓶颈归类。'
+                    )}
                   </p>
                 </div>
               ) : (
@@ -1270,13 +1330,13 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                 setL2ShowCfg(false);
                 setL2Req((p) => ({ ...p, sub_engine: 'operators' }));
               }}
-              className={`px-3 py-1.5 rounded font-medium transition-colors ${
+              className={`px-3 py-1.5 rounded font-medium transition-colors whitespace-nowrap ${
                 !l2ShowCfg && l2Req.sub_engine === 'operators'
                   ? 'bg-slate-900 text-white'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Operator Suite (.co)
+              {t('Operator Suite (.co)', '算子测试集 (.co)')}
             </button>
             <button
               type="button"
@@ -1284,25 +1344,25 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                 setL2ShowCfg(false);
                 setL2Req((p) => ({ ...p, sub_engine: 'io_collective' }));
               }}
-              className={`px-3 py-1.5 rounded font-medium transition-colors ${
+              className={`px-3 py-1.5 rounded font-medium transition-colors whitespace-nowrap ${
                 !l2ShowCfg && l2Req.sub_engine === 'io_collective'
                   ? 'bg-slate-900 text-white'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              L2-IO Collective
+              {t('L2-IO Collective', 'L2-IO 集合通信')}
             </button>
             <button
               type="button"
               onClick={() => setL2ShowCfg(true)}
-              className={`px-3 py-1.5 rounded font-medium transition-colors inline-flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded font-medium transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
                 l2ShowCfg
                   ? 'bg-rose-700 text-white'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <GitBranch className="w-3.5 h-3.5" />
-              L2/L1 CFG Inspector
+              {t('L2/L1 CFG Inspector', 'L2/L1 CFG 控制流分析')}
             </button>
           </div>
 
@@ -1664,19 +1724,19 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                 >
                   <Play className="w-3.5 h-3.5" />
                   {l2Job.loading
-                    ? `Running L2 (${l2Job.elapsedS}s)...`
+                    ? t(`Running L2 (${l2Job.elapsedS}s)...`, `运行 L2 中 (${l2Job.elapsedS}s)...`)
                     : l2Req.sub_engine === 'io_collective'
-                      ? 'Run L2-IO Collective'
-                      : 'Run L2 Operator Suite'}
+                      ? t('Run L2-IO Collective', '运行 L2-IO 集合通信仿真')
+                      : t('Run L2 Operator Suite', '运行 L2 算子套件仿真')}
                 </button>
                 {l2Job.loading && (
                   <button
                     type="button"
                     onClick={l2Job.cancel}
-                    className="h-9 px-3 inline-flex items-center gap-1 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md"
+                    className="h-9 px-3 inline-flex items-center gap-1 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md whitespace-nowrap"
                   >
                     <Square className="w-3 h-3" />
-                    Stop
+                    {t('Stop', '停止')}
                   </button>
                 )}
               </div>
@@ -1708,12 +1768,20 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
               {!l2Job.data ? (
                 <div className="bg-white border border-slate-200 rounded-lg p-10 text-center space-y-2">
                   <div className="text-sm font-semibold text-slate-900">
-                    L2 Kernel ISA &amp; L2-IO Workspace Ready
+                    {t('L2 Kernel ISA & L2-IO Workspace Ready', 'L2 算子 ISA 与 L2-IO 工作台已就绪')}
                   </div>
                   <p className="text-xs text-slate-500 max-w-md mx-auto">
-                    Benchmark compute operators (GEMM, MLA, FMHA, MoE, Norm) with real{' '}
-                    <code className="font-mono">.co</code> disassembly or evaluate multi-GPU
-                    xGMI/RDMA collectives at flow or packet fidelity.
+                    {isZh ? (
+                      <>
+                        使用真实 <code className="font-mono">.co</code> 反汇编评估计算算子（GEMM、MLA、FMHA、MoE、Norm），或在流级/包级精度下评估多卡 xGMI/RDMA 集合通信。
+                      </>
+                    ) : (
+                      <>
+                        Benchmark compute operators (GEMM, MLA, FMHA, MoE, Norm) with real{' '}
+                        <code className="font-mono">.co</code> disassembly or evaluate multi-GPU
+                        xGMI/RDMA collectives at flow or packet fidelity.
+                      </>
+                    )}
                   </p>
                 </div>
               ) : l2Job.data.sub_engine === 'operators' && l2Job.data.report ? (
@@ -2078,24 +2146,24 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
             <button
               type="button"
               onClick={() => setL3SubMode('bundle')}
-              className={`px-3 py-1.5 rounded font-medium transition-colors ${
+              className={`px-3 py-1.5 rounded font-medium transition-colors whitespace-nowrap ${
                 l3SubMode === 'bundle'
                   ? 'bg-slate-900 text-white'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Framework Bundle Builder (L3)
+              {t('Framework Bundle Builder (L3)', 'L3 框架计算图构建器')}
             </button>
             <button
               type="button"
               onClick={() => setL3SubMode('dryrun_pack')}
-              className={`px-3 py-1.5 rounded font-medium transition-colors ${
+              className={`px-3 py-1.5 rounded font-medium transition-colors whitespace-nowrap ${
                 l3SubMode === 'dryrun_pack'
                   ? 'bg-slate-900 text-white'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Zero-GPU Dry-Run Capture Pack &amp; ISA Audit
+              {t('Zero-GPU Dry-Run Capture Pack & ISA Audit', '无卡 Dry-Run 抓取包与 ISA 审计')}
             </button>
           </div>
 
@@ -2115,9 +2183,19 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
             <div className="xl:col-span-4 bg-white border border-slate-200 rounded-lg p-4 space-y-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <h2 className="text-sm font-semibold text-slate-900">L3 Framework Graph</h2>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    {t('L3 Framework Graph', 'L3 框架计算图')}
+                  </h2>
                   <p className="text-xs text-slate-500">
-                    Produce <code className="font-mono">01_framework_bundle.json</code> for L2 &amp; L4
+                    {isZh ? (
+                      <>
+                        生成 <code className="font-mono">01_framework_bundle.json</code> 供 L2 与 L4 消费
+                      </>
+                    ) : (
+                      <>
+                        Produce <code className="font-mono">01_framework_bundle.json</code> for L2 &amp; L4
+                      </>
+                    )}
                   </p>
                 </div>
                 <ModeToggle
@@ -2136,7 +2214,7 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                       : 'text-slate-600'
                   }`}
                 >
-                  Public Profile
+                  {t('Public Profile', '公开基准配置')}
                 </button>
                 <button
                   type="button"
@@ -2368,16 +2446,18 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                   className="flex-1 h-9 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-md transition-colors"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  {l3Job.loading ? `Building L3 (${l3Job.elapsedS}s)...` : 'Run L3 Framework Graph'}
+                  {l3Job.loading
+                    ? t(`Building L3 (${l3Job.elapsedS}s)...`, `构建 L3 中 (${l3Job.elapsedS}s)...`)
+                    : t('Run L3 Framework Graph', '运行 L3 框架图构建')}
                 </button>
                 {l3Job.loading && (
                   <button
                     type="button"
                     onClick={l3Job.cancel}
-                    className="h-9 px-3 inline-flex items-center gap-1 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md"
+                    className="h-9 px-3 inline-flex items-center gap-1 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md whitespace-nowrap"
                   >
                     <Square className="w-3 h-3" />
-                    Stop
+                    {t('Stop', '停止')}
                   </button>
                 )}
               </div>
@@ -2402,13 +2482,22 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
               {!l3Job.data ? (
                 <div className="bg-white border border-slate-200 rounded-lg p-10 text-center space-y-2">
                   <div className="text-sm font-semibold text-slate-900">
-                    L3 Framework Graph Builder Ready
+                    {t('L3 Framework Graph Builder Ready', 'L3 框架计算图工作台已就绪')}
                   </div>
                   <p className="text-xs text-slate-500 max-w-md mx-auto">
-                    Compile an execution DAG, HBM memory budget, and 3D parallelism topology from a
-                    public profile, custom environment, or raw launch command, then hand off{' '}
-                    <code className="font-mono">01_framework_bundle.json</code> directly to L4
-                    Standalone.
+                    {isZh ? (
+                      <>
+                        从公开配置、自定义环境或原始启动命令编译执行 DAG、HBM 显存预算与 3D 并行拓扑，并可直接将{' '}
+                        <code className="font-mono">01_framework_bundle.json</code> 传递给 L4 推理服务沙箱。
+                      </>
+                    ) : (
+                      <>
+                        Compile an execution DAG, HBM memory budget, and 3D parallelism topology from a
+                        public profile, custom environment, or raw launch command, then hand off{' '}
+                        <code className="font-mono">01_framework_bundle.json</code> directly to L4
+                        Standalone.
+                      </>
+                    )}
                   </p>
                 </div>
               ) : (
@@ -2706,9 +2795,14 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
             <div className="xl:col-span-4 bg-white border border-slate-200 rounded-lg p-4 space-y-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <h2 className="text-sm font-semibold text-slate-900">L4 Serving Engine</h2>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    {t('L4 Serving Engine', 'L4 推理服务引擎')}
+                  </h2>
                   <p className="text-xs text-slate-500">
-                    Discrete-event scheduler (DES) or analytical serving sweep
+                    {t(
+                      'Discrete-event scheduler (DES) or analytical serving sweep',
+                      '离散事件调度器 (DES) 或稳态解析吞吐扫描'
+                    )}
                   </p>
                 </div>
                 <ModeToggle
@@ -2727,7 +2821,7 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                     l4InputMode === 'bundle' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                   }`}
                 >
-                  From L3 Bundle JSON
+                  {t('From L3 Bundle JSON', '从 L3 Bundle JSON 加载')}
                 </button>
                 <button
                   type="button"
@@ -2736,7 +2830,7 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                     l4InputMode === 'profile' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                   }`}
                 >
-                  Direct Profile
+                  {t('Direct Profile', '直接选择配置')}
                 </button>
               </div>
 
@@ -2995,16 +3089,18 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
                   className="flex-1 h-9 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-md transition-colors"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  {l4Job.loading ? `Running L4 (${l4Job.elapsedS}s)...` : 'Run L4 Serving Engine'}
+                  {l4Job.loading
+                    ? t(`Running L4 (${l4Job.elapsedS}s)...`, `运行 L4 中 (${l4Job.elapsedS}s)...`)
+                    : t('Run L4 Serving Engine', '运行 L4 推理服务仿真')}
                 </button>
                 {l4Job.loading && (
                   <button
                     type="button"
                     onClick={l4Job.cancel}
-                    className="h-9 px-3 inline-flex items-center gap-1 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md"
+                    className="h-9 px-3 inline-flex items-center gap-1 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md whitespace-nowrap"
                   >
                     <Square className="w-3 h-3" />
-                    Stop
+                    {t('Stop', '停止')}
                   </button>
                 )}
               </div>
@@ -3029,13 +3125,21 @@ export const StandaloneLayersView: React.FC<StandaloneLayersViewProps> = ({
               {!l4Job.data ? (
                 <div className="bg-white border border-slate-200 rounded-lg p-10 text-center space-y-2">
                   <div className="text-sm font-semibold text-slate-900">
-                    L4 Serving Engine Ready
+                    {t('L4 Serving Engine Ready', 'L4 推理服务引擎已就绪')}
                   </div>
                   <p className="text-xs text-slate-500 max-w-md mx-auto">
-                    Run the discrete-event scheduler (DES) directly from a saved L3{' '}
-                    <code className="font-mono">01_framework_bundle.json</code> or profile to
-                    inspect TTFT P50/P90/P99, HIP Graph capture hit rate, KV cache pressure, and
-                    throughput sweeps.
+                    {isZh ? (
+                      <>
+                        直接基于已保存的 L3 产物 <code className="font-mono">01_framework_bundle.json</code> 或公开配置运行离散事件调度器 (DES)，查看 TTFT P50/P90/P99、HIP Graph 命中率、KV Cache 显存压力与并发吞吐曲线。
+                      </>
+                    ) : (
+                      <>
+                        Run the discrete-event scheduler (DES) directly from a saved L3{' '}
+                        <code className="font-mono">01_framework_bundle.json</code> or profile to
+                        inspect TTFT P50/P90/P99, HIP Graph capture hit rate, KV cache pressure, and
+                        throughput sweeps.
+                      </>
+                    )}
                   </p>
                 </div>
               ) : (

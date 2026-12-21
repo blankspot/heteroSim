@@ -107,7 +107,12 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
   onNavigateLayer,
 }) => {
   const [internalTab, setInternalTab] = useState<HandoffTab>('l3');
-  const [cfgModal, setCfgModal] = useState<{ coFile: string; operatorLabel: string } | null>(null);
+  const [cfgModal, setCfgModal] = useState<{
+    coFile: string;
+    operatorLabel: string;
+    catalogId?: string;
+    kernelFilter?: string;
+  } | null>(null);
   const activeTab = controlledTab ?? internalTab;
   const [opView, setOpView] = useState<'moe' | 'dense' | 'tail' | 'mtp'>('moe');
   const [l2PhaseFilter, setL2PhaseFilter] = useState<'all' | 'decode' | 'prefill'>('all');
@@ -177,6 +182,10 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
   const l2 = layerComputeProbe?.l2_summary ?? null;
   const l1 = layerComputeProbe?.l1_summary ?? null;
   const wsSample = layerComputeProbe?.workload_sample ?? null;
+  const activeCatalogId =
+    l2?.kernel_store_audit?.catalog_id && l2.kernel_store_audit.catalog_id !== 'builtin'
+      ? l2.kernel_store_audit.catalog_id
+      : undefined;
 
   const l2PhaseChartData = useMemo(() => {
     if (!l2) return [];
@@ -640,7 +649,7 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
                   <tbody className="divide-y divide-slate-100 font-mono text-[10.5px]">
                     {l3SortedOps.map(({ op, idx }) => {
                       const rawCo = op.co_kernel ? op.co_kernel.split('/').pop() ?? '' : '';
-                      const hasRealCo = Boolean(rawCo && rawCo.endsWith('.co'));
+                      const hasRealCo = Boolean(rawCo && /\.(co|hsaco)$/i.test(rawCo));
                       return (
                         <tr key={`${op.op_id ?? op.name}-${idx}`} className="hover:bg-slate-50/70">
                           <td className="py-1.5 px-2 text-slate-400 tabular-nums align-top">{idx + 1}</td>
@@ -683,7 +692,13 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
                             {hasRealCo ? (
                               <button
                                 type="button"
-                                onClick={() => setCfgModal({ coFile: rawCo, operatorLabel: op.name })}
+                                onClick={() =>
+                                  setCfgModal({
+                                    coFile: rawCo,
+                                    operatorLabel: op.name,
+                                    catalogId: activeCatalogId,
+                                  })
+                                }
                                 title={`Inspect ISA CFG: ${rawCo}`}
                                 className="px-1.5 py-0.5 text-[10px] font-sans font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded inline-flex items-center gap-0.5"
                               >
@@ -934,17 +949,28 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
                   <tbody className="divide-y divide-slate-100 font-mono text-[10.5px] tabular-nums">
                     {l2SortedOps.map((op, idx) => {
                       const rawBase = op.co_kernel ? op.co_kernel.split('/').pop() ?? '' : '';
+                      const opCatalogId =
+                        op.co_catalog_id && op.co_catalog_id !== 'builtin'
+                          ? op.co_catalog_id
+                          : activeCatalogId;
+                      const isCatalogCo =
+                        Boolean(opCatalogId) ||
+                        op.co_source === 'uploaded_catalog' ||
+                        op.co_source === 'catalog_unbundled';
                       const hasRealCo =
                         Boolean(rawBase) &&
-                        rawBase.endsWith('.co') &&
-                        (availableCoFiles.length === 0 || availableCoFiles.includes(rawBase));
+                        /\.(co|hsaco)$/i.test(rawBase) &&
+                        (isCatalogCo || availableCoFiles.length === 0 || availableCoFiles.includes(rawBase));
                       return (
                         <tr key={`${op.name}-${idx}`} className="hover:bg-slate-50/70">
                           <td className="py-1.5 px-2 max-w-[190px]">
                             <div className="text-slate-900 font-medium truncate" title={op.name}>
                               {op.name}
                             </div>
-                            <div className="text-[10px] text-slate-500 truncate" title={op.co_kernel}>
+                            <div
+                              className="text-[10px] text-slate-500 truncate"
+                              title={op.co_symbol ? `${op.co_kernel} :: ${op.co_symbol}` : op.co_kernel}
+                            >
                               {formatShortCo(op.co_kernel)}
                             </div>
                           </td>
@@ -984,7 +1010,14 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
                               <button
                                 type="button"
                                 aria-label={`Inspect CFG for ${op.name} (${rawBase})`}
-                                onClick={() => setCfgModal({ coFile: rawBase, operatorLabel: op.name })}
+                                onClick={() =>
+                                  setCfgModal({
+                                    coFile: rawBase,
+                                    operatorLabel: op.name,
+                                    catalogId: opCatalogId,
+                                    kernelFilter: op.co_symbol || undefined,
+                                  })
+                                }
                                 className="px-2 py-0.5 text-[10px] font-sans font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded inline-flex items-center gap-1 transition-colors"
                               >
                                 <GitBranch className="w-2.5 h-2.5" />
@@ -1753,6 +1786,8 @@ export const LayerHandoffPanel: React.FC<LayerHandoffPanelProps> = ({
           open={Boolean(cfgModal)}
           onClose={() => setCfgModal(null)}
           coFile={cfgModal.coFile}
+          catalogId={cfgModal.catalogId}
+          kernelFilter={cfgModal.kernelFilter}
           operatorLabel={cfgModal.operatorLabel}
           availableCoFiles={availableCoFiles}
           arch={resolvedHwSummary?.native_simulator_gpu ?? fw.gpu ?? 'mi300x'}

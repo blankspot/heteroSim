@@ -4,6 +4,7 @@ import type { AlignmentReport, ApiErrorState, JobProgress, LayerMode } from '../
 import { formatFixed, formatSignedPct } from '../utils/simFormat';
 import { sortRows, toggleSort, type SortState } from '../utils/tableSort';
 import { SortableTh } from './SortableTh';
+import { useI18n } from '../i18n/I18nContext';
 
 interface AlignmentViewProps {
   report: AlignmentReport | null;
@@ -30,6 +31,7 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
   onRunBenchmark,
   onCancel,
 }) => {
+  const { t } = useI18n();
   const [servingMode, setServingMode] = useState<LayerMode>('cycle');
   const [ax1Sort, setAx1Sort] = useState<SortState | null>(null);
   const [ax2Sort, setAx2Sort] = useState<SortState | null>(null);
@@ -111,20 +113,20 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
       <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-base font-semibold text-slate-900">
-            8-Axis Silicon Alignment & Blind Validation Suite
+            {t('8-Axis Silicon Alignment & Blind Validation Suite', '8 轴芯片实测对齐与盲测验证基准套件')}
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            Source: <span className="font-mono text-slate-700">{source}</span>
+            {t('Source:', '数据来源：')} <span className="font-mono text-slate-700">{source}</span>
             {report && (
               <>
-                {' · '}Mode <span className="font-mono text-slate-700">{report.mode}</span>
-                {' · '}Wall time{' '}
+                {' · '}{t('Mode', '模式')} <span className="font-mono text-slate-700">{report.mode}</span>
+                {' · '}{t('Wall time', '耗时')}{' '}
                 <span className="font-mono tabular-nums text-slate-700">
                   {formatFixed(report.elapsed_s, 2)}s
                 </span>
                 {' · '}
                 <span className="font-mono tabular-nums text-slate-700">
-                  {passCount}/{totalAxes} axes passing
+                  {t(`${passCount}/${totalAxes} axes passing`, `${passCount}/${totalAxes} 项基准通过`)}
                 </span>
               </>
             )}
@@ -142,7 +144,7 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              DES (cycle)
+              {t('DES (cycle)', 'DES 周期调度')}
             </button>
             <button
               type="button"
@@ -153,7 +155,7 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Steady (fast)
+              {t('Steady (fast)', '稳态快速 (fast)')}
             </button>
           </div>
 
@@ -170,7 +172,9 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
             className="h-9 px-4 inline-flex items-center gap-2 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            {loading ? `Running (${elapsedS}s)...` : 'Re-run Benchmark'}
+            {loading
+              ? t(`Running (${elapsedS}s)...`, `基准测试运行中 (${elapsedS}s)...`)
+              : t('Re-run Benchmark', '重新运行基准')}
           </button>
           {loading && (
             <button
@@ -179,7 +183,7 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
               className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md transition-colors whitespace-nowrap shrink-0"
             >
               <Square className="w-3.5 h-3.5" />
-              Cancel
+              {t('Cancel', '取消')}
             </button>
           )}
         </div>
@@ -243,7 +247,7 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
                     ) : (
                       <XCircle className="w-3.5 h-3.5" />
                     )}
-                    {ax.ok ? 'Pass' : 'Needs Calibration'}
+                    {ax.ok ? t('Pass', '通过') : t('Needs Calibration', '待校准')}
                   </span>
                 </div>
                 <p className="text-xs font-mono text-slate-600 tabular-nums">{ax.detail}</p>
@@ -649,7 +653,9 @@ export const AlignmentView: React.FC<AlignmentViewProps> = ({
         </>
       ) : (
         <div className="bg-white border border-slate-200 rounded-lg p-10 text-center text-sm text-slate-500">
-          {loading ? 'Loading alignment report...' : 'No alignment report available.'}
+          {loading
+            ? t('Loading alignment report...', '正在加载 8 轴对齐基准报告...')
+            : t('No alignment report available.', '暂无可用的对齐基准报告。')}
         </div>
       )}
     </div>

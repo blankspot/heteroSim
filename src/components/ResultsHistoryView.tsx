@@ -18,6 +18,7 @@ import { formatFixed } from '../utils/simFormat';
 import { sortRows, toggleSort, type SortState } from '../utils/tableSort';
 import { SimulationResultViewer } from './SimulationResultViewer';
 import { SortableTh } from './SortableTh';
+import { useI18n } from '../i18n/I18nContext';
 
 interface ResultsHistoryViewProps {
   catalog: CatalogResponse;
@@ -55,6 +56,7 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
   onOpenStandaloneLayer,
   onOpenSimulator,
 }) => {
+  const { t } = useI18n();
   const [runs, setRuns] = useState<SavedRunSummary[]>([]);
   const [loadingList, setLoadingList] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
@@ -195,10 +197,13 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
             <History className="w-4 h-4 text-slate-700" />
             <div>
               <h2 className="text-sm font-semibold text-slate-900">
-                Saved Simulation Results History ({runs.length})
+                {t(`Saved Simulation Results History (${runs.length})`, `历史仿真结果记录 (${runs.length})`)}
               </h2>
               <p className="text-xs text-slate-500">
-                Browse, sort, and inspect any previously completed E2E run — decoupled from the Simulator configuration panel.
+                {t(
+                  'Browse, sort, and inspect any previously completed E2E run — decoupled from the Simulator configuration panel.',
+                  '浏览、排序与复查任意已完成的端到端仿真记录，与仿真器参数配置面板解耦。'
+                )}
               </p>
             </div>
           </div>
@@ -208,28 +213,28 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
-                aria-label="Filter saved runs"
+                aria-label={t('Filter saved runs', '筛选历史记录')}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Filter model, GPU, run ID..."
+                placeholder={t('Filter model, GPU, run ID...', '筛选模型、GPU、运行 ID...')}
                 className="h-8 pl-8 pr-3 text-xs border border-slate-300 rounded-md bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/15 w-52"
               />
             </div>
             <button
               type="button"
               onClick={() => fetchRunsList()}
-              className="h-8 px-2.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md inline-flex items-center gap-1.5"
+              className="h-8 px-2.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? 'animate-spin' : ''}`} />
-              Refresh
+              {t('Refresh', '刷新')}
             </button>
             <button
               type="button"
               onClick={onOpenSimulator}
-              className="h-8 px-3 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md inline-flex items-center gap-1.5"
+              className="h-8 px-3 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              New Simulation
+              {t('New Simulation', '新建仿真')}
             </button>
           </div>
         </div>
@@ -245,10 +250,13 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
             <FolderOpen className="w-6 h-6 mx-auto text-slate-300" />
             <div>
               {loadingList
-                ? 'Loading saved simulation runs...'
+                ? t('Loading saved simulation runs...', '正在加载历史仿真记录...')
                 : runs.length === 0
-                  ? 'No saved simulation runs found yet. Run a simulation in the Simulator tab and it will appear here automatically.'
-                  : 'No saved runs match your filter.'}
+                  ? t(
+                      'No saved simulation runs found yet. Run a simulation in the Simulator tab and it will appear here automatically.',
+                      '暂无已保存的仿真记录。在「端到端仿真器」运行一次后将自动记录在此。'
+                    )
+                  : t('No saved runs match your filter.', '没有匹配当前筛选条件的记录。')}
             </div>
           </div>
         ) : (
@@ -256,16 +264,16 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
             <table className="w-full text-left border-collapse text-xs">
               <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500 z-10">
                 <tr>
-                  <SortableTh label="Run / Time" sortKey="created_at" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" className="py-2 px-3 whitespace-nowrap" />
-                  <SortableTh label="Model & Framework" sortKey="model" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-3 whitespace-nowrap" />
-                  <SortableTh label="GPU / Parallel" sortKey="gpu" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-3 whitespace-nowrap" />
-                  <th className="py-2 px-2 font-medium whitespace-nowrap">Modes (L3/L2/L4)</th>
-                  <SortableTh label="Peak Tot/GPU" sortKey="peak_tot" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
-                  <SortableTh label="Peak Inter" sortKey="peak_inter" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
-                  <SortableTh label="Min TTFT" sortKey="min_ttft" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
-                  <SortableTh label="Pts" sortKey="points" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
-                  <SortableTh label="Time" sortKey="elapsed_s" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
-                  <th className="py-2 px-3 font-medium text-right whitespace-nowrap">Actions</th>
+                  <SortableTh label={t('Run / Time', '运行 ID / 时间')} sortKey="created_at" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" className="py-2 px-3 whitespace-nowrap" />
+                  <SortableTh label={t('Model & Framework', '模型与框架')} sortKey="model" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-3 whitespace-nowrap" />
+                  <SortableTh label={t('GPU / Parallel', 'GPU / 并行策略')} sortKey="gpu" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-3 whitespace-nowrap" />
+                  <th className="py-2 px-2 font-medium whitespace-nowrap">{t('Modes (L3/L2/L4)', '精度模式 (L3/L2/L4)')}</th>
+                  <SortableTh label={t('Peak Tot/GPU', '峰值吞吐/GPU')} sortKey="peak_tot" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                  <SortableTh label={t('Peak Inter', '峰值交互速度')} sortKey="peak_inter" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                  <SortableTh label={t('Min TTFT', '最低 TTFT')} sortKey="min_ttft" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                  <SortableTh label={t('Pts', '点数')} sortKey="points" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                  <SortableTh label={t('Time', '耗时')} sortKey="elapsed_s" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                  <th className="py-2 px-3 font-medium text-right whitespace-nowrap">{t('Actions', '操作')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
@@ -337,11 +345,11 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
       {/* Full-Width Selected Simulation Result Inspection Workspace */}
       {loadingRun ? (
         <div className="bg-white border border-slate-200 rounded-lg py-16 text-center text-sm text-slate-500">
-          Loading saved simulation payload ({selectedRunId})...
+          {t(`Loading saved simulation payload (${selectedRunId})...`, `正在加载历史仿真报告 (${selectedRunId})...`)}
         </div>
       ) : runError ? (
         <div className="bg-rose-50 border border-rose-200 rounded-lg p-4 text-xs text-rose-900">
-          Failed to load run {selectedRunId}: {runError}
+          {t(`Failed to load run ${selectedRunId}: ${runError}`, `加载记录 ${selectedRunId} 失败：${runError}`)}
         </div>
       ) : selectedPayload ? (
         <SimulationResultViewer
@@ -353,17 +361,20 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
               <button
                 type="button"
                 onClick={() => onLoadConfigIntoSimulator(selectedPayload.request_snapshot!)}
-                className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded inline-flex items-center gap-1"
+                className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded inline-flex items-center gap-1 whitespace-nowrap"
               >
                 <SlidersHorizontal className="w-3 h-3" />
-                Load Config
+                {t('Load Config', '加载此配置')}
               </button>
             ) : undefined
           }
         />
       ) : (
         <div className="bg-white border border-slate-200 rounded-lg py-14 px-6 text-center text-sm text-slate-500">
-          Select a saved simulation run above to inspect its E2E metrics, Model Architecture, PyTorch Compute Graph, CUDA/HIP Graph, L2/L1 kernels, and artifacts.
+          {t(
+            'Select a saved simulation run above to inspect its E2E metrics, Model Architecture, PyTorch Compute Graph, CUDA/HIP Graph, L2/L1 kernels, and artifacts.',
+            '在上方列表中选择任意历史仿真记录，查看其端到端指标、模型结构、计算图、L2/L1 算子及完整产物。'
+          )}
         </div>
       )}
     </div>

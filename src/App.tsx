@@ -42,6 +42,7 @@ import {
   INDUSTRY_WORKLOAD_BUCKETS,
 } from './utils/hwPresets';
 import { validateSimulationConfig } from './utils/simValidation';
+import { LanguageToggle, useI18n } from './i18n/I18nContext';
 
 type TabId =
   | 'overview'
@@ -56,32 +57,93 @@ type TabId =
 interface NavItemDef {
   id: TabId;
   label: string;
+  labelZh: string;
   section: string;
+  sectionZh: string;
   icon: React.FC<{ className?: string }>;
 }
 
-const NAV_SECTIONS: Array<{ title: string; items: NavItemDef[] }> = [
+const NAV_SECTIONS: Array<{ title: string; titleZh: string; items: NavItemDef[] }> = [
   {
     title: 'Guide',
+    titleZh: '概览与引导',
     items: [
-      { id: 'overview', label: 'Architecture & Guide', section: 'Guide', icon: Compass },
+      {
+        id: 'overview',
+        label: 'Architecture & Guide',
+        labelZh: '架构与使用指南',
+        section: 'Guide',
+        sectionZh: '概览与引导',
+        icon: Compass,
+      },
     ],
   },
   {
     title: 'Simulation',
+    titleZh: '仿真工作台',
     items: [
-      { id: 'simulator', label: 'E2E Simulator', section: 'Simulation', icon: SlidersHorizontal },
-      { id: 'io_modeling', label: 'Scale-Up IO Co-Sim', section: 'Simulation', icon: Network },
-      { id: 'layers', label: 'Layer Sandbox (L4–L1)', section: 'Simulation', icon: Cpu },
+      {
+        id: 'simulator',
+        label: 'E2E Simulator',
+        labelZh: '端到端仿真器',
+        section: 'Simulation',
+        sectionZh: '仿真工作台',
+        icon: SlidersHorizontal,
+      },
+      {
+        id: 'io_modeling',
+        label: 'Scale-Up IO Co-Sim',
+        labelZh: 'Scale-Up IO 协同仿真',
+        section: 'Simulation',
+        sectionZh: '仿真工作台',
+        icon: Network,
+      },
+      {
+        id: 'layers',
+        label: 'Layer Sandbox (L4–L1)',
+        labelZh: '分层沙箱 (L4–L1)',
+        section: 'Simulation',
+        sectionZh: '仿真工作台',
+        icon: Cpu,
+      },
     ],
   },
   {
     title: 'Analysis & Assets',
+    titleZh: '分析与资产',
     items: [
-      { id: 'results', label: 'Results History', section: 'Analysis & Assets', icon: History },
-      { id: 'compare', label: 'Mode Comparison', section: 'Analysis & Assets', icon: GitCompare },
-      { id: 'alignment', label: '8-Axis Alignment', section: 'Analysis & Assets', icon: Activity },
-      { id: 'catalog', label: 'Profiles & Kernels', section: 'Analysis & Assets', icon: Layers },
+      {
+        id: 'results',
+        label: 'Results History',
+        labelZh: '历史结果记录',
+        section: 'Analysis & Assets',
+        sectionZh: '分析与资产',
+        icon: History,
+      },
+      {
+        id: 'compare',
+        label: 'Mode Comparison',
+        labelZh: '模式对比分析',
+        section: 'Analysis & Assets',
+        sectionZh: '分析与资产',
+        icon: GitCompare,
+      },
+      {
+        id: 'alignment',
+        label: '8-Axis Alignment',
+        labelZh: '8 轴对齐基准',
+        section: 'Analysis & Assets',
+        sectionZh: '分析与资产',
+        icon: Activity,
+      },
+      {
+        id: 'catalog',
+        label: 'Profiles & Kernels',
+        labelZh: '配置与算子资产',
+        section: 'Analysis & Assets',
+        sectionZh: '分析与资产',
+        icon: Layers,
+      },
     ],
   },
 ];
@@ -202,6 +264,7 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
 };
 
 export function App() {
+  const { isZh, t } = useI18n();
   const [activeTab, setActiveTab] = useState<TabId>('overview');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -489,7 +552,8 @@ export function App() {
   }, [runSimulation, loadSavedAlignment]);
 
   const activeNavItem = ALL_NAV_ITEMS.find((n) => n.id === activeTab) ?? ALL_NAV_ITEMS[0];
-  const activeNavLabel = activeNavItem.label;
+  const activeNavLabel = isZh ? activeNavItem.labelZh : activeNavItem.label;
+  const activeNavSection = isZh ? activeNavItem.sectionZh : activeNavItem.section;
 
   const handleSelectProfileFromCatalog = (profileId: string) => {
     const defaults = PROFILE_DEFAULTS[profileId] ?? {};
@@ -570,11 +634,11 @@ export function App() {
           </a>
         </div>
 
-        <nav className="flex-1 p-3 space-y-5 overflow-y-auto" aria-label="Primary navigation">
+        <nav className="flex-1 p-3 space-y-5 overflow-y-auto" aria-label={t('Primary navigation', '主导航')}>
           {NAV_SECTIONS.map((section) => (
             <div key={section.title} className="space-y-1">
               <div className="px-3 text-[11px] font-medium text-slate-400">
-                {section.title}
+                {isZh ? section.titleZh : section.title}
               </div>
               {section.items.map((item) => {
                 const Icon = item.icon;
@@ -591,7 +655,7 @@ export function App() {
                     }`}
                   >
                     <Icon className="w-4 h-4 shrink-0" />
-                    <span className="truncate">{item.label}</span>
+                    <span className="truncate">{isZh ? item.labelZh : item.label}</span>
                   </button>
                 );
               })}
@@ -601,12 +665,15 @@ export function App() {
 
         <div className="p-4 border-t border-slate-200 text-xs text-slate-500 space-y-1">
           <div className="font-mono text-slate-700">
-            Version {catalog?.version ?? '—'} · 4-Layer Stack
+            {t(`Version ${catalog?.version ?? '—'} · 4-Layer Stack`, `版本 ${catalog?.version ?? '—'} · 4 层仿真栈`)}
           </div>
           <div className="tabular-nums">
             {catalog
-              ? `${catalog.profiles.length} profiles · ${catalog.kernels.total_co_files} .co kernels`
-              : 'Loading workspace...'}
+              ? t(
+                  `${catalog.profiles.length} profiles · ${catalog.kernels.total_co_files} .co kernels`,
+                  `${catalog.profiles.length} 份基准配置 · ${catalog.kernels.total_co_files} 个 .co 算子`
+                )
+              : t('Loading workspace...', '正在加载工作区...')}
           </div>
         </div>
       </aside>
@@ -623,7 +690,7 @@ export function App() {
               <span className="text-base font-bold text-slate-900">HeteroSim-GPU</span>
               <button
                 type="button"
-                aria-label="Close navigation menu"
+                aria-label={t('Close navigation menu', '关闭导航菜单')}
                 onClick={() => setMobileNavOpen(false)}
                 className="p-1.5 rounded-md text-slate-600 hover:bg-slate-100"
               >
@@ -634,7 +701,7 @@ export function App() {
               {NAV_SECTIONS.map((section) => (
                 <div key={section.title} className="space-y-1">
                   <div className="px-3 text-[11px] font-medium text-slate-400">
-                    {section.title}
+                    {isZh ? section.titleZh : section.title}
                   </div>
                   {section.items.map((item) => {
                     const Icon = item.icon;
@@ -652,7 +719,7 @@ export function App() {
                         }`}
                       >
                         <Icon className="w-4 h-4 shrink-0" />
-                        <span>{item.label}</span>
+                        <span>{isZh ? item.labelZh : item.label}</span>
                       </button>
                     );
                   })}
@@ -669,40 +736,46 @@ export function App() {
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              aria-label="Open navigation menu"
+              aria-label={t('Open navigation menu', '打开导航菜单')}
               onClick={() => setMobileNavOpen(true)}
               className="lg:hidden p-2 -ml-1 rounded-md text-slate-600 hover:bg-slate-100"
             >
               <Menu className="w-4 h-4" />
             </button>
             <div className="flex items-center gap-2 text-sm truncate">
-              <span className="text-slate-500 hidden sm:inline">{activeNavItem.section}</span>
+              <span className="text-slate-500 hidden sm:inline">{activeNavSection}</span>
               <span className="text-slate-300 hidden sm:inline">/</span>
               <h1 className="font-semibold text-slate-900 truncate">{activeNavLabel}</h1>
             </div>
           </div>
 
-          <button
-            type="button"
-            disabled={simLoading || simBlockingErrors > 0}
-            title={
-              simBlockingErrors > 0
-                ? `${simBlockingErrors} blocking feasibility or consistency error(s) must be resolved before running`
-                : 'Run simulation with current parameters'
-            }
-            onClick={() => {
-              setActiveTab('simulator');
-              runSimulation(simConfig);
-            }}
-            className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
-          >
-            <Play className="w-3.5 h-3.5" />
-            {simLoading
-              ? `Running (${simElapsedS}s)...`
-              : simBlockingErrors > 0
-                ? `Config Blocked (${simBlockingErrors})`
-                : 'Quick Run'}
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <LanguageToggle />
+            <button
+              type="button"
+              disabled={simLoading || simBlockingErrors > 0}
+              title={
+                simBlockingErrors > 0
+                  ? t(
+                      `${simBlockingErrors} blocking feasibility or consistency error(s) must be resolved before running`,
+                      `存在 ${simBlockingErrors} 项阻塞性可行性或一致性错误，请先修复再运行`
+                    )
+                  : t('Run simulation with current parameters', '按当前参数立即运行仿真')
+              }
+              onClick={() => {
+                setActiveTab('simulator');
+                runSimulation(simConfig);
+              }}
+              className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <Play className="w-3.5 h-3.5" />
+              {simLoading
+                ? t(`Running (${simElapsedS}s)...`, `运行中 (${simElapsedS}s)...`)
+                : simBlockingErrors > 0
+                  ? t(`Config Blocked (${simBlockingErrors})`, `配置受阻 (${simBlockingErrors})`)
+                  : t('Quick Run', '快速运行')}
+            </button>
+          </div>
         </header>
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
@@ -711,11 +784,11 @@ export function App() {
               role="alert"
               className="p-4 bg-rose-50 border border-rose-200 rounded-lg text-sm text-rose-900"
             >
-              Failed to load HeteroSim-GPU catalog: {catalogError}
+              {t('Failed to load HeteroSim-GPU catalog:', '加载 HeteroSim-GPU 目录失败：')} {catalogError}
             </div>
           ) : !catalog ? (
             <div className="py-16 text-center text-sm text-slate-500">
-              Loading HeteroSim-GPU catalog and profiles...
+              {t('Loading HeteroSim-GPU catalog and profiles...', '正在加载 HeteroSim-GPU 配置目录与算子资产...')}
             </div>
           ) : (
             <>

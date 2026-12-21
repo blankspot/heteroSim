@@ -1656,6 +1656,15 @@ async function createServer() {
         childEnv.HSIM_CUSTOM_HW_JSON = customHwPath;
         childEnv.HSIM_IO_CAL_FILE = customIoCalPath;
       }
+      if (imageCatalogResolved) {
+        const catExists = await fs
+          .stat(imageCatalogResolved.absDir)
+          .then((s) => s.isDirectory())
+          .catch(() => false);
+        if (catExists) {
+          childEnv.HSIM_IMAGE_CATALOG_DIR = imageCatalogResolved.absDir;
+        }
+      }
 
       const effectiveCacheJson = cacheJsonOverride
         ? resolveSafeArtifactPath(cacheJsonOverride) ?? WEB_ORACLE_CACHE_JSON
@@ -2866,6 +2875,13 @@ async function createServer() {
     const ctas = sanitizeInt(body.ctas, 1, 64, defaultCtas);
     const wavesPerCta = sanitizeInt(body.waves_per_cta, 1, 16, 4);
     const threads = sanitizeInt(body.threads, 1, 8, 2);
+    const rawKernelFilter = typeof body.kernel_filter === 'string' ? body.kernel_filter.trim() : '';
+    const kernelFilter =
+      rawKernelFilter &&
+      rawKernelFilter.length <= 200 &&
+      /^[a-zA-Z0-9_.:<>() ,*&~$-]+$/.test(rawKernelFilter)
+        ? rawKernelFilter
+        : '';
 
     try {
       if (runL1Sim) {
@@ -2899,6 +2915,7 @@ async function createServer() {
       ];
       if (primaryLoopOnly) args.push('--primary-loop-only');
       if (runL1Sim) args.push('--run-l1-sim');
+      if (kernelFilter) args.push('--kernel-filter', kernelFilter);
 
       await runPythonStreamed(args, {
         timeoutMs: runL1Sim ? 180_000 : 45_000,

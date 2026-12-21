@@ -38,6 +38,7 @@ export interface KernelCfgPanelProps {
   availableCoFiles: string[];
   initialCoFile?: string;
   catalogId?: string;
+  kernelFilter?: string;
   initialArch?: string;
   initialAutoRunL1?: boolean;
   onInspectArtifact?: (artifact: ArtifactEntry) => void;
@@ -121,7 +122,7 @@ function defaultArchForCo(coFile: string, fallbackArch = 'mi300x'): string {
 }
 
 function pickInitialCo(available: string[], preferred?: string): string {
-  if (preferred && available.includes(preferred)) return preferred;
+  if (preferred) return preferred;
   const preferredDefaults = [
     'fmoe_stage1_fp8_128x128_pf3.co',
     'fp8gemm_bf16_blockscale_BpreShuffle_128x128.co',
@@ -137,17 +138,26 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
   availableCoFiles,
   initialCoFile,
   catalogId,
+  kernelFilter,
   initialArch = 'mi300x',
   initialAutoRunL1 = false,
   onInspectArtifact,
   compact = false,
 }) => {
+  const effectiveCoFiles = useMemo(() => {
+    if (initialCoFile && !availableCoFiles.includes(initialCoFile)) {
+      return [initialCoFile, ...availableCoFiles];
+    }
+    return availableCoFiles;
+  }, [availableCoFiles, initialCoFile]);
+
   const initialSelectedCo = useMemo(
-    () => pickInitialCo(availableCoFiles, initialCoFile),
-    [availableCoFiles, initialCoFile],
+    () => pickInitialCo(effectiveCoFiles, initialCoFile),
+    [effectiveCoFiles, initialCoFile],
   );
 
   const [coFile, setCoFile] = useState<string>(initialSelectedCo);
+  const [selectedKernelFilter, setSelectedKernelFilter] = useState<string>(kernelFilter ?? '');
   const [coSearch, setCoSearch] = useState<string>('');
   const [loopIters, setLoopIters] = useState<number>(8);
   const [branchProb, setBranchProb] = useState<number>(0.25);
@@ -173,23 +183,27 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const didAutoLoadRef = useRef<string>('');
 
-  // Sync if parent explicitly passes a new initialCoFile (e.g. modal opened for a different operator)
+  // Sync if parent explicitly passes a new initialCoFile or kernelFilter (e.g. modal opened for a different operator)
   useEffect(() => {
-    if (initialCoFile && availableCoFiles.includes(initialCoFile) && initialCoFile !== coFile) {
+    if (initialCoFile && initialCoFile !== coFile) {
       setCoFile(initialCoFile);
       setArch(defaultArchForCo(initialCoFile, initialArch));
     }
-  }, [initialCoFile, availableCoFiles, initialArch]);
+  }, [initialCoFile, initialArch]);
+
+  useEffect(() => {
+    setSelectedKernelFilter(kernelFilter ?? '');
+  }, [kernelFilter, initialCoFile]);
 
   const filteredCoFiles = useMemo(() => {
     const q = coSearch.trim().toLowerCase();
-    if (!q) return availableCoFiles;
-    const matches = availableCoFiles.filter((f) => f.toLowerCase().includes(q));
-    if (coFile && !matches.includes(coFile) && availableCoFiles.includes(coFile)) {
+    if (!q) return effectiveCoFiles;
+    const matches = effectiveCoFiles.filter((f) => f.toLowerCase().includes(q));
+    if (coFile && !matches.includes(coFile) && effectiveCoFiles.includes(coFile)) {
       return [coFile, ...matches];
     }
     return matches;
-  }, [availableCoFiles, coSearch, coFile]);
+  }, [effectiveCoFiles, coSearch, coFile]);
 
   const groupedCoFiles = useMemo(() => {
     const gfx942: string[] = [];
@@ -206,6 +220,7 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
   const fetchCfg = useCallback(
     async (opts?: {
       targetCo?: string;
+      targetKernelFilter?: string;
       runL1Sim?: boolean;
       targetArch?: string;
       targetFidelity?: LayerMode;
@@ -213,6 +228,8 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
     }) => {
       const targetCo = opts?.targetCo ?? coFile;
       if (!targetCo) return;
+      const targetKernelFilter =
+        opts?.targetKernelFilter !== undefined ? opts.targetKernelFilter : selectedKernelFilter;
       const runL1Sim = opts?.runL1Sim ?? false;
       const targetArch = opts?.targetArch ?? arch;
       const targetFidelity = opts?.targetFidelity ?? fidelity;
@@ -238,6 +255,7 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
           body: JSON.stringify({
             co_file: targetCo,
             catalog_id: catalogId,
+            kernel_filter: targetKernelFilter || undefined,
             loop_iters: loopIters,
             branch_prob: branchProb,
             primary_loop_only: primaryLoopOnly,
@@ -268,17 +286,21 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
         setLoadingStage('');
       }
     },
-    [coFile, loopIters, branchProb, primaryLoopOnly, arch, fidelity, ctas],
+    [coFile, catalogId, selectedKernelFilter, loopIters, branchProb, primaryLoopOnly, arch, fidelity, ctas],
   );
 
-  // Auto-load initial kernel CFG once per distinct initialCoFile
+  // Auto-load initial kernel CFG once per distinct (coFile, catalogId, kernelFilter)
   useEffect(() => {
     if (!coFile) return;
-    const key = `${coFile}:${initialAutoRunL1 ? 'l1' : 'l2'}`;
+    const key = `${catalogId ?? 'builtin'}:${coFile}:${kernelFilter ?? ''}:${initialAutoRunL1 ? 'l1' : 'l2'}`;
     if (didAutoLoadRef.current === key) return;
     didAutoLoadRef.current = key;
-    void fetchCfg({ targetCo: coFile, runL1Sim: initialAutoRunL1 });
-  }, [coFile, initialAutoRunL1, fetchCfg]);
+    void fetchCfg({
+      targetCo: coFile,
+      targetKernelFilter: kernelFilter ?? '',
+      runL1Sim: initialAutoRunL1,
+    });
+  }, [coFile, catalogId, kernelFilter, initialAutoRunL1, fetchCfg]);
 
   useEffect(() => {
     return () => {
@@ -335,9 +357,15 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
 
   const handleCoChange = (nextCo: string) => {
     setCoFile(nextCo);
+    setSelectedKernelFilter('');
     const nextArch = defaultArchForCo(nextCo, arch);
     setArch(nextArch);
-    void fetchCfg({ targetCo: nextCo, targetArch: nextArch, runL1Sim: false });
+    void fetchCfg({ targetCo: nextCo, targetKernelFilter: '', targetArch: nextArch, runL1Sim: false });
+  };
+
+  const handleKernelSymbolChange = (nextSymbol: string) => {
+    setSelectedKernelFilter(nextSymbol);
+    void fetchCfg({ targetKernelFilter: nextSymbol, runL1Sim: false });
   };
 
   const handleFidelityChange = (nextFid: LayerMode) => {
@@ -538,6 +566,30 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
             />
           </div>
         </div>
+
+        {cfg?.metadata?.available_kernels && cfg.metadata.available_kernels.length > 1 && (
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+            <label
+              htmlFor="cfg-kernel-symbol-select"
+              className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 whitespace-nowrap"
+            >
+              Kernel Symbol ({cfg.metadata.available_kernels.length} in .co)
+            </label>
+            <select
+              id="cfg-kernel-symbol-select"
+              value={selectedKernelFilter || cfg.metadata.kernel_name || ''}
+              onChange={(e) => handleKernelSymbolChange(e.target.value)}
+              className="flex-1 min-w-[240px] h-8 px-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-rose-700"
+            >
+              <option value="">Auto (largest kernel in .co)</option>
+              {cfg.metadata.available_kernels.map((sym) => (
+                <option key={sym} value={sym}>
+                  {sym}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
           <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
@@ -1594,6 +1646,7 @@ export interface KernelCfgModalProps {
   onClose: () => void;
   coFile: string;
   catalogId?: string;
+  kernelFilter?: string;
   availableCoFiles: string[];
   arch?: string;
   operatorLabel?: string;
@@ -1605,6 +1658,7 @@ export const KernelCfgModal: React.FC<KernelCfgModalProps> = ({
   onClose,
   coFile,
   catalogId,
+  kernelFilter,
   availableCoFiles,
   arch = 'mi300x',
   operatorLabel,
@@ -1640,7 +1694,11 @@ export const KernelCfgModal: React.FC<KernelCfgModalProps> = ({
                 </span>
               )}
             </h3>
-            <p className="text-xs font-mono text-slate-500 truncate mt-0.5">{coFile}</p>
+            <p className="text-xs font-mono text-slate-500 truncate mt-0.5">
+              {coFile}
+              {kernelFilter ? ` :: ${kernelFilter}` : ''}
+              {catalogId ? ` (catalog: ${catalogId})` : ''}
+            </p>
           </div>
           <button
             type="button"
@@ -1656,6 +1714,7 @@ export const KernelCfgModal: React.FC<KernelCfgModalProps> = ({
             availableCoFiles={availableCoFiles.length > 0 ? availableCoFiles : [coFile]}
             initialCoFile={coFile}
             catalogId={catalogId}
+            kernelFilter={kernelFilter}
             initialArch={arch}
             onInspectArtifact={onInspectArtifact}
             compact

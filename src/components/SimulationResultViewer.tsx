@@ -25,6 +25,7 @@ import { sortRows, toggleSort, type SortState } from '../utils/tableSort';
 import { LayerHandoffPanel } from './LayerHandoffPanel';
 import { ArtifactInspectorModal } from './ArtifactInspectorModal';
 import { SortableTh } from './SortableTh';
+import { useI18n } from '../i18n/I18nContext';
 
 export type ResultSubmenuTab = 'overall' | 'l3' | 'l2' | 'l1' | 'l4' | 'files';
 
@@ -43,6 +44,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
   initialTab = 'overall',
   onOpenStandaloneLayer,
 }) => {
+  const { t } = useI18n();
   const [resultTab, setResultTab] = useState<ResultSubmenuTab>(initialTab);
   const [trendMode, setTrendMode] = useState<'perf' | 'latency'>('perf');
   const [selectedBucketFilter, setSelectedBucketFilter] = useState<string>('all');
@@ -192,12 +194,16 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
   }, [filteredResults, refComp, hasRefPoints, uniqueBuckets.length, selectedBucketFilter]);
 
   const resultTabs: Array<{ id: ResultSubmenuTab; label: string; short: string }> = [
-    { id: 'overall', label: 'E2E Overall', short: 'E2E' },
-    { id: 'l4', label: 'L4 Serving', short: 'L4' },
-    { id: 'l3', label: 'L3 Framework', short: 'L3' },
-    { id: 'l2', label: 'L2 Kernel & IO', short: 'L2' },
-    { id: 'l1', label: 'L1 Microarch', short: 'L1' },
-    { id: 'files', label: `Artifacts (${runPayload.artifacts?.length ?? 0})`, short: 'Files' },
+    { id: 'overall', label: t('E2E Overall', '端到端总览'), short: 'E2E' },
+    { id: 'l4', label: t('L4 Serving', 'L4 推理服务'), short: 'L4' },
+    { id: 'l3', label: t('L3 Framework', 'L3 框架图'), short: 'L3' },
+    { id: 'l2', label: t('L2 Kernel & IO', 'L2 算子与IO'), short: 'L2' },
+    { id: 'l1', label: t('L1 Microarch', 'L1 微架构'), short: 'L1' },
+    {
+      id: 'files',
+      label: t(`Artifacts (${runPayload.artifacts?.length ?? 0})`, `产物 (${runPayload.artifacts?.length ?? 0})`),
+      short: t('Files', '文件'),
+    },
   ];
 
   return (
@@ -254,7 +260,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
         <div className="space-y-4">
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <div className="text-xs text-slate-500 truncate">Peak Tot / GPU</div>
+              <div className="text-xs text-slate-500 truncate">{t('Peak Tot / GPU', '峰值单卡吞吐')}</div>
               <div className="text-2xl font-bold text-slate-900 font-mono tabular-nums mt-1">
                 {formatFixed(sweepSummary.peakTotPerGpu, 1)}
               </div>
@@ -262,11 +268,11 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                 tok/s ·{' '}
                 {sweepSummary.peakTotConcurrency != null
                   ? `C=${sweepSummary.peakTotConcurrency}`
-                  : 'open-loop'}
+                  : t('open-loop', '开环')}
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <div className="text-xs text-slate-500">Peak Interactivity</div>
+              <div className="text-xs text-slate-500">{t('Peak Interactivity', '峰值单用户交互速率')}</div>
               <div className="text-2xl font-bold text-slate-900 font-mono tabular-nums mt-1">
                 {formatFixed(sweepSummary.peakInteractivity, 1)}
               </div>
@@ -274,12 +280,12 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                 tok/s/user ·{' '}
                 {sweepSummary.peakInteractivityConcurrency != null
                   ? `C=${sweepSummary.peakInteractivityConcurrency}`
-                  : 'open-loop'}
+                  : t('open-loop', '开环')}
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg p-4">
               <div className="text-xs text-slate-500">
-                {sloEnabled ? 'SLO-Compliant Goodput' : 'Min TTFT (P50)'}
+                {sloEnabled ? t('SLO-Compliant Goodput', 'SLO 达标有效吞吐') : t('Min TTFT (P50)', '最低首字延迟 TTFT (P50)')}
               </div>
               <div className="text-2xl font-bold text-slate-900 font-mono tabular-nums mt-1">
                 {sloEnabled
@@ -290,15 +296,15 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
               </div>
               <div className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
                 {sloEnabled
-                  ? `${sloPassedRows.length}/${allResults.length} pts pass SLO`
-                  : `ms · Preempts ${sweepSummary.totalPreemptions}`}
+                  ? t(`${sloPassedRows.length}/${allResults.length} pts pass SLO`, `${sloPassedRows.length}/${allResults.length} 个点达标`)
+                  : t(`ms · Preempts ${sweepSummary.totalPreemptions}`, `ms · 抢占 ${sweepSummary.totalPreemptions}`)}
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg p-4">
               <div className="text-xs text-slate-500">
                 {runPayload.layer_io_probe && !runPayload.layer_io_probe.error
                   ? `L2-IO ${runPayload.layer_io_probe.collective.toUpperCase()}`
-                  : 'Wall Time & Fidelity'}
+                  : t('Wall Time & Fidelity', '仿真耗时与精度')}
               </div>
               <div className="text-2xl font-bold text-slate-900 font-mono tabular-nums mt-1">
                 {runPayload.layer_io_probe && !runPayload.layer_io_probe.error
@@ -318,30 +324,36 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
                   {hasRefPoints
-                    ? 'Concurrency Scaling: Interactivity vs Throughput per GPU'
+                    ? t('Concurrency Scaling: Interactivity vs Throughput per GPU', '并发扩展曲线：单用户交互速率 vs 单卡总吞吐')
                     : uniqueBuckets.length > 1
-                      ? 'Multi-Dimensional Workload Scaling Trend'
-                      : 'User Sweep Performance Trend'}
+                      ? t('Multi-Dimensional Workload Scaling Trend', '多维负载桶性能扩展趋势')
+                      : t('User Sweep Performance Trend', '自定义扫描性能趋势')}
                 </h3>
                 <div className="text-xs text-slate-500 mt-0.5 font-mono">
                   {hasRefPoints && refComp
-                    ? `Ref ${refComp.reference} (Inter MAPE ${refComp.inter_mape_pct}% · Tot MAPE ${refComp.tot_mape_pct}%)`
+                    ? t(
+                        `Ref ${refComp.reference} (Inter MAPE ${refComp.inter_mape_pct}% · Tot MAPE ${refComp.tot_mape_pct}%)`,
+                        `基线 ${refComp.reference}（交互误差 ${refComp.inter_mape_pct}% · 吞吐误差 ${refComp.tot_mape_pct}%）`
+                      )
                     : refComp && refComp.matched === false && refComp.ref_mismatch_reason
-                      ? `No reference overlay · ${refComp.ref_mismatch_reason}`
+                      ? `${t('No reference overlay', '无基线叠加')} · ${refComp.ref_mismatch_reason}`
                       : uniqueBuckets.length > 1
-                        ? `${uniqueBuckets.length} (ISL/OSL) buckets × ${filteredResults.length} displayed points`
-                        : 'Custom / trend-only sweep (no public reference baseline)'}
+                        ? t(
+                            `${uniqueBuckets.length} (ISL/OSL) buckets × ${filteredResults.length} displayed points`,
+                            `${uniqueBuckets.length} 个 (ISL/OSL) 负载桶 × 当前展示 ${filteredResults.length} 个数据点`
+                          )
+                        : t('Custom / trend-only sweep (no public reference baseline)', '自定义趋势扫描（无公开实测基线）')}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 {uniqueBuckets.length > 1 && (
                   <select
-                    aria-label="Filter workload bucket"
+                    aria-label={t('Filter workload bucket', '筛选负载桶')}
                     value={selectedBucketFilter}
                     onChange={(e) => setSelectedBucketFilter(e.target.value)}
                     className="h-8 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-800"
                   >
-                    <option value="all">All Buckets ({uniqueBuckets.length})</option>
+                    <option value="all">{t(`All Buckets (${uniqueBuckets.length})`, `全部负载桶 (${uniqueBuckets.length})`)}</option>
                     {uniqueBuckets.map((b) => (
                       <option key={b.id} value={b.id}>
                         {b.label}
@@ -357,7 +369,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                       trendMode === 'perf' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                     }`}
                   >
-                    Throughput &amp; Interactivity
+                    {t('Throughput & Interactivity', '吞吐与交互速率')}
                   </button>
                   <button
                     type="button"
@@ -368,7 +380,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                         : 'text-slate-600'
                     }`}
                   >
-                    Latency &amp; KV/Comm
+                    {t('Latency & KV/Comm', '延迟与 KV/通信占比')}
                   </button>
                 </div>
               </div>
@@ -450,14 +462,17 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
             >
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
-                  Detailed Sweep Metrics Table
+                  {t('Detailed Sweep Metrics Table', '并发扫描详细指标表')}
                 </h3>
                 <div className="text-xs font-mono text-slate-500 tabular-nums mt-0.5">
-                  {sortedSweepResults.length} point(s) · {report.serving_report.mode} · TTFT / ITL / Interactivity / Tot/GPU / Comm%
+                  {t(
+                    `${sortedSweepResults.length} point(s) · ${report.serving_report.mode} · TTFT / ITL / Interactivity / Tot/GPU / Comm%`,
+                    `${sortedSweepResults.length} 个扫描点 · ${report.serving_report.mode} · TTFT / ITL / 交互速率 / 单卡吞吐 / 通信占比`
+                  )}
                 </div>
               </div>
               <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 shrink-0">
-                <span>{showSweepTable ? 'Hide Details' : 'Show Details'}</span>
+                <span>{showSweepTable ? t('Hide Details', '收起明细') : t('Show Details', '展开明细')}</span>
                 {showSweepTable ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
               </span>
             </button>
@@ -537,14 +552,17 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
               >
                 <div>
                   <h3 className="text-sm font-semibold text-slate-900">
-                    Measured Reference Alignment ({refComp.reference})
+                    {t(`Measured Reference Alignment (${refComp.reference})`, `公开实测基线对齐 (${refComp.reference})`)}
                   </h3>
                   <div className="text-xs font-mono text-slate-500 mt-0.5 tabular-nums">
-                    Interactivity MAPE {refComp.inter_mape_pct}% · Throughput MAPE {refComp.tot_mape_pct}% · {sortedRefPoints.length} point(s)
+                    {t(
+                      `Interactivity MAPE ${refComp.inter_mape_pct}% · Throughput MAPE ${refComp.tot_mape_pct}% · ${sortedRefPoints.length} point(s)`,
+                      `交互速率 MAPE ${refComp.inter_mape_pct}% · 单卡吞吐 MAPE ${refComp.tot_mape_pct}% · ${sortedRefPoints.length} 个对比点`
+                    )}
                   </div>
                 </div>
                 <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 shrink-0">
-                  <span>{showRefTable ? 'Hide Details' : 'Show Details'}</span>
+                  <span>{showRefTable ? t('Hide Details', '收起明细') : t('Show Details', '展开明细')}</span>
                   {showRefTable ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
                 </span>
               </button>
@@ -610,21 +628,24 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
-                  L4 Serving Engine Diagnostics ({report.serving_report.mode})
+                  {t(`L4 Serving Engine Diagnostics (${report.serving_report.mode})`, `L4 推理服务调度诊断 (${report.serving_report.mode})`)}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  DES tail latency percentiles, HIP Graph capture hit rate, mixed steps, host-bound share, and DP imbalance.
+                  {t(
+                    'DES tail latency percentiles, HIP Graph capture hit rate, mixed steps, host-bound share, and DP imbalance.',
+                    '离散事件尾延迟分位数、HIP-Graph 捕获命中率、混合步占比、CPU Host 开销及 DP 负载均衡诊断。'
+                  )}
                 </p>
               </div>
               <span className="text-xs font-mono text-rose-700 font-semibold">
-                Elapsed {formatFixed(report.serving_report.elapsed_s, 3)}s · {allResults.length} pt(s)
+                {t(`Elapsed ${formatFixed(report.serving_report.elapsed_s, 3)}s · ${allResults.length} pt(s)`, `耗时 ${formatFixed(report.serving_report.elapsed_s, 3)}s · ${allResults.length} 个点`)}
               </span>
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <div className="border border-slate-200 rounded-md p-3.5">
                 <div className="text-xs font-medium text-slate-800 mb-2">
-                  TTFT Percentile Distribution (ms)
+                  {t('TTFT Percentile Distribution (ms)', '首字延迟 TTFT 分位数分布 (ms)')}
                 </div>
                 <div className="h-44">
                   <ResponsiveContainer width="100%" height="100%">
@@ -644,7 +665,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
 
               <div className="border border-slate-200 rounded-md p-3.5 overflow-x-auto">
                 <div className="text-xs font-medium text-slate-800 mb-2">
-                  DES Scheduler &amp; Kernel Capture Telemetry
+                  {t('DES Scheduler & Kernel Capture Telemetry', 'DES 调度器与算子图捕获统计')}
                 </div>
                 <table className="w-full text-left border-collapse text-xs">
                   <thead className="border-b border-slate-200 text-slate-500">
@@ -731,10 +752,14 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
           {hbmSegments.length > 0 && report.serving_report.hbm_budget && (
             <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
               <div className="flex items-center justify-between text-xs">
-                <h3 className="text-sm font-semibold text-slate-900">HBM &amp; KV Cache Budget</h3>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  {t('HBM & KV Cache Budget', 'HBM 显存与 KV Cache 预算')}
+                </h3>
                 <span className="font-mono text-slate-600 tabular-nums">
-                  {formatFixed(report.serving_report.hbm_budget.hbm_usable_gb, 1)} GB usable / GPU ·{' '}
-                  Cluster KV {formatCompactTokens(report.serving_report.hbm_budget.total_cluster_kv_tokens)} tokens
+                  {t(
+                    `${formatFixed(report.serving_report.hbm_budget.hbm_usable_gb, 1)} GB usable / GPU · Cluster KV ${formatCompactTokens(report.serving_report.hbm_budget.total_cluster_kv_tokens)} tokens`,
+                    `单卡可用 ${formatFixed(report.serving_report.hbm_budget.hbm_usable_gb, 1)} GB · 集群 KV 容量 ${formatCompactTokens(report.serving_report.hbm_budget.total_cluster_kv_tokens)} tokens`
+                  )}
                 </span>
               </div>
               <div className="h-2.5 w-full rounded-full overflow-hidden flex bg-slate-100">

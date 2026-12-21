@@ -21,6 +21,7 @@ import { validateSimulationConfig } from '../utils/simValidation';
 import { formatOrchestratorCli, parseOrchestratorCli } from '../utils/cliCodec';
 import { SimulatorConfigPanel } from './SimulatorConfigPanel';
 import { SimulationResultViewer } from './SimulationResultViewer';
+import { translatePresetLabel, useI18n } from '../i18n/I18nContext';
 
 interface SimulatorViewProps {
   catalog: CatalogResponse;
@@ -55,6 +56,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   onOpenStandaloneLayer,
   onOpenResultsHistory,
 }) => {
+  const { lang, t } = useI18n();
   const [cliText, setCliText] = useState(() => formatOrchestratorCli(config));
   const [cliEditing, setCliEditing] = useState(false);
   const [cliDrawerOpen, setCliDrawerOpen] = useState(false);
@@ -113,13 +115,21 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
     onConfigChange(parsed.config);
     setCliEditing(false);
     if (parsed.appliedFlags.length === 0) {
-      setCliFeedback('No recognized orchestrator flags found in command.');
+      setCliFeedback(t('No recognized orchestrator flags found in command.', '命令中未识别到有效的编排器参数。'));
     } else if (parsed.unknownTokens.length > 0) {
       setCliFeedback(
-        `Applied ${parsed.appliedFlags.length} flags (ignored: ${parsed.unknownTokens.slice(0, 3).join(', ')})`
+        t(
+          `Applied ${parsed.appliedFlags.length} flags (ignored: ${parsed.unknownTokens.slice(0, 3).join(', ')})`,
+          `已应用 ${parsed.appliedFlags.length} 项参数（已忽略：${parsed.unknownTokens.slice(0, 3).join(', ')}）`
+        )
       );
     } else {
-      setCliFeedback(`Applied ${parsed.appliedFlags.length} CLI parameters to 5-layer form.`);
+      setCliFeedback(
+        t(
+          `Applied ${parsed.appliedFlags.length} CLI parameters to 5-layer form.`,
+          `已将 ${parsed.appliedFlags.length} 项 CLI 参数同步至 5 层配置表单。`
+        )
+      );
     }
     window.setTimeout(() => setCliFeedback(null), 4000);
   };
@@ -139,7 +149,9 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
       <section className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-xs font-semibold text-slate-700 mr-1">Fidelity Presets:</span>
+            <span className="text-xs font-semibold text-slate-700 mr-1">
+              {t('Fidelity Presets:', '保真度预设：')}
+            </span>
             {orderedPresets.map((preset) => {
               const active = activePresetId === preset.id;
               const isCycleHeavy =
@@ -158,7 +170,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                       : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                   }`}
                 >
-                  {preset.label}
+                  {translatePresetLabel(preset.id, preset.label, lang)}
                 </button>
               );
             })}
@@ -181,7 +193,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
               }`}
             >
               <Terminal className="w-3.5 h-3.5" />
-              <span>CLI</span>
+              <span>{t('CLI', '命令行 CLI')}</span>
               {cliDrawerOpen ? (
                 <ChevronDown className="w-3.5 h-3.5" />
               ) : (
@@ -194,7 +206,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
               className="px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <History className="w-3.5 h-3.5" />
-              Results History
+              {t('Results History', '历史结果')}
             </button>
           </div>
         </div>
@@ -204,7 +216,10 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           <div className="pt-3 border-t border-slate-100 space-y-2">
             <div className="flex items-center justify-between text-[11px] text-slate-500">
               <span>
-                Bidirectional Orchestrator CLI — edit flags and click Apply CLI to sync all 5 layers, or copy to run in terminal.
+                {t(
+                  'Bidirectional Orchestrator CLI — edit flags and click Apply CLI to sync all 5 layers, or copy to run in terminal.',
+                  '双向编排器命令行 — 修改参数后点击「应用命令」即可同步至 5 层表单，或复制后直接在终端运行。'
+                )}
               </span>
             </div>
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
@@ -212,7 +227,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 <Terminal className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                 <input
                   type="text"
-                  aria-label="Orchestrator CLI command input"
+                  aria-label={t('Orchestrator CLI command input', '编排器 CLI 命令输入框')}
                   value={cliText}
                   onFocus={() => setCliEditing(true)}
                   onChange={(e) => {
@@ -226,7 +241,10 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     }
                   }}
                   className="w-full bg-transparent text-xs font-mono text-slate-800 focus:outline-none"
-                  placeholder="Paste or edit: python3 -m orchestrator run --profile ... --serving-mode cycle ..."
+                  placeholder={t(
+                    'Paste or edit: python3 -m orchestrator run --profile ... --serving-mode cycle ...',
+                    '粘贴或编辑命令：python3 -m orchestrator run --profile ... --serving-mode cycle ...'
+                  )}
                 />
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -235,7 +253,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                   onClick={handleApplyCli}
                   className="h-9 px-3 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
                 >
-                  Apply CLI
+                  {t('Apply CLI', '应用命令')}
                 </button>
                 <button
                   type="button"
@@ -243,7 +261,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                   className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap"
                 >
                   {copiedCli ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copiedCli ? 'Copied' : 'Copy CLI'}
+                  {copiedCli ? t('Copied', '已复制') : t('Copy CLI', '复制命令')}
                 </button>
               </div>
             </div>
@@ -281,7 +299,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             >
               <div className="flex items-start gap-2 font-semibold">
                 <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-                <span>Simulation execution failed: {error.message}</span>
+                <span>{t('Simulation execution failed:', '仿真执行失败：')} {error.message}</span>
               </div>
               {error.details && (
                 <pre className="p-2.5 bg-white border border-rose-200 rounded text-[11px] font-mono text-rose-900 overflow-x-auto max-h-40 whitespace-pre-wrap">
@@ -296,30 +314,37 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
               <div className="space-y-1">
                 <h3 className="text-sm font-semibold text-slate-900">
                   {loading
-                    ? `Executing 4-Layer Simulation (${elapsedS}s)...`
-                    : 'Ready to Run End-to-End Simulation'}
+                    ? t(`Executing 4-Layer Simulation (${elapsedS}s)...`, `正在执行 4 层端到端仿真 (${elapsedS}s)...`)
+                    : t('Ready to Run End-to-End Simulation', '就绪：运行端到端全栈仿真')}
                 </h3>
                 <p className="text-xs text-slate-500">
                   {loading
-                    ? progress?.stage ?? 'Running L4 Serving → L3 Framework → L2 Kernel ISA → L1 Microarch'
-                    : 'Review your top-down configuration on the left (Overall → L4 Serving → L3 Framework → L2 Kernel ISA → L1 Microarch) and start the simulation.'}
+                    ? progress?.stage ??
+                      t(
+                        'Running L4 Serving → L3 Framework → L2 Kernel ISA → L1 Microarch',
+                        '正在逐层执行：L4 推理服务 → L3 框架计算图 → L2 算子 ISA → L1 微架构'
+                      )
+                    : t(
+                        'Review your top-down configuration on the left (Overall → L4 Serving → L3 Framework → L2 Kernel ISA → L1 Microarch) and start the simulation.',
+                        '请在左侧自顶向下确认配置（全局 → L4 服务层 → L3 框架层 → L2 算子层 → L1 微架构层），然后启动仿真。'
+                      )}
                 </p>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs border-t border-slate-100 pt-4">
                 <div>
-                  <div className="text-slate-500">Target Workload</div>
+                  <div className="text-slate-500">{t('Target Workload', '目标负载')}</div>
                   <div className="font-mono font-semibold text-slate-900 mt-0.5">
                     {config.model} · ISL {config.isl}/OSL {config.osl}
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Cluster &amp; Parallelism</div>
+                  <div className="text-slate-500">{t('Cluster & Parallelism', '集群与并行策略')}</div>
                   <div className="font-mono font-semibold text-slate-900 mt-0.5">
                     {config.gpu.toUpperCase()} · {config.parallel} · {config.deployment_mode}
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Stack Fidelity (L4 → L1)</div>
+                  <div className="text-slate-500">{t('Stack Fidelity (L4 → L1)', '分层保真度 (L4 → L1)')}</div>
                   <div className="font-mono font-semibold text-slate-900 mt-0.5">
                     {config.modes.serving} / {config.modes.framework_graph} / {config.modes.kernel_isa} /{' '}
                     {config.modes.kernel_isa === 'fast' ? 'analytic' : config.modes.microarch}
@@ -334,7 +359,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     className="h-9 px-4 inline-flex items-center gap-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md"
                   >
                     <Play className="w-3.5 h-3.5" />
-                    Run 4-Layer Simulation
+                    {t('Run 4-Layer Simulation', '运行 4 层全栈仿真')}
                   </button>
                 </div>
               )}
@@ -350,7 +375,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                   onClick={() => onOpenResultsHistory(runPayload.run_id)}
                   className="px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded inline-flex items-center gap-1 whitespace-nowrap"
                 >
-                  Open Full Results
+                  {t('Open Full Results', '查看完整报告')}
                   <ArrowUpRight className="w-3 h-3" />
                 </button>
               }
