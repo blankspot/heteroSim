@@ -29,6 +29,9 @@ import type {
   ArtifactEntry,
   CfgEdgeKind,
   CfgFilterMode,
+  CfgKernelCatalogSummary,
+  CfgKernelListItem,
+  CfgKernelListResponse,
   KernelCfgBlock,
   KernelCfgEdge,
   KernelCfgResponse,
@@ -176,8 +179,12 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
   );
 
   const [coFile, setCoFile] = useState<string>(initialSelectedCo);
+  const [activeCatalogId, setActiveCatalogId] = useState<string>(catalogId || 'builtin');
   const [selectedKernelFilter, setSelectedKernelFilter] = useState<string>(kernelFilter ?? '');
+  const [symbolSearch, setSymbolSearch] = useState<string>('');
   const [coSearch, setCoSearch] = useState<string>('');
+  const [remoteKernelItems, setRemoteKernelItems] = useState<CfgKernelListItem[]>([]);
+  const [remoteCatalogs, setRemoteCatalogs] = useState<CfgKernelCatalogSummary[]>([]);
   const [loopIters, setLoopIters] = useState<number>(8);
   const [branchProb, setBranchProb] = useState<number>(0.25);
   const [primaryLoopOnly, setPrimaryLoopOnly] = useState<boolean>(false);
@@ -207,7 +214,25 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const didAutoLoadRef = useRef<string>('');
 
-  // Sync if parent explicitly passes a new initialCoFile or kernelFilter (e.g. modal opened for a different operator)
+  // Load unified .co list (uploaded Image Catalogs + built-in AITER .co)
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/cfg/kernels', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: CfgKernelListResponse | null) => {
+        if (cancelled || !data || !Array.isArray(data.items)) return;
+        setRemoteKernelItems(data.items);
+        setRemoteCatalogs(Array.isArray(data.catalogs) ? data.catalogs : []);
+      })
+      .catch(() => {
+        // Fallback to availableCoFiles prop
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Sync if parent explicitly passes a new initialCoFile / catalogId / kernelFilter
   useEffect(() => {
     if (initialCoFile && initialCoFile !== coFile) {
       setCoFile(initialCoFile);
@@ -216,34 +241,150 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
   }, [initialCoFile, initialArch]);
 
   useEffect(() => {
+    if (catalogId) {
+      setActiveCatalogId(catalogId);
+    }
+  }, [catalogId]);
+
+  useEffect(() => {
     setSelectedKernelFilter(kernelFilter ?? '');
   }, [kernelFilter, initialCoFile]);
 
-  const filteredCoFiles = useMemo(() => {
+  const allCoItems = useMemo<CfgKernelListItem[]>(() => {
+    const out: CfgKernelListItem[] = [];
+    const seen = new Set<string>();
+    const makeKey = (cid: string, fn: string) => `${cid}::${fn}`;
+
+    // If modal opened with an explicit initialCoFile + catalogId that hasn't loaded yet, include it
+    if (initialCoFile) {
+      const cid = catalogId || 'builtin';
+      const k = makeKey(cid, initialCoFile);
+      const remoteMatch = remoteKernelItems.find((i) => i.filename === initialCoFile && i.catalog_id === cid);
+      if (!remoteMatch) {
+        seen.add(k);
+        out.push({
+          filename: initialCoFile,
+          catalog_id: cid,
+          catalog_label: cid === 'builtin' ? 'Built-in AITER .co Library' : cid,
+          is_builtin: cid === 'builtin',
+          arch: initialCoFile.includes('gfx950') ? 'gfx950' : initialCoFile.includes('gfx942') ? 'gfx942' : 'shared',
+          role: 'selected',
+          source: cid === 'builtin' ? 'builtin_aiter_co' : 'image_catalog',
+          symbol: kernelFilter ?? '',
+          kernels: kernelFilter ? [kernelFilter] : [],
+          size_bytes: 0,
+          is_comm: /mori|allreduce|all_reduce|dispatch|combine|shmem/i.test(`${initialCoFile} ${kernelFilter ?? ''}`),
+          has_mori_dispatch: /mori/i.test(initialCoFile) && /dispatch/i.test(`${initialCoFile} ${kernelFilter ?? ''}`),
+          has_mori_combine: /mori/i.test(initialCoFile) && /combine/i.test(`${initialCoFile} ${kernelFilter ?? ''}`),
+        });
+      }
+    }
+
+    for (const item of remoteKernelItems) {
+      const k = makeKey(item.catalog_id, item.filename);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(item);
+    }
+
+    // Fallback built-in entries from prop before remote fetch completes
+    for (const fn of effectiveCoFiles) {
+      const k = makeKey('builtin', fn);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push({
+        filename: fn,
+        catalog_id: 'builtin',
+        catalog_label: 'Built-in AITER .co Library',
+        is_builtin: true,
+        arch: fn.includes('gfx950') ? 'gfx950' : fn.includes('gfx942') ? 'gfx942' : 'shared',
+        role: 'compute',
+        source: 'builtin_aiter_co',
+        symbol: '',
+        kernels: [],
+        size_bytes: 0,
+        is_comm: /allreduce|mori/i.test(fn),
+        has_mori_dispatch: false,
+        has_mori_combine: false,
+      });
+    }
+    return out;
+  }, [remoteKernelItems, effectiveCoFiles, initialCoFile, catalogId, kernelFilter]);
+
+  const activeSelectValue = `${activeCatalogId || 'builtin'}::${coFile}`;
+
+  const filteredCoItems = useMemo(() => {
     const q = coSearch.trim().toLowerCase();
-    if (!q) return effectiveCoFiles;
-    const matches = effectiveCoFiles.filter((f) => f.toLowerCase().includes(q));
-    if (coFile && !matches.includes(coFile) && effectiveCoFiles.includes(coFile)) {
-      return [coFile, ...matches];
+    if (!q) return allCoItems;
+    const matches = allCoItems.filter((item) => {
+      const hay = `${item.filename} ${item.role} ${item.symbol} ${item.kernels.join(' ')} ${item.catalog_id}`.toLowerCase();
+      return hay.includes(q);
+    });
+    const currentItem = allCoItems.find((i) => `${i.catalog_id}::${i.filename}` === activeSelectValue);
+    if (currentItem && !matches.some((i) => `${i.catalog_id}::${i.filename}` === activeSelectValue)) {
+      return [currentItem, ...matches];
     }
     return matches;
-  }, [effectiveCoFiles, coSearch, coFile]);
+  }, [allCoItems, coSearch, activeSelectValue]);
 
-  const groupedCoFiles = useMemo(() => {
-    const gfx942: string[] = [];
-    const gfx950: string[] = [];
-    const shared: string[] = [];
-    for (const f of filteredCoFiles) {
-      if (f.includes('gfx950')) gfx950.push(f);
-      else if (f.includes('gfx942')) gfx942.push(f);
-      else shared.push(f);
+  const groupedCoItems = useMemo(() => {
+    const uploadedComm: CfgKernelListItem[] = [];
+    const uploadedByCat = new Map<string, { label: string; items: CfgKernelListItem[] }>();
+    const builtinShared: CfgKernelListItem[] = [];
+    const builtinGfx942: CfgKernelListItem[] = [];
+    const builtinGfx950: CfgKernelListItem[] = [];
+
+    for (const item of filteredCoItems) {
+      if (!item.is_builtin) {
+        if (item.is_comm) {
+          uploadedComm.push(item);
+        } else {
+          const prev = uploadedByCat.get(item.catalog_id);
+          if (prev) prev.items.push(item);
+          else uploadedByCat.set(item.catalog_id, { label: item.catalog_label || item.catalog_id, items: [item] });
+        }
+      } else if (item.filename.includes('gfx950')) {
+        builtinGfx950.push(item);
+      } else if (item.filename.includes('gfx942')) {
+        builtinGfx942.push(item);
+      } else {
+        builtinShared.push(item);
+      }
     }
-    return { gfx942, gfx950, shared };
-  }, [filteredCoFiles]);
+
+    // Sort comm items so MORI dispatch/combine & MORI kernels appear first
+    uploadedComm.sort((a, b) => {
+      const score = (x: CfgKernelListItem) =>
+        (x.has_mori_dispatch || x.has_mori_combine ? 100 : 0) +
+        (x.role === 'mori_comm' || x.filename.toLowerCase().includes('mori') ? 50 : 0) +
+        (x.filename.toLowerCase().includes('all_reduce') || x.filename.toLowerCase().includes('allreduce') ? 20 : 0);
+      const diff = score(b) - score(a);
+      return diff !== 0 ? diff : a.filename.localeCompare(b.filename);
+    });
+
+    return {
+      uploadedComm,
+      uploadedComputeGroups: Array.from(uploadedByCat.entries()),
+      builtinShared,
+      builtinGfx942,
+      builtinGfx950,
+    };
+  }, [filteredCoItems]);
+
+  const uploadedCount = useMemo(() => allCoItems.filter((i) => !i.is_builtin).length, [allCoItems]);
+  const moriCatalogStatus = useMemo(() => {
+    if (remoteCatalogs.length === 0) return null;
+    const anyDispatch = remoteCatalogs.some((c) => c.has_mori_dispatch);
+    const anyCombine = remoteCatalogs.some((c) => c.has_mori_combine);
+    const moriFiles = remoteCatalogs.flatMap((c) => c.mori_co_files);
+    const epVariant = remoteCatalogs.find((c) => c.mori_ep_variant)?.mori_ep_variant || '';
+    return { anyDispatch, anyCombine, moriFiles, epVariant, totalCatalogs: remoteCatalogs.length };
+  }, [remoteCatalogs]);
 
   const fetchCfg = useCallback(
     async (opts?: {
       targetCo?: string;
+      targetCatalogId?: string;
       targetKernelFilter?: string;
       runL1Sim?: boolean;
       targetArch?: string;
@@ -252,6 +393,7 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
     }) => {
       const targetCo = opts?.targetCo ?? coFile;
       if (!targetCo) return;
+      const targetCatalogId = opts?.targetCatalogId !== undefined ? opts.targetCatalogId : activeCatalogId;
       const targetKernelFilter =
         opts?.targetKernelFilter !== undefined ? opts.targetKernelFilter : selectedKernelFilter;
       const runL1Sim = opts?.runL1Sim ?? false;
@@ -278,7 +420,7 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
           signal: ctrl.signal,
           body: JSON.stringify({
             co_file: targetCo,
-            catalog_id: catalogId,
+            catalog_id: targetCatalogId && targetCatalogId !== 'builtin' ? targetCatalogId : undefined,
             kernel_filter: targetKernelFilter || undefined,
             loop_iters: loopIters,
             branch_prob: branchProb,
@@ -306,21 +448,22 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
         setLoadingStage('');
       }
     },
-    [coFile, catalogId, selectedKernelFilter, loopIters, branchProb, primaryLoopOnly, arch, fidelity, ctas],
+    [coFile, activeCatalogId, selectedKernelFilter, loopIters, branchProb, primaryLoopOnly, arch, fidelity, ctas],
   );
 
-  // Auto-load initial kernel CFG once per distinct (coFile, catalogId, kernelFilter)
+  // Auto-load initial kernel CFG once per distinct (coFile, activeCatalogId, kernelFilter)
   useEffect(() => {
     if (!coFile) return;
-    const key = `${catalogId ?? 'builtin'}:${coFile}:${kernelFilter ?? ''}:${initialAutoRunL1 ? 'l1' : 'l2'}`;
+    const key = `${activeCatalogId || 'builtin'}:${coFile}:${kernelFilter ?? ''}:${initialAutoRunL1 ? 'l1' : 'l2'}`;
     if (didAutoLoadRef.current === key) return;
     didAutoLoadRef.current = key;
     void fetchCfg({
       targetCo: coFile,
+      targetCatalogId: activeCatalogId,
       targetKernelFilter: kernelFilter ?? '',
       runL1Sim: initialAutoRunL1,
     });
-  }, [coFile, catalogId, kernelFilter, initialAutoRunL1, fetchCfg]);
+  }, [coFile, activeCatalogId, kernelFilter, initialAutoRunL1, fetchCfg]);
 
   useEffect(() => {
     return () => {
@@ -394,12 +537,23 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
     setZoom(Number(scale.toFixed(2)));
   };
 
-  const handleCoChange = (nextCo: string) => {
+  const handleCoChange = (compositeValue: string) => {
+    const sepIdx = compositeValue.indexOf('::');
+    const nextCatalogId = sepIdx !== -1 ? compositeValue.slice(0, sepIdx) : 'builtin';
+    const nextCo = sepIdx !== -1 ? compositeValue.slice(sepIdx + 2) : compositeValue;
+    setActiveCatalogId(nextCatalogId);
     setCoFile(nextCo);
     setSelectedKernelFilter('');
+    setSymbolSearch('');
     const nextArch = defaultArchForCo(nextCo, arch);
     setArch(nextArch);
-    void fetchCfg({ targetCo: nextCo, targetKernelFilter: '', targetArch: nextArch, runL1Sim: false });
+    void fetchCfg({
+      targetCo: nextCo,
+      targetCatalogId: nextCatalogId,
+      targetKernelFilter: '',
+      targetArch: nextArch,
+      runL1Sim: false,
+    });
   };
 
   const handleKernelSymbolChange = (nextSymbol: string) => {
@@ -441,15 +595,22 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
       {/* Control Strip */}
       <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
         <div className="flex flex-wrap items-end gap-3">
-          <div className="flex-1 min-w-[260px] space-y-1">
+          <div className="flex-1 min-w-[280px] space-y-1">
             <div className="flex items-center justify-between gap-2">
               <label
                 htmlFor="cfg-co-select"
-                className="text-xs font-semibold uppercase tracking-wider text-slate-500"
+                className="text-xs font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-2"
               >
-                AMDGPU Kernel Code Object (.co)
+                <span>AMDGPU Kernel Code Object (.co)</span>
+                {uploadedCount > 0 && (
+                  <span className="normal-case font-mono text-[10px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                    {isZh
+                      ? `含 ${uploadedCount} 个镜像 .co + ${allCoItems.length - uploadedCount} 内置`
+                      : `${uploadedCount} image .co + ${allCoItems.length - uploadedCount} built-in`}
+                  </span>
+                )}
               </label>
-              {availableCoFiles.length > 8 && (
+              {allCoItems.length > 8 && (
                 <div className="relative">
                   <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
                   <input
@@ -457,43 +618,100 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
                     aria-label="Filter CFG .co kernels"
                     value={coSearch}
                     onChange={(e) => setCoSearch(e.target.value)}
-                    placeholder="Filter 50 .co..."
-                    className="h-6 pl-6 pr-2 text-[11px] bg-slate-50 border border-slate-200 rounded text-slate-800 w-36 focus:outline-none focus:border-rose-700"
+                    placeholder={
+                      isZh
+                        ? `搜索 ${allCoItems.length} 个 .co / 算子名...`
+                        : `Filter ${allCoItems.length} .co / symbol...`
+                    }
+                    className="h-6 pl-6 pr-2 text-[11px] bg-slate-50 border border-slate-200 rounded text-slate-800 w-48 focus:outline-none focus:border-rose-700"
                   />
                 </div>
               )}
             </div>
             <select
               id="cfg-co-select"
-              value={coFile}
+              value={activeSelectValue}
               onChange={(e) => handleCoChange(e.target.value)}
               className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-600/20 focus:border-rose-700"
             >
-              {groupedCoFiles.shared.length > 0 && (
-                <optgroup label={`Shared / AITER (${groupedCoFiles.shared.length})`}>
-                  {groupedCoFiles.shared.map((f) => (
-                    <option key={f} value={f}>
-                      {f}
-                    </option>
-                  ))}
+              {groupedCoItems.uploadedComm.length > 0 && (
+                <optgroup
+                  label={
+                    isZh
+                      ? `已上传镜像 · 通信 / MORI / AllReduce (${groupedCoItems.uploadedComm.length})`
+                      : `Uploaded Image · Comm / MORI / AllReduce (${groupedCoItems.uploadedComm.length})`
+                  }
+                >
+                  {groupedCoItems.uploadedComm.map((item) => {
+                    const val = `${item.catalog_id}::${item.filename}`;
+                    const tag = item.has_mori_dispatch || item.has_mori_combine
+                      ? ' [MORI EP]'
+                      : item.role && item.role !== 'other'
+                        ? ` [${item.role}]`
+                        : '';
+                    return (
+                      <option key={val} value={val}>
+                        {item.filename}
+                        {tag}
+                      </option>
+                    );
+                  })}
                 </optgroup>
               )}
-              {groupedCoFiles.gfx942.length > 0 && (
-                <optgroup label={`CDNA3 gfx942 (${groupedCoFiles.gfx942.length})`}>
-                  {groupedCoFiles.gfx942.map((f) => (
-                    <option key={f} value={f}>
-                      {f}
-                    </option>
-                  ))}
+              {groupedCoItems.uploadedComputeGroups.map(([cid, grp]) => (
+                <optgroup
+                  key={cid}
+                  label={
+                    isZh
+                      ? `已上传镜像 · ${grp.label} (${grp.items.length})`
+                      : `Uploaded Image · ${grp.label} (${grp.items.length})`
+                  }
+                >
+                  {grp.items.map((item) => {
+                    const val = `${item.catalog_id}::${item.filename}`;
+                    return (
+                      <option key={val} value={val}>
+                        {item.filename}
+                        {item.role && item.role !== 'other' ? ` [${item.role}]` : ''}
+                      </option>
+                    );
+                  })}
+                </optgroup>
+              ))}
+              {groupedCoItems.builtinShared.length > 0 && (
+                <optgroup label={`Built-in Shared / AITER (${groupedCoItems.builtinShared.length})`}>
+                  {groupedCoItems.builtinShared.map((item) => {
+                    const val = `${item.catalog_id}::${item.filename}`;
+                    return (
+                      <option key={val} value={val}>
+                        {item.filename}
+                      </option>
+                    );
+                  })}
                 </optgroup>
               )}
-              {groupedCoFiles.gfx950.length > 0 && (
-                <optgroup label={`CDNA4 gfx950 (${groupedCoFiles.gfx950.length})`}>
-                  {groupedCoFiles.gfx950.map((f) => (
-                    <option key={f} value={f}>
-                      {f}
-                    </option>
-                  ))}
+              {groupedCoItems.builtinGfx942.length > 0 && (
+                <optgroup label={`Built-in CDNA3 gfx942 (${groupedCoItems.builtinGfx942.length})`}>
+                  {groupedCoItems.builtinGfx942.map((item) => {
+                    const val = `${item.catalog_id}::${item.filename}`;
+                    return (
+                      <option key={val} value={val}>
+                        {item.filename}
+                      </option>
+                    );
+                  })}
+                </optgroup>
+              )}
+              {groupedCoItems.builtinGfx950.length > 0 && (
+                <optgroup label={`Built-in CDNA4 gfx950 (${groupedCoItems.builtinGfx950.length})`}>
+                  {groupedCoItems.builtinGfx950.map((item) => {
+                    const val = `${item.catalog_id}::${item.filename}`;
+                    return (
+                      <option key={val} value={val}>
+                        {item.filename}
+                      </option>
+                    );
+                  })}
                 </optgroup>
               )}
             </select>
@@ -606,29 +824,90 @@ export const KernelCfgPanel: React.FC<KernelCfgPanelProps> = ({
           </div>
         </div>
 
-        {cfg?.metadata?.available_kernels && cfg.metadata.available_kernels.length > 1 && (
-          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-            <label
-              htmlFor="cfg-kernel-symbol-select"
-              className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 whitespace-nowrap"
-            >
-              Kernel Symbol ({cfg.metadata.available_kernels.length} in .co)
-            </label>
-            <select
-              id="cfg-kernel-symbol-select"
-              value={selectedKernelFilter || cfg.metadata.kernel_name || ''}
-              onChange={(e) => handleKernelSymbolChange(e.target.value)}
-              className="flex-1 min-w-[240px] h-8 px-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-rose-700"
-            >
-              <option value="">Auto (largest kernel in .co)</option>
-              {cfg.metadata.available_kernels.map((sym) => (
-                <option key={sym} value={sym}>
-                  {sym}
+        {moriCatalogStatus &&
+          (!moriCatalogStatus.anyDispatch || !moriCatalogStatus.anyCombine) &&
+          (/mori|dispatch|combine/i.test(coSearch) || /libmori/i.test(coFile)) && (
+            <div className="bg-amber-50/90 border border-amber-200 rounded-md px-3 py-2 text-[11px] text-amber-900 flex items-start gap-2">
+              <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                {isZh ? (
+                  <>
+                    <span className="font-semibold">当前镜像目录尚未提取到 MORI Dispatch / Combine 的 .co 二进制：</span>
+                    已上传镜像中的 <span className="font-mono">libmori_pybinds_gfx942_fb.co</span> 仅包含{' '}
+                    <span className="font-mono">GatherFragmentsKernel</span>；MORI{' '}
+                    {moriCatalogStatus.epVariant ? `(${moriCatalogStatus.epVariant}) ` : ''}的{' '}
+                    <span className="font-mono">dispatch/combine</span> 算子位于{' '}
+                    <span className="font-mono">libmori_ops.so</span>（超大 fatbin）或{' '}
+                    <span className="font-mono">libmori_ops_v2.so</span>（运行时 JIT 渲染编译）。请下载最新版{' '}
+                    <span className="font-mono">hsim_image_ingest.py</span> 重新提取镜像（已放宽 fatbin 上限至 48MB 并支持纯 CPU{' '}
+                    <span className="font-mono">hipcc --genco</span> 离线编译 MORI dispatch/combine .co）。
+                  </>
+                ) : (
+                  <>
+                    <span className="font-semibold">MORI Dispatch / Combine .co binaries not yet present in uploaded catalog:</span>{' '}
+                    <span className="font-mono">libmori_pybinds_gfx942_fb.co</span> only contains{' '}
+                    <span className="font-mono">GatherFragmentsKernel</span>; MORI{' '}
+                    {moriCatalogStatus.epVariant ? `(${moriCatalogStatus.epVariant}) ` : ''}
+                    <span className="font-mono">dispatch/combine</span> kernels live in{' '}
+                    <span className="font-mono">libmori_ops.so</span> (oversized fatbin) or{' '}
+                    <span className="font-mono">libmori_ops_v2.so</span> (runtime JIT). Re-run the updated{' '}
+                    <span className="font-mono">hsim_image_ingest.py</span> (48 MB fatbin cap + CPU-only{' '}
+                    <span className="font-mono">hipcc --genco</span> fallback for MORI dispatch/combine).
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+        {cfg?.metadata?.available_kernels && cfg.metadata.available_kernels.length > 1 && (() => {
+          const allSyms = cfg.metadata.available_kernels;
+          const qSym = symbolSearch.trim().toLowerCase();
+          const shownSyms = qSym ? allSyms.filter((s) => s.toLowerCase().includes(qSym)) : allSyms;
+          const activeSym = selectedKernelFilter || cfg.metadata.kernel_name || '';
+          const totalSyms = cfg.metadata.total_available_kernels ?? allSyms.length;
+          return (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+              <label
+                htmlFor="cfg-kernel-symbol-select"
+                className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 whitespace-nowrap"
+              >
+                {isZh
+                  ? `Kernel 符号 (${totalSyms} 个在 .co 内)`
+                  : `Kernel Symbol (${totalSyms} in .co)`}
+              </label>
+              {allSyms.length > 6 && (
+                <div className="relative">
+                  <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="search"
+                    value={symbolSearch}
+                    onChange={(e) => setSymbolSearch(e.target.value)}
+                    placeholder={isZh ? '筛选 dispatch / combine...' : 'Filter dispatch / combine...'}
+                    className="h-8 pl-6 pr-2 text-[11px] bg-slate-50 border border-slate-200 rounded-md text-slate-800 w-44 focus:outline-none focus:border-rose-700"
+                  />
+                </div>
+              )}
+              <select
+                id="cfg-kernel-symbol-select"
+                value={activeSym}
+                onChange={(e) => handleKernelSymbolChange(e.target.value)}
+                className="flex-1 min-w-[240px] h-8 px-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-rose-700"
+              >
+                <option value="">
+                  {isZh ? '自动 (选择 .co 中最大算子)' : 'Auto (largest kernel in .co)'}
                 </option>
-              ))}
-            </select>
-          </div>
-        )}
+                {activeSym && !shownSyms.includes(activeSym) && (
+                  <option value={activeSym}>{activeSym}</option>
+                )}
+                {shownSyms.map((sym) => (
+                  <option key={sym} value={sym}>
+                    {sym}
+                  </option>
+                ))}
+              </select>
+            </div>
+          );
+        })()}
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
           <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">

@@ -1,7 +1,7 @@
 import express from 'express';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants as fsConstants, promises as fs } from 'node:fs';
+import { constants as fsConstants, createWriteStream, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -1212,7 +1212,7 @@ async function createServer() {
   const app = express();
   const defaultJsonParser = express.json({ limit: '2mb' });
   app.use((req, res, next) => {
-    if (req.path === '/api/image-catalogs/upload') {
+    if (req.path === '/api/image-catalogs/upload' || req.path === '/api/image-catalogs/upload-raw') {
       next();
       return;
     }
@@ -2831,6 +2831,214 @@ async function createServer() {
     }
   });
 
+  app.get('/api/cfg/kernels', async (_req, res) => {
+    try {
+      const builtinCoDir = path.join(REPO_ROOT, 'modules', 'kernel_isa', 'assets', 'real_aiter_co');
+      type CfgKernelRow = {
+        filename: string;
+        catalog_id: string;
+        catalog_label: string;
+        is_builtin: boolean;
+        arch: string;
+        role: string;
+        source: string;
+        symbol: string;
+        kernels: string[];
+        size_bytes: number;
+        is_comm: boolean;
+        has_mori_dispatch: boolean;
+        has_mori_combine: boolean;
+      };
+      const items: CfgKernelRow[] = [];
+      const catalogsMeta: Array<{
+        catalog_id: string;
+        image_ref: string;
+        gfx_arch: string;
+        co_count: number;
+        has_mori_dispatch: boolean;
+        has_mori_combine: boolean;
+        mori_co_files: string[];
+        mori_ep_variant: string;
+      }> = [];
+
+      const commRoleSet = new Set([
+        'mori_comm',
+        'comm_allreduce',
+        'allreduce_rmsnorm',
+        'allreduce_rmsnorm_qnt',
+        'rccl_comm',
+        'rocshmem_comm',
+      ]);
+
+      await fs.mkdir(IMAGE_CATALOGS_ROOT, { recursive: true });
+      const dirEntries = await fs.readdir(IMAGE_CATALOGS_ROOT, { withFileTypes: true }).catch(() => []);
+      for (const ent of dirEntries) {
+        if (!ent.isDirectory() || !SAFE_CATALOG_ID_RE.test(ent.name)) continue;
+        const catDir = path.join(IMAGE_CATALOGS_ROOT, ent.name);
+        const coDir = path.join(catDir, 'co');
+        const coDiskFiles = (await fs.readdir(coDir).catch(() => [] as string[]))
+          .filter((f) => /\.(co|hsaco)$/i.test(f))
+          .sort();
+        if (coDiskFiles.length === 0) continue;
+
+        let imageRef = ent.name;
+        let gfxArch = '';
+        let moriEpVariant = '';
+        try {
+          const ic = JSON.parse(await fs.readFile(path.join(catDir, 'image_catalog.json'), 'utf-8')) as Record<string, unknown>;
+          if (typeof ic.image_ref === 'string' && ic.image_ref) imageRef = ic.image_ref;
+          if (typeof ic.gfx_arch === 'string') gfxArch = ic.gfx_arch;
+          const ci = ic.comm_inventory as { components?: Array<Record<string, unknown>> } | undefined;
+          const moriComp = ci?.components?.find((c) => String(c.component || '').toLowerCase().includes('mori-ep'));
+          if (moriComp && typeof moriComp.ep_variant === 'string') {
+            moriEpVariant = moriComp.ep_variant;
+          }
+        } catch {
+          // ignore
+        }
+
+        // Index kernel_store.json entries by rel_path / filename so we get role, symbols & inner kernels
+        const metaByFile = new Map<
+          string,
+          {
+            role: string;
+            arch: string;
+            source: string;
+            symbol: string;
+            kernels: string[];
+            size_bytes: number;
+          }
+        >();
+        try {
+          const ks = JSON.parse(await fs.readFile(path.join(catDir, 'kernel_store.json'), 'utf-8')) as {
+            entries?: Array<Record<string, unknown>>;
+          };
+          for (const e of Array.isArray(ks.entries) ? ks.entries : []) {
+            if (!e.has_binary) continue;
+            const rel = typeof e.rel_path === 'string' ? path.basename(e.rel_path) : '';
+            const fn = rel || (typeof e.filename === 'string' ? path.basename(e.filename) : '');
+            if (!fn) continue;
+            const extra = (e.extra && typeof e.extra === 'object' ? e.extra : {}) as Record<string, unknown>;
+            const innerKernels = Array.isArray(extra.kernels)
+              ? extra.kernels.map(String).filter(Boolean)
+              : [];
+            const sym = typeof e.symbol === 'string' ? e.symbol : '';
+            const prev = metaByFile.get(fn);
+            const role = typeof e.role === 'string' ? e.role : 'other';
+            const mergedKernels = Array.from(
+              new Set([...(prev?.kernels ?? []), ...(sym ? [sym] : []), ...innerKernels])
+            ).slice(0, 48);
+            const preferNewRole = !prev || (prev.role === 'other' && role !== 'other') || commRoleSet.has(role);
+            metaByFile.set(fn, {
+              role: preferNewRole ? role : prev.role,
+              arch: (typeof e.arch === 'string' && e.arch) || prev?.arch || gfxArch || 'shared',
+              source: (typeof e.source === 'string' && e.source) || prev?.source || 'image_catalog',
+              symbol: (preferNewRole && sym) || prev?.symbol || sym,
+              kernels: mergedKernels,
+              size_bytes: Number(e.size_bytes || prev?.size_bytes || 0),
+            });
+          }
+        } catch {
+          // ignore missing/corrupt kernel_store.json; disk scan still works
+        }
+
+        let catHasMoriDispatch = false;
+        let catHasMoriCombine = false;
+        const catMoriCos: string[] = [];
+
+        for (const fn of coDiskFiles) {
+          const m = metaByFile.get(fn);
+          let sz = m?.size_bytes || 0;
+          if (!sz) {
+            const st = await fs.stat(path.join(coDir, fn)).catch(() => null);
+            sz = st?.size ?? 0;
+          }
+          const role = m?.role || 'other';
+          const kernels = m?.kernels || [];
+          const sym = m?.symbol || kernels[0] || '';
+          const haystack = `${fn} ${role} ${sym} ${kernels.join(' ')}`.toLowerCase();
+          const isMori = role === 'mori_comm' || haystack.includes('mori');
+          const hasMoriDisp = isMori && haystack.includes('dispatch');
+          const hasMoriComb = isMori && haystack.includes('combine');
+          const isComm =
+            commRoleSet.has(role) ||
+            isMori ||
+            haystack.includes('allreduce') ||
+            haystack.includes('all_reduce') ||
+            haystack.includes('cross_device') ||
+            haystack.includes('shmem') ||
+            haystack.includes('rccl');
+          if (isMori) catMoriCos.push(fn);
+          if (hasMoriDisp) catHasMoriDispatch = true;
+          if (hasMoriComb) catHasMoriCombine = true;
+
+          items.push({
+            filename: fn,
+            catalog_id: ent.name,
+            catalog_label: imageRef,
+            is_builtin: false,
+            arch: m?.arch || (fn.includes('gfx950') ? 'gfx950' : fn.includes('gfx942') ? 'gfx942' : gfxArch || 'shared'),
+            role,
+            source: m?.source || 'image_catalog',
+            symbol: sym,
+            kernels,
+            size_bytes: sz,
+            is_comm: isComm,
+            has_mori_dispatch: hasMoriDisp,
+            has_mori_combine: hasMoriComb,
+          });
+        }
+
+        catalogsMeta.push({
+          catalog_id: ent.name,
+          image_ref: imageRef,
+          gfx_arch: gfxArch,
+          co_count: coDiskFiles.length,
+          has_mori_dispatch: catHasMoriDispatch,
+          has_mori_combine: catHasMoriCombine,
+          mori_co_files: catMoriCos,
+          mori_ep_variant: moriEpVariant,
+        });
+      }
+
+      const builtinFiles = (await fs.readdir(builtinCoDir).catch(() => [] as string[]))
+        .filter((f) => /\.(co|hsaco)$/i.test(f))
+        .sort();
+      for (const fn of builtinFiles) {
+        const low = fn.toLowerCase();
+        const st = await fs.stat(path.join(builtinCoDir, fn)).catch(() => null);
+        items.push({
+          filename: fn,
+          catalog_id: 'builtin',
+          catalog_label: 'Built-in AITER .co Library',
+          is_builtin: true,
+          arch: low.includes('gfx950') ? 'gfx950' : low.includes('gfx942') ? 'gfx942' : 'shared',
+          role: low.includes('allreduce') ? 'comm_allreduce' : low.includes('mla') ? 'mla_decode' : low.includes('fmoe') ? 'fmoe_fp8' : low.includes('fmha') ? 'fmha_prefill' : 'compute',
+          source: 'builtin_aiter_co',
+          symbol: '',
+          kernels: [],
+          size_bytes: st?.size ?? 0,
+          is_comm: low.includes('allreduce') || low.includes('mori'),
+          has_mori_dispatch: false,
+          has_mori_combine: false,
+        });
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        items,
+        catalogs: catalogsMeta,
+        uploaded_co_count: items.filter((i) => !i.is_builtin).length,
+        builtin_co_count: builtinFiles.length,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: 'Failed to list CFG .co kernels',
+        details: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
   app.post('/api/layers/cfg', async (req, res) => {
     const body = req.body ?? {};
     const rawCoFile = String(body.co_file ?? '').trim();
@@ -2842,7 +3050,9 @@ async function createServer() {
     const builtinCoDir = path.join(REPO_ROOT, 'modules', 'kernel_isa', 'assets', 'real_aiter_co');
     let coArgForCli = coBase;
     let coAbsPath = path.join(builtinCoDir, coBase);
-    const catRef = resolveSafeImageCatalogDir(body.catalog_id);
+    let resolvedCatalogDir = '';
+    const rawCatalogId = typeof body.catalog_id === 'string' ? body.catalog_id.trim() : '';
+    const catRef = rawCatalogId && rawCatalogId !== 'builtin' ? resolveSafeImageCatalogDir(rawCatalogId) : null;
     if (catRef) {
       const catCoDir = path.resolve(catRef.absDir, 'co');
       const cand = path.resolve(catCoDir, coBase);
@@ -2854,6 +3064,33 @@ async function createServer() {
         if (existsInCat) {
           coAbsPath = cand;
           coArgForCli = cand;
+          resolvedCatalogDir = catRef.absDir;
+        }
+      }
+    }
+    // Fallback: if not found in built-in dir (and no catalog_id matched), search uploaded Image Catalogs
+    const existsCurrently = await fs
+      .access(coAbsPath)
+      .then(() => true)
+      .catch(() => false);
+    if (!existsCurrently) {
+      const catEntries = await fs.readdir(IMAGE_CATALOGS_ROOT, { withFileTypes: true }).catch(() => []);
+      for (const ent of catEntries) {
+        if (!ent.isDirectory() || !SAFE_CATALOG_ID_RE.test(ent.name)) continue;
+        const catDir = path.resolve(IMAGE_CATALOGS_ROOT, ent.name);
+        const catCoDir = path.resolve(catDir, 'co');
+        const cand = path.resolve(catCoDir, coBase);
+        if (cand.startsWith(catCoDir + path.sep)) {
+          const hit = await fs
+            .access(cand)
+            .then(() => true)
+            .catch(() => false);
+          if (hit) {
+            coAbsPath = cand;
+            coArgForCli = cand;
+            resolvedCatalogDir = catDir;
+            break;
+          }
         }
       }
     }
@@ -2878,8 +3115,8 @@ async function createServer() {
     const rawKernelFilter = typeof body.kernel_filter === 'string' ? body.kernel_filter.trim() : '';
     const kernelFilter =
       rawKernelFilter &&
-      rawKernelFilter.length <= 200 &&
-      /^[a-zA-Z0-9_.:<>() ,*&~$-]+$/.test(rawKernelFilter)
+      rawKernelFilter.length <= 240 &&
+      /^[a-zA-Z0-9_.:<>()\[\] ,*&~$/+@?-]+$/.test(rawKernelFilter)
         ? rawKernelFilter
         : '';
 
@@ -2919,6 +3156,7 @@ async function createServer() {
 
       await runPythonStreamed(args, {
         timeoutMs: runL1Sim ? 180_000 : 45_000,
+        extraEnv: resolvedCatalogDir ? { HSIM_IMAGE_CATALOG_DIR: resolvedCatalogDir } : undefined,
       });
 
       const cfgJsonPath = path.join(absDir, 'cfg_graph.json');
@@ -3584,6 +3822,78 @@ async function createServer() {
   });
 
   // -------------------------------------------------------------------------
+  // L2/L1 Operator Cycle Cache Status & Clear Endpoints
+  // -------------------------------------------------------------------------
+
+  app.get('/api/cache/oracle', async (_req, res) => {
+    try {
+      const st = await fs.stat(WEB_ORACLE_CACHE_JSON);
+      let entries = 0;
+      try {
+        const raw = await fs.readFile(WEB_ORACLE_CACHE_JSON, 'utf-8');
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          entries = Object.keys(parsed).length;
+        }
+      } catch {
+        entries = 0;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        exists: true,
+        path: WEB_ORACLE_CACHE_JSON,
+        entries,
+        size_bytes: st.size,
+        updated_at: st.mtime.toISOString(),
+      });
+    } catch {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        exists: false,
+        path: WEB_ORACLE_CACHE_JSON,
+        entries: 0,
+        size_bytes: 0,
+        updated_at: null,
+      });
+    }
+  });
+
+  app.post('/api/cache/oracle/clear', async (_req, res) => {
+    let removedEntries = 0;
+    try {
+      const raw = await fs.readFile(WEB_ORACLE_CACHE_JSON, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        removedEntries = Object.keys(parsed).length;
+      }
+    } catch {
+      removedEntries = 0;
+    }
+    try {
+      await fs.rm(WEB_ORACLE_CACHE_JSON, { force: true });
+      // Also clean any orphaned temp cache files written by interrupted runs
+      const tmpDir = path.dirname(WEB_ORACLE_CACHE_JSON);
+      const baseName = path.basename(WEB_ORACLE_CACHE_JSON);
+      const names = await fs.readdir(tmpDir).catch(() => [] as string[]);
+      for (const nm of names) {
+        if (nm.startsWith(`${baseName}.tmp.`)) {
+          await fs.rm(path.join(tmpDir, nm), { force: true }).catch(() => {});
+        }
+      }
+      res.json({
+        cleared: true,
+        removed_entries: removedEntries,
+        path: WEB_ORACLE_CACHE_JSON,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: 'Failed to clear operator cycle cache',
+        details: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  // -------------------------------------------------------------------------
   // Offline Image Catalog & Decoupled KernelStore Endpoints (Direct Upload/Download)
   // -------------------------------------------------------------------------
 
@@ -3684,9 +3994,118 @@ async function createServer() {
     }
   });
 
+  const runSafeCatalogUnpack = async (
+    tmpInput: string,
+    origFilename: string,
+    mergeIntoRaw: string
+  ) => {
+    const args = [
+      'tools/safe_catalog_unpack.py',
+      '--input',
+      tmpInput,
+      '--orig-name',
+      origFilename,
+      '--catalogs-root',
+      IMAGE_CATALOGS_ROOT,
+    ];
+    if (mergeIntoRaw) {
+      args.push('--merge-catalog-id', mergeIntoRaw);
+    }
+    const { stdout } = await execFileAsync('python3', args, {
+      cwd: REPO_ROOT,
+      timeout: 180_000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    const installed = JSON.parse(stdout.trim());
+    cachedCatalog = null;
+    return installed;
+  };
+
+  const formatUnpackError = (err: unknown): { status: number; error: string } => {
+    const rec = err as { code?: number; stderr?: string; message?: string };
+    let errMsg = 'Failed to unpack uploaded image catalog.';
+    if (rec?.stderr) {
+      try {
+        const parsed = JSON.parse(rec.stderr.trim()) as { error?: string };
+        if (parsed.error) errMsg = parsed.error;
+      } catch {
+        errMsg = rec.stderr.trim().split('\n').pop() || errMsg;
+      }
+    } else if (rec?.message) {
+      errMsg = rec.message;
+    }
+    return { status: rec?.code === 2 ? 400 : 500, error: errMsg };
+  };
+
+  // Streaming raw binary upload (supports large archives up to 512 MB with zero base64 inflation)
+  app.post('/api/image-catalogs/upload-raw', async (req, res) => {
+    const rawName = String(req.query.filename ?? req.headers['x-catalog-filename'] ?? '');
+    const origFilename = path.basename(sanitizeSafeText(rawName, 180));
+    const mergeIntoRaw = String(req.query.merge_into_catalog_id ?? req.headers['x-merge-catalog-id'] ?? '').trim();
+
+    if (!origFilename || !/\.(tar\.gz|tgz|tar|zip|json)$/i.test(origFilename)) {
+      res.status(400).json({ error: 'Unsupported file type. Upload .tar.gz, .tgz, .zip, or .json.' });
+      return;
+    }
+    if (mergeIntoRaw && !SAFE_CATALOG_ID_RE.test(mergeIntoRaw)) {
+      res.status(400).json({ error: 'Invalid target merge_into_catalog_id.' });
+      return;
+    }
+
+    const MAX_RAW_BYTES = 512 * 1024 * 1024;
+    await fs.mkdir(IMAGE_CATALOGS_ROOT, { recursive: true });
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-cat-raw-'));
+    const tmpInput = path.join(tmpDir, 'upload_blob');
+    try {
+      const totalBytes = await new Promise<number>((resolve, reject) => {
+        const ws = createWriteStream(tmpInput);
+        let received = 0;
+        let failed = false;
+        const fail = (e: Error) => {
+          if (failed) return;
+          failed = true;
+          ws.destroy();
+          reject(e);
+        };
+        req.on('data', (chunk: Buffer) => {
+          received += chunk.length;
+          if (received > MAX_RAW_BYTES) {
+            fail(new Error('Upload payload exceeds 512 MB limit.'));
+            req.resume();
+            return;
+          }
+          if (!ws.write(chunk)) {
+            req.pause();
+            ws.once('drain', () => req.resume());
+          }
+        });
+        req.on('error', (e) => fail(e));
+        ws.on('error', (e) => fail(e));
+        req.on('end', () => {
+          if (!failed) ws.end();
+        });
+        ws.on('finish', () => {
+          if (!failed) resolve(received);
+        });
+      });
+
+      if (totalBytes <= 0) {
+        res.status(400).json({ error: 'Upload payload is empty.' });
+        return;
+      }
+      const installed = await runSafeCatalogUnpack(tmpInput, origFilename, mergeIntoRaw);
+      res.status(201).json({ catalog: installed });
+    } catch (err) {
+      const formatted = formatUnpackError(err);
+      res.status(formatted.status).json({ error: formatted.error });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
   app.post(
     '/api/image-catalogs/upload',
-    express.json({ limit: '68mb' }),
+    express.json({ limit: '300mb' }),
     async (req, res) => {
       const body = req.body ?? {};
       const origFilename = path.basename(sanitizeSafeText(body.filename, 180));
@@ -3707,8 +4126,8 @@ async function createServer() {
       }
 
       const buf = Buffer.from(base64Raw, 'base64');
-      if (buf.length === 0 || buf.length > 50 * 1024 * 1024) {
-        res.status(400).json({ error: 'Upload payload must be between 1 byte and 50 MB.' });
+      if (buf.length === 0 || buf.length > 220 * 1024 * 1024) {
+        res.status(400).json({ error: 'Upload payload must be between 1 byte and 220 MB (use /upload-raw for up to 512 MB).' });
         return;
       }
 
@@ -3717,38 +4136,11 @@ async function createServer() {
       const tmpInput = path.join(tmpDir, 'upload_blob');
       try {
         await fs.writeFile(tmpInput, buf);
-        const args = [
-          'tools/safe_catalog_unpack.py',
-          '--input',
-          tmpInput,
-          '--orig-name',
-          origFilename,
-          '--catalogs-root',
-          IMAGE_CATALOGS_ROOT,
-        ];
-        if (mergeIntoRaw) {
-          args.push('--merge-catalog-id', mergeIntoRaw);
-        }
-        const { stdout } = await execFileAsync('python3', args, {
-          cwd: REPO_ROOT,
-          timeout: 60_000,
-          maxBuffer: 8 * 1024 * 1024,
-        });
-        const installed = JSON.parse(stdout.trim());
+        const installed = await runSafeCatalogUnpack(tmpInput, origFilename, mergeIntoRaw);
         res.status(201).json({ catalog: installed });
       } catch (err) {
-        const rec = err as { code?: number; stderr?: string; message?: string };
-        let errMsg = 'Failed to unpack uploaded image catalog.';
-        if (rec?.stderr) {
-          try {
-            const parsed = JSON.parse(rec.stderr.trim()) as { error?: string };
-            if (parsed.error) errMsg = parsed.error;
-          } catch {
-            errMsg = rec.stderr.trim().split('\n').pop() || errMsg;
-          }
-        }
-        const status = rec?.code === 2 ? 400 : 500;
-        res.status(status).json({ error: errMsg });
+        const formatted = formatUnpackError(err);
+        res.status(formatted.status).json({ error: formatted.error });
       } finally {
         await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
       }
@@ -3824,6 +4216,7 @@ print(json.dumps({"entries": entries}))
     }
     try {
       await fs.rm(resolved.absDir, { recursive: true, force: true });
+      cachedCatalog = null;
       res.json({ ok: true, catalog_id: resolved.catalogId });
     } catch (err) {
       res.status(500).json({ error: 'Failed to delete image catalog', details: String(err) });

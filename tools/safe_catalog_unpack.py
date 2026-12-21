@@ -6,7 +6,7 @@ Enforces strict security invariants on user-uploaded `.tar.gz`, `.tgz`, `.zip`, 
   - Rejects absolute paths, `..` traversal, symlinks, hardlinks, FIFOs, and device nodes.
   - Confines every extracted file via `os.path.realpath(dest).startswith(os.path.realpath(dest_dir) + os.sep)`.
   - Enforces extension allowlist (`.json`, `.co`, `.hsaco`, `.htr`, `.txt`, `.md`).
-  - Enforces file count cap (1500), single-file size cap (32 MB), and total uncompressed cap (128 MB).
+  - Enforces file count cap (5000), single-file size cap (256 MB), and total uncompressed cap (1024 MB).
   - Supports Tier-1 fresh catalog creation AND Tier-2 `model_bind` incremental merge into an existing catalog.
 """
 from __future__ import annotations
@@ -34,9 +34,9 @@ from modules.kernel_isa.src.kernel_store import (
 )
 
 ALLOWED_EXTS = {".json", ".co", ".hsaco", ".htr", ".txt", ".md"}
-MAX_FILES = 1500
-MAX_SINGLE_FILE_BYTES = 32 * 1024 * 1024
-MAX_TOTAL_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
+MAX_FILES = 5000
+MAX_SINGLE_FILE_BYTES = 256 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
 SAFE_CATALOG_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,96}$")
 
 
@@ -73,7 +73,7 @@ def safe_extract_archive(src_file: str, dest_dir: str, orig_filename: str = "") 
     if name_low.endswith(".json"):
         sz = os.path.getsize(src_file)
         if sz > MAX_SINGLE_FILE_BYTES:
-            raise UnsafeArchiveError("JSON payload exceeds 32 MB limit.")
+            raise UnsafeArchiveError("JSON payload exceeds 256 MB limit.")
         with open(src_file, "r", encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict):
@@ -132,7 +132,7 @@ def safe_extract_archive(src_file: str, dest_dir: str, orig_filename: str = "") 
                         written += len(chunk)
                         total_bytes += len(chunk)
                         if written > MAX_SINGLE_FILE_BYTES or total_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
-                            raise UnsafeArchiveError("Archive exceeds uncompressed size limit (128 MB).")
+                            raise UnsafeArchiveError("Archive exceeds uncompressed size limit (1024 MB).")
                         out_f.write(chunk)
                 extracted.append(os.path.relpath(dest_path, dest_dir).replace(os.sep, "/"))
         return extracted
@@ -167,7 +167,7 @@ def safe_extract_archive(src_file: str, dest_dir: str, orig_filename: str = "") 
                         written += len(chunk)
                         total_bytes += len(chunk)
                         if written > MAX_SINGLE_FILE_BYTES or total_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
-                            raise UnsafeArchiveError("Archive exceeds uncompressed size limit (128 MB).")
+                            raise UnsafeArchiveError("Archive exceeds uncompressed size limit (1024 MB).")
                         out_f.write(chunk)
                 extracted.append(os.path.relpath(dest_path, dest_dir).replace(os.sep, "/"))
         return extracted
@@ -267,12 +267,24 @@ def _normalize_entries(raw_entries: List[Dict[str, Any]], catalog_dir: str, cata
             entry_dict["origin_path"] = str(item["origin_path"])
         if "has_dwarf" in item:
             entry_dict["has_dwarf"] = bool(item["has_dwarf"])
-        for num_k in ("lds_bytes", "vgpr_count", "sgpr_count", "wave_size"):
+        for num_k in (
+            "lds_bytes",
+            "vgpr_count",
+            "sgpr_count",
+            "wave_size",
+            "max_flat_workgroup_size",
+            "kernarg_segment_size",
+            "waves_per_block",
+        ):
             if item.get(num_k) is not None:
                 try:
                     entry_dict[num_k] = int(item[num_k])
                 except (TypeError, ValueError):
                     pass
+        if isinstance(item.get("reqd_workgroup_size"), list):
+            entry_dict["reqd_workgroup_size"] = [int(x) for x in item["reqd_workgroup_size"] if isinstance(x, (int, float))]
+        if isinstance(item.get("extra"), dict) and item["extra"]:
+            entry_dict["extra"] = item["extra"]
         out.append(entry_dict)
     return out
 
@@ -308,7 +320,7 @@ def install_or_merge_catalog(
             with open(ks_path, "r", encoding="utf-8") as f:
                 ks_raw = json.load(f)
 
-        new_entries_raw = ks_raw.get("entries") if isinstance(ks_raw, dict) else (ks_raw if isinstance(ks_raw, list) else [])
+        new_entries_raw = (ks_raw.get("entries") or []) if isinstance(ks_raw, dict) else (ks_raw if isinstance(ks_raw, list) else [])
         if not cat_meta and not new_entries_raw:
             # Also allow pure `.co` archive uploads by auto-indexing extracted `.co` files
             co_found = []
@@ -374,6 +386,10 @@ def install_or_merge_catalog(
             existing_cat["updated_at"] = now_iso
             if isinstance(cat_meta.get("comm_inventory"), dict):
                 existing_cat["comm_inventory"] = cat_meta["comm_inventory"]
+            if isinstance(cat_meta.get("host_launch_specs"), dict):
+                existing_cat["host_launch_specs"] = cat_meta["host_launch_specs"]
+            if isinstance(cat_meta.get("ingest_diagnostics"), dict):
+                existing_cat["ingest_diagnostics"] = cat_meta["ingest_diagnostics"]
             existing_cat["last_merge"] = {
                 "merged_at": now_iso,
                 "pack_kind": str(cat_meta.get("pack_kind") or "model_bind"),
@@ -463,6 +479,12 @@ def install_or_merge_catalog(
             final_cat["elapsed_s"] = cat_meta["elapsed_s"]
         if isinstance(cat_meta.get("comm_inventory"), dict):
             final_cat["comm_inventory"] = cat_meta["comm_inventory"]
+        if isinstance(cat_meta.get("host_launch_specs"), dict):
+            final_cat["host_launch_specs"] = cat_meta["host_launch_specs"]
+        if isinstance(cat_meta.get("ingest_diagnostics"), dict):
+            final_cat["ingest_diagnostics"] = cat_meta["ingest_diagnostics"]
+        if isinstance(cat_meta.get("extractor_version"), str) and cat_meta["extractor_version"]:
+            final_cat["extractor_version"] = cat_meta["extractor_version"]
         with open(os.path.join(target_dir, "image_catalog.json"), "w", encoding="utf-8") as f:
             json.dump(final_cat, f, indent=2, ensure_ascii=False)
         with open(os.path.join(target_dir, "kernel_store.json"), "w", encoding="utf-8") as f:

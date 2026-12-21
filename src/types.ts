@@ -1606,12 +1606,47 @@ export interface KernelCfgL1Overlay {
   elapsed_host_s: number;
 }
 
+export interface CfgKernelListItem {
+  filename: string;
+  catalog_id: string;
+  catalog_label: string;
+  is_builtin: boolean;
+  arch: string;
+  role: string;
+  source: string;
+  symbol: string;
+  kernels: string[];
+  size_bytes: number;
+  is_comm: boolean;
+  has_mori_dispatch: boolean;
+  has_mori_combine: boolean;
+}
+
+export interface CfgKernelCatalogSummary {
+  catalog_id: string;
+  image_ref: string;
+  gfx_arch: string;
+  co_count: number;
+  has_mori_dispatch: boolean;
+  has_mori_combine: boolean;
+  mori_co_files: string[];
+  mori_ep_variant: string;
+}
+
+export interface CfgKernelListResponse {
+  items: CfgKernelListItem[];
+  catalogs: CfgKernelCatalogSummary[];
+  uploaded_co_count: number;
+  builtin_co_count: number;
+}
+
 export interface KernelCfgData {
   metadata: {
     co_file: string;
     co_path: string;
     kernel_name: string;
     available_kernels?: string[];
+    total_available_kernels?: number;
     arch_hint: 'gfx942' | 'gfx950' | 'shared';
     vgprs: number;
     agprs: number;
@@ -1714,7 +1749,19 @@ export interface ImageCatalogSummary {
   updated_at?: string;
   server_args_count?: number;
   is_builtin?: boolean;
+  extractor_version?: string;
   comm_inventory?: CommInventory | null;
+  host_launch_specs?: Record<string, unknown> | null;
+  ingest_diagnostics?: {
+    rocm_tools?: Record<string, string>;
+    mori_so_probes?: Array<Record<string, unknown>>;
+    mori_audit?: Record<string, unknown>;
+    megamoe_audit?: Record<string, unknown>;
+    hipcc_attempts?: Array<Record<string, unknown>>;
+    packing_skips?: Record<string, number>;
+    skipped_comm_candidates?: Array<Record<string, unknown>>;
+    verdict?: string[];
+  } | null;
   last_merge?: {
     merged_at?: string;
     pack_kind?: string;

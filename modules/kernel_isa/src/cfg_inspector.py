@@ -1192,12 +1192,24 @@ def extract_kernel_cfg(
     except Exception:
         pass
 
+    # Keep up to 256 kernel symbols; if a large multi-kernel fatbin has >256,
+    # prioritize communication/dispatch/combine symbols so they are never truncated away.
+    max_avail_ui = 256
+    if len(avail_kernels) > max_avail_ui:
+        _prio_terms = ("dispatch", "combine", "mori", "allreduce", "all_reduce", "shmem", "put_signal", "ep_")
+        prio_syms = [k for k in avail_kernels if any(t in k.lower() for t in _prio_terms)]
+        other_syms = [k for k in avail_kernels if not any(t in k.lower() for t in _prio_terms)]
+        shown_avail = (prio_syms[:max_avail_ui] + other_syms[: max(0, max_avail_ui - len(prio_syms))])[:max_avail_ui]
+    else:
+        shown_avail = list(avail_kernels)
+
     result: Dict[str, Any] = {
         "metadata": {
             "co_file": os.path.basename(resolved),
             "co_path": resolved,
             "kernel_name": meta.get("kernel_name", os.path.basename(resolved)),
-            "available_kernels": avail_kernels[:64],
+            "available_kernels": shown_avail,
+            "total_available_kernels": len(avail_kernels),
             "arch_hint": "gfx950" if "gfx950" in os.path.basename(resolved) else ("gfx942" if "gfx942" in os.path.basename(resolved) else "shared"),
             "vgprs": int(meta.get("vgprs", 0)) or int(hsaco_summary.get("vgpr_count", 0)),
             "agprs": int(meta.get("agprs", 0)),

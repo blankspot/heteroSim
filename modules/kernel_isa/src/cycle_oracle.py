@@ -223,6 +223,17 @@ class KernelSimCache(L2IoCoSimMixin):
                     parts.append("addr_" + hashlib.sha256(f.read(65536)).hexdigest()[:8])
             except OSError:
                 parts.append("addr_" + os.path.basename(addr))
+        cat_dir = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip()
+        if cat_dir and os.path.isdir(cat_dir):
+            cat_json = os.path.join(cat_dir, "image_catalog.json")
+            cat_mt = int(os.path.getmtime(cat_json)) if os.path.isfile(cat_json) else 0
+            parts.append(f"cat_{os.path.basename(os.path.normpath(cat_dir))}_{cat_mt}")
+        sim_bin = getattr(self, "bin_path", "") or ""
+        if sim_bin and os.path.isfile(sim_bin):
+            try:
+                parts.append(f"bin_{int(os.path.getmtime(sim_bin))}")
+            except OSError:
+                pass
         return "|".join(parts)
 
     def close(self):

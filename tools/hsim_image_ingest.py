@@ -39,7 +39,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
-SCRIPT_VERSION = "1.5.0"
+SCRIPT_VERSION = "1.7.1"
 CATALOG_SCHEMA = "hsim.image_catalog.v1"
 STORE_SCHEMA = "hsim.kernel_store.v1"
 
@@ -472,8 +472,8 @@ def _read_elf_fatbin_sections_from_bytes(data, max_sec_bytes=128 * 1024 * 1024):
     return secs
 
 
-def _read_elf_fatbin_sections_from_file(filepath, max_sec_bytes=128 * 1024 * 1024):
-    """Fast <1ms ELF64 header check; reads ONLY .hip_fatbin section bytes if present."""
+def _inspect_elf_section_summary(filepath, top_k=8):
+    """Return list of (section_name, size_bytes) sorted by size desc for ELF64 diagnostics."""
     secs = []
     try:
         with open(filepath, "rb") as f:
@@ -493,12 +493,59 @@ def _read_elf_fatbin_sections_from_file(filepath, max_sec_bytes=128 * 1024 * 102
                 off = i * e_shentsize
                 sh_name = _fb_struct.unpack_from("<I", sh_tbl, off)[0]
                 end_nm = shstr.find(b"\x00", sh_name)
+                sname = shstr[sh_name:end_nm].decode("ascii", errors="ignore") if end_nm != -1 else ""
+                _, sh_sz = _fb_struct.unpack_from("<QQ", sh_tbl, off + 24)
+                if sname and sh_sz > 0:
+                    secs.append((sname, sh_sz))
+    except Exception:
+        return []
+    secs.sort(key=lambda t: -t[1])
+    return secs[:top_k]
+
+
+def _probe_elf_fatbin_sections(filepath):
+    """Fast <1ms ELF64 header probe returning list of (section_name, offset, size) for HIP/LLVM offload sections."""
+    found = []
+    try:
+        with open(filepath, "rb") as f:
+            hdr = f.read(64)
+            if len(hdr) < 64 or hdr[:4] != b"\x7fELF" or hdr[4] != 2 or hdr[5] != 1:
+                return []
+            e_shoff = _fb_struct.unpack_from("<Q", hdr, 40)[0]
+            e_shentsize, e_shnum, e_shstrndx = _fb_struct.unpack_from("<HHH", hdr, 58)
+            if not e_shoff or e_shentsize < 64 or e_shnum == 0 or e_shnum > 8192 or e_shstrndx >= e_shnum:
+                return []
+            f.seek(e_shoff)
+            sh_tbl = f.read(e_shnum * e_shentsize)
+            shstr_off, shstr_sz = _fb_struct.unpack_from("<QQ", sh_tbl, e_shstrndx * e_shentsize + 24)
+            f.seek(shstr_off)
+            shstr = f.read(min(shstr_sz, 524288))
+            for i in range(e_shnum):
+                off = i * e_shentsize
+                sh_name = _fb_struct.unpack_from("<I", sh_tbl, off)[0]
+                end_nm = shstr.find(b"\x00", sh_name)
                 sname = shstr[sh_name:end_nm] if end_nm != -1 else b""
-                if sname in (b".hip_fatbin", b"__hip_fatbin"):
+                if sname in (b".hip_fatbin", b".hipFatBinSegment", b"__hip_fatbin", b".llvm.offloading", b".gnu.offload_lto"):
                     fb_off, fb_sz = _fb_struct.unpack_from("<QQ", sh_tbl, off + 24)
-                    if 64 < fb_sz <= max_sec_bytes:
-                        f.seek(fb_off)
-                        secs.append(f.read(fb_sz))
+                    if fb_sz > 64:
+                        found.append((sname.decode("ascii", errors="ignore"), fb_off, fb_sz))
+    except Exception:
+        return []
+    return found
+
+
+def _read_elf_fatbin_sections_from_file(filepath, max_sec_bytes=1024 * 1024 * 1024):
+    """Fast <1ms ELF64 header check; reads ONLY .hip_fatbin / offload section bytes if present."""
+    meta = _probe_elf_fatbin_sections(filepath)
+    if not meta:
+        return []
+    secs = []
+    try:
+        with open(filepath, "rb") as f:
+            for _sname, fb_off, fb_sz in meta:
+                if 64 < fb_sz <= max_sec_bytes:
+                    f.seek(fb_off)
+                    secs.append(f.read(fb_sz))
     except Exception:
         return []
     return secs
@@ -562,7 +609,7 @@ def _unbundle_via_rocm_tools(filepath, target_arch, zstd_slices=None, max_cos=64
                 [roc_extract, "-o", tmpd, filepath],
                 stdout=_fb_sp.DEVNULL,
                 stderr=_fb_sp.DEVNULL,
-                timeout=30,
+                timeout=90,
                 check=False,
             )
             for fn in sorted(_fb_os.listdir(tmpd)):
@@ -653,12 +700,25 @@ def extract_all_fatbin_cos_for_arch(filepath, target_arch, max_cos=64):
     """
     t_arch = target_arch.lower().strip()
     low_p = filepath.lower()
+    has_oversized_fb = False
     if low_p.endswith(".a"):
-        fb_secs = _iter_ar_fatbin_sections(filepath)
+        fb_secs = _iter_ar_fatbin_sections(filepath, max_archive_bytes=1024 * 1024 * 1024)
     else:
-        fb_secs = _read_elf_fatbin_sections_from_file(filepath)
+        fb_meta = _probe_elf_fatbin_sections(filepath)
+        has_oversized_fb = any(sz > 1024 * 1024 * 1024 for _, _, sz in fb_meta)
+        fb_secs = _read_elf_fatbin_sections_from_file(filepath) if fb_meta else []
+        # Also scan .rodata of MORI / MegaMoE / FlyDSL .so files for embedded CCOB / __CLANG_OFFLOAD_BUNDLE__
+        if not fb_secs and any(w in low_p for w in ("mori", "megamoe", "mega_moe", "flydsl", "dispatch", "combine")):
+            try:
+                f_sz = _fb_os.path.getsize(filepath)
+                if 64 < f_sz <= 128 * 1024 * 1024:
+                    raw_all = open(filepath, "rb").read()
+                    if b"__CLANG_OFFLOAD_BUNDLE__" in raw_all or b"CCOB" in raw_all:
+                        fb_secs.append(raw_all)
+            except Exception:
+                pass
 
-    if not fb_secs:
+    if not fb_secs and not has_oversized_fb:
         return []
 
     raw_cos = []
@@ -669,8 +729,8 @@ def extract_all_fatbin_cos_for_arch(filepath, target_arch, max_cos=64):
         raw_cos.extend(ccob_cos)
         zstd_slices.extend(z_sl)
 
-    # If .hip_fatbin existed but pure-Python found 0 (e.g., zstd CCOB in ROCm 7.0), invoke roc-obj-extract / bundler
-    if not raw_cos or zstd_slices:
+    # If .hip_fatbin existed (including oversized or zstd CCOB in ROCm 7.0), invoke roc-obj-extract / bundler
+    if not raw_cos or zstd_slices or has_oversized_fb:
         raw_cos.extend(_unbundle_via_rocm_tools(filepath, t_arch, zstd_slices=zstd_slices, max_cos=max_cos))
 
     deduped = []
@@ -2159,16 +2219,30 @@ if aiter_meta_dir:
     _add_search("aiter_co", aiter_meta_dir)
     _add_search("aiter_co", os.path.join(aiter_meta_dir, "hsa"))
 for ws_hsa in (
-    "/sgl-workspace/aiter/hsa", "/workspace/aiter/hsa", "/app/aiter/hsa",
+    "/sgl-workspace/aiter", "/sgl-workspace/aiter/hsa", "/workspace/aiter/hsa", "/app/aiter/hsa",
     "/sgl-workspace/aiter/aiter/jit/build", "/root/.aiter",
 ):
     _add_search("aiter_co", ws_hsa)
 if mori_dir:
     _add_search("mori_co", mori_dir)
     mori_parent = os.path.dirname(os.path.dirname(mori_dir)) if os.path.basename(os.path.dirname(mori_dir)) == "python" else os.path.dirname(mori_dir)
+    _add_search("mori_co", mori_parent)
     _add_search("mori_co", os.path.join(mori_parent, "build"))
-for ws_mori in ("/sgl-workspace/mori/build", "/workspace/mori/build", "/app/mori/build"):
+for ws_mori in (
+    "/sgl-workspace/mori", "/sgl-workspace/mori/build",
+    "/workspace/mori", "/workspace/mori/build",
+    "/app/mori", "/app/mori/build",
+    "/root/.mori", "/root/.cache/mori", "/tmp/mori_jit",
+):
     _add_search("mori_co", ws_mori)
+if flydsl_dir:
+    _add_search("flydsl_co", flydsl_dir)
+    _add_search("flydsl_co", os.path.dirname(flydsl_dir))
+for ws_fly in (
+    "/sgl-workspace/flydsl", "/workspace/flydsl", "/app/flydsl",
+    "/root/.flydsl", "/root/.cache/flydsl", "/tmp/flydsl",
+):
+    _add_search("flydsl_co", ws_fly)
 if deepep_dir:
     _add_search("deepep_co", deepep_dir)
     _add_search("deepep_co", os.path.join(os.path.dirname(deepep_dir), "build"))
@@ -2254,18 +2328,63 @@ def _classify_fatbin_tu(so_fn, elf_info):
     return prim_meta, prim_sym, []
 
 
-def _ingest_fatbin_file(fp, fn, src_tag, rel_origin, max_cos=32):
+diag_so_probes = []
+diag_rocm_tools = {
+    "roc_obj_extract": _find_rocm_tool(("roc-obj-extract",)),
+    "clang_offload_bundler": _find_rocm_tool(("clang-offload-bundler",)),
+    "hipcc": _find_rocm_tool(("hipcc",)),
+}
+log(f"  ROCm tools: roc-obj-extract={diag_rocm_tools['roc_obj_extract'] or 'MISSING'}, clang-offload-bundler={diag_rocm_tools['clang_offload_bundler'] or 'MISSING'}, hipcc={diag_rocm_tools['hipcc'] or 'MISSING'}")
+
+
+def _ingest_fatbin_file(fp, fn, src_tag, rel_origin, max_cos=64):
     global fatbin_extracted, fatbin_so_unpacked
-    tus = extract_all_fatbin_cos_for_arch(fp, TARGET_ARCH, max_cos=max_cos)
+    is_watch_lib = (
+        src_tag in ("mori_co", "flydsl_co", "deepep_co")
+        or any(w in fn.lower() for w in ("mori", "megamoe", "mega_moe", "flydsl", "dispatch", "combine", "deepep"))
+    )
+    eff_max_cos = max(max_cos, 128) if is_watch_lib else max_cos
+    fb_probe = _probe_elf_fatbin_sections(fp) if not fn.lower().endswith(".a") else []
+    tus = extract_all_fatbin_cos_for_arch(fp, TARGET_ARCH, max_cos=eff_max_cos)
+    if is_watch_lib:
+        try:
+            f_mb = os.path.getsize(fp) / (1024 * 1024)
+        except OSError:
+            f_mb = 0.0
+        fb_desc = ", ".join(f"{sn}={sz/(1024*1024):.2f}MB" for sn, _, sz in fb_probe) if fb_probe else "NONE"
+        top_secs = _inspect_elf_section_summary(fp, top_k=6) if not fn.lower().endswith(".a") else []
+        top_desc = ", ".join(f"{sn}:{sz//1024}KB" for sn, sz in top_secs)
+        tu_summary = []
+        for _ti, _cb, _ei in tus[:6]:
+            _kn = [k.get("name") or k.get("symbol") or "" for k in (_ei.get("kernels") or [])]
+            _dc = [x for x in _kn if "dispatch" in x.lower() or "combine" in x.lower() or "megamoe" in x.lower()]
+            tu_summary.append(f"tu{_ti}:{len(_cb)/1024:.0f}KB({len(_kn)}k,dc={len(_dc)})")
+        log(f"    [DIAG-SO] {fn} ({f_mb:.2f} MB) | fatbin=[{fb_desc}] | extracted={len(tus)} {TARGET_ARCH} TUs {tu_summary} | top_secs=[{top_desc}]")
+        diag_so_probes.append({
+            "file": fn,
+            "path": fp,
+            "size_mb": round(f_mb, 3),
+            "fatbin_sections": [{"name": sn, "size_bytes": sz} for sn, _, sz in fb_probe],
+            "top_elf_sections": [{"name": sn, "size_bytes": sz} for sn, sz in top_secs],
+            "extracted_tus": len(tus),
+            "tu_sizes_kb": [round(len(_cb) / 1024.0, 1) for _, _cb, _ in tus[:16]],
+            "sample_kernels": [
+                (k.get("name") or k.get("symbol") or "")
+                for _, _, _ei in tus[:4]
+                for k in (_ei.get("kernels") or [])[:6]
+            ][:24],
+        })
     if not tus:
         return
     fatbin_so_unpacked += 1
     stem_base = re.sub(r"(\.abi3|\.cpython-[^./]+)?(\.so(\.[0-9]+)*|\.a)$", "", fn, flags=re.IGNORECASE)
     stem_base = re.sub(r"[^a-zA-Z0-9._-]", "_", stem_base)
     for tu_idx, co_bytes, elf_info in tus:
-        if len(co_bytes) > 12 * 1024 * 1024:
-            continue
         fmeta, prim_sym, companions = _classify_fatbin_tu(fn, elf_info)
+        max_tu_bytes = 256 * 1024 * 1024
+        if len(co_bytes) > max_tu_bytes:
+            log(f"    [SKIP-SIZE] Oversized fatbin TU from {fn} ({len(co_bytes)/(1024*1024):.1f} MB > {max_tu_bytes//(1024*1024)} MB cap)")
+            continue
         fatbin_extracted += 1
         sym_slug = re.sub(r"[^a-zA-Z0-9_]", "_", prim_sym)[:28].strip("_") if prim_sym else ""
         suffix = f"_{sym_slug}" if (sym_slug and len(tus) > 1) else (f"_tu{tu_idx}" if len(tus) > 1 else "")
@@ -2273,6 +2392,7 @@ def _ingest_fatbin_file(fp, fn, src_tag, rel_origin, max_cos=32):
         k_names = [k.get("name") or k.get("symbol") or "" for k in (elf_info.get("kernels") or []) if (k.get("name") or k.get("symbol"))]
         src_label = (
             "mori_fatbin_co" if src_tag == "mori_co"
+            else "flydsl_fatbin_co" if src_tag == "flydsl_co"
             else "deepep_fatbin_co" if src_tag == "deepep_co"
             else "aiter_fatbin_co" if src_tag == "aiter_co"
             else "sgl_kernel_fatbin_co" if src_tag == "sgl_kernel_so"
@@ -2346,9 +2466,9 @@ for src_tag, root in search_dirs:
                 and (
                     low_fn.endswith(".so")
                     or ".so." in low_fn
-                    or (low_fn.endswith(".a") and src_tag in ("mori_co", "deepep_co", "aiter_co"))
+                    or (low_fn.endswith(".a") and src_tag in ("mori_co", "flydsl_co", "deepep_co", "aiter_co"))
                 )
-                and src_tag in ("aiter_co", "sgl_kernel_so", "sglang_co", "mori_co", "deepep_co", "triton_cache")
+                and src_tag in ("aiter_co", "sgl_kernel_so", "sglang_co", "mori_co", "flydsl_co", "deepep_co", "triton_cache")
             )
             if not is_co and not is_so_or_a:
                 continue
@@ -2409,7 +2529,7 @@ for src_tag, root in search_dirs:
 
                 # Priority favors AITER / MORI / DeepEP / SGLang .co over generic ROCm Tensile .hsaco
                 prio = 0
-                if src_tag in ("aiter_co", "mori_co", "deepep_co"):
+                if src_tag in ("aiter_co", "mori_co", "flydsl_co", "deepep_co"):
                     prio += 95
                 elif src_tag in ("sglang_co", "triton_cache"):
                     prio += 70
@@ -2476,6 +2596,230 @@ for comm_tag, comm_fp in explicit_comm_libs:
     so_scanned += 1
     _ingest_fatbin_file(comm_fp, os.path.basename(comm_fp), comm_tag, comm_fp, max_cos=12)
 
+# Step 3b: Image-wide forensic audit for MORI (dispatch/combine) & MegaMoE / FlyDSL
+log("Step 3b/5: Running image-wide forensic audit for MORI (dispatch/combine) & MegaMoE / FlyDSL...")
+audit_roots = []
+for _ar in (
+    "/sgl-workspace", "/workspace", "/app", "/root", "/tmp",
+    "/opt/mori", "/opt/flydsl", "/opt/aiter",
+    mori_dir, flydsl_dir, aiter_dir, sgl_dir, sglk_dir,
+    *[p for p in sys.path if p and ("site-packages" in p or "dist-packages" in p)],
+):
+    if _ar and os.path.isdir(_ar):
+        _rp = os.path.realpath(_ar)
+        if _rp not in audit_roots and not any(_rp.startswith(existing + os.sep) for existing in audit_roots):
+            audit_roots.append(_rp)
+
+mori_audit = {"co_files": [], "so_a_files": [], "bc_mlir_files": [], "hip_cu_files": [], "py_json_files": []}
+megamoe_audit = {"co_files": [], "so_a_files": [], "bc_mlir_files": [], "hip_cu_files": [], "py_json_files": []}
+audit_seen = set()
+for _ar in audit_roots:
+    for _dp, _dns, _fns in os.walk(_ar):
+        _dns[:] = [d for d in _dns if d not in (".git", "__pycache__", "node_modules", ".cache/pip")]
+        _dp_low = _dp.lower()
+        for _fn in sorted(_fns):
+            _low = _fn.lower()
+            _full_low = _dp_low + "/" + _low
+            is_mori_hit = ("mori" in _full_low) or ("dispatch_combine" in _full_low) or ("ep_dispatch" in _low) or ("ep_combine" in _low)
+            is_mega_hit = ("megamoe" in _full_low) or ("mega_moe" in _full_low) or ("flydsl" in _full_low)
+            if not is_mori_hit and not is_mega_hit:
+                continue
+            _fp = os.path.join(_dp, _fn)
+            if os.path.islink(_fp):
+                continue
+            _rp = os.path.realpath(_fp)
+            if _rp in audit_seen:
+                continue
+            audit_seen.add(_rp)
+            try:
+                _sz = os.path.getsize(_rp)
+            except OSError:
+                _sz = 0
+            _rec = {"path": _rp, "size_kb": round(_sz / 1024.0, 1)}
+            def _bucket_and_ingest(bucket_dict, tag_label):
+                if _low.endswith((".co", ".hsaco")):
+                    bucket_dict["co_files"].append(_rec)
+                    if _rp not in seen_paths and _sz > 64:
+                        seen_paths.add(_rp)
+                        _meta = infer_meta(_fn, default_arch=TARGET_ARCH)
+                        if _meta["arch"] in (TARGET_ARCH, "shared"):
+                            _e = {
+                                "id": f"{CATALOG_ID}:audit_{tag_label}:{len(entries)}",
+                                "filename": _fn,
+                                "arch": _meta["arch"],
+                                "role": "mori_comm" if tag_label == "mori" else (_meta["role"] if _meta["role"] != "other" else "fmoe_fp8"),
+                                "precision": _meta["precision"],
+                                "source": f"{tag_label}_audit_co",
+                                "rel_path": "",
+                                "origin_path": _rp,
+                                "has_binary": False,
+                                "tile_m": _meta["tile_m"], "tile_n": _meta["tile_n"], "tile_k": _meta["tile_k"],
+                                "split_k": _meta["split_k"], "head_dim": _meta["head_dim"],
+                                "q_seqlen": _meta["q_seqlen"], "gqa_ratio": _meta["gqa_ratio"],
+                                "size_bytes": _sz, "sha256": "", "symbol": "",
+                            }
+                            _idx = len(entries)
+                            entries.append(_e)
+                            co_candidates.append((215, _rp, _idx, None, []))
+                            log(f"    [AUDIT-FOUND-CO] Ingested newly discovered {tag_label} .co: {_rp} ({_sz/1024:.1f} KB)")
+                elif _low.endswith(".so") or ".so." in _low or _low.endswith(".a"):
+                    _fb = _probe_elf_fatbin_sections(_rp) if not _low.endswith(".a") else []
+                    _rec_so = {**_rec, "fatbin_mb": round(sum(s for _, _, s in _fb) / (1024 * 1024), 2)}
+                    bucket_dict["so_a_files"].append(_rec_so)
+                    if _rp not in seen_paths:
+                        seen_paths.add(_rp)
+                        _ingest_fatbin_file(_rp, _fn, "mori_co" if tag_label == "mori" else "flydsl_co", _rp, max_cos=128)
+                elif _low.endswith((".bc", ".mlir", ".ll", ".o")):
+                    if len(bucket_dict["bc_mlir_files"]) < 40:
+                        bucket_dict["bc_mlir_files"].append(_rec)
+                elif _low.endswith((".hip", ".cu", ".cpp", ".hpp", ".h")):
+                    if any(w in _full_low for w in ("dispatch", "combine", "megamoe", "mega_moe", "ep_", "kernel")):
+                        if len(bucket_dict["hip_cu_files"]) < 40:
+                            bucket_dict["hip_cu_files"].append(_rec)
+                elif _low.endswith((".py", ".json", ".csv")):
+                    if any(w in _full_low for w in ("dispatch", "combine", "megamoe", "mega_moe", "moriep", "flydsl", "tuning")):
+                        if len(bucket_dict["py_json_files"]) < 40:
+                            bucket_dict["py_json_files"].append(_rec)
+            if is_mori_hit:
+                _bucket_and_ingest(mori_audit, "mori")
+            if is_mega_hit:
+                _bucket_and_ingest(megamoe_audit, "megamoe")
+
+log("  === [FORENSIC AUDIT] MORI Dispatch/Combine & MegaMoE / FlyDSL ===")
+log(f"    MORI files found: .co/.hsaco={len(mori_audit['co_files'])}, .so/.a={len(mori_audit['so_a_files'])}, .bc/.mlir/.o={len(mori_audit['bc_mlir_files'])}, dispatch/combine .hip/.hpp={len(mori_audit['hip_cu_files'])}, .py/.json={len(mori_audit['py_json_files'])}")
+for _item in mori_audit["co_files"][:12]:
+    log(f"      MORI .co : {_item['path']} ({_item['size_kb']} KB)")
+for _item in mori_audit["so_a_files"][:15]:
+    log(f"      MORI .so : {_item['path']} ({_item['size_kb']} KB, fatbin={_item.get('fatbin_mb', 0)} MB)")
+for _item in mori_audit["hip_cu_files"][:10]:
+    log(f"      MORI src : {_item['path']} ({_item['size_kb']} KB)")
+log(f"    MegaMoE/FlyDSL files found: .co/.hsaco={len(megamoe_audit['co_files'])}, .so/.a={len(megamoe_audit['so_a_files'])}, .bc/.mlir/.o={len(megamoe_audit['bc_mlir_files'])}, .hip/.hpp={len(megamoe_audit['hip_cu_files'])}, .py/.json={len(megamoe_audit['py_json_files'])}")
+for _item in megamoe_audit["co_files"][:12]:
+    log(f"      MegaMoE .co : {_item['path']} ({_item['size_kb']} KB)")
+for _item in megamoe_audit["so_a_files"][:12]:
+    log(f"      MegaMoE .so : {_item['path']} ({_item['size_kb']} KB, fatbin={_item.get('fatbin_mb', 0)} MB)")
+for _item in megamoe_audit["bc_mlir_files"][:8]:
+    log(f"      MegaMoE ir  : {_item['path']} ({_item['size_kb']} KB)")
+for _item in megamoe_audit["py_json_files"][:10]:
+    log(f"      MegaMoE py  : {_item['path']} ({_item['size_kb']} KB)")
+
+# Also check if MORI EP dispatch/combine device .co binaries are still missing (e.g., MORI EPv2 runtime-JIT)
+# and try CPU-only offline `hipcc --genco` compilation of MORI's dispatch_combine .hip sources if present.
+def _has_mori_ep_co():
+    for _prio, _fp, _idx, _ib, _comp in co_candidates:
+        _e = entries[_idx]
+        if _e.get("role") != "mori_comm" and "mori" not in (_e.get("filename") or "").lower():
+            continue
+        _klist = ((_e.get("extra") or {}).get("kernels") or [])
+        _hay = f"{_e.get('filename', '')} {_e.get('symbol', '')} {' '.join(_klist)}".lower()
+        if "dispatch" in _hay or "combine" in _hay:
+            return True
+    return False
+
+hipcc_attempts = []
+if not _has_mori_ep_co():
+    _hipcc = diag_rocm_tools["hipcc"]
+    _mori_src_roots = []
+    for _mr in (
+        mori_dir,
+        (os.path.dirname(os.path.dirname(mori_dir)) if (mori_dir and os.path.basename(os.path.dirname(mori_dir)) == "python") else (os.path.dirname(mori_dir) if mori_dir else "")),
+        "/sgl-workspace/mori",
+        "/workspace/mori",
+        "/app/mori",
+    ):
+        if _mr and os.path.isdir(_mr):
+            _rp = os.path.realpath(_mr)
+            if _rp not in _mori_src_roots:
+                _mori_src_roots.append(_rp)
+    _hip_srcs = []
+    for _root in _mori_src_roots:
+        for _dp, _dns, _fns in os.walk(_root):
+            _dns[:] = [d for d in _dns if d not in _SKIP_DIRS and d != "tests" and d != "test"]
+            for _fn in sorted(_fns):
+                _low = _fn.lower()
+                if _low.endswith((".hip", ".cu")) and any(w in (_dp.lower() + "/" + _low) for w in ("dispatch_combine", "ep_dispatch", "ep_combine")):
+                    _hip_srcs.append((_root, os.path.join(_dp, _fn)))
+    log(f"    [DIAG-MORI-JIT] No AOT MORI dispatch/combine .co found yet. hipcc={_hipcc or 'MISSING'}, mori_src_roots={_mori_src_roots}, dispatch_combine .hip files={len(_hip_srcs)}")
+    if _hipcc and _hip_srcs:
+        _hip_srcs.sort(key=lambda t: (0 if ("intranode" in t[1].lower() or "dispatch_combine" in os.path.basename(t[1]).lower()) else 1, t[1]))
+        _mori_compiled = 0
+        for _mroot, _hip_fp in _hip_srcs[:4]:
+            if _mori_compiled >= 2:
+                break
+            _out_co = os.path.join(OUT_DIR, f"_mori_jit_tmp_{_mori_compiled}.co")
+            _inc_flags = []
+            for _inc in (
+                os.path.join(_mroot, "include"),
+                os.path.join(_mroot, "src"),
+                os.path.dirname(_hip_fp),
+                "/opt/rocm/include",
+            ):
+                if os.path.isdir(_inc):
+                    _inc_flags.extend(["-I", _inc])
+            _cmd = [
+                _hipcc, "--genco", f"--offload-arch={TARGET_ARCH}", "-O2",
+                "-std=c++17", *_inc_flags, _hip_fp, "-o", _out_co,
+            ]
+            try:
+                _res = subprocess.run(_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=False)
+                _err_snip = (_res.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()[:8]
+                if _res.returncode == 0 and os.path.isfile(_out_co) and os.path.getsize(_out_co) > 64:
+                    _co_bytes = open(_out_co, "rb").read()
+                    _einfo = inspect_amdgpu_co_bytes(_co_bytes)
+                    if _einfo.get("is_amdgpu") and _einfo.get("kernels"):
+                        _fmeta, _psym, _comp = _classify_fatbin_tu(os.path.basename(_hip_fp), _einfo)
+                        _k_names = [k.get("name") or k.get("symbol") or "" for k in _einfo["kernels"] if (k.get("name") or k.get("symbol"))]
+                        _stem = os.path.splitext(os.path.basename(_hip_fp))[0]
+                        _co_fn = f"mori_{_stem}_{TARGET_ARCH}_jit.co"
+                        _fentry = {
+                            "id": f"{CATALOG_ID}:mori_jit:{len(entries)}",
+                            "filename": _co_fn,
+                            "arch": TARGET_ARCH,
+                            "role": "mori_comm",
+                            "precision": _fmeta.get("precision") or "bf16",
+                            "source": "mori_hipcc_jit_co",
+                            "rel_path": "",
+                            "origin_path": os.path.relpath(_hip_fp, _mroot),
+                            "has_binary": False,
+                            "tile_m": 0, "tile_n": 0, "tile_k": 0, "split_k": 1,
+                            "head_dim": 0, "q_seqlen": 0, "gqa_ratio": 0,
+                            "size_bytes": len(_co_bytes),
+                            "sha256": "",
+                            "symbol": _psym or (_k_names[0] if _k_names else ""),
+                            "has_dwarf": bool(_einfo.get("has_dwarf")),
+                            "lds_bytes": int(_einfo.get("lds_bytes", 0)),
+                            "vgpr_count": int(_einfo.get("vgpr_count", 0)),
+                            "sgpr_count": int(_einfo.get("sgpr_count", 0)),
+                            "wave_size": int(_einfo.get("wave_size", 64) or 64),
+                            "extra": {
+                                "source_kind": "hipcc_offline_jit",
+                                "origin_source": os.path.basename(_hip_fp),
+                                "kernel_count": len(_k_names),
+                                "kernels": _k_names[:64],
+                            },
+                        }
+                        _fidx = len(entries)
+                        entries.append(_fentry)
+                        co_candidates.append((210, None, _fidx, _co_bytes, _comp))
+                        _mori_compiled += 1
+                        hipcc_attempts.append({"file": _hip_fp, "ok": True, "kernels": len(_k_names), "size_kb": round(len(_co_bytes) / 1024.0, 1)})
+                        log(f"    [DIAG-MORI-JIT] Compiled via CPU hipcc --genco: {_co_fn} ({len(_k_names)} kernels, {len(_co_bytes)/1024:.1f} KB)")
+                    else:
+                        hipcc_attempts.append({"file": _hip_fp, "ok": False, "rc": 0, "reason": "no_amdgpu_kernels_in_output"})
+                        log(f"    [DIAG-MORI-JIT] hipcc succeeded on {_hip_fp} but output had 0 AMDGPU kernels.")
+                else:
+                    hipcc_attempts.append({"file": _hip_fp, "ok": False, "rc": _res.returncode, "stderr_head": _err_snip})
+                    log(f"    [DIAG-MORI-JIT] hipcc failed (rc={_res.returncode}) on {_hip_fp}: {' | '.join(_err_snip[:3])}")
+            except Exception as _exc:
+                hipcc_attempts.append({"file": _hip_fp, "ok": False, "error": str(_exc)})
+                log(f"    [DIAG-MORI-JIT] hipcc exception on {_hip_fp}: {_exc}")
+            finally:
+                try:
+                    if os.path.exists(_out_co):
+                        os.unlink(_out_co)
+                except OSError:
+                    pass
+
 log(f"  Indexed {len(entries)} {TARGET_ARCH} kernels ({len(co_candidates)} .co/.hsaco candidates, {fatbin_extracted} fatbin .co TUs unbundled from {fatbin_so_unpacked} .so/.a libs, {so_scanned} .so/.a scanned, {skipped_wrong_arch} non-{TARGET_ARCH} skipped)")
 
 # 5. Select curated / full .co binaries with 3-pass role-guarantee + shape diversity
@@ -2483,6 +2827,7 @@ log(f"Step 4/5: Selecting up to {MAX_CO_FILES} .co binaries (budget {MAX_CO_BYTE
 packed_co_count = 0
 packed_co_bytes = 0
 selected_co_files = []  # (src_fp_or_None, safe_fn, raw_bytes_or_None)
+skip_stats = {"size_cap": 0, "budget_mb": 0, "budget_files": 0, "dup_sha": 0, "read_err": 0}
 
 if PACK_MODE in ("curated", "full") and co_candidates:
     co_candidates.sort(key=lambda t: (-t[0], entries[t[2]]["size_bytes"]))
@@ -2497,13 +2842,25 @@ if PACK_MODE in ("curated", "full") and co_candidates:
     pass_modes = ("role", "shape", "fill") if PACK_MODE == "curated" else ("fill",)
     for pmode in pass_modes:
         for prio, fp, idx, inline_bytes, companions in co_candidates:
-            if packed_co_count >= MAX_CO_FILES or packed_co_bytes >= MAX_CO_BYTES:
+            if packed_co_count >= MAX_CO_FILES:
+                skip_stats["budget_files"] += 1
+                break
+            if packed_co_bytes >= MAX_CO_BYTES:
+                skip_stats["budget_mb"] += 1
                 break
             e = entries[idx]
             if e["has_binary"]:
                 continue
             sz = e["size_bytes"]
-            if sz > 12 * 1024 * 1024 or (packed_co_bytes + sz) > MAX_CO_BYTES:
+            max_single_bytes = 256 * 1024 * 1024
+            if sz > max_single_bytes:
+                if pmode == pass_modes[-1]:
+                    skip_stats["size_cap"] += 1
+                    log(f"    [SKIP-SIZE] {e['filename']} ({sz/(1024*1024):.1f} MB > 256 MB)")
+                continue
+            if (packed_co_bytes + sz) > MAX_CO_BYTES:
+                if pmode == pass_modes[-1]:
+                    skip_stats["budget_mb"] += 1
                 continue
 
             rp = (e["role"], e["precision"])
@@ -2604,8 +2961,79 @@ for e in entries:
     if e["has_binary"]:
         packed_role_counts[e["role"]] = packed_role_counts.get(e["role"], 0) + 1
 
+skipped_comm_candidates = []
+for _prio, _fp, _idx, _ib, _comp in co_candidates:
+    _e = entries[_idx]
+    if _e.get("has_binary"):
+        continue
+    _hay = f"{_e.get('filename', '')} {_e.get('role', '')} {_e.get('symbol', '')}".lower()
+    if any(w in _hay for w in ("mori", "megamoe", "mega_moe", "flydsl", "dispatch", "combine", "allreduce")):
+        skipped_comm_candidates.append({
+            "filename": _e.get("filename"),
+            "role": _e.get("role"),
+            "size_mb": round(int(_e.get("size_bytes") or 0) / (1024 * 1024), 2),
+            "reason": "budget_mb" if (packed_co_bytes + int(_e.get("size_bytes") or 0)) > MAX_CO_BYTES else ("budget_files" if packed_co_count >= MAX_CO_FILES else "dup_sha_or_curated"),
+        })
+
+diag_verdict = []
+_mori_fb_total = sum(float(x.get("fatbin_mb") or 0) for x in mori_audit["so_a_files"])
+if mori_audit["co_files"]:
+    diag_verdict.append(f"Image contains {len(mori_audit['co_files'])} prebuilt MORI .co/.hsaco file(s).")
+elif _mori_fb_total > 0:
+    diag_verdict.append(f"MORI .so libraries contain {_mori_fb_total:.2f} MB total .hip_fatbin across {len(mori_audit['so_a_files'])} libs.")
+else:
+    diag_verdict.append(
+        f"Image has {len(mori_audit['so_a_files'])} MORI .so/.a libs with 0 MB AOT .hip_fatbin (only host/JIT runtime) and {len(mori_audit['hip_cu_files'])} dispatch/combine source files — MORI EP kernels are runtime-JIT compiled, NOT precompiled .co in the image."
+    )
+_mega_fb_total = sum(float(x.get("fatbin_mb") or 0) for x in megamoe_audit["so_a_files"])
+if megamoe_audit["co_files"] or _mega_fb_total > 0:
+    diag_verdict.append(f"MegaMoE/FlyDSL has {len(megamoe_audit['co_files'])} .co files and {_mega_fb_total:.2f} MB .so fatbin.")
+elif megamoe_audit["py_json_files"] or megamoe_audit["bc_mlir_files"]:
+    diag_verdict.append(
+        f"MegaMoE/FlyDSL has NO precompiled .co/.so fatbins in image — only {len(megamoe_audit['py_json_files'])} Python/JSON files & {len(megamoe_audit['bc_mlir_files'])} MLIR/BC files (FlyDSL compiles MegaMoE kernels dynamically via MLIR->AMDGPU JIT at runtime)."
+    )
+else:
+    diag_verdict.append("No MegaMoE / FlyDSL files found anywhere in the image.")
+for _v in diag_verdict:
+    log(f"  [VERDICT] {_v}")
+if skipped_comm_candidates:
+    log(f"  [SKIP-COMM] {len(skipped_comm_candidates)} comm/MORI/MegaMoE candidates were not packed: {skipped_comm_candidates[:8]}")
+log(f"  [PACK-SUMMARY] packed={packed_co_count} ({packed_co_bytes/(1024*1024):.2f}/{MAX_CO_BYTES/(1024*1024):.0f} MB), skips={skip_stats}")
+
+ingest_diagnostics = {
+    "rocm_tools": diag_rocm_tools,
+    "mori_so_probes": diag_so_probes[:40],
+    "mori_audit": {
+        "co_count": len(mori_audit["co_files"]),
+        "so_a_count": len(mori_audit["so_a_files"]),
+        "bc_mlir_count": len(mori_audit["bc_mlir_files"]),
+        "hip_cu_count": len(mori_audit["hip_cu_files"]),
+        "py_json_count": len(mori_audit["py_json_files"]),
+        "co_files": mori_audit["co_files"][:20],
+        "so_a_files": mori_audit["so_a_files"][:25],
+        "hip_cu_files": mori_audit["hip_cu_files"][:15],
+        "py_json_files": mori_audit["py_json_files"][:15],
+    },
+    "megamoe_audit": {
+        "co_count": len(megamoe_audit["co_files"]),
+        "so_a_count": len(megamoe_audit["so_a_files"]),
+        "bc_mlir_count": len(megamoe_audit["bc_mlir_files"]),
+        "hip_cu_count": len(megamoe_audit["hip_cu_files"]),
+        "py_json_count": len(megamoe_audit["py_json_files"]),
+        "co_files": megamoe_audit["co_files"][:20],
+        "so_a_files": megamoe_audit["so_a_files"][:20],
+        "bc_mlir_files": megamoe_audit["bc_mlir_files"][:15],
+        "py_json_files": megamoe_audit["py_json_files"][:15],
+    },
+    "hipcc_attempts": hipcc_attempts,
+    "packing_skips": skip_stats,
+    "skipped_comm_candidates": skipped_comm_candidates[:20],
+    "verdict": diag_verdict,
+}
+
 catalog_meta = {
     "schema": "hsim.image_catalog.v1",
+    "extractor_version": "1.7.1",
     "pack_kind": "image_ingest",
     "catalog_id": CATALOG_ID,
     "image_ref": IMAGE_REF,
@@ -2620,6 +3048,7 @@ catalog_meta = {
     "server_args_defaults": server_args_defaults,
     "comm_inventory": comm_inventory,
     "host_launch_specs": host_launch_specs,
+    "ingest_diagnostics": ingest_diagnostics,
     "stats": {
         "total_indexed_kernels": len(entries),
         "packed_co_binaries": packed_co_count,
@@ -2826,7 +3255,8 @@ fatbin_unbundled = 0
 def _pack_co_bytes(raw_bytes, base_fn, matched_role, source_tag, symbol="", elf_info=None):
     global packed_bytes
     sz = len(raw_bytes)
-    if sz <= 64 or sz > 12 * 1024 * 1024 or (packed_bytes + sz) > MAX_CO_BYTES:
+    max_single_bytes = 256 * 1024 * 1024
+    if sz <= 64 or sz > max_single_bytes or (packed_bytes + sz) > MAX_CO_BYTES:
         return False
     h = hashlib.sha256(raw_bytes).hexdigest()
     safe_fn = re.sub(r"[^a-zA-Z0-9._-]", "_", base_fn)
@@ -3173,6 +3603,19 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
     if args.image:
         print(f"[Tier-1 image-ingest v{SCRIPT_VERSION}] Probing Docker image (CPU-only): {args.image}", flush=True)
         print(f"  arch={arch}  pack_mode={pack_mode}  max_co={args.max_co_files} ({args.max_co_mb} MB)  catalog_id={catalog_id}", flush=True)
+        runner_name = f".hsim_ingest_runner_{os.getpid()}.py"
+        runner_host_path = os.path.join(out_dir, runner_name)
+        expanded_script = (
+            _CONTAINER_INGEST_PY
+            .replace("__HSIM_FATBIN_HELPER__", _FATBIN_HELPER_PY)
+            .replace("__HSIM_HOST_SPEC_HELPER__", _HOST_SPEC_HELPER_PY)
+        )
+        with open(runner_host_path, "w", encoding="utf-8") as rf:
+            rf.write(expanded_script)
+        try:
+            os.chmod(runner_host_path, 0o644)
+        except OSError:
+            pass
         cmd = [
             "docker",
             "run",
@@ -3182,10 +3625,7 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
             "-v",
             f"{out_dir}:/hsim_out",
             args.image,
-            "-c",
-            _CONTAINER_INGEST_PY
-            .replace("__HSIM_FATBIN_HELPER__", _FATBIN_HELPER_PY)
-            .replace("__HSIM_HOST_SPEC_HELPER__", _HOST_SPEC_HELPER_PY),
+            f"/hsim_out/{runner_name}",
             "/hsim_out",
             out_basename,
             arch,
@@ -3198,7 +3638,14 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
             str(host_uid),
             str(host_gid),
         ]
-        rc, stdout_summary = _run_docker_streaming(cmd)
+        try:
+            rc, stdout_summary = _run_docker_streaming(cmd)
+        finally:
+            try:
+                if os.path.exists(runner_host_path):
+                    os.remove(runner_host_path)
+            except OSError:
+                pass
         if rc != 0:
             print(f"[ERROR] Docker probe exited with code {rc}", file=sys.stderr)
             return rc
@@ -3503,6 +3950,14 @@ def cmd_model_bind(args: argparse.Namespace) -> int:
     host_uid, host_gid = _host_uid_gid()
 
     print(f"[Tier-2 model-bind v{SCRIPT_VERSION}] Backfilling missing kernels from: {args.image}", flush=True)
+    runner_name = f".hsim_bind_runner_{os.getpid()}.py"
+    runner_host_path = os.path.join(out_dir, runner_name)
+    with open(runner_host_path, "w", encoding="utf-8") as rf:
+        rf.write(_CONTAINER_BIND_PY.replace("__HSIM_FATBIN_HELPER__", _FATBIN_HELPER_PY))
+    try:
+        os.chmod(runner_host_path, 0o644)
+    except OSError:
+        pass
     cmd = [
         "docker",
         "run",
@@ -3514,8 +3969,7 @@ def cmd_model_bind(args: argparse.Namespace) -> int:
         "-v",
         f"{os.path.abspath(args.missing_json)}:/hsim_in/missing.json:ro",
         args.image,
-        "-c",
-        _CONTAINER_BIND_PY.replace("__HSIM_FATBIN_HELPER__", _FATBIN_HELPER_PY),
+        f"/hsim_out/{runner_name}",
         "/hsim_out",
         out_basename,
         arch,
@@ -3526,7 +3980,14 @@ def cmd_model_bind(args: argparse.Namespace) -> int:
         str(host_uid),
         str(host_gid),
     ]
-    rc, stdout_summary = _run_docker_streaming(cmd)
+    try:
+        rc, stdout_summary = _run_docker_streaming(cmd)
+    finally:
+        try:
+            if os.path.exists(runner_host_path):
+                os.remove(runner_host_path)
+        except OSError:
+            pass
     if rc != 0:
         print(f"[ERROR] Docker model-bind exited with code {rc}", file=sys.stderr)
         return rc
@@ -3550,9 +4011,9 @@ def build_parser() -> argparse.ArgumentParser:
     p1.add_argument("--image", default="", help="Docker image reference, e.g. lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915")
     p1.add_argument("--rootfs", default="", help="Optional unpacked rootfs directory instead of Docker")
     p1.add_argument("--arch", default="gfx942", help="Target AMDGPU gfx arch (default: gfx942)")
-    p1.add_argument("--pack-mode", choices=["index", "curated", "full"], default="curated", help="index (~200KB JSON) | curated (~3-10MB diverse .co) | full")
-    p1.add_argument("--max-co-files", type=int, default=200, help="Maximum .co binaries to bundle in curated/full mode (default: 200)")
-    p1.add_argument("--max-co-mb", type=int, default=24, help="Maximum total MB of .co binaries to bundle (default: 24)")
+    p1.add_argument("--pack-mode", choices=["index", "curated", "full"], default="curated", help="index (~200KB JSON) | curated (diverse .co) | full (all .co up to budget)")
+    p1.add_argument("--max-co-files", type=int, default=800, help="Maximum .co binaries to bundle in curated/full mode (default: 800)")
+    p1.add_argument("--max-co-mb", type=int, default=256, help="Maximum total MB of .co binaries to bundle (default: 256)")
     p1.add_argument("--catalog-id", default="", help="Optional custom catalog ID slug")
     p1.add_argument("--out", default="", help="Output path (.tar.gz or .json)")
     p1.set_defaults(func=cmd_image_ingest)
@@ -3562,7 +4023,7 @@ def build_parser() -> argparse.ArgumentParser:
     p2.add_argument("--missing-json", required=True, help="Path to missing_kernels.json downloaded from HeteroSim UI")
     p2.add_argument("--model", default="deepseek-r1-671b", help="Model ID for metadata tagging")
     p2.add_argument("--arch", default="gfx942", help="Target AMDGPU gfx arch (default: gfx942)")
-    p2.add_argument("--max-co-mb", type=int, default=24, help="Maximum total MB of backfilled .co binaries")
+    p2.add_argument("--max-co-mb", type=int, default=256, help="Maximum total MB of backfilled .co binaries (default: 256)")
     p2.add_argument("--out", default="", help="Output .tar.gz path")
     p2.set_defaults(func=cmd_model_bind)
 

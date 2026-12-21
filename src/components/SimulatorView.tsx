@@ -9,6 +9,7 @@ import {
   History,
   Play,
   Terminal,
+  Trash2,
 } from 'lucide-react';
 import type {
   ApiErrorState,
@@ -62,6 +63,9 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   const [cliDrawerOpen, setCliDrawerOpen] = useState(false);
   const [cliFeedback, setCliFeedback] = useState<string | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
+  const [cacheEntries, setCacheEntries] = useState<number>(0);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
 
   const generatedCli = useMemo(() => formatOrchestratorCli(config), [config]);
@@ -71,6 +75,46 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
       setCliText(generatedCli);
     }
   }, [generatedCli, cliEditing]);
+
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/cache/oracle', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (alive && data && typeof data.entries === 'number') {
+          setCacheEntries(data.entries);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [runPayload?.run_id]);
+
+  const handleClearOracleCache = async () => {
+    if (clearingCache) return;
+    setClearingCache(true);
+    try {
+      const resp = await fetch('/api/cache/oracle/clear', { method: 'POST' });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        const n = typeof data.removed_entries === 'number' ? data.removed_entries : 0;
+        setCacheEntries(0);
+        setCacheNotice(
+          n > 0
+            ? t(`Cleared ${n} cached op results`, `已清空 ${n} 条算子缓存`)
+            : t('Op cache is empty', '算子缓存已为空')
+        );
+      } else {
+        setCacheNotice(t('Failed to clear cache', '清空缓存失败'));
+      }
+    } catch {
+      setCacheNotice(t('Failed to clear cache', '清空缓存失败'));
+    } finally {
+      setClearingCache(false);
+      window.setTimeout(() => setCacheNotice(null), 3500);
+    }
+  };
 
   useEffect(() => {
     if (error && errorBannerRef.current) {
@@ -199,6 +243,25 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
               ) : (
                 <ChevronRight className="w-3.5 h-3.5" />
               )}
+            </button>
+            <button
+              type="button"
+              onClick={handleClearOracleCache}
+              disabled={clearingCache || loading}
+              title={t(
+                'Clear cached L2/L1 .co cycle simulation results so the next Full Cycle run re-simulates every kernel from scratch',
+                '清空持久化的 L2/L1 .co 算子周期仿真缓存，下次 Full Cycle 将全部重新执行 C++ 周期仿真'
+              )}
+              className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>
+                {cacheNotice
+                  ? cacheNotice
+                  : cacheEntries > 0
+                  ? t(`Clear Cache (${cacheEntries})`, `清空算子缓存 (${cacheEntries})`)
+                  : t('Clear Cache', '清空算子缓存')}
+              </span>
             </button>
             <button
               type="button"

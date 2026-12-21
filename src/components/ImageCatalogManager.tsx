@@ -29,17 +29,6 @@ interface ImageCatalogManagerProps {
   onUseCatalogInSim: (catalogId: string) => void;
 }
 
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
-}
-
 export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
   activeCatalogId,
   onUseCatalogInSim,
@@ -52,7 +41,7 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
   // Tier-1 CLI helper controls
   const [targetImage, setTargetImage] = useState(DEFAULT_TARGET_IMAGE);
   const [targetArch, setTargetArch] = useState<'gfx942' | 'gfx950'>('gfx942');
-  const [packMode, setPackMode] = useState<'curated' | 'index'>('curated');
+  const [packMode, setPackMode] = useState<'curated' | 'full' | 'index'>('curated');
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
   const [downloadingScript, setDownloadingScript] = useState(false);
@@ -128,7 +117,8 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
       packMode === 'index'
         ? `sglang_${targetArch}_index.json`
         : `sglang_${targetArch}_catalog.tar.gz`;
-    return `python3 hsim_image_ingest.py image-ingest --image ${img} --arch ${targetArch} --pack-mode ${packMode} --out ${outFile}`;
+    const budgetFlag = packMode === 'index' ? '' : ' --max-co-mb 256';
+    return `python3 hsim_image_ingest.py image-ingest --image ${img} --arch ${targetArch} --pack-mode ${packMode}${budgetFlag} --out ${outFile}`;
   }, [targetImage, targetArch, packMode]);
 
   const handleCopyCmd = () => {
@@ -214,26 +204,22 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
   };
 
   const handleUploadFile = async (file: File) => {
-    if (file.size > 50 * 1024 * 1024) {
+    if (file.size > 512 * 1024 * 1024) {
       setUploadStatus({
         kind: 'err',
-        msg: `File "${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MB (limit: 50 MB). Try --pack-mode curated or index.`,
+        msg: `File "${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MB (limit: 512 MB).`,
       });
       return;
     }
     setUploading(true);
     setUploadStatus(null);
     try {
-      const buf = await file.arrayBuffer();
-      const b64 = arrayBufferToBase64(buf);
-      const resp = await fetch('/api/image-catalogs/upload', {
+      const qs = new URLSearchParams({ filename: file.name });
+      if (mergeTargetId) qs.set('merge_into_catalog_id', mergeTargetId);
+      const resp = await fetch(`/api/image-catalogs/upload-raw?${qs.toString()}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          filename: file.name,
-          content_base64: b64,
-          merge_into_catalog_id: mergeTargetId || undefined,
-        }),
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file,
       });
       const data = await resp.json();
       if (!resp.ok) {
@@ -495,10 +481,11 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
                 <select
                   id="ingest-mode"
                   value={packMode}
-                  onChange={(e) => setPackMode(e.target.value as 'curated' | 'index')}
+                  onChange={(e) => setPackMode(e.target.value as 'curated' | 'full' | 'index')}
                   className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
                 >
                   <option value="curated">curated (.co)</option>
+                  <option value="full">full (all .co)</option>
                   <option value="index">index (JSON)</option>
                 </select>
               </div>
@@ -568,7 +555,10 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
                 {uploading ? 'Validating & unpacking safely...' : 'Drop .tar.gz / .zip / .json or click to upload'}
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
-                Max 50 MB · safe archive validation (.json, .co, .hsaco only)
+                {t(
+                  'Max 512 MB · streaming upload · safe archive validation (.json, .co, .hsaco)',
+                  '最大 512 MB · 支持大文件流式直传 · 安全解包校验 (.json, .co, .hsaco)'
+                )}
               </div>
               <input
                 ref={fileInputRef}
@@ -858,6 +848,38 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
                 </table>
               </div>
             </div>
+          )}
+
+          {/* Ingest Forensic Diagnostics (MORI Dispatch/Combine & MegaMoE Audit) */}
+          {inspectMeta?.ingest_diagnostics && (
+            <details className="border-b border-slate-200 bg-amber-50/40 px-5 py-3 text-xs">
+              <summary className="cursor-pointer font-semibold text-slate-800 select-none flex items-center justify-between gap-2">
+                <span>
+                  {t(
+                    'Ingest Forensic Diagnostics (MORI Dispatch/Combine & MegaMoE / FlyDSL Audit)',
+                    '镜像提取诊断日志（MORI Dispatch/Combine & MegaMoE / FlyDSL 核查结果）'
+                  )}
+                </span>
+                <span className="text-[11px] font-mono text-slate-500">
+                  {inspectMeta.extractor_version ? `v${inspectMeta.extractor_version}` : ''}
+                </span>
+              </summary>
+              <div className="mt-2.5 space-y-2 font-mono text-[11px] text-slate-700">
+                {Array.isArray(inspectMeta.ingest_diagnostics.verdict) &&
+                  inspectMeta.ingest_diagnostics.verdict.length > 0 && (
+                    <div className="bg-white border border-amber-200 rounded p-2.5 space-y-1">
+                      {inspectMeta.ingest_diagnostics.verdict.map((line, i) => (
+                        <div key={i} className="text-slate-900">
+                          • {line}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                <pre className="bg-slate-900 text-slate-100 rounded p-2.5 overflow-x-auto max-h-64 text-[10px] leading-relaxed">
+                  {JSON.stringify(inspectMeta.ingest_diagnostics, null, 2)}
+                </pre>
+              </div>
+            </details>
           )}
 
           {inspectLoading ? (
