@@ -56,7 +56,7 @@ from .system import (
     IoPerfReport,
 )
 from .topology import (
-    GPU_ARCH_SPECS, get_arch_spec, build_system_topology,
+    GPU_ARCH_SPECS, get_arch_spec, build_system_topology, build_scaleup_switch_topology,
     load_io_calibration, default_io_cal_path, set_link_failures,
 )
 

@@ -553,6 +553,73 @@ def build_system_topology(
     return topo
 
 
+def build_scaleup_switch_topology(
+    arch: str = "mi355x",
+    gpus: int = 8,
+    per_gpu_bw_gbps: float = 900.0,
+    switch_lat_us: float = 0.725,
+    credit_bytes: int = 1 << 20,
+    mtu_bytes: int = 256,
+    wire_efficiency: float = 0.90,
+    io_cal_path: Optional[str] = None,
+    no_io_cal: bool = False,
+) -> SystemTopology:
+    """Build a single-hop NVLink-class scale-up switch topology on the unified SystemTopology graph."""
+    base = build_system_topology(
+        arch=arch,
+        gpus=gpus,
+        gpus_per_node=min(8, max(1, int(gpus))),
+        include_scale_out=False,
+        io_cal_path=io_cal_path,
+        no_io_cal=no_io_cal,
+    )
+    # Remove direct xGMI full-mesh links and replace with a single-hop scale-up switch die.
+    kept_links = [ln for ln in base.links if ln.kind != "xgmi"]
+    sw_id = "scaleup-sw0"
+    dies = list(base.dies) + [
+        DieSpec(
+            id=sw_id,
+            kind="switch",
+            gpu_index=-1,
+            node_id=0,
+            package_id="scaleup-switch",
+            clock_ghz=float((base.metadata.get("arch_spec") or {}).get("clock_ghz", 2.4)),
+            metadata={"role": "scaleup_nvlink_switch", "gpus": int(gpus)},
+        )
+    ]
+    for g in range(int(gpus)):
+        kept_links.append(LinkSpec(
+            id=f"sw-g{g}-{sw_id}",
+            src=f"gpu{g}-iod0",
+            dst=sw_id,
+            kind="xgmi",
+            bandwidth_gbps=float(per_gpu_bw_gbps),
+            latency_us=float(switch_lat_us),
+            wire_efficiency=float(wire_efficiency),
+            mtu_bytes=int(mtu_bytes),
+            credit_bytes=int(credit_bytes),
+            bidirectional=True,
+            protocol="xgmi3",
+            metadata={"scaleup_switch": True},
+        ))
+    meta = dict(base.metadata or {})
+    meta["topology"] = dict(meta.get("topology") or {})
+    meta["topology"]["scaleup_switch"] = True
+    meta["topology"]["name"] = f"{arch}-{gpus}g-switch"
+    topo = SystemTopology(
+        name=f"{arch}-{gpus}g-switch",
+        gpu_arch=base.gpu_arch,
+        gpus=base.gpus,
+        nodes=1,
+        gpus_per_node=base.gpus,
+        dies=dies,
+        links=kept_links,
+        metadata=meta,
+    )
+    topo.validate()
+    return topo
+
+
 __all__ = [
     "GPU_ARCH_SPECS",
     "IO_CAL_OVERRIDABLE_KEYS",
@@ -561,4 +628,5 @@ __all__ = [
     "get_arch_spec",
     "set_link_failures",
     "build_system_topology",
+    "build_scaleup_switch_topology",
 ]

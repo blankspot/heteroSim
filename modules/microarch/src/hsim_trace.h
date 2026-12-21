@@ -61,7 +61,8 @@ inline uint64_t fold_remote_addr(uint64_t a, uint64_t off, int gpu_shift) {
 // home-GPU field is set to `peer`, which is what `is_remote()` / `remote` counters key on.
 inline void apply_peer_inst(Inst& ins, int peer, int gpu_shift) {
   if (peer < 0) return;
-  if (ins.op != OP_LD && ins.op != OP_ST && ins.op != OP_CP_ASYNC && ins.op != OP_ATOMIC && ins.op != OP_SDMA) return;
+  if (ins.op != OP_LD && ins.op != OP_ST && ins.op != OP_CP_ASYNC && ins.op != OP_ATOMIC &&
+      ins.op != OP_SDMA && ins.op != OP_SDMA_BCST && ins.op != OP_SDMA_ATOMIC) return;
   const uint64_t va_mask = (1ull << gpu_shift) - 1ull;
   if ((ins.addr & ~va_mask) != 0ull) return;  // instruction already targets an explicit peer
   ins.addr = ((uint64_t)(uint32_t)peer << gpu_shift) | (ins.addr & va_mask);
@@ -104,7 +105,14 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
   }
   grid.clear();
 
-  struct PendingFixup { size_t inst_idx = 0; std::string label; BranchMode mode = BR_PROB; };
+  struct PendingFixup { size_t inst_idx = 0; std::string label; BranchMode mode = BR_PROB; uint8_t field = 0; };
+  // field: 0 = aux (branch_aux), 1 = claim_lbl0, 2 = claim_lbl1, 3 = claim_lbl2
+  auto patch_fixup = [](Inst& ins, const PendingFixup& fx, uint32_t tgt) {
+    if (fx.field == 1) ins.claim_lbl0 = tgt;
+    else if (fx.field == 2) ins.claim_lbl1 = tgt;
+    else if (fx.field == 3) ins.claim_lbl2 = tgt;
+    else ins.aux = branch_aux(tgt, fx.mode);
+  };
   struct WaveTemplate {
     std::vector<Inst> insts;
     std::vector<uint8_t> addr_grps;  // 0..3 for VMEM ops, 255 otherwise
@@ -159,7 +167,7 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
             std::fprintf(stderr, "%s:%d: undefined CFG label '%s'\n", path.c_str(), lineno, fx.label.c_str());
             return false;
           }
-          cur_wave[fx.inst_idx].aux = branch_aux((uint32_t)it->second, fx.mode);
+          patch_fixup(cur_wave[fx.inst_idx], fx, (uint32_t)it->second);
         }
         WaveTemplate wt;
         wt.insts = std::move(cur_wave);
@@ -234,7 +242,7 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
             std::fprintf(stderr, "%s:%d: undefined CFG label '%s'\n", path.c_str(), lineno, fx.label.c_str());
             return false;
           }
-          cur_wave[fx.inst_idx].aux = branch_aux((uint32_t)it->second, fx.mode);
+          patch_fixup(cur_wave[fx.inst_idx], fx, (uint32_t)it->second);
         }
         if (in_wg) {
           cur_wg.waves.push_back(std::move(cur_wave));
@@ -379,7 +387,8 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
             ins.atomic_scope = (extra.substr(6) == "system") ? ASCOPE_SYSTEM : ASCOPE_DEVICE;
             continue;
           }
-          else if (extra.rfind("signal=", 0) == 0) { ins.sdma_signal_val = parse_u64(extra.substr(7)); continue; }
+          else if (extra.rfind("signal=", 0) == 0) { ins.has_explicit_signal = 1; ins.sdma_signal_val = parse_u64(extra.substr(7)); continue; }
+          else if (extra.rfind("vc=", 0) == 0) { ins.vc_class = (extra.substr(3) == "bulk") ? 1 : 0; continue; }
           else if (extra == "glc") { ins.mem_glc = 1; continue; }
           else if (extra == "slc") { ins.mem_slc = 1; continue; }
           else if (extra == "dlc") { ins.mem_dlc = 1; continue; }
@@ -403,6 +412,8 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
           if (apply_cycle_attr(ins, extra)) continue;
           else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(3, parse_i32(extra.substr(4)))); continue; }
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
+          else if (extra.rfind("signal=", 0) == 0) { ins.has_explicit_signal = 1; ins.sdma_signal_val = parse_u64(extra.substr(7)); continue; }
+          else if (extra.rfind("vc=", 0) == 0) { ins.vc_class = (extra.substr(3) == "bulk") ? 1 : 0; continue; }
           else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
           else if (reg_idx == 0) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
           else if (reg_idx == 1) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
@@ -420,6 +431,8 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
           if (apply_cycle_attr(ins, extra)) continue;
           else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(3, parse_i32(extra.substr(4)))); continue; }
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
+          else if (extra.rfind("signal=", 0) == 0) { ins.has_explicit_signal = 1; ins.sdma_signal_val = parse_u64(extra.substr(7)); continue; }
+          else if (extra.rfind("vc=", 0) == 0) { ins.vc_class = (extra.substr(3) == "bulk") ? 1 : 0; continue; }
           else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
         }
         ins.aux = mem_aux(stride, flags);
@@ -445,6 +458,7 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         // SDMA <src_addr> <dst_addr> <nbytes> [peer=<gpu>] [signal=<addr>[:<value>]]
         // Offload copy engine put: does not occupy CU issue slots; completes at engine + fabric time.
         ins.op = OP_SDMA;
+        ins.vc_class = 1;  // SDMA defaults to VC_BULK
         if (iss >> a1) ins.sdma_src = parse_u64(a1);
         if (iss >> a2) ins.addr = parse_u64(a2);
         if (iss >> a3) ins.aux = (uint32_t)parse_u64(a3);
@@ -452,6 +466,7 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         std::string extra;
         while (iss >> extra) {
           if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
+          else if (extra.rfind("vc=", 0) == 0) ins.vc_class = (extra.substr(3) == "lat") ? 0 : 1;
           else if (extra.rfind("signal=", 0) == 0) {
             const std::string v = extra.substr(7);
             const size_t colon = v.find(':');
@@ -466,8 +481,127 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         }
         apply_peer_inst(ins, peer, gpu_shift);
         emit(ins);
+      } else if (tok == "SDMA_BCST") {
+        // SDMA_BCST <src> <dst1> <dst2> <bytes> [peer=<r1>] [peer2=<r2>] [vc=lat|bulk] [signal=<addr>[:<val>]]
+        ins.op = OP_SDMA_BCST;
+        ins.vc_class = 1;
+        if (iss >> a1) ins.sdma_src = parse_u64(a1);
+        if (iss >> a2) ins.addr = parse_u64(a2);
+        if (iss >> a3) ins.dst_addr2 = parse_u64(a3);
+        if (iss >> a4) ins.aux = (uint32_t)parse_u64(a4);
+        int peer = -1, peer2 = -1;
+        std::string extra;
+        while (iss >> extra) {
+          if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
+          else if (extra.rfind("peer2=", 0) == 0) peer2 = parse_i32(extra.substr(6));
+          else if (extra.rfind("vc=", 0) == 0) ins.vc_class = (extra.substr(3) == "lat") ? 0 : 1;
+          else if (extra.rfind("signal=", 0) == 0) {
+            const std::string v = extra.substr(7);
+            const size_t colon = v.find(':');
+            if (colon == std::string::npos) {
+              ins.sdma_signal_addr = parse_u64(v);
+              ins.sdma_signal_val = 1;
+            } else {
+              ins.sdma_signal_addr = parse_u64(v.substr(0, colon));
+              ins.sdma_signal_val = parse_u64(v.substr(colon + 1));
+            }
+            ins.has_explicit_signal = 1;
+          }
+        }
+        apply_peer_inst(ins, peer, gpu_shift);
+        if (peer2 >= 0) {
+          ins.peer_gpu2 = (int16_t)peer2;
+          const uint64_t mask = (gpu_shift >= 64) ? ~0ull : ((1ull << gpu_shift) - 1ull);
+          ins.dst_addr2 = ((uint64_t)peer2 << gpu_shift) | (ins.dst_addr2 & mask);
+        }
+        emit(ins);
+      } else if (tok == "SDMA_ATOMIC") {
+        // SDMA_ATOMIC <dst_addr> [peer=<r>] [signal=<val>] [vc=lat|bulk]
+        ins.op = OP_SDMA_ATOMIC;
+        ins.vc_class = 0;  // atomic signals default to latency-sensitive VC
+        ins.has_explicit_signal = 1;
+        ins.sdma_signal_val = 1;
+        if (iss >> a1) ins.addr = parse_u64(a1);
+        int peer = -1;
+        std::string extra;
+        while (iss >> extra) {
+          if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
+          else if (extra.rfind("vc=", 0) == 0) ins.vc_class = (extra.substr(3) == "bulk") ? 1 : 0;
+          else if (extra.rfind("signal=", 0) == 0) ins.sdma_signal_val = parse_u64(extra.substr(7));
+        }
+        apply_peer_inst(ins, peer, gpu_shift);
+        emit(ins);
       } else if (tok == "SDMA_QUIET") {
         ins.op = OP_SDMA_QUIET;
+        emit(ins);
+      } else if (tok == "SDMA_POLL") {
+        ins.op = OP_SDMA_POLL;
+        if (iss >> a1) ins.addr = parse_u64(a1);
+        std::string extra;
+        while (iss >> extra) {
+          if (extra.rfind("until=", 0) == 0) ins.wait_val = parse_u64(extra.substr(6));
+          else if (extra.rfind("op=", 0) == 0) ins.wait_op = parse_wait_op(extra.substr(3));
+          else if (extra.rfind("timeout=", 0) == 0) ins.wait_timeout = (uint32_t)std::max(0, parse_i32(extra.substr(8)));
+        }
+        emit(ins);
+      } else if (tok == "FENCE") {
+        ins.op = OP_FENCE;
+        FenceScope sc = FENCE_AGENT;
+        FenceSem sm = FENCE_ACQ_REL;
+        std::string extra;
+        while (iss >> extra) {
+          if (extra.rfind("scope=", 0) == 0) {
+            const std::string v = extra.substr(6);
+            if (v == "wg" || v == "workgroup") sc = FENCE_WG;
+            else if (v == "system" || v == "sys") sc = FENCE_SYSTEM;
+            else sc = FENCE_AGENT;
+          } else if (extra.rfind("sem=", 0) == 0) {
+            const std::string v = extra.substr(4);
+            if (v == "acq" || v == "acquire") sm = FENCE_ACQ;
+            else if (v == "rel" || v == "release") sm = FENCE_REL;
+            else sm = FENCE_ACQ_REL;
+          } else {
+            apply_cycle_attr(ins, extra);
+          }
+        }
+        ins.aux = fence_aux(sc, sm);
+        emit(ins);
+      } else if (tok == "CLAIM_TICKET") {
+        ins.op = OP_CLAIM_TICKET;
+        ins.atomic_op = ATOMIC_INC;
+        ins.atomic_dtype = ADT_I32;
+        ins.atomic_scope = ASCOPE_SYSTEM;
+        if (iss >> a1) ins.addr = parse_u64(a1);
+        int peer = -1;
+        std::string extra;
+        while (iss >> extra) {
+          if (extra.rfind("owner=", 0) == 0) fixups.push_back(PendingFixup{cur_wave.size(), extra.substr(6), BR_PROB, 1});
+          else if (extra.rfind("producer=", 0) == 0) fixups.push_back(PendingFixup{cur_wave.size(), extra.substr(9), BR_PROB, 2});
+          else if (extra.rfind("consumer=", 0) == 0) fixups.push_back(PendingFixup{cur_wave.size(), extra.substr(9), BR_PROB, 3});
+          else if (extra.rfind("producers=", 0) == 0) ins.claim_limit = (uint32_t)std::max(0, parse_i32(extra.substr(10)));
+          else if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
+        }
+        ins.aux = mem_aux(1, MEM_SC1);
+        apply_peer_inst(ins, peer, gpu_shift);
+        emit(ins);
+      } else if (tok == "CLAIM_TILE") {
+        ins.op = OP_CLAIM_TILE;
+        ins.atomic_op = ATOMIC_INC;
+        ins.atomic_dtype = ADT_I32;
+        ins.atomic_scope = ASCOPE_SYSTEM;
+        if (iss >> a1) ins.addr = parse_u64(a1);
+        int peer = -1;
+        uint32_t xcd_stripe = 0;
+        std::string extra;
+        while (iss >> extra) {
+          if (extra.rfind("done=", 0) == 0) fixups.push_back(PendingFixup{cur_wave.size(), extra.substr(5), BR_PROB, 1});
+          else if (extra.rfind("tiles=", 0) == 0) ins.claim_limit = (uint32_t)std::max(0, parse_i32(extra.substr(6)));
+          else if (extra.rfind("stride=", 0) == 0) ins.claim_stride = (uint32_t)parse_u64(extra.substr(7));
+          else if (extra.rfind("xcd_stripe=", 0) == 0) xcd_stripe = (uint32_t)(parse_i32(extra.substr(11)) != 0 ? 1 : 0);
+          else if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
+        }
+        ins.aux = mem_aux(1, MEM_SC1) | (xcd_stripe << 16);
+        apply_peer_inst(ins, peer, gpu_shift);
         emit(ins);
       } else if (tok == "WAITCNT") {
         ins.op = OP_WAITCNT;

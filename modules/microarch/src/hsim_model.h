@@ -145,8 +145,19 @@ struct Config {
   int granularity_coarse = 0;   // 1 = coarse-grained memory: system-scope atomics downgrade to device scope
   // ---- P3-A SDMA offload engine knobs (0 = off)
   int sdma_doorbell_cyc = 0;    // doorbell -> engine start latency
+  int sdma_ctrl_cyc = 0;        // stage 1: command ring write overhead
+  int sdma_tlb_cyc = 0;         // stage 3a: src+dst address translation / TLB lookup
+  int sdma_signal_cyc = 0;      // stage 4: completion signal/atomic delivery
   double sdma_bw_gbs = 0.0;     // per-GPU SDMA engine payload bandwidth (0 = derive from xGMI/HBM)
   int sdma_queue_depth = 64;    // outstanding SDMA commands per GPU engine
+  int sdma_engines = 16;        // SDMA engines per GPU (MI300X=16, MI350 parameterized)
+  int nuna_iods = 0;            // 0 = off; 2 = CDNA4 MI355X, 4 = CDNA3 MI300X
+  int nuna_port_hash = 0;       // 0 = low_bits_baseline, 1 = locality_aware
+  int nuna_nps = 1;             // 1 = NPS1, 2 = NPS2, 4 = NPS4
+  int nuna_hop_cyc = 60;        // cycles per cross-IOD on-package hop
+  int remote_lat_stats = 0;     // 1 = record remote request latency distribution P50/P99/Max
+  int zero_io_limit = 0;        // 1 = extreme self-check: zero fabric/HBM/IC delay
+  int force_peer_local = 0;     // 1 = ablation self-check: rewrite peer accesses to local GPU
   double freq_ghz = 2.1;
   // ---- v2.0 HeteroSim-Cycle (gem5 / GPGPU-Sim parity) knobs (0 = off = exact v1.8 fast mode)
   int cycle_mode = 0;           // 1 = 6-stage cycle-accurate CU pipeline + Operand Collector + RAW/WAW scoreboard
@@ -268,8 +279,19 @@ enum Op : uint8_t {
   OP_CBRANCH,
   OP_NOP,
   OP_SDMA,        // SDMA engine put (offload copy, does not occupy CU issue slots)
-  OP_SDMA_QUIET   // wait until this GPU's SDMA engine drained all outstanding puts
+  OP_SDMA_QUIET,  // wait until this GPU's SDMA engine drained all outstanding puts
+  OP_SDMA_POLL,   // block until watched signal satisfies condition before issuing next SDMA op
+  OP_SDMA_BCST,   // SDMA broadcast copy (1 source read, 2 destinations)
+  OP_SDMA_ATOMIC, // SDMA completion/signaling atomic op
+  OP_FENCE,       // explicit memory fence (scope=wg|agent|system, sem=acq|rel|acq_rel)
+  OP_CLAIM_TICKET,// persistent kernel atomic ticket role claim
+  OP_CLAIM_TILE   // persistent kernel atomic dynamic tile claim
 };
+enum FenceScope : uint8_t { FENCE_WG = 0, FENCE_AGENT = 1, FENCE_SYSTEM = 2 };
+enum FenceSem : uint8_t { FENCE_ACQ = 1, FENCE_REL = 2, FENCE_ACQ_REL = 3 };
+inline uint32_t fence_aux(FenceScope sc, FenceSem sm) {
+  return ((uint32_t)sc & 0xFFu) | (((uint32_t)sm & 0xFFu) << 8);
+}
 enum BranchMode : uint32_t {
   BR_PROB = 0u,  // nlines = taken probability in basis points (0..10000)
   BR_LOOP = 1u,  // nlines = loop trip count N, addr = per-iteration address stride (bytes)
@@ -372,9 +394,17 @@ struct Inst {
   uint8_t atomic_dtype = ADT_I32;
   uint8_t atomic_scope = ASCOPE_DEVICE;
   uint8_t mem_glc = 0, mem_slc = 0, mem_dlc = 0;  // AMDGPU cache-policy modifiers
+  uint8_t has_explicit_signal = 0;  // 1 = signal=<val> explicitly specified (causal delivery on apply_done)
+  uint8_t vc_class = 0;             // 0 = VC_LATENCY (decode/sync), 1 = VC_BULK (SDMA/KV)
   uint64_t sdma_src = 0;     // SDMA put source address
   uint64_t sdma_signal_addr = 0;  // completion signal address (0 = none)
   uint64_t sdma_signal_val = 0;
+  uint64_t dst_addr2 = 0;    // OP_SDMA_BCST second destination address
+  int16_t peer_gpu2 = -1;    // OP_SDMA_BCST second destination peer GPU
+  // Persistent kernel dynamic claiming metadata (OP_CLAIM_TICKET / OP_CLAIM_TILE)
+  uint32_t claim_lbl0 = 0, claim_lbl1 = 0, claim_lbl2 = 0;
+  uint32_t claim_limit = 0;
+  uint32_t claim_stride = 0;
 };
 
 // ------------------------------------------------- control <-> data plane
@@ -393,6 +423,7 @@ struct MemReq {          // 40 bytes
   uint8_t wb;            // 1 if this request triggered a dirty L2 write-back
   uint8_t flags;         // MemFlags (MEM_SC0 | MEM_SC1 | MEM_NT)
   uint8_t iod_rem;       // 1 if request traversed on-package cross-IOD fabric
+  uint8_t vc_class = 0;  // 0 = VC_LATENCY, 1 = VC_BULK
 };
 
 struct Done {            // 24 bytes

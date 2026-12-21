@@ -203,6 +203,50 @@ def parse_microarch_output(stdout: str, arch: str, mode: str, elapsed_host_s: fl
         if sd_kv:
             fabric_telemetry["sdma"] = sd_kv
 
+    m_fn = re.search(r"\[Fence\]\s+(.+)", stdout)
+    if m_fn:
+        fn_kv = {k: int(v) for k, v in re.findall(r"([a-zA-Z0-9_]+)=(\d+)", m_fn.group(1))}
+        if fn_kv:
+            fabric_telemetry["fence"] = fn_kv
+
+    m_ps = re.search(r"\[Persistent\]\s+(.+)", stdout)
+    if m_ps:
+        ps_kv = {k: int(v) for k, v in re.findall(r"([a-zA-Z0-9_]+)=(\d+)", m_ps.group(1))}
+        if ps_kv:
+            fabric_telemetry["persistent"] = ps_kv
+
+    m_qos = re.search(r"\[FabricQoS\]\s+(.+)", stdout)
+    if m_qos:
+        qos_kv = {k: int(v) for k, v in re.findall(r"([a-zA-Z0-9_]+)=(\d+)", m_qos.group(1))}
+        if qos_kv:
+            fabric_telemetry["qos"] = qos_kv
+
+    m_ss = re.search(r"\[SDMAStages\]\s+(.+)", stdout)
+    if m_ss:
+        ss_kv = {k: int(v) for k, v in re.findall(r"([a-zA-Z0-9_]+)=(\d+)", m_ss.group(1))}
+        if ss_kv:
+            fabric_telemetry["sdma_stages"] = ss_kv
+
+    m_nu = re.search(r"\[NunaStats\]\s+(.+)", stdout)
+    if m_nu:
+        nu_kv = {k: int(v) for k, v in re.findall(r"([a-zA-Z0-9_]+)=(\d+)", m_nu.group(1))}
+        if nu_kv:
+            fabric_telemetry["nuna"] = nu_kv
+
+    m_rl = re.search(
+        r"\[RemoteLatency\]\s+count=(\d+)\s+min=(\d+)\s+p50=(\d+)\s+p99=(\d+)\s+max=(\d+)\s+dispersion=([0-9.]+)",
+        stdout,
+    )
+    if m_rl:
+        fabric_telemetry["remote_latency"] = {
+            "count": int(m_rl.group(1)),
+            "min": int(m_rl.group(2)),
+            "p50": int(m_rl.group(3)),
+            "p99": int(m_rl.group(4)),
+            "max": int(m_rl.group(5)),
+            "dispersion": float(m_rl.group(6)),
+        }
+
     links = []
     for m_lk in re.finditer(
         r"\[FabricLink\]\s+(\S+)\s+kind=(\S+)\s+bw=([0-9.]+)GB/s\s+lat=([0-9.]+)us\s+"

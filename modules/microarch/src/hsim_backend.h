@@ -29,9 +29,15 @@ struct IMemBackend {
   }
   // P3-A: submit an offload-engine (SDMA) transfer to the fabric; returns the completion cycle
   // (0 = no fabric attached).
-  virtual uint64_t fabric_submit(uint64_t now, int src, int dst, uint64_t bytes) {
-    (void)now; (void)src; (void)dst; (void)bytes;
+  virtual uint64_t fabric_submit(uint64_t now, int src, int dst, uint64_t bytes, int vc = 0) {
+    (void)now; (void)src; (void)dst; (void)bytes; (void)vc;
     return 0;
+  }
+  // Explicit agent/system release fence: flush all dirty L2 lines belonging to `xcd`.
+  virtual uint32_t flush_xcd_l2_dirty(int xcd, uint32_t now_t, uint32_t& flushed_lines) {
+    (void)xcd;
+    flushed_lines = 0;
+    return now_t;
   }
 };
 
@@ -104,6 +110,34 @@ class CpuBackend : public IMemBackend {
 #ifdef HSIM_CHECK_ORDER
     for (int s = 0; s < kNumStages; ++s) std::fill(last_t_[s].begin(), last_t_[s].end(), 0u);
 #endif
+  }
+
+  uint32_t flush_xcd_l2_dirty(int xcd, uint32_t now_t, uint32_t& flushed_lines) override {
+    flushed_lines = 0;
+    if (xcd < 0 || xcd >= c_.n_xcd()) return now_t;
+    const size_t per_xcd = (size_t)c_.l2_sets * (size_t)c_.l2_ways;
+    const size_t start = (size_t)xcd * per_xcd;
+    const size_t end = std::min(l2_.size(), start + per_xcd);
+    const uint32_t base_cu = (uint32_t)xcd * (uint32_t)c_.cu_per_xcd;
+    const uint32_t ch = (uint32_t)std::max(1, c_.l2_channels);
+    const uint32_t wb_cyc = (uint32_t)std::max(1, c_.l2_wb_cycles);
+    for (size_t i = start; i < end; ++i) {
+      CacheLine& ln = l2_[i];
+      if (ln.tag == NO_TAG || (ln.last_use & DIRTY_BIT) == 0u) continue;
+      ln.last_use &= ~DIRTY_BIT;
+      if (c_.l2_wb_ic && !c_.zero_io_limit) {
+        MemReq dummy{};
+        dummy.cu = (uint16_t)base_cu;
+        dummy.gseq = (1ull << 62) | (uint64_t)i;
+        const uint64_t vaddr = ln.tag * (uint64_t)c_.line_bytes;
+        const uint32_t wb_t = now_t + (uint32_t)c_.l2_lat + (flushed_lines * wb_cyc) / ch;
+        pool_.push_back(make_wb_req(c_, dummy, vaddr, wb_t));
+      }
+      ++flushed_lines;
+    }
+    if (flushed_lines == 0 || c_.zero_io_limit) return now_t;
+    const uint32_t drain_cyc = (flushed_lines * wb_cyc + ch - 1u) / ch;
+    return now_t + (uint32_t)c_.l2_lat + drain_cyc + (uint32_t)c_.fabric_lat + (uint32_t)c_.ic_lat;
   }
 
   void advance(const std::vector<MemReq>& nr, uint32_t B, std::vector<Done>& done) override {
@@ -384,6 +418,10 @@ class FabricFeedbackBackend : public IMemBackend {
     req_info_.clear();
     atomic_meta_.clear();
     fabric_requests_ = fabric_stalled_ = scoreboard_stall_cycles_ = 0;
+    nuna_cross_iod_reqs_ = nuna_local_iod_reqs_ = nuna_hop_cycles_ = 0;
+    remote_lats_.clear();
+    nuna_min_lat_ = UINT64_MAX;
+    nuna_max_lat_ = 0;
   }
   void annotate_atomic(uint64_t gseq, uint8_t op, uint8_t dtype, uint8_t scope, bool if_unit) override {
     // Called from parallel per-XCD windows: the metadata map and the fabric are shared state.
@@ -391,10 +429,15 @@ class FabricFeedbackBackend : public IMemBackend {
     if (atomic_meta_.size() > kPruneThreshold) atomic_meta_.clear();
     atomic_meta_[gseq] = AtomicMeta{op, dtype, scope, if_unit};
   }
-  uint64_t fabric_submit(uint64_t now, int src, int dst, uint64_t bytes) override {
+  uint64_t fabric_submit(uint64_t now, int src, int dst, uint64_t bytes, int vc = 0) override {
     std::lock_guard<std::mutex> lk(mu_);
-    if (topo_) return topo_->submit(now, src, dst, bytes);
+    if (c_.zero_io_limit) return now;
+    if (topo_) return topo_->submit(now, src, dst, bytes, vc);
     return fabric_.submit(now, bytes);
+  }
+  uint32_t flush_xcd_l2_dirty(int xcd, uint32_t now_t, uint32_t& flushed_lines) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return inner_ ? inner_->flush_xcd_l2_dirty(xcd, now_t, flushed_lines) : now_t;
   }
   void advance(const std::vector<MemReq>& nr, uint32_t B, std::vector<Done>& done) override {
     std::lock_guard<std::mutex> lk(mu_);
@@ -411,10 +454,13 @@ class FabricFeedbackBackend : public IMemBackend {
       ReqInfo info;
       info.bytes = (uint64_t)c_.line_bytes;
       info.stamp = advance_stamp_;
+      info.issue_t = r.t;
       info.src = (int)gpu_of_cu(c_, r.cu);
       info.dst = (int)home_gpu(c_, r.addr);
+      info.cu = r.cu;
       info.addr = r.addr;
       info.is_atomic = (r.kind == REQ_ATOMIC);
+      info.vc = r.vc_class;
       auto am = atomic_meta_.find(r.gseq);
       if (am != atomic_meta_.end()) {
         info.if_unit = am->second.if_unit;
@@ -423,7 +469,7 @@ class FabricFeedbackBackend : public IMemBackend {
       req_info_[r.gseq] = info;
     }
     inner_->advance(nr, B, done);
-    const uint64_t now = clock_ ? clock_->now() : (uint64_t)B;
+    if (c_.zero_io_limit) return;
     for (Done& d : done) {
       if (!d.remote) continue;
       auto it = req_info_.find(d.gseq);
@@ -431,15 +477,49 @@ class FabricFeedbackBackend : public IMemBackend {
       const ReqInfo info = it->second;
       req_info_.erase(it);
       uint64_t fd;
+      const uint64_t submit_t = info.issue_t > 0 ? info.issue_t : (clock_ ? clock_->now() : (uint64_t)B);
       if (topo_ && info.is_atomic && info.if_unit) {
         // MI300/MI350: remote atomicRMW executes in Infinity Fabric, serialized per (dst, line).
-        fd = topo_->submit_atomic(now, info.src, info.dst,
+        fd = topo_->submit_atomic(submit_t, info.src, info.dst,
                                   (uint64_t)(info.addr / (uint64_t)c_.line_bytes), info.bytes,
                                   (uint64_t)std::max(0, c_.atomic_if_exec_cyc));
       } else if (topo_) {
-        fd = topo_->submit(now, info.src, info.dst, info.bytes);
+        fd = topo_->submit(submit_t, info.src, info.dst, info.bytes, info.vc);
       } else {
-        fd = fabric_.submit(now, info.bytes);
+        fd = fabric_.submit(submit_t, info.bytes);
+      }
+      if (c_.nuna_iods > 1 && !c_.zero_io_limit) {
+        const int xpg = std::max(1, c_.xcd_per_gpu);
+        const int cpx = std::max(1, c_.cu_per_xcd);
+        const int src_xcd = (int)(info.cu / (uint32_t)cpx) % xpg;
+        const int src_iod = (src_xcd * c_.nuna_iods) / xpg;
+        int egress_iod = src_iod;
+        if (c_.nuna_port_hash != 1) {
+          egress_iod = (int)((info.addr / (uint64_t)std::max(1, c_.line_bytes)) % (uint64_t)c_.nuna_iods);
+          if (c_.nuna_nps == 2) {
+            if (c_.nuna_iods >= 4) {
+              egress_iod = (src_iod / 2) * 2 + (egress_iod % 2);
+            } else {
+              egress_iod = src_iod;  // NPS2 on 2-IOD pools per IOD
+            }
+          } else if (c_.nuna_nps >= 4) {
+            egress_iod = src_iod;
+          }
+        }
+        const int diff = std::abs(egress_iod - src_iod);
+        const int hops = std::min(diff, c_.nuna_iods - diff);
+        const uint64_t cu_skew = (uint64_t)(info.cu % (uint32_t)cpx) * (uint64_t)(c_.nuna_port_hash == 0 ? 4u : 1u);
+        const uint64_t nuna_pen = (uint64_t)hops * (uint64_t)std::max(0, c_.nuna_hop_cyc) + cu_skew;
+        fd += nuna_pen;
+        if (hops > 0) ++nuna_cross_iod_reqs_;
+        else ++nuna_local_iod_reqs_;
+        nuna_hop_cycles_ += nuna_pen;
+      }
+      if (c_.remote_lat_stats && fd >= submit_t) {
+        const uint64_t lat = fd - submit_t;
+        if (remote_lats_.size() < kMaxRemoteLatSamples) remote_lats_.push_back(lat);
+        if (lat < nuna_min_lat_) nuna_min_lat_ = lat;
+        if (lat > nuna_max_lat_) nuna_max_lat_ = lat;
       }
       fabric_requests_++;
       if (fd > d.t) {
@@ -452,6 +532,22 @@ class FabricFeedbackBackend : public IMemBackend {
   uint64_t fabric_requests() const { return fabric_requests_; }
   uint64_t fabric_stalled() const { return fabric_stalled_; }
   uint64_t scoreboard_stall_cycles() const { return scoreboard_stall_cycles_; }
+  uint64_t nuna_cross_iod_reqs() const { return nuna_cross_iod_reqs_; }
+  uint64_t nuna_local_iod_reqs() const { return nuna_local_iod_reqs_; }
+  uint64_t nuna_hop_cycles() const { return nuna_hop_cycles_; }
+  void compute_remote_lat_summary(uint64_t& count, uint64_t& p50, uint64_t& p99,
+                                  uint64_t& min_v, uint64_t& max_v) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    count = (uint64_t)remote_lats_.size();
+    if (remote_lats_.empty()) { p50 = p99 = min_v = max_v = 0; return; }
+    std::vector<uint64_t> tmp = remote_lats_;
+    std::sort(tmp.begin(), tmp.end());
+    min_v = nuna_min_lat_ == UINT64_MAX ? tmp.front() : nuna_min_lat_;
+    max_v = nuna_max_lat_;
+    p50 = tmp[tmp.size() / 2];
+    const size_t i99 = std::min(tmp.size() - 1, (size_t)((double)tmp.size() * 0.99));
+    p99 = tmp[i99];
+  }
   const CycleFabric& fabric() const { return fabric_; }
 
  private:
@@ -462,11 +558,14 @@ class FabricFeedbackBackend : public IMemBackend {
   struct ReqInfo {
     uint64_t bytes = 0;
     uint64_t stamp = 0;
+    uint64_t issue_t = 0;
+    uint32_t cu = 0;
     int src = 0;
     int dst = 0;
     uint64_t addr = 0;
     bool is_atomic = false;
     bool if_unit = false;
+    uint8_t vc = 0;
   };
   Config c_;
   std::unique_ptr<IMemBackend> inner_;
@@ -479,7 +578,11 @@ class FabricFeedbackBackend : public IMemBackend {
   uint64_t advance_stamp_ = 0;
   static constexpr size_t kPruneThreshold = 8192;
   static constexpr uint64_t kPruneWindow = 4096;
+  static constexpr size_t kMaxRemoteLatSamples = 65536;
   uint64_t fabric_requests_ = 0, fabric_stalled_ = 0, scoreboard_stall_cycles_ = 0;
+  uint64_t nuna_cross_iod_reqs_ = 0, nuna_local_iod_reqs_ = 0, nuna_hop_cycles_ = 0;
+  std::vector<uint64_t> remote_lats_;
+  uint64_t nuna_min_lat_ = UINT64_MAX, nuna_max_lat_ = 0;
 };
 
 std::unique_ptr<IMemBackend> make_cpu_backend(const Config& c);

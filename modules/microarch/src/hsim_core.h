@@ -47,7 +47,11 @@ struct Stats {
   uint64_t stall_event = 0;      // waves blocked on an event-driven spin wait (signal / flag)
   uint64_t ev_waits = 0, ev_wakes = 0, ev_timeouts = 0, ev_polls = 0, signal_writes = 0;
   uint64_t sdma_ops = 0, sdma_bytes = 0, sdma_stall_cycles = 0;
+  uint64_t sdma_ctrl_cycles = 0, sdma_sched_cycles = 0, sdma_copy_cycles = 0, sdma_sync_cycles = 0;
+  uint64_t sdma_bcst_ops = 0, sdma_atomic_ops = 0;
   uint64_t atomic_if_reqs = 0, atomic_downgraded = 0, atomic_unsupported = 0;
+  uint64_t fence_insts = 0, fence_wb_lines = 0, stall_fence = 0;
+  uint64_t tickets_claimed = 0, tiles_claimed = 0;
   uint64_t rf_bank_conflicts = 0, wb_bank_conflicts = 0, oc_dispatched = 0;
   uint64_t sqc_hit = 0, sqc_miss = 0, sqc_pf = 0, sl1_hit = 0, sl1_miss = 0, simt_div_branches = 0;
   uint64_t branches_taken = 0, branches_not_taken = 0, dyn_addr_replayed = 0;
@@ -128,6 +132,11 @@ struct Stats {
     chk_u("dyn_addr_wraps", dyn_addr_wraps, o.dyn_addr_wraps);
     chk_u("dyn_addr_unique", dyn_addr_unique, o.dyn_addr_unique);
     chk_u("ctas_completed", ctas_completed, o.ctas_completed);
+    chk_u("fence_insts", fence_insts, o.fence_insts);
+    chk_u("fence_wb_lines", fence_wb_lines, o.fence_wb_lines);
+    chk_u("stall_fence", stall_fence, o.stall_fence);
+    chk_u("tickets_claimed", tickets_claimed, o.tickets_claimed);
+    chk_u("tiles_claimed", tiles_claimed, o.tiles_claimed);
     const double dtol = 1e-6 * std::max(1.0, std::max(std::fabs(dyn_time_ns), std::fabs(o.dyn_time_ns)));
     if (std::fabs(dyn_time_ns - o.dyn_time_ns) > dtol)
       m.push_back("dyn_time_ns: " + std::to_string(dyn_time_ns) + " != " + std::to_string(o.dyn_time_ns));
@@ -225,6 +234,8 @@ class Sim {
   void add_external_signal(uint32_t t, uint64_t addr, uint8_t mode, uint64_t val) {
     schedule_signal(t, addr, mode, val);
   }
+  struct TilePlan { uint32_t expected_sends = 0; uint32_t dst_gpu = 0; uint64_t weight_off = 0; };
+  void set_routing_plan(const std::vector<TilePlan>& plan) { routing_plan_ = plan; }
 
   void load(const std::vector<std::vector<Inst>>& traces, int wg_size = 0) {
     grid_mode_ = false;
@@ -418,12 +429,33 @@ class Sim {
       return std::chrono::duration<double, std::milli>(ProfClk::now() - a).count();
     };
     while (alive > 0) {
-      // P2/P3-A: apply signal writes deferred from the previous parallel window, then fire due
-      // signal events and resume event-blocked waves before dispatching the next window.
+      // P2/P3-A: apply signal writes and explicit agent/system fences deferred from the previous
+      // parallel window, then fire due signal events and resume blocked waves.
       drain_sig_writes();
+      drain_fence_reqs(tot);
       process_events(cycle);
       if (force_wake_deadlock(cycle)) {
         std::fprintf(stderr, "WARN: all alive waves blocked on event waits with no pending signal; forced wake\n");
+      }
+      // Idle-spin fast-forward: if every alive wave is parked in a pure blocking event wait
+      // (no poll interval) and no memory requests are in flight, jump straight to next event.
+      if (inflight_cnt_ == 0 && !events_.empty()) {
+        const int ev_w = count_event_waiters();
+        if (ev_w > 0 && ev_w == alive) {
+          bool all_pure_block = true;
+          for (int w = 0; w < nw_; ++w) {
+            const Wave& Ww = waves_[w];
+            if (!Ww.done && Ww.ev_wait && Ww.ev_wake_t != INF32) { all_pure_block = false; break; }
+          }
+          if (all_pure_block) {
+            const uint32_t nh = next_event_horizon(cycle);
+            if (nh != INF32 && nh > cycle) {
+              cycle = nh;
+              if (clock_) clock_->advance_to(cycle);
+              process_events(cycle);
+            }
+          }
+        }
       }
       uint32_t step = W;
       if (has_pending_events()) {
@@ -553,15 +585,24 @@ class Sim {
       tot.sdma_ops += x.S.sdma_ops;
       tot.sdma_bytes += x.S.sdma_bytes;
       tot.sdma_stall_cycles += x.S.sdma_stall_cycles;
+      tot.sdma_ctrl_cycles += x.S.sdma_ctrl_cycles;
+      tot.sdma_sched_cycles += x.S.sdma_sched_cycles;
+      tot.sdma_copy_cycles += x.S.sdma_copy_cycles;
+      tot.sdma_sync_cycles += x.S.sdma_sync_cycles;
+      tot.sdma_bcst_ops += x.S.sdma_bcst_ops;
+      tot.sdma_atomic_ops += x.S.sdma_atomic_ops;
       tot.signal_writes += x.S.signal_writes;
       tot.atomic_if_reqs += x.S.atomic_if_reqs;
       tot.atomic_downgraded += x.S.atomic_downgraded;
       tot.atomic_unsupported += x.S.atomic_unsupported;
+      tot.fence_insts += x.S.fence_insts;
     }
     tot.ev_wakes += ev_stats_.ev_wakes;
     tot.ev_timeouts += ev_stats_.ev_timeouts;
     tot.ev_polls += ev_stats_.ev_polls;
     tot.signal_writes += ev_stats_.signal_writes;
+    tot.tickets_claimed += ev_stats_.tickets_claimed;
+    tot.tiles_claimed += ev_stats_.tiles_claimed;
     const uint64_t launch_add = (c_.launch_cyc > 0 && tot.ctas_completed > 0) ? (uint64_t)c_.launch_cyc : 0ull;
     tot.cycles = (uint64_t)mx + launch_add;
     if (c_.cal.pwr.enabled && c_.tdp_watts > 0.0 && tot.cycles > 0) {
@@ -605,6 +646,8 @@ class Sim {
     uint32_t nop_until = 0;
     // Event-driven spin wait (BR_EVENT): wave blocks until the watched signal satisfies the condition
     bool ev_wait = false;
+    bool at_fence = false;
+    bool claim_wait = false;
     uint32_t ev_wake_t = 0;    // earliest re-check cycle (poll interval; INF32 = pure block)
     uint32_t ev_deadline = 0;  // timeout cycle (INF32 = none)
     uint32_t ev_pc = 0;        // pc of the blocking CBR
@@ -675,7 +718,7 @@ class Sim {
                const std::vector<uint64_t>* addrs = nullptr) {
       tr = trace; dyn_addrs = addrs; dyn_addr_idx = 0; wave_seed = seed;
       pc = 0; done = false; at_barrier = false; prio = 0; barrier_ready = 0; nop_until = 0;
-      ev_wait = false; ev_wake_t = 0; ev_deadline = 0; ev_pc = 0; ev_tgt = 0;
+      ev_wait = false; at_fence = false; claim_wait = false; ev_wake_t = 0; ev_deadline = 0; ev_pc = 0; ev_tgt = 0;
       ev_addr = 0; ev_val = 0; ev_op = WAIT_GE; ev_poll = 0;
       finish = 0; wg_idx = wg; loop_depth = 0; loop_addr_off = 0;
       br_state_cnt = 0; total_branches = 0;
@@ -730,7 +773,34 @@ class Sim {
     uint32_t simd_issue_free[4] = {0, 0, 0, 0};
     int fetch_rr = 0;
   };
-  struct Pend { std::vector<Waiter> w; int l1_idx = -1; uint64_t tag = 0; int mshr_cu = -1; uint8_t cache_kind = 0; };
+  struct Pend {
+    std::vector<Waiter> w;
+    int l1_idx = -1;
+    uint64_t tag = 0;
+    int mshr_cu = -1;
+    uint8_t cache_kind = 0;
+    // Causal signal delivery (applied inside apply_done at real arrival cycle d.t)
+    uint8_t sig_mode = 0;  // 0 = none, 1 = SET (ST), 2 = ADD (ATOMIC)
+    uint64_t sig_addr = 0;
+    uint64_t sig_val = 0;
+    // Persistent kernel dynamic claiming callback (OP_CLAIM_TICKET / OP_CLAIM_TILE)
+    uint8_t claim_kind = 0;  // 0 = none, 1 = ticket, 2 = tile
+    int claim_wave = -1;
+    int claim_xcd = 0;
+    uint32_t claim_pc = 0;
+    uint32_t claim_lbl0 = 0, claim_lbl1 = 0, claim_lbl2 = 0;
+    uint32_t claim_limit = 0;
+    uint32_t claim_stride = 0;
+    uint8_t claim_xcd_stripe = 0;
+    uint64_t claim_key = 0;
+  };
+  struct FenceReq {
+    int wave = -1;
+    int xcd = 0;
+    int cu = 0;
+    uint8_t scope = FENCE_AGENT;
+    uint32_t t = 0;
+  };
   // Deferred signal write (P2/P3-A): collected inside parallel per-XCD windows and applied
   // single-threaded in `run()` so the shared signal table / event queue stay race-free.
   struct SigWrite {
@@ -747,6 +817,7 @@ class Sim {
     std::vector<CacheLine> tlb;
     std::vector<int> cta_queue;
     std::vector<SigWrite> sig;
+    std::vector<FenceReq> fences;
     size_t cta_next = 0;
     Stats S;
     int alive = 0;
@@ -882,6 +953,13 @@ class Sim {
       }
     }
   }
+  void l1_invalidate_cu(int cu) {
+    const size_t base = (size_t)cu * c_.l1_sets * c_.l1_ways;
+    const size_t end = base + (size_t)c_.l1_sets * c_.l1_ways;
+    for (size_t i = base; i < end; ++i) {
+      if (l1_[i].pend < 0) l1_[i].tag = NO_TAG;
+    }
+  }
 
   // ---------------------------------------------------------- scheduler
   enum StallReason : uint8_t {
@@ -944,12 +1022,16 @@ class Sim {
     const Wave& W = waves_[w];
     if (W.done || W.pc >= W.tr->size()) return STALL_DONE;
     if (W.at_barrier || t < W.barrier_ready) return STALL_BARRIER;
-    if (t < W.nop_until) return STALL_PIPE;
+    if (W.at_fence || W.claim_wait || t < W.nop_until) return STALL_PIPE;
     if (W.ev_wait && t < W.ev_wake_t) return STALL_EVENT;
     const Inst& in = (*W.tr)[W.pc];
     if (reg_blocked(W, in.src0, in.op, t) || reg_blocked(W, in.src1, in.op, t) ||
         reg_blocked(W, in.src2, in.op, t) || reg_blocked(W, in.src3, in.op, t)) return STALL_DEP;
     switch (in.op) {
+      case OP_FENCE:
+      case OP_CLAIM_TICKET:
+      case OP_CLAIM_TILE:
+        return vm_ok(W, 0, t) ? STALL_NONE : STALL_VMCNT;
       case OP_LD: case OP_ST: case OP_CP_ASYNC: case OP_ATOMIC: {
         if (t < vmem_free_[cu]) return STALL_PIPE;
         if (in.op == OP_LD && c_.l1_vgpr_cpl > 0 && in.dst >= 0 && t < vgpr_wb_free_[cu]) return STALL_PIPE;
@@ -1300,7 +1382,9 @@ default: return STALL_NONE;
   static bool is_ctrl_or_sync_op(uint8_t op) {
     return op == OP_WAITCNT || op == OP_CP_WAIT || op == OP_BARRIER ||
            op == OP_SETPRIO || op == OP_NOP || op == OP_BRANCH || op == OP_CBRANCH || op == OP_EXIT ||
-           op == OP_SDMA || op == OP_SDMA_QUIET;
+           op == OP_SDMA || op == OP_SDMA_QUIET || op == OP_SDMA_POLL ||
+           op == OP_SDMA_BCST || op == OP_SDMA_ATOMIC ||
+           op == OP_FENCE || op == OP_CLAIM_TICKET || op == OP_CLAIM_TILE;
   }
 
   static bool is_vector_issue_op(uint8_t op) {
@@ -1311,10 +1395,13 @@ default: return STALL_NONE;
     const Wave& W = waves_[w];
     if (W.done) return STALL_DONE;
     if (W.at_barrier || t < W.barrier_ready) return STALL_BARRIER;
-    if (t < W.nop_until) return STALL_PIPE;
+    if (W.at_fence || W.claim_wait || t < W.nop_until) return STALL_PIPE;
     if (W.ev_wait && t < W.ev_wake_t) return STALL_EVENT;
     if (is_ctrl_or_sync_op(in.op)) {
       if (W.oc_inflight > 0) return STALL_PIPE;
+      if (in.op == OP_FENCE || in.op == OP_CLAIM_TICKET || in.op == OP_CLAIM_TILE) {
+        if (!vm_ok(W, 0, t)) return STALL_VMCNT;
+      }
       if (in.op == OP_EXIT) {
         if (W.pending_wb > 0) return STALL_PIPE;
         if (W.fetch_ready_t == INF32) return STALL_IFETCH;
@@ -1649,7 +1736,7 @@ default: return STALL_NONE;
             int pid = new_pend(X, -1, 0);
             X.pends[pid].w.push_back(Waiter{u.wave, in.dst, g, dw, false});
             mshr_alloc(X, cu, pid, t);
-            push(X, x, cu, a_i, t, REQ_LD, pid, (uint32_t)i, tl1, flags);
+            push(X, x, cu, a_i, t, REQ_LD, pid, (uint32_t)i, tl1, flags, 0u, false, false, 0u, 0xFF, 0, 0, false, in.vc_class);
           } else {
             load_line_cycle(X, x, cu, u.wave, u.simd, a_i, in.dst, dw, g, t, (uint32_t)i, tl1, flags);
           }
@@ -1678,7 +1765,12 @@ default: return STALL_NONE;
           l1_invalidate(cu, a_i);
           int pid = new_pend(X, -1, 0);
           X.pends[pid].w.push_back(Waiter{u.wave, -1, g, 0, false});
-          push(X, x, cu, a_i, t, REQ_ST, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags);
+          if (in.has_explicit_signal) {
+            X.pends[pid].sig_mode = 1;
+            X.pends[pid].sig_addr = a_i;
+            X.pends[pid].sig_val = in.sdma_signal_val;
+          }
+          push(X, x, cu, a_i, t, REQ_ST, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags, 0u, false, false, 0u, 0xFF, 0, 0, false, in.vc_class, in.has_explicit_signal != 0);
         }
         vmem_q_attach(cu, W.groups[g], t);
         break;
@@ -1705,6 +1797,11 @@ default: return STALL_NONE;
           ++X.S.l1_bypass;
           int pid = new_pend(X, -1, 0);
           X.pends[pid].w.push_back(Waiter{u.wave, in.dst, g, dw, false});
+          if (in.has_explicit_signal) {
+            X.pends[pid].sig_mode = 2;
+            X.pends[pid].sig_addr = a_i;
+            X.pends[pid].sig_val = in.sdma_signal_val ? in.sdma_signal_val : 1ull;
+          }
           mshr_alloc(X, cu, pid, t);
           push_atomic(X, x, cu, a_i, t, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags, in);
         }
@@ -1951,13 +2048,55 @@ default: return STALL_NONE;
         // Offload copy engine put: no CU issue slots; completion fires the signal / destination write.
         const uint64_t nbytes = (uint64_t)in.aux;
         const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
-        const int dst_gpu = (int)home_gpu(c_, in.addr);
-        const uint32_t end = sdma_submit(gpu, t, nbytes, dst_gpu != gpu, dst_gpu);
+        const int raw_dst = (int)home_gpu(c_, in.addr);
+        const int dst_gpu = c_.force_peer_local ? gpu : raw_dst;
+        const bool has_sig = (in.sdma_signal_addr != 0) || (in.has_explicit_signal != 0);
+        const SdmaTiming st = sdma_submit_staged(gpu, t, nbytes, dst_gpu != gpu, dst_gpu, in.vc_class, has_sig);
         ++X.S.sdma_ops;
         X.S.sdma_bytes += nbytes;
+        X.S.sdma_ctrl_cycles += st.ctrl;
+        X.S.sdma_sched_cycles += st.sched;
+        X.S.sdma_copy_cycles += st.copy;
+        X.S.sdma_sync_cycles += st.sync;
         // Completion signals are deferred to the single-threaded drain (events_ is shared state).
+        if (in.sdma_signal_addr) X.sig.push_back(SigWrite{in.sdma_signal_addr, in.sdma_signal_val, st.end, 0, 0});
+        X.sig.push_back(SigWrite{in.addr, in.sdma_signal_val ? in.sdma_signal_val : 1ull, st.end, 0, 0});
+        break;
+      }
+      case OP_SDMA_BCST: {
+        const uint64_t nbytes = (uint64_t)in.aux;
+        const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
+        const int raw_d1 = (int)home_gpu(c_, in.addr);
+        const int raw_d2 = (in.peer_gpu2 >= 0) ? (int)in.peer_gpu2 : (int)home_gpu(c_, in.dst_addr2);
+        const int d1 = c_.force_peer_local ? gpu : raw_d1;
+        const int d2 = c_.force_peer_local ? gpu : raw_d2;
+        const bool has_sig = (in.sdma_signal_addr != 0) || (in.has_explicit_signal != 0);
+        const SdmaTiming st1 = sdma_submit_staged(gpu, t, nbytes, d1 != gpu, d1, in.vc_class, has_sig);
+        const SdmaTiming st2 = sdma_submit_staged(gpu, t, nbytes / 2 + (nbytes & 1), d2 != gpu, d2, in.vc_class, false);
+        const uint32_t end = umax(st1.end, st2.end);
+        ++X.S.sdma_ops;
+        ++X.S.sdma_bcst_ops;
+        X.S.sdma_bytes += nbytes * 2ull;
+        X.S.sdma_ctrl_cycles += st1.ctrl;
+        X.S.sdma_sched_cycles += st1.sched;
+        X.S.sdma_copy_cycles += (uint64_t)umax(st1.copy, st2.copy);
+        X.S.sdma_sync_cycles += st1.sync;
         if (in.sdma_signal_addr) X.sig.push_back(SigWrite{in.sdma_signal_addr, in.sdma_signal_val, end, 0, 0});
-        X.sig.push_back(SigWrite{in.addr, in.sdma_signal_val ? in.sdma_signal_val : 1ull, end, 0, 0});
+        break;
+      }
+      case OP_SDMA_ATOMIC: {
+        const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
+        const int raw_dst = (int)home_gpu(c_, in.addr);
+        const int dst_gpu = c_.force_peer_local ? gpu : raw_dst;
+        const SdmaTiming st = sdma_submit_staged(gpu, t, 64ull, dst_gpu != gpu, dst_gpu, in.vc_class, true);
+        ++X.S.sdma_ops;
+        ++X.S.sdma_atomic_ops;
+        X.S.sdma_bytes += 64ull;
+        X.S.sdma_ctrl_cycles += st.ctrl;
+        X.S.sdma_sched_cycles += st.sched;
+        X.S.sdma_copy_cycles += st.copy;
+        X.S.sdma_sync_cycles += st.sync;
+        X.sig.push_back(SigWrite{in.addr, in.sdma_signal_val ? in.sdma_signal_val : 1ull, st.end, 1, 0});
         break;
       }
       case OP_SDMA_QUIET: {
@@ -1966,6 +2105,38 @@ default: return STALL_NONE;
           W.nop_until = umax(W.nop_until, free_at);
           X.S.sdma_stall_cycles += (uint64_t)(free_at - t);
         }
+        break;
+      }
+      case OP_SDMA_POLL: {
+        const bool unknown = signal_unknown_.count(in.addr) > 0;
+        const bool sat = unknown || signal_cond(signal_peek(in.addr), in.wait_val, in.wait_op);
+        if (!sat) {
+          W.ev_wait = true;
+          W.ev_pc = cur_pc;
+          W.ev_tgt = cur_pc;
+          W.ev_addr = in.addr;
+          W.ev_val = in.wait_val;
+          W.ev_op = in.wait_op;
+          W.ev_poll = 0;
+          W.ev_wake_t = INF32;
+          W.ev_deadline = (in.wait_timeout > 0) ? (t + in.wait_timeout) : INF32;
+          ++X.S.ev_waits;
+          ++X.S.stall_event;
+          W.ibuf_cnt = 0;
+          W.ibuf_head = 0;
+          W.fetch_done = true;
+        }
+        break;
+      }
+      case OP_FENCE: {
+        const int fx = cu / c_.cu_per_xcd;
+        exec_fence(X, fx, cu, w, W, in, t, true);
+        break;
+      }
+      case OP_CLAIM_TICKET:
+      case OP_CLAIM_TILE: {
+        const int cx = cu / c_.cu_per_xcd;
+        exec_claim(X, cx, cu, w, W, cur_pc, in, t, true);
         break;
       }
       case OP_EXIT:
@@ -2574,7 +2745,7 @@ default: return STALL_NONE;
             X.pends[pid].w.push_back(Waiter{w, in.dst, g});
             mshr_alloc(X, cu, pid, t);
             if (in.dst >= 0) W.reg_ready[in.dst] = INF32;
-            push(X, x, cu, a_i, t, REQ_LD, pid, (uint32_t)i, tl1, flags);
+            push(X, x, cu, a_i, t, REQ_LD, pid, (uint32_t)i, tl1, flags, 0u, false, false, 0u, 0xFF, 0, 0, false, in.vc_class);
           } else {
             load_line(X, x, cu, w, a_i, in.dst, g, t, (uint32_t)i, tl1, flags);
           }
@@ -2600,7 +2771,12 @@ default: return STALL_NONE;
             l1_invalidate(cu, a_i);
             int pid = new_pend(X, -1, 0);
             X.pends[pid].w.push_back(Waiter{w, -1, g});
-            push(X, x, cu, a_i, t, REQ_ST, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags);
+            if (in.has_explicit_signal) {
+              X.pends[pid].sig_mode = 1;
+              X.pends[pid].sig_addr = a_i;
+              X.pends[pid].sig_val = in.sdma_signal_val;
+            }
+            push(X, x, cu, a_i, t, REQ_ST, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags, 0u, false, false, 0u, 0xFF, 0, 0, false, in.vc_class, in.has_explicit_signal != 0);
           }
           vmem_q_attach(cu, W.groups[g], t);
           break;
@@ -2608,7 +2784,14 @@ default: return STALL_NONE;
         for (int i = 0; i < nl; ++i) {
           const uint64_t a_i = line_addrs[i];
           l1_invalidate(cu, a_i);
-          push(X, x, cu, a_i, t, REQ_ST, -1, (uint32_t)i, t + (uint32_t)(i * wcpl), flags);
+          int pid = -1;
+          if (in.has_explicit_signal) {
+            pid = new_pend(X, -1, 0);
+            X.pends[pid].sig_mode = 1;
+            X.pends[pid].sig_addr = a_i;
+            X.pends[pid].sig_val = in.sdma_signal_val;
+          }
+          push(X, x, cu, a_i, t, REQ_ST, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags, 0u, false, false, 0u, 0xFF, 0, 0, false, in.vc_class, in.has_explicit_signal != 0);
         }
         break;
       }
@@ -2631,6 +2814,11 @@ default: return STALL_NONE;
           ++X.S.l1_bypass;
           int pid = new_pend(X, -1, 0);
           X.pends[pid].w.push_back(Waiter{w, in.dst, g});
+          if (in.has_explicit_signal) {
+            X.pends[pid].sig_mode = 2;
+            X.pends[pid].sig_addr = a_i;
+            X.pends[pid].sig_val = in.sdma_signal_val ? in.sdma_signal_val : 1ull;
+          }
           mshr_alloc(X, cu, pid, t);
           if (in.dst >= 0) W.reg_ready[in.dst] = INF32;
           push_atomic(X, x, cu, a_i, t, pid, (uint32_t)i, t + (uint32_t)(i * wcpl), flags, in);
@@ -2775,13 +2963,55 @@ default: return STALL_NONE;
       case OP_SDMA: {
         const uint64_t nbytes = (uint64_t)in.aux;
         const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
-        const int dst_gpu = (int)home_gpu(c_, in.addr);
-        const uint32_t end = sdma_submit(gpu, t, nbytes, dst_gpu != gpu, dst_gpu);
+        const int raw_dst = (int)home_gpu(c_, in.addr);
+        const int dst_gpu = c_.force_peer_local ? gpu : raw_dst;
+        const bool has_sig = (in.sdma_signal_addr != 0) || (in.has_explicit_signal != 0);
+        const SdmaTiming st = sdma_submit_staged(gpu, t, nbytes, dst_gpu != gpu, dst_gpu, in.vc_class, has_sig);
         ++X.S.sdma_ops;
         X.S.sdma_bytes += nbytes;
+        X.S.sdma_ctrl_cycles += st.ctrl;
+        X.S.sdma_sched_cycles += st.sched;
+        X.S.sdma_copy_cycles += st.copy;
+        X.S.sdma_sync_cycles += st.sync;
         // Completion signals are deferred to the single-threaded drain (events_ is shared state).
+        if (in.sdma_signal_addr) X.sig.push_back(SigWrite{in.sdma_signal_addr, in.sdma_signal_val, st.end, 0, 0});
+        X.sig.push_back(SigWrite{in.addr, in.sdma_signal_val ? in.sdma_signal_val : 1ull, st.end, 0, 0});
+        break;
+      }
+      case OP_SDMA_BCST: {
+        const uint64_t nbytes = (uint64_t)in.aux;
+        const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
+        const int raw_d1 = (int)home_gpu(c_, in.addr);
+        const int raw_d2 = (in.peer_gpu2 >= 0) ? (int)in.peer_gpu2 : (int)home_gpu(c_, in.dst_addr2);
+        const int d1 = c_.force_peer_local ? gpu : raw_d1;
+        const int d2 = c_.force_peer_local ? gpu : raw_d2;
+        const bool has_sig = (in.sdma_signal_addr != 0) || (in.has_explicit_signal != 0);
+        const SdmaTiming st1 = sdma_submit_staged(gpu, t, nbytes, d1 != gpu, d1, in.vc_class, has_sig);
+        const SdmaTiming st2 = sdma_submit_staged(gpu, t, nbytes / 2 + (nbytes & 1), d2 != gpu, d2, in.vc_class, false);
+        const uint32_t end = umax(st1.end, st2.end);
+        ++X.S.sdma_ops;
+        ++X.S.sdma_bcst_ops;
+        X.S.sdma_bytes += nbytes * 2ull;
+        X.S.sdma_ctrl_cycles += st1.ctrl;
+        X.S.sdma_sched_cycles += st1.sched;
+        X.S.sdma_copy_cycles += (uint64_t)umax(st1.copy, st2.copy);
+        X.S.sdma_sync_cycles += st1.sync;
         if (in.sdma_signal_addr) X.sig.push_back(SigWrite{in.sdma_signal_addr, in.sdma_signal_val, end, 0, 0});
-        X.sig.push_back(SigWrite{in.addr, in.sdma_signal_val ? in.sdma_signal_val : 1ull, end, 0, 0});
+        break;
+      }
+      case OP_SDMA_ATOMIC: {
+        const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
+        const int raw_dst = (int)home_gpu(c_, in.addr);
+        const int dst_gpu = c_.force_peer_local ? gpu : raw_dst;
+        const SdmaTiming st = sdma_submit_staged(gpu, t, 64ull, dst_gpu != gpu, dst_gpu, in.vc_class, true);
+        ++X.S.sdma_ops;
+        ++X.S.sdma_atomic_ops;
+        X.S.sdma_bytes += 64ull;
+        X.S.sdma_ctrl_cycles += st.ctrl;
+        X.S.sdma_sched_cycles += st.sched;
+        X.S.sdma_copy_cycles += st.copy;
+        X.S.sdma_sync_cycles += st.sync;
+        X.sig.push_back(SigWrite{in.addr, in.sdma_signal_val ? in.sdma_signal_val : 1ull, st.end, 1, 0});
         break;
       }
       case OP_SDMA_QUIET: {
@@ -2790,6 +3020,33 @@ default: return STALL_NONE;
           W.nop_until = umax(W.nop_until, free_at);
           X.S.sdma_stall_cycles += (uint64_t)(free_at - t);
         }
+        break;
+      }
+      case OP_SDMA_POLL: {
+        const bool unknown = signal_unknown_.count(in.addr) > 0;
+        const bool sat = unknown || signal_cond(signal_peek(in.addr), in.wait_val, in.wait_op);
+        if (!sat) {
+          W.ev_wait = true;
+          W.ev_pc = cur_pc;
+          W.ev_tgt = cur_pc;
+          W.ev_addr = in.addr;
+          W.ev_val = in.wait_val;
+          W.ev_op = in.wait_op;
+          W.ev_poll = 0;
+          W.ev_wake_t = INF32;
+          W.ev_deadline = (in.wait_timeout > 0) ? (t + in.wait_timeout) : INF32;
+          ++X.S.ev_waits;
+          ++X.S.stall_event;
+        }
+        break;
+      }
+      case OP_FENCE: {
+        exec_fence(X, x, cu, w, W, in, t, false);
+        break;
+      }
+      case OP_CLAIM_TICKET:
+      case OP_CLAIM_TILE: {
+        exec_claim(X, x, cu, w, W, cur_pc, in, t, false);
         break;
       }
       case OP_EXIT:
@@ -2862,16 +3119,25 @@ default: return STALL_NONE;
       std::exit(1);
     }
     X.pends[id].l1_idx = l1_idx; X.pends[id].tag = tag; X.pends[id].w.clear(); X.pends[id].mshr_cu = -1; X.pends[id].cache_kind = 0;
+    X.pends[id].sig_mode = 0; X.pends[id].sig_addr = 0; X.pends[id].sig_val = 0;
+    X.pends[id].claim_kind = 0; X.pends[id].claim_wave = -1; X.pends[id].claim_xcd = 0;
+    X.pends[id].claim_pc = 0; X.pends[id].claim_lbl0 = 0; X.pends[id].claim_lbl1 = 0; X.pends[id].claim_lbl2 = 0;
+    X.pends[id].claim_limit = 0; X.pends[id].claim_stride = 0; X.pends[id].claim_xcd_stripe = 0; X.pends[id].claim_key = 0;
     return id;
   }
 
   void push(XCtx& X, int x, int cu, uint64_t addr, uint32_t t, ReqKind k, int pid, uint32_t sub,
             uint32_t tl1 = 0, uint8_t flags = MEM_NONE, uint32_t pre_tlb_pen = 0, bool tlb_done = false,
             bool bypass_utcl1 = false, uint32_t src_tag = 0,
-            uint8_t aop = 0xFF, uint8_t adtype = 0, uint8_t ascope = 0, bool aif = false) {
+            uint8_t aop = 0xFF, uint8_t adtype = 0, uint8_t ascope = 0, bool aif = false,
+            uint8_t vc_class = 0, bool defer_signal = false) {
+    if (c_.force_peer_local) {
+      const uint64_t va_mask = (1ull << c_.gpu_shift) - 1ull;
+      addr = ((uint64_t)gpu_of_cu(c_, (uint32_t)cu) << c_.gpu_shift) | (addr & va_mask);
+    }
     const uint32_t t_eff = tl1 > t ? tl1 : t;
-    const uint32_t tlb_pen = tlb_done ? pre_tlb_pen
-        : ((!bypass_utcl1 && c_.utcl1_entries > 0) ? utcl1_lookup(X, cu, addr, t_eff) : tlb_lookup(X, addr, t_eff));
+    const uint32_t tlb_pen = c_.zero_io_limit ? 0u : (tlb_done ? pre_tlb_pen
+        : ((!bypass_utcl1 && c_.utcl1_entries > 0) ? utcl1_lookup(X, cu, addr, t_eff) : tlb_lookup(X, addr, t_eff)));
     if (flags & MEM_NT) ++X.S.nt_reqs;
     MemReq r;
     r.addr = addr;
@@ -2880,15 +3146,15 @@ default: return STALL_NONE;
              (((uint64_t)(src_tag & 0x3u)) << 16) | (uint64_t)(sub & 0xFFFFu);
     r.dep = NO_TAG;
     const uint32_t l1_pen = (src_tag == 0u) ? (uint32_t)c_.l1_lat : 0u;
-    r.t = t_eff + tlb_pen + l1_pen + (uint32_t)c_.noc_lat;
+    r.t = t_eff + tlb_pen + l1_pen + (c_.zero_io_limit ? 0u : (uint32_t)c_.noc_lat);
     r.ctx_id = (pid >= 0) ? (((uint32_t)x << 20) | (uint32_t)pid) : NO_CTX;
-    r.cu = (uint16_t)cu; r.kind = (uint8_t)k; r.stage = ST_L2; r.level = 0;
-    r.wb = 0; r.flags = flags; r.iod_rem = 0;
+    r.cu = (uint16_t)cu; r.kind = (uint8_t)k; r.stage = c_.zero_io_limit ? ST_DONE : ST_L2; r.level = c_.zero_io_limit ? 2 : 0;
+    r.wb = 0; r.flags = flags; r.iod_rem = 0; r.vc_class = vc_class;
     X.out.push_back(r);
-    if (k == REQ_ST) {
+    if (k == REQ_ST && !defer_signal) {
       SigWrite s;
       s.addr = addr;
-      s.unknown = 1;  // store payload unknown: any waiter on this address is satisfied
+      s.unknown = 1;  // legacy trace-driven store without explicit signal= value
       X.sig.push_back(s);
       ++X.S.signal_writes;
     }
@@ -2898,11 +3164,11 @@ default: return STALL_NONE;
   // Atomic push with P2 metadata (scope downgrade on coarse-grained memory + IF atomic-unit flag).
   void push_atomic(XCtx& X, int x, int cu, uint64_t addr, uint32_t t, int pid, uint32_t sub,
                    uint32_t tl1, uint8_t flags, const Inst& in) {
-    note_mem_write(X, addr, in);
+    if (!in.has_explicit_signal) note_mem_write(X, addr, in);
     const uint8_t scope = effective_atomic_scope(in, X);
     const bool if_unit = atomic_if_unit(in, scope, X);
     push(X, x, cu, addr, t, REQ_ATOMIC, pid, sub, tl1, flags, 0u, false, false, 0u,
-         in.atomic_op, in.atomic_dtype, scope, if_unit);
+         in.atomic_op, in.atomic_dtype, scope, if_unit, in.vc_class, in.has_explicit_signal != 0);
   }
 
   void count_done(const Done& d, Stats& S) {
@@ -2969,6 +3235,47 @@ default: return STALL_NONE;
       auto& arr = (p.cache_kind == 1) ? sqc_ : ((p.cache_kind == 2) ? sl1_ : l1_);
       L1Line& L = arr[p.l1_idx];
       if (L.tag == p.tag && L.pend == pid) { L.ready = d.t; L.pend = -1; }
+    }
+    // Causal signal delivery: schedule the signal at the real arrival cycle d.t.
+    if (p.sig_mode != 0) {
+      schedule_signal(d.t, p.sig_addr, (p.sig_mode == 2) ? 1 : 0, p.sig_val);
+    }
+    // Persistent kernel dynamic claiming (OP_CLAIM_TICKET / OP_CLAIM_TILE):
+    // single-threaded arrival order determines the returned ticket / tile index.
+    if (p.claim_kind != 0 && p.claim_wave >= 0 && p.claim_wave < nw_) {
+      Wave& Wc = waves_[p.claim_wave];
+      uint32_t next_pc = p.claim_pc + 1u;
+      if (p.claim_kind == 1) {
+        const uint64_t ticket = claim_counters_[p.claim_key]++;
+        ++ev_stats_.tickets_claimed;
+        if (ticket == 0) next_pc = p.claim_lbl0;
+        else if (ticket <= (uint64_t)p.claim_limit) next_pc = p.claim_lbl1;
+        else next_pc = p.claim_lbl2;
+      } else {
+        const uint64_t tile = claim_counters_[p.claim_key]++;
+        ++ev_stats_.tiles_claimed;
+        if (tile >= (uint64_t)p.claim_limit) {
+          next_pc = p.claim_lbl0;  // done label
+        } else {
+          if (tile < routing_plan_.size() && routing_plan_[tile].weight_off > 0) {
+            Wc.loop_addr_off = routing_plan_[tile].weight_off;
+          } else {
+            Wc.loop_addr_off = tile * (uint64_t)p.claim_stride;
+          }
+          next_pc = p.claim_pc + 1u;
+        }
+      }
+      Wc.claim_wait = false;
+      Wc.nop_until = umax(Wc.nop_until, d.t);
+      if (c_.cycle_mode) {
+        Wc.ibuf_cnt = 0;
+        Wc.ibuf_head = 0;
+        Wc.fetch_pc = next_pc;
+        Wc.fetch_done = (Wc.tr == nullptr || next_pc >= Wc.tr->size());
+        Wc.fetch_ready_t = d.t + (uint32_t)std::max(1, c_.branch_flush_lat);
+      } else {
+        Wc.pc = next_pc;
+      }
     }
     p.w.clear();
     X.freelist.push_back(pid);
@@ -3102,36 +3409,152 @@ default: return STALL_NONE;
     return true;
   }
 
+  void exec_fence(XCtx& X, int x, int cu, int w, Wave& W, const Inst& in, uint32_t t, bool cycle_mode) {
+    ++X.S.fence_insts;
+    const uint8_t scope = (uint8_t)(in.aux & 0xFFu);
+    const uint8_t sem = (uint8_t)((in.aux >> 8) & 0xFFu);
+    if (sem & FENCE_ACQ) l1_invalidate_cu(cu);
+    if (scope == FENCE_WG) {
+      W.nop_until = umax(W.nop_until, t + 4u);
+      return;
+    }
+    if (sem & FENCE_REL) {
+      X.fences.push_back(FenceReq{w, x, cu, scope, t});
+      W.at_fence = true;
+      if (cycle_mode) {
+        W.ibuf_cnt = 0;
+        W.ibuf_head = 0;
+        W.fetch_pc = (W.fetch_pc > 0) ? W.fetch_pc : 0;
+      }
+    } else if (scope == FENCE_SYSTEM && !c_.zero_io_limit) {
+      const uint32_t pen = (uint32_t)std::max(0, c_.coh_probe_lat);
+      W.nop_until = umax(W.nop_until, t + pen);
+    }
+  }
+
+  void exec_claim(XCtx& X, int x, int cu, int w, Wave& W, uint32_t cur_pc, const Inst& in, uint32_t t, bool cycle_mode) {
+    const uint8_t kind = (in.op == OP_CLAIM_TICKET) ? 1 : 2;
+    const uint8_t xcd_stripe = (uint8_t)((in.aux >> 16) & 1u);
+    const uint64_t eff_addr = c_.force_peer_local
+        ? (((uint64_t)gpu_of_cu(c_, (uint32_t)cu) << c_.gpu_shift) | (in.addr & ((1ull << c_.gpu_shift) - 1ull)))
+        : in.addr;
+    const uint64_t key = (kind == 2 && xcd_stripe)
+        ? (eff_addr ^ ((uint64_t)(x + 1) << 56))
+        : eff_addr;
+    int pid = new_pend(X, -1, 0);
+    X.pends[pid].claim_kind = kind;
+    X.pends[pid].claim_wave = w;
+    X.pends[pid].claim_xcd = x;
+    X.pends[pid].claim_pc = cur_pc;
+    X.pends[pid].claim_lbl0 = in.claim_lbl0;
+    X.pends[pid].claim_lbl1 = in.claim_lbl1;
+    X.pends[pid].claim_lbl2 = in.claim_lbl2;
+    X.pends[pid].claim_limit = in.claim_limit;
+    X.pends[pid].claim_stride = in.claim_stride;
+    X.pends[pid].claim_xcd_stripe = xcd_stripe;
+    X.pends[pid].claim_key = key;
+    W.claim_wait = true;
+    if (cycle_mode) {
+      W.ibuf_cnt = 0;
+      W.ibuf_head = 0;
+      W.fetch_done = true;
+    }
+    ++X.S.atomic_insts;
+    const uint8_t scope = effective_atomic_scope(in, X);
+    const bool if_unit = atomic_if_unit(in, scope, X);
+    push(X, x, cu, eff_addr, t, REQ_ATOMIC, pid, 0u, t, MEM_SC1, 0u, false, false, 0u,
+         in.atomic_op, in.atomic_dtype, scope, if_unit, 0u, /*defer_signal=*/true);
+  }
+
+  void drain_fence_reqs(Stats& tot) {
+    for (auto& X : ctx_) {
+      if (X.fences.empty()) continue;
+      for (const FenceReq& f : X.fences) {
+        uint32_t flushed = 0;
+        uint32_t done_t = f.t;
+        if (mem_) done_t = mem_->flush_xcd_l2_dirty(f.xcd, f.t, flushed);
+        if (f.scope == FENCE_SYSTEM && !c_.zero_io_limit) {
+          done_t += (uint32_t)std::max(0, c_.coh_probe_lat);
+        }
+        tot.fence_wb_lines += flushed;
+        if (done_t > f.t) tot.stall_fence += (uint64_t)(done_t - f.t);
+        if (f.wave >= 0 && f.wave < nw_) {
+          Wave& W = waves_[f.wave];
+          W.at_fence = false;
+          W.nop_until = umax(W.nop_until, done_t);
+        }
+      }
+      X.fences.clear();
+    }
+  }
+
   double sdma_bw_gbs(bool remote) const {
     if (c_.sdma_bw_gbs > 0.0) return c_.sdma_bw_gbs;
     if (remote) return c_.xgmi_raw_gbs > 0.0 ? c_.xgmi_raw_gbs * 0.7529 : 57.8;  // xGMI3 payload rate
     const double hbm = ((double)c_.hbm_channels * (double)c_.line_bytes * c_.freq_ghz) / (double)std::max(1, c_.hbm_burst);
     return 0.25 * hbm;  // SDMA share of local HBM bandwidth (calibrate via --sdma-bw)
   }
-  uint32_t sdma_submit(int gpu, uint32_t t, uint64_t nbytes, bool remote, int dst_gpu) {
-    // SDMA engines are per-GPU shared state: serialise submissions from parallel per-XCD windows.
+  struct SdmaTiming { uint32_t end = 0, ctrl = 0, sched = 0, copy = 0, sync = 0; };
+  SdmaTiming sdma_submit_staged(int gpu, uint32_t t, uint64_t nbytes, bool remote, int dst_gpu,
+                                uint8_t vc_class = 1, bool has_signal = false) {
+    // SDMA engine pool per GPU: pick earliest-free engine to model concurrent independent copies.
     std::lock_guard<std::mutex> lk(sdma_mu_);
-    if (sdma_.empty()) sdma_.assign((size_t)std::max(1, c_.sim_gpus()), SdmaEngine{});
-    const size_t gi = (size_t)std::min(std::max(0, gpu), (int)sdma_.size() - 1);
-    SdmaEngine& E = sdma_[gi];
-    const double bpc = std::max(1e-9, sdma_bw_gbs(remote) / c_.freq_ghz);
-    const uint32_t start = std::max(E.free_at, t + (uint32_t)std::max(0, c_.sdma_doorbell_cyc));
-    const uint32_t svc = (uint32_t)std::max(1.0, std::ceil((double)nbytes / bpc));
-    uint32_t end = start + svc;
-    if (remote && mem_) {
-      const uint64_t fd = mem_->fabric_submit((uint64_t)start, gpu, dst_gpu, nbytes);
-      if (fd > (uint64_t)end) end = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
+    const int n_eng = std::max(1, c_.sdma_engines);
+    const size_t total_eng = (size_t)std::max(1, c_.sim_gpus()) * (size_t)n_eng;
+    if (sdma_.size() != total_eng) sdma_.assign(total_eng, SdmaEngine{});
+    const int gi = std::min(std::max(0, gpu), std::max(1, c_.sim_gpus()) - 1);
+    const size_t base = (size_t)gi * (size_t)n_eng;
+    size_t best = base;
+    for (int e = 1; e < n_eng; ++e) {
+      if (sdma_[base + (size_t)e].free_at < sdma_[best].free_at) best = base + (size_t)e;
     }
+    SdmaEngine& E = sdma_[best];
+    SdmaTiming st;
+    if (c_.zero_io_limit) {
+      ++E.ops;
+      E.bytes += nbytes;
+      st.end = t;
+      return st;
+    }
+    const uint32_t ctrl = (uint32_t)std::max(0, c_.sdma_ctrl_cyc);
+    const uint32_t db = (uint32_t)std::max(0, c_.sdma_doorbell_cyc);
+    const uint32_t tlb = (uint32_t)std::max(0, c_.sdma_tlb_cyc);
+    const uint32_t sig = has_signal ? (uint32_t)std::max(0, c_.sdma_signal_cyc) : 0u;
+    const uint32_t ready = t + ctrl + db;
+    const uint32_t q_wait = (E.free_at > ready) ? (E.free_at - ready) : 0u;
+    const uint32_t start = ready + q_wait;
+    const double bpc = std::max(1e-9, sdma_bw_gbs(remote) / c_.freq_ghz);
+    const uint32_t svc = (uint32_t)std::max(1.0, std::ceil((double)nbytes / bpc));
+    uint32_t copy_end = start + tlb + svc;
+    if (remote && mem_) {
+      const uint64_t fd = mem_->fabric_submit((uint64_t)(start + tlb), gpu, dst_gpu, nbytes, (int)vc_class);
+      if (fd > (uint64_t)copy_end) copy_end = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
+    }
+    const uint32_t end = copy_end + sig;
     E.free_at = end;
     ++E.ops;
     E.bytes += nbytes;
-    return end;
+    st.end = end;
+    st.ctrl = ctrl;
+    st.sched = db + q_wait;
+    st.copy = (copy_end > start) ? (copy_end - start) : 0u;
+    st.sync = sig;
+    return st;
+  }
+  uint32_t sdma_submit(int gpu, uint32_t t, uint64_t nbytes, bool remote, int dst_gpu, uint8_t vc_class = 1) {
+    return sdma_submit_staged(gpu, t, nbytes, remote, dst_gpu, vc_class, false).end;
   }
   uint32_t sdma_free_at(int gpu) const {
     std::lock_guard<std::mutex> lk(sdma_mu_);
     if (sdma_.empty()) return 0u;
-    const size_t gi = (size_t)std::min(std::max(0, gpu), (int)sdma_.size() - 1);
-    return sdma_[gi].free_at;
+    const int n_eng = std::max(1, c_.sdma_engines);
+    const int gi = std::min(std::max(0, gpu), std::max(1, c_.sim_gpus()) - 1);
+    const size_t base = (size_t)gi * (size_t)n_eng;
+    uint32_t mx = 0u;
+    for (int e = 0; e < n_eng && (base + (size_t)e) < sdma_.size(); ++e) {
+      if (sdma_[base + (size_t)e].free_at > mx) mx = sdma_[base + (size_t)e].free_at;
+    }
+    return mx;
   }
 
   // Effective atomic scope / Infinity-Fabric atomic-unit eligibility (P2).
@@ -3193,8 +3616,9 @@ default: return STALL_NONE;
   void reset_event_state() {
     signal_val_.clear();
     signal_unknown_.clear();
+    claim_counters_.clear();
     events_.clear();
-    sdma_.assign((size_t)std::max(1, c_.sim_gpus()), SdmaEngine{});
+    sdma_.assign((size_t)std::max(1, c_.sim_gpus()) * (size_t)std::max(1, c_.sdma_engines), SdmaEngine{});
     coarse_granularity_ = false;
     ev_stats_ = Stats{};
   }
@@ -3223,6 +3647,8 @@ default: return STALL_NONE;
   // P2 / P3-A state
   std::unordered_map<uint64_t, uint64_t> signal_val_;
   std::unordered_map<uint64_t, uint8_t> signal_unknown_;
+  std::unordered_map<uint64_t, uint64_t> claim_counters_;
+  std::vector<TilePlan> routing_plan_;
   std::vector<SimEvent> events_;
   std::vector<SdmaEngine> sdma_;
   mutable std::mutex sdma_mu_;  // guards sdma_ (per-GPU engines shared across XCD windows)

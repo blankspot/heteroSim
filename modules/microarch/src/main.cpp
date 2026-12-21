@@ -461,10 +461,23 @@ static void print_p2a(const Stats& s) {
     std::printf("  [SDMA] ops=%llu bytes=%llu stall_cycles=%llu\n",
                 (unsigned long long)s.sdma_ops, (unsigned long long)s.sdma_bytes,
                 (unsigned long long)s.sdma_stall_cycles);
+  if (s.sdma_ctrl_cycles || s.sdma_sched_cycles || s.sdma_copy_cycles || s.sdma_sync_cycles ||
+      s.sdma_bcst_ops || s.sdma_atomic_ops)
+    std::printf("  [SDMAStages] ctrl=%llu sched=%llu copy=%llu sync=%llu | bcst=%llu atomic=%llu\n",
+                (unsigned long long)s.sdma_ctrl_cycles, (unsigned long long)s.sdma_sched_cycles,
+                (unsigned long long)s.sdma_copy_cycles, (unsigned long long)s.sdma_sync_cycles,
+                (unsigned long long)s.sdma_bcst_ops, (unsigned long long)s.sdma_atomic_ops);
   if (s.atomic_if_reqs || s.atomic_downgraded || s.atomic_unsupported)
     std::printf("  [Atomic] if_reqs=%llu downgraded=%llu unsupported=%llu\n",
                 (unsigned long long)s.atomic_if_reqs, (unsigned long long)s.atomic_downgraded,
                 (unsigned long long)s.atomic_unsupported);
+  if (s.fence_insts)
+    std::printf("  [Fence] ops=%llu wb_lines=%llu stall_cycles=%llu\n",
+                (unsigned long long)s.fence_insts, (unsigned long long)s.fence_wb_lines,
+                (unsigned long long)s.stall_fence);
+  if (s.tickets_claimed || s.tiles_claimed)
+    std::printf("  [Persistent] tickets=%llu tiles=%llu\n",
+                (unsigned long long)s.tickets_claimed, (unsigned long long)s.tiles_claimed);
 }
 
 // Parse `--fabric-feedback <bw_gbps>,<latency_us>,<credit_bytes>,<mtu_bytes>` with validation
@@ -489,10 +502,34 @@ static bool parse_fabric_spec(const std::string& spec, CycleFabricConfig& fc, st
   return true;
 }
 
+static std::vector<Sim::TilePlan> g_routing_plan;
+static bool load_routing_plan(const std::string& path, std::string& err) {
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) { err = "cannot open " + path; return false; }
+  std::stringstream ss;
+  ss << ifs.rdbuf();
+  const std::string text = ss.str();
+  hsim_io::JVal root;
+  hsim_io::JParser jp(text);
+  if (!jp.parse(root)) { err = "invalid JSON in " + path; return false; }
+  const hsim_io::JVal* arr = (root.type == hsim_io::JVal::ARR) ? &root : root.get("tiles");
+  if (!arr || arr->type != hsim_io::JVal::ARR) { err = "expected tiles array in " + path; return false; }
+  g_routing_plan.clear();
+  for (const auto& t : arr->arr) {
+    Sim::TilePlan tp;
+    tp.expected_sends = (uint32_t)hsim_io::jnum(t.get("expected_sends"), 0.0);
+    tp.dst_gpu = (uint32_t)hsim_io::jnum(t.get("dst_gpu"), 0.0);
+    tp.weight_off = (uint64_t)hsim_io::jnum(t.get("weight_off"), 0.0);
+    g_routing_plan.push_back(tp);
+  }
+  return true;
+}
+
 static Stats run_one(const Config& c, IMemBackend* be, SchedPolicy p,
                      const std::vector<std::vector<Inst>>& tr, double* ms) {
   Sim sim(c, be, p);
   sim.set_shared_clock(g_shared_clock);
+  if (!g_routing_plan.empty()) sim.set_routing_plan(g_routing_plan);
   sim.load(tr);
   inject_signals(sim);
   auto t0 = std::chrono::steady_clock::now();
@@ -505,6 +542,7 @@ static Stats run_grid(const Config& c, IMemBackend* be, SchedPolicy p,
                       const std::vector<Workgroup>& grid, double* ms) {
   Sim sim(c, be, p);
   sim.set_shared_clock(g_shared_clock);
+  if (!g_routing_plan.empty()) sim.set_routing_plan(g_routing_plan);
   sim.load_grid(grid);
   inject_signals(sim);
   auto t0 = std::chrono::steady_clock::now();
@@ -1135,8 +1173,8 @@ int main(int argc, char** argv) {
   std::string backend = "both", bench, workload = "attn", trace_path, addr_trace_path, cal_file, arch_override_json;
   std::string io_stream_path, io_out_path, io_fidelity = "flow";
   long long io_max_packets = -1;
-  std::string cosim_stream_path, cosim_out_path, fabric_spec, fabric_topology_path, signal_events_path;
-  int fabric_dcqcn = -1, fabric_pfc = -1;
+  std::string cosim_stream_path, cosim_out_path, fabric_spec, fabric_topology_path, signal_events_path, routing_plan_path;
+  int fabric_dcqcn = -1, fabric_pfc = -1, fabric_qos = -1;
   bool xgmi_explicit = false;
   bool est_4060 = false, no_cal = false;
   SchedPolicy pol = SchedPolicy::GTO;
@@ -1173,9 +1211,22 @@ int main(int argc, char** argv) {
       "                            (per (src,dst) xGMI / PCIe-NIC-Leaf-Spine hops, credit/ECN/DCQCN/PFC)\n"
       "  --fabric-dcqcn <0|1>      Override DCQCN in --fabric-topology params\n"
       "  --fabric-pfc <0|1>        Override PFC in --fabric-topology params\n"
+      "  --qos-vc-isolation <0|1>  Override QoS VC isolation (VC0=lat, VC1=bulk) in --fabric-topology\n"
       "  --signal-events <json>     Inject external signal writes [{cycle,addr,value,op=set|add}] (P3-A)\n"
+      "  --routing-plan <json>      Optional persistent-kernel tile routing plan for CLAIM_TILE\n"
       "  --sdma-bw <GB/s>           SDMA offload engine payload bandwidth (default: xGMI payload / 0.25 HBM)\n"
       "  --sdma-doorbell <cyc>      SDMA doorbell -> engine start latency\n"
+      "  --sdma-engines <N>         Number of SDMA engines per GPU (default: 16)\n"
+      "  --sdma-ctrl-cyc <N>        SDMA stage-1 command ring write cycles (default: 0)\n"
+      "  --sdma-tlb-cyc <N>         SDMA stage-3a src/dst TLB lookup cycles (default: 0)\n"
+      "  --sdma-signal-cyc <N>      SDMA stage-4 completion signal cycles (default: 0)\n"
+      "  --nuna-iods <N>            Enable NUNA multi-IOD routing (2=MI355X, 4=MI300X, 0=off)\n"
+      "  --nuna-port-hash <0|1>     0=low_bits_baseline, 1=locality_aware\n"
+      "  --nuna-nps <1|2|4>         Memory partition NPS mode for NUNA routing\n"
+      "  --nuna-hop-cyc <N>         On-package cross-IOD hop cycles (default: 60)\n"
+      "  --remote-lat-stats <0|1>   Collect remote request latency P50/P99/Max & dispersion\n"
+      "  --zero-io-limit <0|1>      Extreme self-check: zero fabric/HBM/IC delay\n"
+      "  --force-peer-local <0|1>   Ablation self-check: rewrite peer accesses to local GPU\n"
       "  --atomic-if-exec <cyc>     Infinity Fabric atomic RMW execution cycles at the home endpoint (P2)\n"
       "  --coarse-granularity <0|1> Coarse-grained memory: system-scope atomics downgrade to device scope\n"
       "  --cal-file <file.json>    Load empirical calibration JSON\n"
@@ -1343,9 +1394,21 @@ int main(int argc, char** argv) {
     else if (k == "--branch-flush") c.branch_flush_lat = v;
     else if (k == "--sdma-bw") c.sdma_bw_gbs = std::atof(vs.c_str());
     else if (k == "--sdma-doorbell") c.sdma_doorbell_cyc = v;
+    else if (k == "--sdma-ctrl-cyc") c.sdma_ctrl_cyc = std::max(0, v);
+    else if (k == "--sdma-tlb-cyc") c.sdma_tlb_cyc = std::max(0, v);
+    else if (k == "--sdma-signal-cyc") c.sdma_signal_cyc = std::max(0, v);
+    else if (k == "--sdma-engines") c.sdma_engines = std::max(1, v);
+    else if (k == "--nuna-iods") c.nuna_iods = std::max(0, v);
+    else if (k == "--nuna-port-hash") c.nuna_port_hash = (v != 0) ? 1 : 0;
+    else if (k == "--nuna-nps") c.nuna_nps = std::max(1, v);
+    else if (k == "--nuna-hop-cyc") c.nuna_hop_cyc = std::max(0, v);
+    else if (k == "--remote-lat-stats") c.remote_lat_stats = (v != 0) ? 1 : 0;
+    else if (k == "--zero-io-limit") c.zero_io_limit = (v != 0) ? 1 : 0;
+    else if (k == "--force-peer-local") c.force_peer_local = (v != 0) ? 1 : 0;
     else if (k == "--atomic-if-exec") c.atomic_if_exec_cyc = v;
     else if (k == "--coarse-granularity") c.granularity_coarse = v;
     else if (k == "--signal-events") signal_events_path = vs;
+    else if (k == "--routing-plan") routing_plan_path = vs;
     else if (k == "--io-stream") io_stream_path = vs;
     else if (k == "--io-out") io_out_path = vs;
     else if (k == "--io-fidelity") io_fidelity = vs;
@@ -1356,6 +1419,7 @@ int main(int argc, char** argv) {
     else if (k == "--fabric-topology") fabric_topology_path = vs;
     else if (k == "--fabric-dcqcn") fabric_dcqcn = v;
     else if (k == "--fabric-pfc") fabric_pfc = v;
+    else if (k == "--qos-vc-isolation") fabric_qos = v;
     else if (k == "--bench") bench = vs;
     else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); return 1; }
   }
@@ -1526,10 +1590,11 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "ERROR: --fabric-topology %s: %s\n", fabric_topology_path.c_str(), terr.c_str());
       return 1;
     }
-    if (fabric_dcqcn >= 0 || fabric_pfc >= 0) {
+    if (fabric_dcqcn >= 0 || fabric_pfc >= 0 || fabric_qos >= 0) {
       TopologyFabricParams tp = topo_fabric->params();
       if (fabric_dcqcn >= 0) tp.dcqcn = fabric_dcqcn != 0;
       if (fabric_pfc >= 0) tp.pfc = fabric_pfc != 0;
+      if (fabric_qos >= 0) tp.qos_vc_isolation = fabric_qos != 0;
       topo_fabric->set_params(tp);
     }
     std::printf("Loaded %zu fabric routes from %s (dcqcn=%d pfc=%d)\n", topo_fabric->route_count(),
@@ -1549,6 +1614,14 @@ int main(int argc, char** argv) {
       return 1;
     }
     std::printf("Loaded %zu external signal events from %s\n", g_signal_events.size(), signal_events_path.c_str());
+  }
+  if (!routing_plan_path.empty()) {
+    std::string rerr;
+    if (!load_routing_plan(routing_plan_path, rerr)) {
+      std::fprintf(stderr, "ERROR: --routing-plan %s: %s\n", routing_plan_path.c_str(), rerr.c_str());
+      return 1;
+    }
+    std::printf("Loaded %zu tile plans from %s\n", g_routing_plan.size(), routing_plan_path.c_str());
   }
   if (backend == "cpu" || backend == "both") {
     std::unique_ptr<IMemBackend> be;
@@ -1585,6 +1658,27 @@ int main(int argc, char** argv) {
                       (unsigned long long)topo_fabric->atomic_reqs(),
                       (unsigned long long)topo_fabric->atomic_serialize_cycles(),
                       (unsigned long long)topo_fabric->atomic_exec_cycles());
+        if (topo_fabric->vc0_queue_cycles() > 0 || topo_fabric->vc1_queue_cycles() > 0)
+          std::printf("  [FabricQoS] isolation=%d vc0_queue_cycles=%llu vc1_queue_cycles=%llu\n",
+                      (int)topo_fabric->params().qos_vc_isolation,
+                      (unsigned long long)topo_fabric->vc0_queue_cycles(),
+                      (unsigned long long)topo_fabric->vc1_queue_cycles());
+        if (c.nuna_iods > 1)
+          std::printf("  [NunaStats] iods=%d hash=%d nps=%d local=%llu cross=%llu hop_cycles=%llu\n",
+                      c.nuna_iods, c.nuna_port_hash, c.nuna_nps,
+                      (unsigned long long)g_fabric_backend->nuna_local_iod_reqs(),
+                      (unsigned long long)g_fabric_backend->nuna_cross_iod_reqs(),
+                      (unsigned long long)g_fabric_backend->nuna_hop_cycles());
+        if (c.remote_lat_stats) {
+          uint64_t rc = 0, rp50 = 0, rp99 = 0, rmin = 0, rmax = 0;
+          g_fabric_backend->compute_remote_lat_summary(rc, rp50, rp99, rmin, rmax);
+          if (rc > 0) {
+            const double disp = (double)rmax / (double)std::max<uint64_t>(1ull, rmin);
+            std::printf("  [RemoteLatency] count=%llu min=%llu p50=%llu p99=%llu max=%llu dispersion=%.3f\n",
+                        (unsigned long long)rc, (unsigned long long)rmin, (unsigned long long)rp50,
+                        (unsigned long long)rp99, (unsigned long long)rmax, disp);
+          }
+        }
         std::vector<TopologyFabric::LinkView> views = topo_fabric->link_views();
         std::sort(views.begin(), views.end(),
                   [](const TopologyFabric::LinkView& a, const TopologyFabric::LinkView& b) {

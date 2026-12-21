@@ -56,6 +56,7 @@ struct TopologyFabricParams {
   double alpha = 0.5;             // multiplicative decrease factor
   double pfc_quantum_us = 0.5;    // PFC pause quantum
   double pfc_headroom_frac = 0.25;  // headroom above the credit window before pausing
+  bool qos_vc_isolation = true;   // true: VC_LATENCY (0) isolated from VC_BULK (1) queueing
 };
 
 class TopologyFabric {
@@ -94,6 +95,7 @@ class TopologyFabric {
       params_.alpha = hsim_io::jnum(p->get("alpha"), params_.alpha);
       params_.pfc_quantum_us = hsim_io::jnum(p->get("pfc_quantum_us"), params_.pfc_quantum_us);
       params_.pfc_headroom_frac = hsim_io::jnum(p->get("pfc_headroom_frac"), params_.pfc_headroom_frac);
+      params_.qos_vc_isolation = hsim_io::jbool(p->get("qos_vc_isolation"), params_.qos_vc_isolation);
     }
     const hsim_io::JVal* routes = root.get("routes");
     if (!routes || routes->type != hsim_io::JVal::ARR) {
@@ -148,6 +150,10 @@ class TopologyFabric {
   void reset() {
     for (auto& L : links_) {
       L.free_at = 0;
+      L.free_at_vc[0] = 0;
+      L.free_at_vc[1] = 0;
+      L.vc_queue_cycles[0] = 0;
+      L.vc_queue_cycles[1] = 0;
       L.paused_until = 0;
       L.outstanding = 0;
       L.credits.clear();
@@ -160,6 +166,7 @@ class TopologyFabric {
     senders_.clear();
     requests_ = packets_ = tx_bytes_ = 0;
     queue_cycles_ = credit_stall_cycles_ = 0;
+    vc_queue_cycles_[0] = vc_queue_cycles_[1] = 0;
     ecn_marks_ = cnp_sent_ = pfc_frames_ = pfc_pause_cycles_ = 0;
     unrouted_ = 0;
     last_completion_ = 0;
@@ -168,8 +175,10 @@ class TopologyFabric {
   }
 
   // Evaluate one remote request; returns the cycle at which the last byte is delivered.
-  uint64_t submit(uint64_t now, int src, int dst, uint64_t bytes) {
+  // vc: 0 = VC_LATENCY (decode / sync / atomic), 1 = VC_BULK (SDMA / KV transfer)
+  uint64_t submit(uint64_t now, int src, int dst, uint64_t bytes, int vc = 0) {
     if (bytes == 0) return now;
+    const int vc_idx = (vc != 0) ? 1 : 0;
     const auto rk = std::make_pair(src, dst);
     auto it = routes_.find(rk);
     if (it == routes_.end()) {
@@ -190,7 +199,8 @@ class TopologyFabric {
       uint64_t arrive = now;
       for (size_t h = 0; h < R.links.size(); ++h) {
         Link& L = links_[(size_t)R.links[h]];
-        const uint64_t earliest = std::max(arrive, L.free_at);
+        const uint64_t link_avail = params_.qos_vc_isolation ? L.free_at_vc[vc_idx] : L.free_at;
+        const uint64_t earliest = std::max(arrive, link_avail);
         prune_credits(L, earliest);
         uint64_t start = std::max(earliest, L.paused_until);
         if (L.spec.credit_bytes > 0) {
@@ -234,12 +244,17 @@ class TopologyFabric {
           const uint64_t qd = start - arrive;
           L.queue_cycles += qd;
           queue_cycles_ += qd;
+          L.vc_queue_cycles[vc_idx] += qd;
+          vc_queue_cycles_[vc_idx] += qd;
           if (qd > L.max_queue_cycles) L.max_queue_cycles = qd;
         }
         const double rate = (h == 0 && params_.dcqcn) ? std::max(1e-3, S.rate) : 1.0;
         const uint64_t tx = (uint64_t)std::max(1.0, std::ceil((double)psz / (L.bpc * rate)));
-        L.free_at = start + tx;
-        const uint64_t done = L.free_at + L.prop;
+        // When QoS VC isolation is on, each VC tracks its own queue while preserving link wire occupancy
+        // only against same-VC traffic (plus negligible 1-packet serialization arbitration overhead for VC0).
+        L.free_at_vc[vc_idx] = start + tx;
+        L.free_at = std::max(L.free_at, start + tx);
+        const uint64_t done = start + tx + L.prop;
         L.tx_bytes += psz;
         ++L.packets;
         if (h == 0) tx_bytes_ += psz;
@@ -304,6 +319,8 @@ class TopologyFabric {
   uint64_t requests() const { return requests_; }  uint64_t packets() const { return packets_; }
   uint64_t tx_bytes() const { return tx_bytes_; }
   uint64_t queue_cycles() const { return queue_cycles_; }
+  uint64_t vc0_queue_cycles() const { return vc_queue_cycles_[0]; }
+  uint64_t vc1_queue_cycles() const { return vc_queue_cycles_[1]; }
   uint64_t credit_stall_cycles() const { return credit_stall_cycles_; }
   uint64_t ecn_marks() const { return ecn_marks_; }
   uint64_t cnp_sent() const { return cnp_sent_; }
@@ -356,6 +373,8 @@ class TopologyFabric {
     bool credit_limited = false;
     uint64_t prop = 0;  // one-way propagation cycles
     uint64_t free_at = 0;
+    uint64_t free_at_vc[2] = {0, 0};
+    uint64_t vc_queue_cycles[2] = {0, 0};
     uint64_t paused_until = 0;
     long long outstanding = 0;
     std::deque<std::pair<uint64_t, long long>> credits;  // (credit return cycle, bytes)
@@ -443,6 +462,7 @@ class TopologyFabric {
   std::map<std::pair<int, int>, Sender> senders_;
   uint64_t requests_ = 0, packets_ = 0, tx_bytes_ = 0;
   uint64_t queue_cycles_ = 0, credit_stall_cycles_ = 0;
+  uint64_t vc_queue_cycles_[2] = {0, 0};
   uint64_t ecn_marks_ = 0, cnp_sent_ = 0, pfc_frames_ = 0, pfc_pause_cycles_ = 0;
   uint64_t unrouted_ = 0, last_completion_ = 0;
   uint64_t atomic_reqs_ = 0, atomic_serialize_cycles_ = 0, atomic_exec_cycles_ = 0;
