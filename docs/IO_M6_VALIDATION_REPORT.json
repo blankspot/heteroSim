@@ -1,6 +1,6 @@
 {
   "schema": "hsim.io_m6_validation_report.v1",
-  "generated_at": "2026-12-21T04:24:16.759784+00:00",
+  "generated_at": "2026-12-21T05:11:04.639482+00:00",
   "status": "uncalibrated_estimate",
   "verification_10": {
     "schema": "hsim.io_microarch_verification.v1",
@@ -46,13 +46,13 @@
         "id": "nuna_4iod_vs_2iod_dispersion",
         "title": "NUNA 4-IOD (MI300X) vs 2-IOD (MI355X) & Locality-Aware Hash",
         "status": "pass",
-        "measured": "MI300X_4IOD(cross=1296, hop=103680) vs MI355X_2IOD(cross=864, hop=51840) vs loc_hash(cross=0)"
+        "measured": "MI300X_4IOD(cyc=109714, cross=384, hop=30720) vs MI355X_2IOD(cyc=123552, cross=256, hop=15360) vs loc_hash(cyc=106974, cross=0)"
       },
       {
         "id": "sdma_4stage_crossover_and_cmds",
-        "title": "SDMA 4-Stage Non-Copy Share (4KB vs 2MB) & BCST/ATOMIC",
+        "title": "SDMA 4-Stage Non-Copy Share, LSA->SDMA Crossover & BCST/ATOMIC",
         "status": "pass",
-        "measured": "4KB_non_copy=63.5% vs 2MB_non_copy=3.5% | bcst=4 atomic=4"
+        "measured": "4KB(LSA=9240 vs SDMA=10724, nc=63.5%) | 2MB(LSA=1676760 vs SDMA=132512, nc=3.5%) | bcst=4 atomic=4"
       },
       {
         "id": "routing_skew_and_eplb_real",
@@ -219,7 +219,9 @@
     {
       "msg_bytes": 4096,
       "sdma_cycles": 10724,
-      "lsa_cycles": 9448,
+      "lsa_cycles": 9240,
+      "winner": "LSA",
+      "sdma_speedup_vs_lsa": 0.862,
       "ctrl_cycles": 1200,
       "sched_cycles": 7200,
       "copy_cycles": 6888,
@@ -229,7 +231,9 @@
     {
       "msg_bytes": 16384,
       "sdma_cycles": 11300,
-      "lsa_cycles": 10568,
+      "lsa_cycles": 18948,
+      "winner": "SDMA",
+      "sdma_speedup_vs_lsa": 1.677,
       "ctrl_cycles": 1200,
       "sched_cycles": 7200,
       "copy_cycles": 9192,
@@ -239,7 +243,9 @@
     {
       "msg_bytes": 65536,
       "sdma_cycles": 13604,
-      "lsa_cycles": 10568,
+      "lsa_cycles": 57780,
+      "winner": "SDMA",
+      "sdma_speedup_vs_lsa": 4.247,
       "ctrl_cycles": 1200,
       "sched_cycles": 7200,
       "copy_cycles": 18408,
@@ -249,7 +255,9 @@
     {
       "msg_bytes": 262144,
       "sdma_cycles": 22820,
-      "lsa_cycles": 10568,
+      "lsa_cycles": 213600,
+      "winner": "SDMA",
+      "sdma_speedup_vs_lsa": 9.36,
       "ctrl_cycles": 1200,
       "sched_cycles": 7200,
       "copy_cycles": 55272,
@@ -259,7 +267,9 @@
     {
       "msg_bytes": 1048576,
       "sdma_cycles": 59684,
-      "lsa_cycles": 10568,
+      "lsa_cycles": 840720,
+      "winner": "SDMA",
+      "sdma_speedup_vs_lsa": 14.086,
       "ctrl_cycles": 1200,
       "sched_cycles": 7200,
       "copy_cycles": 202728,
@@ -269,7 +279,9 @@
     {
       "msg_bytes": 2097152,
       "sdma_cycles": 108836,
-      "lsa_cycles": 10568,
+      "lsa_cycles": 1676760,
+      "winner": "SDMA",
+      "sdma_speedup_vs_lsa": 15.406,
       "ctrl_cycles": 1200,
       "sched_cycles": 7200,
       "copy_cycles": 399336,
@@ -277,126 +289,127 @@
       "non_copy_pct": 2.9
     }
   ],
+  "sdma_crossover_bytes_measured": 16384,
   "nuna_matrix": [
     {
       "hardware_id": "cdna3_mi300x_xgmi",
       "iods": 4,
       "port_hash": "low_bits_baseline",
       "nps": "NPS1",
-      "cycles": 13902,
-      "wall_us": 6.62,
-      "local_iod_reqs": 432,
-      "cross_iod_reqs": 1296,
-      "hop_cycles": 103680,
-      "lat_p50": 1395,
-      "lat_p99": 1823,
-      "lat_max": 1867,
-      "dispersion": 1.963
+      "cycles": 109714,
+      "wall_us": 52.24,
+      "local_iod_reqs": 128,
+      "cross_iod_reqs": 384,
+      "hop_cycles": 30720,
+      "lat_p50": 1011,
+      "lat_p99": 1083,
+      "lat_max": 1101,
+      "dispersion": 1.158
     },
     {
       "hardware_id": "cdna3_mi300x_xgmi",
       "iods": 4,
       "port_hash": "low_bits_baseline",
       "nps": "NPS2",
-      "cycles": 13902,
-      "wall_us": 6.62,
-      "local_iod_reqs": 864,
-      "cross_iod_reqs": 864,
-      "hop_cycles": 51840,
-      "lat_p50": 1362,
-      "lat_p99": 1805,
-      "lat_max": 1867,
-      "dispersion": 1.963
+      "cycles": 108334,
+      "wall_us": 51.59,
+      "local_iod_reqs": 256,
+      "cross_iod_reqs": 256,
+      "hop_cycles": 15360,
+      "lat_p50": 1011,
+      "lat_p99": 1023,
+      "lat_max": 1053,
+      "dispersion": 1.107
     },
     {
       "hardware_id": "cdna3_mi300x_xgmi",
       "iods": 4,
       "port_hash": "nuna_locality_aware",
       "nps": "NPS1",
-      "cycles": 13902,
-      "wall_us": 6.62,
-      "local_iod_reqs": 1728,
+      "cycles": 106974,
+      "wall_us": 50.94,
+      "local_iod_reqs": 512,
       "cross_iod_reqs": 0,
       "hop_cycles": 0,
-      "lat_p50": 1335,
-      "lat_p99": 1763,
-      "lat_max": 1807,
-      "dispersion": 1.9
+      "lat_p50": 951,
+      "lat_p99": 965,
+      "lat_max": 993,
+      "dispersion": 1.044
     },
     {
       "hardware_id": "cdna3_mi300x_xgmi",
       "iods": 4,
       "port_hash": "nuna_locality_aware",
       "nps": "NPS2",
-      "cycles": 13902,
-      "wall_us": 6.62,
-      "local_iod_reqs": 1728,
+      "cycles": 106974,
+      "wall_us": 50.94,
+      "local_iod_reqs": 512,
       "cross_iod_reqs": 0,
       "hop_cycles": 0,
-      "lat_p50": 1335,
-      "lat_p99": 1763,
-      "lat_max": 1807,
-      "dispersion": 1.9
+      "lat_p50": 951,
+      "lat_p99": 965,
+      "lat_max": 993,
+      "dispersion": 1.044
     },
     {
       "hardware_id": "cdna4_mi355x_xgmi",
       "iods": 2,
       "port_hash": "low_bits_baseline",
       "nps": "NPS1",
-      "cycles": 15852,
-      "wall_us": 6.61,
-      "local_iod_reqs": 864,
-      "cross_iod_reqs": 864,
-      "hop_cycles": 51840,
-      "lat_p50": 1508,
-      "lat_p99": 1946,
-      "lat_max": 2013,
-      "dispersion": 1.854
+      "cycles": 123552,
+      "wall_us": 51.48,
+      "local_iod_reqs": 256,
+      "cross_iod_reqs": 256,
+      "hop_cycles": 15360,
+      "lat_p50": 1146,
+      "lat_p99": 1166,
+      "lat_max": 1188,
+      "dispersion": 1.094
     },
     {
       "hardware_id": "cdna4_mi355x_xgmi",
       "iods": 2,
       "port_hash": "low_bits_baseline",
       "nps": "NPS2",
-      "cycles": 15852,
-      "wall_us": 6.61,
-      "local_iod_reqs": 1728,
+      "cycles": 122232,
+      "wall_us": 50.93,
+      "local_iod_reqs": 512,
       "cross_iod_reqs": 0,
       "hop_cycles": 0,
-      "lat_p50": 1478,
-      "lat_p99": 1941,
-      "lat_max": 1953,
-      "dispersion": 1.798
+      "lat_p50": 1086,
+      "lat_p99": 1108,
+      "lat_max": 1128,
+      "dispersion": 1.039
     },
     {
       "hardware_id": "cdna4_mi355x_xgmi",
       "iods": 2,
       "port_hash": "nuna_locality_aware",
       "nps": "NPS1",
-      "cycles": 15852,
-      "wall_us": 6.61,
-      "local_iod_reqs": 1728,
+      "cycles": 122232,
+      "wall_us": 50.93,
+      "local_iod_reqs": 512,
       "cross_iod_reqs": 0,
       "hop_cycles": 0,
-      "lat_p50": 1478,
-      "lat_p99": 1941,
-      "lat_max": 1953,
-      "dispersion": 1.798
+      "lat_p50": 1086,
+      "lat_p99": 1108,
+      "lat_max": 1128,
+      "dispersion": 1.039
     },
     {
       "hardware_id": "cdna4_mi355x_xgmi",
       "iods": 2,
       "port_hash": "nuna_locality_aware",
       "nps": "NPS2",
-      "cycles": 15852,
-      "wall_us": 6.61,
-      "local_iod_reqs": 1728,
+      "cycles": 122232,
+      "wall_us": 50.93,
+      "local_iod_reqs": 512,
       "cross_iod_reqs": 0,
       "hop_cycles": 0,
-      "lat_p50": 1478,
-      "lat_p99": 1941,
-      "lat_max": 1953,
-      "dispersion": 1.798
+      "lat_p50": 1086,
+      "lat_p99": 1108,
+      "lat_max": 1128,
+      "dispersion": 1.039
     }
   ],
   "dual_batch_overlap": {
@@ -410,20 +423,20 @@
     "nuna_hop_sweep": [
       {
         "nuna_hop_cyc": 30,
-        "low_bits_cycles": 13902,
-        "locality_aware_cycles": 13902,
+        "low_bits_cycles": 108358,
+        "locality_aware_cycles": 106974,
         "locality_wins": true
       },
       {
         "nuna_hop_cyc": 60,
-        "low_bits_cycles": 13902,
-        "locality_aware_cycles": 13902,
+        "low_bits_cycles": 109714,
+        "locality_aware_cycles": 106974,
         "locality_wins": true
       },
       {
         "nuna_hop_cyc": 120,
-        "low_bits_cycles": 13902,
-        "locality_aware_cycles": 13902,
+        "low_bits_cycles": 112594,
+        "locality_aware_cycles": 106974,
         "locality_wins": true
       }
     ],

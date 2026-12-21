@@ -187,6 +187,13 @@ KERNEL_PATH_META: Dict[str, Dict[str, Any]] = {
         "uses_persistent_wg": False,
         "description": "Overlaps micro-batch A GEMM MFMA with micro-batch B SDMA EP communication on shared CUs and scale-up fabric.",
     },
+    "nuna_b1_bench": {
+        "label": "NUNA B1 Dependent-Chain Remote Access Benchmark",
+        "milestone": "M5",
+        "default_transport": "lsa",
+        "uses_persistent_wg": False,
+        "description": "WAITCNT-gated remote load chains spanning all XCDs/IODs so cross-IOD hop penalties expose directly on end-to-end cycles.",
+    },
 }
 
 
@@ -1572,10 +1579,10 @@ def run_microarch_verification_suite(raw_config: Optional[Dict[str, Any]] = None
         },
     ]
 
-    # 7. NUNA 4-IOD (MI300X) vs 2-IOD (MI355X) vs locality_aware port hash
+    # 7. NUNA 4-IOD (MI300X) vs 2-IOD (MI355X) vs locality_aware port hash (B1 critical-path chain)
     nuna_base = IoStudyConfig.from_dict({
         **cfg.to_dict(),
-        "kernel_path": "custom_allreduce_1stage",
+        "kernel_path": "nuna_b1_bench",
         "num_ranks": 4,
         "address_port_hash": "low_bits_baseline",
         "memory_partition": "NPS1",
@@ -1597,23 +1604,27 @@ def run_microarch_verification_suite(raw_config: Optional[Dict[str, Any]] = None
             int(nu_300.get("cross", 0)) > 0
             and int(nu_loc.get("cross", 0)) == 0
             and int(nu_300.get("hop_cycles", 0)) > int(nu_355.get("hop_cycles", 0))
+            and int(m_nu_loc["cycles"]) < int(m_nu_300["cycles"])
         ) else "fail",
         "measured": (
-            f"MI300X_4IOD(cross={nu_300.get('cross', 0)}, hop={nu_300.get('hop_cycles', 0)}) vs "
-            f"MI355X_2IOD(cross={nu_355.get('cross', 0)}, hop={nu_355.get('hop_cycles', 0)}) vs "
-            f"loc_hash(cross={nu_loc.get('cross', 0)})"
+            f"MI300X_4IOD(cyc={m_nu_300['cycles']}, cross={nu_300.get('cross', 0)}, hop={nu_300.get('hop_cycles', 0)}) vs "
+            f"MI355X_2IOD(cyc={m_nu_355['cycles']}, cross={nu_355.get('cross', 0)}, hop={nu_355.get('hop_cycles', 0)}) vs "
+            f"loc_hash(cyc={m_nu_loc['cycles']}, cross={nu_loc.get('cross', 0)})"
         ),
     })
 
-    # 8. SDMA 4-stage breakdown (4 KB vs 2 MB) + SDMA_BCST / SDMA_ATOMIC commands
+    # 8. SDMA 4-stage breakdown & true LSA->SDMA crossover (4 KB vs 2 MB) + SDMA_BCST / SDMA_ATOMIC
     sdma_4k_cfg = IoStudyConfig.from_dict({
         **cfg.to_dict(),
         "kernel_path": "sdma_4stage_bench",
         "transport": "sdma",
         "num_ranks": 4,
     })
+    lsa_4k_cfg = IoStudyConfig.from_dict({**sdma_4k_cfg.to_dict(), "transport": "lsa"})
     m_sd_4k = _run_one_microarch_case(sdma_4k_cfg, sdma_msg_bytes=4096, include_sdma_cmds=False)
+    m_ls_4k = _run_one_microarch_case(lsa_4k_cfg, sdma_msg_bytes=4096)
     m_sd_2m = _run_one_microarch_case(sdma_4k_cfg, sdma_msg_bytes=2 * 1024 * 1024, include_sdma_cmds=True)
+    m_ls_2m = _run_one_microarch_case(lsa_4k_cfg, sdma_msg_bytes=2 * 1024 * 1024)
     ss_4k = (m_sd_4k["fabric_telemetry"].get("sdma_stages") or {})
     ss_2m = (m_sd_2m["fabric_telemetry"].get("sdma_stages") or {})
 
@@ -1625,14 +1636,20 @@ def run_microarch_verification_suite(raw_config: Optional[Dict[str, Any]] = None
     nc_2m = _non_copy_frac(ss_2m)
     checks.append({
         "id": "sdma_4stage_crossover_and_cmds",
-        "title": "SDMA 4-Stage Non-Copy Share (4KB vs 2MB) & BCST/ATOMIC",
+        "title": "SDMA 4-Stage Non-Copy Share, LSA->SDMA Crossover & BCST/ATOMIC",
         "status": "pass" if (
             nc_4k > 0.5
             and nc_2m < 0.3
+            and m_ls_4k["cycles"] <= m_sd_4k["cycles"]
+            and m_sd_2m["cycles"] < m_ls_2m["cycles"]
             and int(ss_2m.get("bcst", 0)) >= 1
             and int(ss_2m.get("atomic", 0)) >= 1
         ) else "fail",
-        "measured": f"4KB_non_copy={nc_4k*100:.1f}% vs 2MB_non_copy={nc_2m*100:.1f}% | bcst={ss_2m.get('bcst', 0)} atomic={ss_2m.get('atomic', 0)}",
+        "measured": (
+            f"4KB(LSA={m_ls_4k['cycles']} vs SDMA={m_sd_4k['cycles']}, nc={nc_4k*100:.1f}%) | "
+            f"2MB(LSA={m_ls_2m['cycles']} vs SDMA={m_sd_2m['cycles']}, nc={nc_2m*100:.1f}%) | "
+            f"bcst={ss_2m.get('bcst', 0)} atomic={ss_2m.get('atomic', 0)}"
+        ),
     })
 
     # 9. Routing skew (hot_experts vs uniform) & EPLB redundant experts

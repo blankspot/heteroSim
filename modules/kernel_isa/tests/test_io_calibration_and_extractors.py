@@ -259,6 +259,41 @@ class TestIoCalibrationInterfaces(unittest.TestCase):
         self.assertEqual(res["summary"]["total"], 10)
         self.assertEqual(res["summary"]["passed"], 10, res["checks"])
 
+    def test_lsa_sdma_crossover_nuna_b1_and_dse_report(self) -> None:
+        from modules.kernel_isa.src.io_modeling_studio import IoStudyConfig, _run_one_microarch_case
+
+        # True C++ LSA vs SDMA crossover: 4 KB favors LSA, 2 MB favors SDMA
+        c_sdma = IoStudyConfig(hardware_id="cdna4_mi355x_xgmi", kernel_path="sdma_4stage_bench", transport="sdma", num_ranks=4)
+        c_lsa = IoStudyConfig(hardware_id="cdna4_mi355x_xgmi", kernel_path="sdma_4stage_bench", transport="lsa", num_ranks=4)
+        m_sd_4k = _run_one_microarch_case(c_sdma, sdma_msg_bytes=4096)
+        m_ls_4k = _run_one_microarch_case(c_lsa, sdma_msg_bytes=4096)
+        m_sd_2m = _run_one_microarch_case(c_sdma, sdma_msg_bytes=2 * 1024 * 1024)
+        m_ls_2m = _run_one_microarch_case(c_lsa, sdma_msg_bytes=2 * 1024 * 1024)
+        self.assertLessEqual(m_ls_4k["cycles"], m_sd_4k["cycles"])
+        self.assertLess(m_sd_2m["cycles"], m_ls_2m["cycles"])
+
+        # Strict end-to-end NUNA B1 cycle reduction on 4-IOD MI300X
+        nu_b = _run_one_microarch_case(IoStudyConfig(
+            hardware_id="cdna3_mi300x_xgmi", kernel_path="nuna_b1_bench", num_ranks=4, address_port_hash="low_bits_baseline"
+        ))
+        nu_l = _run_one_microarch_case(IoStudyConfig(
+            hardware_id="cdna3_mi300x_xgmi", kernel_path="nuna_b1_bench", num_ranks=4, address_port_hash="nuna_locality_aware"
+        ))
+        self.assertLess(nu_l["cycles"], nu_b["cycles"])
+
+        # DSE report schema & key invariants
+        dse_path = os.path.join(REPO_ROOT, "docs", "IO_SCALEUP_DSE_REPORT.json")
+        self.assertTrue(os.path.exists(dse_path))
+        with open(dse_path, "r", encoding="utf-8") as f:
+            dse = json.load(f)
+        self.assertEqual(dse["schema"], "hsim.io_scaleup_dse_report.v1")
+        self.assertEqual(dse["status"], "uncalibrated_estimate")
+        self.assertEqual(len(dse["topology_model_matrix"]), 24)
+        self.assertEqual(len(dse["megamoe_heatmap"]), 20)
+        self.assertEqual(len(dse["qos_kv_boundary"]), 10)
+        self.assertTrue(all(r["speedup"] > 1.0 for r in dse["megamoe_heatmap"]))
+        self.assertTrue(all(r["isolated_vc0_queue"] <= r["shared_vc0_queue"] for r in dse["qos_kv_boundary"]))
+
 
 if __name__ == "__main__":
     unittest.main()

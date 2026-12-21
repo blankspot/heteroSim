@@ -69,6 +69,8 @@ def run_sdma_4stage_sweep() -> List[Dict[str, Any]]:
             "msg_bytes": sz,
             "sdma_cycles": m_sdma["cycles"],
             "lsa_cycles": m_lsa["cycles"],
+            "winner": "SDMA" if m_sdma["cycles"] < m_lsa["cycles"] else "LSA",
+            "sdma_speedup_vs_lsa": round(m_lsa["cycles"] / max(1, m_sdma["cycles"]), 3),
             "ctrl_cycles": ctrl,
             "sched_cycles": sched,
             "copy_cycles": copy_c,
@@ -85,7 +87,7 @@ def run_nuna_matrix() -> List[Dict[str, Any]]:
             for nps in ("NPS1", "NPS2"):
                 cfg = IoStudyConfig(
                     hardware_id=hw_id,
-                    kernel_path="custom_allreduce_1stage",
+                    kernel_path="nuna_b1_bench",
                     num_ranks=4,
                     address_port_hash=port_hash,
                     memory_partition=nps,
@@ -134,15 +136,15 @@ def run_sensitivity_sweep() -> Dict[str, Any]:
     # Sweep uncertain parameters (§9): verify qualitative conclusion (fused < staged, loc_hash <= base_hash)
     nuna_hop_results = []
     for hop in (30, 60, 120):
-        c_base = IoStudyConfig(hardware_id="cdna3_mi300x_xgmi", kernel_path="custom_allreduce_1stage", num_ranks=4, address_port_hash="low_bits_baseline")
-        c_loc = IoStudyConfig(hardware_id="cdna3_mi300x_xgmi", kernel_path="custom_allreduce_1stage", num_ranks=4, address_port_hash="nuna_locality_aware")
+        c_base = IoStudyConfig(hardware_id="cdna3_mi300x_xgmi", kernel_path="nuna_b1_bench", num_ranks=4, address_port_hash="low_bits_baseline")
+        c_loc = IoStudyConfig(hardware_id="cdna3_mi300x_xgmi", kernel_path="nuna_b1_bench", num_ranks=4, address_port_hash="nuna_locality_aware")
         mb = _run_one_microarch_case(c_base, extra_cli_args=["--nuna-hop-cyc", str(hop)])
         ml = _run_one_microarch_case(c_loc, extra_cli_args=["--nuna-hop-cyc", str(hop)])
         nuna_hop_results.append({
             "nuna_hop_cyc": hop,
             "low_bits_cycles": mb["cycles"],
             "locality_aware_cycles": ml["cycles"],
-            "locality_wins": ml["cycles"] <= mb["cycles"],
+            "locality_wins": ml["cycles"] < mb["cycles"],
         })
 
     sdma_db_results = []
@@ -263,15 +265,17 @@ def render_markdown(report: Dict[str, Any]) -> str:
         f"- **MORI EPv2 `-g` DWARF 内联锚点**：提取 `{m2.get('dwarf_anchor_count')}` 个锚点，与纯 ISA 交叉校验一致率 **`{m2.get('cross_check_agreement_pct')}%`**，未归类访存 `{len(m2.get('unresolved_mem_ops') or [])}`。",
         f"- **SGLang `moriep.py` 审计**：激活代际 `{sa.get('active_mori_generation')}`，内核类型 `{sa.get('kernel_types_referenced')}`，MORI EPv2 Combine 模式 **`{sa.get('mori_epv2_combine_mode')}`**（`{sa.get('mori_epv2_combine_evidence')}`）。",
         "",
-        "## 3. M5 SDMA 4 阶段延迟拆分与 LSA 交叉扫频（4 KB – 2 MB）",
+        "## 3. M5 SDMA 4 阶段延迟拆分与真实 LSA→SDMA 交叉曲线（4 KB – 2 MB）",
         "",
-        "| 消息大小 | SDMA cyc | LSA cyc | ctrl | sched | copy | sync | 非拷贝占比 |",
-        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"- 实测交叉点：**`{report.get('sdma_crossover_bytes_measured', 'N/A')} B`**",
+        "",
+        "| 消息大小 | SDMA cyc | LSA cyc | 胜出 | SDMA vs LSA | ctrl | sched | copy | sync | 非拷贝占比 |",
+        "| ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     for r in report["sdma_4stage_sweep"]:
         lines.append(
-            f"| {r['msg_bytes']//1024} KB | {r['sdma_cycles']} | {r['lsa_cycles']} | "
-            f"{r['ctrl_cycles']} | {r['sched_cycles']} | {r['copy_cycles']} | {r['sync_cycles']} | {r['non_copy_pct']}% |"
+            f"| {r['msg_bytes']//1024} KB | {r['sdma_cycles']} | {r['lsa_cycles']} | **{r['winner']}** | "
+            f"{r['sdma_speedup_vs_lsa']:.2f}× | {r['ctrl_cycles']} | {r['sched_cycles']} | {r['copy_cycles']} | {r['sync_cycles']} | {r['non_copy_pct']}% |"
         )
 
     lines.extend([
@@ -358,7 +362,8 @@ def main() -> int:
             "dispatch_rules": len((ext.get("flydsl_megamoe_tuning") or {}).get("dispatch") or []),
             "combine_rules": len((ext.get("flydsl_megamoe_tuning") or {}).get("combine") or []),
         },
-        "sdma_4stage_sweep": run_sdma_4stage_sweep(),
+        "sdma_4stage_sweep": (sdma_sweep := run_sdma_4stage_sweep()),
+        "sdma_crossover_bytes_measured": next((r["msg_bytes"] for r in sdma_sweep if r["winner"] == "SDMA"), None),
         "nuna_matrix": run_nuna_matrix(),
         "dual_batch_overlap": run_dual_batch_comparison(),
         "sensitivity_sweep": run_sensitivity_sweep(),

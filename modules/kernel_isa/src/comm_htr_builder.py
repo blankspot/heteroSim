@@ -338,8 +338,8 @@ def build_comm_htr_bundle(
 
     elif kpath == "sdma_4stage_bench":
         # Parameterized single-message-size LSA vs 4-stage SDMA microbenchmark (§5.11, §5.12)
-        mbytes = int(sdma_msg_bytes if sdma_msg_bytes is not None else sdma_bytes)
-        n_lines = max(1, min(128, mbytes // LINE_BYTES))
+        mbytes = max(LINE_BYTES, int(sdma_msg_bytes if sdma_msg_bytes is not None else sdma_bytes))
+        total_lines = max(1, mbytes // LINE_BYTES)
         for r in active_ranks:
             next_r = (r + 1) % R
             peer2 = (r + 2) % R if R > 2 else next_r
@@ -359,11 +359,45 @@ def build_comm_htr_bundle(
                     lines.append(f"    SDMA_ATOMIC 0x{FLAG_BASE_OFF + 0x600:x} peer={next_r} signal=1 vc=lat")
                 lines.append("    SDMA_QUIET")
             else:
-                # LSA load/store path occupying CU issue slots
-                for i in range(n_lines):
-                    lines.append(f"    ST 0x{SYMM_HEAP_OFF + i * LINE_BYTES:x} 1 sc0 peer={next_r} vc=lat")
-                lines.append("    WAITCNT 0 -1")
+                # Non-blocking LSA putnbi loop: pipeline up to 32 lines (4 KB) per WAITCNT 0 -1
+                lines_per_iter = 32
+                full_iters = total_lines // lines_per_iter
+                rem_lines = total_lines % lines_per_iter
+                if full_iters > 0:
+                    lines.append(f"    LOOP {full_iters} {lines_per_iter * LINE_BYTES}")
+                    for j in range(8):
+                        lines.append(f"      ST 0x{SYMM_HEAP_OFF + j * 4 * LINE_BYTES:x} 4 sc0 peer={next_r} vc=lat")
+                    lines.append("      WAITCNT 0 -1")
+                    lines.append("    ENDLOOP")
+                if rem_lines > 0:
+                    base_rem = SYMM_HEAP_OFF + full_iters * lines_per_iter * LINE_BYTES
+                    idx = 0
+                    while idx < rem_lines:
+                        chunk = min(4, rem_lines - idx)
+                        lines.append(f"    ST 0x{base_rem + idx * LINE_BYTES:x} {chunk} sc0 peer={next_r} vc=lat")
+                        idx += chunk
+                    lines.append("    WAITCNT 0 -1")
                 lines.append("    FENCE scope=wg sem=rel")
+            lines.append("    EXIT")
+            lines.append("  ENDWAVE")
+            lines.append("ENDWG")
+
+    elif kpath == "nuna_b1_bench":
+        # B1 dependent-chain remote load/atomic microbenchmark (§7.9, §7.12):
+        # WGs span all XCDs/IODs on GPU 0 and issue serial WAITCNT-gated remote batches so
+        # every cross-IOD hop penalty lands directly on the critical path (not hidden by barriers).
+        xcds = max(1, int(hw.get("xcds_per_gpu", 2)))
+        wgs = max(xcds, min(8, xcds))
+        peer_r = 1 if R > 1 else 0
+        for u in range(wgs):
+            lines.append(f"WG gpu=0 xcd={u % xcds} vgprs=64 lds=4096 granularity=fine")
+            lines.append("  WAVE")
+            lines.append("    LOOP 16 128")
+            for k in range(4):
+                off = SYMM_HEAP_OFF + (u * 32 + k) * LINE_BYTES
+                lines.append(f"      LD 0x{off:x} 1 sc0 peer={peer_r} vc=lat")
+                lines.append("      WAITCNT 0 -1")
+            lines.append("    ENDLOOP")
             lines.append("    EXIT")
             lines.append("  ENDWAVE")
             lines.append("ENDWG")
@@ -419,7 +453,8 @@ def build_comm_htr_bundle(
     else:  # mixed_kv_interference
         # Decode latency-sensitive EP packets (vc=lat) running alongside heavy bulk SDMA KV transfer (vc=bulk)
         wgs = max(2, min(4, max_wgs_per_rank))
-        kv_bytes = max(262144, int(max(64.0, float(cfg.bg_kv_gbps or 200.0)) * 2048))
+        raw_bg_kv = float(cfg.bg_kv_gbps)
+        kv_bytes = int(raw_bg_kv * 2048) if raw_bg_kv > 0.0 else 0
         for r in active_ranks:
             next_r = (r + 1) % R
             for u in range(wgs):
@@ -427,7 +462,7 @@ def build_comm_htr_bundle(
                 lines.append(f"WG gpu={r} xcd={xcd} vgprs=64 lds=16384 granularity=fine")
                 for w in range(min(4, waves_per_wg)):
                     lines.append("  WAVE")
-                    if u == 0 and w == 0:
+                    if u == 0 and w == 0 and kv_bytes > 0:
                         # Background bulk KV transfer saturating VC_BULK
                         for b in range(4):
                             lines.append(

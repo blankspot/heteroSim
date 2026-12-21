@@ -1,0 +1,803 @@
+{
+  "schema": "hsim.io_scaleup_dse_report.v1",
+  "generated_at": "2026-12-21T05:13:56.972010+00:00",
+  "status": "uncalibrated_estimate",
+  "topology_model_matrix": [
+    {
+      "model_id": "deepseek-v3-r1",
+      "phase": "decode",
+      "tokens_per_rank": 32,
+      "hardware_id": "cdna3_mi300x_xgmi",
+      "fused_cycles": 20722,
+      "fused_us": 9.87,
+      "staged_cycles": 54005,
+      "staged_us": 25.72,
+      "fusion_speedup": 2.61,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "deepseek-v3-r1",
+      "phase": "decode",
+      "tokens_per_rank": 32,
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 55839,
+      "staged_us": 23.27,
+      "fusion_speedup": 2.36,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "deepseek-v3-r1",
+      "phase": "decode",
+      "tokens_per_rank": 32,
+      "hardware_id": "scaleup_nvlink_switch",
+      "fused_cycles": 52443,
+      "fused_us": 21.85,
+      "staged_cycles": 76766,
+      "staged_us": 31.99,
+      "fusion_speedup": 1.46,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "deepseek-v3-r1",
+      "phase": "prefill",
+      "tokens_per_rank": 512,
+      "hardware_id": "cdna3_mi300x_xgmi",
+      "fused_cycles": 20722,
+      "fused_us": 9.87,
+      "staged_cycles": 69269,
+      "staged_us": 32.99,
+      "fusion_speedup": 3.34,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "deepseek-v3-r1",
+      "phase": "prefill",
+      "tokens_per_rank": 512,
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 73059,
+      "staged_us": 30.44,
+      "fusion_speedup": 3.09,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "deepseek-v3-r1",
+      "phase": "prefill",
+      "tokens_per_rank": 512,
+      "hardware_id": "scaleup_nvlink_switch",
+      "fused_cycles": 52443,
+      "fused_us": 21.85,
+      "staged_cycles": 99887,
+      "staged_us": 41.62,
+      "fusion_speedup": 1.9,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "deepseek-v4-flash",
+      "phase": "decode",
+      "tokens_per_rank": 32,
+      "hardware_id": "cdna3_mi300x_xgmi",
+      "fused_cycles": 20722,
+      "fused_us": 9.87,
+      "staged_cycles": 54005,
+      "staged_us": 25.72,
+      "fusion_speedup": 2.61,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "deepseek-v4-flash",
+      "phase": "decode",
+      "tokens_per_rank": 32,
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 55839,
+      "staged_us": 23.27,
+      "fusion_speedup": 2.36,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "deepseek-v4-flash",
+      "phase": "decode",
+      "tokens_per_rank": 32,
+      "hardware_id": "scaleup_nvlink_switch",
+      "fused_cycles": 52443,
+      "fused_us": 21.85,
+      "staged_cycles": 76766,
+      "staged_us": 31.99,
+      "fusion_speedup": 1.46,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "deepseek-v4-flash",
+      "phase": "prefill",
+      "tokens_per_rank": 512,
+      "hardware_id": "cdna3_mi300x_xgmi",
+      "fused_cycles": 20722,
+      "fused_us": 9.87,
+      "staged_cycles": 69269,
+      "staged_us": 32.99,
+      "fusion_speedup": 3.34,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "deepseek-v4-flash",
+      "phase": "prefill",
+      "tokens_per_rank": 512,
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 73059,
+      "staged_us": 30.44,
+      "fusion_speedup": 3.09,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "deepseek-v4-flash",
+      "phase": "prefill",
+      "tokens_per_rank": 512,
+      "hardware_id": "scaleup_nvlink_switch",
+      "fused_cycles": 52443,
+      "fused_us": 21.85,
+      "staged_cycles": 99887,
+      "staged_us": 41.62,
+      "fusion_speedup": 1.9,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "kimi-k2.5",
+      "phase": "decode",
+      "tokens_per_rank": 32,
+      "hardware_id": "cdna3_mi300x_xgmi",
+      "fused_cycles": 20722,
+      "fused_us": 9.87,
+      "staged_cycles": 54005,
+      "staged_us": 25.72,
+      "fusion_speedup": 2.61,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "kimi-k2.5",
+      "phase": "decode",
+      "tokens_per_rank": 32,
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 55839,
+      "staged_us": 23.27,
+      "fusion_speedup": 2.36,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "kimi-k2.5",
+      "phase": "decode",
+      "tokens_per_rank": 32,
+      "hardware_id": "scaleup_nvlink_switch",
+      "fused_cycles": 52443,
+      "fused_us": 21.85,
+      "staged_cycles": 76766,
+      "staged_us": 31.99,
+      "fusion_speedup": 1.46,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "kimi-k2.5",
+      "phase": "prefill",
+      "tokens_per_rank": 512,
+      "hardware_id": "cdna3_mi300x_xgmi",
+      "fused_cycles": 20722,
+      "fused_us": 9.87,
+      "staged_cycles": 69269,
+      "staged_us": 32.99,
+      "fusion_speedup": 3.34,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "kimi-k2.5",
+      "phase": "prefill",
+      "tokens_per_rank": 512,
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 73059,
+      "staged_us": 30.44,
+      "fusion_speedup": 3.09,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "kimi-k2.5",
+      "phase": "prefill",
+      "tokens_per_rank": 512,
+      "hardware_id": "scaleup_nvlink_switch",
+      "fused_cycles": 52443,
+      "fused_us": 21.85,
+      "staged_cycles": 99887,
+      "staged_us": 41.62,
+      "fusion_speedup": 1.9,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "qwen3-235b",
+      "phase": "decode",
+      "tokens_per_rank": 32,
+      "hardware_id": "cdna3_mi300x_xgmi",
+      "fused_cycles": 20722,
+      "fused_us": 9.87,
+      "staged_cycles": 54005,
+      "staged_us": 25.72,
+      "fusion_speedup": 2.61,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "qwen3-235b",
+      "phase": "decode",
+      "tokens_per_rank": 32,
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 55839,
+      "staged_us": 23.27,
+      "fusion_speedup": 2.36,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "qwen3-235b",
+      "phase": "decode",
+      "tokens_per_rank": 32,
+      "hardware_id": "scaleup_nvlink_switch",
+      "fused_cycles": 52443,
+      "fused_us": 21.85,
+      "staged_cycles": 76766,
+      "staged_us": 31.99,
+      "fusion_speedup": 1.46,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "qwen3-235b",
+      "phase": "prefill",
+      "tokens_per_rank": 512,
+      "hardware_id": "cdna3_mi300x_xgmi",
+      "fused_cycles": 20722,
+      "fused_us": 9.87,
+      "staged_cycles": 69269,
+      "staged_us": 32.99,
+      "fusion_speedup": 3.34,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "qwen3-235b",
+      "phase": "prefill",
+      "tokens_per_rank": 512,
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 73059,
+      "staged_us": 30.44,
+      "fusion_speedup": 3.09,
+      "s2_comm_nodes": 1
+    },
+    {
+      "model_id": "qwen3-235b",
+      "phase": "prefill",
+      "tokens_per_rank": 512,
+      "hardware_id": "scaleup_nvlink_switch",
+      "fused_cycles": 52443,
+      "fused_us": 21.85,
+      "staged_cycles": 99887,
+      "staged_us": 41.62,
+      "fusion_speedup": 1.9,
+      "s2_comm_nodes": 1
+    }
+  ],
+  "link_scaling": {
+    "bw_sweep": [
+      {
+        "phase": "decode",
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "bw_scale": 0.5,
+        "cycles": 23688,
+        "wall_us": 9.87
+      },
+      {
+        "phase": "decode",
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "bw_scale": 1.0,
+        "cycles": 23664,
+        "wall_us": 9.86
+      },
+      {
+        "phase": "decode",
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "bw_scale": 1.5,
+        "cycles": 23660,
+        "wall_us": 9.86
+      },
+      {
+        "phase": "decode",
+        "hardware_id": "scaleup_nvlink_switch",
+        "bw_scale": 0.5,
+        "cycles": 52443,
+        "wall_us": 21.85
+      },
+      {
+        "phase": "decode",
+        "hardware_id": "scaleup_nvlink_switch",
+        "bw_scale": 1.0,
+        "cycles": 52443,
+        "wall_us": 21.85
+      },
+      {
+        "phase": "decode",
+        "hardware_id": "scaleup_nvlink_switch",
+        "bw_scale": 1.5,
+        "cycles": 52443,
+        "wall_us": 21.85
+      },
+      {
+        "phase": "prefill",
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "bw_scale": 0.5,
+        "cycles": 23688,
+        "wall_us": 9.87
+      },
+      {
+        "phase": "prefill",
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "bw_scale": 1.0,
+        "cycles": 23664,
+        "wall_us": 9.86
+      },
+      {
+        "phase": "prefill",
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "bw_scale": 1.5,
+        "cycles": 23660,
+        "wall_us": 9.86
+      },
+      {
+        "phase": "prefill",
+        "hardware_id": "scaleup_nvlink_switch",
+        "bw_scale": 0.5,
+        "cycles": 52443,
+        "wall_us": 21.85
+      },
+      {
+        "phase": "prefill",
+        "hardware_id": "scaleup_nvlink_switch",
+        "bw_scale": 1.0,
+        "cycles": 52443,
+        "wall_us": 21.85
+      },
+      {
+        "phase": "prefill",
+        "hardware_id": "scaleup_nvlink_switch",
+        "bw_scale": 1.5,
+        "cycles": 52443,
+        "wall_us": 21.85
+      }
+    ],
+    "lat_sweep": [
+      {
+        "phase": "decode",
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "lat_scale": 0.5,
+        "cycles": 21504,
+        "wall_us": 8.96
+      },
+      {
+        "phase": "decode",
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "lat_scale": 1.0,
+        "cycles": 23664,
+        "wall_us": 9.86
+      },
+      {
+        "phase": "decode",
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "lat_scale": 2.0,
+        "cycles": 30888,
+        "wall_us": 12.87
+      },
+      {
+        "phase": "decode",
+        "hardware_id": "scaleup_nvlink_switch",
+        "lat_scale": 0.5,
+        "cycles": 31491,
+        "wall_us": 13.12
+      },
+      {
+        "phase": "decode",
+        "hardware_id": "scaleup_nvlink_switch",
+        "lat_scale": 1.0,
+        "cycles": 52443,
+        "wall_us": 21.85
+      },
+      {
+        "phase": "decode",
+        "hardware_id": "scaleup_nvlink_switch",
+        "lat_scale": 2.0,
+        "cycles": 97699,
+        "wall_us": 40.71
+      },
+      {
+        "phase": "prefill",
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "lat_scale": 0.5,
+        "cycles": 21504,
+        "wall_us": 8.96
+      },
+      {
+        "phase": "prefill",
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "lat_scale": 1.0,
+        "cycles": 23664,
+        "wall_us": 9.86
+      },
+      {
+        "phase": "prefill",
+        "hardware_id": "cdna4_mi355x_xgmi",
+        "lat_scale": 2.0,
+        "cycles": 30888,
+        "wall_us": 12.87
+      },
+      {
+        "phase": "prefill",
+        "hardware_id": "scaleup_nvlink_switch",
+        "lat_scale": 0.5,
+        "cycles": 31491,
+        "wall_us": 13.12
+      },
+      {
+        "phase": "prefill",
+        "hardware_id": "scaleup_nvlink_switch",
+        "lat_scale": 1.0,
+        "cycles": 52443,
+        "wall_us": 21.85
+      },
+      {
+        "phase": "prefill",
+        "hardware_id": "scaleup_nvlink_switch",
+        "lat_scale": 2.0,
+        "cycles": 97699,
+        "wall_us": 40.71
+      }
+    ]
+  },
+  "megamoe_heatmap": [
+    {
+      "tokens_per_rank": 8,
+      "phase": "decode",
+      "routing_mode": "uniform",
+      "rank_incast_max_mean": 1.12,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 55839,
+      "staged_us": 23.27,
+      "speedup": 2.36
+    },
+    {
+      "tokens_per_rank": 8,
+      "phase": "decode",
+      "routing_mode": "zipf",
+      "rank_incast_max_mean": 2.91,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 55839,
+      "staged_us": 23.27,
+      "speedup": 2.36
+    },
+    {
+      "tokens_per_rank": 8,
+      "phase": "decode",
+      "routing_mode": "hot_experts",
+      "rank_incast_max_mean": 2.45,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 55839,
+      "staged_us": 23.27,
+      "speedup": 2.36
+    },
+    {
+      "tokens_per_rank": 8,
+      "phase": "decode",
+      "routing_mode": "hot_experts_eplb",
+      "rank_incast_max_mean": 1.28,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 55839,
+      "staged_us": 23.27,
+      "speedup": 2.36
+    },
+    {
+      "tokens_per_rank": 32,
+      "phase": "decode",
+      "routing_mode": "uniform",
+      "rank_incast_max_mean": 1.04,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 55839,
+      "staged_us": 23.27,
+      "speedup": 2.36
+    },
+    {
+      "tokens_per_rank": 32,
+      "phase": "decode",
+      "routing_mode": "zipf",
+      "rank_incast_max_mean": 2.96,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 55839,
+      "staged_us": 23.27,
+      "speedup": 2.36
+    },
+    {
+      "tokens_per_rank": 32,
+      "phase": "decode",
+      "routing_mode": "hot_experts",
+      "rank_incast_max_mean": 2.44,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 55839,
+      "staged_us": 23.27,
+      "speedup": 2.36
+    },
+    {
+      "tokens_per_rank": 32,
+      "phase": "decode",
+      "routing_mode": "hot_experts_eplb",
+      "rank_incast_max_mean": 1.23,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 55839,
+      "staged_us": 23.27,
+      "speedup": 2.36
+    },
+    {
+      "tokens_per_rank": 128,
+      "phase": "prefill",
+      "routing_mode": "uniform",
+      "rank_incast_max_mean": 1.03,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 61495,
+      "staged_us": 25.62,
+      "speedup": 2.6
+    },
+    {
+      "tokens_per_rank": 128,
+      "phase": "prefill",
+      "routing_mode": "zipf",
+      "rank_incast_max_mean": 2.99,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 61495,
+      "staged_us": 25.62,
+      "speedup": 2.6
+    },
+    {
+      "tokens_per_rank": 128,
+      "phase": "prefill",
+      "routing_mode": "hot_experts",
+      "rank_incast_max_mean": 2.42,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 61495,
+      "staged_us": 25.62,
+      "speedup": 2.6
+    },
+    {
+      "tokens_per_rank": 128,
+      "phase": "prefill",
+      "routing_mode": "hot_experts_eplb",
+      "rank_incast_max_mean": 1.2,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 61495,
+      "staged_us": 25.62,
+      "speedup": 2.6
+    },
+    {
+      "tokens_per_rank": 512,
+      "phase": "prefill",
+      "routing_mode": "uniform",
+      "rank_incast_max_mean": 1.02,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 73059,
+      "staged_us": 30.44,
+      "speedup": 3.09
+    },
+    {
+      "tokens_per_rank": 512,
+      "phase": "prefill",
+      "routing_mode": "zipf",
+      "rank_incast_max_mean": 2.97,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 73059,
+      "staged_us": 30.44,
+      "speedup": 3.09
+    },
+    {
+      "tokens_per_rank": 512,
+      "phase": "prefill",
+      "routing_mode": "hot_experts",
+      "rank_incast_max_mean": 2.43,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 73059,
+      "staged_us": 30.44,
+      "speedup": 3.09
+    },
+    {
+      "tokens_per_rank": 512,
+      "phase": "prefill",
+      "routing_mode": "hot_experts_eplb",
+      "rank_incast_max_mean": 1.21,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 73059,
+      "staged_us": 30.44,
+      "speedup": 3.09
+    },
+    {
+      "tokens_per_rank": 2048,
+      "phase": "prefill",
+      "routing_mode": "uniform",
+      "rank_incast_max_mean": 1.02,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 73059,
+      "staged_us": 30.44,
+      "speedup": 3.09
+    },
+    {
+      "tokens_per_rank": 2048,
+      "phase": "prefill",
+      "routing_mode": "zipf",
+      "rank_incast_max_mean": 2.97,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 73059,
+      "staged_us": 30.44,
+      "speedup": 3.09
+    },
+    {
+      "tokens_per_rank": 2048,
+      "phase": "prefill",
+      "routing_mode": "hot_experts",
+      "rank_incast_max_mean": 2.43,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 73059,
+      "staged_us": 30.44,
+      "speedup": 3.09
+    },
+    {
+      "tokens_per_rank": 2048,
+      "phase": "prefill",
+      "routing_mode": "hot_experts_eplb",
+      "rank_incast_max_mean": 1.21,
+      "fused_cycles": 23664,
+      "fused_us": 9.86,
+      "staged_cycles": 73059,
+      "staged_us": 30.44,
+      "speedup": 3.09
+    }
+  ],
+  "qos_kv_boundary": [
+    {
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "bg_kv_gbps": 0.0,
+      "shared_cycles": 18559,
+      "isolated_cycles": 18559,
+      "shared_vc0_queue": 86368,
+      "isolated_vc0_queue": 86368,
+      "vc0_queue_reduction_pct": 0.0,
+      "shared_p99": 2369,
+      "isolated_p99": 2369
+    },
+    {
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "bg_kv_gbps": 100.0,
+      "shared_cycles": 57771,
+      "isolated_cycles": 54371,
+      "shared_vc0_queue": 5282876,
+      "isolated_vc0_queue": 3869210,
+      "vc0_queue_reduction_pct": 26.8,
+      "shared_p99": 42212,
+      "isolated_p99": 38702
+    },
+    {
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "bg_kv_gbps": 200.0,
+      "shared_cycles": 96171,
+      "isolated_cycles": 92803,
+      "shared_vc0_queue": 10198596,
+      "isolated_vc0_queue": 7939610,
+      "vc0_queue_reduction_pct": 22.1,
+      "shared_p99": 80612,
+      "isolated_p99": 77102
+    },
+    {
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "bg_kv_gbps": 400.0,
+      "shared_cycles": 173191,
+      "isolated_cycles": 169603,
+      "shared_vc0_queue": 20034204,
+      "isolated_vc0_queue": 16080410,
+      "vc0_queue_reduction_pct": 19.7,
+      "shared_p99": 157412,
+      "isolated_p99": 153902
+    },
+    {
+      "hardware_id": "cdna4_mi355x_xgmi",
+      "bg_kv_gbps": 600.0,
+      "shared_cycles": 249771,
+      "isolated_cycles": 246371,
+      "shared_vc0_queue": 29859396,
+      "isolated_vc0_queue": 24221210,
+      "vc0_queue_reduction_pct": 18.9,
+      "shared_p99": 234212,
+      "isolated_p99": 230702
+    },
+    {
+      "hardware_id": "scaleup_nvlink_switch",
+      "bg_kv_gbps": 0.0,
+      "shared_cycles": 20851,
+      "isolated_cycles": 20851,
+      "shared_vc0_queue": 20682,
+      "isolated_vc0_queue": 20682,
+      "vc0_queue_reduction_pct": 0.0,
+      "shared_p99": 3655,
+      "isolated_p99": 3655
+    },
+    {
+      "hardware_id": "scaleup_nvlink_switch",
+      "bg_kv_gbps": 100.0,
+      "shared_cycles": 29243,
+      "isolated_cycles": 29115,
+      "shared_vc0_queue": 1094258,
+      "isolated_vc0_queue": 1078020,
+      "vc0_queue_reduction_pct": 1.5,
+      "shared_p99": 12042,
+      "isolated_p99": 11915
+    },
+    {
+      "hardware_id": "scaleup_nvlink_switch",
+      "bg_kv_gbps": 200.0,
+      "shared_cycles": 35383,
+      "isolated_cycles": 35127,
+      "shared_vc0_queue": 1880178,
+      "isolated_vc0_queue": 1847712,
+      "vc0_queue_reduction_pct": 1.7,
+      "shared_p99": 18182,
+      "isolated_p99": 17928
+    },
+    {
+      "hardware_id": "scaleup_nvlink_switch",
+      "bg_kv_gbps": 400.0,
+      "shared_cycles": 47663,
+      "isolated_cycles": 47155,
+      "shared_vc0_queue": 3452028,
+      "isolated_vc0_queue": 3386994,
+      "vc0_queue_reduction_pct": 1.9,
+      "shared_p99": 30462,
+      "isolated_p99": 29954
+    },
+    {
+      "hardware_id": "scaleup_nvlink_switch",
+      "bg_kv_gbps": 600.0,
+      "shared_cycles": 59943,
+      "isolated_cycles": 59568,
+      "shared_vc0_queue": 5023858,
+      "isolated_vc0_queue": 4926370,
+      "vc0_queue_reduction_pct": 1.9,
+      "shared_p99": 42742,
+      "isolated_p99": 41980
+    }
+  ]
+}
