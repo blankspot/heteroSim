@@ -515,6 +515,8 @@ class KernelStore:
                 hay = f"{e.filename} {e.symbol} {extra_ks}".lower()
                 op_low = str(op_name or "").lower()
                 is_umbp = "gatherfragments" in hay or "umbp" in hay
+                is_flydsl_entry = (e.source == "flydsl_mlir_jit_co") or ("flydsl" in hay)
+                is_flydsl_op = ("flydsl" in op_low) or ("megamoe" in op_low)
                 is_ep_disp = any(k in hay for k in ("epdispatch", "ep_dispatch", "dispatch_intra", "dispatch_inter"))
                 is_ep_comb = any(k in hay for k in ("epcombine", "ep_combine", "combine_intra", "combine_inter"))
                 if is_umbp:
@@ -535,9 +537,27 @@ class KernelStore:
                         reason_parts.append("phase=combine")
                     elif is_ep_disp and not is_ep_comb:
                         score -= 20.0
-                if e.source == "mori_hipcc_jit_co":
-                    score += 8.0
-                    reason_parts.append("hipcc-jit-dwarf")
+                if is_flydsl_op:
+                    if is_flydsl_entry:
+                        score += 28.0
+                        reason_parts.append("flydsl-mlir-jit")
+                    else:
+                        score -= 10.0
+                        reason_parts.append("non-flydsl-penalty")
+                elif "mori" in op_low:
+                    if e.source == "mori_hipcc_jit_co":
+                        score += 20.0
+                        reason_parts.append("hipcc-jit-dwarf")
+                    elif is_flydsl_entry:
+                        score -= 10.0
+                        reason_parts.append("flydsl-deprioritized")
+                else:
+                    if e.source == "mori_hipcc_jit_co":
+                        score += 12.0
+                        reason_parts.append("hipcc-jit-dwarf")
+                    elif is_flydsl_entry:
+                        score += 4.0
+                        reason_parts.append("flydsl-alt")
 
             if score > best_score:
                 best_score = score

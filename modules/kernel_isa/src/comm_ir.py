@@ -547,8 +547,14 @@ def annotate_cfg_with_comm_ir(
                     system_fences += 1
                     primitive_counts["fence"] = primitive_counts.get("fence", 0) + 1
 
-    # Occupancy & co-residency check (Design §4.1, §5.9: MegaMoE uses ~154/160 KiB LDS)
-    lds_kib = round(lds_bytes / 1024.0, 1) if lds_bytes > 0 else (154.0 if family == "aiter_megamoe" else 0.0)
+    # Occupancy & co-residency check (Design §4.1, §5.9: MegaMoE fused uses ~154/160 KiB LDS,
+    # whereas FlyDSL standalone intranode dispatch/combine kernels legitimately use 0 / 64 B LDS)
+    if lds_bytes > 0:
+        lds_kib = round(lds_bytes / 1024.0, 2)
+    elif has_meta:
+        lds_kib = 0.0
+    else:
+        lds_kib = 154.0 if (family == "aiter_megamoe" and "intranode" not in co_filename.lower()) else 0.0
     co_residency_warning = ""
     if lds_kib >= 120.0:
         co_residency_warning = f"High LDS footprint ({lds_kib:.1f} KiB / 160 KiB CDNA4 LDS): blocks concurrent co-residency of other workgroups on the same CU."

@@ -39,7 +39,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
-SCRIPT_VERSION = "1.8.0"
+SCRIPT_VERSION = "1.9.0"
 CATALOG_SCHEMA = "hsim.image_catalog.v1"
 STORE_SCHEMA = "hsim.kernel_store.v1"
 
@@ -3236,18 +3236,219 @@ if _need_disp or _need_comb:
                 except OSError:
                     pass
 
-# Probe whether FlyDSL MegaMoE dispatch/combine kernel module can be imported CPU-only (no GPU)
-if flydsl_dir or (host_launch_specs.get("io", {}).get("flydsl_megamoe", {}).get("present")):
+# Compile AITER FlyDSL intranode dispatch/combine kernels CPU-only (no GPU, bypasses rocminfo cleanly)
+_flydsl_kernel_py = os.path.join(aiter_dir, "ops", "flydsl", "kernels", "flydsl_dispatch_combine_intranode_kernel.py") if aiter_dir else ""
+if _flydsl_kernel_py and os.path.isfile(_flydsl_kernel_py):
+    import shutil as _shutil
+    import tempfile as _tempfile
+    _flydsl_tmp = _tempfile.mkdtemp(prefix="hsim_flydsl_jit_")
     try:
-        if aiter_dir:
-            _aiter_p = os.path.dirname(aiter_dir)
-            if _aiter_p not in sys.path:
-                sys.path.insert(0, _aiter_p)
-        from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_kernel as _fk_mod  # noqa: F401
-        flydsl_jit_attempts.append({"component": "flydsl_dispatch_combine_intranode_kernel", "ok": True, "note": "importable on CPU; requires live GPU arch/shape tensor args to emit HSACO"})
+        _flydsl_env = dict(os.environ)
+        _flydsl_env.update({
+            "COMPILE_ONLY": "1",
+            "FLYDSL_GPU_ARCH": TARGET_ARCH,
+            "ARCH": TARGET_ARCH,
+            "GPU_ARCHS": TARGET_ARCH,
+            "CU_NUM": "256" if "gfx950" in TARGET_ARCH else "304",
+            "MORI_GPU_ARCHS": TARGET_ARCH,
+            "MORI_DEVICE_NIC": "mlx5",
+            "MORI_DEBUG_INFO": "1",
+            "FLYDSL_DEBUG_ENABLE_DEBUG_INFO": "1",
+            "HIP_VISIBLE_DEVICES": "",
+            "ROCR_VISIBLE_DEVICES": "",
+        })
+        _flydsl_child = r"""
+import inspect, json, os, re, sys, time, types
+import torch
+
+aiter_pkg_dir, target_arch, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+
+# Register lightweight namespace package stubs so aiter/__init__.py -> chip_info -> rocminfo never runs
+for _mn, _mp in (
+    ("aiter", aiter_pkg_dir),
+    ("aiter.ops", os.path.join(aiter_pkg_dir, "ops")),
+    ("aiter.ops.flydsl", os.path.join(aiter_pkg_dir, "ops", "flydsl")),
+    ("aiter.ops.flydsl.kernels", os.path.join(aiter_pkg_dir, "ops", "flydsl", "kernels")),
+):
+    if _mn not in sys.modules:
+        _pkg = types.ModuleType(_mn)
+        _pkg.__path__ = [_mp]
+        sys.modules[_mn] = _pkg
+
+def _decode_mlir_elf(ir_text):
+    for m in re.finditer(r'"((?:\\7[fF]ELF)(?:[^"\\]|\\.)*)"', ir_text):
+        raw_s = m.group(1)
+        out = bytearray()
+        i, n = 0, len(raw_s)
+        while i < n:
+            if raw_s[i] == "\\" and i + 2 < n:
+                hx = raw_s[i + 1 : i + 3]
+                if all(c in "0123456789abcdefABCDEF" for c in hx):
+                    out.append(int(hx, 16))
+                    i += 3
+                    continue
+                elif raw_s[i + 1] in ("\\", '"'):
+                    out.append(ord(raw_s[i + 1]))
+                    i += 2
+                    continue
+            elif raw_s[i] == "\\" and i + 1 < n and raw_s[i + 1] in ("\\", '"'):
+                out.append(ord(raw_s[i + 1]))
+                i += 2
+                continue
+            out.append(ord(raw_s[i]))
+            i += 1
+        if len(out) > 64 and bytes(out[:4]) == b"\x7fELF":
+            return bytes(out)
+    return b""
+
+results = []
+try:
+    from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_kernel as fk
+except Exception as _imp_err:
+    print(json.dumps([{"phase": "import", "ok": False, "error": str(_imp_err)[:300]}]))
+    sys.exit(0)
+
+fp8_dt = torch.float8_e4m3fn if "gfx950" in target_arch else torch.float8_e4m3fnuz
+variants = [
+    ("dispatch", "dispatch_bf16", "bf16", f"flydsl_ep_intranode_dispatch_bf16_{target_arch}_jit.co", fk.make_dispatch_jit, dict(
+        rank=0, npes=8, experts_per_rank=32, experts_per_token=8, hidden_dim=7168,
+        max_tok_per_rank=4096, block_num=96, warp_num_per_block=8, data_type=torch.bfloat16,
+    )),
+    ("dispatch", "dispatch_fp8", "fp8", f"flydsl_ep_intranode_dispatch_fp8_{target_arch}_jit.co", fk.make_dispatch_jit, dict(
+        rank=0, npes=8, experts_per_rank=32, experts_per_token=8, hidden_dim=7168,
+        max_tok_per_rank=4096, block_num=96, warp_num_per_block=8, data_type=fp8_dt,
+        scale_dim=56, scale_type_size=4,
+    )),
+    ("combine", "combine_bf16", "bf16", f"flydsl_ep_intranode_combine_bf16_{target_arch}_jit.co", fk.make_combine_jit, dict(
+        rank=0, npes=8, experts_per_token=8, hidden_dim=7168,
+        max_tok_per_rank=4096, block_num=32, warp_num_per_block=8, data_type=torch.bfloat16,
+    )),
+    ("combine", "combine_bf16_fp8bw", "fp8", f"flydsl_ep_intranode_combine_bf16_fp8bw_{target_arch}_jit.co", fk.make_combine_jit, dict(
+        rank=0, npes=8, experts_per_token=8, hidden_dim=7168,
+        max_tok_per_rank=4096, block_num=32, warp_num_per_block=8, data_type=torch.bfloat16,
+        skip_stage1=True, blockwise_fp8_transport=True,
+    )),
+]
+
+for phase, variant, prec, fn, maker, kw in variants:
+    t0 = time.time()
+    rec = {"phase": phase, "variant": variant, "precision": prec, "filename": fn, "ok": False}
+    try:
+        jf = maker(**kw)
+        sig = inspect.signature(jf.func)
+        args = [0 for name in sig.parameters if name != "stream"]
+        jf(*args)
+        lc = getattr(jf, "_last_compiled", None)
+        if not lc or len(lc) < 2 or not hasattr(lc[1], "_ir_text"):
+            rec["error"] = "no_last_compiled_ir"
+        else:
+            elf_bytes = _decode_mlir_elf(lc[1]._ir_text)
+            if not elf_bytes:
+                rec["error"] = "no_elf_blob_in_mlir_ir"
+            else:
+                out_fp = os.path.join(out_dir, fn)
+                with open(out_fp, "wb") as f:
+                    f.write(elf_bytes)
+                rec["ok"] = True
+                rec["path"] = out_fp
+                rec["size_bytes"] = len(elf_bytes)
+    except Exception as exc:
+        rec["error"] = str(exc)[:300]
+    rec["elapsed_s"] = round(time.time() - t0, 2)
+    results.append(rec)
+
+print(json.dumps(results))
+"""
+        _fres = subprocess.run(
+            [sys.executable, "-c", _flydsl_child, aiter_dir, TARGET_ARCH, _flydsl_tmp],
+            env=_flydsl_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=180,
+            check=False,
+        )
+        _fout_lines = (_fres.stdout or b"").decode("utf-8", errors="replace").strip().splitlines()
+        _frecs = None
+        for _ln in reversed(_fout_lines):
+            _ln = _ln.strip()
+            if _ln.startswith("[") and _ln.endswith("]"):
+                try:
+                    _frecs = json.loads(_ln)
+                    break
+                except Exception:
+                    pass
+        if isinstance(_frecs, list):
+            for _fr in _frecs:
+                if _fr.get("ok") and _fr.get("path") and os.path.isfile(_fr["path"]):
+                    with open(_fr["path"], "rb") as _ff:
+                        _fbytes = _ff.read()
+                    _feinfo = _inspect_elf_dwarf_and_meta(_fbytes)
+                    _fk_names = [k.get("name") or k.get("symbol") or "" for k in (_feinfo.get("kernels") or []) if (k.get("name") or k.get("symbol"))]
+                    if _fk_names:
+                        _fidx = len(entries)
+                        _fco_fn = _fr["filename"]
+                        entries.append({
+                            "id": f"{CATALOG_ID}:flydsl_jit:{_fidx}",
+                            "filename": _fco_fn,
+                            "arch": TARGET_ARCH,
+                            "role": "mori_comm",
+                            "precision": _fr.get("precision") or "bf16",
+                            "source": "flydsl_mlir_jit_co",
+                            "rel_path": "",
+                            "origin_path": "aiter/ops/flydsl/kernels/flydsl_dispatch_combine_intranode_kernel.py",
+                            "has_binary": False,
+                            "tile_m": 0, "tile_n": 0, "tile_k": 0, "split_k": False,
+                            "head_dim": 0, "q_seqlen": 0, "gqa_ratio": 0,
+                            "size_bytes": len(_fbytes),
+                            "sha256": "",
+                            "symbol": _fk_names[0],
+                            "has_dwarf": bool(_feinfo.get("has_dwarf")),
+                            "lds_bytes": int(_feinfo.get("lds_bytes", 0)),
+                            "vgpr_count": int(_feinfo.get("vgpr_count", 0)),
+                            "sgpr_count": int(_feinfo.get("sgpr_count", 0)),
+                            "wave_size": int(_feinfo.get("wave_size", 64) or 64),
+                            "max_flat_workgroup_size": int(_feinfo.get("max_flat_workgroup_size", 0)),
+                            "reqd_workgroup_size": list(_feinfo.get("reqd_workgroup_size") or []),
+                            "kernarg_segment_size": int(_feinfo.get("kernarg_segment_size", 0)),
+                            "waves_per_block": int(_feinfo.get("waves_per_block", 0)),
+                            "extra": {
+                                "source_kind": "flydsl_mlir_offline_jit",
+                                "flydsl_phase": _fr.get("phase"),
+                                "flydsl_variant": _fr.get("variant"),
+                                "compile_elapsed_s": _fr.get("elapsed_s"),
+                                "kernel_count": len(_fk_names),
+                                "kernels": _fk_names[:64],
+                                "bypass_method": "COMPILE_ONLY=1 + aiter namespace stubs (no rocminfo)",
+                            },
+                        })
+                        co_candidates.append((225, None, _fidx, _fbytes, []))
+                        flydsl_jit_attempts.append({
+                            "component": _fco_fn,
+                            "variant": _fr.get("variant"),
+                            "ok": True,
+                            "kernels": len(_fk_names),
+                            "has_dwarf": bool(_feinfo.get("has_dwarf")),
+                            "size_kb": round(len(_fbytes) / 1024.0, 1),
+                            "elapsed_s": _fr.get("elapsed_s"),
+                        })
+                        log(f"    [DIAG-FLYDSL-JIT] Compiled via CPU MLIR COMPILE_ONLY=1 in {_fr.get('elapsed_s')}s: {_fco_fn} ({len(_fk_names)} kernels, dwarf={_feinfo.get('has_dwarf')}, {len(_fbytes)/1024:.1f} KB)")
+                    else:
+                        flydsl_jit_attempts.append({"component": _fr.get("filename"), "variant": _fr.get("variant"), "ok": False, "error": "no_amdgpu_kernels_in_elf"})
+                else:
+                    flydsl_jit_attempts.append({"component": _fr.get("filename") or _fr.get("phase"), "variant": _fr.get("variant"), "ok": False, "error": _fr.get("error", "unknown")})
+                    log(f"    [DIAG-FLYDSL-JIT] Failed {_fr.get('variant') or _fr.get('phase')}: {_fr.get('error', '')[:180]}")
+        else:
+            _ferr = (_fres.stderr or b"").decode("utf-8", errors="replace").strip()[-240:]
+            flydsl_jit_attempts.append({"component": "flydsl_dispatch_combine_intranode_kernel", "ok": False, "rc": _fres.returncode, "error": _ferr or "no_json_output"})
+            log(f"    [DIAG-FLYDSL-JIT] Subprocess failed rc={_fres.returncode}: {_ferr[:180]}")
     except Exception as _fe:
         flydsl_jit_attempts.append({"component": "flydsl_dispatch_combine_intranode_kernel", "ok": False, "error": str(_fe)[:240]})
-        log(f"    [DIAG-FLYDSL-JIT] CPU-only FlyDSL import unavailable: {str(_fe)[:180]}")
+        log(f"    [DIAG-FLYDSL-JIT] CPU-only FlyDSL compile error: {str(_fe)[:180]}")
+    finally:
+        try:
+            _shutil.rmtree(_flydsl_tmp, ignore_errors=True)
+        except OSError:
+            pass
 
 log(f"  Indexed {len(entries)} {TARGET_ARCH} kernels ({len(co_candidates)} .co/.hsaco candidates, {fatbin_extracted} fatbin .co TUs unbundled from {fatbin_so_unpacked} .so/.a libs, {so_scanned} .so/.a scanned, {skipped_wrong_arch} non-{TARGET_ARCH} skipped)")
 
@@ -3295,8 +3496,9 @@ if PACK_MODE in ("curated", "full") and co_candidates:
             rp = (e["role"], e["precision"])
             sig = (e["role"], e["precision"], e["tile_m"], e["tile_n"], e["split_k"], e["q_seqlen"], e["head_dim"])
             if pmode == "role":
-                # Also admit if any companion role in this multi-kernel fatbin TU still needs coverage
-                needs_prim = (e["role"] != "other" and seen_role_prec.get(rp, 0) < 2)
+                # Also admit offline-compiled comm binaries and companion roles needing coverage
+                is_jit_comm = e.get("source") in ("mori_hipcc_jit_co", "flydsl_mlir_jit_co")
+                needs_prim = is_jit_comm or (e["role"] != "other" and seen_role_prec.get(rp, 0) < 2)
                 needs_comp = any(seen_role_prec.get((cr, cm["precision"]), 0) < 2 for cr, cm, _ in (companions or []))
                 if not needs_prim and not needs_comp:
                     continue
@@ -3488,7 +3690,7 @@ ingest_diagnostics = {
 
 catalog_meta = {
     "schema": "hsim.image_catalog.v1",
-    "extractor_version": "1.8.0",
+    "extractor_version": "1.9.0",
     "pack_kind": "image_ingest",
     "catalog_id": CATALOG_ID,
     "image_ref": IMAGE_REF,

@@ -918,6 +918,58 @@ class TestFatbinAndPipeline(unittest.TestCase):
             self.assertIn("combine", sel_c.entry.filename.lower())
             self.assertNotIn("gatherfragments", sel_c.entry.symbol.lower())
 
+    def test_flydsl_comm_ir_lds_and_kernel_store_selection(self) -> None:
+        from modules.kernel_isa.src.comm_ir import annotate_cfg_with_comm_ir
+        from modules.kernel_isa.src.kernel_store import KernelStore, KernelStoreEntry
+
+        # 1. ELF metadata with lds_bytes=0 must NOT be overwritten with 154 KiB fused MegaMoE fallback
+        res = annotate_cfg_with_comm_ir(
+            blocks=[{"id": "BB0", "inst_count": 4, "ops": [{"op": "ST", "detail": "[sc1] lines=1"}]}],
+            edges=[],
+            co_filename="flydsl_ep_intranode_dispatch_bf16_gfx942_jit.co",
+            kernel_role="mori_comm",
+            has_dwarf=True,
+            lds_bytes=0,
+            hsaco_meta={
+                "has_metadata": True,
+                "has_dwarf": True,
+                "lds_bytes": 0,
+                "role_counts": {"symmetric_heap": 2, "flag_region": 1},
+                "ptr_form": "srd_buffer_desc",
+            },
+        )
+        self.assertEqual(res["kernel_family"], "aiter_megamoe")
+        self.assertEqual(res["validation"]["lds_kib"], 0.0)
+        self.assertEqual(res["validation"]["co_residency_warning"], "")
+
+        # 2. KernelStore selects MORI for mori_ep_* (even when multi-kernel TU has fp8 tag) and FlyDSL for flydsl_ep_*
+        store = KernelStore(entries=[
+            KernelStoreEntry(
+                id="mori_disp",
+                filename="mori_ep_intranode_dispatch_gfx942_jit.co",
+                arch="gfx942",
+                role="mori_comm",
+                precision="fp8",
+                source="mori_hipcc_jit_co",
+                has_binary=True,
+                symbol="EpDispatchIntraNodeKernel_bf16",
+            ),
+            KernelStoreEntry(
+                id="flydsl_disp",
+                filename="flydsl_ep_intranode_dispatch_bf16_gfx942_jit.co",
+                arch="gfx942",
+                role="mori_comm",
+                precision="bf16",
+                source="flydsl_mlir_jit_co",
+                has_binary=True,
+                symbol="ep_dispatch_intranode_0",
+            ),
+        ])
+        sel_mori = store.select_kernel(role="mori_comm", arch="gfx942", precision="bf16", op_name="mori_ep_dispatch_a2a")
+        sel_flydsl = store.select_kernel(role="mori_comm", arch="gfx942", precision="bf16", op_name="flydsl_ep_dispatch_a2a")
+        self.assertEqual(sel_mori.entry.filename, "mori_ep_intranode_dispatch_gfx942_jit.co")
+        self.assertEqual(sel_flydsl.entry.filename, "flydsl_ep_intranode_dispatch_bf16_gfx942_jit.co")
+
 
 if __name__ == "__main__":
     unittest.main()
