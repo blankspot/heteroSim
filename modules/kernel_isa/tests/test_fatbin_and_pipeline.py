@@ -1530,10 +1530,27 @@ class TestFatbinAndPipeline(unittest.TestCase):
             self.assertEqual(seeded_dir["dtype"], "fp8")
             self.assertEqual(seeded_dir["tokens_per_rank"], 16)
 
-    def test_full_cycle_preset_defaults_and_microarch_io_mode(self) -> None:
+    def test_deep_cycle_and_full_cycle_presets_and_microscope(self) -> None:
         from orchestrator.config import resolve_pipeline_config
+        from orchestrator.microscope import audit_and_fallback_operators, load_workload_points
+        from contracts import FrameworkBundle
         from modules.kernel_isa.src.fast_oracle import CalibratedAnalyticCache
 
+        # Previous unified preset is now `deep-cycle` (microscope opt-in)
+        cfg_deep = resolve_pipeline_config(preset="deep-cycle")
+        self.assertEqual(cfg_deep.modes.framework_graph, "cycle")
+        self.assertEqual(cfg_deep.modes.kernel_isa, "cycle")
+        self.assertEqual(cfg_deep.modes.microarch, "cycle")
+        self.assertEqual(cfg_deep.modes.serving, "cycle")
+        self.assertEqual(cfg_deep.io_mode, "microarch")
+        self.assertEqual(cfg_deep.io_algo, "autotune")
+        self.assertTrue(cfg_deep.enable_cosim)
+        self.assertTrue(cfg_deep.fabric_topology)
+        self.assertTrue(cfg_deep.all_loops)
+        self.assertFalse(cfg_deep.with_microscope)
+        self.assertFalse(cfg_deep.strict_layer_trace)
+
+        # New `full-cycle` enables strict L4->L1 microscope + accounting guard by default
         cfg = resolve_pipeline_config(preset="full-cycle")
         self.assertEqual(cfg.modes.framework_graph, "cycle")
         self.assertEqual(cfg.modes.kernel_isa, "cycle")
@@ -1544,34 +1561,100 @@ class TestFatbinAndPipeline(unittest.TestCase):
         self.assertTrue(cfg.enable_cosim)
         self.assertTrue(cfg.fabric_topology)
         self.assertTrue(cfg.all_loops)
+        self.assertTrue(cfg.with_microscope)
+        self.assertTrue(cfg.strict_layer_trace)
 
         # Explicit overrides win over preset defaults
         cfg_ov = resolve_pipeline_config(
             preset="full-cycle",
-            overrides={"io_mode": "packet", "all_loops": False},
+            overrides={"io_mode": "packet", "all_loops": False, "with_microscope": False, "strict_layer_trace": False},
         )
         self.assertEqual(cfg_ov.io_mode, "packet")
         self.assertFalse(cfg_ov.all_loops)
+        self.assertFalse(cfg_ov.with_microscope)
+        self.assertFalse(cfg_ov.strict_layer_trace)
+
+        # Workload point resolution precedence + missing-operator fallback trace generation
+        with tempfile.TemporaryDirectory() as td:
+            bundle = FrameworkBundle(
+                mode="cycle", framework="sglang", parallel="ep8", gpu="mi300x", gfx_arch="gfx942",
+                execution_graph={"topology": {"ep_size": 8, "attn_tp_size": 1}, "model": {"H": 7168, "n_routed": 256, "topk": 8}},
+            )
+            pts_cli = load_workload_points(batch_tokens=64, bundle=bundle, eff_gpu="mi300x", eff_gpus=8)
+            self.assertEqual(len(pts_cli), 1)
+            self.assertEqual(pts_cli[0]["batch_tokens"], 64)
+            self.assertEqual(pts_cli[0]["source"], "cli_batch_tokens")
+
+            wp_json = os.path.join(td, "points.json")
+            with open(wp_json, "w", encoding="utf-8") as f:
+                json.dump({"points": [{"label": "dec_16", "batch_tokens": 16}, {"label": "pref_512", "batch_tokens": 512}]}, f)
+            pts_file = load_workload_points(workload_points_json=wp_json, batch_tokens=64, bundle=bundle, eff_gpu="mi300x", eff_gpus=8)
+            self.assertEqual([p["batch_tokens"] for p in pts_file], [16, 512])
+            self.assertEqual(pts_file[1]["phase"], "prefill")
+
+            resolved, missing = audit_and_fallback_operators(bundle=bundle, eff_gpu="mi300x", cat_dir=td, out_dir=td, batch_tokens=32)
+            self.assertEqual(resolved, [])
+            self.assertEqual({m["op"] for m in missing}, {"mori_ep_dispatch_a2a", "mori_ep_combine_a2a"})
+            self.assertTrue(os.path.isfile(os.path.join(td, "missing_operators.json")))
+            self.assertTrue(all(os.path.isfile(m["fallback_trace"]) for m in missing))
 
         # Microarch IO mode executes & caches real C++ multi-GPU microarch telemetry
         oracle = CalibratedAnalyticCache(io_mode="microarch", io_algo="autotune")
         r1 = oracle.run_collective_io(
             "mi300x", 256 * 1024, mode="alltoall", num_gpus=8, gpus_per_node=8, topk=8,
-            metadata={"phase": "dispatch", "hidden_dim": 7168, "num_experts": 256, "tokens_per_rank": 32, "dtype": "bf16"},
+            metadata={"phase": "dispatch", "hidden_dim": 7168, "num_experts": 256, "tokens_per_rank": 32, "dtype": "fp8", "dispatch_dtype": "fp8", "combine_dtype": "bf16"},
         )
         r2 = oracle.run_collective_io(
             "mi300x", 256 * 1024, mode="alltoall", num_gpus=8, gpus_per_node=8, topk=8,
-            metadata={"phase": "combine", "hidden_dim": 7168, "num_experts": 256, "tokens_per_rank": 32, "dtype": "bf16"},
+            metadata={"phase": "combine", "hidden_dim": 7168, "num_experts": 256, "tokens_per_rank": 32, "dtype": "bf16", "dispatch_dtype": "fp8", "combine_dtype": "bf16"},
         )
         self.assertEqual(r1["fidelity"], "microarch")
         self.assertIn("microarch_io", r1["metadata"])
+        self.assertEqual(r1["metadata"]["microarch_io"]["simulated_ranks"], 8)
         self.assertGreater(r1["us"], 0.0)
         self.assertGreater(r2["us"], 0.0)
         summary = oracle.io_telemetry_summary()
         self.assertEqual(summary["io_mode"], "microarch")
         self.assertEqual(summary["microarch_io_calls"], 1)
         self.assertGreaterEqual(summary["microarch_io_hits"], 1)
+        self.assertFalse(summary["strict_layer_trace"])
+        self.assertFalse(summary["closed_loop_4b4c4d"])
         self.assertIn("last_microarch_io", summary)
+
+        # Strict `full-cycle` isolates compute cache signatures & feeds 4b/4c/4d back into L4 latency
+        from modules.kernel_isa.src.cycle_oracle import KernelSimCache
+        ks_deep = KernelSimCache(fidelity="cycle", strict_layer_trace=False)
+        ks_full = KernelSimCache(fidelity="cycle", strict_layer_trace=True)
+        try:
+            self.assertNotEqual(ks_deep._cal_sig, ks_full._cal_sig)
+            self.assertIn("strict_l1_v1", ks_full._cal_sig)
+            self.assertNotIn("strict_l1_v1", ks_deep._cal_sig)
+        finally:
+            ks_deep.close()
+            ks_full.close()
+
+        oracle_strict = CalibratedAnalyticCache(io_mode="microarch", io_algo="autotune", strict_layer_trace=True)
+        s1 = oracle_strict.run_collective_io(
+            "mi300x", 256 * 1024, mode="alltoall", num_gpus=8, gpus_per_node=8, topk=8,
+            metadata={"phase": "dispatch", "hidden_dim": 7168, "num_experts": 256, "tokens_per_rank": 32, "dtype": "fp8", "dispatch_dtype": "fp8", "combine_dtype": "bf16"},
+        )
+        # Second distinct msg_bytes with same tok_bucket hits the 4b4c cache while bypassing io_comm_cache
+        s2 = oracle_strict.run_collective_io(
+            "mi300x", 320 * 1024, mode="alltoall", num_gpus=8, gpus_per_node=8, topk=8,
+            metadata={"phase": "dispatch", "hidden_dim": 7168, "num_experts": 256, "tokens_per_rank": 32, "dtype": "fp8", "dispatch_dtype": "fp8", "combine_dtype": "bf16"},
+        )
+        m_s1 = s1["metadata"]["microarch_io"]
+        self.assertTrue(m_s1["closed_loop_4b4c4d"])
+        self.assertIn("comm_co_4b4c", m_s1)
+        self.assertGreater(m_s1["t_local_4b4c_us"], 0.0)
+        # Closed-loop 4b/4c local execution floor + overlap materially shifts latency vs deep-cycle
+        self.assertGreater(s1["us"], r1["us"])
+        self.assertTrue(s2["metadata"]["microarch_io"]["closed_loop_4b4c4d"])
+        sum_s = oracle_strict.io_telemetry_summary()
+        self.assertTrue(sum_s["strict_layer_trace"])
+        self.assertTrue(sum_s["closed_loop_4b4c4d"])
+        self.assertGreaterEqual(sum_s["comm_4b4c_calls"], 1)
+        self.assertGreaterEqual(sum_s["comm_4b4c_hits"], 1)
 
 
 if __name__ == "__main__":

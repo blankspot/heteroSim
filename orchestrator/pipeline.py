@@ -200,6 +200,7 @@ class HeteroSimOrchestrator:
             arch_override_json=cfg.arch_override_json,
             addrstream_path=cfg.addrstream_path,
             all_loops=bool(getattr(cfg, "all_loops", False)),
+            strict_layer_trace=bool(getattr(cfg, "strict_layer_trace", False)),
         )
         res_plan = (
             oracle.resource_plan
@@ -301,49 +302,47 @@ class HeteroSimOrchestrator:
         except Exception as exc:
             kernel_summary["calibration_provenance_error"] = f"{type(exc).__name__}: {exc}"
 
-        # Fast non-blocking Comm-IR / CFG / launch-resolution audit on catalog comm kernels in full-cycle mode
+        # Fast non-blocking Comm-IR / CFG / launch-resolution & missing-operator audit in cycle mode
         if modes.kernel_isa == "cycle" and modes.microarch == "cycle":
             cat_dir = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip()
-            if cat_dir and os.path.isdir(cat_dir):
-                try:
+            try:
+                from .microscope import audit_and_fallback_operators
+                resolved_ops, missing_ops = audit_and_fallback_operators(
+                    bundle=bundle,
+                    eff_gpu=eff_gpu,
+                    cat_dir=cat_dir,
+                    out_dir=self.config.out_dir or "",
+                    batch_tokens=int(getattr(self.config, "batch_tokens", 0) or 32),
+                )
+                kernel_summary["missing_operator_count"] = len(missing_ops)
+                kernel_summary["missing_operators"] = missing_ops
+                if resolved_ops and cat_dir and os.path.isdir(cat_dir):
                     from modules.kernel_isa.src.cfg_inspector import extract_kernel_cfg
-                    from modules.kernel_isa.src.kernel_store import KernelStore
-                    ks = KernelStore.load(cat_dir, include_builtin=False)
                     audits: List[Dict[str, Any]] = []
-                    seen_co = set()
-                    for role_q, prec_q, op_q in (
-                        ("mori_comm", "bf16", "mori_ep_dispatch_a2a"),
-                        ("mori_comm", "bf16", "mori_ep_combine_a2a"),
-                        ("allreduce_rmsnorm", "bf16", ""),
-                    ):
-                        sel = ks.select_kernel(bundle.gfx_arch, role_q, prec_q, op_name=op_q)
-                        if sel and sel.entry and sel.entry.has_binary and sel.entry.rel_path:
-                            co_p = os.path.join(cat_dir, sel.entry.rel_path)
-                            if os.path.isfile(co_p) and co_p not in seen_co:
-                                seen_co.add(co_p)
-                                cfg_r = extract_kernel_cfg(
-                                    co_path=co_p,
-                                    kernel_filter=sel.entry.symbol or "",
-                                    run_l1_sim=False,
-                                    arch=eff_gpu,
-                                    image_catalog_dir=cat_dir,
-                                )
-                                md_c = cfg_r.get("metadata") or {}
-                                val_c = ((cfg_r.get("comm_ir") or {}).get("validation") or {})
-                                audits.append({
-                                    "role": role_q,
-                                    "op": op_q or role_q,
-                                    "co_file": md_c.get("co_file"),
-                                    "has_dwarf": bool(md_c.get("has_dwarf")),
-                                    "cfg_blocks": int(md_c.get("cfg_blocks") or 0),
-                                    "unresolved_count": int(val_c.get("unresolved_count") or 0),
-                                    "lds_kib": val_c.get("lds_kib"),
-                                    "launch_resolution": md_c.get("launch_resolution"),
-                                })
+                    for target in resolved_ops:
+                        cfg_r = extract_kernel_cfg(
+                            co_path=target["co_path"],
+                            kernel_filter=target["symbol"],
+                            run_l1_sim=False,
+                            arch=eff_gpu,
+                            image_catalog_dir=cat_dir,
+                        )
+                        md_c = cfg_r.get("metadata") or {}
+                        val_c = ((cfg_r.get("comm_ir") or {}).get("validation") or {})
+                        audits.append({
+                            "role": target["role"],
+                            "op": target["op"],
+                            "co_file": md_c.get("co_file"),
+                            "has_dwarf": bool(md_c.get("has_dwarf")),
+                            "cfg_blocks": int(md_c.get("cfg_blocks") or 0),
+                            "unresolved_count": int(val_c.get("unresolved_count") or 0),
+                            "lds_kib": val_c.get("lds_kib"),
+                            "launch_resolution": md_c.get("launch_resolution"),
+                        })
                     if audits:
                         kernel_summary["cfg_comm_audit"] = audits
-                except Exception as exc:
-                    kernel_summary["cfg_comm_audit_error"] = f"{type(exc).__name__}: {exc}"
+            except Exception as exc:
+                kernel_summary["cfg_comm_audit_error"] = f"{type(exc).__name__}: {exc}"
 
         return kernel_summary
 
@@ -448,6 +447,57 @@ class HeteroSimOrchestrator:
         kernel_summary = self._build_kernel_summary(
             bundle, eff_gpu, eff_gpus, gpu_cfg, mpath, manifest_error, topo_eff, topo_error, oracle, res_plan
         )
+
+        # ------------------------------------------------------------------
+        # Stage 3.5: Extracted 4b / 4c / 4d Microscope Suite
+        # Enabled via `--with-microscope` (on `deep-cycle`) or by default on strict `full-cycle`.
+        # Non-blocking: failures are recorded cleanly under `microscope_error`.
+        # ------------------------------------------------------------------
+        if bool(getattr(cfg, "with_microscope", False)) or bool(getattr(cfg, "strict_layer_trace", False)):
+            _emit_stage_progress(
+                "Stage 3.5 Microscope (4b/4c/4d"
+                + (", strict L4->L1" if getattr(cfg, "strict_layer_trace", False) else ", sidecar")
+                + ")"
+            )
+            t_ms = time.perf_counter()
+            try:
+                from .microscope import load_workload_points, run_microscope_suite
+                ms_points = load_workload_points(
+                    workload_points_json=str(getattr(cfg, "workload_points_json", "") or ""),
+                    batch_tokens=int(getattr(cfg, "batch_tokens", 0) or 0),
+                    bundle=bundle,
+                    eff_gpu=eff_gpu,
+                    eff_gpus=eff_gpus,
+                    serving_report=serving_report.to_dict(),
+                )
+                ms_report = run_microscope_suite(
+                    points=ms_points,
+                    bundle=bundle,
+                    eff_gpu=eff_gpu,
+                    out_dir=out_dir,
+                    cat_dir=os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip(),
+                    from_bundle=artifacts.get("framework_bundle", ""),
+                    strict_layer_trace=bool(getattr(cfg, "strict_layer_trace", False)),
+                    threads=int(getattr(cfg, "threads", 0) or 0),
+                    run_ablations=True,
+                )
+                if ms_report.get("report_path"):
+                    artifacts["microscope_report"] = str(ms_report["report_path"])
+                kernel_summary["microscope"] = {
+                    "strict_layer_trace": ms_report["strict_layer_trace"],
+                    "point_count": ms_report["point_count"],
+                    "stage_4b_count": ms_report["stage_4b_count"],
+                    "stage_4c_count": ms_report["stage_4c_count"],
+                    "stage_4d_count": ms_report["stage_4d_count"],
+                    "missing_operator_count": ms_report["missing_operator_count"],
+                    "accounting": ms_report["accounting"],
+                    "point_labels": [p["point_context"]["label"] for p in ms_report.get("points", [])],
+                    "errors": ms_report.get("errors", []),
+                }
+            except Exception as exc:
+                kernel_summary["microscope_error"] = f"{type(exc).__name__}: {exc}"
+            timings["microscope"] = round(time.perf_counter() - t_ms, 6)
+
         return self._finalize_report(
             out_dir, t_total, timings, artifacts, fw_analysis, kernel_summary, serving_report
         )
@@ -600,9 +650,14 @@ class HeteroSimOrchestrator:
         ]
         io_sim = ks.get("io_simulation") if isinstance(ks, dict) else None
         if isinstance(io_sim, dict):
+            extra_4b4c = (
+                f" 4b4c_calls=`{io_sim.get('comm_4b4c_calls', 0)}` closed_loop=`{bool(io_sim.get('closed_loop_4b4c4d', False))}`"
+                if io_sim.get("strict_layer_trace")
+                else ""
+            )
             lines.append(
                 f"- **L2-IO / Co-Sim**: mode=`{io_sim.get('io_mode', 'scalar')}` algo=`{io_sim.get('io_algo', 'auto')}` "
-                f"comm_calls=`{io_sim.get('io_comm_calls', 0)}` cosim_calls=`{io_sim.get('cosim_calls', 0)}`"
+                f"comm_calls=`{io_sim.get('io_comm_calls', 0)}` cosim_calls=`{io_sim.get('cosim_calls', 0)}`{extra_4b4c}"
             )
         cov = ks.get("asset_coverage") if isinstance(ks, dict) else None
         if isinstance(cov, dict):
@@ -619,6 +674,20 @@ class HeteroSimOrchestrator:
         rp = ks.get("resource_plan") if isinstance(ks, dict) else None
         if isinstance(rp, dict) and rp.get("summary"):
             lines.append(f"- **Host Resources**: `{rp['summary']}`")
+        if "missing_operator_count" in ks:
+            lines.append(f"- **Missing Operators**: `{int(ks.get('missing_operator_count') or 0)}`")
+        ms = ks.get("microscope") if isinstance(ks, dict) else None
+        if isinstance(ms, dict):
+            acct = ms.get("accounting") or {}
+            lines.append(
+                f"- **Microscope (4b/4c/4d)**: strict=`{bool(ms.get('strict_layer_trace'))}` "
+                f"feedback=`{acct.get('feedback_mode', '-')}` "
+                f"points=`{ms.get('point_count', 0)}` "
+                f"4b=`{ms.get('stage_4b_count', 0)}` 4c=`{ms.get('stage_4c_count', 0)}` 4d=`{ms.get('stage_4d_count', 0)}` "
+                f"double_counting_guard=`{acct.get('double_counting_guard', '-')}`"
+            )
+        elif ks.get("microscope_error"):
+            lines.append(f"- **Microscope Warning**: `{ks['microscope_error']}`")
         if ks.get("manifest_error"):
             lines.append(f"- **Manifest Warning**: `{ks['manifest_error']}`")
         lines = [ln for ln in lines if ln != "" or True]

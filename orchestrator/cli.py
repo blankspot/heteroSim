@@ -71,6 +71,14 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     loops_grp = p.add_mutually_exclusive_group()
     loops_grp.add_argument("--all-loops", dest="all_loops", action="store_true", default=None, help="Expand all loops (not just primary loop) in L2 cycle CFG extraction")
     loops_grp.add_argument("--no-all-loops", dest="all_loops", action="store_false", help="Restrict L2 cycle CFG extraction to primary loop")
+    ms_grp = p.add_mutually_exclusive_group()
+    ms_grp.add_argument("--with-microscope", dest="with_microscope", action="store_true", default=None, help="Run extracted 4b/4c/4d microscope suite (Stage 3.5 sidecar) using resolved workload points")
+    ms_grp.add_argument("--no-with-microscope", dest="with_microscope", action="store_false", help="Disable Stage 3.5 microscope suite")
+    st_grp = p.add_mutually_exclusive_group()
+    st_grp.add_argument("--strict-layer-trace", dest="strict_layer_trace", action="store_true", default=None, help="Enable strict L4->L3->L2->L1 trace/ablation/Perfetto execution (default on --preset full-cycle)")
+    st_grp.add_argument("--no-strict-layer-trace", dest="strict_layer_trace", action="store_false", help="Disable strict L4->L1 trace/ablation mode")
+    p.add_argument("--batch-tokens", type=int, default=None, help="Explicit per-rank batch tokens point for 4b/4c/4d microscope & full-cycle (0=auto from L4 hotspots)")
+    p.add_argument("--workload-points-json", default=None, help="JSON file listing specific workload points for extracted 4b/4c/4d and strict full-cycle")
     p.add_argument("--no-l2-warm-residency", dest="l2_warm_residency", action="store_false", default=None, help="Disable cross-operator L2/MALL warm activation residency (R-05)")
     p.add_argument("--no-multi-stream-overlap", dest="multi_stream_overlap", action="store_false", default=None, help="Disable multi-stream compute+comm overlap in step oracle (R-05)")
     p.add_argument("--deployment-mode", default=None, choices=["colocated", "pd_disaggregated"], help="Serving deployment mode (R-07)")
@@ -123,6 +131,10 @@ def _build_cfg_from_args(args):
         "enable_cosim": args.enable_cosim,
         "fabric_topology": args.fabric_topology,
         "all_loops": args.all_loops,
+        "with_microscope": args.with_microscope,
+        "strict_layer_trace": args.strict_layer_trace,
+        "batch_tokens": args.batch_tokens,
+        "workload_points_json": args.workload_points_json,
         "l2_warm_residency": args.l2_warm_residency,
         "multi_stream_overlap": args.multi_stream_overlap,
         "deployment_mode": args.deployment_mode,

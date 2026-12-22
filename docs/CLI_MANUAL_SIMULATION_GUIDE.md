@@ -203,7 +203,11 @@ PY
 - **4 层全 `cycle`**：`framework_graph=cycle` + `kernel_isa=cycle` + `microarch=cycle`（计算核严格 `heterosim_cpu --fidelity cycle`）+ `serving=cycle`（DES）；
 - **`--all-loops`**：展开全部循环（不仅主循环）；
 - **`--io-mode microarch --io-algo autotune`**：节点内集合通信联合调用 packet 级 `L2IoEngine` 与缓存化的 C++ `io_modeling_studio` 多卡微架构（NUNA 4-IOD/2-IOD、热点路由倾斜、EPLB、SDMA 4 阶段、Shadow Sync，扣除 `--zero-io-limit` 避免重复计费 GEMM）；
-- **`--enable-cosim` + `--fabric-topology`**：计算/通信重叠与多跳拓扑路由；
+- **`--preset deep-cycle`（原 `full-cycle` 端到端预设）**：默认 `io_mode=microarch`, `all_loops`, `enable_cosim`, `fabric_topology`，支持可选 `--with-microscope` 启动 Stage 3.5 旁路观察窗（`feedback_mode=sidecar_observation_only`，4b/4c/4d **不**反写 L4 指标）；
+- **`--preset full-cycle`（全新严格闭环 L4→L1 预设）**：在 `deep-cycle` 基础上默认开启 `--with-microscope --strict-layer-trace`：① 计算缓存键隔离（`_cal_sig` 附加 `strict_l1_v1`，绝不误命中 `deep-cycle` 缓存），L2→L1 打开 `--nuna-iods / --remote-lat-stats 1` 并将精确循环上限由 `4` 放宽至 `16`；② L4 通信路径内**闭环执行** 4b/4c（真实通信 `.co`、`mi300x-hf`/`mi355x-hf` cycle、NUNA+SDMA + `--zero-io-limit 1` 分离本卡执行底盘 `T_local_4b4c`）与 4d（8 卡 `sim_scale=full` 统一时钟同步开销），按 `max(T_local_4b4c, T_fabric) + beta_serial * min(T_local_4b4c, T_fabric)` 直接驱动 L4 性能（`feedback_mode=closed_loop_l4_driven`）；③ 内置 single-flight 并发去重，避免 `op_workers=2` 重复跑相同 4d/4b4c；
+- **口径与防双计**：`deep-cycle --with-microscope` 下单卡 4b/4c 仅作旁路观察（不计入端到端通信总量）；`full-cycle` 闭环模式下仅取 4b/4c 的 `--zero-io-limit 1` 本卡执行时间 `T_local_4b4c`（不含远端线速），与 4d+packet 的 `T_fabric` 经 `max + beta_serial * min` 组合，避免重复计费远端线速；消融实验仍隔离在 `ablations` 下；缺失 `.co` 算子记录至 `missing_operators.json` 并生成回退 `.htr` trace（当前 DeepSeek-R1 EP8 缺失算子数为 `0`）；
+- **`--enable-cosim` + `--fabric-topology`**：计算/通信重叠与多跳拓扑路由；注意 `cosim` 仅在 MoE 层 TBO（two-batch overlap）激活时才被调用（`step_oracle._eval_tbo_overlap_us`），小并发下 `tbo_active_pct=0`、`cosim_calls=0` 属正常；
+- **统计提示**：`--num-requests` 过小（如 16 请求/并发 8）时 TTFT P50 会落在"补位请求"上而与 C=1 相同，建议 `--num-requests ≥ 并发×4` 并同时查看 P90/P99；
 - **`cfg_comm_audit`**：自动对镜像 Catalog 中的关键通信核（`mori_ep_dispatch`/`combine`/`allreduce_rmsnorm`）执行快速 CFG/Comm-IR/DWARF/launch 溯源审计并写入 `e2e_report.json`。
 
 ```bash

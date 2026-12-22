@@ -457,6 +457,11 @@ class PipelineConfig(_JsonMixin):
     enable_cosim: bool = False
     fabric_topology: bool = False
     all_loops: bool = False
+    # Optional extracted 4b/4c/4d microscope suite & strict L4->L1 full-cycle mode
+    with_microscope: bool = False
+    strict_layer_trace: bool = False
+    batch_tokens: int = 0
+    workload_points_json: str = ""
     # R-05: Cross-operator L2/MALL activation residency & multi-stream overlap
     l2_warm_residency: bool = True
     multi_stream_overlap: bool = True
@@ -487,6 +492,11 @@ class PipelineConfig(_JsonMixin):
             raise ValueError(f"PipelineConfig.workers must be >= 0 (0=auto), got {self.workers!r}")
         self.threads = int(self.threads)
         self.workers = int(self.workers)
+        if int(self.batch_tokens or 0) < 0:
+            raise ValueError(f"PipelineConfig.batch_tokens must be >= 0 (0=auto), got {self.batch_tokens!r}")
+        self.batch_tokens = int(self.batch_tokens or 0)
+        self.with_microscope = bool(self.with_microscope)
+        self.strict_layer_trace = bool(self.strict_layer_trace)
         self.prefill_instances = max(1, int(self.prefill_instances or 1))
         self.decode_instances = max(1, int(self.decode_instances or 1))
 

@@ -1167,11 +1167,35 @@ def _simulate_packet_mode(
         plan.append((f, mtu, n))
         total_pkts += n
     if total_pkts > max_packets:
-        res = _simulate_flow_mode(flows, ecn_delay_us, pfc_delay_us)
-        res["packet_mode_fallback"] = True
-        res["metadata_extra"] = {"requested_packets": total_pkts, "max_packets": max_packets}
-        res["dcqcn"] = {"enabled": False, "fallback_to_flow": True, "rate_reductions": 0}
-        return res
+        # Adaptive super-packet aggregation preserves packet-level credit/ECN/PFC scheduling
+        # instead of silently collapsing large transfers back to fluid flow mode.
+        agg_scale = max(2, int(math.ceil(float(total_pkts) / float(max(1, max_packets)))))
+        agg_plan: List[Tuple[Dict[str, Any], int, int]] = []
+        agg_total = 0
+        for f, mtu, n in plan:
+            if mtu <= 0 or n <= 0:
+                agg_plan.append((f, 0, 0))
+                continue
+            super_mtu = max(mtu, int(mtu) * agg_scale)
+            super_n = max(1, int(math.ceil(float(f["size_bytes"]) / float(super_mtu))))
+            agg_plan.append((f, super_mtu, super_n))
+            agg_total += super_n
+        while agg_total > max_packets:
+            agg_scale *= 2
+            agg_plan = []
+            agg_total = 0
+            for f, mtu, n in plan:
+                if mtu <= 0 or n <= 0:
+                    agg_plan.append((f, 0, 0))
+                    continue
+                super_mtu = max(mtu, int(mtu) * agg_scale)
+                super_n = max(1, int(math.ceil(float(f["size_bytes"]) / float(super_mtu))))
+                agg_plan.append((f, super_mtu, super_n))
+                agg_total += super_n
+        plan = agg_plan
+        adaptive_agg = {"enabled": True, "requested_packets": total_pkts, "simulated_packets": agg_total, "mtu_scale": agg_scale}
+    else:
+        adaptive_agg = {"enabled": False, "requested_packets": total_pkts, "simulated_packets": total_pkts, "mtu_scale": 1}
 
     qsm = bool(int(dcqcn_cfg.get("qcn_state_machine", 1)))
     fast_recovery_bytes = max(1, int(dcqcn_cfg.get("fast_recovery_bytes", 65536)))
@@ -1696,9 +1720,10 @@ def _simulate_packet_mode(
         "link_states": link_states,
         "flow_latencies": flow_latencies,
         "flow_ends": flow_ends,
-        "num_packets": total_pkts,
+        "num_packets": int(adaptive_agg["simulated_packets"]),
         "packet_mode_fallback": False,
         "dcqcn": dcqcn_meta,
+        **({"metadata_extra": {"adaptive_mtu_agg": adaptive_agg}} if adaptive_agg["enabled"] else {}),
     }
 
 

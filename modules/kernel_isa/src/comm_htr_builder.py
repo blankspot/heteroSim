@@ -117,12 +117,23 @@ def build_comm_htr_bundle(
     routes_path = os.path.join(out_dir, "fabric_routes.json")
     _write_fabric_routes(routes_path, cfg.hardware_id, R, bool(cfg.qos_vc_isolation))
 
-    # Derive scaled payload lines so microarch simulation runs fast while preserving real contention
+    # Derive scaled payload lines so microarch simulation runs fast while preserving real contention,
+    # and explicitly record target vs simulated wire bytes for unclamped downstream extrapolation.
     row_bytes = int(cfg.hidden_dim) * (1 if cfg.dtype == "fp8" else 2)
-    payload_lines = max(2, min(8, (int(cfg.tokens_per_rank) * row_bytes) // (LINE_BYTES * R * 4) + 2))
+    payload_lines = max(2, min(16, (int(cfg.tokens_per_rank) * row_bytes) // (LINE_BYTES * R * 4) + 2))
     gemm_iters = max(2, min(8, 2 + (int(cfg.tokens_per_rank) // 64)))
     sdma_bytes = max(65536, min(4 * 1024 * 1024, int(cfg.tokens_per_rank) * row_bytes))
     dirty_lines_per_wg = 4  # local write-back stores dirtied before release fence
+    if kpath in ("custom_allreduce_1stage", "custom_allreduce_2stage"):
+        target_wire_bytes = max(LINE_BYTES, int(cfg.tokens_per_rank) * row_bytes * 2 * (R - 1) // max(1, R))
+    else:
+        target_wire_bytes = max(
+            LINE_BYTES,
+            int(cfg.tokens_per_rank) * row_bytes * max(1, int(cfg.top_k)) * (R - 1) // max(1, R),
+        )
+    _sim_wgs = max(2, min(max_wgs_per_rank, 6))
+    simulated_wire_bytes = max(LINE_BYTES, len(active_ranks) * _sim_wgs * (min(4, waves_per_wg) + 1) * payload_lines * LINE_BYTES)
+    payload_scale_factor = float(target_wire_bytes) / float(simulated_wire_bytes)
 
     tiles_per_rank = max(4, min(16, max_wgs_per_rank * 2))
     plan_tiles = _build_routing_plan(tiles_per_rank * R, R, routing)
@@ -547,8 +558,14 @@ def build_comm_htr_bundle(
         "cpu_arch": cpu_arch,
         "num_ranks_simulated": len(active_ranks),
         "total_ranks": R,
+        "requested_ranks": int(cfg.num_ranks),
         "active_ranks": active_ranks,
         "sim_scale": sim_scale,
+        "payload_lines": int(payload_lines),
+        "target_wire_bytes": int(target_wire_bytes),
+        "simulated_wire_bytes": int(simulated_wire_bytes),
+        "payload_scale_factor": round(payload_scale_factor, 4),
+        "payload_clamped": bool(target_wire_bytes > simulated_wire_bytes),
         "flydsl_tuning": flydsl_tuning,
         "mori_tuning": mori_tuning,
     }

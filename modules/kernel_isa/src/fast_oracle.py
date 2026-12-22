@@ -330,6 +330,7 @@ class CalibratedAnalyticCache(L2IoCoSimMixin):
         system_topology: Any = None,
         arch_override_json: str = "",
         addrstream_path: str = "",
+        strict_layer_trace: bool = False,
     ):
         self._init_io_cosim(
             io_mode=io_mode,
@@ -339,6 +340,7 @@ class CalibratedAnalyticCache(L2IoCoSimMixin):
             system_topology=system_topology,
             arch_override_json=arch_override_json,
             addrstream_path=addrstream_path,
+            strict_layer_trace=bool(strict_layer_trace),
         )
         self.sim_calls = 0
         self.cache_hits = 0

@@ -913,34 +913,34 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
       if (wr_n >= hi_wm || rd_n == 0) wr_drain = true;
       else if (wr_n <= lo_wm && rd_n > 0) wr_drain = false;
       int* q = wr_drain ? wr_q : rd_q;
-      int& qn = wr_drain ? wr_n : rd_n;
+      int* qn = wr_drain ? &wr_n : &rd_n;
       const int* opp_q = wr_drain ? rd_q : wr_q;
       int opp_n = wr_drain ? rd_n : wr_n;
-      if (qn == 0) {
+      if (*qn == 0) {
         wr_drain = !wr_drain;
         q = wr_drain ? wr_q : rd_q;
-        qn = wr_drain ? wr_n : rd_n;
+        qn = wr_drain ? &wr_n : &rd_n;
         opp_q = wr_drain ? rd_q : wr_q;
         opp_n = wr_drain ? rd_n : wr_n;
       }
 
       const uint32_t now_t = sched_now();
-      int best_i = pick_from_q(q, qn, opp_q, opp_n, now_t);
+      int best_i = pick_from_q(q, *qn, opp_q, opp_n, now_t);
       if (best_i < 0) {
         // All entries in preferred queue are RAW/WAR-blocked by older opposite-queue entries; drain opposite
         wr_drain = !wr_drain;
         q = wr_drain ? wr_q : rd_q;
-        qn = wr_drain ? wr_n : rd_n;
+        qn = wr_drain ? &wr_n : &rd_n;
         opp_q = wr_drain ? rd_q : wr_q;
         opp_n = wr_drain ? rd_n : wr_n;
-        best_i = pick_from_q(q, qn, opp_q, opp_n, now_t);
+        best_i = pick_from_q(q, *qn, opp_q, opp_n, now_t);
         if (best_i < 0) best_i = 0;  // defensive fallback (total order guarantees >= 1 unblocked)
       }
 
       const int picked_k = q[best_i];
       MemReq& pr = items[idx[picked_k]];
-      for (int i = best_i + 1; i < qn; ++i) q[i - 1] = q[i];
-      --qn;
+      for (int i = best_i + 1; i < *qn; ++i) q[i - 1] = q[i];
+      --(*qn);
 
       // Non-recursive HBM timing execution (zero GPU stack recursion)
       hbm_issue_one(c, d, pr, ch_unit, /*from_frfcfs=*/true);

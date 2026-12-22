@@ -127,7 +127,9 @@ class KernelSimCache(L2IoCoSimMixin):
         system_topology=None,
         arch_override_json: str = "",
         addrstream_path: str = "",
+        strict_layer_trace: bool = False,
     ):
+        self.strict_layer_trace = bool(strict_layer_trace)
         self._init_io_cosim(
             io_mode=io_mode,
             io_algo=io_algo,
@@ -136,6 +138,7 @@ class KernelSimCache(L2IoCoSimMixin):
             system_topology=system_topology,
             arch_override_json=arch_override_json,
             addrstream_path=addrstream_path,
+            strict_layer_trace=self.strict_layer_trace,
         )
         self.repo_root = repo_root or REPO_ROOT
         self.backend = backend
@@ -228,6 +231,8 @@ class KernelSimCache(L2IoCoSimMixin):
             cat_json = os.path.join(cat_dir, "image_catalog.json")
             cat_mt = int(os.path.getmtime(cat_json)) if os.path.isfile(cat_json) else 0
             parts.append(f"cat_{os.path.basename(os.path.normpath(cat_dir))}_{cat_mt}")
+        if getattr(self, "strict_layer_trace", False):
+            parts.append("strict_l1_v1")
         sim_bin = getattr(self, "bin_path", "") or ""
         if sim_bin and os.path.isfile(sim_bin):
             try:
@@ -407,11 +412,14 @@ class KernelSimCache(L2IoCoSimMixin):
                 cmd += ["--arch-override-json", self.arch_override_json]
             if self.addrstream_path and os.path.isfile(self.addrstream_path):
                 cmd += ["--addr-trace", self.addrstream_path]
+            if getattr(self, "strict_layer_trace", False):
+                n_iods = "2" if ("355" in str(arch).lower() or "350" in str(arch).lower() or "950" in str(arch).lower()) else "4"
+                cmd += ["--nuna-iods", n_iods, "--nuna-port-hash", "1", "--nuna-nps", "1", "--remote-lat-stats", "1"]
             sem = self._small_pair_sem if use_small_pair_sem else self._sim_sem
             with sem:
                 p = subprocess.run(cmd, capture_output=True, text=True)
             if p.returncode != 0:
-                raise RuntimeError(f"Microarch execution failed: {p.stderr}\n{p.stdout}")
+                raise RuntimeError(f"Microarch execution failed (rc={p.returncode}, cmd={' '.join(cmd)}): {p.stderr}\n{p.stdout}")
             res = self._parse_sim_output(p.stdout)
             with self._lock:
                 self.sim_calls += 1
@@ -592,7 +600,8 @@ class KernelSimCache(L2IoCoSimMixin):
             baked = self._infer_unrolled_iters(co_name, r0.get("mfma_static", 64))
             scale = eff_iters / baked
             return r0["us"] * scale, r0["freq_ghz"], int(r0.get("cycles", 0) * scale)
-        is_exact_small_int = (eff_iters <= 4.0 and abs(eff_iters - round(eff_iters)) < 1e-3 and round(eff_iters) >= 1)
+        exact_cap = 16.0 if getattr(self, "strict_layer_trace", False) else 4.0
+        is_exact_small_int = (eff_iters <= exact_cap and abs(eff_iters - round(eff_iters)) < 1e-3 and round(eff_iters) >= 1)
         if is_exact_small_int:
             n_int = int(round(eff_iters))
             r = self._run_co_exact(
@@ -752,7 +761,8 @@ class KernelSimCache(L2IoCoSimMixin):
         op_meta=None,
     ):
         sim_ctas = min(max(1, int(mla_ctas)), max(1, int(cus)))
-        sim_loops = min(max(1, int(kv_iters)), 4)
+        mla_loop_cap = 16 if getattr(self, "strict_layer_trace", False) else 4
+        sim_loops = min(max(1, int(kv_iters)), mla_loop_cap)
         gdim_key = _normalize_gdim_key("mla-stage1", grid_dim)
         key = ("mla_pers", arch, co_name, sim_ctas, waves, sim_loops, reduce_bytes, gdim_key, cus, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
 

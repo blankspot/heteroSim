@@ -1474,8 +1474,16 @@ def _run_one_microarch_case(
             "bundle_meta": {
                 "cpu_arch": bundle["cpu_arch"],
                 "num_ranks_simulated": bundle["num_ranks_simulated"],
+                "total_ranks": bundle.get("total_ranks", bundle["num_ranks_simulated"]),
+                "requested_ranks": bundle.get("requested_ranks", bundle["num_ranks_simulated"]),
                 "active_ranks": bundle["active_ranks"],
                 "sim_scale": bundle["sim_scale"],
+                "fidelity": fidelity,
+                "payload_lines": bundle.get("payload_lines", 0),
+                "target_wire_bytes": bundle.get("target_wire_bytes", 0),
+                "simulated_wire_bytes": bundle.get("simulated_wire_bytes", 0),
+                "payload_scale_factor": bundle.get("payload_scale_factor", 1.0),
+                "payload_clamped": bundle.get("payload_clamped", False),
             },
         }
 

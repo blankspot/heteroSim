@@ -32,6 +32,12 @@ MODE_PRESETS: Dict[str, Dict[str, str]] = {
         "microarch": "fast",
         "serving": "fast",
     },
+    "deep-cycle": {
+        "framework_graph": "cycle",
+        "kernel_isa": "cycle",
+        "microarch": "cycle",
+        "serving": "cycle",
+    },
     "full-cycle": {
         "framework_graph": "cycle",
         "kernel_isa": "cycle",
@@ -40,15 +46,29 @@ MODE_PRESETS: Dict[str, Dict[str, str]] = {
     },
 }
 
-# Finest-granularity default pipeline knobs activated by `--preset full-cycle`.
-# Explicit CLI flags / overrides always take precedence over these defaults.
+# Preset-specific pipeline defaults. Explicit CLI flags / overrides always take precedence.
+# - `deep-cycle`: previous unified E2E cycle-mode preset (microarch IO + all-loops + cosim + fabric).
+#                 Supports opt-in `--with-microscope` sidecar (4b/4c/4d).
+# - `full-cycle`: strict top-down L4 -> L3 -> L2 -> L1 finest-granularity preset combining `deep-cycle`
+#                 with mandatory extracted 4b/4c/4d trace+ablation+Perfetto execution and accounting guards.
 PRESET_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "deep-cycle": {
+        "io_mode": "microarch",
+        "io_algo": "autotune",
+        "enable_cosim": True,
+        "fabric_topology": True,
+        "all_loops": True,
+        "with_microscope": False,
+        "strict_layer_trace": False,
+    },
     "full-cycle": {
         "io_mode": "microarch",
         "io_algo": "autotune",
         "enable_cosim": True,
         "fabric_topology": True,
         "all_loops": True,
+        "with_microscope": True,
+        "strict_layer_trace": True,
     },
 }
 

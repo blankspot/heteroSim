@@ -39,6 +39,7 @@ def create_operator_oracle(
     arch_override_json: str = "",
     addrstream_path: str = "",
     all_loops: bool = False,
+    strict_layer_trace: bool = False,
 ):
     """Instantiate Layer 2 OperatorOracle in either `cycle` or `fast` mode."""
     m = validate_mode(mode, "kernel_isa")
@@ -54,6 +55,7 @@ def create_operator_oracle(
             system_topology=system_topology,
             arch_override_json=arch_override_json,
             addrstream_path=addrstream_path,
+            strict_layer_trace=bool(strict_layer_trace),
         )
     return KernelSimCache(
         bin_path=bin_path,
@@ -72,6 +74,7 @@ def create_operator_oracle(
         arch_override_json=arch_override_json,
         addrstream_path=addrstream_path,
         all_loops=bool(all_loops),
+        strict_layer_trace=bool(strict_layer_trace),
     )
 
 

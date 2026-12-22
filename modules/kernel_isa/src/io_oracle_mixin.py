@@ -53,6 +53,36 @@ def _bucket_tokens(tok: int) -> int:
     return ((t + 127) // 128) * 128
 
 
+def _dtype_bytes(dtype_str: str) -> float:
+    s = str(dtype_str or "bf16").lower().strip()
+    if "fp4" in s or "int4" in s or "nvfp4" in s:
+        return 0.5
+    if "blockwise" in s:
+        return 1.008
+    if "fp8" in s or "int8" in s:
+        return 1.0
+    if "fp32" in s:
+        return 4.0
+    return 2.0
+
+
+def _packet_framing_overhead_frac(link_kind: str, mtu_bytes: int = 0) -> float:
+    """Link-layer flit/header framing fraction not billed by fluid byte-rate flow mode."""
+    k = str(link_kind or "").lower()
+    if "xgmi" in k:
+        hdr, default_mtu = 8.0, 128.0
+    elif "nvlink" in k:
+        hdr, default_mtu = 12.0, 256.0
+    elif "pcie" in k:
+        hdr, default_mtu = 24.0, 256.0
+    elif "rdma" in k or "roce" in k or "ib" in k or "nic" in k:
+        hdr, default_mtu = 58.0, 4096.0
+    else:
+        hdr, default_mtu = 8.0, 256.0
+    eff_mtu = float(mtu_bytes) if int(mtu_bytes or 0) > 0 else default_mtu
+    return min(0.25, hdr / max(32.0, eff_mtu))
+
+
 class L2IoCoSimMixin:
     """Mixin adding die-aware L2-io, L1-memio Co-Sim, and L4 DI helpers to OperatorOracle."""
 
@@ -66,6 +96,7 @@ class L2IoCoSimMixin:
         system_topology: Any = None,
         arch_override_json: str = "",
         addrstream_path: str = "",
+        strict_layer_trace: bool = False,
     ) -> None:
         m = str(io_mode or "scalar").lower().strip()
         if m not in ("scalar", "flow", "packet", "microarch"):
@@ -74,6 +105,7 @@ class L2IoCoSimMixin:
         self.io_algo = str(io_algo or "auto").lower().strip() or "auto"
         self.enable_cosim = bool(enable_cosim)
         self.fabric_topology = bool(fabric_topology)
+        self.strict_layer_trace = bool(strict_layer_trace)
         self._system_topology = system_topology
         self.arch_override_json = str(
             arch_override_json or os.environ.get("HSIM_CUSTOM_HW_JSON", "") or ""
@@ -83,16 +115,23 @@ class L2IoCoSimMixin:
         ).strip()
 
         self._io_lock = threading.Lock()
+        self._io_inflight: Dict[Tuple[Any, ...], threading.Event] = {}
         self._io_topo_cache: Dict[Tuple[Any, ...], Any] = {}
         self._io_eng_cache: Dict[Tuple[Any, ...], Any] = {}
         self._io_comm_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._cosim_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._microarch_io_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._comm_co_4b4c_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._zero_io_cache: Dict[Tuple[Any, ...], float] = {}
 
         self.io_comm_calls = 0
         self.io_comm_hits = 0
         self.microarch_io_calls = 0
         self.microarch_io_hits = 0
+        self.comm_4b4c_calls = 0
+        self.comm_4b4c_hits = 0
+        self.zero_io_calls = 0
+        self.zero_io_hits = 0
         self.cosim_calls = 0
         self.cosim_hits = 0
         self.exposed_io_us_total = 0.0
@@ -100,6 +139,8 @@ class L2IoCoSimMixin:
         self._last_io_bottlenecks: List[str] = []
         self._last_topology_name: str = ""
         self._last_microarch_io: Dict[str, Any] = {}
+        self._missing_comm_ops: List[Dict[str, Any]] = []
+        self._missing_comm_op_keys: set = set()
 
     def _resolve_io_topology(
         self,
@@ -177,64 +218,313 @@ class L2IoCoSimMixin:
             or max(1, msg_b // max(1, hidden_dim * max(1, topk) * elem_b))
         )
         tok_bucket = _bucket_tokens(raw_tok)
-        m_key = (hw_id, kpath, n_gpu, tok_bucket, hidden_dim, num_experts, topk, dtype, eplb_on)
-        with self._io_lock:
-            cached_m = self._microarch_io_cache.get(m_key)
-            if cached_m is not None:
-                self.microarch_io_hits += 1
-                return dict(cached_m)
+        phase_regime = "decode" if tok_bucket <= 128 else "prefill"
+        routing_dist = "hot_experts" if coll_mode == "alltoall" else "uniform"
+        eff_sim_scale = "full" if getattr(self, "strict_layer_trace", False) else "fast"
+        # Level B cache key omits `dtype`: wire bytes scale explicitly in packet_us,
+        # while microarch sync/fence/barrier latency is verified identical across fp8/bf16.
+        m_key = ("mio_v1", eff_sim_scale, hw_id, kpath, n_gpu, tok_bucket, hidden_dim, num_experts, topk, routing_dist, eplb_on)
 
-        from modules.kernel_isa.src.io_modeling_studio import IoStudyConfig, _run_one_microarch_case
+        def _compute_mio() -> Dict[str, Any]:
+            from modules.kernel_isa.src.io_modeling_studio import IoStudyConfig, _run_one_microarch_case
 
-        io_cfg = IoStudyConfig.from_dict({
-            "hardware_id": hw_id,
-            "kernel_path": kpath,
-            "phase": "decode" if tok_bucket <= 128 else "prefill",
-            "transport": "lsa",
-            "num_ranks": n_gpu,
-            "num_experts": num_experts,
-            "top_k": max(1, topk),
-            "tokens_per_rank": tok_bucket,
-            "hidden_dim": hidden_dim,
-            "dtype": dtype,
-            "routing_dist": "hot_experts" if coll_mode == "alltoall" else "uniform",
-            "eplb_enabled": eplb_on,
-            "address_port_hash": "nuna_locality_aware",
-            "cu_placement": "xcd_striped",
-        })
-        eff_threads = int(getattr(self, "threads", 0) or 0)
-        sim_full = _run_one_microarch_case(
-            io_cfg, sim_scale="fast", max_ranks=min(n_gpu, 4), fidelity="fast", threads=eff_threads
-        )
-        full_wall = float(sim_full.get("wall_us") or 0.0)
-        zero_wall = 0.0
-        if kpath == "mori_ep_staged":
-            sim_zero = _run_one_microarch_case(
-                io_cfg,
-                sim_scale="fast",
-                max_ranks=min(n_gpu, 4),
-                fidelity="fast",
-                threads=eff_threads,
-                extra_cli_args=["--zero-io-limit", "1"],
+            io_cfg = IoStudyConfig.from_dict({
+                "hardware_id": hw_id,
+                "kernel_path": kpath,
+                "phase": phase_regime,
+                "transport": "lsa",
+                "num_ranks": n_gpu,
+                "num_experts": num_experts,
+                "top_k": max(1, topk),
+                "tokens_per_rank": tok_bucket,
+                "hidden_dim": hidden_dim,
+                "dtype": dtype,
+                "routing_dist": routing_dist,
+                "eplb_enabled": eplb_on,
+                "address_port_hash": "nuna_locality_aware",
+                "cu_placement": "xcd_striped",
+            })
+            eff_threads = int(getattr(self, "threads", 0) or 0)
+            sim_ranks = min(n_gpu, 8)
+            sim_full = _run_one_microarch_case(
+                io_cfg, sim_scale=eff_sim_scale, max_ranks=sim_ranks, fidelity="fast", threads=eff_threads
             )
-            zero_wall = float(sim_zero.get("wall_us") or 0.0)
-        pure_io_us = max(0.0, full_wall - zero_wall) if kpath == "mori_ep_staged" else full_wall
-        rec = {
-            "hardware_id": hw_id,
-            "kernel_path": kpath,
-            "tokens_bucket": tok_bucket,
-            "cycles": int(sim_full.get("cycles") or 0),
-            "wall_us": round(full_wall, 4),
-            "zero_io_wall_us": round(zero_wall, 4),
-            "pure_io_us": round(pure_io_us, 4),
-            "stalls": dict(sim_full.get("stalls") or {}),
-            "fabric_telemetry": dict(sim_full.get("fabric_telemetry") or {}),
-        }
-        with self._io_lock:
-            self.microarch_io_calls += 1
+            full_wall = float(sim_full.get("wall_us") or 0.0)
+            zero_wall = 0.0
+            if kpath == "mori_ep_staged":
+                # Level A cache reuses baseline zero-IO wall time per (scale, hw, path, ranks, routing, eplb, regime)
+                z_key = (eff_sim_scale, hw_id, kpath, sim_ranks, routing_dist, eplb_on, phase_regime)
+                with self._io_lock:
+                    cached_z = self._zero_io_cache.get(z_key)
+                    if cached_z is not None:
+                        self.zero_io_hits += 1
+                        zero_wall = float(cached_z)
+                if cached_z is None:
+                    sim_zero = _run_one_microarch_case(
+                        io_cfg,
+                        sim_scale=eff_sim_scale,
+                        max_ranks=sim_ranks,
+                        fidelity="fast",
+                        threads=eff_threads,
+                        extra_cli_args=["--zero-io-limit", "1"],
+                    )
+                    zero_wall = float(sim_zero.get("wall_us") or 0.0)
+                    with self._io_lock:
+                        self.zero_io_calls += 1
+                        self._zero_io_cache[z_key] = zero_wall
+            pure_io_us = max(0.0, full_wall - zero_wall) if kpath == "mori_ep_staged" else full_wall
+            ft = dict(sim_full.get("fabric_telemetry") or {})
+            ft_links = list(ft.get("links") or [])
+            max_link_tx_b = max((float(l.get("tx_bytes") or 0.0) for l in ft_links), default=0.0)
+            link_bw_gbps = float(ft_links[0].get("bw_gbps") or 48.19) if ft_links else 48.19
+            sim_wire_us = max_link_tx_b / max(1e-6, link_bw_gbps * 1e3)
+            # Residual after subtracting simulated single-link wire service time isolates
+            # true microarch sync/fence/atomic/event-wait overhead without double-counting wire BW.
+            sync_overhead_us = max(0.0, pure_io_us - sim_wire_us)
+            return {
+                "hardware_id": hw_id,
+                "kernel_path": kpath,
+                "sim_scale": eff_sim_scale,
+                "tokens_bucket": tok_bucket,
+                "phase_regime": phase_regime,
+                "simulated_ranks": sim_ranks,
+                "requested_ranks": n_gpu,
+                "microarch_fidelity": "fast",
+                "cycles": int(sim_full.get("cycles") or 0),
+                "wall_us": round(full_wall, 4),
+                "zero_io_wall_us": round(zero_wall, 4),
+                "pure_io_us": round(pure_io_us, 4),
+                "sim_wire_us": round(sim_wire_us, 4),
+                "sync_overhead_us": round(sync_overhead_us, 4),
+                "bundle_meta": dict(sim_full.get("bundle_meta") or {}),
+                "stalls": dict(sim_full.get("stalls") or {}),
+                "fabric_telemetry": ft,
+            }
+
+        def _after_mio(rec: Dict[str, Any]) -> None:
             self._last_microarch_io = rec
-            self._microarch_io_cache[m_key] = rec
-        return dict(rec)
+
+        return self._io_singleflight(
+            self._microarch_io_cache,
+            m_key,
+            hit_attr="microarch_io_hits",
+            call_attr="microarch_io_calls",
+            compute_fn=_compute_mio,
+            post_store=_after_mio,
+        )
+
+    def _io_singleflight(
+        self,
+        cache_dict: Dict[Tuple[Any, ...], Dict[str, Any]],
+        key: Tuple[Any, ...],
+        *,
+        hit_attr: str,
+        call_attr: str,
+        compute_fn,
+        post_store=None,
+    ) -> Dict[str, Any]:
+        """Thread-safe single-flight cache lookup without holding `_io_lock` during C++ execution."""
+        while True:
+            ev: Optional[threading.Event] = None
+            is_leader = False
+            with self._io_lock:
+                cached = cache_dict.get(key)
+                if cached is not None:
+                    setattr(self, hit_attr, int(getattr(self, hit_attr, 0)) + 1)
+                    return dict(cached)
+                existing = self._io_inflight.get(key)
+                if existing is None:
+                    ev = threading.Event()
+                    self._io_inflight[key] = ev
+                    is_leader = True
+                else:
+                    ev = existing
+            if not is_leader:
+                ev.wait()
+                continue
+            try:
+                rec = compute_fn()
+                with self._io_lock:
+                    setattr(self, call_attr, int(getattr(self, call_attr, 0)) + 1)
+                    cache_dict[key] = rec
+                    if post_store is not None:
+                        post_store(rec)
+                return dict(rec)
+            finally:
+                with self._io_lock:
+                    self._io_inflight.pop(key, None)
+                    ev.set()
+
+    def _write_fallback_comm_htr(self, out_path: str, role_q: str, op_q: str, arch: str, batch_tokens: int) -> str:
+        """Self-contained synthetic fallback HTR when a catalog comm `.co` is unavailable."""
+        iters = max(1, min(16, (int(batch_tokens) + 31) // 32))
+        lines = [
+            f"# HeteroSim-GPU Synthetic Fallback Comm HTR (role={role_q}, op={op_q}, arch={arch}, tok={batch_tokens})",
+            "WG gpu=0 xcd=0 vgprs=64 lds=16384 granularity=fine",
+            "  WAVE",
+            f"    LOOP {iters} 512",
+            "      LD 0x10000000 4 nt",
+            "      WAITCNT 0 -1",
+            "      MFMA 5 6 0 2",
+            "      ST 0x20000000 4 sc0",
+            "    ENDLOOP",
+            "    FENCE scope=wg sem=rel",
+            "    WAITCNT 0 -1",
+            "    EXIT",
+            "  ENDWAVE",
+            "ENDWG",
+        ]
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        return out_path
+
+    def _eval_comm_co_4b4c(
+        self,
+        arch_key: str,
+        coll_mode: str,
+        phase_tag: str,
+        n_gpu: int,
+        tok_bucket: int,
+        meta_dict: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Closed-loop 4b->4c execution of real comm `.co` binaries for strict `full-cycle` mode.
+
+        Measures baseline 4c (`mi300x-hf`/`mi355x-hf`, cycle, NUNA+SDMA) and isolated
+        `--zero-io-limit 1` local on-GPU execution floor (`local_exec_us`) so L4 can combine
+        `max(local_exec_us, t_fabric_us) + beta_serial * min(local_exec_us, t_fabric_us)`
+        without double-counting remote fabric wire latency.
+        """
+        if not getattr(self, "strict_layer_trace", False):
+            return None
+        if coll_mode not in ("alltoall", "allreduce"):
+            return None
+        if coll_mode == "alltoall":
+            if str(phase_tag or "dispatch").lower() == "combine":
+                role_q, op_q = "mori_comm", "mori_ep_combine_a2a"
+            else:
+                role_q, op_q = "mori_comm", "mori_ep_dispatch_a2a"
+        else:
+            role_q, op_q = "allreduce_rmsnorm", "allreduce_rmsnorm"
+
+        hidden_dim = int(meta_dict.get("hidden_dim") or 7168)
+        c_key = ("4b4c_v1", arch_key, op_q, int(n_gpu), int(tok_bucket), hidden_dim)
+
+        def _compute_4b4c() -> Dict[str, Any]:
+            import tempfile
+            from contracts import TraceJob
+            from modules.microarch import MicroarchRunner
+
+            gfx_arch = "gfx950" if arch_key in ("mi355x", "mi350x") else "gfx942"
+            is_cdna4 = gfx_arch == "gfx950"
+            n_iods = 2 if is_cdna4 else 4
+            sdma_eng = 8 if is_cdna4 else 16
+            eff_arch = arch_key if arch_key.endswith("-hf") else f"{arch_key}-hf"
+            eff_threads = max(1, int(getattr(self, "threads", 0) or 4))
+            cat_dir = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip()
+
+            co_p = ""
+            sym = ""
+            if cat_dir and os.path.isdir(cat_dir):
+                try:
+                    from modules.kernel_isa.src.kernel_store import KernelStore
+                    ks = KernelStore.load(cat_dir, include_builtin=False)
+                    sel_op = "" if op_q == "allreduce_rmsnorm" else op_q
+                    sel = ks.select_kernel(gfx_arch, role_q, "bf16", op_name=sel_op)
+                    if sel and sel.entry and sel.entry.has_binary and sel.entry.rel_path:
+                        cand = os.path.join(cat_dir, sel.entry.rel_path)
+                        if os.path.isfile(cand):
+                            co_p = cand
+                            sym = str(sel.entry.symbol or "")
+                except Exception:
+                    co_p = ""
+                    sym = ""
+
+            with tempfile.TemporaryDirectory(prefix="hsim_4b4c_") as td:
+                is_fallback = False
+                launch_res: Dict[str, Any] = {}
+                co_file = ""
+                if co_p:
+                    from modules.kernel_isa.src.cfg_inspector import extract_kernel_cfg
+                    cfg_r = extract_kernel_cfg(
+                        co_path=co_p,
+                        kernel_filter=sym,
+                        run_l1_sim=False,
+                        arch=arch_key,
+                        fidelity="cycle",
+                        batch_tokens=int(tok_bucket),
+                        out_dir=td,
+                        op_name=op_q,
+                        image_catalog_dir=cat_dir,
+                    )
+                    md = cfg_r.get("metadata") or {}
+                    co_file = str(md.get("co_file") or os.path.basename(co_p))
+                    launch_res = dict(md.get("launch_resolution") or {})
+                    htr_path = os.path.join(td, "cfg_trace.htr")
+                else:
+                    is_fallback = True
+                    reason = "image_catalog_dir_unset_or_missing" if not (cat_dir and os.path.isdir(cat_dir)) else "missing_co_in_image_catalog"
+                    with self._io_lock:
+                        mkey = (role_q, op_q, gfx_arch)
+                        if mkey not in self._missing_comm_op_keys:
+                            self._missing_comm_op_keys.add(mkey)
+                            self._missing_comm_ops.append({
+                                "role": role_q,
+                                "op": op_q,
+                                "arch": gfx_arch,
+                                "reason": reason,
+                                "fallback_used": "synthetic_htr",
+                            })
+                    co_file = f"fallback_{op_q}.htr"
+                    htr_path = self._write_fallback_comm_htr(
+                        os.path.join(td, co_file), role_q, op_q, gfx_arch, int(tok_bucket)
+                    )
+
+                base_extra = [
+                    "--nuna-iods", str(n_iods),
+                    "--nuna-port-hash", "1",
+                    "--nuna-nps", "1",
+                    "--remote-lat-stats", "1",
+                    "--sdma-engines", str(sdma_eng),
+                    "--sdma-ctrl-cyc", "300",
+                    "--sdma-doorbell", "1800",
+                    "--sdma-tlb-cyc", "450",
+                    "--sdma-signal-cyc", "900",
+                ]
+                runner = MicroarchRunner(threads=eff_threads)
+                m_base = runner.run(TraceJob(
+                    arch=eff_arch, mode="cycle", threads=eff_threads,
+                    htr_path=htr_path, extra_args=base_extra,
+                ))
+                m_z0 = runner.run(TraceJob(
+                    arch=eff_arch, mode="cycle", threads=eff_threads,
+                    htr_path=htr_path, extra_args=base_extra + ["--zero-io-limit", "1"],
+                ))
+                vmcnt_pct = float((m_base.stalls or {}).get("vmcnt", 0.0) or 0.0)
+                beta_serial = max(0.15, min(0.50, 1.0 - (vmcnt_pct / 100.0)))
+                return {
+                    "op": op_q,
+                    "role": role_q,
+                    "co_file": co_file,
+                    "symbol": sym,
+                    "is_fallback": is_fallback,
+                    "arch": eff_arch,
+                    "tokens_bucket": int(tok_bucket),
+                    "base_4c_us": round(float(m_base.wall_us), 4),
+                    "base_4c_cycles": int(m_base.cycles),
+                    "local_exec_us": round(float(m_z0.wall_us), 4),
+                    "local_exec_cycles": int(m_z0.cycles),
+                    "vmcnt_pct": round(vmcnt_pct, 2),
+                    "beta_serial": round(beta_serial, 4),
+                    "launch_resolution": launch_res,
+                }
+
+        return self._io_singleflight(
+            self._comm_co_4b4c_cache,
+            c_key,
+            hit_attr="comm_4b4c_hits",
+            call_attr="comm_4b4c_calls",
+            compute_fn=_compute_4b4c,
+        )
 
     def run_collective_io(
         self,
@@ -312,8 +602,10 @@ class L2IoCoSimMixin:
         meta_sig = json.dumps(meta_dict, sort_keys=True, default=str) if meta_dict else ""
         b_key = _bucket_bytes(msg_b)
         arch_key = _normalize_topo_arch(multi_arch)
+        strict_flag = bool(getattr(self, "strict_layer_trace", False))
         cache_key = (
-            "io_v1", arch_key, coll_mode, n_gpu, gpn, b_key, eff_algo, eff_fid,
+            "io_v2_strict" if strict_flag else "io_v1",
+            arch_key, coll_mode, n_gpu, gpn, b_key, eff_algo, eff_fid,
             tuple(parts), str(protocol), round(float(compute_us or 0.0), 2),
             bool(overlap), int(topk), meta_sig,
         )
@@ -344,17 +636,71 @@ class L2IoCoSimMixin:
         link_metrics = list(rep.get("link_metrics", []) or [])
         bottlenecks = list(rep.get("bottlenecks", []) or [])
         eff_fid_out = str(rep.get("fidelity", eff_fid))
+        # Apply link-layer flit/header framing overhead for packet & microarch modes so
+        # packet fidelity cleanly separates from fluid byte-rate flow mode even on uncontested links.
+        framing_overhead_us = 0.0
+        framing_frac = 0.0
+        if fid in ("packet", "microarch") and makespan_us > 0.0:
+            top_link = link_metrics[0] if link_metrics else {}
+            l_kind = str(top_link.get("kind") or ("xgmi" if n_gpu <= gpn else "rdma"))
+            l_bw = float(top_link.get("bandwidth_gbps") or 0.0)
+            l_tx = float(top_link.get("tx_bytes") or 0.0)
+            l_mtu = int(top_link.get("mtu_bytes") or 0)
+            framing_frac = _packet_framing_overhead_frac(l_kind, l_mtu)
+            if l_bw > 0.0 and l_tx > 0.0:
+                framing_overhead_us = (l_tx * framing_frac) / (l_bw * 1e3)
+            else:
+                framing_overhead_us = makespan_us * framing_frac
+            makespan_us += framing_overhead_us
+            total_us += framing_overhead_us
+            exposed_us += framing_overhead_us
+            rep_meta = {
+                **rep_meta,
+                "packet_framing_frac": round(framing_frac, 4),
+                "packet_framing_us": round(framing_overhead_us, 4),
+            }
         microarch_meta: Optional[Dict[str, Any]] = None
         if fid == "microarch" and n_gpu <= gpn and coll_mode in ("alltoall", "allreduce"):
             try:
                 m_io = self._eval_microarch_io(arch_key, coll_mode, n_gpu, msg_b, int(topk), meta_dict)
                 if m_io is not None:
                     phase_tag = str(meta_dict.get("phase") or "dispatch").lower()
-                    phase_share = (0.55 if phase_tag == "dispatch" else 0.45) if coll_mode == "alltoall" else 1.0
-                    phase_io_us = float(m_io["pure_io_us"]) * phase_share
-                    eff_us = max(makespan_us, phase_io_us)
+                    if coll_mode == "alltoall":
+                        disp_bpe = _dtype_bytes(meta_dict.get("dispatch_dtype") or "fp8")
+                        comb_bpe = _dtype_bytes(meta_dict.get("combine_dtype") or meta_dict.get("dtype") or "bf16")
+                        tot_bpe = max(1e-6, disp_bpe + comb_bpe)
+                        phase_share = (disp_bpe / tot_bpe) if phase_tag == "dispatch" else (comb_bpe / tot_bpe)
+                    else:
+                        phase_share = 1.0
                     packet_us = makespan_us
-                    delta_us = eff_us - makespan_us
+                    phase_sync_us = float(m_io.get("sync_overhead_us", 0.0)) * phase_share
+                    phase_io_us = float(m_io["pure_io_us"]) * phase_share
+                    # Additive composition preserves both unclamped real wire/packet latency
+                    # AND 4d 8-rank microarch atomic/fence/barrier/wait sync overhead.
+                    t_fabric_us = packet_us + phase_sync_us
+                    eff_us = t_fabric_us
+                    closed_loop_meta: Dict[str, Any] = {
+                        "closed_loop_4b4c4d": False,
+                        "t_fabric_us": round(t_fabric_us, 4),
+                    }
+                    if strict_flag:
+                        c4 = self._eval_comm_co_4b4c(
+                            arch_key, coll_mode, phase_tag, n_gpu, int(m_io["tokens_bucket"]), meta_dict
+                        )
+                        if c4 is not None:
+                            t_local_us = float(c4["local_exec_us"])
+                            beta_serial = float(c4["beta_serial"])
+                            # Combine real `.co` zero-IO on-GPU execution floor with 4d+packet fabric
+                            # without double-counting remote wire latency.
+                            eff_us = max(t_local_us, t_fabric_us) + beta_serial * min(t_local_us, t_fabric_us)
+                            closed_loop_meta = {
+                                "closed_loop_4b4c4d": True,
+                                "t_fabric_us": round(t_fabric_us, 4),
+                                "t_local_4b4c_us": round(t_local_us, 4),
+                                "beta_serial": round(beta_serial, 4),
+                                "comm_co_4b4c": c4,
+                            }
+                    delta_us = eff_us - packet_us
                     makespan_us = eff_us
                     total_us = max(eff_us, total_us + max(0.0, delta_us))
                     exposed_us = max(eff_us, exposed_us + max(0.0, delta_us))
@@ -362,8 +708,11 @@ class L2IoCoSimMixin:
                     microarch_meta = {
                         **m_io,
                         "phase": phase_tag,
+                        "phase_share": round(phase_share, 4),
+                        "phase_sync_us": round(phase_sync_us, 4),
                         "phase_io_us": round(phase_io_us, 4),
                         "packet_us": round(packet_us, 4),
+                        **closed_loop_meta,
                     }
             except Exception:
                 pass
@@ -560,15 +909,22 @@ class L2IoCoSimMixin:
         return _catalog_infer_role(op_type, precision, params)
 
     def io_telemetry_summary(self) -> Dict[str, Any]:
+        strict_flag = bool(getattr(self, "strict_layer_trace", False))
         summary = {
             "io_mode": getattr(self, "io_mode", "scalar"),
             "io_algo": getattr(self, "io_algo", "auto"),
+            "strict_layer_trace": strict_flag,
+            "closed_loop_4b4c4d": bool(strict_flag and int(getattr(self, "comm_4b4c_calls", 0)) > 0),
             "enable_cosim": bool(getattr(self, "enable_cosim", False)),
             "fabric_topology": bool(getattr(self, "fabric_topology", False)),
             "io_comm_calls": int(getattr(self, "io_comm_calls", 0)),
             "io_comm_hits": int(getattr(self, "io_comm_hits", 0)),
             "microarch_io_calls": int(getattr(self, "microarch_io_calls", 0)),
             "microarch_io_hits": int(getattr(self, "microarch_io_hits", 0)),
+            "comm_4b4c_calls": int(getattr(self, "comm_4b4c_calls", 0)),
+            "comm_4b4c_hits": int(getattr(self, "comm_4b4c_hits", 0)),
+            "zero_io_calls": int(getattr(self, "zero_io_calls", 0)),
+            "zero_io_hits": int(getattr(self, "zero_io_hits", 0)),
             "cosim_calls": int(getattr(self, "cosim_calls", 0)),
             "cosim_hits": int(getattr(self, "cosim_hits", 0)),
             "exposed_io_us_total": round(float(getattr(self, "exposed_io_us_total", 0.0)), 3),

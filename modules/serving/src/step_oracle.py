@@ -528,6 +528,8 @@ class HeteroSimStepOracle:
             "num_experts": int(self.model.get("n_routed", 256) or 256),
             "tokens_per_rank": int(tokens_per_rank or 0),
             "dtype": str(dtype or "bf16"),
+            "dispatch_dtype": "fp8",
+            "combine_dtype": str(self.profile.get("mori_quant", "bf16") or "bf16"),
             "eplb_enabled": bool(self.profile.get("eplb_enabled", False)),
         }
         io_mode = getattr(self.cache, "io_mode", "scalar")
