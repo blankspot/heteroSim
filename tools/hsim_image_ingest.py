@@ -6,22 +6,34 @@ Run this script on ANY CPU-only machine that has Docker and your local ROCm infe
 (for example: lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915). No GPU and no pip packages
 are required on the host!
 
-Two-Tier Decoupled Workflow (Direct Browser Upload / Download):
-  Tier 1 (Once per Docker image — model-independent):
-    python3 hsim_image_ingest.py image-ingest \\
+Single-Pass Model & Topology-Aware Workflow (Recommended):
+  Option A — Direct CLI flags (TP / DP / EP / PP / Hybrid — NO weight files needed):
+    python3 tools/hsim_image_ingest.py image-ingest \\
       --image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915 \\
-      --arch gfx942 --pack-mode curated \\
+      --arch gfx942 --model deepseek-r1-671b --parallel ep8 --pack-mode curated \\
       --out sglang_v0519_gfx942_catalog.tar.gz
 
-    -> Upload `sglang_v0519_gfx942_catalog.tar.gz` in HeteroSim UI -> Profiles & Kernels -> Image Catalogs.
+    # Or pure TP8 / hybrid / explicit numeric flags / server launch command:
+    python3 tools/hsim_image_ingest.py image-ingest \\
+      --image <YOUR_IMAGE> --model llama-3.3-70b --parallel tp8 --out llama70b_tp8.tar.gz
+    python3 tools/hsim_image_ingest.py image-ingest \\
+      --image <YOUR_IMAGE> --launch-cmd "python3 -m sglang.launch_server --tp-size 8 --dp-size 8 --ep-size 8 --enable-dp-attention"
 
-  Tier 2 (Optional incremental backfill from UI `missing_kernels.json`):
-    python3 hsim_image_ingest.py model-bind \\
+  Option B — Import model, parallel topology, gfx_arch & required co_roles from an upstream artifact:
+    python3 tools/hsim_image_ingest.py image-ingest \\
       --image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915 \\
-      --arch gfx942 --missing-json missing_kernels.json \\
-      --out model_bind_backfill.tar.gz
+      --from-bundle runs/01_framework_bundle.json --pack-mode curated \\
+      --out sglang_v0519_catalog.tar.gz
 
-    -> Upload `model_bind_backfill.tar.gz` in HeteroSim UI with "Merge into existing catalog".
+    `--from-bundle` accepts a `01_framework_bundle.json`, a standardized `profile.json`, or a
+    `dryrun_pack` directory. When EP is disabled (e.g. `tp8` or Dense), MORI/FlyDSL EP compilation
+    is skipped automatically and matching `N{hidden_dim}` AllReduce kernels are boosted in Pass 0.
+
+  Optional Tier 2 (Incremental backfill from `missing_kernels.json`):
+    python3 tools/hsim_image_ingest.py model-bind \\
+      --image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915 \\
+      --arch gfx942 --model deepseek-r1-671b --missing-json missing_kernels.json \\
+      --out model_bind_backfill.tar.gz
 """
 from __future__ import annotations
 
@@ -31,6 +43,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -39,9 +52,767 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
-SCRIPT_VERSION = "1.9.0"
+SCRIPT_VERSION = "1.11.0"
 CATALOG_SCHEMA = "hsim.image_catalog.v1"
 STORE_SCHEMA = "hsim.kernel_store.v1"
+
+# Standalone model shape presets mirroring modules/framework_graph/src/adapter.py
+# so this script stays zero-dependency when downloaded and run on another machine.
+_BUILTIN_MODEL_SHAPES: Dict[str, Dict[str, Any]] = {
+    "deepseek-r1-671b": {
+        "hidden_dim": 7168,
+        "n_routed_experts": 256,
+        "experts_per_token": 8,
+        "head_dim": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+    },
+    "qwen3-235b-a22b": {
+        "hidden_dim": 4096,
+        "n_routed_experts": 128,
+        "experts_per_token": 8,
+        "head_dim": 128,
+        "kv_lora_rank": 0,
+        "qk_rope_head_dim": 0,
+    },
+    "glm-5.3-fp8": {
+        "hidden_dim": 7168,
+        "n_routed_experts": 256,
+        "experts_per_token": 8,
+        "head_dim": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+    },
+    "kimi-k2.5": {
+        "hidden_dim": 7168,
+        "n_routed_experts": 384,
+        "experts_per_token": 8,
+        "head_dim": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+    },
+    "llama-3.1-70b": {
+        "hidden_dim": 8192,
+        "n_routed_experts": 0,
+        "experts_per_token": 0,
+        "head_dim": 128,
+        "kv_lora_rank": 0,
+        "qk_rope_head_dim": 0,
+    },
+    "llama-3.3-70b": {
+        "hidden_dim": 8192,
+        "n_routed_experts": 0,
+        "experts_per_token": 0,
+        "head_dim": 128,
+        "kv_lora_rank": 0,
+        "qk_rope_head_dim": 0,
+    },
+    "qwen2.5-72b": {
+        "hidden_dim": 8192,
+        "n_routed_experts": 0,
+        "experts_per_token": 0,
+        "head_dim": 128,
+        "kv_lora_rank": 0,
+        "qk_rope_head_dim": 0,
+    },
+    "qwen3-32b": {
+        "hidden_dim": 5120,
+        "n_routed_experts": 0,
+        "experts_per_token": 0,
+        "head_dim": 128,
+        "kv_lora_rank": 0,
+        "qk_rope_head_dim": 0,
+    },
+}
+
+_MODEL_ALIASES: Dict[str, str] = {
+    "deepseek-r1": "deepseek-r1-671b",
+    "deepseek-v3": "deepseek-r1-671b",
+    "dsr1": "deepseek-r1-671b",
+    "qwen3-235b": "qwen3-235b-a22b",
+    "glm-5.3": "glm-5.3-fp8",
+}
+
+
+def resolve_model_shape_spec(model_arg: str = "", ep_size: int = 8) -> Dict[str, Any]:
+    """Resolve model shape fields from a built-in preset or HuggingFace config.json (no weights needed)."""
+    ep = max(1, int(ep_size or 8))
+    raw = str(model_arg or "").strip()
+
+    if not raw:
+        base = dict(_BUILTIN_MODEL_SHAPES["deepseek-r1-671b"])
+        model_id = "deepseek-r1-671b"
+        source = "default_deepseek_r1"
+        explicit = False
+    else:
+        cfg_path = ""
+        if os.path.isfile(raw):
+            cfg_path = raw
+        elif os.path.isdir(raw) and os.path.isfile(os.path.join(raw, "config.json")):
+            cfg_path = os.path.join(raw, "config.json")
+
+        if cfg_path:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if isinstance(cfg.get("text_config"), dict):
+                cfg = cfg["text_config"]
+            hidden_dim = int(cfg.get("hidden_size") or 7168)
+            n_heads = int(cfg.get("num_attention_heads") or 64)
+            head_dim = int(cfg.get("head_dim") or (hidden_dim // max(1, n_heads)))
+            n_routed = int(
+                cfg.get("n_routed_experts")
+                or cfg.get("num_experts")
+                or cfg.get("num_local_experts")
+                or 0
+            )
+            experts_per_tok = int(
+                cfg.get("num_experts_per_tok")
+                or cfg.get("top_k")
+                or (2 if n_routed > 0 else 0)
+            )
+            kv_lora = int(cfg.get("kv_lora_rank") or 0)
+            qk_rope = int(cfg.get("qk_rope_head_dim") or 0)
+            base = {
+                "hidden_dim": hidden_dim,
+                "n_routed_experts": n_routed,
+                "experts_per_token": experts_per_tok,
+                "head_dim": head_dim,
+                "kv_lora_rank": kv_lora,
+                "qk_rope_head_dim": qk_rope,
+            }
+            # Derive a host-path-free model_id slug
+            mt = str(cfg.get("model_type") or "").strip()
+            abs_cfg = os.path.abspath(cfg_path)
+            parent_name = os.path.basename(os.path.dirname(abs_cfg))
+            stem = os.path.splitext(os.path.basename(abs_cfg))[0]
+            if mt:
+                model_id = mt
+            elif stem.lower() != "config":
+                model_id = stem
+            else:
+                model_id = parent_name or "custom-hf-model"
+            model_id = re.sub(r"[^a-zA-Z0-9._-]+", "-", model_id).strip("-_").lower() or "custom-hf-model"
+            source = "hf_config_json"
+            explicit = True
+        else:
+            key = _MODEL_ALIASES.get(raw.lower(), raw.lower())
+            if key not in _BUILTIN_MODEL_SHAPES:
+                raise ValueError(
+                    f"Unknown --model '{raw}'. Pass a built-in preset {sorted(_BUILTIN_MODEL_SHAPES.keys())} "
+                    "or a path to a HuggingFace config.json (no weight files needed)."
+                )
+            base = dict(_BUILTIN_MODEL_SHAPES[key])
+            model_id = key
+            source = "builtin_preset"
+            explicit = True
+
+    hidden_dim = int(base["hidden_dim"])
+    n_routed = int(base["n_routed_experts"])
+    experts_per_tok = int(base["experts_per_token"])
+    head_dim = int(base["head_dim"])
+    kv_lora = int(base["kv_lora_rank"])
+    qk_rope = int(base["qk_rope_head_dim"])
+    is_moe = bool(n_routed > 0)
+    is_mla = bool(kv_lora > 0)
+    experts_per_rank = max(1, n_routed // ep) if is_moe else 0
+    scale_dim = max(1, (hidden_dim + 127) // 128)
+    rope_head_dim = qk_rope if (is_mla and qk_rope > 0) else head_dim
+    required_glue_roles = ["glue_rmsnorm", "glue_quant", "glue_rope_kv"] + (
+        ["glue_moe_align"] if is_moe else []
+    )
+    return {
+        "model_id": model_id,
+        "source": source,
+        "explicit": explicit,
+        "hidden_dim": hidden_dim,
+        "n_routed_experts": n_routed,
+        "experts_per_token": experts_per_tok,
+        "head_dim": head_dim,
+        "kv_lora_rank": kv_lora,
+        "qk_rope_head_dim": qk_rope,
+        "is_moe": is_moe,
+        "is_mla": is_mla,
+        "ep_size": ep,
+        "experts_per_rank": experts_per_rank,
+        "scale_dim": scale_dim,
+        "rope_head_dim": rope_head_dim,
+        "required_glue_roles": required_glue_roles,
+    }
+
+
+def _match_model_hint(text: str) -> str:
+    """Match a free-form model string/path against built-in preset IDs and aliases."""
+    low = str(text or "").lower()
+    if not low:
+        return ""
+    for pat, target in (
+        ("deepseek-r1", "deepseek-r1-671b"),
+        ("deepseek_r1", "deepseek-r1-671b"),
+        ("dsr1", "deepseek-r1-671b"),
+        ("deepseek-v3", "deepseek-r1-671b"),
+        ("deepseek_v3", "deepseek-r1-671b"),
+        ("dsv3", "deepseek-r1-671b"),
+        ("qwen3-235b", "qwen3-235b-a22b"),
+        ("qwen3_235b", "qwen3-235b-a22b"),
+        ("glm-5.3", "glm-5.3-fp8"),
+        ("glm53", "glm-5.3-fp8"),
+        ("glm_5", "glm-5.3-fp8"),
+        ("kimi-k2.5", "kimi-k2.5"),
+        ("kimi_k2", "kimi-k2.5"),
+        ("kimi-k2", "kimi-k2.5"),
+        ("llama-3.3-70b", "llama-3.3-70b"),
+        ("llama3.3-70b", "llama-3.3-70b"),
+        ("llama-3.1-70b", "llama-3.1-70b"),
+        ("llama3.1-70b", "llama-3.1-70b"),
+        ("qwen2.5-72b", "qwen2.5-72b"),
+        ("qwen3-32b", "qwen3-32b"),
+    ):
+        if pat in low:
+            return target
+    return ""
+
+
+def _infer_arch_from_text(text: str) -> str:
+    low = str(text or "").lower()
+    m = re.search(r"gfx[0-9][0-9a-f]{2,3}", low)
+    if m:
+        return m.group(0)
+    if "mi355" in low or "mi350" in low:
+        return "gfx950"
+    if "mi300" in low or "mi325" in low:
+        return "gfx942"
+    return ""
+
+
+def _canonical_parallel_tag(tp: int, dp: int, ep: int, pp: int) -> str:
+    if ep > 1 and dp == ep and tp == 1:
+        tag = f"ep{ep}"
+    elif ep == 1 and dp == 1:
+        tag = f"tp{tp}"
+    elif dp == 1 and ep > 1:
+        tag = f"tp{tp}_ep{ep}"
+    else:
+        parts = []
+        if dp > 1:
+            parts.append(f"dp{dp}")
+        if tp > 1 or not parts:
+            parts.append(f"tp{tp}")
+        if ep > 1:
+            parts.append(f"ep{ep}")
+        tag = "_".join(parts)
+    if pp > 1:
+        tag = f"{tag}_pp{pp}"
+    return tag
+
+
+def parse_launch_cmd_topology(launch_cmd: str) -> Dict[str, Any]:
+    """Parse TP/DP/EP/PP/model flags from a SGLang or vLLM launch command (stdlib only)."""
+    out: Dict[str, Any] = {
+        "has_topology_flags": False,
+        "tp_size": None,
+        "dp_size": None,
+        "ep_size": None,
+        "pp_size": None,
+        "enable_expert_parallel": False,
+        "enable_dp_attention": False,
+        "model_hint": "",
+    }
+    raw = str(launch_cmd or "").strip()
+    if not raw:
+        return out
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+
+    def _int_val(s: str) -> Optional[int]:
+        try:
+            v = int(s)
+            return v if v >= 1 else None
+        except Exception:
+            return None
+
+    flag_map = {
+        "--tp-size": "tp_size",
+        "--tensor-parallel-size": "tp_size",
+        "--tp": "tp_size",
+        "-tp": "tp_size",
+        "--dp-size": "dp_size",
+        "--data-parallel-size": "dp_size",
+        "--dp": "dp_size",
+        "-dp": "dp_size",
+        "--ep-size": "ep_size",
+        "--expert-parallel-size": "ep_size",
+        "--ep": "ep_size",
+        "--pp-size": "pp_size",
+        "--pipeline-parallel-size": "pp_size",
+        "--pp": "pp_size",
+    }
+    model_flags = ("--model-path", "--model", "--served-model-name")
+
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        key, eq_val = (tok.split("=", 1) + [None])[:2] if "=" in tok else (tok, None)
+        if key in flag_map:
+            val_s = eq_val if eq_val is not None else (tokens[i + 1] if i + 1 < n else "")
+            if eq_val is None and i + 1 < n:
+                i += 1
+            iv = _int_val(val_s)
+            if iv is not None:
+                out[flag_map[key]] = iv
+                out["has_topology_flags"] = True
+        elif key == "--enable-expert-parallel":
+            out["enable_expert_parallel"] = True
+            out["has_topology_flags"] = True
+        elif key == "--enable-dp-attention":
+            out["enable_dp_attention"] = True
+            out["has_topology_flags"] = True
+        elif key in model_flags and not out["model_hint"]:
+            val_s = eq_val if eq_val is not None else (tokens[i + 1] if i + 1 < n else "")
+            if eq_val is None and i + 1 < n:
+                i += 1
+            out["model_hint"] = _match_model_hint(val_s)
+        elif key == "serve" and i > 0 and "vllm" in tokens[i - 1].lower() and i + 1 < n and not tokens[i + 1].startswith("-") and not out["model_hint"]:
+            out["model_hint"] = _match_model_hint(tokens[i + 1])
+            i += 1
+        i += 1
+    return out
+
+
+def _parse_parallel_string(par_str: str) -> Dict[str, Any]:
+    """Parse parallel topology string mirroring modules/framework_graph/src/adapter.py."""
+    par_s = str(par_str or "").lower().strip()
+    m_dp = re.search(r"dp(\d+)", par_s)
+    m_tp = re.search(r"tp(\d+)", par_s)
+    m_ep = re.search(r"ep(\d+)", par_s)
+    m_pp = re.search(r"pp(\d+)", par_s)
+    if not (m_dp or m_tp or m_ep or m_pp):
+        raise ValueError(
+            f"Invalid --parallel '{par_str}'; expected 'tp<N>', 'ep<N>', 'tp<N>_ep<M>', "
+            "'dp<D>_tp<T>_ep<E>[_pp<P>]', or 'auto'."
+        )
+    pp = int(m_pp.group(1)) if m_pp else 1
+    if pp < 1:
+        raise ValueError(f"Invalid PP size in --parallel '{par_str}'")
+    if m_tp and not m_ep and not m_dp:
+        attn_tp = int(m_tp.group(1))
+        if attn_tp < 1:
+            raise ValueError(f"Invalid TP size in --parallel '{par_str}'")
+        dp = 1
+        ep = 1
+        moe_tp = attn_tp
+        world_stage = attn_tp
+        enable_dp_attn = False
+    elif m_ep and not m_tp and not m_dp:
+        ep = int(m_ep.group(1))
+        if ep < 1:
+            raise ValueError(f"Invalid EP size in --parallel '{par_str}'")
+        attn_tp = 1
+        dp = ep
+        moe_tp = 1
+        world_stage = ep
+        enable_dp_attn = (dp > 1)
+    else:
+        attn_tp = int(m_tp.group(1)) if m_tp else 1
+        dp = int(m_dp.group(1)) if m_dp else 1
+        world_stage = max(attn_tp * dp, int(m_ep.group(1)) if m_ep else 1)
+        ep = int(m_ep.group(1)) if m_ep else 1
+        moe_tp = max(1, world_stage // ep) if ep > 1 else attn_tp
+        enable_dp_attn = (dp > 1)
+    world = world_stage * pp
+    return {
+        "parallel": par_s,
+        "tp_size": attn_tp,
+        "dp_size": dp,
+        "ep_size": ep,
+        "moe_tp_size": moe_tp,
+        "pp_size": pp,
+        "world_size": world,
+        "enable_dp_attention": enable_dp_attn,
+    }
+
+
+def _resolve_topology_from_profile_flags(prof: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Derive topology dict from SGLang/vLLM profile flags (mirrors parallel='auto')."""
+    if not isinstance(prof, dict):
+        return None
+    has_any = any(
+        prof.get(k) is not None
+        for k in ("tp_size", "dp_size", "ep_size", "pp_size")
+    ) or bool(prof.get("enable_expert_parallel")) or bool(prof.get("enable_dp_attention"))
+    if not has_any:
+        return None
+    tp = max(1, int(prof.get("tp_size") or 1))
+    dp = max(1, int(prof.get("dp_size") or 1))
+    pp = max(1, int(prof.get("pp_size") or 1))
+    enable_dp_attn = bool(prof.get("enable_dp_attention", False))
+    enable_ep = bool(prof.get("enable_expert_parallel", False)) or (prof.get("ep_size") is not None)
+    if enable_dp_attn and dp > 1:
+        attn_tp = max(1, tp // dp) if tp >= dp else 1
+        world_stage = max(tp, dp, int(prof.get("ep_size") or dp))
+        ep = int(prof.get("ep_size") or (world_stage if enable_ep else 1))
+        moe_tp = max(1, world_stage // ep) if ep > 1 else tp
+    else:
+        attn_tp = tp
+        world_stage = attn_tp * dp
+        if enable_ep:
+            ep = int(prof.get("ep_size") or world_stage)
+            moe_tp = max(1, world_stage // ep)
+        else:
+            ep = 1
+            moe_tp = attn_tp
+    world = world_stage * pp
+    return {
+        "parallel": _canonical_parallel_tag(attn_tp, dp, ep, pp),
+        "tp_size": attn_tp,
+        "dp_size": dp,
+        "ep_size": ep,
+        "moe_tp_size": moe_tp,
+        "pp_size": pp,
+        "world_size": world,
+        "enable_dp_attention": enable_dp_attn,
+    }
+
+
+def _collect_required_roles_from_graph(exec_graph: Any) -> List[str]:
+    roles: set[str] = set()
+    if not isinstance(exec_graph, dict):
+        return []
+    for key in ("dense_layer_ops", "moe_layer_ops", "ops"):
+        ops = exec_graph.get(key)
+        if not isinstance(ops, list):
+            continue
+        for op in ops:
+            if not isinstance(op, dict):
+                continue
+            for rk in ("co_role", "prefill_co_role"):
+                rv = str(op.get(rk) or "").strip()
+                if rv:
+                    roles.add(rv)
+    return sorted(roles)
+
+
+def load_upstream_bundle_context(bundle_path: str) -> Dict[str, Any]:
+    """Load model, parallel topology, gfx_arch & required co_roles from a FrameworkBundle, profile JSON, or dryrun_pack dir."""
+    raw_p = str(bundle_path or "").strip()
+    if not raw_p or not os.path.exists(raw_p):
+        raise ValueError(f"--from-bundle path not found: {raw_p}")
+
+    bundle_source = os.path.basename(os.path.abspath(raw_p)) or "upstream_bundle"
+    obj: Dict[str, Any] = {}
+    fw_prof: Dict[str, Any] = {}
+    exec_graph: Dict[str, Any] = {}
+
+    if os.path.isdir(raw_p):
+        for fn in ("framework_profile.json", "profile.json"):
+            fp = os.path.join(raw_p, fn)
+            if os.path.isfile(fp):
+                with open(fp, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    fw_prof = loaded
+                break
+        for fn in ("execution_graph.json", "exec_graph.json"):
+            fp = os.path.join(raw_p, fn)
+            if os.path.isfile(fp):
+                with open(fp, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    exec_graph = loaded
+                break
+        for fn in ("01_framework_bundle.json", "framework_bundle.json"):
+            fp = os.path.join(raw_p, fn)
+            if os.path.isfile(fp):
+                with open(fp, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    obj = loaded
+                    if not fw_prof and isinstance(loaded.get("framework_profile"), dict):
+                        fw_prof = loaded["framework_profile"]
+                    if not exec_graph and isinstance(loaded.get("execution_graph"), dict):
+                        exec_graph = loaded["execution_graph"]
+                break
+    else:
+        with open(raw_p, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError(f"--from-bundle JSON must be an object: {bundle_source}")
+        obj = loaded
+        if isinstance(loaded.get("framework_profile"), dict):
+            fw_prof = loaded["framework_profile"]
+        else:
+            fw_prof = loaded
+        if isinstance(loaded.get("execution_graph"), dict):
+            exec_graph = loaded["execution_graph"]
+
+    prov = obj.get("provenance") if isinstance(obj.get("provenance"), dict) else {}
+    fp_prov = fw_prof.get("provenance") if isinstance(fw_prof.get("provenance"), dict) else {}
+    eff_prov = prov if prov else fp_prov
+
+    gfx_arch = str(obj.get("gfx_arch") or "").lower().strip()
+    if not gfx_arch:
+        gfx_arch = _infer_arch_from_text(str(eff_prov.get("hardware") or ""))
+
+    model_dict: Optional[Dict[str, Any]] = None
+    ms_raw = obj.get("model_spec")
+    if isinstance(ms_raw, dict) and (ms_raw.get("H") or ms_raw.get("hidden_size")):
+        h_dim = int(ms_raw.get("H") or ms_raw.get("hidden_size") or 7168)
+        n_heads = int(ms_raw.get("n_heads") or ms_raw.get("num_attention_heads") or 64)
+        h_hd = int(ms_raw.get("head_dim") or (h_dim // max(1, n_heads)))
+        n_r = int(ms_raw.get("n_routed") if "n_routed" in ms_raw else (ms_raw.get("n_routed_experts") or 0))
+        topk = int(ms_raw.get("topk") if "topk" in ms_raw else (ms_raw.get("experts_per_token") or (2 if n_r > 0 else 0)))
+        kv_l = int(ms_raw.get("kv_lora") if "kv_lora" in ms_raw else (ms_raw.get("kv_lora_rank") or 0))
+        qk_r = int(ms_raw.get("qk_rope") if "qk_rope" in ms_raw else (ms_raw.get("qk_rope_head_dim") or 0))
+        raw_name = str(ms_raw.get("name") or ms_raw.get("model_id") or _match_model_hint(str(eff_prov.get("model") or "")) or "bundle-model")
+        model_id = _match_model_hint(raw_name) or (re.sub(r"[^a-zA-Z0-9._-]+", "-", raw_name).strip("-_").lower() or "bundle-model")
+        model_dict = {
+            "model_id": model_id,
+            "hidden_dim": h_dim,
+            "n_routed_experts": n_r,
+            "experts_per_token": topk,
+            "head_dim": h_hd,
+            "kv_lora_rank": kv_l,
+            "qk_rope_head_dim": qk_r,
+        }
+
+    model_hint = ""
+    if not model_dict:
+        model_hint = _match_model_hint(str(eff_prov.get("model") or ""))
+        if not model_hint:
+            lc_info = parse_launch_cmd_topology(str(eff_prov.get("launch_command") or ""))
+            model_hint = lc_info.get("model_hint") or ""
+
+    topo: Optional[Dict[str, Any]] = None
+    prov_topo = prov.get("topology") if isinstance(prov.get("topology"), dict) else None
+    if prov_topo and any(prov_topo.get(k) is not None for k in ("attn_tp_size", "tp_size", "ep_size", "dp_size")):
+        tp = max(1, int(prov_topo.get("attn_tp_size") or prov_topo.get("tp_size") or 1))
+        dp = max(1, int(prov_topo.get("dp_size") or 1))
+        ep = max(1, int(prov_topo.get("ep_size") or 1))
+        pp = max(1, int(prov_topo.get("pp_size") or 1))
+        moe_tp = max(1, int(prov_topo.get("moe_tp_size") or tp))
+        world = max(1, int(prov_topo.get("world_size") or (max(tp * dp, ep) * pp)))
+        topo = {
+            "parallel": str(prov_topo.get("parallel") or _canonical_parallel_tag(tp, dp, ep, pp)).lower(),
+            "tp_size": tp,
+            "dp_size": dp,
+            "ep_size": ep,
+            "moe_tp_size": moe_tp,
+            "pp_size": pp,
+            "world_size": world,
+            "enable_dp_attention": bool(prov_topo.get("enable_dp_attention", dp > 1)),
+        }
+    if not topo and obj.get("parallel"):
+        par_val = str(obj.get("parallel")).strip()
+        if par_val.lower() != "auto":
+            try:
+                topo = _parse_parallel_string(par_val)
+            except ValueError:
+                pass
+    if not topo:
+        topo = _resolve_topology_from_profile_flags(fw_prof)
+    if not topo:
+        lc_cmd = str(eff_prov.get("launch_command") or "")
+        if lc_cmd:
+            lc = parse_launch_cmd_topology(lc_cmd)
+            if lc.get("has_topology_flags"):
+                topo = _resolve_topology_from_profile_flags(lc)
+
+    required_roles = _collect_required_roles_from_graph(exec_graph)
+    return {
+        "bundle_source": bundle_source,
+        "gfx_arch": gfx_arch,
+        "model_dict": model_dict,
+        "model_hint": model_hint,
+        "topology": topo,
+        "bundle_required_roles": required_roles,
+    }
+
+
+def resolve_ingest_target_spec(
+    model_arg: str = "",
+    parallel: str = "",
+    tp_size: Optional[int] = None,
+    dp_size: Optional[int] = None,
+    ep_size: Optional[int] = None,
+    pp_size: Optional[int] = None,
+    launch_cmd: str = "",
+    from_bundle: str = "",
+    arch_arg: str = "",
+) -> Dict[str, Any]:
+    """Resolve unified model shape + parallel topology + upstream bundle requirements (zero host paths)."""
+    bundle_ctx: Dict[str, Any] = {}
+    if str(from_bundle or "").strip():
+        bundle_ctx = load_upstream_bundle_context(from_bundle)
+
+    lc_info = parse_launch_cmd_topology(launch_cmd)
+
+    # 1. Resolve model shape
+    raw_model = str(model_arg or "").strip()
+    if raw_model:
+        mspec = resolve_model_shape_spec(raw_model, ep_size=1)
+    elif bundle_ctx.get("model_dict"):
+        md = bundle_ctx["model_dict"]
+        n_r = int(md["n_routed_experts"])
+        h_dim = int(md["hidden_dim"])
+        h_hd = int(md["head_dim"])
+        kv_l = int(md["kv_lora_rank"])
+        qk_r = int(md["qk_rope_head_dim"])
+        is_moe = bool(n_r > 0)
+        is_mla = bool(kv_l > 0)
+        mspec = {
+            "model_id": str(md["model_id"]),
+            "source": "from_bundle",
+            "explicit": True,
+            "hidden_dim": h_dim,
+            "n_routed_experts": n_r,
+            "experts_per_token": int(md["experts_per_token"]),
+            "head_dim": h_hd,
+            "kv_lora_rank": kv_l,
+            "qk_rope_head_dim": qk_r,
+            "is_moe": is_moe,
+            "is_mla": is_mla,
+            "ep_size": 1,
+            "experts_per_rank": n_r if is_moe else 0,
+            "scale_dim": max(1, (h_dim + 127) // 128),
+            "rope_head_dim": qk_r if (is_mla and qk_r > 0) else h_hd,
+            "required_glue_roles": ["glue_rmsnorm", "glue_quant", "glue_rope_kv"] + (["glue_moe_align"] if is_moe else []),
+        }
+    elif bundle_ctx.get("model_hint"):
+        mspec = resolve_model_shape_spec(bundle_ctx["model_hint"], ep_size=1)
+        mspec["source"] = "from_bundle"
+    elif lc_info.get("model_hint"):
+        mspec = resolve_model_shape_spec(lc_info["model_hint"], ep_size=1)
+        mspec["source"] = "launch_cmd"
+    else:
+        mspec = resolve_model_shape_spec("", ep_size=1)
+
+    is_moe = bool(mspec["is_moe"])
+    n_routed = int(mspec["n_routed_experts"])
+
+    # 2. Resolve parallel topology with strict precedence:
+    #    from_bundle < launch_cmd < --parallel < explicit --tp/--dp/--ep/--pp < model_default
+    topo: Optional[Dict[str, Any]] = None
+    parallel_source = "model_default"
+
+    if bundle_ctx.get("topology"):
+        topo = dict(bundle_ctx["topology"])
+        parallel_source = "from_bundle"
+
+    if lc_info.get("has_topology_flags"):
+        lc_topo = _resolve_topology_from_profile_flags(lc_info)
+        if lc_topo:
+            topo = lc_topo
+            parallel_source = "launch_cmd"
+
+    par_str = str(parallel or "").strip()
+    if par_str and par_str.lower() != "auto":
+        topo = _parse_parallel_string(par_str)
+        parallel_source = "cli_parallel"
+
+    has_num_flags = any(x is not None for x in (tp_size, dp_size, ep_size, pp_size))
+    if has_num_flags:
+        if topo is None:
+            if ep_size is not None and tp_size is None and dp_size is None:
+                eff_ep = max(1, int(ep_size))
+                eff_tp = 1
+                eff_dp = eff_ep if eff_ep > 1 else 1
+                eff_pp = max(1, int(pp_size)) if pp_size is not None else 1
+                eff_enable_dp = (eff_dp > 1)
+            elif tp_size is not None and ep_size is None and dp_size is None:
+                eff_tp = max(1, int(tp_size))
+                eff_ep = 1
+                eff_dp = 1
+                eff_pp = max(1, int(pp_size)) if pp_size is not None else 1
+                eff_enable_dp = False
+            else:
+                eff_tp = max(1, int(tp_size)) if tp_size is not None else 1
+                eff_dp = max(1, int(dp_size)) if dp_size is not None else 1
+                eff_ep = max(1, int(ep_size)) if ep_size is not None else 1
+                eff_pp = max(1, int(pp_size)) if pp_size is not None else 1
+                eff_enable_dp = (eff_dp > 1)
+        else:
+            eff_tp = max(1, int(tp_size)) if tp_size is not None else int(topo["tp_size"])
+            eff_dp = max(1, int(dp_size)) if dp_size is not None else int(topo["dp_size"])
+            eff_ep = max(1, int(ep_size)) if ep_size is not None else int(topo["ep_size"])
+            eff_pp = max(1, int(pp_size)) if pp_size is not None else int(topo["pp_size"])
+            eff_enable_dp = bool(topo.get("enable_dp_attention", eff_dp > 1))
+        world_stage = max(eff_tp * eff_dp, eff_ep)
+        moe_tp = max(1, world_stage // eff_ep) if eff_ep > 1 else eff_tp
+        topo = {
+            "parallel": _canonical_parallel_tag(eff_tp, eff_dp, eff_ep, eff_pp),
+            "tp_size": eff_tp,
+            "dp_size": eff_dp,
+            "ep_size": eff_ep,
+            "moe_tp_size": moe_tp,
+            "pp_size": eff_pp,
+            "world_size": world_stage * eff_pp,
+            "enable_dp_attention": eff_enable_dp,
+        }
+        parallel_source = "cli_flags"
+
+    if topo is None:
+        if is_moe:
+            topo = {
+                "parallel": "ep8",
+                "tp_size": 1,
+                "dp_size": 8,
+                "ep_size": 8,
+                "moe_tp_size": 1,
+                "pp_size": 1,
+                "world_size": 8,
+                "enable_dp_attention": True,
+            }
+        else:
+            topo = {
+                "parallel": "tp8",
+                "tp_size": 8,
+                "dp_size": 1,
+                "ep_size": 1,
+                "moe_tp_size": 8,
+                "pp_size": 1,
+                "world_size": 8,
+                "enable_dp_attention": False,
+            }
+
+    tp = max(1, int(topo["tp_size"]))
+    dp = max(1, int(topo["dp_size"]))
+    ep = max(1, int(topo["ep_size"]))
+    pp = max(1, int(topo["pp_size"]))
+    moe_tp = max(1, int(topo["moe_tp_size"]))
+    world = max(1, int(topo["world_size"]))
+    uses_ep = bool(is_moe and ep > 1)
+    uses_tp_ar = bool(tp > 1 or moe_tp > 1)
+    experts_per_rank = max(1, n_routed // ep) if uses_ep else (n_routed if is_moe else 0)
+
+    bundle_roles = list(bundle_ctx.get("bundle_required_roles") or [])
+    req_glue = list(mspec["required_glue_roles"])
+    for r in bundle_roles:
+        if r.startswith("glue_") and r not in req_glue:
+            req_glue.append(r)
+
+    resolved_arch = str(arch_arg or "").lower().strip() or str(bundle_ctx.get("gfx_arch") or "") or "gfx942"
+
+    mspec.update({
+        "parallel": str(topo["parallel"]),
+        "parallel_source": parallel_source,
+        "tp_size": tp,
+        "dp_size": dp,
+        "ep_size": ep,
+        "moe_tp_size": moe_tp,
+        "pp_size": pp,
+        "world_size": world,
+        "enable_dp_attention": bool(topo.get("enable_dp_attention", dp > 1)),
+        "uses_ep": uses_ep,
+        "uses_tp_allreduce": uses_tp_ar,
+        "experts_per_rank": experts_per_rank,
+        "required_glue_roles": req_glue,
+        "bundle_required_roles": bundle_roles,
+        "resolved_arch": resolved_arch,
+        **({"bundle_source": bundle_ctx["bundle_source"]} if bundle_ctx.get("bundle_source") else {}),
+    })
+    return mspec
 
 
 # ---------------------------------------------------------------------------
@@ -1055,12 +1826,14 @@ def _hs_extract_int_assignments(txt, key_patterns):
     return vals
 
 
-def extract_host_launch_specs(search_roots, target_arch="gfx942"):
+def extract_host_launch_specs(search_roots, target_arch="gfx942", target_ep_size=8, target_hidden_dim=7168):
     """
     Scan inference-image host source trees (Python, C++/HIP, CSV, JSON) to extract real
     Compute and IO launch geometry and runtime parameters.
     """
     t_arch = str(target_arch or "gfx942").lower().strip()
+    t_ep = max(1, _hs_safe_int(target_ep_size, 8))
+    t_hidden = max(1, _hs_safe_int(target_hidden_dim, 7168))
     mori_ep = {
         "present": False,
         "block_num_default": 0,
@@ -1711,11 +2484,11 @@ def extract_host_launch_specs(search_roots, target_arch="gfx942"):
     for _ph in ("dispatch", "combine"):
         _rows = mori_tune_raw[_ph]
         if _rows:
-            # Prefer exact target_arch, EP8, DeepSeek-R1 hidden_dim=7168, IntraNode/IntraNodeLL
+            # Prefer exact target_arch, target EP size, target hidden_dim, IntraNode/IntraNodeLL
             _rows.sort(key=lambda r: (
                 0 if r["gpu_arch"] == t_arch else 1,
-                0 if r["ep_size"] == 8 else 1,
-                0 if r["hidden_dim"] == 7168 else 1,
+                0 if r["ep_size"] == t_ep else 1,
+                0 if r["hidden_dim"] == t_hidden else 1,
                 0 if r["kernel_type"] in ("IntraNode", "IntraNodeLL") else 1,
                 r["num_tokens"],
             ))
@@ -1751,8 +2524,18 @@ _HOST_SPEC_NS: Dict[str, Any] = {}
 exec(compile(_HOST_SPEC_HELPER_PY, "<hsim_host_spec_helper>", "exec"), _HOST_SPEC_NS)
 
 
-def extract_host_launch_specs(search_roots: List[str], target_arch: str = "gfx942") -> Dict[str, Any]:
-    return _HOST_SPEC_NS["extract_host_launch_specs"](search_roots, target_arch=target_arch)
+def extract_host_launch_specs(
+    search_roots: List[str],
+    target_arch: str = "gfx942",
+    target_ep_size: int = 8,
+    target_hidden_dim: int = 7168,
+) -> Dict[str, Any]:
+    return _HOST_SPEC_NS["extract_host_launch_specs"](
+        search_roots,
+        target_arch=target_arch,
+        target_ep_size=target_ep_size,
+        target_hidden_dim=target_hidden_dim,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1789,6 +2572,36 @@ IMAGE_DIGEST = sys.argv[8]
 CATALOG_ID = sys.argv[9]
 HOST_UID = int(sys.argv[10])
 HOST_GID = int(sys.argv[11])
+MODEL_SPEC = json.loads(sys.argv[12]) if len(sys.argv) > 12 and sys.argv[12].strip() else {}
+ENABLE_TRITON_AOT = (sys.argv[13] != "0") if len(sys.argv) > 13 else True
+
+MODEL_ID = str(MODEL_SPEC.get("model_id") or "deepseek-r1-671b")
+MODEL_HIDDEN_DIM = int(MODEL_SPEC.get("hidden_dim") or 7168)
+MODEL_PARALLEL = str(MODEL_SPEC.get("parallel") or (f"ep{int(MODEL_SPEC.get('ep_size') or 8)}" if bool(MODEL_SPEC.get("is_moe", True)) else "tp8"))
+MODEL_TP_SIZE = max(1, int(MODEL_SPEC.get("tp_size") or 1))
+MODEL_DP_SIZE = max(1, int(MODEL_SPEC.get("dp_size") or 1))
+MODEL_EP_SIZE = max(1, int(MODEL_SPEC.get("ep_size") or 8))
+MODEL_MOE_TP_SIZE = max(1, int(MODEL_SPEC.get("moe_tp_size") or MODEL_TP_SIZE))
+MODEL_PP_SIZE = max(1, int(MODEL_SPEC.get("pp_size") or 1))
+MODEL_N_ROUTED = int(MODEL_SPEC.get("n_routed_experts") if "n_routed_experts" in MODEL_SPEC else 256)
+MODEL_IS_MOE = bool(MODEL_SPEC.get("is_moe") if "is_moe" in MODEL_SPEC else (MODEL_N_ROUTED > 0))
+MODEL_USES_EP = bool(MODEL_SPEC.get("uses_ep") if "uses_ep" in MODEL_SPEC else (MODEL_IS_MOE and MODEL_EP_SIZE > 1))
+MODEL_USES_TP_AR = bool(MODEL_SPEC.get("uses_tp_allreduce") if "uses_tp_allreduce" in MODEL_SPEC else (MODEL_TP_SIZE > 1 or MODEL_MOE_TP_SIZE > 1))
+MODEL_EXPERTS_PER_RANK = int(
+    MODEL_SPEC.get("experts_per_rank") or (max(1, MODEL_N_ROUTED // MODEL_EP_SIZE) if MODEL_USES_EP else (MODEL_N_ROUTED if MODEL_IS_MOE else 0))
+)
+MODEL_EXPERTS_PER_TOKEN = int(MODEL_SPEC.get("experts_per_token") or (8 if MODEL_IS_MOE else 0))
+MODEL_HEAD_DIM = int(MODEL_SPEC.get("head_dim") or 128)
+MODEL_ROPE_HD = int(MODEL_SPEC.get("rope_head_dim") or MODEL_HEAD_DIM or 128)
+MODEL_SCALE_DIM = int(MODEL_SPEC.get("scale_dim") or max(1, (MODEL_HIDDEN_DIM + 127) // 128))
+BUNDLE_REQUIRED_ROLES = sorted({str(r) for r in (MODEL_SPEC.get("bundle_required_roles") or []) if r})
+REQUIRED_GLUE_ROLES = list(
+    MODEL_SPEC.get("required_glue_roles")
+    or (["glue_rmsnorm", "glue_quant", "glue_rope_kv"] + (["glue_moe_align"] if MODEL_IS_MOE else []))
+)
+for _br in BUNDLE_REQUIRED_ROLES:
+    if _br.startswith("glue_") and _br not in REQUIRED_GLUE_ROLES:
+        REQUIRED_GLUE_ROLES.append(_br)
 
 os.environ["HIP_VISIBLE_DEVICES"] = ""
 os.environ["ROCR_VISIBLE_DEVICES"] = ""
@@ -2398,7 +3211,12 @@ for _r in (
         _rp = os.path.realpath(_r)
         if _rp not in host_spec_roots:
             host_spec_roots.append(_rp)
-host_launch_specs = extract_host_launch_specs(host_spec_roots, target_arch=TARGET_ARCH)
+host_launch_specs = extract_host_launch_specs(
+    host_spec_roots,
+    target_arch=TARGET_ARCH,
+    target_ep_size=MODEL_EP_SIZE,
+    target_hidden_dim=MODEL_HIDDEN_DIM,
+)
 _extracted_shmem_gb = float((host_launch_specs.get("io") or {}).get("mori_ep", {}).get("shmem_heap_gb") or 0.0)
 if _extracted_shmem_gb > 0:
     comm_inventory["init_params"]["mori_shmem_static_heap_gb"] = _extracted_shmem_gb
@@ -2758,6 +3576,11 @@ def _ingest_fatbin_file(fp, fn, src_tag, rel_origin, max_cos=64):
             prio = 110
         if src_tag in ("mori_co", "deepep_co", "aiter_co", "sgl_kernel_so"):
             prio += 10
+        if MODEL_USES_TP_AR and r in ("comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt") and f"n{MODEL_HIDDEN_DIM}" in co_fn.lower():
+            prio += 45
+            fentry["extra"]["tp_ar_hidden_match"] = True
+        if BUNDLE_REQUIRED_ROLES and r in BUNDLE_REQUIRED_ROLES:
+            prio += 25
         co_candidates.append((prio, None, fidx, co_bytes, companions))
 
 
@@ -2858,6 +3681,11 @@ for src_tag, root in search_dirs:
                 if entry["role"] != "other":
                     prio += 30
                 if entry["role"].startswith(("glue_", "fmoe_", "mla_", "gemm_fp8", "allreduce", "comm_", "mori_", "topk", "fmha_", "paged_")):
+                    prio += 25
+                if MODEL_USES_TP_AR and entry["role"] in ("comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt") and f"n{MODEL_HIDDEN_DIM}" in fn.lower():
+                    prio += 45
+                    entry.setdefault("extra", {})["tp_ar_hidden_match"] = True
+                if BUNDLE_REQUIRED_ROLES and entry["role"] in BUNDLE_REQUIRED_ROLES:
                     prio += 25
                 if sz <= 512 * 1024:
                     prio += 12
@@ -3058,7 +3886,10 @@ hipcc_attempts = []
 flydsl_jit_attempts = []
 _need_disp = not _has_mori_ep_phase_co("dispatch")
 _need_comb = not _has_mori_ep_phase_co("combine")
-if _need_disp or _need_comb:
+if not MODEL_USES_EP:
+    hipcc_attempts.append({"component": "mori_ep_intranode", "ok": False, "skipped": True, "reason": f"ep_disabled:{MODEL_PARALLEL}(ep={MODEL_EP_SIZE},moe={MODEL_IS_MOE})"})
+    log(f"    [DIAG-MORI-JIT] Skipped: EP disabled (parallel={MODEL_PARALLEL}, ep_size={MODEL_EP_SIZE}, is_moe={MODEL_IS_MOE})")
+elif _need_disp or _need_comb:
     _hipcc = diag_rocm_tools["hipcc"]
     _mori_src_roots = []
     for _mr in (
@@ -3238,7 +4069,10 @@ if _need_disp or _need_comb:
 
 # Compile AITER FlyDSL intranode dispatch/combine kernels CPU-only (no GPU, bypasses rocminfo cleanly)
 _flydsl_kernel_py = os.path.join(aiter_dir, "ops", "flydsl", "kernels", "flydsl_dispatch_combine_intranode_kernel.py") if aiter_dir else ""
-if _flydsl_kernel_py and os.path.isfile(_flydsl_kernel_py):
+if _flydsl_kernel_py and os.path.isfile(_flydsl_kernel_py) and not MODEL_USES_EP:
+    flydsl_jit_attempts.append({"component": "flydsl_dispatch_combine_intranode_kernel", "ok": False, "skipped": True, "reason": f"ep_disabled:{MODEL_PARALLEL}(ep={MODEL_EP_SIZE},moe={MODEL_IS_MOE})"})
+    log(f"    [DIAG-FLYDSL-JIT] Skipped: EP disabled (parallel={MODEL_PARALLEL}, ep_size={MODEL_EP_SIZE}, is_moe={MODEL_IS_MOE})")
+elif _flydsl_kernel_py and os.path.isfile(_flydsl_kernel_py):
     import shutil as _shutil
     import tempfile as _tempfile
     _flydsl_tmp = _tempfile.mkdtemp(prefix="hsim_flydsl_jit_")
@@ -3257,11 +4091,24 @@ if _flydsl_kernel_py and os.path.isfile(_flydsl_kernel_py):
             "HIP_VISIBLE_DEVICES": "",
             "ROCR_VISIBLE_DEVICES": "",
         })
+        _flydsl_model_cfg = json.dumps({
+            "npes": MODEL_EP_SIZE,
+            "experts_per_rank": max(1, MODEL_EXPERTS_PER_RANK),
+            "experts_per_token": max(1, MODEL_EXPERTS_PER_TOKEN),
+            "hidden_dim": MODEL_HIDDEN_DIM,
+            "scale_dim": MODEL_SCALE_DIM,
+        })
         _flydsl_child = r"""
 import inspect, json, os, re, sys, time, types
 import torch
 
 aiter_pkg_dir, target_arch, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+mcfg = json.loads(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4].strip() else {}
+_npes = int(mcfg.get("npes") or 8)
+_epr = int(mcfg.get("experts_per_rank") or 32)
+_ept = int(mcfg.get("experts_per_token") or 8)
+_hdim = int(mcfg.get("hidden_dim") or 7168)
+_sdim = int(mcfg.get("scale_dim") or max(1, (_hdim + 127) // 128))
 
 # Register lightweight namespace package stubs so aiter/__init__.py -> chip_info -> rocminfo never runs
 for _mn, _mp in (
@@ -3311,20 +4158,20 @@ except Exception as _imp_err:
 fp8_dt = torch.float8_e4m3fn if "gfx950" in target_arch else torch.float8_e4m3fnuz
 variants = [
     ("dispatch", "dispatch_bf16", "bf16", f"flydsl_ep_intranode_dispatch_bf16_{target_arch}_jit.co", fk.make_dispatch_jit, dict(
-        rank=0, npes=8, experts_per_rank=32, experts_per_token=8, hidden_dim=7168,
+        rank=0, npes=_npes, experts_per_rank=_epr, experts_per_token=_ept, hidden_dim=_hdim,
         max_tok_per_rank=4096, block_num=96, warp_num_per_block=8, data_type=torch.bfloat16,
     )),
     ("dispatch", "dispatch_fp8", "fp8", f"flydsl_ep_intranode_dispatch_fp8_{target_arch}_jit.co", fk.make_dispatch_jit, dict(
-        rank=0, npes=8, experts_per_rank=32, experts_per_token=8, hidden_dim=7168,
+        rank=0, npes=_npes, experts_per_rank=_epr, experts_per_token=_ept, hidden_dim=_hdim,
         max_tok_per_rank=4096, block_num=96, warp_num_per_block=8, data_type=fp8_dt,
-        scale_dim=56, scale_type_size=4,
+        scale_dim=_sdim, scale_type_size=4,
     )),
     ("combine", "combine_bf16", "bf16", f"flydsl_ep_intranode_combine_bf16_{target_arch}_jit.co", fk.make_combine_jit, dict(
-        rank=0, npes=8, experts_per_token=8, hidden_dim=7168,
+        rank=0, npes=_npes, experts_per_token=_ept, hidden_dim=_hdim,
         max_tok_per_rank=4096, block_num=32, warp_num_per_block=8, data_type=torch.bfloat16,
     )),
     ("combine", "combine_bf16_fp8bw", "fp8", f"flydsl_ep_intranode_combine_bf16_fp8bw_{target_arch}_jit.co", fk.make_combine_jit, dict(
-        rank=0, npes=8, experts_per_token=8, hidden_dim=7168,
+        rank=0, npes=_npes, experts_per_token=_ept, hidden_dim=_hdim,
         max_tok_per_rank=4096, block_num=32, warp_num_per_block=8, data_type=torch.bfloat16,
         skip_stage1=True, blockwise_fp8_transport=True,
     )),
@@ -3360,7 +4207,7 @@ for phase, variant, prec, fn, maker, kw in variants:
 print(json.dumps(results))
 """
         _fres = subprocess.run(
-            [sys.executable, "-c", _flydsl_child, aiter_dir, TARGET_ARCH, _flydsl_tmp],
+            [sys.executable, "-c", _flydsl_child, aiter_dir, TARGET_ARCH, _flydsl_tmp, _flydsl_model_cfg],
             env=_flydsl_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -3450,6 +4297,144 @@ print(json.dumps(results))
         except OSError:
             pass
 
+# Step 3c: Pass-1 CPU-only Triton AOT compilation for any required glue_* roles still missing
+triton_aot_attempts = []
+if PACK_MODE in ("curated", "full") and ENABLE_TRITON_AOT:
+    covered_candidate_roles = set()
+    for _prio, _fp, _idx, _ib, _comps in co_candidates:
+        covered_candidate_roles.add(entries[_idx]["role"])
+        for _cr, _cm, _csym in (_comps or []):
+            covered_candidate_roles.add(_cr)
+    missing_glue_roles = [r for r in REQUIRED_GLUE_ROLES if r not in covered_candidate_roles]
+    if missing_glue_roles:
+        log(f"  [TRITON-AOT] Missing glue roles after scan: {missing_glue_roles}; attempting CPU-only Triton AOT for {MODEL_ID}...")
+        try:
+            import triton
+            import triton.language as tl
+            from triton.backends.compiler import GPUTarget
+
+            def _pow2_clamp(val, lo, hi):
+                p = 1
+                while p < val and p < hi:
+                    p <<= 1
+                return max(lo, min(hi, p))
+
+            _t_target = GPUTarget("hip", TARGET_ARCH, 64)
+
+            @triton.jit
+            def _hsim_rmsnorm_kernel(X, W, Y, stride, N: tl.constexpr, BLOCK: tl.constexpr):
+                row = tl.program_id(0)
+                cols = tl.arange(0, BLOCK)
+                mask = cols < N
+                x = tl.load(X + row * stride + cols, mask=mask, other=0.0).to(tl.float32)
+                w = tl.load(W + cols, mask=mask, other=1.0).to(tl.float32)
+                rms = tl.rsqrt(tl.sum(x * x, axis=0) / N + 1e-6)
+                tl.store(Y + row * stride + cols, (x * rms * w).to(tl.bfloat16), mask=mask)
+
+            @triton.jit
+            def _hsim_fp8_quant_kernel(X, Y, S, N: tl.constexpr, BLOCK: tl.constexpr):
+                row = tl.program_id(0)
+                cols = tl.arange(0, BLOCK)
+                mask = cols < N
+                x = tl.load(X + row * N + cols, mask=mask, other=0.0).to(tl.float32)
+                amax = tl.max(tl.abs(x), axis=0)
+                scale = tl.maximum(amax / 448.0, 1e-6)
+                tl.store(S + row, scale)
+                tl.store(Y + row * N + cols, (x / scale).to(tl.float8e4b8), mask=mask)
+
+            @triton.jit
+            def _hsim_rope_kv_kernel(Q, COS, SIN, OUT, HD: tl.constexpr, BLOCK: tl.constexpr):
+                row = tl.program_id(0)
+                half = HD // 2
+                offs = tl.arange(0, BLOCK)
+                mask = offs < half
+                q0 = tl.load(Q + row * HD + offs, mask=mask, other=0.0).to(tl.float32)
+                q1 = tl.load(Q + row * HD + half + offs, mask=mask, other=0.0).to(tl.float32)
+                c = tl.load(COS + row * half + offs, mask=mask, other=1.0).to(tl.float32)
+                s = tl.load(SIN + row * half + offs, mask=mask, other=0.0).to(tl.float32)
+                tl.store(OUT + row * HD + offs, (q0 * c - q1 * s).to(tl.bfloat16), mask=mask)
+                tl.store(OUT + row * HD + half + offs, (q1 * c + q0 * s).to(tl.bfloat16), mask=mask)
+
+            @triton.jit
+            def _hsim_moe_align_kernel(IDS, OUT, N: tl.constexpr, BLOCK: tl.constexpr):
+                pid = tl.program_id(0)
+                offs = pid * BLOCK + tl.arange(0, BLOCK)
+                mask = offs < N
+                v = tl.load(IDS + offs, mask=mask, other=0)
+                tl.store(OUT + offs, v, mask=mask)
+
+            _rms_n = max(64, MODEL_HIDDEN_DIM)
+            _rms_blk = _pow2_clamp(_rms_n, 64, 1024)
+            _rope_hd = max(32, MODEL_ROPE_HD)
+            if _rope_hd % 2 != 0:
+                _rope_hd += 1
+            _rope_blk = _pow2_clamp(_rope_hd // 2, 32, 128)
+            _align_n = max(256, max(16, MODEL_N_ROUTED) * 16)
+
+            _aot_candidates = {
+                "glue_rmsnorm": ("bf16", f"triton_aot_rmsnorm_{TARGET_ARCH}.co", _hsim_rmsnorm_kernel, {"X": "*bf16", "W": "*bf16", "Y": "*bf16", "stride": "i32"}, {"N": _rms_n, "BLOCK": _rms_blk}),
+                "glue_quant": ("fp8", f"triton_aot_fp8_quant_{TARGET_ARCH}.co", _hsim_fp8_quant_kernel, {"X": "*bf16", "Y": "*fp8e4b8", "S": "*fp32"}, {"N": 128, "BLOCK": 128}),
+                "glue_rope_kv": ("bf16", f"triton_aot_rope_kv_{TARGET_ARCH}.co", _hsim_rope_kv_kernel, {"Q": "*bf16", "COS": "*fp32", "SIN": "*fp32", "OUT": "*bf16"}, {"HD": _rope_hd, "BLOCK": _rope_blk}),
+                "glue_moe_align": ("int32", f"triton_aot_moe_align_{TARGET_ARCH}.co", _hsim_moe_align_kernel, {"IDS": "*i32", "OUT": "*i32"}, {"N": _align_n, "BLOCK": 256}),
+            }
+
+            for _role in missing_glue_roles:
+                _spec = _aot_candidates.get(_role)
+                if not _spec:
+                    continue
+                _prec, _out_fn, _fn_obj, _sig, _consts = _spec
+                try:
+                    _src = triton.compiler.ASTSource(fn=_fn_obj, signature=_sig, constexprs=_consts)
+                    _compiled = triton.compile(_src, target=_t_target)
+                    _hsaco = _compiled.asm.get("hsaco")
+                    if isinstance(_hsaco, (bytes, bytearray)) and len(_hsaco) > 64:
+                        _raw_bytes = bytes(_hsaco)
+                        _teinfo = _inspect_elf_dwarf_and_meta(_raw_bytes)
+                        _tk_names = [k.get("name") or k.get("symbol") or "" for k in (_teinfo.get("kernels") or []) if (k.get("name") or k.get("symbol"))]
+                        _tidx = len(entries)
+                        entries.append({
+                            "id": f"{CATALOG_ID}:triton_aot:{_tidx}",
+                            "filename": _out_fn,
+                            "arch": TARGET_ARCH,
+                            "role": _role,
+                            "precision": _prec,
+                            "source": "triton_aot",
+                            "rel_path": "",
+                            "origin_path": "triton_aot_pass1",
+                            "has_binary": False,
+                            "tile_m": 0, "tile_n": 0, "tile_k": 0, "split_k": False,
+                            "head_dim": _rope_hd if _role == "glue_rope_kv" else 0,
+                            "q_seqlen": 0, "gqa_ratio": 0,
+                            "size_bytes": len(_raw_bytes),
+                            "sha256": "",
+                            "symbol": _tk_names[0] if _tk_names else "",
+                            "has_dwarf": bool(_teinfo.get("has_dwarf")),
+                            "lds_bytes": int(_teinfo.get("lds_bytes", 0)),
+                            "vgpr_count": int(_teinfo.get("vgpr_count", 0)),
+                            "sgpr_count": int(_teinfo.get("sgpr_count", 0)),
+                            "wave_size": int(_teinfo.get("wave_size", 64) or 64),
+                            "max_flat_workgroup_size": int(_teinfo.get("max_flat_workgroup_size", 0)),
+                            "reqd_workgroup_size": list(_teinfo.get("reqd_workgroup_size") or []),
+                            "kernarg_segment_size": int(_teinfo.get("kernarg_segment_size", 0)),
+                            "waves_per_block": int(_teinfo.get("waves_per_block", 0)),
+                            "extra": {
+                                "source_kind": "triton_aot_pass1",
+                                "model_id": MODEL_ID,
+                                "consts": _consts,
+                            },
+                        })
+                        co_candidates.append((215, None, _tidx, _raw_bytes, []))
+                        triton_aot_attempts.append({"role": _role, "filename": _out_fn, "ok": True, "size_kb": round(len(_raw_bytes) / 1024.0, 1), "consts": _consts})
+                        log(f"    [DIAG-TRITON-AOT] Compiled {_role}: {_out_fn} ({len(_raw_bytes)/1024:.1f} KB, consts={_consts})")
+                    else:
+                        triton_aot_attempts.append({"role": _role, "filename": _out_fn, "ok": False, "error": "empty_hsaco"})
+                except Exception as _te:
+                    triton_aot_attempts.append({"role": _role, "filename": _out_fn, "ok": False, "error": str(_te)[:240]})
+                    log(f"    [DIAG-TRITON-AOT] Failed {_role}: {str(_te)[:180]}")
+        except Exception as _timp:
+            triton_aot_attempts.append({"role": "import", "ok": False, "error": str(_timp)[:240]})
+            log(f"    [DIAG-TRITON-AOT] Triton unavailable for Pass-1 AOT: {str(_timp)[:180]}")
+
 log(f"  Indexed {len(entries)} {TARGET_ARCH} kernels ({len(co_candidates)} .co/.hsaco candidates, {fatbin_extracted} fatbin .co TUs unbundled from {fatbin_so_unpacked} .so/.a libs, {so_scanned} .so/.a scanned, {skipped_wrong_arch} non-{TARGET_ARCH} skipped)")
 
 # 5. Select curated / full .co binaries with 3-pass role-guarantee + shape diversity
@@ -3496,9 +4481,10 @@ if PACK_MODE in ("curated", "full") and co_candidates:
             rp = (e["role"], e["precision"])
             sig = (e["role"], e["precision"], e["tile_m"], e["tile_n"], e["split_k"], e["q_seqlen"], e["head_dim"])
             if pmode == "role":
-                # Also admit offline-compiled comm binaries and companion roles needing coverage
-                is_jit_comm = e.get("source") in ("mori_hipcc_jit_co", "flydsl_mlir_jit_co")
-                needs_prim = is_jit_comm or (e["role"] != "other" and seen_role_prec.get(rp, 0) < 2)
+                # Also admit offline-compiled comm/glue binaries, hidden-matched TP AllReduce, and companion roles needing coverage
+                is_jit_synthesized = e.get("source") in ("mori_hipcc_jit_co", "flydsl_mlir_jit_co", "triton_aot")
+                is_tp_ar_target = MODEL_USES_TP_AR and bool((e.get("extra") or {}).get("tp_ar_hidden_match"))
+                needs_prim = is_jit_synthesized or is_tp_ar_target or (e["role"] != "other" and seen_role_prec.get(rp, 0) < 2)
                 needs_comp = any(seen_role_prec.get((cr, cm["precision"]), 0) < 2 for cr, cm, _ in (companions or []))
                 if not needs_prim and not needs_comp:
                     continue
@@ -3592,6 +4578,13 @@ for e in entries:
     if e["has_binary"]:
         packed_role_counts[e["role"]] = packed_role_counts.get(e["role"], 0) + 1
 
+bundle_role_coverage = None
+if BUNDLE_REQUIRED_ROLES:
+    _b_cov = [r for r in BUNDLE_REQUIRED_ROLES if packed_role_counts.get(r, 0) > 0]
+    _b_mis = [r for r in BUNDLE_REQUIRED_ROLES if packed_role_counts.get(r, 0) == 0]
+    bundle_role_coverage = {"required": BUNDLE_REQUIRED_ROLES, "covered": _b_cov, "missing": _b_mis}
+    log(f"  [BUNDLE-COVERAGE] {len(_b_cov)}/{len(BUNDLE_REQUIRED_ROLES)} required co_roles packed; missing={_b_mis}")
+
 skipped_comm_candidates = []
 _packed_shas = set(seen_sha) if PACK_MODE in ("curated", "full") and co_candidates else set()
 _packed_fn_set = {e.get("filename") for e in entries if e.get("has_binary")}
@@ -3683,6 +4676,8 @@ ingest_diagnostics = {
     },
     "hipcc_attempts": hipcc_attempts,
     "flydsl_jit_attempts": flydsl_jit_attempts,
+    "triton_aot_attempts": triton_aot_attempts,
+    **({"bundle_role_coverage": bundle_role_coverage} if bundle_role_coverage else {}),
     "packing_skips": skip_stats,
     "skipped_comm_candidates": skipped_comm_candidates[:20],
     "verdict": diag_verdict,
@@ -3690,7 +4685,7 @@ ingest_diagnostics = {
 
 catalog_meta = {
     "schema": "hsim.image_catalog.v1",
-    "extractor_version": "1.9.0",
+    "extractor_version": "1.11.0",
     "pack_kind": "image_ingest",
     "catalog_id": CATALOG_ID,
     "image_ref": IMAGE_REF,
@@ -3698,6 +4693,7 @@ catalog_meta = {
     "gfx_arch": TARGET_ARCH,
     "pack_mode": PACK_MODE,
     "framework": framework,
+    "model_spec": MODEL_SPEC,
     "versions": versions,
     "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "elapsed_s": round(time.time() - t0, 2),
@@ -3803,6 +4799,11 @@ MODEL_NAME = sys.argv[6]
 MAX_CO_BYTES = int(sys.argv[7]) * 1024 * 1024
 HOST_UID = int(sys.argv[8])
 HOST_GID = int(sys.argv[9])
+MODEL_SPEC = json.loads(sys.argv[10]) if len(sys.argv) > 10 and sys.argv[10].strip() else {}
+MODEL_HIDDEN_DIM = int(MODEL_SPEC.get("hidden_dim") or 7168)
+MODEL_N_ROUTED = int(MODEL_SPEC.get("n_routed_experts") if "n_routed_experts" in MODEL_SPEC else 256)
+MODEL_HEAD_DIM = int(MODEL_SPEC.get("head_dim") or 128)
+MODEL_ROPE_HD = int(MODEL_SPEC.get("rope_head_dim") or MODEL_HEAD_DIM or 128)
 
 os.environ["HIP_VISIBLE_DEVICES"] = ""
 os.environ["ROCR_VISIBLE_DEVICES"] = ""
@@ -4179,15 +5180,29 @@ try:
         v = tl.load(IDS + offs, mask=mask, other=0)
         tl.store(OUT + offs, v, mask=mask)
 
+    def _pow2_clamp(val, lo, hi):
+        p = 1
+        while p < val and p < hi:
+            p <<= 1
+        return max(lo, min(hi, p))
+
+    _rms_n = max(64, MODEL_HIDDEN_DIM)
+    _rms_blk = _pow2_clamp(_rms_n, 64, 1024)
+    _rope_hd = max(32, MODEL_ROPE_HD)
+    if _rope_hd % 2 != 0:
+        _rope_hd += 1
+    _rope_blk = _pow2_clamp(_rope_hd // 2, 32, 128)
+    _align_n = max(256, max(16, MODEL_N_ROUTED) * 16)
+
     aot_specs = []
     if "glue_rmsnorm" in wanted_roles and "glue_rmsnorm" not in satisfied_roles:
-        aot_specs.append(("glue_rmsnorm", "bf16", f"triton_aot_rmsnorm_{TARGET_ARCH}.co", _hsim_rmsnorm_kernel, {"X": "*bf16", "W": "*bf16", "Y": "*bf16", "stride": "i32"}, {"N": 7168, "BLOCK": 1024}))
+        aot_specs.append(("glue_rmsnorm", "bf16", f"triton_aot_rmsnorm_{TARGET_ARCH}.co", _hsim_rmsnorm_kernel, {"X": "*bf16", "W": "*bf16", "Y": "*bf16", "stride": "i32"}, {"N": _rms_n, "BLOCK": _rms_blk}))
     if "glue_quant" in wanted_roles and "glue_quant" not in satisfied_roles:
         aot_specs.append(("glue_quant", "fp8", f"triton_aot_fp8_quant_{TARGET_ARCH}.co", _hsim_fp8_quant_kernel, {"X": "*bf16", "Y": "*fp8e4b8", "S": "*fp32"}, {"N": 128, "BLOCK": 128}))
     if "glue_rope_kv" in wanted_roles and "glue_rope_kv" not in satisfied_roles:
-        aot_specs.append(("glue_rope_kv", "bf16", f"triton_aot_rope_kv_{TARGET_ARCH}.co", _hsim_rope_kv_kernel, {"Q": "*bf16", "COS": "*fp32", "SIN": "*fp32", "OUT": "*bf16"}, {"HD": 128, "BLOCK": 64}))
+        aot_specs.append(("glue_rope_kv", "bf16", f"triton_aot_rope_kv_{TARGET_ARCH}.co", _hsim_rope_kv_kernel, {"Q": "*bf16", "COS": "*fp32", "SIN": "*fp32", "OUT": "*bf16"}, {"HD": _rope_hd, "BLOCK": _rope_blk}))
     if "glue_moe_align" in wanted_roles and "glue_moe_align" not in satisfied_roles:
-        aot_specs.append(("glue_moe_align", "int32", f"triton_aot_moe_align_{TARGET_ARCH}.co", _hsim_moe_align_kernel, {"IDS": "*i32", "OUT": "*i32"}, {"N": 4096, "BLOCK": 256}))
+        aot_specs.append(("glue_moe_align", "int32", f"triton_aot_moe_align_{TARGET_ARCH}.co", _hsim_moe_align_kernel, {"IDS": "*i32", "OUT": "*i32"}, {"N": _align_n, "BLOCK": 256}))
 
     for role, prec, out_fn, fn_obj, sig, consts in aot_specs:
         try:
@@ -4316,7 +5331,24 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
         print("Error: specify either --image <docker-image> or --rootfs <dir>", file=sys.stderr)
         return 2
 
-    arch = args.arch.lower().strip()
+    try:
+        model_spec = resolve_ingest_target_spec(
+            model_arg=getattr(args, "model", ""),
+            parallel=getattr(args, "parallel", ""),
+            tp_size=getattr(args, "tp_size", None),
+            dp_size=getattr(args, "dp_size", None),
+            ep_size=getattr(args, "ep_size", None),
+            pp_size=getattr(args, "pp_size", None),
+            launch_cmd=getattr(args, "launch_cmd", ""),
+            from_bundle=getattr(args, "from_bundle", ""),
+            arch_arg=getattr(args, "arch", ""),
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    enable_triton_aot = not bool(getattr(args, "no_triton_aot", False))
+
+    arch = str(model_spec.pop("resolved_arch", "") or "gfx942").lower().strip()
     pack_mode = args.pack_mode.lower().strip()
     digest = _inspect_docker_digest(args.image) if args.image else ""
     short_hash = hashlib.sha256((digest or args.image or args.rootfs).encode()).hexdigest()[:8]
@@ -4334,8 +5366,14 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
     host_uid, host_gid = _host_uid_gid()
 
     if args.image:
-        print(f"[Tier-1 image-ingest v{SCRIPT_VERSION}] Probing Docker image (CPU-only): {args.image}", flush=True)
+        print(f"[Pass-1 image-ingest v{SCRIPT_VERSION}] Probing Docker image (CPU-only): {args.image}", flush=True)
         print(f"  arch={arch}  pack_mode={pack_mode}  max_co={args.max_co_files} ({args.max_co_mb} MB)  catalog_id={catalog_id}", flush=True)
+        print(
+            f"  model={model_spec['model_id']} (source={model_spec['source']}, H={model_spec['hidden_dim']}, moe={model_spec['is_moe']}, triton_aot={enable_triton_aot})  "
+            f"parallel={model_spec['parallel']} (tp={model_spec['tp_size']}, dp={model_spec['dp_size']}, ep={model_spec['ep_size']}, pp={model_spec['pp_size']}, "
+            f"uses_ep={model_spec['uses_ep']}, uses_tp_ar={model_spec['uses_tp_allreduce']}, parallel_source={model_spec['parallel_source']})",
+            flush=True,
+        )
         runner_name = f".hsim_ingest_runner_{os.getpid()}.py"
         runner_host_path = os.path.join(out_dir, runner_name)
         expanded_script = (
@@ -4370,6 +5408,8 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
             catalog_id,
             str(host_uid),
             str(host_gid),
+            json.dumps(model_spec),
+            "1" if enable_triton_aot else "0",
         ]
         try:
             rc, stdout_summary = _run_docker_streaming(cmd)
@@ -4397,6 +5437,7 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
                 max_co_files=args.max_co_files,
                 max_co_mb=args.max_co_mb,
                 catalog_id=catalog_id,
+                model_spec=model_spec,
             )
             if out_abs.lower().endswith(".json"):
                 cat = json.load(open(os.path.join(staging, "image_catalog.json"), "r", encoding="utf-8"))
@@ -4454,6 +5495,7 @@ def _scan_local_rootfs(
     max_co_files: int,
     max_co_mb: int,
     catalog_id: str,
+    model_spec: Optional[Dict[str, Any]] = None,
 ) -> None:
     gfx_re = re.compile(r"gfx[0-9][0-9a-f]{2,3}")
     co_out = os.path.join(out_dir, "co")
@@ -4591,7 +5633,12 @@ def _scan_local_rootfs(
                     co_fn = f"{stem_base}{suffix}_{arch}_fb.co"
                     _emit_packed_co(raw_co, co_fn, src_tag, rel_origin, tu_idx=tu_idx)
 
-    host_launch_specs = extract_host_launch_specs([rootfs], target_arch=arch)
+    host_launch_specs = extract_host_launch_specs(
+        [rootfs],
+        target_arch=arch,
+        target_ep_size=int((model_spec or {}).get("ep_size") or 8),
+        target_hidden_dim=int((model_spec or {}).get("hidden_dim") or 7168),
+    )
     mori_spec = (host_launch_specs.get("io") or {}).get("mori_ep") or {}
     ar_spec = (host_launch_specs.get("io") or {}).get("custom_all_reduce") or {}
     flydsl_spec = (host_launch_specs.get("io") or {}).get("flydsl_megamoe") or {}
@@ -4632,6 +5679,7 @@ def _scan_local_rootfs(
     ]
     cat = {
         "schema": CATALOG_SCHEMA,
+        "extractor_version": SCRIPT_VERSION,
         "pack_kind": "image_ingest",
         "catalog_id": catalog_id,
         "image_ref": f"rootfs://{os.path.basename(rootfs)}",
@@ -4639,6 +5687,7 @@ def _scan_local_rootfs(
         "gfx_arch": arch,
         "pack_mode": pack_mode,
         "framework": "sglang",
+        **({"model_spec": model_spec} if model_spec else {}),
         "versions": {},
         "created_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "comm_inventory": {
@@ -4674,8 +5723,24 @@ def cmd_model_bind(args: argparse.Namespace) -> int:
         print(f"Error: missing JSON file not found: {args.missing_json}", file=sys.stderr)
         return 2
 
-    arch = args.arch.lower().strip()
-    out_path = args.out or f"model_bind_{_slugify(args.model)}_{arch}.tar.gz"
+    try:
+        model_spec = resolve_ingest_target_spec(
+            model_arg=getattr(args, "model", ""),
+            parallel=getattr(args, "parallel", ""),
+            tp_size=getattr(args, "tp_size", None),
+            dp_size=getattr(args, "dp_size", None),
+            ep_size=getattr(args, "ep_size", None),
+            pp_size=getattr(args, "pp_size", None),
+            launch_cmd=getattr(args, "launch_cmd", ""),
+            from_bundle=getattr(args, "from_bundle", ""),
+            arch_arg=getattr(args, "arch", ""),
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    arch = str(model_spec.pop("resolved_arch", "") or "gfx942").lower().strip()
+    out_path = args.out or f"model_bind_{_slugify(model_spec['model_id'])}_{arch}.tar.gz"
     out_abs = os.path.abspath(out_path)
     out_dir = os.path.dirname(out_abs) or "."
     out_basename = os.path.basename(out_abs)
@@ -4708,10 +5773,11 @@ def cmd_model_bind(args: argparse.Namespace) -> int:
         arch,
         "/hsim_in/missing.json",
         args.image,
-        args.model,
+        model_spec["model_id"],
         str(args.max_co_mb),
         str(host_uid),
         str(host_gid),
+        json.dumps(model_spec),
     ]
     try:
         rc, stdout_summary = _run_docker_streaming(cmd)
@@ -4740,10 +5806,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p1 = sub.add_parser("image-ingest", help="Tier-1: Extract image catalog & KernelStore from a local ROCm Docker image (CPU-only)")
+    p1 = sub.add_parser("image-ingest", help="Pass-1: Extract image catalog & KernelStore from a local ROCm Docker image (CPU-only)")
     p1.add_argument("--image", default="", help="Docker image reference, e.g. lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915")
     p1.add_argument("--rootfs", default="", help="Optional unpacked rootfs directory instead of Docker")
-    p1.add_argument("--arch", default="gfx942", help="Target AMDGPU gfx arch (default: gfx942)")
+    p1.add_argument("--arch", default="", help="Target AMDGPU gfx arch (auto-detected from --from-bundle if omitted, else gfx942)")
+    p1.add_argument("--model", default="", help="Model preset (e.g. deepseek-r1-671b, qwen3-235b-a22b) or HuggingFace config.json path (no weights needed; defaults to bundle or deepseek-r1-671b)")
+    p1.add_argument("--parallel", default="", help="Parallel topology: tp8, ep8, tp8_ep8, dp2_tp4_ep8, tp8_pp2, auto")
+    p1.add_argument("--tp-size", type=int, default=None, help="Override Tensor Parallel size")
+    p1.add_argument("--dp-size", type=int, default=None, help="Override Data Parallel size")
+    p1.add_argument("--ep-size", type=int, default=None, help="Override Expert Parallel size")
+    p1.add_argument("--pp-size", type=int, default=None, help="Override Pipeline Parallel size")
+    p1.add_argument("--launch-cmd", default="", help="Server launch command (SGLang/vLLM) to auto-parse TP/DP/EP/PP flags")
+    p1.add_argument("--from-bundle", default="", help="Upstream 01_framework_bundle.json, standardized profile.json, or dryrun_pack dir to auto-import model, parallel topology, gfx_arch, and required co_roles")
+    p1.add_argument("--no-triton-aot", action="store_true", help="Disable Pass-1 CPU-only Triton AOT compilation for missing glue_* kernels")
     p1.add_argument("--pack-mode", choices=["index", "curated", "full"], default="curated", help="index (~200KB JSON) | curated (diverse .co) | full (all .co up to budget)")
     p1.add_argument("--max-co-files", type=int, default=800, help="Maximum .co binaries to bundle in curated/full mode (default: 800)")
     p1.add_argument("--max-co-mb", type=int, default=256, help="Maximum total MB of .co binaries to bundle (default: 256)")
@@ -4751,11 +5826,18 @@ def build_parser() -> argparse.ArgumentParser:
     p1.add_argument("--out", default="", help="Output path (.tar.gz or .json)")
     p1.set_defaults(func=cmd_image_ingest)
 
-    p2 = sub.add_parser("model-bind", help="Tier-2: Backfill missing_kernels.json (downloaded from UI) via Docker + Triton AOT")
+    p2 = sub.add_parser("model-bind", help="Optional Tier-2: Incremental backfill for missing_kernels.json via Docker + Triton AOT")
     p2.add_argument("--image", required=True, help="Docker image reference")
-    p2.add_argument("--missing-json", required=True, help="Path to missing_kernels.json downloaded from HeteroSim UI")
-    p2.add_argument("--model", default="deepseek-r1-671b", help="Model ID for metadata tagging")
-    p2.add_argument("--arch", default="gfx942", help="Target AMDGPU gfx arch (default: gfx942)")
+    p2.add_argument("--missing-json", required=True, help="Path to missing_kernels.json exported from CLI audit or UI")
+    p2.add_argument("--model", default="deepseek-r1-671b", help="Model preset or HuggingFace config.json path (no weights needed)")
+    p2.add_argument("--parallel", default="", help="Parallel topology: tp8, ep8, tp8_ep8, dp2_tp4_ep8, tp8_pp2, auto")
+    p2.add_argument("--tp-size", type=int, default=None, help="Override Tensor Parallel size")
+    p2.add_argument("--dp-size", type=int, default=None, help="Override Data Parallel size")
+    p2.add_argument("--ep-size", type=int, default=None, help="Override Expert Parallel size")
+    p2.add_argument("--pp-size", type=int, default=None, help="Override Pipeline Parallel size")
+    p2.add_argument("--launch-cmd", default="", help="Server launch command (SGLang/vLLM) to auto-parse TP/DP/EP/PP flags")
+    p2.add_argument("--from-bundle", default="", help="Upstream 01_framework_bundle.json, standardized profile.json, or dryrun_pack dir")
+    p2.add_argument("--arch", default="", help="Target AMDGPU gfx arch (auto-detected from --from-bundle if omitted, else gfx942)")
     p2.add_argument("--max-co-mb", type=int, default=256, help="Maximum total MB of backfilled .co binaries (default: 256)")
     p2.add_argument("--out", default="", help="Output .tar.gz path")
     p2.set_defaults(func=cmd_model_bind)

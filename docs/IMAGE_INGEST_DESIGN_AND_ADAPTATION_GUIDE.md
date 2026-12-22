@@ -1,6 +1,6 @@
 # HeteroSim 推理镜像提取架构设计文档与跨框架/跨 GPU 适配指南
 
-> **文档版本**：v1.0（对应 `tools/hsim_image_ingest.py` `v1.9.0`）  
+> **文档版本**：v1.2（对应 `tools/hsim_image_ingest.py` `v1.11.0`）  
 > **适用对象**：后续适配新推理框架（vLLM / TensorRT-LLM / 新版 SGLang）、新 GPU 架构（AMD `gfx950` / NVIDIA Hopper & Blackwell / 自研 NPU）的工程师与 AI Coding Agent  
 > **核心理念**：**契约稳定，提取器可替换（Contract-First, Extractor-Pluggable）** —— 下游仿真器只依赖标准目录契约（`image_catalog.json` + `kernel_store.json` + `co/*`），并不要求所有镜像都由当前 `hsim_image_ingest.py` 自动提取。
 
@@ -20,9 +20,27 @@
 
 ### 1.2 本文档解决什么问题？
 1. 明确**下游仿真器真正消费的最小标准契约**（无论用自动脚本、AI Agent 还是人工写 50 行 Python 构造，只要符合契约即可直接驱动全部仿真链路）。
-2. 完整拆解当前 `hsim_image_ingest.py` `v1.9.0` 的内部流水线与**强耦合点清单**。
+2. 完整拆解当前 `hsim_image_ingest.py` `v1.10.0` 的内部流水线与**强耦合点清单**。
 3. 提供适配 **vLLM / TensorRT-LLM** 与 **AMD `gfx950` / NVIDIA CUDA / 自研 NPU** 的具体映射方案。
 4. 提供可直接执行的 **AI / 人工手动提取 SOP、Docker 探测命令、Prompt 模板与真实踩坑矩阵**。
+
+### 1.3 模型 Shape、全并行拓扑与单次提取机制（`v1.11.0`）
+在跨模型与跨框架适配时，需明确区分“**模型结构维度**”与“**镜像提取资产**”两条输入：
+- **模型 shape 来源（不需要权重文件，也不从 SGLang 源码提取）**：
+  - `--model` 可以是内置预设（与 `modules/framework_graph/src/adapter.py` 的 `BUILTIN_MODELS` 对齐），也可以是任意模型的 HuggingFace `config.json`（仅约 2 KB 文本，**无需 `*.safetensors` 权重**）。
+  - 镜像中的 SGLang/vLLM 源码只提供通用架构与执行策略（HIP Graph、融合开关、调优规则），不包含具体模型维度数字。
+- **全并行拓扑与上游产物联动（不限于 EP）**：
+  - **直接传参**：支持 `--parallel`（`tp8`、`ep8`、`tp8_ep8`、`dp2_tp4_ep8`、`tp8_pp2`、`auto`）、细分整型参数 `--tp-size`/`--dp-size`/`--ep-size`/`--pp-size`，以及直接粘贴 SGLang/vLLM 启动命令 `--launch-cmd "..."`。
+  - **上游产物继承**：支持 `--from-bundle <path>`（读取 `01_framework_bundle.json`、标准 `profile.json` 或 `dryrun_pack` 目录），自动继承模型 shape、并行拓扑、`gfx_arch` 与 L3 DAG 所需的全部 `co_role`（覆盖优先级：`--from-bundle` < `--launch-cmd` < `--parallel` < 显式 `--tp/--dp/--ep/--pp`；无拓扑输入时 Dense 默认 `tp8`、MoE 默认 `ep8`）。
+- **单次提取完成（Pass-1 自适应提取 + 自动补全）**：
+  - `uses_ep = is_moe && ep_size > 1` 时，按目标 `(ep_size, experts_per_rank, hidden_dim, scale_dim)` 编译 MORI/FlyDSL 通信核并排序调优表；纯 TP / Dense 模式自动跳过 MORI/FlyDSL EP 编译。
+  - `uses_tp_allreduce = tp_size > 1 || moe_tp_size > 1` 时，匹配 `N{hidden_dim}` 的 AllReduce 核（如 `allreduce_rmsnorm_N8192.co` / `N7168`）自动提权并保证 Pass-0 打包。
+  - 对 `required_glue_roles`（含 `--from-bundle` 中的 `glue_*` 角色）中仍缺失的角色自动执行 CPU-only Triton AOT 编译；并在 `ingest_diagnostics.bundle_role_coverage` 输出覆盖核对结果。
+  - `model-bind` 仅保留为可选的事后增量补全入口。
+- **与 `dryrun_pack.py` / `modules.framework_graph.cli` 的职责分工**：
+  - `dryrun_pack.py`（L3/L4）：产出框架策略（`framework_profile.json`、`runtime_probe.json`）、SGLang+DeepSeek AST 探针的 `sim_overrides`（`deepseek_exec_info.json`：HIP Graph buckets、`torch.compile`、MTP/NEXTN、forward 引用算子）、HBM/KV 预算、`execution_graph.json`（`co_role`）以及无 GPU 缺口清单 `gaps`（`report.md`）。
+  - `hsim_image_ingest.py`（L1/L2/IO）：专注提取 `.co`/`.so` fatbin、MORI/FlyDSL/Triton 离线编译核及真实 grid/block/warp 调优表，通过 `--from-bundle` 直接消费前者产物。
+  - 注意：`dryrun_tracer.py --enable-pytorch-dryrun` 只是 `torch.device("meta")` 下的手工合成 `mm`/`bmm`/`rms_norm` 探针（不执行框架真实 `forward()`，输出标为 `rule_spec_dag` + `trace_metadata_only=True`），并非真实执行轨迹捕获。
 
 ---
 
@@ -218,26 +236,27 @@ flowchart TD
 
 ---
 
-## 4. 当前 `tools/hsim_image_ingest.py` (`v1.9.0`) 内部流水线拆解
+## 4. 当前 `tools/hsim_image_ingest.py` (`v1.11.0`) 内部流水线拆解
 
 `hsim_image_ingest.py` 采用**“宿主机外壳 + 4 段嵌入式纯 Python 字符串注入容器执行”**设计（零第三方依赖，方便从 Web UI 一键下载单独运行）：
 
-| 常量名 | 起始行 | 职责 |
-|---|---:|---|
-| `_FATBIN_HELPER_PY` | L53 | 解析 AMDGPU MsgPack 元数据（`_mp_unpack`）、检测 `.hip_fatbin`/`.rocm_fatbin`/`.hip_fatbin_data`、解包非压缩 `__CLANG_OFFLOAD_BUNDLE__`、解压 `CCOB` (zstd) 块、调用 `roc-obj-extract` / `clang-offload-bundler` |
-| `_HOST_SPEC_HELPER_PY` | L776 | 扫描源码树提取 `hsim.host_launch_specs.v1`：MORI `tuning_configs/*.json`（realpath 去重、`warp_per_block` 归一化）、`moriep.py` `EpDispatchConfig`、MORI v2 Python schedules、`mega_moe_config.py` `stage_configs`、Custom AR `.cuh` `kMaxBlocks`、`launch.cpp` `reg.Launch`、AITER GEMM/FMoE CSV、MLA / Elementwise 线程数 |
-| `_CONTAINER_INGEST_PY` | L1766 | 在容器内运行 Tier-1 全量扫描 Step 1–5（版本探测、S0 通信栈盘点、ServerArgs AST、算子注册表、`.co`/`.so`/`.a` 扫描解包、MORI `hipcc` 离线编译、FlyDSL `COMPILE_ONLY=1` 离线编译、3-Pass 精选打包） |
-| `_CONTAINER_BIND_PY` | L3783 | Tier-2 `model-bind`：针对 UI 导出的 `missing_kernels.json` 按关键词定向回填 `.co` 与可选 CPU Triton AOT 编译 |
+| 常量名 | 职责 |
+|---|---|
+| `resolve_ingest_target_spec()` / `load_upstream_bundle_context()` / `parse_launch_cmd_topology()` | 宿主机端统一解析 `--model`（预设或 HF `config.json`）、全并行拓扑（`--parallel` / `--tp-size` / `--dp-size` / `--ep-size` / `--pp-size` / `--launch-cmd`）以及 `--from-bundle` 上游产物中的 `gfx_arch` 与 `co_role` 清单（零宿主机路径泄露） |
+| `_FATBIN_HELPER_PY` | 解析 AMDGPU MsgPack 元数据（`_mp_unpack`）、检测 `.hip_fatbin`/`.rocm_fatbin`/`.hip_fatbin_data`、解包非压缩 `__CLANG_OFFLOAD_BUNDLE__`、解压 `CCOB` (zstd) 块、调用 `roc-obj-extract` / `clang-offload-bundler` |
+| `_HOST_SPEC_HELPER_PY` | 扫描源码树提取 `hsim.host_launch_specs.v1`：MORI `tuning_configs/*.json`（按目标 `ep_size` / `hidden_dim` 排序截断、realpath 去重、`warp_per_block` 归一化）、`moriep.py` `EpDispatchConfig`、MORI v2 Python schedules、`mega_moe_config.py` `stage_configs`、Custom AR `.cuh` `kMaxBlocks`、`launch.cpp` `reg.Launch`、AITER GEMM/FMoE CSV、MLA / Elementwise 线程数 |
+| `_CONTAINER_INGEST_PY` | 在容器内运行 Pass-1 全量扫描 Step 1–5（版本探测、S0 通信栈盘点、ServerArgs AST、算子注册表、`.co`/`.so`/`.a` 扫描解包、MORI `hipcc` 离线编译、参数化 FlyDSL `COMPILE_ONLY=1` 离线编译、缺失 `glue_*` CPU-only Triton AOT 补全、3-Pass 精选打包） |
+| `_CONTAINER_BIND_PY` | 可选 Tier-2 `model-bind`：针对 `missing_kernels.json` 按关键词定向回填 `.co` 与参数化 CPU Triton AOT 编译 |
 
-### Tier-1 容器内 5 步执行流
-1. **Step 1 / 1b**：探测框架与 ROCm 版本、S0 通信栈 8 项清单（`comm_inventory`）、执行 `extract_host_launch_specs()` 提取全部 Compute & IO 参数。
+### Pass-1 容器内执行流
+1. **Step 1 / 1b**：探测框架与 ROCm 版本、S0 通信栈 8 项清单（`comm_inventory`）、按 `(target_ep_size, target_hidden_dim)` 执行 `extract_host_launch_specs()` 提取全部 Compute & IO 参数。
 2. **Step 2**：纯 AST 解析 `ServerArgs` 默认值（兼容旧版 `server_args.py` 与新版 `srt/arg_groups/fields/*.py`）与算子注册表，**不 import GPU 模块**。
-3. **Step 3 / 3b**：
+3. **Step 3 / 3b / 3c**：
    - 遍历 `.co`/`.hsaco` 与 `.so`/`.a`，按 `TARGET_ARCH` 过滤并解包 fatbin TU；
-   - **MORI EPv1 离线编译**：检测缺失 AOT `.co` 时，用 `ThreadPoolExecutor` 并行执行 `hipcc --genco -g -O2` 编译精简双 TU（`dispatch`: `bf16/fp8_fnuz/fp8_ocp` 普通+LL；`combine`: `bf16_p2p/nop2p/nop2p_fp8_blockwise`），并 unbundle 为 ELF64 `.co`；
-   - **FlyDSL 离线编译**：以隔离子进程设置 `COMPILE_ONLY=1` + 架构环境变量 + 4 个轻量 `aiter` 命名空间 stub（**彻底绕过 `rocminfo`**），从 MLIR IR 字符串解码出 4 个 `gfx942` ELF64 `.co`（`dispatch bf16/fp8`、`combine bf16/bf16_fp8bw`，合计 ~1s，均带 DWARF）。
-4. **Step 4**：3-Pass 打包（`role` → `shape` → `fill`）；Pass 0 强制优先打包所有 `mori_hipcc_jit_co` 和 `flydsl_mlir_jit_co` 及每个 `(role, precision)` 至少 2 个真实 `.co`。
-5. **Step 5**：输出 `image_catalog.json`、`kernel_store.json`、`sglang_kernels_registry.json` 与 `co/*` 到 `.tar.gz`，并 `chown` 回宿主机用户 UID/GID。
+   - **MORI EPv1 / FlyDSL 离线编译（已按并行拓扑自适应）**：仅在 `uses_ep = is_moe && ep_size > 1` 时编译 MORI `hipcc --genco -g -O2` 双 TU 与 FlyDSL 4 个参数化 `.co`（彻底绕过 `rocminfo`）；纯 TP / Dense 模式自动跳过并在 `ingest_diagnostics` 记录跳过原因；
+   - **Step 3c Pass-1 Triton AOT（可用 `--no-triton-aot` 关闭）**：扫描完候选 `.co` 后，对 `required_glue_roles`（含 `--from-bundle` 中的 `glue_*` 角色）中仍缺失的角色，直接按 `model_spec` shape 在 CPU 上编译出 Triton `.co` 并加入候选队列。
+4. **Step 4**：3-Pass 打包（`role` → `shape` → `fill`）；Pass 0 强制优先打包所有 `mori_hipcc_jit_co`、`flydsl_mlir_jit_co`、`triton_aot`、`uses_tp_allreduce` 下匹配 `N{hidden_dim}` 的 AllReduce 核，以及每个 `(role, precision)` 至少 2 个真实 `.co`；若提供了 `--from-bundle`，同步计算并打印 `bundle_role_coverage`。
+5. **Step 5**：输出 `image_catalog.json`（含 `model_spec` 与 `triton_aot_attempts`）、`kernel_store.json`、`sglang_kernels_registry.json` 与 `co/*` 到 `.tar.gz`，并 `chown` 回宿主机用户 UID/GID。
 
 ---
 
@@ -250,7 +269,7 @@ flowchart TD
 | `tools/hsim_image_ingest.py` `_CONTAINER_INGEST_PY` | 搜索目录写死 `sglang` / `aiter` / `mori` / `deep_ep`；ServerArgs AST 只认 `srt/arg_groups/fields/*.py` 和 `server_args.py` | 遇到 `vllm` 时 `server_args_defaults` 为空，注册表少 | 抽离 `FrameworkAdapter` 接口（`detect()`, `extract_args()`, `extract_registry()`, `extra_search_roots()`） |
 | `tools/hsim_image_ingest.py` `_HOST_SPEC_HELPER_PY` | 正则写死 `EpDispatchConfig`、`mega_moe_config.py`、AITER CSV 列名、Custom AR `kMaxBlocks` | 无法自动识别 vLLM `EngineArgs`、`DeepEP`、`NCCL`、`FlashInfer` 调优配置 | 保留通用 schema `hsim.host_launch_specs.v1`，各框架解析器输出同一套 JSON 字段 |
 | `tools/hsim_image_ingest.py` `_FATBIN_HELPER_PY` & Step 3b | 只解析 AMDGPU `.hip_fatbin`/`CCOB`/`NT_AMDGPU_METADATA`；编译命令写死 `hipcc --genco` 与 FlyDSL MLIR | NVIDIA `.nv_fatbin`/`.cubin` 无法识别，NPU 工具链不适用 | 抽离 `GpuBackend` 接口（`unbundle_fatbin()`, `inspect_metadata()`, `offline_compile_comm()`） |
-| `tools/hsim_image_ingest.py` Step 3b (FlyDSL) | `dispatch_fp8` 写死 `scale_dim=56`、`experts_per_rank=32`、`hidden_dim=7168`、`npes=8`（DeepSeek-R1 EP8） | 换模型或 EP 规模时需参数化 | 增加 CLI `--model-hidden` / `--ep-size` / `--local-experts` |
+| `tools/hsim_image_ingest.py` Step 3b/3c (FlyDSL/MORI/Triton) | **已解耦（`v1.11.0`）**：模型 shape 与并行拓扑已改为由 `--model` / `--parallel` / `--tp-size` / `--dp-size` / `--ep-size` / `--pp-size` / `--launch-cmd` / `--from-bundle` 驱动；未传参时 MoE 默认 `ep8`、Dense 默认 `tp8` | 仅当需要不同于默认 `max_tok_per_rank=4096` 或 `block_num` 时需继续扩展 | 可按需追加 `--max-tok-per-rank` |
 | `tools/hsim_image_ingest.py` 末尾 | `tools/hsim_image_ingest.py` 中 4 个子脚本内联为原始字符串，`def infer_meta` 与 `kernel_store.py` 存在两份实现 | 改规则容易漏改一处、单文件近 5000 行难维护 | 长远建议拆为 `tools/ingest_core/` 模块 + 构建脚本拼装单文件供 UI 下载 |
 | `modules/kernel_isa/src/cfg_inspector.py` & `isa_extractor.py` | 仅解码 CDNA3/CDNA4 二进制指令与 `NT_AMDGPU_METADATA` | NVIDIA SASS / NPU 指令需先走 `.htr` 或新增解码器 | 双轨制：短期 `.htr` 直通；长期新增 `sass_extractor.py` |
 | `modules/kernel_isa/src/io_image_extractor.py` | `config/io_image_ground_truth.json` 是特定镜像快照，被 `load_host_launch_specs` 默认作为 fallback 合并 | 调试新镜像时若不传 `include_io_ground_truth=False`，可能混入旧 MI300X/MI355X 数据 | **调试新镜像时务必用 `include_io_ground_truth=False` 做纯净验证** |

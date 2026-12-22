@@ -67,13 +67,39 @@ ls modules/kernel_isa/config/
 ```
 
 ### 2.2 无 UI 提取、解包并激活镜像 Catalog
+
+> **模型 shape 从哪里来？（不需要权重文件）**
+> - 模型维度（`hidden_size`、`num_hidden_layers`、`n_routed_experts`、`top_k`、`kv_lora_rank`、`moe_intermediate_size` 等）**不是**从 SGLang 源码里提取，也**不需要**下载几百 GB 的模型权重（`*.safetensors`）。
+> - 它来自以下两种来源之一：① HeteroSim 内置规格表 `BUILTIN_MODELS`（`modules/framework_graph/src/adapter.py`），如 `deepseek-r1-671b`、`qwen3-235b-a22b`、`glm-5.3-fp8`、`kimi-k2.5`、`llama-3.3-70b`；② 用户传入的 HuggingFace `config.json`（仅约 2 KB 文本 JSON）。
+> - 镜像提取负责提供**算子二进制 `.co`/`.so`、调优表与框架执行策略**；`v1.11.0` 起 `image-ingest` 同时支持**直接传参**（`--model`、`--parallel`、`--tp-size`/`--dp-size`/`--ep-size`/`--pp-size`、`--launch-cmd`）和**上游产物自动继承**（`--from-bundle`），在**第一次提取**时即按真实并行模式完成自适应提取与缺失 `glue_*` 的 CPU-only Triton AOT 补全：
+>   - 启用 EP（`is_moe && ep_size > 1`）：按真实 `(ep_size, experts_per_rank, hidden_dim, scale_dim)` 编译 MORI/FlyDSL 通信核并排序调优表；
+>   - 纯 TP / Dense（`ep_size == 1`）：自动跳过 MORI/FlyDSL EP 编译（大幅提速），并将匹配 `N{hidden_dim}` 的 AllReduce 核（如 `N8192`、`N7168`）提权到 Pass-0 必打包。
+
 ```bash
-# Step A (可选): 从本地 Docker 镜像离线提取（无需 GPU）
+# 方式 A（直接传参）：支持 ep8 / tp8 / dp2_tp4_ep8 / tp8_pp2 或细分 --tp-size/--dp-size/--ep-size/--pp-size
 python3 tools/hsim_image_ingest.py image-ingest \
   --image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915 \
   --arch gfx942 \
+  --model deepseek-r1-671b \
+  --parallel ep8 \
   --pack-mode curated \
   --out runs/my_gfx942_catalog.tar.gz
+
+# 纯 TP8（如 Llama-3.3-70B 或 DeepSeek-R1 TP8）：自动跳过 EP 编译，优先打包 N8192/N7168 AllReduce
+# python3 tools/hsim_image_ingest.py image-ingest \
+#   --image <YOUR_IMAGE> --arch gfx942 --model llama-3.3-70b --parallel tp8 \
+#   --pack-mode curated --out runs/llama70b_tp8_catalog.tar.gz
+
+# 直接粘贴 SGLang / vLLM 启动命令解析 TP/DP/EP/PP：
+# python3 tools/hsim_image_ingest.py image-ingest \
+#   --image <YOUR_IMAGE> --arch gfx942 \
+#   --launch-cmd "python3 -m sglang.launch_server --model-path deepseek-ai/DeepSeek-R1 --tp-size 8 --dp-size 8 --ep-size 8 --enable-dp-attention"
+
+# 方式 B（推荐与 L3 联动）：直接读取上游产物，自动继承 model、并行拓扑、gfx_arch 及 L3 DAG 所需全部 co_role
+# 支持 01_framework_bundle.json、standardized profile.json 或 dryrun_pack 目录（仍可用显式 --parallel/--tp-size 覆盖）
+# python3 tools/hsim_image_ingest.py image-ingest \
+#   --image <YOUR_IMAGE> --from-bundle runs/01_framework_bundle.json \
+#   --pack-mode curated --out runs/bundle_matched_catalog.tar.gz
 
 # Step B: 安全解包到本地目录（等价于 Web UI 上传动作；输出 JSON 含 catalog_id）
 python3 tools/safe_catalog_unpack.py \
@@ -85,60 +111,32 @@ python3 tools/safe_catalog_unpack.py \
 export HSIM_IMAGE_CATALOG_DIR="$(pwd)/runs/image_catalogs/<catalog_id>"
 ```
 
-如需无 UI 生成 `missing_kernels.json` 并执行 Tier-2 缺失算子回填：
+> **可选增量补全（`model-bind`）**：通常传入 `--model` 完成一次 `image-ingest` 即可。仅当你最初未传 `--model`、或切换新模型后仍发现个别缺失角色时，可用 `KernelStore.audit_execution_graph()`（或 `layer_probe.py` 输出的 `kernel_store_audit`）导出 `missing_kernels.json`，再按需回填合并：
+> ```bash
+> python3 tools/hsim_image_ingest.py model-bind \
+>   --image <YOUR_IMAGE> --arch gfx942 --model <preset_or_config.json> \
+>   --missing-json runs/missing_kernels.json --out runs/backfill_pack.tar.gz
+> python3 tools/safe_catalog_unpack.py \
+>   --input runs/backfill_pack.tar.gz --orig-name backfill_pack.tar.gz \
+>   --catalogs-root runs/image_catalogs --merge-catalog-id <catalog_id>
+> ```
+
 ```bash
-# 先生成 L3 计算图 bundle（若已有 orchestrator run 产物可跳过）
-python3 -m modules.framework_graph.cli \
-  --profile modules/framework_graph/assets/profiles/inferencex_dsr1_mi300x_sglang_v0519.json \
-  --gpu mi300x --parallel ep8 \
-  --out runs/01_framework_bundle.json
-
-# 方式 1（轻量推荐）：直接对 L3 计算图运行 KernelStore.audit_execution_graph()
-python3 - << 'PY'
-import json, os
-from modules.kernel_isa.src.kernel_store import KernelStore
-
-bundle = json.load(open("runs/01_framework_bundle.json", encoding="utf-8"))
-cat_dir = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "")
-store = KernelStore.load(catalog_dir=cat_dir, include_builtin=True)
-audit = store.audit_execution_graph(
-    bundle.get("execution_graph") or {},
-    arch="gfx942",
-    M_sample=32,
-    default_precision="fp8",
-)
-with open("runs/missing_kernels.json", "w", encoding="utf-8") as f:
-    json.dump({"schema": "hsim.missing_kernels.v1", **audit}, f, indent=2)
-print("counts:", audit["counts"], "| missing_requests:", len(audit["missing_requests"]))
-PY
-
-# 方式 2（与 Web UI 完全同源）：走 layer_probe.py 后提取 kernel_store_audit
-# python3 -m modules.kernel_isa.src.layer_probe \
-#   --bundle runs/01_framework_bundle.json --l2-mode fast --l1-mode fast \
-#   --concurrency 32 --image-catalog-dir "${HSIM_IMAGE_CATALOG_DIR:-}" --out runs/layer_probe.json
-# python3 -c 'import json; a=json.load(open("runs/layer_probe.json"))["kernel_store_audit"]; json.dump({"schema":"hsim.missing_kernels.v1",**a}, open("runs/missing_kernels.json","w"), indent=2)'
-
-# 方式 3（定向手写最小 JSON）：只填 {"schema": "hsim.missing_kernels.v1", "arch": "gfx942", "missing_requests": [{"op_name": "...", "role": "glue_rmsnorm", "precision": "fp8", "arch": "gfx942", "suggested_source": "triton_aot"}]}
-
-# Tier-2: 按 missing_kernels.json 在无 GPU Docker 中回填缺失算子
-python3 tools/hsim_image_ingest.py model-bind \
-  --image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915 \
-  --arch gfx942 \
-  --missing-json runs/missing_kernels.json \
-  --out runs/backfill_pack.tar.gz
-
-# 增量合入已有 catalog 目录
-python3 tools/safe_catalog_unpack.py \
-  --input runs/backfill_pack.tar.gz \
-  --orig-name backfill_pack.tar.gz \
-  --catalogs-root runs/image_catalogs \
-  --merge-catalog-id <catalog_id>
-
-# 可选: 生成 dry-run 探测包（供 orchestrator --dryrun-pack-dir 使用）
+# 可选: 生成 dry-run 探测包（供 orchestrator --dryrun-pack-dir 和 hsim_image_ingest.py --from-bundle 使用）
 python3 tools/dryrun_pack.py \
   --model deepseek-r1 --gpu mi300x --gpus 8 --parallel ep8 \
   --out-dir runs/dryrun_dsr1_mi300x
 ```
+
+#### Dry-Run 产出说明（`dryrun_pack.py` vs `--enable-pytorch-dryrun`）与职责分工
+- **`tools/dryrun_pack.py` 真正产出的 5 类无 GPU 信息**：
+  1. `framework_profile.json` + `runtime_probe.json`：容器 CPU 侧提取的框架版本、`ServerArgs` 默认值、环境变量，与 `--launch-cmd` 合并后的调度策略（chunked prefill、overlap scheduler）、KV 块大小、显存占用比、`mori_quant`/QuickReduce 开关等。
+  2. `deepseek_exec_info.json`（SGLang + DeepSeek 专属）：由 `modules/framework_graph/src/sglang_exec_probe.py` 静态 AST 剖析 `models/deepseek_v2.py`、`deepseek_nextn.py`、`compilation/*.py`，生成回写给 L4 的 **`sim_overrides`**——实际生效的 HIP Graph 模式与 decode capture buckets（含阶段冲突规则）、`torch.compile` 状态（`decode_full`/`tc_piecewise`）、MTP/NEXTN draft 配置、forward 真实引用的 `sgl_kernel`/`aiter`/`torch` 算子清单。
+  3. `framework_bundle.json` + `execution_graph.json`：解析出的 4D 并行拓扑（TP/DP/EP/PP）、HBM/KV/HIP Graph workspace/MTP draft/EPLB 显存预算，以及每层算子 DAG 与 `co_role` 清单（可直接传给 `hsim_image_ingest.py --from-bundle`）。
+  4. `isa_path/` + `traces/*.htr` + `sglang_kernels_registry.json`（可选）：提前对已绑定 `.co` 做主循环分析（`primary_loop`）、生成紧凑 `.htr` trace 及算子注册清单。
+  5. `dryrun_pack.json` + `report.md`：总索引与 `gaps` 缺口清单（明确列出无 GPU 绝对拿不到的真实 kernel 耗时、ATT 分支命中率、真机地址轨迹及对应 `rocprofv3` 采集命令）。
+- **关于 `--enable-pytorch-dryrun`（`dryrun_tracer.py`）的说明**：该开关**并未真正执行** SGLang/vLLM 自己的 `model.forward()`，只是在 `torch.device("meta")` 下跑一段手工合成的 `mm`/`bmm`/`rms_norm` 探针，计算图结构仍是规则合成的 `rule_spec_dag`（标记 `trace_metadata_only=True`），仅附加 `traced_mm_ops`/`traced_bmm_ops` 计数和 `raw_traced_aten_ops`。日常仿真**无需特意开启**。
+- **与 `hsim_image_ingest.py` 的分工**：`dryrun_pack.py`（或更轻量的 `modules.framework_graph.cli`）负责 **L3/L4 框架策略、拓扑与显存预算**；`hsim_image_ingest.py` 负责 **L1/L2/IO 算子二进制、离线编译核与调优表**。两者通过 `--from-bundle` 串联互补。
 
 ### 2.3 如何校验 `HSIM_IMAGE_CATALOG_DIR` 已正确生效（防静默回落）
 ```bash
@@ -438,7 +436,7 @@ bash regress.sh
 | **L3** | `kv_blocks` / `hbm_budget` | 可用 KV 块数与显存余量 | 符合 `TP/DP/EP` 切分与 `gpu_mem_utilization` | 异常偏小/为 0：误用了 TP1 或未开 EP 切分 |
 | **L2** | `comm_ir.validation.unresolved_count` | 未归属 local/peer 的全局访存数 | **`0`** | `>0`：缺 DWARF（`-g`）或使用了未知 SRD 寻址模式 |
 | **L2** | `loop_diagnostics.nested_aux_capped_loops` | 被封顶防止 `2^d` 爆炸的嵌套回边数 | 大核（>200 BB）>0 且耗时 <2s | 若为 0 且卡死 >30s：回边判定或前向环异常 |
-| **L2** | `match_tier` (`KernelStore`) | `.co` 二进制匹配精度 | `exact_co`（至少关键算子） | `index_only` / `missing_co`：未设置 `HSIM_IMAGE_CATALOG_DIR` 或缺 Tier-2 回填 |
+| **L2** | `match_tier` (`KernelStore`) | `.co` 二进制匹配精度 | `exact_co`（至少关键算子） | `index_only` / `missing_co`：未设置 `HSIM_IMAGE_CATALOG_DIR`，或提取时未传 `--model` 触发缺失算子自动补全 |
 | **L1** | `stalls.vmcnt` / `stalls.barrier` / `stalls.mshr` | 访存等待 / 同步等待 / MSHR 队列满 | 通信核以 `vmcnt` + `barrier` 为主；计算核以 `pipe`/`dep` 为主 | `barrier` 畸高：静态循环展开失衡或 `nop2p` 多阶段同步 |
 | **L1** | `ipc` / `l2_hit` / `hbm` | 指令吞吐与片上缓存命中 | 符合算子特征（copy/comm IPC 低、GEMM 高） | `l1_hit==0` 且 `mshr` 极高：check trace 地址步长或 cache modifier (`nt`/`sc1`) |
 | **IO** | `exposed_comm_us` / `overlap_ratio_pct` | 暴露在关键路径的通信与重叠率 | 大 batch prefill 重叠率 60%–85% | `overlap=0%`：检查是否误关 `--no-multi-stream-overlap` 或走了串行模式 |
@@ -530,7 +528,7 @@ bash regress.sh
 ### 6.6 独立工具（`tools/`）
 | 文件 | 职责 |
 |---|---|
-| `tools/hsim_image_ingest.py` | 离线 Docker 镜像提取器（Tier-1 `image-ingest` + Tier-2 `model-bind`，零依赖单文件） |
+| `tools/hsim_image_ingest.py` | 离线 Docker 镜像提取器（`v1.11.0` 支持 `--model`、全并行拓扑 `--parallel`/`--tp-size`/`--dp-size`/`--ep-size`/`--pp-size`、`--launch-cmd` 及 `--from-bundle` 上游继承；单次完成自适应提取与 Triton AOT 补全） |
 | `tools/safe_catalog_unpack.py` | `.tar.gz`/`.zip`/`.json` 安全解包与增量 merge |
 | `tools/dryrun_pack.py` | 离线生成 L1–L4 dry-run 探测包 |
 | `tools/io_suite.py` | M0 + M5/M6 10 项 C++ 验证 + DSE 矩阵统一入口 |

@@ -1041,6 +1041,290 @@ class TestFatbinAndPipeline(unittest.TestCase):
         self.assertEqual(cbr_by_tgt["bb_inner_a_hdr"], 1)
         self.assertEqual(cbr_by_tgt["bb_inner_b_hdr"], 1)
 
+    def test_resolve_model_shape_spec_presets_aliases_and_hf_config(self) -> None:
+        dflt = ingest.resolve_model_shape_spec()
+        self.assertEqual(dflt["model_id"], "deepseek-r1-671b")
+        self.assertEqual(dflt["source"], "default_deepseek_r1")
+        self.assertFalse(dflt["explicit"])
+        self.assertEqual(dflt["hidden_dim"], 7168)
+        self.assertEqual(dflt["ep_size"], 8)
+        self.assertEqual(dflt["experts_per_rank"], 32)
+        self.assertEqual(dflt["scale_dim"], 56)
+        self.assertEqual(dflt["rope_head_dim"], 64)
+        self.assertIn("glue_moe_align", dflt["required_glue_roles"])
+
+        ds_alias = ingest.resolve_model_shape_spec("deepseek-r1", ep_size=4)
+        self.assertEqual(ds_alias["model_id"], "deepseek-r1-671b")
+        self.assertEqual(ds_alias["source"], "builtin_preset")
+        self.assertTrue(ds_alias["explicit"])
+        self.assertEqual(ds_alias["experts_per_rank"], 64)
+
+        qw = ingest.resolve_model_shape_spec("qwen3-235b", ep_size=8)
+        self.assertEqual(qw["model_id"], "qwen3-235b-a22b")
+        self.assertEqual(qw["hidden_dim"], 4096)
+        self.assertEqual(qw["experts_per_rank"], 16)
+        self.assertEqual(qw["scale_dim"], 32)
+        self.assertFalse(qw["is_mla"])
+        self.assertEqual(qw["rope_head_dim"], 128)
+
+        ll = ingest.resolve_model_shape_spec("llama-3.3-70b", ep_size=8)
+        self.assertFalse(ll["is_moe"])
+        self.assertEqual(ll["experts_per_rank"], 0)
+        self.assertNotIn("glue_moe_align", ll["required_glue_roles"])
+
+        with tempfile.TemporaryDirectory() as td:
+            model_dir = os.path.join(td, "my_custom_vlm")
+            os.makedirs(model_dir, exist_ok=True)
+            cfg_file = os.path.join(model_dir, "config.json")
+            with open(cfg_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "text_config": {
+                            "model_type": "custom_moe_v1",
+                            "hidden_size": 3072,
+                            "num_attention_heads": 24,
+                            "n_routed_experts": 64,
+                            "num_experts_per_tok": 4,
+                            "kv_lora_rank": 256,
+                            "qk_rope_head_dim": 32,
+                        }
+                    },
+                    f,
+                )
+            for p in (cfg_file, model_dir):
+                spec = ingest.resolve_model_shape_spec(p, ep_size=4)
+                self.assertEqual(spec["source"], "hf_config_json")
+                self.assertEqual(spec["model_id"], "custom_moe_v1")
+                self.assertNotIn(td, json.dumps(spec))
+                self.assertEqual(spec["hidden_dim"], 3072)
+                self.assertEqual(spec["head_dim"], 128)
+                self.assertEqual(spec["rope_head_dim"], 32)
+                self.assertEqual(spec["experts_per_rank"], 16)
+                self.assertEqual(spec["scale_dim"], 24)
+                self.assertTrue(spec["is_moe"])
+                self.assertTrue(spec["is_mla"])
+
+        with self.assertRaises(ValueError):
+            ingest.resolve_model_shape_spec("nonexistent-model-xyz")
+
+    def test_extract_host_launch_specs_honors_target_model_shape(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tune_dir = os.path.join(td, "mori", "ops", "tuning_configs")
+            os.makedirs(tune_dir, exist_ok=True)
+            cfg_ep8 = {
+                "phase": "dispatch",
+                "gpu_arch": "gfx942",
+                "kernel_type": "IntraNode",
+                "ep_size": 8,
+                "rules": [
+                    {
+                        "hidden_dim": 7168,
+                        "num_tokens": 32,
+                        "dtype": "bf16",
+                        "block_num": 64,
+                        "warp_per_block": 8,
+                    }
+                ],
+            }
+            cfg_ep4 = {
+                "phase": "dispatch",
+                "gpu_arch": "gfx942",
+                "kernel_type": "IntraNode",
+                "ep_size": 4,
+                "rules": [
+                    {
+                        "hidden_dim": 4096,
+                        "num_tokens": 32,
+                        "dtype": "bf16",
+                        "block_num": 32,
+                        "warp_per_block": 4,
+                    }
+                ],
+            }
+            with open(os.path.join(tune_dir, "dispatch_ep8_tuning.json"), "w", encoding="utf-8") as f:
+                json.dump(cfg_ep8, f)
+            with open(os.path.join(tune_dir, "dispatch_ep4_tuning.json"), "w", encoding="utf-8") as f:
+                json.dump(cfg_ep4, f)
+
+            specs_qwen = ingest.extract_host_launch_specs(
+                [td], target_arch="gfx942", target_ep_size=4, target_hidden_dim=4096
+            )
+            disp_qwen = specs_qwen["io"]["mori_ep"]["tuning_tables"]["dispatch"]
+            self.assertEqual(len(disp_qwen), 2)
+            self.assertEqual(disp_qwen[0]["ep_size"], 4)
+            self.assertEqual(disp_qwen[0]["hidden_dim"], 4096)
+
+            specs_ds = ingest.extract_host_launch_specs(
+                [td], target_arch="gfx942", target_ep_size=8, target_hidden_dim=7168
+            )
+            disp_ds = specs_ds["io"]["mori_ep"]["tuning_tables"]["dispatch"]
+            self.assertEqual(disp_ds[0]["ep_size"], 8)
+            self.assertEqual(disp_ds[0]["hidden_dim"], 7168)
+
+    def test_embedded_container_scripts_parse_and_cli_flags_work(self) -> None:
+        import ast
+
+        expanded_ingest = (
+            ingest._CONTAINER_INGEST_PY
+            .replace("__HSIM_FATBIN_HELPER__", ingest._FATBIN_HELPER_PY)
+            .replace("__HSIM_HOST_SPEC_HELPER__", ingest._HOST_SPEC_HELPER_PY)
+        )
+        expanded_bind = ingest._CONTAINER_BIND_PY.replace(
+            "__HSIM_FATBIN_HELPER__", ingest._FATBIN_HELPER_PY
+        )
+        ast.parse(expanded_ingest, filename="<container_ingest_py>")
+        ast.parse(expanded_bind, filename="<container_bind_py>")
+
+        parser = ingest.build_parser()
+        args = parser.parse_args([
+            "image-ingest", "--image", "demo:latest", "--arch", "gfx942",
+            "--model", "qwen3-235b", "--parallel", "dp2_tp4_ep8", "--pp-size", "2",
+            "--from-bundle", "bundle.json", "--launch-cmd", "python3 -m vllm.entrypoints.openai.api_server --tensor-parallel-size 8",
+            "--no-triton-aot",
+        ])
+        self.assertEqual(args.model, "qwen3-235b")
+        self.assertEqual(args.parallel, "dp2_tp4_ep8")
+        self.assertEqual(args.pp_size, 2)
+        self.assertEqual(args.from_bundle, "bundle.json")
+        self.assertTrue(args.no_triton_aot)
+
+        with tempfile.TemporaryDirectory() as td:
+            rootfs = os.path.join(td, "rootfs")
+            out_dir = os.path.join(td, "out")
+            os.makedirs(rootfs, exist_ok=True)
+            os.makedirs(out_dir, exist_ok=True)
+            mspec = ingest.resolve_ingest_target_spec(model_arg="qwen3-235b-a22b", ep_size=4)
+            mspec.pop("resolved_arch", None)
+            ingest._scan_local_rootfs(
+                rootfs=rootfs, out_dir=out_dir, arch="gfx942", pack_mode="curated",
+                max_co_files=10, max_co_mb=10, catalog_id="test_v111", model_spec=mspec,
+            )
+            with open(os.path.join(out_dir, "image_catalog.json"), "r", encoding="utf-8") as f:
+                cat = json.load(f)
+            self.assertEqual(cat["extractor_version"], "1.11.0")
+            self.assertEqual(cat["model_spec"]["model_id"], "qwen3-235b-a22b")
+            self.assertEqual(cat["model_spec"]["ep_size"], 4)
+
+    def test_parallel_topology_and_from_bundle_resolution(self) -> None:
+        # 1. parse_launch_cmd_topology: SGLang DP-Attn+EP8, vLLM TP8, TP+PP
+        lc_sgl = ingest.parse_launch_cmd_topology(
+            "python3 -m sglang.launch_server --model-path deepseek-ai/DeepSeek-R1 "
+            "--tp-size 8 --dp-size 8 --ep-size 8 --enable-dp-attention"
+        )
+        self.assertTrue(lc_sgl["has_topology_flags"])
+        self.assertEqual(lc_sgl["tp_size"], 8)
+        self.assertEqual(lc_sgl["dp_size"], 8)
+        self.assertEqual(lc_sgl["ep_size"], 8)
+        self.assertTrue(lc_sgl["enable_dp_attention"])
+        self.assertEqual(lc_sgl["model_hint"], "deepseek-r1-671b")
+
+        lc_vllm = ingest.parse_launch_cmd_topology(
+            "vllm serve meta-llama/Llama-3.3-70B-Instruct --tensor-parallel-size=8 --pipeline-parallel-size 2"
+        )
+        self.assertEqual(lc_vllm["tp_size"], 8)
+        self.assertEqual(lc_vllm["pp_size"], 2)
+        self.assertIsNone(lc_vllm["ep_size"])
+        self.assertEqual(lc_vllm["model_hint"], "llama-3.3-70b")
+
+        # 2. Pure TP on MoE -> uses_ep=False, uses_tp_allreduce=True
+        ds_tp8 = ingest.resolve_ingest_target_spec(model_arg="deepseek-r1", parallel="tp8")
+        self.assertEqual(ds_tp8["parallel"], "tp8")
+        self.assertEqual(ds_tp8["tp_size"], 8)
+        self.assertEqual(ds_tp8["ep_size"], 1)
+        self.assertFalse(ds_tp8["uses_ep"])
+        self.assertTrue(ds_tp8["uses_tp_allreduce"])
+
+        # 3. Dense model default -> tp8
+        ll_def = ingest.resolve_ingest_target_spec(model_arg="llama-3.3-70b")
+        self.assertEqual(ll_def["parallel"], "tp8")
+        self.assertFalse(ll_def["uses_ep"])
+        self.assertTrue(ll_def["uses_tp_allreduce"])
+
+        # 4. Hybrid dp2_tp4_ep8
+        hyb = ingest.resolve_ingest_target_spec(model_arg="qwen3-235b", parallel="dp2_tp4_ep8")
+        self.assertEqual((hyb["dp_size"], hyb["tp_size"], hyb["ep_size"], hyb["moe_tp_size"]), (2, 4, 8, 1))
+        self.assertTrue(hyb["uses_ep"])
+        self.assertTrue(hyb["uses_tp_allreduce"])
+
+        # 5. Numeric flags only (--tp-size 4 --pp-size 2) -> ep=1, world=8
+        num = ingest.resolve_ingest_target_spec(model_arg="deepseek-r1", tp_size=4, pp_size=2)
+        self.assertEqual((num["tp_size"], num["ep_size"], num["pp_size"], num["world_size"]), (4, 1, 2, 8))
+        self.assertFalse(num["uses_ep"])
+
+        # 6. --from-bundle with real standardized profile JSON
+        repo_profile = "modules/framework_graph/assets/profiles/inferencex_dsr1_mi300x_sglang_v0519.json"
+        if os.path.isfile(repo_profile):
+            bp = ingest.resolve_ingest_target_spec(from_bundle=repo_profile)
+            self.assertEqual(bp["model_id"], "deepseek-r1-671b")
+            self.assertEqual(bp["ep_size"], 8)
+            self.assertEqual(bp["resolved_arch"], "gfx942")
+            self.assertTrue(bp["uses_ep"])
+            self.assertEqual(bp["parallel_source"], "from_bundle")
+
+        # 7. --from-bundle with synthetic FrameworkBundle JSON + dryrun_pack dir + CLI override
+        with tempfile.TemporaryDirectory() as td:
+            bpath = os.path.join(td, "01_framework_bundle.json")
+            bundle_obj = {
+                "gfx_arch": "gfx950",
+                "parallel": "ep8",
+                "model_spec": {
+                    "name": "Qwen3-235B-A22B",
+                    "H": 4096,
+                    "n_heads": 64,
+                    "head_dim": 128,
+                    "n_routed": 128,
+                    "topk": 8,
+                    "kv_lora": 0,
+                    "qk_rope": 0,
+                },
+                "provenance": {
+                    "topology": {
+                        "parallel": "dp4_tp2_ep8",
+                        "attn_tp_size": 2,
+                        "dp_size": 4,
+                        "ep_size": 8,
+                        "moe_tp_size": 1,
+                        "pp_size": 1,
+                        "world_size": 8,
+                    }
+                },
+                "execution_graph": {
+                    "moe_layer_ops": [
+                        {"name": "ar", "co_role": "allreduce_rmsnorm"},
+                        {"name": "disp", "co_role": "mori_comm"},
+                        {"name": "norm", "co_role": "glue_rmsnorm", "prefill_co_role": "glue_quant"},
+                    ]
+                },
+            }
+            with open(bpath, "w", encoding="utf-8") as f:
+                json.dump(bundle_obj, f)
+
+            bs = ingest.resolve_ingest_target_spec(from_bundle=bpath)
+            self.assertEqual(bs["resolved_arch"], "gfx950")
+            self.assertEqual(bs["hidden_dim"], 4096)
+            self.assertEqual(bs["parallel"], "dp4_tp2_ep8")
+            self.assertEqual(bs["bundle_required_roles"], ["allreduce_rmsnorm", "glue_quant", "glue_rmsnorm", "mori_comm"])
+            self.assertNotIn(td, json.dumps(bs))
+
+            # Explicit --parallel tp8 overrides bundle EP8
+            bov = ingest.resolve_ingest_target_spec(from_bundle=bpath, parallel="tp8")
+            self.assertEqual(bov["parallel"], "tp8")
+            self.assertEqual(bov["parallel_source"], "cli_parallel")
+            self.assertFalse(bov["uses_ep"])
+            self.assertTrue(bov["uses_tp_allreduce"])
+
+            # dryrun_pack directory
+            pdir = os.path.join(td, "dryrun_pack")
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, "framework_profile.json"), "w", encoding="utf-8") as f:
+                json.dump({"tp_size": 4, "dp_size": 2, "enable_expert_parallel": False}, f)
+            with open(os.path.join(pdir, "execution_graph.json"), "w", encoding="utf-8") as f:
+                json.dump({"ops": [{"co_role": "comm_allreduce"}]}, f)
+            dp_spec = ingest.resolve_ingest_target_spec(from_bundle=pdir)
+            self.assertEqual((dp_spec["tp_size"], dp_spec["dp_size"], dp_spec["ep_size"]), (4, 2, 1))
+            self.assertEqual(dp_spec["bundle_required_roles"], ["comm_allreduce"])
+            self.assertFalse(dp_spec["uses_ep"])
+
 
 if __name__ == "__main__":
     unittest.main()
