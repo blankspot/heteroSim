@@ -803,6 +803,121 @@ class TestFatbinAndPipeline(unittest.TestCase):
             self.assertEqual(g_norm["block"], [512, 1, 1])
             self.assertEqual(g_norm["source"], "image_host_elementwise")
 
+    def test_mori_tuning_json_epdispatch_config_megamoe_and_dispatch_combine_selection(self):
+        from modules.kernel_isa.src.kernel_store import load_host_launch_specs, lookup_mori_launch_config
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "rootfs"
+            # 1. SGLang moriep.py using EpDispatchConfig (real v0.5.19 pattern)
+            moriep_p = root / "sgl-workspace" / "sglang" / "python" / "sglang" / "srt" / "layers" / "moe" / "token_dispatcher" / "moriep.py"
+            moriep_p.parent.mkdir(parents=True)
+            moriep_p.write_text(
+                "EpMode_INTRA = {\n"
+                "    EpMode.INTRA_NODE: EpDispatchConfig(\n"
+                "        warp_num_per_block=16,\n"
+                "        block_num=80,\n"
+                "        rdma_block_num=0,\n"
+                "    ),\n"
+                "    EpMode.INTER_NODE: EpDispatchConfig(\n"
+                "        warp_num_per_block=8,\n"
+                "        block_num=64,\n"
+                "        rdma_block_num=32,\n"
+                "    ),\n"
+                "    EpMode.LOW_LATENCY: EpDispatchConfig(\n"
+                "        warp_num_per_block=8,\n"
+                "        block_num=64,\n"
+                "        rdma_block_num=32,\n"
+                "    ),\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 2. MORI tuning_configs/*.json (warp_per_block normalized -> warp_num_per_block)
+            tune_dir = root / "sgl-workspace" / "mori" / "python" / "mori" / "ops" / "tuning_configs"
+            tune_dir.mkdir(parents=True)
+            (tune_dir / "gfx942_mi300x_IntraNodeLL_ep8_dispatch.json").write_text(
+                json.dumps({
+                    "version": "1.0", "gpu_arch": "gfx942", "gpu_model": "mi300x",
+                    "kernel_type": "IntraNodeLL", "ep_size": 8, "phase": "dispatch",
+                    "rules": [
+                        {"dtype": "bf16", "num_tokens": 32, "hidden_dim": 7168, "block_num": 96, "rdma_block_num": 0, "warp_per_block": 10, "bandwidth_gbps": 87.0, "latency_us": 28.5},
+                        {"dtype": "bf16", "num_tokens": 64, "hidden_dim": 7168, "block_num": 128, "rdma_block_num": 0, "warp_per_block": 10, "bandwidth_gbps": 136.7, "latency_us": 35.5},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            (tune_dir / "gfx942_mi300x_IntraNode_ep8_combine.json").write_text(
+                json.dumps({
+                    "version": "1.0", "gpu_arch": "gfx942", "gpu_model": "mi300x",
+                    "kernel_type": "IntraNode", "ep_size": 8, "phase": "combine",
+                    "rules": [
+                        {"dtype": "bf16", "num_tokens": 64, "hidden_dim": 7168, "block_num": 64, "rdma_block_num": 0, "warp_per_block": 4, "bandwidth_gbps": 147.5, "latency_us": 33.0},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            # 3. FlyDSL mega_moe_config.py
+            mm_p = root / "sgl-workspace" / "aiter" / "aiter" / "ops" / "flydsl" / "kernels" / "mega_moe" / "mega_moe_config.py"
+            mm_p.parent.mkdir(parents=True)
+            mm_p.write_text(
+                "TOKEN_BUCKETS = (1, 8, 32, 64)\n"
+                "def _fixed_dispatch_cu(bucket: int) -> int:\n"
+                "    return 64 if bucket <= 1 else 128\n"
+                "def _compact_dispatch_cu(bucket: int) -> int:\n"
+                "    return 192 if bucket >= 64 else 96\n",
+                encoding="utf-8",
+            )
+            # 4. Three mori_comm .co binaries: UMBP noise, EP dispatch, EP combine
+            mori_dir = root / "sgl-workspace" / "mori"
+            (mori_dir / "libmori_umbp_gfx942.co").write_bytes(
+                _build_amdgpu_co([{"name": "GatherFragments", ".name": "_ZN4mori4umbp21GatherFragmentsKernelEv", ".vgpr_count": 32, ".sgpr_count": 16}], e_flags=0x4C)
+            )
+            (mori_dir / "mori_ep_intranode_dispatch_gfx942_jit.co").write_bytes(
+                _build_amdgpu_co([{".name": "EpDispatchIntraNodeKernel_fp8_fnuz", ".vgpr_count": 96, ".sgpr_count": 64}], e_flags=0x4C, with_dwarf=True)
+            )
+            (mori_dir / "mori_ep_intranode_combine_gfx942_jit.co").write_bytes(
+                _build_amdgpu_co([{".name": "EpCombineIntraNodeKernel_bf16_nop2p", ".vgpr_count": 128, ".sgpr_count": 64}], e_flags=0x4C, with_dwarf=True)
+            )
+
+            out_dir = Path(td) / "cat_out"
+            out_dir.mkdir()
+            ingest._scan_local_rootfs(
+                rootfs=str(root), out_dir=str(out_dir), arch="gfx942",
+                pack_mode="full", max_co_files=32, max_co_mb=32, catalog_id="test_mori_full",
+            )
+            cat = json.loads((out_dir / "image_catalog.json").read_text(encoding="utf-8"))
+            mori_spec = cat["host_launch_specs"]["io"]["mori_ep"]
+            self.assertEqual(mori_spec["configs_by_mode"]["intranode"]["block_num"], 80)
+            self.assertEqual(mori_spec["configs_by_mode"]["intranode"]["warp_num_per_block"], 16)
+            self.assertEqual(mori_spec["configs_by_mode"]["internode"]["block_num"], 64)
+            self.assertEqual(mori_spec["block_num_default"], 80)
+            self.assertEqual(mori_spec["warp_num_per_block"], 16)
+            self.assertEqual(len(mori_spec["tuning_tables"]["dispatch"]), 2)
+            self.assertEqual(mori_spec["tuning_tables"]["dispatch"][0]["warp_num_per_block"], 10)
+            self.assertEqual(len(mori_spec["tuning_tables"]["combine"]), 1)
+
+            sc = cat["host_launch_specs"]["io"]["flydsl_megamoe"]["stage_configs"]
+            self.assertEqual(sc["token_buckets"], [1, 8, 32, 64])
+            self.assertEqual(sc["dispatch_cu_by_bucket"]["fixed"][0]["dispatch_cu"], 64)
+
+            loaded_specs = load_host_launch_specs(catalog_dir=str(out_dir), include_io_ground_truth=False)
+            d_cfg = lookup_mori_launch_config(phase="dispatch", ngpu=8, batch_tokens=16, hidden_dim=7168, dtype="bf16", host_specs=loaded_specs, arch="gfx942")
+            self.assertEqual(d_cfg["source"], "image_mori_tuning_json")
+            self.assertEqual(d_cfg["ctas"], 96)
+            self.assertEqual(d_cfg["waves_per_block"], 10)
+            self.assertEqual(d_cfg["threads_per_block"], 640)
+            c_cfg = lookup_mori_launch_config(phase="combine", ngpu=8, batch_tokens=32, hidden_dim=7168, dtype="bf16", host_specs=loaded_specs, arch="gfx942")
+            self.assertEqual(c_cfg["source"], "image_mori_tuning_json")
+            self.assertEqual(c_cfg["ctas"], 64)
+            self.assertEqual(c_cfg["waves_per_block"], 4)
+
+            store = KernelStore.load(catalog_dir=str(out_dir), include_builtin=False)
+            sel_d = store.select_kernel(role="mori_comm", arch="gfx942", op_name="mori_ep_dispatch_a2a")
+            sel_c = store.select_kernel(role="mori_comm", arch="gfx942", op_name="mori_ep_combine_a2a")
+            self.assertIn("dispatch", sel_d.entry.filename.lower())
+            self.assertNotIn("gatherfragments", sel_d.entry.symbol.lower())
+            self.assertIn("combine", sel_c.entry.filename.lower())
+            self.assertNotIn("gatherfragments", sel_c.entry.symbol.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

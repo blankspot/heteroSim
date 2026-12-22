@@ -1171,10 +1171,19 @@ def extract_kernel_cfg(
             lookup_allreduce_launch_config,
             lookup_mori_launch_config,
         )
+        inferred_cat_dir = ""
+        co_parent = os.path.dirname(os.path.abspath(resolved))
+        if os.path.basename(co_parent) == "co":
+            gp = os.path.dirname(co_parent)
+            if os.path.isfile(os.path.join(gp, "image_catalog.json")):
+                inferred_cat_dir = gp
+        arch_hint_l = "gfx950" if ("gfx950" in os.path.basename(resolved).lower() or "mi35" in str(arch).lower()) else "gfx942"
         km_role = infer_kernel_metadata(os.path.basename(resolved), symbol=str(meta.get("kernel_name") or "")).get("role", "")
         if km_role == "mori_comm":
-            ph = "combine" if "combine" in f"{os.path.basename(resolved)} {meta.get('kernel_name', '')}".lower() else "dispatch"
-            mc = lookup_mori_launch_config(phase=ph)
+            hay_m = f"{os.path.basename(resolved)} {meta.get('kernel_name', '')}".lower()
+            ph = "combine" if "combine" in hay_m else "dispatch"
+            dt_m = "fp8" if "fp8" in hay_m else ("fp4" if "fp4" in hay_m else "bf16")
+            mc = lookup_mori_launch_config(phase=ph, catalog_dir=inferred_cat_dir, dtype=dt_m, arch=arch_hint_l)
             if mc:
                 rec_ctas = int(mc["ctas"])
                 rec_waves = int(mc["waves_per_block"])
@@ -1182,7 +1191,7 @@ def extract_kernel_cfg(
                 rec_source = str(mc["source"])
                 rec_detail = str(mc.get("detail") or "")
         elif km_role in ("comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt"):
-            ac = lookup_allreduce_launch_config()
+            ac = lookup_allreduce_launch_config(catalog_dir=inferred_cat_dir)
             if ac:
                 rec_ctas = int(ac["ctas"])
                 rec_waves = int(ac["waves_per_block"])

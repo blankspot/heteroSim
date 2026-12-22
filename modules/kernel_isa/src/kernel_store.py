@@ -510,6 +510,34 @@ class KernelStore:
             elif target_role == "fmha_prefill" and head_dim > 0 and e.head_dim == head_dim:
                 score += 8.0
                 reason_parts.append(f"hd={e.head_dim}")
+            elif target_role == "mori_comm":
+                extra_ks = " ".join(str(x) for x in ((e.extra or {}).get("kernels") or []))
+                hay = f"{e.filename} {e.symbol} {extra_ks}".lower()
+                op_low = str(op_name or "").lower()
+                is_umbp = "gatherfragments" in hay or "umbp" in hay
+                is_ep_disp = any(k in hay for k in ("epdispatch", "ep_dispatch", "dispatch_intra", "dispatch_inter"))
+                is_ep_comb = any(k in hay for k in ("epcombine", "ep_combine", "combine_intra", "combine_inter"))
+                if is_umbp:
+                    score -= 35.0
+                    reason_parts.append("umbp-penalty")
+                if is_ep_disp or is_ep_comb:
+                    score += 18.0
+                    reason_parts.append("mori-ep-kernel")
+                if "dispatch" in op_low:
+                    if is_ep_disp or "dispatch" in hay:
+                        score += 30.0
+                        reason_parts.append("phase=dispatch")
+                    elif is_ep_comb and not is_ep_disp:
+                        score -= 20.0
+                elif "combine" in op_low:
+                    if is_ep_comb or "combine" in hay:
+                        score += 30.0
+                        reason_parts.append("phase=combine")
+                    elif is_ep_disp and not is_ep_comb:
+                        score -= 20.0
+                if e.source == "mori_hipcc_jit_co":
+                    score += 8.0
+                    reason_parts.append("hipcc-jit-dwarf")
 
             if score > best_score:
                 best_score = score
@@ -722,6 +750,10 @@ def lookup_mori_launch_config(
     batch_tokens: int = 16,
     catalog_dir: str = "",
     host_specs: Optional[Dict[str, Any]] = None,
+    hidden_dim: int = 7168,
+    dtype: str = "bf16",
+    kernel_type: str = "",
+    arch: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Resolve real MORI-EP / FlyDSL MegaMoE launch geometry (CTAs, warps/block, threads/block) from extracted host specs."""
     specs = host_specs if isinstance(host_specs, dict) else load_host_launch_specs(catalog_dir)
@@ -731,14 +763,86 @@ def lookup_mori_launch_config(
 
     mori = io_sec.get("mori_ep") if isinstance(io_sec.get("mori_ep"), dict) else {}
     is_combine = "combine" in str(phase or "").lower()
+    phase_key = "combine" if is_combine else "dispatch"
     is_prefill = batch_tokens > 128
+    dt_norm = str(dtype or "bf16").lower().strip()
+    if dt_norm in ("float8", "fp8_e4m3", "fp8_fnuz", "fp8_ocp"):
+        dt_norm = "fp8"
+    elif dt_norm in ("bfloat16", "fp16", "float16"):
+        dt_norm = "bf16"
+    elif dt_norm in ("mxfp4", "nvfp4"):
+        dt_norm = "fp4"
+    arch_norm = str(arch or "").lower().strip()
 
-    # Priority 1: Direct MORI host-code config (`moriep.py` / `dispatch_combine.py` / C++ headers)
+    # Priority 1: Real extracted MORI tuning_configs/*.json tables (measured per-arch/EP/token-bucket optima)
+    tt = mori.get("tuning_tables") if isinstance(mori.get("tuning_tables"), dict) else {}
+    t_rows = tt.get(phase_key) if isinstance(tt, dict) else None
+    if isinstance(t_rows, list) and t_rows:
+        want_kt = str(kernel_type or "").strip()
+        if not want_kt:
+            if ngpu <= 8:
+                want_kt = "IntraNodeLL" if batch_tokens <= 128 else "IntraNode"
+            else:
+                want_kt = "InterNodeV1LL" if batch_tokens <= 128 else "InterNodeV1"
+        cands = []
+        for r in t_rows:
+            if not isinstance(r, dict):
+                continue
+            bn = int(r.get("block_num") or 0)
+            wpb = int(r.get("warp_num_per_block") or r.get("warp_per_block") or 0)
+            if bn <= 0 or wpb <= 0:
+                continue
+            r_arch = str(r.get("gpu_arch") or "").lower()
+            r_ep = int(r.get("ep_size") or 0)
+            r_h = int(r.get("hidden_dim") or 0)
+            r_kt = str(r.get("kernel_type") or "")
+            r_dt = str(r.get("dtype") or "").lower()
+            r_tok = int(r.get("num_tokens") or 0)
+            # Match preference score (lower sort key is better)
+            arch_pen = 0 if (not arch_norm or r_arch == arch_norm) else 1
+            ep_pen = 0 if (r_ep == ngpu) else (1 if (r_ep > 0 and ngpu <= 8 and r_ep <= 8) else 2)
+            h_pen = 0 if (hidden_dim <= 0 or r_h == hidden_dim) else 1
+            kt_pen = 0 if r_kt == want_kt else (1 if (ngpu <= 8 and r_kt in ("IntraNode", "IntraNodeLL")) else 2)
+            dt_pen = 0 if (r_dt == dt_norm or (dt_norm == "fp8" and r_dt.startswith("fp8"))) else 1
+            # Prefer smallest bucket >= batch_tokens, otherwise largest bucket below
+            tok_under_pen = 0 if (r_tok >= batch_tokens) else 1
+            tok_dist = abs(r_tok - int(batch_tokens))
+            cands.append(((arch_pen, ep_pen, kt_pen, h_pen, dt_pen, tok_under_pen, tok_dist), r))
+        if cands:
+            cands.sort(key=lambda pair: pair[0])
+            best = cands[0][1]
+            ctas = int(best["block_num"])
+            eff_warps = max(1, min(16, int(best.get("warp_num_per_block") or best.get("warp_per_block") or 4)))
+            return {
+                "ctas": ctas,
+                "waves_per_block": eff_warps,
+                "threads_per_block": eff_warps * 64,
+                "shmem_heap_gb": float(mori.get("shmem_heap_gb") or 0.0),
+                "rdma_block_num": int(best.get("rdma_block_num") or 0),
+                "kernel_type": str(best.get("kernel_type") or ""),
+                "matched_tokens": int(best.get("num_tokens") or 0),
+                "matched_dtype": str(best.get("dtype") or ""),
+                "matched_hidden_dim": int(best.get("hidden_dim") or 0),
+                "matched_ep_size": int(best.get("ep_size") or 0),
+                "measured_latency_us": float(best.get("latency_us") or 0.0),
+                "measured_bandwidth_gbps": float(best.get("bandwidth_gbps") or 0.0),
+                "source": "image_mori_tuning_json",
+                "detail": (
+                    f"mori_tuning({best.get('gpu_arch')}/{best.get('gpu_model') or ''}/{best.get('kernel_type')} "
+                    f"ep{best.get('ep_size')} {best.get('dtype')} H={best.get('hidden_dim')} "
+                    f"tok={best.get('num_tokens')}: block_num={ctas}, warps={eff_warps})"
+                ),
+            }
+
+    # Priority 2: Direct MORI host-code config (`moriep.py` / `dispatch_combine.py` / C++ headers)
     if mori.get("present"):
         ctas = 0
         warps = int(mori.get("warp_num_per_block") or 0)
         cfg_mode = mori.get("configs_by_mode") if isinstance(mori.get("configs_by_mode"), dict) else {}
-        mode_order = ("prefill", "intranode", "internode", "default") if is_prefill else ("decode", "low_latency", "intranode", "default")
+        if ngpu <= 8:
+            mode_order = ("intranode", "prefill", "default", "low_latency", "internode") if is_prefill else ("intranode", "decode", "low_latency", "default", "internode")
+        else:
+            mode_order = ("internode", "prefill", "low_latency", "default", "intranode") if is_prefill else ("low_latency", "internode", "decode", "default", "intranode")
         picked_mode = ""
         for mk in mode_order:
             mc = cfg_mode.get(mk)
@@ -762,7 +866,26 @@ def lookup_mori_launch_config(
                 "detail": f"mori_ep({picked_mode or 'default'}: block_num={ctas}, warps={eff_warps})",
             }
 
-    # Priority 2: FlyDSL MegaMoE tuning JSON bucket (exact token-bucket match)
+    # Priority 3: MORI v2 Python schedules
+    v2s = mori.get("v2_schedules") if isinstance(mori.get("v2_schedules"), dict) else {}
+    scheds = v2s.get("schedules") if isinstance(v2s.get("schedules"), dict) else {}
+    if scheds:
+        pref_keys = ("_MI355X_SCHEDULE", "_MI325X_SCHEDULE", "_MI308X_SCHEDULE") if "950" in arch_norm else ("_MI325X_SCHEDULE", "_MI308X_SCHEDULE", "_MI355X_SCHEDULE")
+        for sk in (*pref_keys, *sorted(scheds.keys())):
+            rows = scheds.get(sk)
+            if isinstance(rows, list) and rows:
+                picked = next((r for r in rows if r.get("max_tokens") is None or int(r["max_tokens"]) >= batch_tokens), rows[-1])
+                ctas = int(picked["combine_block_num"] if is_combine else picked["dispatch_block_num"])
+                eff_warps = max(1, min(16, int(picked["combine_warp_num_per_block"] if is_combine else picked["dispatch_warp_num_per_block"])))
+                return {
+                    "ctas": ctas,
+                    "waves_per_block": eff_warps,
+                    "threads_per_block": eff_warps * 64,
+                    "source": "image_mori_v2_schedule",
+                    "detail": f"mori_v2({sk}, max_tok={picked.get('max_tokens')}: block_num={ctas}, warps={eff_warps})",
+                }
+
+    # Priority 4: FlyDSL MegaMoE tuning JSON bucket (exact token-bucket match)
     flydsl = io_sec.get("flydsl_megamoe") if isinstance(io_sec.get("flydsl_megamoe"), dict) else {}
     rows = flydsl.get("combine" if is_combine else "dispatch") if isinstance(flydsl, dict) else None
     if isinstance(rows, list) and rows:

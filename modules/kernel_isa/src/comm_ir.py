@@ -85,7 +85,7 @@ def _infer_comm_family(co_filename: str, kernel_role: str = "") -> str:
         return "aiter_megamoe"
     if "deepep" in raw or "deep_ep" in raw:
         return "rocm_deepep"
-    if "mori" in raw or "alltoall" in raw or "ep_dispatch" in raw or "ep_combine" in raw:
+    if "mori" in raw or "alltoall" in raw or "ep_dispatch" in raw or "ep_combine" in raw or "epdispatch" in raw or "epcombine" in raw:
         return "mori_ep"
     if "allreduce" in raw or "all_reduce" in raw or "quickreduce" in raw:
         return "custom_allreduce"

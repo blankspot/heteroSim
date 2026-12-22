@@ -505,6 +505,7 @@ def build_comm_htr_bundle(
             json.dump(ext_events, f, indent=1)
 
     flydsl_tuning = None
+    mori_tuning = None
     if cfg.kernel_path == "aiter_megamoe_fused":
         try:
             from modules.kernel_isa.src.io_image_extractor import lookup_flydsl_megamoe_tuning
@@ -521,6 +522,22 @@ def build_comm_htr_bundle(
             }
         except Exception:
             flydsl_tuning = None
+    elif cfg.kernel_path == "mori_ep_staged":
+        try:
+            from modules.kernel_isa.src.kernel_store import lookup_mori_launch_config
+            hw_arch = "gfx942" if "mi300" in str(cfg.hardware_id).lower() or "cdna3" in str(cfg.hardware_id).lower() else "gfx950"
+            mori_tuning = {
+                "dispatch": lookup_mori_launch_config(
+                    phase="dispatch", ngpu=int(cfg.num_ranks), batch_tokens=int(cfg.tokens_per_rank),
+                    hidden_dim=int(cfg.hidden_dim), dtype=str(cfg.dtype), arch=hw_arch,
+                ),
+                "combine": lookup_mori_launch_config(
+                    phase="combine", ngpu=int(cfg.num_ranks), batch_tokens=int(cfg.tokens_per_rank),
+                    hidden_dim=int(cfg.hidden_dim), dtype=str(cfg.dtype), arch=hw_arch,
+                ),
+            }
+        except Exception:
+            mori_tuning = None
 
     return {
         "htr_path": htr_path,
@@ -533,4 +550,5 @@ def build_comm_htr_bundle(
         "active_ranks": active_ranks,
         "sim_scale": sim_scale,
         "flydsl_tuning": flydsl_tuning,
+        "mori_tuning": mori_tuning,
     }

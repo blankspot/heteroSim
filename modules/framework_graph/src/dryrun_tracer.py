@@ -469,7 +469,11 @@ def compute_l3_launch_geometry(
     elif otype in ("comm_ep_dispatch", "comm_ep_combine"):
         ngpu = max(2, int(params.get("ngpu") or op.get("ngpu") or 8))
         phase = "combine" if "combine" in otype else "dispatch"
-        mori_cfg = _ks.lookup_mori_launch_config(phase=phase, ngpu=ngpu, batch_tokens=M, host_specs=_specs) if (_ks and _specs) else None
+        mori_dtype = str(params.get("precision") or op.get("precision") or "bf16")
+        mori_cfg = _ks.lookup_mori_launch_config(
+            phase=phase, ngpu=ngpu, batch_tokens=M, host_specs=_specs,
+            hidden_dim=H, dtype=mori_dtype, arch=str(gfx_arch or ""),
+        ) if (_ks and _specs) else None
         if mori_cfg:
             gx = max(1, int(mori_cfg["ctas"]))
             bx = max(64, int(mori_cfg["threads_per_block"]))

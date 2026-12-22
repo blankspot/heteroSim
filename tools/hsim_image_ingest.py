@@ -39,7 +39,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
-SCRIPT_VERSION = "1.7.1"
+SCRIPT_VERSION = "1.8.0"
 CATALOG_SCHEMA = "hsim.image_catalog.v1"
 STORE_SCHEMA = "hsim.kernel_store.v1"
 
@@ -774,6 +774,7 @@ def extract_all_fatbin_cos_for_arch(filepath: str, target_arch: str, max_cos: in
 # Runs identically inside Docker container probes AND local rootfs scans.
 # ---------------------------------------------------------------------------
 _HOST_SPEC_HELPER_PY = r'''
+import ast as _hs_ast
 import csv as _hs_csv
 import json as _hs_json
 import os as _hs_os
@@ -866,7 +867,181 @@ def _hs_parse_hip_launches(txt, rel_path, max_hits=16):
         })
         if len(hits) >= max_hits:
             return hits
+    # Pattern 3: MORI KernelRegistry::Launch(name, grid_x, block_x, smem, ...)
+    for m in _hs_re.finditer(
+        r"reg\.Launch\s*\(\s*([^,\n]+?)\s*,\s*([^,\n]+?)\s*,\s*([^,\n]+?)\s*,",
+        txt,
+    ):
+        hits.append({
+            "kernel": m.group(1).strip()[:96],
+            "grid_expr": m.group(2).strip()[:96],
+            "block_expr": m.group(3).strip()[:96],
+            "file": rel_path,
+        })
+        if len(hits) >= max_hits:
+            return hits
+    # Pattern 4: hipModuleLaunchKernel(func, gx, gy, gz, bx, by, bz, ...)
+    for m in _hs_re.finditer(
+        r"hipModuleLaunchKernel\s*\(\s*([^,\n]+?)\s*,\s*([^,\n]+?)\s*,\s*[^,\n]+?\s*,\s*[^,\n]+?\s*,\s*([^,\n]+?)\s*,",
+        txt,
+    ):
+        hits.append({
+            "kernel": m.group(1).strip()[:96],
+            "grid_expr": m.group(2).strip()[:96],
+            "block_expr": m.group(3).strip()[:96],
+            "file": rel_path,
+        })
+        if len(hits) >= max_hits:
+            return hits
     return hits
+
+
+def _hs_parse_mori_tuning_json(txt, rel_path, target_arch):
+    """Parse a MORI tuning_configs/*.json file and normalize rule fields (warp_per_block -> warp_num_per_block)."""
+    try:
+        jobj = _hs_json.loads(txt)
+    except Exception:
+        return None, []
+    if not isinstance(jobj, dict):
+        return None, []
+    phase = str(jobj.get("phase") or "").lower().strip()
+    if phase not in ("dispatch", "combine"):
+        return None, []
+    raw_rules = jobj.get("rules")
+    if not isinstance(raw_rules, list) or not raw_rules:
+        return None, []
+    gpu_arch = str(jobj.get("gpu_arch") or "").lower().strip()
+    gpu_model = str(jobj.get("gpu_model") or "").lower().strip()
+    kernel_type = str(jobj.get("kernel_type") or "").strip()
+    ep_size = _hs_safe_int(jobj.get("ep_size"), 0)
+    out = []
+    for r in raw_rules:
+        if not isinstance(r, dict):
+            continue
+        bnum = _hs_safe_int(r.get("block_num"), 0)
+        wpb = _hs_safe_int(r.get("warp_num_per_block") or r.get("warp_per_block"), 0)
+        if bnum <= 0 or wpb <= 0:
+            continue
+        out.append({
+            "gpu_arch": gpu_arch or target_arch,
+            "gpu_model": gpu_model,
+            "kernel_type": kernel_type,
+            "ep_size": ep_size,
+            "phase": phase,
+            "dtype": str(r.get("dtype") or "").lower().strip(),
+            "num_tokens": _hs_safe_int(r.get("num_tokens") or r.get("tokens"), 0),
+            "hidden_dim": _hs_safe_int(r.get("hidden_dim"), 0),
+            "zero_copy": bool(r.get("zero_copy", False)),
+            "quant_type": str(r.get("quant_type") or "").strip(),
+            "block_num": bnum,
+            "rdma_block_num": _hs_safe_int(r.get("rdma_block_num"), 0),
+            "warp_num_per_block": wpb,
+            "threads_per_block": wpb * 64,
+            "bandwidth_gbps": float(r["bandwidth_gbps"]) if isinstance(r.get("bandwidth_gbps"), (int, float)) else 0.0,
+            "latency_us": float(r["latency_us"]) if isinstance(r.get("latency_us"), (int, float)) else 0.0,
+            "source_file": rel_path,
+        })
+    return phase, out
+
+
+def _hs_parse_mori_v2_schedules(txt, rel_path):
+    """Safely parse MORI v2 Python schedule tuples (max_tok, disp_b, disp_w, comb_b, comb_w) & defaults."""
+    out = {"schedules": {}, "defaults": {}, "source_files": []}
+    try:
+        tree = _hs_ast.parse(txt)
+    except Exception:
+        return out
+    found = False
+    for node in tree.body:
+        if isinstance(node, _hs_ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], _hs_ast.Name):
+            name = node.targets[0].id
+            if name.endswith("_SCHEDULE"):
+                try:
+                    val = _hs_ast.literal_eval(node.value)
+                    if isinstance(val, (tuple, list)) and val and isinstance(val[0], (tuple, list)) and len(val[0]) >= 5:
+                        rows = []
+                        for row in val:
+                            if len(row) >= 5:
+                                rows.append({
+                                    "max_tokens": int(row[0]) if isinstance(row[0], int) else None,
+                                    "dispatch_block_num": int(row[1]),
+                                    "dispatch_warp_num_per_block": int(row[2]),
+                                    "combine_block_num": int(row[3]),
+                                    "combine_warp_num_per_block": int(row[4]),
+                                })
+                        if rows:
+                            out["schedules"][name] = rows
+                            found = True
+                except Exception:
+                    pass
+            elif name.endswith("_DEFAULT") and isinstance(node.value, _hs_ast.Call):
+                d = {}
+                for kw in node.value.keywords:
+                    if kw.arg in ("dispatch_block_num", "combine_block_num", "warp_num_per_block", "combine_warp_num_per_block"):
+                        try:
+                            d[kw.arg] = int(_hs_ast.literal_eval(kw.value))
+                        except Exception:
+                            pass
+                if d:
+                    out["defaults"][name] = d
+                    found = True
+        elif isinstance(node, _hs_ast.FunctionDef) and node.name == "_hip_default":
+            for sub in _hs_ast.walk(node):
+                if isinstance(sub, _hs_ast.Return) and isinstance(sub.value, _hs_ast.Call):
+                    d = {}
+                    for kw in sub.value.keywords:
+                        if kw.arg in ("dispatch_block_num", "combine_block_num", "warp_num_per_block", "combine_warp_num_per_block"):
+                            try:
+                                d[kw.arg] = int(_hs_ast.literal_eval(kw.value))
+                            except Exception:
+                                pass
+                    if d:
+                        out["defaults"]["_HIP_DEFAULT"] = d
+                        found = True
+    if found:
+        out["source_files"].append(rel_path)
+    return out
+
+
+def _hs_parse_megamoe_stage_configs(txt, rel_path):
+    """Safely extract FlyDSL MegaMoE TOKEN_BUCKETS and dispatch CU selection functions via AST/exec subset."""
+    out = {"source": rel_path, "token_buckets": [], "dispatch_cu_by_bucket": {}}
+    try:
+        tree = _hs_ast.parse(txt)
+        ns = {}
+        wanted_funcs = {"_fixed_dispatch_cu", "_compact_dispatch_cu", "_large_dispatch_cu", "_scale_dispatch_cu"}
+        for node in tree.body:
+            if isinstance(node, _hs_ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], _hs_ast.Name):
+                nm = node.targets[0].id
+                if nm in ("TOKEN_BUCKETS", "P2P_FP8_MIN_MTPR", "FIXED_SLOT_MAX_MTPR", "MAX_MTPR_CLASS", "REFERENCE_EXPERTS_PER_RANK", "EXPERT_CONFIG_GRANULARITY"):
+                    try:
+                        ns[nm] = _hs_ast.literal_eval(node.value)
+                    except Exception:
+                        pass
+            elif isinstance(node, _hs_ast.FunctionDef) and node.name in wanted_funcs:
+                mod = _hs_ast.Module(body=[node], type_ignores=[])
+                exec(compile(mod, rel_path, "exec"), {"__builtins__": {"min": min, "max": max, "int": int}}, ns)
+        buckets = list(ns.get("TOKEN_BUCKETS") or [])
+        if buckets:
+            out["token_buckets"] = [int(b) for b in buckets if isinstance(b, int)]
+            for fn_key, label in (
+                ("_fixed_dispatch_cu", "fixed"),
+                ("_compact_dispatch_cu", "compact"),
+                ("_large_dispatch_cu", "large"),
+            ):
+                fn_obj = ns.get(fn_key)
+                if callable(fn_obj):
+                    rows = []
+                    for b in out["token_buckets"]:
+                        try:
+                            rows.append({"tokens": b, "dispatch_cu": int(fn_obj(b))})
+                        except Exception:
+                            pass
+                    if rows:
+                        out["dispatch_cu_by_bucket"][label] = rows
+    except Exception:
+        pass
+    return out
 
 
 def _hs_extract_int_assignments(txt, key_patterns):
@@ -901,6 +1076,8 @@ def extract_host_launch_specs(search_roots, target_arch="gfx942"):
         "shmem_heap_gb": 0.0,
         "kernel_types": [],
         "configs_by_mode": {},
+        "tuning_tables": {"files": [], "dispatch": [], "combine": []},
+        "v2_schedules": {"schedules": {}, "defaults": {}, "source_files": []},
         "hip_launches": [],
         "sources": [],
     }
@@ -915,9 +1092,12 @@ def extract_host_launch_specs(search_roots, target_arch="gfx942"):
     }
     flydsl_mm = {
         "present": False,
+        "gpu_arch": "",
+        "arch_matched": False,
         "files": [],
         "dispatch": [],
         "combine": [],
+        "stage_configs": {},
     }
     aiter_gemm = {
         "present": False,
@@ -967,6 +1147,9 @@ def extract_host_launch_specs(search_roots, target_arch="gfx942"):
     gemm_seen_keys = set()
     fmoe_seen_keys = set()
     mori_ktypes = set()
+    mori_tune_seen = set()
+    mori_tune_files_seen = set()
+    mori_tune_raw = {"dispatch": [], "combine": []}
     qr_modes = set()
     fmoe_bm_cands = set()
 
@@ -1047,6 +1230,61 @@ def extract_host_launch_specs(search_roots, target_arch="gfx942"):
                             entry_cfg["source"] = rel
                             if any(k in entry_cfg for k in ("block_num", "warp_num_per_block", "rdma_block_num")):
                                 mori_ep["configs_by_mode"][mode_key] = entry_cfg
+
+                        # Extract SGLang moriep.py EpMode.(INTRA_NODE|INTER_NODE|LOW_LATENCY): EpDispatchConfig(...)
+                        for m_epd in _hs_re.finditer(
+                            r"EpMode\.(INTRA_NODE|INTER_NODE|LOW_LATENCY)\s*:\s*EpDispatchConfig\s*\(([^)]{1,600})\)",
+                            txt,
+                            flags=_hs_re.DOTALL,
+                        ):
+                            mode_map = {
+                                "INTRA_NODE": "intranode",
+                                "INTER_NODE": "internode",
+                                "LOW_LATENCY": "low_latency",
+                            }
+                            mk = mode_map.get(m_epd.group(1), m_epd.group(1).lower())
+                            body = m_epd.group(2)
+                            bnum = _hs_extract_int_assignments(body, [r"\bblock_num\s*=\s*(\d+)"])
+                            wnum = _hs_extract_int_assignments(body, [r"\bwarp_num_per_block\s*=\s*(\d+)"])
+                            rnum = _hs_extract_int_assignments(body, [r"\brdma_block_num\s*=\s*(\d+)"])
+                            entry_cfg = mori_ep["configs_by_mode"].get(mk, {})
+                            if bnum:
+                                entry_cfg["block_num"] = bnum[0]
+                            if wnum:
+                                entry_cfg["warp_num_per_block"] = wnum[0]
+                            if rnum:
+                                entry_cfg["rdma_block_num"] = rnum[0]
+                            entry_cfg["source"] = rel
+                            if any(k in entry_cfg for k in ("block_num", "warp_num_per_block", "rdma_block_num")):
+                                mori_ep["configs_by_mode"][mk] = entry_cfg
+
+                        # Capture SGLang moriep.py FP4 override (small < 128 vs large >= 128)
+                        m_fp4 = _hs_re.search(
+                            r"num_max_dispatch_tokens_per_rank\s*<\s*128\s*:\s*\n\s*block_num\s*=\s*(\d+)\s*\n\s*warp_num_per_block\s*=\s*(\d+)\s*\n\s*else\s*:\s*\n\s*block_num\s*=\s*(\d+)\s*\n\s*warp_num_per_block\s*=\s*(\d+)",
+                            txt,
+                        )
+                        if m_fp4:
+                            mori_ep["configs_by_mode"]["fp4_small"] = {
+                                "block_num": int(m_fp4.group(1)),
+                                "warp_num_per_block": int(m_fp4.group(2)),
+                                "source": rel,
+                            }
+                            mori_ep["configs_by_mode"]["fp4_large"] = {
+                                "block_num": int(m_fp4.group(3)),
+                                "warp_num_per_block": int(m_fp4.group(4)),
+                                "source": rel,
+                            }
+
+                        # Parse MORI v2 Python tuning schedules
+                        if low in ("tuning_configs.py", "hip_tuning_configs.py") and "dispatch_combine_v2" in dp_low:
+                            v2s = _hs_parse_mori_v2_schedules(txt, rel)
+                            if v2s["schedules"]:
+                                mori_ep["v2_schedules"]["schedules"].update(v2s["schedules"])
+                            if v2s["defaults"]:
+                                mori_ep["v2_schedules"]["defaults"].update(v2s["defaults"])
+                            for sf in v2s["source_files"]:
+                                if sf not in mori_ep["v2_schedules"]["source_files"]:
+                                    mori_ep["v2_schedules"]["source_files"].append(sf)
 
                         # General field extraction across Python & C++ headers
                         disp_b = _hs_extract_int_assignments(txt, [
@@ -1129,16 +1367,39 @@ def extract_host_launch_specs(search_roots, target_arch="gfx942"):
                                 if mori_ep["shmem_heap_gb"] > 0:
                                     break
 
-                        if low.endswith((".hpp", ".h", ".cpp", ".hip", ".cu")) and len(mori_ep["hip_launches"]) < 16:
+                        if low.endswith((".hpp", ".h", ".cpp", ".hip", ".cu")) and len(mori_ep["hip_launches"]) < 24:
                             mori_ep["hip_launches"].extend(
-                                _hs_parse_hip_launches(txt, rel, max_hits=16 - len(mori_ep["hip_launches"]))
+                                _hs_parse_hip_launches(txt, rel, max_hits=24 - len(mori_ep["hip_launches"]))
                             )
+
+                # ----------------------------------------------------------
+                # 1b. IO: MORI Tuning Config JSONs (mori/ops/tuning_configs/*.json)
+                # ----------------------------------------------------------
+                if low.endswith(".json") and ("tuning_configs" in dp_low or "tuning_config" in low) and "mori" in (dp_low + "/" + low):
+                    txt = _read_bounded(fp)
+                    if txt:
+                        ph, rules = _hs_parse_mori_tuning_json(txt, rel, t_arch)
+                        if ph and rules:
+                            mori_ep["present"] = True
+                            fp_real = _hs_os.path.realpath(fp)
+                            if fp_real not in mori_tune_files_seen:
+                                mori_tune_files_seen.add(fp_real)
+                                mori_ep["tuning_tables"]["files"].append(rel)
+                            for rr in rules:
+                                rkey = (
+                                    rr["gpu_arch"], rr["gpu_model"], rr["kernel_type"],
+                                    rr["ep_size"], rr["dtype"], rr["num_tokens"],
+                                    rr["hidden_dim"], rr["zero_copy"], rr["quant_type"],
+                                )
+                                if rkey not in mori_tune_seen:
+                                    mori_tune_seen.add(rkey)
+                                    mori_tune_raw[ph].append(rr)
 
                 # ----------------------------------------------------------
                 # 2. IO: AITER / SGLang Custom All-Reduce & QuickReduce
                 # ----------------------------------------------------------
                 is_ar_file = (
-                    low.endswith((".py", ".cu", ".hip", ".cpp", ".h", ".hpp"))
+                    low.endswith((".py", ".cu", ".hip", ".cpp", ".h", ".hpp", ".cuh"))
                     and any(k in low for k in ("custom_all_reduce", "quick_all_reduce", "all_reduce"))
                     and any(k in (dp_low + "/" + low) for k in ("aiter", "sglang", "vllm", "communication", "distributed", "kernels"))
                 )
@@ -1187,13 +1448,13 @@ def extract_host_launch_specs(search_roots, target_arch="gfx942"):
                         for qm in _hs_re.findall(r"\b(FP8|INT8|INT6|INT4|FP16|BF16)\b", txt):
                             if "quick" in low or "qr_" in txt.lower():
                                 qr_modes.add(qm)
-                        if low.endswith((".cu", ".hip", ".cpp", ".hpp", ".h")) and len(custom_ar["hip_launches"]) < 12:
+                        if low.endswith((".cu", ".hip", ".cpp", ".hpp", ".h", ".cuh")) and len(custom_ar["hip_launches"]) < 12:
                             custom_ar["hip_launches"].extend(
                                 _hs_parse_hip_launches(txt, rel, max_hits=12 - len(custom_ar["hip_launches"]))
                             )
 
                 # ----------------------------------------------------------
-                # 3. IO: FlyDSL MegaMoE Tuning JSON
+                # 3. IO: FlyDSL MegaMoE Tuning JSON & Stage1/Stage2 Configs
                 # ----------------------------------------------------------
                 if low.endswith(".json") and ("flydsl" in low or "mega_moe" in dp_low or "megamoe" in low):
                     txt = _read_bounded(fp)
@@ -1206,13 +1467,24 @@ def extract_host_launch_specs(search_roots, target_arch="gfx942"):
                             flydsl_mm["present"] = True
                             if rel not in flydsl_mm["files"]:
                                 flydsl_mm["files"].append(rel)
-                            # Prefer target_arch file if multiple exist
-                            prefer = (t_arch in low) or (not flydsl_mm["dispatch"] and not flydsl_mm["combine"])
+                            file_arch = str(jobj.get("gpu_arch") or "").lower().strip()
+                            prefer = (t_arch in low) or (file_arch == t_arch) or (not flydsl_mm["dispatch"] and not flydsl_mm["combine"])
                             if prefer:
+                                flydsl_mm["gpu_arch"] = file_arch or ("gfx950" if "gfx950" in low else ("gfx942" if "gfx942" in low else ""))
+                                flydsl_mm["arch_matched"] = (t_arch in low) or (file_arch == t_arch)
                                 if isinstance(jobj.get("dispatch"), list):
                                     flydsl_mm["dispatch"] = jobj["dispatch"][:64]
                                 if isinstance(jobj.get("combine"), list):
                                     flydsl_mm["combine"] = jobj["combine"][:64]
+                if low == "mega_moe_config.py" and ("mega_moe" in dp_low or "flydsl" in dp_low):
+                    txt = _read_bounded(fp)
+                    if txt:
+                        sc = _hs_parse_megamoe_stage_configs(txt, rel)
+                        if sc.get("token_buckets"):
+                            flydsl_mm["present"] = True
+                            if rel not in flydsl_mm["files"]:
+                                flydsl_mm["files"].append(rel)
+                            flydsl_mm["stage_configs"] = sc
 
                 # ----------------------------------------------------------
                 # 4. Compute: AITER Tuned GEMM & FMoE CSV Tables
@@ -1426,10 +1698,28 @@ def extract_host_launch_specs(search_roots, target_arch="gfx942"):
                                 elem_host["sources"].append(rel)
 
     # Finalize derived summaries
+    # Prefer consistent (block_num, warp_num_per_block) pair from intranode mode when parsed
+    _intra_cfg = mori_ep["configs_by_mode"].get("intranode")
+    if isinstance(_intra_cfg, dict) and int(_intra_cfg.get("block_num") or 0) > 0:
+        mori_ep["block_num_default"] = int(_intra_cfg["block_num"])
+        if int(_intra_cfg.get("warp_num_per_block") or 0) > 0:
+            mori_ep["warp_num_per_block"] = int(_intra_cfg["warp_num_per_block"])
     if not mori_ep["block_num_dispatch"]:
         mori_ep["block_num_dispatch"] = mori_ep["block_num_default"]
     if not mori_ep["block_num_combine"]:
         mori_ep["block_num_combine"] = mori_ep["block_num_default"]
+    for _ph in ("dispatch", "combine"):
+        _rows = mori_tune_raw[_ph]
+        if _rows:
+            # Prefer exact target_arch, EP8, DeepSeek-R1 hidden_dim=7168, IntraNode/IntraNodeLL
+            _rows.sort(key=lambda r: (
+                0 if r["gpu_arch"] == t_arch else 1,
+                0 if r["ep_size"] == 8 else 1,
+                0 if r["hidden_dim"] == 7168 else 1,
+                0 if r["kernel_type"] in ("IntraNode", "IntraNodeLL") else 1,
+                r["num_tokens"],
+            ))
+            mori_ep["tuning_tables"][_ph] = _rows[:256]
     mori_ep["kernel_types"] = sorted(mori_ktypes)
     custom_ar["quick_reduce_quant_modes"] = sorted(qr_modes)
     fused_moe_host["block_m_candidates"] = sorted(fmoe_bm_cands)
@@ -1482,9 +1772,11 @@ import json
 import os
 import re
 import struct
+import subprocess
 import sys
 import tarfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 OUT_DIR = sys.argv[1]
 OUT_BASENAME = sys.argv[2]
@@ -2114,7 +2406,9 @@ if _extracted_shmem_gb > 0:
 else:
     comm_inventory["init_params"]["mori_shmem_heap_source"] = "default_fallback"
 log(
-    f"  Host specs: MORI(block_num={host_launch_specs['io']['mori_ep']['block_num_default']}, warps={host_launch_specs['io']['mori_ep']['warp_num_per_block']}), "
+    f"  Host specs: MORI(block_num={host_launch_specs['io']['mori_ep']['block_num_default']}, warps={host_launch_specs['io']['mori_ep']['warp_num_per_block']}, "
+    f"tune_disp={len(host_launch_specs['io']['mori_ep']['tuning_tables']['dispatch'])}, tune_comb={len(host_launch_specs['io']['mori_ep']['tuning_tables']['combine'])}, "
+    f"modes={sorted(host_launch_specs['io']['mori_ep']['configs_by_mode'].keys())}), "
     f"AR(blocks={host_launch_specs['io']['custom_all_reduce']['max_blocks']}, thr={host_launch_specs['io']['custom_all_reduce']['threads_per_block']}), "
     f"GEMM_CSV={host_launch_specs['compute']['aiter_gemm']['total_rows']}, FMoE_CSV={host_launch_specs['compute']['aiter_fmoe']['total_rows']}, "
     f"MLA(kv_splits={host_launch_specs['compute']['mla_attention']['num_kv_splits_default']})"
@@ -2123,37 +2417,55 @@ log(
 # 2. ServerArgs AST extraction (CPU-safe, no GPU import)
 log("Step 2/5: Extracting ServerArgs defaults & operator registry...")
 server_args_defaults = {}
+def _extract_server_args_from_file(py_path, require_server_args_name=False):
+    if not os.path.isfile(py_path):
+        return
+    try:
+        tree = ast.parse(open(py_path, "r", encoding="utf-8", errors="ignore").read())
+    except Exception:
+        return
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        if require_server_args_name and node.name != "ServerArgs":
+            continue
+        for stmt in node.body:
+            target_name = None
+            val_node = None
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                ann_src = ""
+                try:
+                    ann_src = ast.unparse(stmt.annotation)
+                except Exception:
+                    ann_src = ""
+                if ann_src.startswith("Derived["):
+                    continue
+                target_name = stmt.target.id
+                val_node = stmt.value
+            elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                target_name = stmt.targets[0].id
+                val_node = stmt.value
+            if not target_name or target_name.startswith("_") or val_node is None:
+                continue
+            if isinstance(val_node, ast.Call):
+                for kw in val_node.keywords:
+                    if kw.arg == "default":
+                        val_node = kw.value
+                        break
+            try:
+                val = ast.literal_eval(val_node)
+                if isinstance(val, (str, int, float, bool, type(None))):
+                    server_args_defaults[target_name] = val
+            except Exception:
+                pass
+
 if sgl_dir:
-    sa_path = os.path.join(sgl_dir, "srt", "server_args.py")
-    if os.path.isfile(sa_path):
-        try:
-            tree = ast.parse(open(sa_path, "r", encoding="utf-8", errors="ignore").read())
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ClassDef) and node.name == "ServerArgs":
-                    for stmt in node.body:
-                        target_name = None
-                        val_node = None
-                        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-                            target_name = stmt.target.id
-                            val_node = stmt.value
-                        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-                            target_name = stmt.targets[0].id
-                            val_node = stmt.value
-                        if not target_name or val_node is None:
-                            continue
-                        if isinstance(val_node, ast.Call):
-                            for kw in val_node.keywords:
-                                if kw.arg == "default":
-                                    val_node = kw.value
-                                    break
-                        try:
-                            val = ast.literal_eval(val_node)
-                            if isinstance(val, (str, int, float, bool, type(None))):
-                                server_args_defaults[target_name] = val
-                        except Exception:
-                            pass
-        except Exception:
-            pass
+    _extract_server_args_from_file(os.path.join(sgl_dir, "srt", "server_args.py"), require_server_args_name=True)
+    fields_dir = os.path.join(sgl_dir, "srt", "arg_groups", "fields")
+    if os.path.isdir(fields_dir):
+        for fn in sorted(os.listdir(fields_dir)):
+            if fn.endswith(".py") and not fn.startswith("_"):
+                _extract_server_args_from_file(os.path.join(fields_dir, fn), require_server_args_name=False)
 
 # 3. Registry inventory (AST/regex scan of sglang/srt/layers + sgl_kernel)
 registry_ops = []
@@ -2329,6 +2641,7 @@ def _classify_fatbin_tu(so_fn, elf_info):
 
 
 diag_so_probes = []
+diag_so_seen = set()
 diag_rocm_tools = {
     "roc_obj_extract": _find_rocm_tool(("roc-obj-extract",)),
     "clang_offload_bundler": _find_rocm_tool(("clang-offload-bundler",)),
@@ -2360,20 +2673,23 @@ def _ingest_fatbin_file(fp, fn, src_tag, rel_origin, max_cos=64):
             _dc = [x for x in _kn if "dispatch" in x.lower() or "combine" in x.lower() or "megamoe" in x.lower()]
             tu_summary.append(f"tu{_ti}:{len(_cb)/1024:.0f}KB({len(_kn)}k,dc={len(_dc)})")
         log(f"    [DIAG-SO] {fn} ({f_mb:.2f} MB) | fatbin=[{fb_desc}] | extracted={len(tus)} {TARGET_ARCH} TUs {tu_summary} | top_secs=[{top_desc}]")
-        diag_so_probes.append({
-            "file": fn,
-            "path": fp,
-            "size_mb": round(f_mb, 3),
-            "fatbin_sections": [{"name": sn, "size_bytes": sz} for sn, _, sz in fb_probe],
-            "top_elf_sections": [{"name": sn, "size_bytes": sz} for sn, sz in top_secs],
-            "extracted_tus": len(tus),
-            "tu_sizes_kb": [round(len(_cb) / 1024.0, 1) for _, _cb, _ in tus[:16]],
-            "sample_kernels": [
-                (k.get("name") or k.get("symbol") or "")
-                for _, _, _ei in tus[:4]
-                for k in (_ei.get("kernels") or [])[:6]
-            ][:24],
-        })
+        _ds_key = (fn, round(f_mb, 3))
+        if _ds_key not in diag_so_seen:
+            diag_so_seen.add(_ds_key)
+            diag_so_probes.append({
+                "file": fn,
+                "path": fp,
+                "size_mb": round(f_mb, 3),
+                "fatbin_sections": [{"name": sn, "size_bytes": sz} for sn, _, sz in fb_probe],
+                "top_elf_sections": [{"name": sn, "size_bytes": sz} for sn, sz in top_secs],
+                "extracted_tus": len(tus),
+                "tu_sizes_kb": [round(len(_cb) / 1024.0, 1) for _, _cb, _ in tus[:16]],
+                "sample_kernels": [
+                    (k.get("name") or k.get("symbol") or "")
+                    for _, _, _ei in tus[:4]
+                    for k in (_ei.get("kernels") or [])[:6]
+                ][:24],
+            })
     if not tus:
         return
     fatbin_so_unpacked += 1
@@ -2703,26 +3019,52 @@ for _item in megamoe_audit["bc_mlir_files"][:8]:
 for _item in megamoe_audit["py_json_files"][:10]:
     log(f"      MegaMoE py  : {_item['path']} ({_item['size_kb']} KB)")
 
-# Also check if MORI EP dispatch/combine device .co binaries are still missing (e.g., MORI EPv2 runtime-JIT)
-# and try CPU-only offline `hipcc --genco` compilation of MORI's dispatch_combine .hip sources if present.
-def _has_mori_ep_co():
+# Also check if MORI EP dispatch/combine device .co binaries are still missing (MORI EPv1/v2 runtime-JIT)
+# and compile targeted DeepSeek-R1 EP8 dispatch & combine TUs via CPU-only `hipcc --genco -g` (with DWARF!).
+def _has_mori_ep_phase_co(phase_kw):
     for _prio, _fp, _idx, _ib, _comp in co_candidates:
         _e = entries[_idx]
         if _e.get("role") != "mori_comm" and "mori" not in (_e.get("filename") or "").lower():
             continue
         _klist = ((_e.get("extra") or {}).get("kernels") or [])
         _hay = f"{_e.get('filename', '')} {_e.get('symbol', '')} {' '.join(_klist)}".lower()
-        if "dispatch" in _hay or "combine" in _hay:
+        if phase_kw in _hay:
             return True
     return False
 
+
+def _unbundle_hipcc_genco_bytes(raw_path, target_arch):
+    """Unbundle __CLANG_OFFLOAD_BUNDLE__ / CCOB output from `hipcc --genco` into raw AMDGPU ELF64 bytes."""
+    raw = open(raw_path, "rb").read()
+    if raw[:4] == b"\x7fELF":
+        einfo = inspect_amdgpu_co_bytes(raw)
+        if einfo.get("is_amdgpu"):
+            return raw, einfo
+    cands = []
+    cands.extend(_parse_uncompressed_clang_bundles(raw, target_arch))
+    ccob_cos, z_sl = _decompress_ccob_blocks(raw, target_arch)
+    cands.extend(ccob_cos)
+    if not cands or z_sl:
+        cands.extend(_unbundle_via_rocm_tools(raw_path, target_arch, zstd_slices=z_sl, max_cos=8))
+    for cb in cands:
+        if len(cb) > 64 and cb[:4] == b"\x7fELF":
+            einfo = inspect_amdgpu_co_bytes(cb)
+            if einfo.get("is_amdgpu") and einfo.get("kernels"):
+                return cb, einfo
+    return b"", {}
+
+
 hipcc_attempts = []
-if not _has_mori_ep_co():
+flydsl_jit_attempts = []
+_need_disp = not _has_mori_ep_phase_co("dispatch")
+_need_comb = not _has_mori_ep_phase_co("combine")
+if _need_disp or _need_comb:
     _hipcc = diag_rocm_tools["hipcc"]
     _mori_src_roots = []
     for _mr in (
-        mori_dir,
         (os.path.dirname(os.path.dirname(mori_dir)) if (mori_dir and os.path.basename(os.path.dirname(mori_dir)) == "python") else (os.path.dirname(mori_dir) if mori_dir else "")),
+        os.path.join(mori_dir, "_jit-sources") if mori_dir else "",
+        mori_dir,
         "/sgl-workspace/mori",
         "/workspace/mori",
         "/app/mori",
@@ -2731,94 +3073,181 @@ if not _has_mori_ep_co():
             _rp = os.path.realpath(_mr)
             if _rp not in _mori_src_roots:
                 _mori_src_roots.append(_rp)
-    _hip_srcs = []
-    for _root in _mori_src_roots:
-        for _dp, _dns, _fns in os.walk(_root):
-            _dns[:] = [d for d in _dns if d not in _SKIP_DIRS and d != "tests" and d != "test"]
-            for _fn in sorted(_fns):
-                _low = _fn.lower()
-                if _low.endswith((".hip", ".cu")) and any(w in (_dp.lower() + "/" + _low) for w in ("dispatch_combine", "ep_dispatch", "ep_combine")):
-                    _hip_srcs.append((_root, os.path.join(_dp, _fn)))
-    log(f"    [DIAG-MORI-JIT] No AOT MORI dispatch/combine .co found yet. hipcc={_hipcc or 'MISSING'}, mori_src_roots={_mori_src_roots}, dispatch_combine .hip files={len(_hip_srcs)}")
-    if _hipcc and _hip_srcs:
-        _hip_srcs.sort(key=lambda t: (0 if ("intranode" in t[1].lower() or "dispatch_combine" in os.path.basename(t[1]).lower()) else 1, t[1]))
-        _mori_compiled = 0
-        for _mroot, _hip_fp in _hip_srcs[:4]:
-            if _mori_compiled >= 2:
-                break
-            _out_co = os.path.join(OUT_DIR, f"_mori_jit_tmp_{_mori_compiled}.co")
-            _inc_flags = []
-            for _inc in (
-                os.path.join(_mroot, "include"),
-                os.path.join(_mroot, "src"),
-                os.path.dirname(_hip_fp),
-                "/opt/rocm/include",
-            ):
-                if os.path.isdir(_inc):
-                    _inc_flags.extend(["-I", _inc])
-            _cmd = [
-                _hipcc, "--genco", f"--offload-arch={TARGET_ARCH}", "-O2",
-                "-std=c++17", *_inc_flags, _hip_fp, "-o", _out_co,
-            ]
+
+    _mori_jit_root = next(
+        (_r for _r in _mori_src_roots if os.path.isfile(os.path.join(_r, "src", "ops", "kernels", "ep_common.hip"))),
+        "",
+    )
+    log(f"    [DIAG-MORI-JIT] Missing MORI AOT .co (dispatch={_need_disp}, combine={_need_comb}). hipcc={_hipcc or 'MISSING'}, mori_jit_root={_mori_jit_root or 'NONE'}")
+
+    _compile_jobs = []
+    if _hipcc and _mori_jit_root:
+        if _need_disp:
+            _disp_src = (
+                '#include "src/ops/kernels/ep_common.hip"\n'
+                'MORI_DEFINE_GPU_STATES\n'
+                'WRAP_BOOL_ENTRY(EpDispatchIntraNodeKernel, bf16, hip_bfloat16, false)\n'
+                'MORI_FP8_FNUZ(WRAP_BOOL_ENTRY(EpDispatchIntraNodeKernel, fp8_fnuz, __hip_fp8_e4m3_fnuz, false))\n'
+                'MORI_FP8_OCP(WRAP_BOOL_ENTRY(EpDispatchIntraNodeKernel, fp8_ocp, __hip_fp8_e4m3, false))\n'
+                'WRAP_BOOL(EpDispatchIntraNodeLLKernel, bf16, hip_bfloat16, false)\n'
+                'MORI_FP8_FNUZ(WRAP_BOOL(EpDispatchIntraNodeLLKernel, fp8_fnuz, __hip_fp8_e4m3_fnuz, false))\n'
+                'MORI_FP8_OCP(WRAP_BOOL(EpDispatchIntraNodeLLKernel, fp8_ocp, __hip_fp8_e4m3, false))\n'
+            )
+            _compile_jobs.append(("dispatch", f"mori_ep_intranode_dispatch_{TARGET_ARCH}_jit.co", _disp_src, "src/ops/kernels/ep_intranode.hip (targeted dispatch)"))
+        if _need_comb:
+            _comb_src = (
+                '#include "src/ops/kernels/ep_common.hip"\n'
+                'MORI_DEFINE_GPU_STATES\n'
+                'WRAP_BOOL3_ENTRY(EpCombineIntraNodeKernel, bf16_p2p, hip_bfloat16, true, false, false)\n'
+                'WRAP_BOOL3_ENTRY(EpCombineIntraNodeKernel, bf16_nop2p, hip_bfloat16, false, false, false)\n'
+                'MORI_FP8_ANY(WRAP_BOOL4_ENTRY(EpCombineIntraNodeKernel, bf16_nop2p_fp8_blockwise, hip_bfloat16, false, false, false, true))\n'
+            )
+            _compile_jobs.append(("combine", f"mori_ep_intranode_combine_{TARGET_ARCH}_jit.co", _comb_src, "src/ops/kernels/ep_intranode.hip (targeted combine)"))
+
+        def _run_mori_compile(job):
+            _phase, _co_fn, _src_code, _origin_label = job
+            _src_fp = os.path.join(OUT_DIR, f"_mori_jit_{_phase}_{os.getpid()}.hip")
+            _out_hsaco = os.path.join(OUT_DIR, f"_mori_jit_{_phase}_{os.getpid()}.hsaco")
+            _t0 = time.time()
             try:
-                _res = subprocess.run(_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=False)
+                with open(_src_fp, "w", encoding="utf-8") as _sf:
+                    _sf.write(_src_code)
+                _inc_flags = []
+                for _inc in (os.path.join(_mori_jit_root, "include"), _mori_jit_root, "/opt/rocm/include"):
+                    if os.path.isdir(_inc):
+                        _inc_flags.extend(["-I", _inc])
+                _extra_defs = ["-DHIP_ENABLE_GFX950_OCP_BUILTINS=1"] if "gfx950" in TARGET_ARCH else []
+                _cmd = [
+                    _hipcc, "--genco", f"--offload-arch={TARGET_ARCH}",
+                    "-std=c++17", "-O2", "-g",
+                    "-D__HIP_PLATFORM_AMD__", "-DHIP_ENABLE_WARP_SYNC_BUILTINS",
+                    *_extra_defs, *_inc_flags, _src_fp, "-o", _out_hsaco,
+                ]
+                _res = subprocess.run(_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=150, check=False)
                 _err_snip = (_res.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()[:8]
+                _dt = round(time.time() - _t0, 2)
+                if _res.returncode == 0 and os.path.isfile(_out_hsaco) and os.path.getsize(_out_hsaco) > 64:
+                    _co_bytes, _einfo = _unbundle_hipcc_genco_bytes(_out_hsaco, TARGET_ARCH)
+                    if _co_bytes and _einfo.get("kernels"):
+                        return (True, _phase, _co_fn, _origin_label, _co_bytes, _einfo, _dt, [])
+                    return (False, _phase, _co_fn, _origin_label, b"", {}, _dt, ["no_amdgpu_kernels_after_unbundle"])
+                return (False, _phase, _co_fn, _origin_label, b"", {}, _dt, _err_snip)
+            except Exception as _exc:
+                return (False, _phase, _co_fn, _origin_label, b"", {}, round(time.time() - _t0, 2), [str(_exc)])
+            finally:
+                for _tmp in (_src_fp, _out_hsaco):
+                    try:
+                        if os.path.exists(_tmp):
+                            os.unlink(_tmp)
+                    except OSError:
+                        pass
+
+        with ThreadPoolExecutor(max_workers=max(1, len(_compile_jobs))) as _pool:
+            _results = list(_pool.map(_run_mori_compile, _compile_jobs))
+        for _ok, _phase, _co_fn, _origin_label, _co_bytes, _einfo, _dt, _err_snip in _results:
+            if _ok:
+                _fmeta, _psym, _comp = _classify_fatbin_tu(_co_fn, _einfo)
+                _k_names = [k.get("name") or k.get("symbol") or "" for k in _einfo["kernels"] if (k.get("name") or k.get("symbol"))]
+                _fentry = {
+                    "id": f"{CATALOG_ID}:mori_jit:{len(entries)}",
+                    "filename": _co_fn,
+                    "arch": TARGET_ARCH,
+                    "role": "mori_comm",
+                    "precision": "fp8" if _phase == "dispatch" else "bf16",
+                    "source": "mori_hipcc_jit_co",
+                    "rel_path": "",
+                    "origin_path": _origin_label,
+                    "has_binary": False,
+                    "tile_m": 0, "tile_n": 0, "tile_k": 0, "split_k": False,
+                    "head_dim": 0, "q_seqlen": 0, "gqa_ratio": 0,
+                    "size_bytes": len(_co_bytes),
+                    "sha256": "",
+                    "symbol": _psym or (_k_names[0] if _k_names else ""),
+                    "has_dwarf": bool(_einfo.get("has_dwarf")),
+                    "lds_bytes": int(_einfo.get("lds_bytes", 0)),
+                    "vgpr_count": int(_einfo.get("vgpr_count", 0)),
+                    "sgpr_count": int(_einfo.get("sgpr_count", 0)),
+                    "wave_size": int(_einfo.get("wave_size", 64) or 64),
+                    "max_flat_workgroup_size": int(_einfo.get("max_flat_workgroup_size", 0)),
+                    "reqd_workgroup_size": list(_einfo.get("reqd_workgroup_size") or []),
+                    "kernarg_segment_size": int(_einfo.get("kernarg_segment_size", 0)),
+                    "waves_per_block": int(_einfo.get("waves_per_block", 0)),
+                    "extra": {
+                        "source_kind": "hipcc_offline_jit",
+                        "mori_phase": _phase,
+                        "origin_source": _origin_label,
+                        "kernel_count": len(_k_names),
+                        "kernels": _k_names[:64],
+                        "compile_elapsed_s": _dt,
+                    },
+                }
+                _fidx = len(entries)
+                entries.append(_fentry)
+                co_candidates.append((230, None, _fidx, _co_bytes, _comp))
+                hipcc_attempts.append({"phase": _phase, "file": _co_fn, "ok": True, "kernels": len(_k_names), "has_dwarf": bool(_einfo.get("has_dwarf")), "size_kb": round(len(_co_bytes) / 1024.0, 1), "elapsed_s": _dt})
+                log(f"    [DIAG-MORI-JIT] Compiled via CPU hipcc --genco -g in {_dt}s: {_co_fn} ({len(_k_names)} kernels, dwarf={_einfo.get('has_dwarf')}, {len(_co_bytes)/1024:.1f} KB)")
+            else:
+                hipcc_attempts.append({"phase": _phase, "file": _co_fn, "ok": False, "elapsed_s": _dt, "stderr_head": _err_snip})
+                log(f"    [DIAG-MORI-JIT] hipcc failed on {_co_fn} ({_dt}s): {' | '.join(_err_snip[:3])}")
+    elif _hipcc:
+        # Fallback: scan for standalone ep_*.hip files if ep_common.hip layout is different
+        _hip_srcs = []
+        for _root in _mori_src_roots:
+            for _dp, _dns, _fns in os.walk(_root):
+                _dns[:] = [d for d in _dns if d not in _SKIP_DIRS and d != "tests" and d != "test"]
+                for _fn in sorted(_fns):
+                    _low = _fn.lower()
+                    if _low.endswith((".hip", ".cu")) and any(w in (_dp.lower() + "/" + _low) for w in ("ep_intranode", "ep_internode", "ep_async_ll", "ep_local_expert_count", "dispatch_combine", "ep_dispatch", "ep_combine")):
+                        _hip_srcs.append((_root, os.path.join(_dp, _fn)))
+        for _mroot, _hip_fp in _hip_srcs[:2]:
+            _out_co = os.path.join(OUT_DIR, f"_mori_jit_fb_{os.getpid()}.hsaco")
+            try:
+                _res = subprocess.run(
+                    [_hipcc, "--genco", f"--offload-arch={TARGET_ARCH}", "-O2", "-g", "-std=c++17", "-D__HIP_PLATFORM_AMD__", "-DHIP_ENABLE_WARP_SYNC_BUILTINS", f"-I{os.path.join(_mroot, 'include')}", f"-I{_mroot}", _hip_fp, "-o", _out_co],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=False,
+                )
                 if _res.returncode == 0 and os.path.isfile(_out_co) and os.path.getsize(_out_co) > 64:
-                    _co_bytes = open(_out_co, "rb").read()
-                    _einfo = inspect_amdgpu_co_bytes(_co_bytes)
-                    if _einfo.get("is_amdgpu") and _einfo.get("kernels"):
+                    _co_bytes, _einfo = _unbundle_hipcc_genco_bytes(_out_co, TARGET_ARCH)
+                    if _co_bytes and _einfo.get("kernels"):
                         _fmeta, _psym, _comp = _classify_fatbin_tu(os.path.basename(_hip_fp), _einfo)
                         _k_names = [k.get("name") or k.get("symbol") or "" for k in _einfo["kernels"] if (k.get("name") or k.get("symbol"))]
-                        _stem = os.path.splitext(os.path.basename(_hip_fp))[0]
-                        _co_fn = f"mori_{_stem}_{TARGET_ARCH}_jit.co"
-                        _fentry = {
-                            "id": f"{CATALOG_ID}:mori_jit:{len(entries)}",
-                            "filename": _co_fn,
-                            "arch": TARGET_ARCH,
-                            "role": "mori_comm",
-                            "precision": _fmeta.get("precision") or "bf16",
-                            "source": "mori_hipcc_jit_co",
-                            "rel_path": "",
-                            "origin_path": os.path.relpath(_hip_fp, _mroot),
-                            "has_binary": False,
-                            "tile_m": 0, "tile_n": 0, "tile_k": 0, "split_k": 1,
-                            "head_dim": 0, "q_seqlen": 0, "gqa_ratio": 0,
-                            "size_bytes": len(_co_bytes),
-                            "sha256": "",
-                            "symbol": _psym or (_k_names[0] if _k_names else ""),
-                            "has_dwarf": bool(_einfo.get("has_dwarf")),
-                            "lds_bytes": int(_einfo.get("lds_bytes", 0)),
-                            "vgpr_count": int(_einfo.get("vgpr_count", 0)),
-                            "sgpr_count": int(_einfo.get("sgpr_count", 0)),
-                            "wave_size": int(_einfo.get("wave_size", 64) or 64),
-                            "extra": {
-                                "source_kind": "hipcc_offline_jit",
-                                "origin_source": os.path.basename(_hip_fp),
-                                "kernel_count": len(_k_names),
-                                "kernels": _k_names[:64],
-                            },
-                        }
+                        _co_fn = f"mori_{os.path.splitext(os.path.basename(_hip_fp))[0]}_{TARGET_ARCH}_jit.co"
                         _fidx = len(entries)
-                        entries.append(_fentry)
-                        co_candidates.append((210, None, _fidx, _co_bytes, _comp))
-                        _mori_compiled += 1
-                        hipcc_attempts.append({"file": _hip_fp, "ok": True, "kernels": len(_k_names), "size_kb": round(len(_co_bytes) / 1024.0, 1)})
-                        log(f"    [DIAG-MORI-JIT] Compiled via CPU hipcc --genco: {_co_fn} ({len(_k_names)} kernels, {len(_co_bytes)/1024:.1f} KB)")
-                    else:
-                        hipcc_attempts.append({"file": _hip_fp, "ok": False, "rc": 0, "reason": "no_amdgpu_kernels_in_output"})
-                        log(f"    [DIAG-MORI-JIT] hipcc succeeded on {_hip_fp} but output had 0 AMDGPU kernels.")
-                else:
-                    hipcc_attempts.append({"file": _hip_fp, "ok": False, "rc": _res.returncode, "stderr_head": _err_snip})
-                    log(f"    [DIAG-MORI-JIT] hipcc failed (rc={_res.returncode}) on {_hip_fp}: {' | '.join(_err_snip[:3])}")
+                        entries.append({
+                            "id": f"{CATALOG_ID}:mori_jit:{_fidx}", "filename": _co_fn, "arch": TARGET_ARCH,
+                            "role": "mori_comm", "precision": _fmeta.get("precision") or "bf16",
+                            "source": "mori_hipcc_jit_co", "rel_path": "", "origin_path": os.path.relpath(_hip_fp, _mroot),
+                            "has_binary": False, "tile_m": 0, "tile_n": 0, "tile_k": 0, "split_k": False,
+                            "head_dim": 0, "q_seqlen": 0, "gqa_ratio": 0, "size_bytes": len(_co_bytes),
+                            "sha256": "", "symbol": _psym or (_k_names[0] if _k_names else ""),
+                            "has_dwarf": bool(_einfo.get("has_dwarf")), "lds_bytes": int(_einfo.get("lds_bytes", 0)),
+                            "vgpr_count": int(_einfo.get("vgpr_count", 0)), "sgpr_count": int(_einfo.get("sgpr_count", 0)),
+                            "wave_size": int(_einfo.get("wave_size", 64) or 64),
+                            "extra": {"source_kind": "hipcc_offline_jit", "kernel_count": len(_k_names), "kernels": _k_names[:64]},
+                        })
+                        co_candidates.append((230, None, _fidx, _co_bytes, _comp))
+                        hipcc_attempts.append({"file": _hip_fp, "ok": True, "kernels": len(_k_names)})
             except Exception as _exc:
                 hipcc_attempts.append({"file": _hip_fp, "ok": False, "error": str(_exc)})
-                log(f"    [DIAG-MORI-JIT] hipcc exception on {_hip_fp}: {_exc}")
             finally:
                 try:
                     if os.path.exists(_out_co):
                         os.unlink(_out_co)
                 except OSError:
                     pass
+
+# Probe whether FlyDSL MegaMoE dispatch/combine kernel module can be imported CPU-only (no GPU)
+if flydsl_dir or (host_launch_specs.get("io", {}).get("flydsl_megamoe", {}).get("present")):
+    try:
+        if aiter_dir:
+            _aiter_p = os.path.dirname(aiter_dir)
+            if _aiter_p not in sys.path:
+                sys.path.insert(0, _aiter_p)
+        from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_kernel as _fk_mod  # noqa: F401
+        flydsl_jit_attempts.append({"component": "flydsl_dispatch_combine_intranode_kernel", "ok": True, "note": "importable on CPU; requires live GPU arch/shape tensor args to emit HSACO"})
+    except Exception as _fe:
+        flydsl_jit_attempts.append({"component": "flydsl_dispatch_combine_intranode_kernel", "ok": False, "error": str(_fe)[:240]})
+        log(f"    [DIAG-FLYDSL-JIT] CPU-only FlyDSL import unavailable: {str(_fe)[:180]}")
 
 log(f"  Indexed {len(entries)} {TARGET_ARCH} kernels ({len(co_candidates)} .co/.hsaco candidates, {fatbin_extracted} fatbin .co TUs unbundled from {fatbin_so_unpacked} .so/.a libs, {so_scanned} .so/.a scanned, {skipped_wrong_arch} non-{TARGET_ARCH} skipped)")
 
@@ -2962,10 +3391,26 @@ for e in entries:
         packed_role_counts[e["role"]] = packed_role_counts.get(e["role"], 0) + 1
 
 skipped_comm_candidates = []
+_packed_shas = set(seen_sha) if PACK_MODE in ("curated", "full") and co_candidates else set()
+_packed_fn_set = {e.get("filename") for e in entries if e.get("has_binary")}
 for _prio, _fp, _idx, _ib, _comp in co_candidates:
     _e = entries[_idx]
     if _e.get("has_binary"):
         continue
+    # Skip duplicates whose content SHA or filename is already packed
+    if _e.get("filename") in _packed_fn_set:
+        continue
+    try:
+        if _ib is not None:
+            _cand_sha = hashlib.sha256(_ib).hexdigest()
+            if _cand_sha in _packed_shas:
+                continue
+        elif _fp and os.path.isfile(_fp):
+            _cand_sha = hashlib.sha256(open(_fp, "rb").read()).hexdigest()
+            if _cand_sha in _packed_shas:
+                continue
+    except Exception:
+        pass
     _hay = f"{_e.get('filename', '')} {_e.get('role', '')} {_e.get('symbol', '')}".lower()
     if any(w in _hay for w in ("mori", "megamoe", "mega_moe", "flydsl", "dispatch", "combine", "allreduce")):
         skipped_comm_candidates.append({
@@ -2976,14 +3421,23 @@ for _prio, _fp, _idx, _ib, _comp in co_candidates:
         })
 
 diag_verdict = []
+_mori_jit_ok = [a for a in hipcc_attempts if a.get("ok")]
 _mori_fb_total = sum(float(x.get("fatbin_mb") or 0) for x in mori_audit["so_a_files"])
-if mori_audit["co_files"]:
+if _mori_jit_ok:
+    _jit_desc = ", ".join(f"{a.get('file')} ({a.get('kernels', 0)}k, dwarf={a.get('has_dwarf', False)})" for a in _mori_jit_ok)
+    diag_verdict.append(f"Compiled {len(_mori_jit_ok)} MORI EP dispatch/combine .co binary(s) via CPU-only hipcc --genco -g: {_jit_desc}.")
+elif mori_audit["co_files"]:
     diag_verdict.append(f"Image contains {len(mori_audit['co_files'])} prebuilt MORI .co/.hsaco file(s).")
 elif _mori_fb_total > 0:
     diag_verdict.append(f"MORI .so libraries contain {_mori_fb_total:.2f} MB total .hip_fatbin across {len(mori_audit['so_a_files'])} libs.")
 else:
     diag_verdict.append(
-        f"Image has {len(mori_audit['so_a_files'])} MORI .so/.a libs with 0 MB AOT .hip_fatbin (only host/JIT runtime) and {len(mori_audit['hip_cu_files'])} dispatch/combine source files — MORI EP kernels are runtime-JIT compiled, NOT precompiled .co in the image."
+        f"Image has {len(mori_audit['so_a_files'])} MORI .so/.a libs with 0 MB AOT .hip_fatbin and offline hipcc compilation did not succeed."
+    )
+_mt = host_launch_specs["io"]["mori_ep"]["tuning_tables"]
+if _mt["dispatch"] or _mt["combine"]:
+    diag_verdict.append(
+        f"Extracted {len(_mt['dispatch'])} MORI dispatch and {len(_mt['combine'])} combine tuning rules from {len(_mt['files'])} JSON files."
     )
 _mega_fb_total = sum(float(x.get("fatbin_mb") or 0) for x in megamoe_audit["so_a_files"])
 if megamoe_audit["co_files"] or _mega_fb_total > 0:
@@ -3026,6 +3480,7 @@ ingest_diagnostics = {
         "py_json_files": megamoe_audit["py_json_files"][:15],
     },
     "hipcc_attempts": hipcc_attempts,
+    "flydsl_jit_attempts": flydsl_jit_attempts,
     "packing_skips": skip_stats,
     "skipped_comm_candidates": skipped_comm_candidates[:20],
     "verdict": diag_verdict,
@@ -3033,7 +3488,7 @@ ingest_diagnostics = {
 
 catalog_meta = {
     "schema": "hsim.image_catalog.v1",
-    "extractor_version": "1.7.1",
+    "extractor_version": "1.8.0",
     "pack_kind": "image_ingest",
     "catalog_id": CATALOG_ID,
     "image_ref": IMAGE_REF,
@@ -3130,9 +3585,12 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 OUT_DIR = sys.argv[1]
 OUT_BASENAME = sys.argv[2]
@@ -3394,6 +3852,79 @@ if any(r in wanted_roles and r not in satisfied_roles for r in ("mori_comm", "co
                     if any(kw in haystack for kw in role_keywords(r)):
                         fatbin_unbundled += 1
                         _pack_co_bytes(raw_bytes, f"{stem_base}_tu{tu_idx}_{TARGET_ARCH}_fb.co", r, "model_bind_fatbin_co", symbol=(k_names[0] if k_names else ""), elf_info=einfo)
+
+# Backfill MORI EP dispatch & combine via CPU-only hipcc --genco -g if still missing
+_bind_hipcc = _find_rocm_tool(("hipcc",))
+if "mori_comm" in wanted_roles and _bind_hipcc:
+    _have_disp = any("dispatch" in (e.get("filename", "") + " " + e.get("symbol", "")).lower() for e in entries if e.get("role") == "mori_comm")
+    _have_comb = any("combine" in (e.get("filename", "") + " " + e.get("symbol", "")).lower() for e in entries if e.get("role") == "mori_comm")
+    _mori_jit_root = ""
+    for _cand_r in (
+        (os.path.dirname(os.path.dirname(mori_d)) if (mori_d and os.path.basename(os.path.dirname(mori_d)) == "python") else (os.path.dirname(mori_d) if mori_d else "")),
+        os.path.join(mori_d, "_jit-sources") if mori_d else "",
+        "/sgl-workspace/mori", "/workspace/mori", "/app/mori",
+    ):
+        if _cand_r and os.path.isfile(os.path.join(_cand_r, "src", "ops", "kernels", "ep_common.hip")):
+            _mori_jit_root = os.path.realpath(_cand_r)
+            break
+    if _mori_jit_root and (not _have_disp or not _have_comb):
+        _jobs = []
+        if not _have_disp:
+            _jobs.append(("dispatch", f"mori_ep_intranode_dispatch_{TARGET_ARCH}_jit.co",
+                '#include "src/ops/kernels/ep_common.hip"\nMORI_DEFINE_GPU_STATES\n'
+                'WRAP_BOOL_ENTRY(EpDispatchIntraNodeKernel, bf16, hip_bfloat16, false)\n'
+                'MORI_FP8_FNUZ(WRAP_BOOL_ENTRY(EpDispatchIntraNodeKernel, fp8_fnuz, __hip_fp8_e4m3_fnuz, false))\n'
+                'MORI_FP8_OCP(WRAP_BOOL_ENTRY(EpDispatchIntraNodeKernel, fp8_ocp, __hip_fp8_e4m3, false))\n'
+                'WRAP_BOOL(EpDispatchIntraNodeLLKernel, bf16, hip_bfloat16, false)\n'
+                'MORI_FP8_FNUZ(WRAP_BOOL(EpDispatchIntraNodeLLKernel, fp8_fnuz, __hip_fp8_e4m3_fnuz, false))\n'
+                'MORI_FP8_OCP(WRAP_BOOL(EpDispatchIntraNodeLLKernel, fp8_ocp, __hip_fp8_e4m3, false))\n'))
+        if not _have_comb:
+            _jobs.append(("combine", f"mori_ep_intranode_combine_{TARGET_ARCH}_jit.co",
+                '#include "src/ops/kernels/ep_common.hip"\nMORI_DEFINE_GPU_STATES\n'
+                'WRAP_BOOL3_ENTRY(EpCombineIntraNodeKernel, bf16_p2p, hip_bfloat16, true, false, false)\n'
+                'WRAP_BOOL3_ENTRY(EpCombineIntraNodeKernel, bf16_nop2p, hip_bfloat16, false, false, false)\n'
+                'MORI_FP8_ANY(WRAP_BOOL4_ENTRY(EpCombineIntraNodeKernel, bf16_nop2p_fp8_blockwise, hip_bfloat16, false, false, false, true))\n'))
+        def _bind_compile(job):
+            _ph, _fn, _src = job
+            _sp = os.path.join(OUT_DIR, f"_bind_mori_{_ph}_{os.getpid()}.hip")
+            _op = os.path.join(OUT_DIR, f"_bind_mori_{_ph}_{os.getpid()}.hsaco")
+            try:
+                open(_sp, "w", encoding="utf-8").write(_src)
+                _extra = ["-DHIP_ENABLE_GFX950_OCP_BUILTINS=1"] if "gfx950" in TARGET_ARCH else []
+                _r = subprocess.run(
+                    [_bind_hipcc, "--genco", f"--offload-arch={TARGET_ARCH}", "-std=c++17", "-O2", "-g",
+                     "-D__HIP_PLATFORM_AMD__", "-DHIP_ENABLE_WARP_SYNC_BUILTINS", *_extra,
+                     "-I", os.path.join(_mori_jit_root, "include"), "-I", _mori_jit_root, _sp, "-o", _op],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=150, check=False,
+                )
+                if _r.returncode == 0 and os.path.isfile(_op) and os.path.getsize(_op) > 64:
+                    _raw = open(_op, "rb").read()
+                    _cands = [ _raw ] if _raw[:4] == b"\x7fELF" else (
+                        _parse_uncompressed_clang_bundles(_raw, TARGET_ARCH)
+                        + _decompress_ccob_blocks(_raw, TARGET_ARCH)[0]
+                        + _unbundle_via_rocm_tools(_op, TARGET_ARCH, max_cos=8)
+                    )
+                    for _cb in _cands:
+                        if _cb[:4] == b"\x7fELF":
+                            _ei = inspect_amdgpu_co_bytes(_cb)
+                            if _ei.get("is_amdgpu") and _ei.get("kernels"):
+                                return (_fn, _cb, _ei)
+            except Exception:
+                pass
+            finally:
+                for _t in (_sp, _op):
+                    try:
+                        if os.path.exists(_t):
+                            os.unlink(_t)
+                    except OSError:
+                        pass
+            return None
+        with ThreadPoolExecutor(max_workers=max(1, len(_jobs))) as _pool:
+            for _res in _pool.map(_bind_compile, _jobs):
+                if _res:
+                    _fn, _cb, _ei = _res
+                    _knames = [k.get("name") or k.get("symbol") or "" for k in _ei["kernels"]]
+                    _pack_co_bytes(_cb, _fn, "mori_comm", "mori_hipcc_jit_co", symbol=(_knames[0] if _knames else ""), elf_info=_ei)
 
 # 2. Optional CPU-only Triton AOT compilation for still-missing glue kernels
 triton_compiled = []

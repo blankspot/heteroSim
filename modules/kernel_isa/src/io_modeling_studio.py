@@ -737,6 +737,23 @@ def _simulate_single_run(cfg: IoStudyConfig, hw: Dict[str, Any], routing: Dict[s
     # Persistent kernel & Shadow Sync audit (§7.5, §9)
     num_signals = R * (R - 1) * sync_rounds
     num_waits = num_signals
+    eff_wg_count = 256 if cfg.kernel_path == "aiter_megamoe_fused" else min(128, int(hw["cus_per_gpu"]))
+    eff_waves_per_wg = 8 if cfg.kernel_path == "aiter_megamoe_fused" else 4
+    eff_launch_source = "default_heuristic"
+    if cfg.kernel_path == "mori_ep_staged":
+        try:
+            from modules.kernel_isa.src.kernel_store import lookup_mori_launch_config
+            hw_arch = "gfx942" if "mi300" in str(cfg.hardware_id).lower() or "cdna3" in str(cfg.hardware_id).lower() else "gfx950"
+            _mc = lookup_mori_launch_config(
+                phase="dispatch", ngpu=R, batch_tokens=int(cfg.tokens_per_rank),
+                hidden_dim=int(cfg.hidden_dim), dtype=str(cfg.dtype), arch=hw_arch,
+            )
+            if _mc:
+                eff_wg_count = int(_mc["ctas"])
+                eff_waves_per_wg = int(_mc["waves_per_block"])
+                eff_launch_source = str(_mc["source"])
+        except Exception:
+            pass
     shadow_sync_audit = {
         "sync_signals_issued": num_signals,
         "sync_waits_resolved": num_waits,
@@ -745,8 +762,9 @@ def _simulate_single_run(cfg: IoStudyConfig, hw: Dict[str, Any], routing: Dict[s
         "external_event_ratio_pct": 0.0,
         "deadlock_detected": False,
         "livelock_detected": False,
-        "persistent_wg_count": 256 if cfg.kernel_path == "aiter_megamoe_fused" else min(128, int(hw["cus_per_gpu"])),
-        "waves_per_wg": 8 if cfg.kernel_path == "aiter_megamoe_fused" else 4,
+        "persistent_wg_count": eff_wg_count,
+        "waves_per_wg": eff_waves_per_wg,
+        "launch_geometry_source": eff_launch_source,
         "lds_kib_used": 154.0 if cfg.kernel_path == "aiter_megamoe_fused" else 32.0,
         "lds_kib_limit": int(hw["lds_kib_per_cu"]),
         "co_residency_blocked": cfg.kernel_path == "aiter_megamoe_fused" and int(hw["lds_kib_per_cu"]) <= 160,
@@ -892,7 +910,7 @@ def run_io_cosim_study(raw_config: Optional[Dict[str, Any]] = None) -> Dict[str,
         "speedup_vs_primary": round(alt_hw_res["total_us"] / max(0.1, primary["total_us"]), 2),
     })
 
-    # Enrich MegaMoE runs with real extracted FlyDSL MI355X EP8 tuning rules (offline JSON)
+    # Enrich MegaMoE & MORI-EP runs with real extracted tuning rules (offline JSON / Image Catalog)
     if cfg.kernel_path == "aiter_megamoe_fused":
         try:
             from modules.kernel_isa.src.io_image_extractor import lookup_flydsl_megamoe_tuning
@@ -905,6 +923,22 @@ def run_io_cosim_study(raw_config: Optional[Dict[str, Any]] = None) -> Dict[str,
                 "combine": lookup_flydsl_megamoe_tuning(
                     "combine", cfg.dtype, cfg.hidden_dim, cfg.top_k, cfg.tokens_per_rank,
                     local_expert_num=local_experts,
+                ),
+            }
+        except Exception:
+            pass
+    elif cfg.kernel_path == "mori_ep_staged":
+        try:
+            from modules.kernel_isa.src.kernel_store import lookup_mori_launch_config
+            hw_arch = "gfx942" if "mi300" in str(cfg.hardware_id).lower() or "cdna3" in str(cfg.hardware_id).lower() else "gfx950"
+            primary["extracted_tuning"] = {
+                "dispatch": lookup_mori_launch_config(
+                    phase="dispatch", ngpu=cfg.num_ranks, batch_tokens=cfg.tokens_per_rank,
+                    hidden_dim=cfg.hidden_dim, dtype=cfg.dtype, arch=hw_arch,
+                ),
+                "combine": lookup_mori_launch_config(
+                    phase="combine", ngpu=cfg.num_ranks, batch_tokens=cfg.tokens_per_rank,
+                    hidden_dim=cfg.hidden_dim, dtype=cfg.dtype, arch=hw_arch,
                 ),
             }
         except Exception:
