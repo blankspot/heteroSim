@@ -20,8 +20,13 @@ import type {
 } from '../types';
 import { validateSimulationConfig } from '../utils/simValidation';
 import { formatOrchestratorCli, parseOrchestratorCli } from '../utils/cliCodec';
+import {
+  applyFidelityPresetToConfig,
+  type ResultTabTarget,
+} from '../utils/pipelineStages';
 import { SimulatorConfigPanel } from './SimulatorConfigPanel';
 import { SimulationResultViewer } from './SimulationResultViewer';
+import { PipelineStageTracker } from './PipelineStageTracker';
 import { translatePresetLabel, useI18n } from '../i18n/I18nContext';
 
 interface SimulatorViewProps {
@@ -66,6 +71,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   const [cacheEntries, setCacheEntries] = useState<number>(0);
   const [clearingCache, setClearingCache] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
+  const [resultTab, setResultTab] = useState<ResultTabTarget>('overall');
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
 
   const generatedCli = useMemo(() => formatOrchestratorCli(config), [config]);
@@ -140,8 +146,29 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
 
   const applyPreset = (presetId: string) => {
     const found = catalog.presets.find((p) => p.id === presetId);
-    if (!found) return;
-    onConfigChange({ ...config, modes: { ...found.modes } });
+    onConfigChange(applyFidelityPresetToConfig(config, presetId, found?.modes));
+  };
+
+  const handleQuickScenario = (scenario: 'ep8-full-cycle' | 'tp8-full-cycle' | 'fast-des-preview') => {
+    if (scenario === 'fast-des-preview') {
+      const next = applyFidelityPresetToConfig(config, 'fast-des');
+      onConfigChange(next);
+      onRun(next);
+      return;
+    }
+    const targetParallel = scenario === 'tp8-full-cycle' ? 'tp8' : 'ep8';
+    const next = applyFidelityPresetToConfig(
+      {
+        ...config,
+        input_source: 'public',
+        profile: 'inferencex_dsr1_mi300x_sglang_v0519',
+        model: 'deepseek-r1-671b',
+        gpu: 'mi300x',
+        parallel: targetParallel,
+      },
+      'full-cycle'
+    );
+    onConfigChange(next);
   };
 
   const handleCopyCli = () => {
@@ -198,8 +225,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             </span>
             {orderedPresets.map((preset) => {
               const active = activePresetId === preset.id;
-              const isCycleHeavy =
-                preset.modes.kernel_isa === 'cycle' || preset.modes.serving === 'cycle';
+              const isCycleHeavy = preset.modes.kernel_isa === 'cycle';
               return (
                 <button
                   key={preset.id}
@@ -220,11 +246,34 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             })}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="text-xs font-mono text-slate-500">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1 border-r border-slate-200 pr-2">
+              <span className="text-[11px] font-medium text-slate-500 mr-0.5">
+                {t('Topology:', '并行:')}
+              </span>
+              {(['ep8', 'tp8', 'dp8ep8'] as const).map((par) => {
+                const active = config.parallel === par;
+                return (
+                  <button
+                    key={par}
+                    type="button"
+                    onClick={() => onConfigChange({ ...config, parallel: par })}
+                    className={`px-2 py-1 text-[11px] font-mono font-medium rounded transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {par.toUpperCase()}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="text-xs font-mono text-slate-500 hidden 2xl:block">
               L4={config.modes.serving} · L3={config.modes.framework_graph} · L2=
               {config.modes.kernel_isa} · L1=
-              {config.modes.kernel_isa === 'fast' ? 'analytic' : config.modes.microarch}
+              {config.modes.kernel_isa === 'fast' ? 'analytic' : config.modes.microarch} · IO=
+              {config.io_mode ?? 'scalar'}
             </div>
             <button
               type="button"
@@ -352,7 +401,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           />
         </div>
 
-        {/* Right: Latest Run Live Preview (Full Archive in Simulation Results tab) */}
+        {/* Right: Full-Cycle Pipeline Stage Tracker + Interactive Layer Result Viewer */}
         <div className="xl:col-span-7 space-y-4 min-w-0">
           {error && (
             <div
@@ -372,28 +421,41 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             </div>
           )}
 
+          <PipelineStageTracker
+            config={config}
+            loading={loading}
+            elapsedS={elapsedS}
+            progress={progress}
+            runPayload={runPayload}
+            hasError={Boolean(error)}
+            activeResultTab={resultTab}
+            onSelectResultTab={setResultTab}
+            onRunCurrent={() => onRun(config)}
+            onCancel={onCancel}
+            onQuickScenario={handleQuickScenario}
+          />
+
           {!runPayload ? (
-            <div className="bg-white border border-slate-200 rounded-lg p-8 space-y-5">
+            <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
               <div className="space-y-1">
                 <h3 className="text-sm font-semibold text-slate-900">
                   {loading
-                    ? t(`Executing 4-Layer Simulation (${elapsedS}s)...`, `正在执行 4 层端到端仿真 (${elapsedS}s)...`)
-                    : t('Ready to Run End-to-End Simulation', '就绪：运行端到端全栈仿真')}
+                    ? t(`Executing End-to-End Pipeline (${elapsedS}s)...`, `正在执行端到端仿真流水线 (${elapsedS}s)...`)
+                    : t('Full-Cycle Mainline Ready — No Run Loaded Yet', 'Full-Cycle 主线就绪 — 尚未载入仿真结果')}
                 </h3>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-600 leading-relaxed">
                   {loading
-                    ? progress?.stage ??
-                      t(
-                        'Running L4 Serving → L3 Framework → L2 Kernel ISA → L1 Microarch',
-                        '正在逐层执行：L4 推理服务 → L3 框架计算图 → L2 算子 ISA → L1 微架构'
+                    ? t(
+                        'Intermediate stage progress and live .co kernel calls are streaming in the pipeline tracker above. Results will populate automatically upon completion.',
+                        '上方流水线追踪器正在实时输出各阶段进度与 .co 算子仿真轨迹；运行完成后将自动展开每层中间过程与完整结果。'
                       )
                     : t(
-                        'Review your top-down configuration on the left (Overall → L4 Serving → L3 Framework → L2 Kernel ISA → L1 Microarch) and start the simulation.',
-                        '请在左侧自顶向下确认配置（全局 → L4 服务层 → L3 框架层 → L2 算子层 → L1 微架构层），然后启动仿真。'
+                        'Configured for highest-fidelity Full Cycle (L4 DES → L3 Strict Graph → L2 Real .co All-Loops → L1 C++ Microarch + 8-Rank IO + Stage 3.5 Microscope). Launch Full Cycle on your compute host, or click "Fast + DES Quick Preview" above for a ~2s interactive walkthrough.',
+                        '当前已按最高精度 Full Cycle 主线预设（L4 DES → L3 严格构图 → L2 真实 .co 全循环 → L1 C++ 微架构 + 8 卡 IO + Stage 3.5 显微镜）。可直接启动完整仿真，或点击上方「Fast + DES 秒级预览」在约 2 秒内体验全链路结果查看。'
                       )}
                 </p>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs border-t border-slate-100 pt-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs border-t border-slate-100 pt-3">
                 <div>
                   <div className="text-slate-500">{t('Target Workload', '目标负载')}</div>
                   <div className="font-mono font-semibold text-slate-900 mt-0.5">
@@ -403,26 +465,40 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 <div>
                   <div className="text-slate-500">{t('Cluster & Parallelism', '集群与并行策略')}</div>
                   <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                    {config.gpu.toUpperCase()} · {config.parallel} · {config.deployment_mode}
+                    {config.gpu.toUpperCase()} · {config.parallel.toUpperCase()} · {config.deployment_mode}
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-500">{t('Stack Fidelity (L4 → L1)', '分层保真度 (L4 → L1)')}</div>
+                  <div className="text-slate-500">{t('IO & Microscope', 'IO 与微观显微镜')}</div>
                   <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                    {config.modes.serving} / {config.modes.framework_graph} / {config.modes.kernel_isa} /{' '}
-                    {config.modes.kernel_isa === 'fast' ? 'analytic' : config.modes.microarch}
+                    IO={config.io_mode ?? 'scalar'} ·{' '}
+                    {config.with_microscope || config.strict_layer_trace ? '4b/4c/4d ON' : '4b/4c/4d OFF'}
                   </div>
                 </div>
               </div>
               {!loading && (
-                <div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button
                     type="button"
                     onClick={() => onRun(config)}
-                    className="h-9 px-4 inline-flex items-center gap-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md"
+                    className={`h-9 px-4 inline-flex items-center gap-2 text-xs font-medium text-white rounded-md transition-colors ${
+                      activePresetId === 'full-cycle'
+                        ? 'bg-rose-700 hover:bg-rose-800'
+                        : 'bg-slate-900 hover:bg-slate-800'
+                    }`}
                   >
                     <Play className="w-3.5 h-3.5" />
-                    {t('Run 4-Layer Simulation', '运行 4 层全栈仿真')}
+                    {activePresetId === 'full-cycle'
+                      ? t('Run Full Cycle Simulation', '运行 Full Cycle 全周期仿真')
+                      : t('Run 4-Layer Simulation', '运行 4 层全栈仿真')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenResultsHistory()}
+                    className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md"
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    {t('Browse Saved Runs', '查看历史归档')}
                   </button>
                 </div>
               )}
@@ -431,12 +507,15 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             <SimulationResultViewer
               catalog={catalog}
               runPayload={runPayload}
+              activeTab={resultTab}
+              onTabChange={setResultTab}
+              onSwitchToFullCycle={() => applyPreset('full-cycle')}
               onOpenStandaloneLayer={onOpenStandaloneLayer}
               headerAction={
                 <button
                   type="button"
                   onClick={() => onOpenResultsHistory(runPayload.run_id)}
-                  className="px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded inline-flex items-center gap-1 whitespace-nowrap"
+                  className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded inline-flex items-center gap-1 whitespace-nowrap"
                 >
                   {t('Open Full Results', '查看完整报告')}
                   <ArrowUpRight className="w-3 h-3" />

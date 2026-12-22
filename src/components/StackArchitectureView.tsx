@@ -580,10 +580,10 @@ function getWorkflowSteps(lang: Lang) {
       },
       {
         num: '2',
-        title: '运行 4 层端到端仿真',
-        desc: '选择 Fast + DES 或 Cycle .co 精度并扫描并发曲线',
-        actionLabel: '立即快速运行',
-        targetTab: 'run' as const,
+        title: '运行 Full Cycle 全周期主线',
+        desc: '以全周期精确模式复现微架构与 8 卡 IO，亦支持 Fast + DES 快速预览',
+        actionLabel: '打开全周期工作台',
+        targetTab: 'simulator' as const,
       },
       {
         num: '3',
@@ -611,10 +611,10 @@ function getWorkflowSteps(lang: Lang) {
     },
     {
       num: '2',
-      title: 'Run 4-Layer Simulation',
-      desc: 'Pick Fast + DES or Cycle .co fidelity and sweep concurrency',
-      actionLabel: 'Quick Run Now',
-      targetTab: 'run' as const,
+      title: 'Run Full-Cycle Mainline',
+      desc: 'Reproduce microarch & 8-rank IO in Full Cycle, or switch to Fast + DES',
+      actionLabel: 'Open Full-Cycle Workbench',
+      targetTab: 'simulator' as const,
     },
     {
       num: '3',
@@ -741,12 +741,12 @@ export const StackArchitectureView: React.FC<StackArchitectureViewProps> = ({
               type="button"
               disabled={simLoading}
               onClick={onRunQuickSim}
-              className="h-9 px-4 inline-flex items-center gap-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap"
+              className="h-9 px-4 inline-flex items-center gap-2 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap"
             >
               <Play className="w-3.5 h-3.5" />
               {simLoading
                 ? t('Running Simulation...', '仿真运行中...')
-                : t('Run 4-Layer Simulation', '运行 4 层全栈仿真')}
+                : t('Run Current Pipeline', '运行当前仿真流水线')}
             </button>
           </div>
         </div>
@@ -758,8 +758,7 @@ export const StackArchitectureView: React.FC<StackArchitectureViewProps> = ({
               key={step.num}
               type="button"
               onClick={() => {
-                if (step.targetTab === 'run') onRunQuickSim();
-                else if (step.targetTab === 'layers') onNavigateTab('layers', { standaloneLayer: 'l4' });
+                if (step.targetTab === 'layers') onNavigateTab('layers', { standaloneLayer: 'l4' });
                 else onNavigateTab(step.targetTab);
               }}
               className="text-left p-3.5 rounded-md border border-slate-200 hover:border-slate-400 hover:bg-slate-50/70 transition-colors flex flex-col justify-between gap-2.5 group"

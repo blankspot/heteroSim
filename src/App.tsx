@@ -42,6 +42,7 @@ import {
   INDUSTRY_WORKLOAD_BUCKETS,
 } from './utils/hwPresets';
 import { validateSimulationConfig } from './utils/simValidation';
+import { classifyFidelityProfile, FULL_CYCLE_DEFAULTS } from './utils/pipelineStages';
 import { LanguageToggle, useI18n } from './i18n/I18nContext';
 
 type TabId =
@@ -65,27 +66,13 @@ interface NavItemDef {
 
 const NAV_SECTIONS: Array<{ title: string; titleZh: string; items: NavItemDef[] }> = [
   {
-    title: 'Guide',
-    titleZh: '概览与引导',
-    items: [
-      {
-        id: 'overview',
-        label: 'Architecture & Guide',
-        labelZh: '架构与使用指南',
-        section: 'Guide',
-        sectionZh: '概览与引导',
-        icon: Compass,
-      },
-    ],
-  },
-  {
     title: 'Simulation',
     titleZh: '仿真工作台',
     items: [
       {
         id: 'simulator',
-        label: 'E2E Simulator',
-        labelZh: '端到端仿真器',
+        label: 'Full-Cycle E2E',
+        labelZh: '全周期端到端仿真',
         section: 'Simulation',
         sectionZh: '仿真工作台',
         icon: SlidersHorizontal,
@@ -105,6 +92,20 @@ const NAV_SECTIONS: Array<{ title: string; titleZh: string; items: NavItemDef[] 
         section: 'Simulation',
         sectionZh: '仿真工作台',
         icon: Cpu,
+      },
+    ],
+  },
+  {
+    title: 'Guide',
+    titleZh: '概览与引导',
+    items: [
+      {
+        id: 'overview',
+        label: 'Architecture & Guide',
+        labelZh: '架构与使用指南',
+        section: 'Guide',
+        sectionZh: '概览与引导',
+        icon: Compass,
       },
     ],
   },
@@ -208,9 +209,9 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
   precision: 'auto',
   kv_dtype: 'auto',
   modes: {
-    framework_graph: 'fast',
-    kernel_isa: 'fast',
-    microarch: 'fast',
+    framework_graph: 'cycle',
+    kernel_isa: 'cycle',
+    microarch: 'cycle',
     serving: 'cycle',
   },
   workload_buckets: [INDUSTRY_WORKLOAD_BUCKETS[1]], // InferenceX 8K / 1K
@@ -230,10 +231,13 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
   image_catalog_id: '',
   manifest_path: '',
   cache_json: '',
-  io_mode: 'scalar',
-  io_algo: 'auto',
-  enable_cosim: false,
-  fabric_topology: false,
+  io_mode: FULL_CYCLE_DEFAULTS.io_mode ?? 'microarch',
+  io_algo: FULL_CYCLE_DEFAULTS.io_algo ?? 'autotune',
+  enable_cosim: true,
+  fabric_topology: true,
+  all_loops: true,
+  with_microscope: true,
+  strict_layer_trace: true,
   l2_warm_residency: true,
   multi_stream_overlap: true,
   addrstream_path: '',
@@ -265,7 +269,7 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
 
 export function App() {
   const { isZh, t } = useI18n();
-  const [activeTab, setActiveTab] = useState<TabId>('overview');
+  const [activeTab, setActiveTab] = useState<TabId>('simulator');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [standaloneLayer, setStandaloneLayer] = useState<StandaloneLayerId>('l4');
@@ -537,7 +541,27 @@ export function App() {
       }
     })();
 
-    runSimulation(DEFAULT_SIM_CONFIG);
+    // Load the most recent saved run if available instead of auto-launching a heavy Full Cycle run
+    (async () => {
+      try {
+        const listResp = await fetch('/api/runs');
+        if (!listResp.ok) return;
+        const listData = await listResp.json();
+        const runs = Array.isArray(listData?.runs) ? listData.runs : [];
+        if (runs.length === 0 || !active) return;
+        const latestRunId = runs[0]?.run_id;
+        if (!latestRunId) return;
+        const runResp = await fetch(`/api/runs/${encodeURIComponent(latestRunId)}`);
+        if (!runResp.ok) return;
+        const payload = (await runResp.json()) as SimulationRunPayload;
+        if (active && payload?.report) {
+          setSimRunPayload((prev) => prev ?? payload);
+        }
+      } catch {
+        // non-fatal: user starts cleanly with Full-Cycle blueprint
+      }
+    })();
+
     loadSavedAlignment();
 
     return () => {
@@ -549,7 +573,7 @@ export function App() {
       compareAbortRef.current?.abort();
       alignmentAbortRef.current?.abort();
     };
-  }, [runSimulation, loadSavedAlignment]);
+  }, [loadSavedAlignment]);
 
   const activeNavItem = ALL_NAV_ITEMS.find((n) => n.id === activeTab) ?? ALL_NAV_ITEMS[0];
   const activeNavLabel = isZh ? activeNavItem.labelZh : activeNavItem.label;
@@ -616,6 +640,8 @@ export function App() {
     () => validateSimulationConfig(simConfig, catalog).filter((i) => i.severity === 'error').length,
     [simConfig, catalog]
   );
+
+  const activeFidelity = useMemo(() => classifyFidelityProfile(simConfig), [simConfig]);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex">
@@ -766,19 +792,25 @@ export function App() {
                 setActiveTab('simulator');
                 runSimulation(simConfig);
               }}
-              className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
+              className={`h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-white disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                activeFidelity.isFullCycle
+                  ? 'bg-rose-700 hover:bg-rose-800'
+                  : 'bg-slate-900 hover:bg-slate-800'
+              }`}
             >
               <Play className="w-3.5 h-3.5" />
               {simLoading
                 ? t(`Running (${simElapsedS}s)...`, `运行中 (${simElapsedS}s)...`)
                 : simBlockingErrors > 0
                   ? t(`Config Blocked (${simBlockingErrors})`, `配置受阻 (${simBlockingErrors})`)
-                  : t('Quick Run', '快速运行')}
+                  : activeFidelity.isFullCycle
+                    ? t('Run Full Cycle', '运行 Full Cycle')
+                    : t('Run Simulation', '运行仿真')}
             </button>
           </div>
         </header>
 
-        <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto overflow-x-hidden">
           {catalogError ? (
             <div
               role="alert"

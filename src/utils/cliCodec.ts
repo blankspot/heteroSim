@@ -173,6 +173,15 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
   if (cfg.addrstream_path?.trim()) {
     parts.push(`--addrstream-path ${shellQuote(cfg.addrstream_path.trim())}`);
   }
+  if (cfg.all_loops) {
+    parts.push('--all-loops');
+  }
+  if (cfg.with_microscope) {
+    parts.push('--with-microscope');
+  }
+  if (cfg.strict_layer_trace) {
+    parts.push('--strict-layer-trace');
+  }
 
   // L4 PD Disaggregation (R-07)
   if (cfg.deployment_mode === 'pd_disaggregated') {
@@ -331,6 +340,42 @@ export function parseOrchestratorCli(
       i += 1;
       continue;
     }
+    if (flag === '--all-loops') {
+      next.all_loops = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--no-all-loops') {
+      next.all_loops = false;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--with-microscope') {
+      next.with_microscope = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--no-with-microscope') {
+      next.with_microscope = false;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--strict-layer-trace') {
+      next.strict_layer_trace = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--no-strict-layer-trace') {
+      next.strict_layer_trace = false;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
     if (flag === '--concurrencies') {
       const nums: number[] = [];
       let j = i + 1;
@@ -415,9 +460,19 @@ export function parseOrchestratorCli(
         break;
       }
       case '--preset': {
-        const presetModes = PRESET_MODES[val.toLowerCase()];
+        const key = val.toLowerCase();
+        const presetModes = PRESET_MODES[key];
         if (presetModes) {
           next.modes = { ...presetModes };
+          if (key === 'full-cycle') {
+            next.io_mode = 'microarch';
+            next.io_algo = 'autotune';
+            next.enable_cosim = true;
+            next.fabric_topology = true;
+            next.all_loops = true;
+            next.with_microscope = true;
+            next.strict_layer_trace = true;
+          }
           appliedFlags.push(flag);
         }
         break;
@@ -616,7 +671,7 @@ export function parseOrchestratorCli(
         appliedFlags.push(flag);
         break;
       case '--io-mode':
-        if (val === 'scalar' || val === 'flow' || val === 'packet') {
+        if (val === 'scalar' || val === 'flow' || val === 'packet' || val === 'microarch') {
           next.io_mode = val;
           appliedFlags.push(flag);
         }

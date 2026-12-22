@@ -118,3 +118,54 @@ test('cliCodec round-trips R-01..R-07 orchestrator flags', () => {
   assert.equal(parsed.config.kv_transfer_mode, 'blocking');
   assert.equal(parsed.unknownTokens.length, 0);
 });
+
+test('cliCodec round-trips full-cycle mainline flags and --preset full-cycle', () => {
+  const base = makeBaseConfig();
+  const fullCycle: SimulationRequest = {
+    ...base,
+    modes: {
+      framework_graph: 'cycle',
+      kernel_isa: 'cycle',
+      microarch: 'cycle',
+      serving: 'cycle',
+    },
+    io_mode: 'microarch',
+    io_algo: 'autotune',
+    enable_cosim: true,
+    fabric_topology: true,
+    all_loops: true,
+    with_microscope: true,
+    strict_layer_trace: true,
+  };
+
+  const cli = formatOrchestratorCli(fullCycle);
+  assert.match(cli, /--io-mode microarch/);
+  assert.match(cli, /--io-algo autotune/);
+  assert.match(cli, /--all-loops/);
+  assert.match(cli, /--with-microscope/);
+  assert.match(cli, /--strict-layer-trace/);
+
+  const parsed = parseOrchestratorCli(cli, base, [base.profile]);
+  assert.equal(parsed.config.io_mode, 'microarch');
+  assert.equal(parsed.config.io_algo, 'autotune');
+  assert.equal(parsed.config.all_loops, true);
+  assert.equal(parsed.config.with_microscope, true);
+  assert.equal(parsed.config.strict_layer_trace, true);
+  assert.equal(parsed.unknownTokens.length, 0);
+
+  const presetParsed = parseOrchestratorCli(
+    'python3 -m orchestrator run --preset full-cycle --parallel tp8',
+    base,
+    [base.profile]
+  );
+  assert.equal(presetParsed.config.modes.framework_graph, 'cycle');
+  assert.equal(presetParsed.config.modes.kernel_isa, 'cycle');
+  assert.equal(presetParsed.config.modes.microarch, 'cycle');
+  assert.equal(presetParsed.config.modes.serving, 'cycle');
+  assert.equal(presetParsed.config.io_mode, 'microarch');
+  assert.equal(presetParsed.config.all_loops, true);
+  assert.equal(presetParsed.config.with_microscope, true);
+  assert.equal(presetParsed.config.strict_layer_trace, true);
+  assert.equal(presetParsed.config.parallel, 'tp8');
+});
+

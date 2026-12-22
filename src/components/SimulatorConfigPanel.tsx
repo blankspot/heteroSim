@@ -1393,6 +1393,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     <option value="scalar">scalar (fast α-β)</option>
                     <option value="flow">flow (L2-IO ring/tree)</option>
                     <option value="packet">packet (flit/credit DES)</option>
+                    <option value="microarch">microarch (8-rank C++ full-mesh)</option>
                   </select>
                 </div>
                 <div>
@@ -1439,6 +1440,78 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
                   />
                   <span>Switch-Aware Fabric Topology</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Full Cycle Strict Trace & Stage 3.5 Microscope */}
+            <div className="pt-3 border-t border-slate-100 space-y-2.5">
+              <div>
+                <div className="text-xs font-semibold text-slate-800">
+                  {t('Full-Cycle Deep Trace & Microscope (Stage 3.5)', 'Full-Cycle 深度追溯与微观显微镜 (Stage 3.5)')}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {t(
+                    'Controls all-loop .co HTR tracing, strict L4→L1 provenance, and 4b/4c/4d microarch + 8-rank IO studies.',
+                    '控制 .co 全循环指令追踪、严格 L4→L1 闭环追溯以及 4b/4c/4d 微架构与 8 卡 IO 显微镜产物。'
+                  )}
+                </div>
+              </div>
+              <div className="space-y-2">
+                <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    id="l2-strict-layer-trace"
+                    type="checkbox"
+                    checked={Boolean(config.strict_layer_trace)}
+                    onChange={(e) =>
+                      onConfigChange({
+                        ...config,
+                        strict_layer_trace: e.target.checked,
+                        ...(e.target.checked ? { with_microscope: true } : {}),
+                      })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-rose-700 focus:ring-rose-500"
+                  />
+                  <span>
+                    <strong className="font-medium text-slate-900">
+                      {t('Strict Layer Trace', '严格逐层闭环追溯')}
+                    </strong>{' '}
+                    <code className="font-mono text-[10px] text-slate-500">--strict-layer-trace</code>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    id="l2-with-microscope"
+                    type="checkbox"
+                    checked={Boolean(config.with_microscope)}
+                    onChange={(e) =>
+                      onConfigChange({ ...config, with_microscope: e.target.checked })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-rose-700 focus:ring-rose-500"
+                  />
+                  <span>
+                    <strong className="font-medium text-slate-900">
+                      {t('Stage 3.5 Microscope (4b/4c/4d + Perfetto)', '开启微观显微镜 (4b/4c/4d + Perfetto)')}
+                    </strong>{' '}
+                    <code className="font-mono text-[10px] text-slate-500">--with-microscope</code>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    id="l2-all-loops"
+                    type="checkbox"
+                    checked={Boolean(config.all_loops)}
+                    onChange={(e) =>
+                      onConfigChange({ ...config, all_loops: e.target.checked })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-rose-700 focus:ring-rose-500"
+                  />
+                  <span>
+                    <strong className="font-medium text-slate-900">
+                      {t('All-Loops .co HTR Tracing', '全循环 .co HTR 精确追踪')}
+                    </strong>{' '}
+                    <code className="font-mono text-[10px] text-slate-500">--all-loops</code>
+                  </span>
                 </label>
               </div>
             </div>
@@ -2032,14 +2105,26 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             <button
               type="submit"
               disabled={loading || blocking}
-              className="flex-1 h-10 px-4 inline-flex items-center justify-center gap-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap"
+              className={`flex-1 h-10 px-4 inline-flex items-center justify-center gap-2 text-xs font-semibold text-white disabled:opacity-50 rounded-md transition-colors whitespace-nowrap ${
+                config.modes.framework_graph === 'cycle' &&
+                config.modes.kernel_isa === 'cycle' &&
+                config.modes.microarch === 'cycle' &&
+                config.modes.serving === 'cycle'
+                  ? 'bg-rose-700 hover:bg-rose-800'
+                  : 'bg-slate-900 hover:bg-slate-800'
+              }`}
             >
               <Play className="w-3.5 h-3.5" />
               {loading
                 ? t(`Simulating (${elapsedS}s)...`, `仿真运行中 (${elapsedS}s)...`)
                 : blocking
                   ? t('Resolve Errors to Run', '请先修复错误再运行')
-                  : t('Run 4-Layer Simulation', '运行 4 层端到端仿真')}
+                  : config.modes.framework_graph === 'cycle' &&
+                      config.modes.kernel_isa === 'cycle' &&
+                      config.modes.microarch === 'cycle' &&
+                      config.modes.serving === 'cycle'
+                    ? t('Run Full Cycle Simulation', '运行 Full Cycle 全周期仿真')
+                    : t('Run 4-Layer Simulation', '运行 4 层端到端仿真')}
             </button>
             {loading && (
               <button

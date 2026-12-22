@@ -23,17 +23,21 @@ import {
 import { formatBucketShort } from '../utils/workloadBuckets';
 import { sortRows, toggleSort, type SortState } from '../utils/tableSort';
 import { LayerHandoffPanel } from './LayerHandoffPanel';
+import { MicroscopeResultPanel } from './MicroscopeResultPanel';
 import { ArtifactInspectorModal } from './ArtifactInspectorModal';
 import { SortableTh } from './SortableTh';
 import { useI18n } from '../i18n/I18nContext';
 
-export type ResultSubmenuTab = 'overall' | 'l3' | 'l2' | 'l1' | 'l4' | 'files';
+export type ResultSubmenuTab = 'overall' | 'l3' | 'l2' | 'l1' | 'l4' | 'microscope' | 'files';
 
 interface SimulationResultViewerProps {
   catalog: CatalogResponse;
   runPayload: SimulationRunPayload;
   headerAction?: React.ReactNode;
   initialTab?: ResultSubmenuTab;
+  activeTab?: ResultSubmenuTab;
+  onTabChange?: (tab: ResultSubmenuTab) => void;
+  onSwitchToFullCycle?: () => void;
   onOpenStandaloneLayer: (layer: 'l1' | 'l2' | 'l3' | 'l4', bundlePath?: string) => void;
 }
 
@@ -42,13 +46,21 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
   runPayload,
   headerAction,
   initialTab = 'overall',
+  activeTab,
+  onTabChange,
+  onSwitchToFullCycle,
   onOpenStandaloneLayer,
 }) => {
   const { t } = useI18n();
-  const [resultTab, setResultTab] = useState<ResultSubmenuTab>(initialTab);
+  const [internalTab, setInternalTab] = useState<ResultSubmenuTab>(initialTab);
+  const resultTab = activeTab ?? internalTab;
+  const setResultTab = (next: ResultSubmenuTab) => {
+    setInternalTab(next);
+    onTabChange?.(next);
+  };
   const [trendMode, setTrendMode] = useState<'perf' | 'latency'>('perf');
   const [selectedBucketFilter, setSelectedBucketFilter] = useState<string>('all');
-  const [showSweepTable, setShowSweepTable] = useState(false);
+  const [showSweepTable, setShowSweepTable] = useState(true);
   const [showRefTable, setShowRefTable] = useState(false);
   const [inspectArtifact, setInspectArtifact] = useState<ArtifactEntry | null>(null);
 
@@ -193,22 +205,31 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
     });
   }, [filteredResults, refComp, hasRefPoints, uniqueBuckets.length, selectedBucketFilter]);
 
+  const hasMicroscope = Boolean(
+    runPayload.microscope_report || report.kernel_summary?.microscope
+  );
+
   const resultTabs: Array<{ id: ResultSubmenuTab; label: string; short: string }> = [
     { id: 'overall', label: t('E2E Overall', '端到端总览'), short: 'E2E' },
-    { id: 'l4', label: t('L4 Serving', 'L4 推理服务'), short: 'L4' },
-    { id: 'l3', label: t('L3 Framework', 'L3 框架图'), short: 'L3' },
-    { id: 'l2', label: t('L2 Kernel & IO', 'L2 算子与IO'), short: 'L2' },
+    { id: 'l3', label: t('L3 Graph', 'L3 框架图'), short: 'L3' },
+    { id: 'l2', label: t('L2 Kernel/IO', 'L2 算子/IO'), short: 'L2' },
     { id: 'l1', label: t('L1 Microarch', 'L1 微架构'), short: 'L1' },
+    { id: 'l4', label: t('L4 Serving', 'L4 调度'), short: 'L4' },
+    {
+      id: 'microscope',
+      label: t('Microscope', '显微镜'),
+      short: hasMicroscope ? '4b–4d' : '4b–4d',
+    },
     {
       id: 'files',
-      label: t(`Artifacts (${runPayload.artifacts?.length ?? 0})`, `产物 (${runPayload.artifacts?.length ?? 0})`),
-      short: t('Files', '文件'),
+      label: t(`Files (${runPayload.artifacts?.length ?? 0})`, `产物 (${runPayload.artifacts?.length ?? 0})`),
+      short: t('Out', '文件'),
     },
   ];
 
   return (
     <div className="space-y-4">
-      {/* 6-Tab Per-Layer Result Submenu Bar */}
+      {/* 7-Tab Pipeline-Ordered Intermediate Result Bar */}
       <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="font-mono text-slate-700 truncate">
@@ -229,26 +250,26 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
         </div>
         <div
           role="tablist"
-          aria-label="Simulation results by layer"
-          className="grid grid-cols-3 sm:grid-cols-6 gap-1 bg-slate-100 p-1 rounded-md"
+          aria-label={t('Simulation intermediate results by stage', '按仿真阶段查看中间过程与结果')}
+          className="grid grid-cols-3 sm:grid-cols-7 gap-1 bg-slate-100 p-1 rounded-md"
         >
-          {resultTabs.map((t) => {
-            const active = resultTab === t.id;
+          {resultTabs.map((tab) => {
+            const active = resultTab === tab.id;
             return (
               <button
-                key={t.id}
+                key={tab.id}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setResultTab(t.id)}
-                className={`px-2 py-1.5 rounded text-xs font-medium transition-colors flex flex-col items-center justify-center whitespace-nowrap ${
+                onClick={() => setResultTab(tab.id)}
+                className={`px-1.5 py-1.5 rounded text-xs font-medium transition-colors flex flex-col items-center justify-center whitespace-nowrap ${
                   active
                     ? 'bg-slate-900 text-white'
                     : 'text-slate-600 hover:bg-white hover:text-slate-900'
                 }`}
               >
-                <span className="font-mono text-[10px] opacity-80">{t.short}</span>
-                <span className="truncate max-w-full">{t.label}</span>
+                <span className="font-mono text-[10px] opacity-80">{tab.short}</span>
+                <span className="truncate max-w-full">{tab.label}</span>
               </button>
             );
           })}
@@ -318,6 +339,58 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Pipeline Fidelity Provenance & Intermediate Jump Strip */}
+          <section className="bg-white border border-slate-200 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-slate-600 tabular-nums">
+              <span>
+                <span className="text-slate-400">L3:</span> {report.modes.framework_graph} (
+                {formatFixed(report.stage_timings_s?.framework_graph ?? 0, 2)}s)
+              </span>
+              <span>
+                <span className="text-slate-400">L2/L1:</span> {report.modes.kernel_isa}/
+                {report.modes.kernel_isa === 'fast' ? 'analytic' : report.modes.microarch} ·{' '}
+                {report.modes.kernel_isa === 'cycle'
+                  ? `${report.kernel_summary.oracle_sim_calls ?? 0} .co / ${report.kernel_summary.oracle_cache_hits ?? 0} hits`
+                  : `${report.kernel_summary.oracle_sim_calls ?? 0} analytic ops`}
+              </span>
+              <span>
+                <span className="text-slate-400">IO:</span>{' '}
+                {String(report.kernel_summary.io_simulation?.io_mode ?? report.config?.io_mode ?? 'scalar')}
+                {report.kernel_summary.io_simulation?.enable_cosim ? ' + Co-Sim' : ''}
+              </span>
+              <span>
+                <span className="text-slate-400">L4:</span> {report.modes.serving} (
+                {formatFixed(report.stage_timings_s?.serving ?? report.serving_report.elapsed_s, 2)}s)
+              </span>
+              {hasMicroscope && (
+                <span className="text-rose-700 font-semibold">
+                  Microscope: 4b({report.kernel_summary.microscope?.stage_4b_count ?? 0}) · 4c(
+                  {report.kernel_summary.microscope?.stage_4c_count ?? 0}) · 4d(
+                  {report.kernel_summary.microscope?.stage_4d_count ?? 0})
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {(
+                [
+                  { id: 'l3', label: t('L3 DAG', 'L3 图') },
+                  { id: 'l2', label: t('L2 .co/IO', 'L2 算子') },
+                  { id: 'l1', label: t('L1 Stalls', 'L1 微架构') },
+                  { id: 'microscope', label: t('4b–4d', '4b–4d 显微镜') },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setResultTab(item.id)}
+                  className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded whitespace-nowrap transition-colors"
+                >
+                  {item.label} →
+                </button>
+              ))}
+            </div>
+          </section>
 
           <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -618,6 +691,17 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
           onInspectArtifact={setInspectArtifact}
           onOpenStandaloneLayer={onOpenStandaloneLayer}
           onNavigateLayer={(layer) => setResultTab(layer)}
+        />
+      )}
+
+      {/* ==================== RESULT TAB 5b: STAGE 3.5 MICROSCOPE (4b/4c/4d) ==================== */}
+      {resultTab === 'microscope' && (
+        <MicroscopeResultPanel
+          report={report}
+          microscopeReport={runPayload.microscope_report}
+          artifacts={runPayload.artifacts}
+          onInspectArtifact={setInspectArtifact}
+          onSwitchToFullCycle={onSwitchToFullCycle}
         />
       )}
 

@@ -1,0 +1,219 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  applyFidelityPresetToConfig,
+  classifyFidelityProfile,
+  derivePipelineStages,
+  inferActiveStageIndex,
+} from './pipelineStages.ts';
+import type { SimulationRequest, SimulationRunPayload } from '../types.ts';
+
+function makeBaseConfig(): SimulationRequest {
+  return {
+    input_source: 'public',
+    profile: 'inferencex_dsr1_mi300x_sglang_v0519',
+    model: 'deepseek-r1-671b',
+    gpu: 'mi300x',
+    gpu_arch_mode: 'preset',
+    gpu_preset_id: 'mi300x',
+    parallel: 'ep8',
+    precision: 'auto',
+    kv_dtype: 'auto',
+    modes: {
+      framework_graph: 'fast',
+      kernel_isa: 'fast',
+      microarch: 'fast',
+      serving: 'cycle',
+    },
+    launch_cmd: '',
+    from_docker: '',
+    from_rootfs: '',
+    rocprofv3_csv: '',
+    dryrun_pack_dir: '',
+    enable_pytorch_dryrun: false,
+    manifest_path: '',
+    cache_json: '',
+    io_mode: 'scalar',
+    io_algo: 'auto',
+    enable_cosim: false,
+    fabric_topology: false,
+    all_loops: false,
+    with_microscope: false,
+    strict_layer_trace: false,
+    l2_warm_residency: true,
+    multi_stream_overlap: true,
+    addrstream_path: '',
+    deployment_mode: 'colocated',
+    prefill_instances: 1,
+    decode_instances: 2,
+    prefill_parallel: '',
+    decode_parallel: '',
+    kv_transfer_mode: 'layer_pipelined',
+    backend: 'cpu',
+    cal_file: '',
+    no_cal: false,
+    threads: 0,
+    workers: 0,
+    workload_mode: 'closed-loop',
+    concurrencies: [9, 17, 28],
+    qps: 2.0,
+    qps_points: [1.0, 2.0, 4.0],
+    isl: 8192,
+    osl: 1024,
+    num_requests: 0,
+    warmup_reqs: null,
+    workload_dist: 'fixed',
+    mtp_k: 1,
+    mtp_alpha: 0.8,
+    prefix_hit_rate: 0.0,
+    seed: 42,
+  };
+}
+
+test('applyFidelityPresetToConfig switches cleanly between full-cycle and fast-des while preserving workload', () => {
+  const base = makeBaseConfig();
+  const fullCycle = applyFidelityPresetToConfig(base, 'full-cycle');
+  assert.deepEqual(fullCycle.modes, {
+    framework_graph: 'cycle',
+    kernel_isa: 'cycle',
+    microarch: 'cycle',
+    serving: 'cycle',
+  });
+  assert.equal(fullCycle.io_mode, 'microarch');
+  assert.equal(fullCycle.io_algo, 'autotune');
+  assert.equal(fullCycle.enable_cosim, true);
+  assert.equal(fullCycle.fabric_topology, true);
+  assert.equal(fullCycle.all_loops, true);
+  assert.equal(fullCycle.with_microscope, true);
+  assert.equal(fullCycle.strict_layer_trace, true);
+  assert.equal(fullCycle.parallel, 'ep8');
+  assert.equal(fullCycle.model, 'deepseek-r1-671b');
+
+  const profile = classifyFidelityProfile(fullCycle);
+  assert.equal(profile.id, 'full-cycle');
+  assert.equal(profile.isFullCycle, true);
+  assert.match(profile.stackSummary, /IO=microarch/);
+
+  const fastDes = applyFidelityPresetToConfig(fullCycle, 'fast-des');
+  assert.equal(fastDes.modes.kernel_isa, 'fast');
+  assert.equal(fastDes.modes.serving, 'cycle');
+  assert.equal(fastDes.io_mode, 'scalar');
+  assert.equal(fastDes.with_microscope, false);
+  assert.equal(fastDes.strict_layer_trace, false);
+  assert.equal(classifyFidelityProfile(fastDes).id, 'fast-des');
+});
+
+test('inferActiveStageIndex maps backend progress strings across all 6 stages', () => {
+  assert.equal(inferActiveStageIndex('Stage 1/3: L3 Framework Graph'), 0);
+  assert.equal(inferActiveStageIndex('Stage 2/3: L2 Kernel ISA Oracle'), 1);
+  assert.equal(inferActiveStageIndex('Running L1 heterosim_cpu Co-Sim'), 2);
+  assert.equal(inferActiveStageIndex('Stage 3/3: L4 Serving Engine Sweep'), 3);
+  assert.equal(inferActiveStageIndex('Stage 3.5: Microscope (4b/4c/4d)'), 4);
+  assert.equal(inferActiveStageIndex('Running L2/L1 Telemetry Probe'), 5);
+});
+
+test('derivePipelineStages tracks running progress and microscope skipped vs enabled states', () => {
+  const fullCycle = applyFidelityPresetToConfig(makeBaseConfig(), 'full-cycle');
+
+  // While running in Stage 3.5 Microscope: stages 0..3 done, 4 active, 5 pending
+  const runningStages = derivePipelineStages({
+    config: fullCycle,
+    loading: true,
+    progress: {
+      stage: 'Stage 3.5: Microscope (4b/4c/4d)',
+      sim_calls: 12,
+      cache_hits: 4,
+    },
+    runPayload: null,
+  });
+  assert.equal(runningStages.length, 6);
+  assert.equal(runningStages[0].status, 'done');
+  assert.equal(runningStages[3].status, 'done');
+  assert.equal(runningStages[4].status, 'active');
+  assert.equal(runningStages[4].modeBadge, 'strict');
+  assert.equal(runningStages[5].status, 'pending');
+
+  // In fast-des idle mode: microscope stage is marked skipped
+  const fastStages = derivePipelineStages({
+    config: makeBaseConfig(),
+    loading: false,
+    progress: null,
+    runPayload: null,
+  });
+  assert.equal(fastStages[4].status, 'skipped');
+  assert.equal(fastStages[4].modeBadge, 'off');
+
+  // Completed payload with microscope populates timings & counts
+  const mockPayload = {
+    run_id: 'e2e-test-001',
+    markdown: '',
+    artifact_dir: 'tmp/runs/e2e-test-001',
+    artifacts: [
+      { name: 'e2e_report.json', rel_path: 'tmp/runs/e2e-test-001/e2e_report.json', size_bytes: 1024, layer: 'overall', description: 'Report' },
+    ],
+    report: {
+      modes: fullCycle.modes,
+      config: { io_mode: 'microarch', with_microscope: true, strict_layer_trace: true },
+      stage_timings_s: { framework_graph: 1.2, kernel_isa_setup: 0.8, serving: 45.1, microscope: 12.4 },
+      total_elapsed_s: 59.5,
+      framework_summary: {
+        mode: 'cycle',
+        framework: 'sglang',
+        model: 'deepseek-r1-671b',
+        gpu: 'mi300x',
+        parallel: 'ep8',
+        graph_summary: { dense_layer_op_count: 14, moe_layer_op_count: 18, bound_co_coverage_pct: 94.0 },
+        hbm_summary: { kv_pool_per_gpu_gb: 64.2 },
+      },
+      kernel_summary: {
+        mode: 'cycle',
+        oracle_sim_calls: 24,
+        oracle_cache_hits: 9,
+        io_simulation: { io_mode: 'microarch', enable_cosim: true, io_comm_calls: 8, cosim_calls: 6 },
+        microscope: { strict_layer_trace: true, stage_4b_count: 4, stage_4c_count: 4, stage_4d_count: 1 },
+      },
+      serving_report: {
+        mode: 'cycle',
+        framework: 'sglang',
+        model: 'deepseek-r1-671b',
+        gpu: 'mi300x',
+        parallel: 'ep8',
+        oracle_mode: 'cycle',
+        results: [{ tot_tok_s_gpu: 412.5 }],
+        hbm_budget: {},
+        oracle_calls: 33,
+        oracle_hits: 9,
+        elapsed_s: 45.1,
+      },
+    },
+  } as unknown as SimulationRunPayload;
+
+  const doneStages = derivePipelineStages({
+    config: fullCycle,
+    loading: false,
+    progress: null,
+    runPayload: mockPayload,
+  });
+  assert.equal(doneStages.every((s) => s.status === 'done'), true);
+  assert.equal(doneStages[0].elapsedS, 1.2);
+  assert.match(doneStages[1].summaryEn, /24 \.co calls · 9 hits/);
+  assert.equal(doneStages[4].elapsedS, 12.4);
+  assert.match(doneStages[4].summaryEn, /4b:4 CFG · 4c:4 L1 · 4d:1 8-rank IO/);
+  assert.equal(doneStages[5].elapsedS, 59.5);
+
+  const fastPayload = {
+    ...mockPayload,
+    report: {
+      ...mockPayload.report,
+      modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'cycle' },
+    },
+  } as unknown as SimulationRunPayload;
+  const fastDoneStages = derivePipelineStages({
+    config: makeBaseConfig(),
+    loading: false,
+    progress: null,
+    runPayload: fastPayload,
+  });
+  assert.match(fastDoneStages[1].summaryEn, /24 analytic ops/);
+  assert.doesNotMatch(fastDoneStages[1].summaryEn, /\.co calls/);
+});

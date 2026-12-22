@@ -1006,6 +1006,8 @@ function startBackgroundJob<T>(
       stage: 'Initializing pipeline',
       sim_calls: 0,
       cache_hits: 0,
+      stage_history: [{ stage: 'Initializing pipeline', at_s: 0, sim_calls: 0, cache_hits: 0 }],
+      recent_kernels: [],
     },
     abortCtrl: new AbortController(),
   };
@@ -1013,9 +1015,46 @@ function startBackgroundJob<T>(
 
   const onProgress = (patch: Partial<JobProgress>) => {
     if (job.status !== 'running') return;
+    const elapsedS = Math.round(((Date.now() - job.startedAt) / 1000) * 10) / 10;
+    const prevStage = job.progress.stage;
+    const nextStage = patch.stage ?? prevStage;
+    const nextSimCalls = patch.sim_calls ?? job.progress.sim_calls;
+    const nextCacheHits = patch.cache_hits ?? job.progress.cache_hits;
+    const nextKernel = patch.last_kernel ?? job.progress.last_kernel;
+
+    const history = [...(job.progress.stage_history ?? [])];
+    if (patch.stage && patch.stage !== prevStage) {
+      history.push({
+        stage: patch.stage,
+        at_s: elapsedS,
+        sim_calls: nextSimCalls,
+        cache_hits: nextCacheHits,
+        ...(nextKernel ? { last_kernel: nextKernel } : {}),
+      });
+    } else if (history.length > 0) {
+      const tail = history[history.length - 1];
+      history[history.length - 1] = {
+        ...tail,
+        sim_calls: nextSimCalls,
+        cache_hits: nextCacheHits,
+        ...(nextKernel ? { last_kernel: nextKernel } : {}),
+      };
+    }
+
+    const recentKernels = [...(job.progress.recent_kernels ?? [])];
+    if (patch.last_kernel && recentKernels[recentKernels.length - 1] !== patch.last_kernel) {
+      recentKernels.push(patch.last_kernel);
+      if (recentKernels.length > 12) recentKernels.shift();
+    }
+
     job.progress = {
       ...job.progress,
       ...patch,
+      stage: nextStage,
+      sim_calls: nextSimCalls,
+      cache_hits: nextCacheHits,
+      stage_history: history.slice(-24),
+      recent_kernels: recentKernels,
     };
   };
 
@@ -1165,22 +1204,11 @@ print(json.dumps({"models": models, "gpus": gpus, "host_resources": host_resourc
     parallels: ALLOWED_PARALLELS,
     presets: [
       {
-        id: 'full-fast',
-        label: 'Full Fast',
-        modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'fast' },
-        description: 'Sub-20ms steady-state mean-field sweep for rapid hyperparameter exploration.',
-      },
-      {
-        id: 'fast-des',
-        label: 'Fast + DES',
-        modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'cycle' },
-        description: 'Event-driven discrete-event serving scheduler with calibrated roofline operator costs.',
-      },
-      {
-        id: 'hybrid-co-fast-serving',
-        label: 'Hybrid .co + Fast Serving',
-        modes: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'fast' },
-        description: 'Real AMDGPU .co disassembly via heterosim_cpu combined with fast steady-state extrapolation.',
+        id: 'full-cycle',
+        label: 'Full Cycle',
+        modes: { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
+        description:
+          'Primary maximum-fidelity pipeline: L4 DES + L3 strict DAG + L2 real .co (all loops) + L1 C++ cycle engine + 8-rank microarch IO & Co-Sim + Stage 3.5 Microscope (4b/4c/4d).',
       },
       {
         id: 'hybrid-co',
@@ -1189,10 +1217,22 @@ print(json.dumps({"models": models, "gpus": gpus, "host_resources": host_resourc
         description: 'Real .co instruction simulation paired with full discrete-event scheduling.',
       },
       {
-        id: 'full-cycle',
-        label: 'Full Cycle',
-        modes: { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
-        description: 'Maximum mechanistic fidelity across all four simulator layers.',
+        id: 'hybrid-co-fast-serving',
+        label: 'Hybrid .co + Fast Serving',
+        modes: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'fast' },
+        description: 'Real AMDGPU .co disassembly via heterosim_cpu combined with fast steady-state extrapolation.',
+      },
+      {
+        id: 'fast-des',
+        label: 'Fast + DES',
+        modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'cycle' },
+        description: 'Event-driven discrete-event serving scheduler with calibrated roofline operator costs.',
+      },
+      {
+        id: 'full-fast',
+        label: 'Full Fast',
+        modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'fast' },
+        description: 'Sub-20ms steady-state mean-field sweep for rapid hyperparameter exploration.',
       },
     ],
     kernels: {
@@ -1522,7 +1562,9 @@ async function createServer() {
     const manifestPath = sanitizeSafeText(body.manifest_path, 256);
     const cacheJsonOverride = sanitizeSafeText(body.cache_json, 256);
     const ioMode: SimulationRequest['io_mode'] =
-      body.io_mode === 'flow' || body.io_mode === 'packet' ? body.io_mode : 'scalar';
+      body.io_mode === 'flow' || body.io_mode === 'packet' || body.io_mode === 'microarch'
+        ? body.io_mode
+        : 'scalar';
     const ALLOWED_IO_ALGOS = new Set([
       'auto',
       'ring',
@@ -1540,6 +1582,9 @@ async function createServer() {
     const l2WarmResidency = body.l2_warm_residency !== false;
     const multiStreamOverlap = body.multi_stream_overlap !== false;
     const addrstreamPath = sanitizeSafeText(body.addrstream_path, 256);
+    const allLoops = Boolean(body.all_loops);
+    const withMicroscope = Boolean(body.with_microscope);
+    const strictLayerTrace = Boolean(body.strict_layer_trace);
     const deploymentMode: SimulationRequest['deployment_mode'] =
       body.deployment_mode === 'pd_disaggregated' ? 'pd_disaggregated' : 'colocated';
     const prefillInstances = sanitizeInt(body.prefill_instances, 1, 64, 1);
@@ -1770,6 +1815,15 @@ async function createServer() {
           const safeAddr = resolveSafeArtifactPath(addrstreamPath);
           if (safeAddr) args.push('--addrstream-path', safeAddr);
         }
+        if (allLoops) {
+          args.push('--all-loops');
+        }
+        if (withMicroscope) {
+          args.push('--with-microscope');
+        }
+        if (strictLayerTrace) {
+          args.push('--strict-layer-trace');
+        }
         if (deploymentMode === 'pd_disaggregated') {
           args.push(
             '--deployment-mode',
@@ -1882,7 +1936,7 @@ async function createServer() {
         matrixJsonPath
       );
       await runPythonStreamed(runArgs, {
-        timeoutMs: usesCycleKernel ? 1_200_000 : 300_000,
+        timeoutMs: usesCycleKernel ? 3_600_000 : 300_000,
         signal: ctx.signal,
         onProgress: ctx.onProgress,
         extraEnv: childEnv,
@@ -2165,6 +2219,38 @@ async function createServer() {
         });
       }
 
+      // Load Stage 3.5 Microscope report & artifacts if generated
+      const microscopeReportPath = path.join(absDir, 'microscope', 'microscope_report.json');
+      let microscopeReport: SimulationRunPayload['microscope_report'] = null;
+      try {
+        const msRaw = await fs.readFile(microscopeReportPath, 'utf-8');
+        microscopeReport = JSON.parse(msRaw) as SimulationRunPayload['microscope_report'];
+        artifactSpecs.push({
+          absPath: microscopeReportPath,
+          layer: 'l1',
+          description: 'Stage 3.5 Microscope Report JSON (4b CFG/Comm-IR, 4c L1 Ablations, 4d 8-rank Scale-Up IO)',
+        });
+        for (const pt of microscopeReport?.points ?? []) {
+          const s4d = pt?.stage_4d;
+          if (s4d?.io_study_path && !String(s4d.io_study_path).startsWith('error:')) {
+            artifactSpecs.push({
+              absPath: s4d.io_study_path,
+              layer: 'l1',
+              description: `Stage 4d Scale-Up IO Study JSON (${pt.point_context?.label ?? 'point'})`,
+            });
+          }
+          if (s4d?.perfetto_path && !String(s4d.perfetto_path).startsWith('error:')) {
+            artifactSpecs.push({
+              absPath: s4d.perfetto_path,
+              layer: 'l1',
+              description: `Stage 4d Perfetto Timeline JSON (${pt.point_context?.label ?? 'point'})`,
+            });
+          }
+        }
+      } catch {
+        microscopeReport = null;
+      }
+
       const artifacts = await collectArtifacts(artifactSpecs);
 
       const typedReport = report as unknown as SimulationRunPayload['report'];
@@ -2179,6 +2265,7 @@ async function createServer() {
         framework_bundle: frameworkBundle,
         layer_io_probe: layerIoProbe,
         layer_compute_probe: layerComputeProbe,
+        microscope_report: microscopeReport,
         resolved_hw_summary: {
           gpu_arch_mode: gpuArchMode,
           gpu_preset_id: gpuPresetId,

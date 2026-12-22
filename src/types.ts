@@ -194,11 +194,21 @@ export interface ApiErrorState {
   details?: string;
 }
 
+export interface JobStageLogEntry {
+  stage: string;
+  at_s: number;
+  sim_calls: number;
+  cache_hits: number;
+  last_kernel?: string;
+}
+
 export interface JobProgress {
   stage: string;
   sim_calls: number;
   cache_hits: number;
   last_kernel?: string;
+  stage_history?: JobStageLogEntry[];
+  recent_kernels?: string[];
 }
 
 export type AsyncJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
@@ -316,6 +326,30 @@ export interface E2EPipelineReport {
       confidence_warning?: string | null;
       sources: Record<string, string>;
     };
+    missing_operator_count?: number;
+    missing_operators?: Array<{ role: string; op: string; reason?: string; fallback_htr?: string }>;
+    cfg_comm_audit?: Array<{
+      role: string;
+      op: string;
+      co_file?: string;
+      has_dwarf?: boolean;
+      cfg_blocks?: number;
+      unresolved_count?: number;
+      lds_kib?: number | null;
+      launch_resolution?: Record<string, unknown> | null;
+    }>;
+    microscope?: {
+      strict_layer_trace: boolean;
+      point_count: number;
+      stage_4b_count: number;
+      stage_4c_count: number;
+      stage_4d_count: number;
+      missing_operator_count: number;
+      accounting?: Record<string, unknown>;
+      point_labels?: string[];
+      errors?: string[];
+    };
+    microscope_error?: string;
   };
   serving_report: {
     mode: string;
@@ -342,7 +376,7 @@ export type WorkloadDist = 'fixed' | 'inferencex' | 'gamma';
 export type PrecisionOption = 'auto' | 'fp8' | 'fp4' | 'mxfp4' | 'int4' | 'bf16' | 'fp16';
 export type KvDtypeOption = 'auto' | 'fp8' | 'bf16' | 'fp16';
 export type MicroarchBackend = 'cpu' | 'gpu';
-export type IoModeOption = 'scalar' | 'flow' | 'packet';
+export type IoModeOption = 'scalar' | 'flow' | 'packet' | 'microarch';
 export type DeploymentModeOption = 'colocated' | 'pd_disaggregated';
 
 export interface CustomProfileOverrides {
@@ -698,6 +732,9 @@ export interface SimulationRequest {
   l2_warm_residency?: boolean;
   multi_stream_overlap?: boolean;
   addrstream_path?: string;
+  all_loops?: boolean;
+  with_microscope?: boolean;
+  strict_layer_trace?: boolean;
 
   // L1 Microarch
   backend: MicroarchBackend;
@@ -779,6 +816,103 @@ export interface FrameworkBundlePreview {
   total_mtp_ops?: number;
 }
 
+export interface MicroscopeStage4bItem {
+  role: string;
+  op: string;
+  co_file: string;
+  has_dwarf: boolean;
+  cfg_blocks: number;
+  unresolved_count: number;
+  lds_kib?: number | null;
+  launch_resolution?: Record<string, unknown> | null;
+  cfg_graph_path?: string;
+  cfg_trace_path?: string;
+  run_l1_sim?: boolean;
+  l1_metrics?: {
+    cycles: number;
+    wall_us: number;
+    ipc: number;
+    stalls?: Record<string, number>;
+  } | null;
+  accounting_role?: string;
+}
+
+export interface MicroscopeStage4cItem {
+  htr_path: string;
+  arch: string;
+  fidelity: string;
+  op?: string;
+  role?: string;
+  accounting_role?: string;
+  baseline?: {
+    cycles: number;
+    wall_us: number;
+    insts: number;
+    ctas: number;
+    ipc: number;
+    stalls?: Record<string, number>;
+    fabric_telemetry?: Record<string, unknown>;
+  };
+  ablations?: Record<
+    string,
+    { cycles?: number; wall_us?: number; delta_wall_us?: number; error?: string }
+  >;
+  ablations_excluded_from_baseline?: boolean;
+}
+
+export interface MicroscopeStage4dItem {
+  hardware_id: string;
+  kernel_path: string;
+  sim_scale: string;
+  fidelity: string;
+  simulated_ranks?: number;
+  cycles: number;
+  wall_us: number;
+  stalls?: Record<string, number>;
+  bundle_meta?: Record<string, unknown>;
+  io_study_path?: string;
+  perfetto_path?: string;
+  accounting_role?: string;
+}
+
+export interface MicroscopePointReport {
+  point_context: {
+    label: string;
+    phase?: string;
+    batch_tokens?: number;
+    concurrency?: number;
+    hidden_dim?: number;
+    num_ranks?: number;
+    num_experts?: number;
+    top_k?: number;
+    hardware_id?: string;
+    kernel_path?: string;
+    transport?: string;
+    routing_dist?: string;
+    eplb_enabled?: boolean;
+    combine_dtype?: string;
+    [key: string]: unknown;
+  };
+  stage_4b: MicroscopeStage4bItem[];
+  stage_4c: MicroscopeStage4cItem[];
+  stage_4d: MicroscopeStage4dItem | null;
+}
+
+export interface MicroscopeReport {
+  schema?: string;
+  strict_layer_trace: boolean;
+  accounting?: Record<string, unknown>;
+  missing_operator_count: number;
+  missing_operators?: Array<Record<string, unknown>>;
+  stage_4b_count: number;
+  stage_4c_count: number;
+  stage_4d_count: number;
+  point_count: number;
+  points: MicroscopePointReport[];
+  errors?: string[];
+  report_path?: string;
+}
+
 export interface SimulationRunPayload {
   report: E2EPipelineReport;
   markdown: string;
@@ -789,6 +923,7 @@ export interface SimulationRunPayload {
   framework_bundle?: FrameworkBundlePreview | null;
   layer_io_probe?: LayerIoProbeResult | null;
   layer_compute_probe?: LayerComputeProbeResult | null;
+  microscope_report?: MicroscopeReport | null;
   resolved_hw_summary?: {
     gpu_arch_mode: 'preset' | 'custom';
     gpu_preset_id: string;
