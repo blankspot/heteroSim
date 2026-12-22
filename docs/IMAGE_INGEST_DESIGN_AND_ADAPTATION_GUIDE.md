@@ -64,7 +64,7 @@ flowchart TD
 ```
 
 ### 2.1 安全解包网关约束（`tools/safe_catalog_unpack.py`）
-所有上传到 `server.ts` 的 `.tar.gz` / `.tgz` / `.zip` / `.json` 均通过 [tools/safe_catalog_unpack.py](file:///home/work01/Antigravity/heteroSim/tools/safe_catalog_unpack.py) 强制校验，手工打包时**必须遵守**：
+所有上传到 `server.ts` 的 `.tar.gz` / `.tgz` / `.zip` / `.json` 均通过 [tools/safe_catalog_unpack.py](../tools/safe_catalog_unpack.py) 强制校验，手工打包时**必须遵守**：
 - **允许的文件扩展名**：`.json`、`.co`、`.hsaco`、`.htr`、`.txt`、`.md`（**禁止**放入 `.py`、`.so`、`.bc` 等）。
 - **路径安全**：禁止绝对路径、`..` 越界、软链接、硬链接、FIFO 与设备节点。
 - **数量与体积上限**：最多 `5000` 个文件、单文件 `<= 256 MB`、解压总计 `<= 1024 MB`。
@@ -74,14 +74,14 @@ flowchart TD
 
 | 下游模块 | 调用入口 | 读取的契约字段 | 缺失时的行为 |
 |---|---|---|---|
-| [kernel_store.py](file:///home/work01/Antigravity/heteroSim/modules/kernel_isa/src/kernel_store.py) | `KernelStore.load()` / `select_kernel()` | `kernel_store.json` + `co/*` + `image_catalog.json` | 退回内置 50 个 AITER `.co`，标记 `approx_tile_co` / `missing_co` |
-| [kernel_store.py](file:///home/work01/Antigravity/heteroSim/modules/kernel_isa/src/kernel_store.py) | `load_host_launch_specs()` / `lookup_*()` | `image_catalog.json["host_launch_specs"]` | 默认合并 `config/io_image_ground_truth.json` 兜底（可通过 `include_io_ground_truth=False` 关闭） |
-| [dryrun_tracer.py](file:///home/work01/Antigravity/heteroSim/modules/framework_graph/src/dryrun_tracer.py) | `compute_l3_launch_geometry()` | `lookup_aiter_gemm_rule` / `fmoe_rule` / `mla_launch_config` / `mori_launch_config` / `allreduce_launch_config` / `elementwise_threads` | 回落到启发式 CTA / warp 估算 |
-| [cfg_inspector.py](file:///home/work01/Antigravity/heteroSim/modules/kernel_isa/src/cfg_inspector.py) | `extract_kernel_cfg()` | 自动从 `co/` 父目录推断 `catalog_dir`，调用 `lookup_mori_launch_config` / `lookup_allreduce_launch_config`；读取 ELF 元数据与 DWARF | `rec_source` 回落到 `hsaco_elf_metadata` 或 `user_param` |
-| [comm_ir.py](file:///home/work01/Antigravity/heteroSim/modules/kernel_isa/src/comm_ir.py) | `annotate_cfg_with_comm_ir()` | `co/*` 解码后的 CFG + `hsaco_meta` + `has_dwarf` + `lds_bytes` | 按 `isa_pattern` 启发式标注，未归属全局访存进入 `unresolved_mem_ops` |
-| [io_modeling_studio.py](file:///home/work01/Antigravity/heteroSim/modules/kernel_isa/src/io_modeling_studio.py) & [comm_htr_builder.py](file:///home/work01/Antigravity/heteroSim/modules/kernel_isa/src/comm_htr_builder.py) | `run_io_cosim_study()` / `build_comm_htr_bundle()` | `mori_ep_staged` 调 `lookup_mori_launch_config()`；`aiter_megamoe_fused` 调 `lookup_flydsl_megamoe_tuning()` | 回落默认 CTA/warp（如 80/128） |
-| [cycle_oracle.py](file:///home/work01/Antigravity/heteroSim/modules/kernel_isa/src/cycle_oracle.py) | 周期预测缓存键 | `image_catalog.json` 摘要元数据 | 退回无 catalog 默认键 |
-| [server.ts](file:///home/work01/Antigravity/heteroSim/server.ts) | `/api/image-catalogs/*` | 目录索引、上传、下载 `tools/hsim_image_ingest.py` | — |
+| [kernel_store.py](../modules/kernel_isa/src/kernel_store.py) | `KernelStore.load()` / `select_kernel()` | `kernel_store.json` + `co/*` + `image_catalog.json` | 退回内置 50 个 AITER `.co`，标记 `approx_tile_co` / `missing_co` |
+| [kernel_store.py](../modules/kernel_isa/src/kernel_store.py) | `load_host_launch_specs()` / `lookup_*()` | `image_catalog.json["host_launch_specs"]` | 默认合并 `config/io_image_ground_truth.json` 兜底（可通过 `include_io_ground_truth=False` 关闭） |
+| [dryrun_tracer.py](../modules/framework_graph/src/dryrun_tracer.py) | `compute_l3_launch_geometry()` | `lookup_aiter_gemm_rule` / `fmoe_rule` / `mla_launch_config` / `mori_launch_config` / `allreduce_launch_config` / `elementwise_threads` | 回落到启发式 CTA / warp 估算 |
+| [cfg_inspector.py](../modules/kernel_isa/src/cfg_inspector.py) | `extract_kernel_cfg()` | 自动从 `co/` 父目录推断 `catalog_dir`，调用 `lookup_mori_launch_config` / `lookup_allreduce_launch_config`；读取 ELF 元数据与 DWARF | `rec_source` 回落到 `hsaco_elf_metadata` 或 `user_param` |
+| [comm_ir.py](../modules/kernel_isa/src/comm_ir.py) | `annotate_cfg_with_comm_ir()` | `co/*` 解码后的 CFG + `hsaco_meta` + `has_dwarf` + `lds_bytes` | 按 `isa_pattern` 启发式标注，未归属全局访存进入 `unresolved_mem_ops` |
+| [io_modeling_studio.py](../modules/kernel_isa/src/io_modeling_studio.py) & [comm_htr_builder.py](../modules/kernel_isa/src/comm_htr_builder.py) | `run_io_cosim_study()` / `build_comm_htr_bundle()` | `mori_ep_staged` 调 `lookup_mori_launch_config()`；`aiter_megamoe_fused` 调 `lookup_flydsl_megamoe_tuning()` | 回落默认 CTA/warp（如 80/128） |
+| [cycle_oracle.py](../modules/kernel_isa/src/cycle_oracle.py) | 周期预测缓存键 | `image_catalog.json` 摘要元数据 | 退回无 catalog 默认键 |
+| [server.ts](../server.ts) | `/api/image-catalogs/*` | 目录索引、上传、下载 `tools/hsim_image_ingest.py` | — |
 
 ---
 
@@ -171,7 +171,7 @@ flowchart TD
 
 > **关键约定**：`mori_ep.tuning_tables.{dispatch, combine}` 中每条记录的 warp 字段必须归一化为 **`warp_num_per_block`**（原始 MORI JSON 中叫 `warp_per_block`；下游兼容两者，但新适配器应直接写 `warp_num_per_block`）。
 
-**`lookup_mori_launch_config()` 的 4 级查找优先级**（定义于 [kernel_store.py](file:///home/work01/Antigravity/heteroSim/modules/kernel_isa/src/kernel_store.py#L767-L937)）：
+**`lookup_mori_launch_config()` 的 4 级查找优先级**（定义于 [kernel_store.py](../modules/kernel_isa/src/kernel_store.py#L767-L937)）：
 1. **`image_mori_tuning_json`**：`mori_ep.tuning_tables.{dispatch,combine}` 按 `(arch_pen, ep_pen, kt_pen, h_pen, dt_pen, tok_under_pen, tok_dist)` 精确打分；
 2. **`image_host_mori`**：`mori_ep.configs_by_mode`（按 `ngpu<=8` / `prefill` 选 `intranode` / `internode` / `low_latency` / `default`）；
 3. **`image_mori_v2_schedule`**：`mori_ep.v2_schedules.schedules`（按 `arch` 匹配 `_MI355X_SCHEDULE` / `_MI325X_SCHEDULE` / `_MI308X_SCHEDULE` 与 `max_tokens`）；
@@ -199,7 +199,7 @@ flowchart TD
 - **计算主算子**：`gemm_{fp8,bf16,fp4,fp6,int8,int4}`, `gemm_fp8_skinny`, `fmoe_{fp8,bf16,int8,int4}` (及 `_s1` / `_s2`), `mla_decode`, `mla_decode_mtp`, `fmha_prefill`, `paged_attn`, `topk`
 - **胶水算子**：`glue_rmsnorm`, `glue_rope_kv`, `glue_moe_align`, `glue_quant`, `glue_sampler`, `glue_other`, `other`
 
-**`select_kernel()` 打分规则**（[kernel_store.py](file:///home/work01/Antigravity/heteroSim/modules/kernel_isa/src/kernel_store.py#L463-L561)）：
+**`select_kernel()` 打分规则**（[kernel_store.py](../modules/kernel_isa/src/kernel_store.py#L463-L561)）：
 1. 架构门控：`e.arch == target_arch` 或 `"shared"`；
 2. 角色兼容分：`r_compat * 50.0`（精确匹配 `50`，近似兼容如 `fmoe_fp8`←`fmoe_fp8_s1` 得 `42.5`）；
 3. 基础加分：精确架构 `+12`（`shared` `+4`）、有本地二进制 `+25`、非 builtin `+6`、精确精度 `+15`（glue/topk `+8`）；
@@ -314,7 +314,7 @@ tools/ingest/
 2. **通信参数映射**：
    - **DeepEP / NVSHMEM / FlashInfer MegaMoE** 的 `num_sms` / `num_channels` / `warps_per_block` → 写入 `host_launch_specs.io.mori_ep`（`configs_by_mode` 与 `tuning_tables`）；
    - **NCCL / vLLM Custom All-Reduce** 的 `max_blocks` / `threads` / `two_stage_threshold_bytes` → 写入 `host_launch_specs.io.custom_all_reduce`。
-3. **硬件拓扑**：在 [io_modeling_studio.py](file:///home/work01/Antigravity/heteroSim/modules/kernel_isa/src/io_modeling_studio.py#L99-L130) 复用或新增 `HARDWARE_PROFILES["scaleup_nvlink_switch"]` 类配置（单跳 switch、NVLink5 带宽、SM 数、shared mem）。
+3. **硬件拓扑**：在 [io_modeling_studio.py](../modules/kernel_isa/src/io_modeling_studio.py#L99-L130) 复用或新增 `HARDWARE_PROFILES["scaleup_nvlink_switch"]` 类配置（单跳 switch、NVLink5 带宽、SM 数、shared mem）。
 4. **算子执行体**：将关键 kernel 的反汇编摘要转为 HeteroSim `.htr` 文本放入 `co/`，`kernel_store.json` 登记 `arch="sm_90"`、`rel_path="co/<name>.htr"`。
 
 **阶段 B（长期原生支持）**：
@@ -459,9 +459,9 @@ rm -rf /tmp/test_cat
 ---
 
 ## 9. 相关文档索引
-- [ARCHITECTURE.md](file:///home/work01/Antigravity/heteroSim/docs/ARCHITECTURE.md) — 整体 L1–L4 分层架构
-- [IO_NETWORK_DESIGN.md](file:///home/work01/Antigravity/heteroSim/docs/IO_NETWORK_DESIGN.md) — Scale-Up IO 建模、Comm-IR 与 Shadow Sync 设计
-- [IO_VALIDATION_AND_DSE.md](file:///home/work01/Antigravity/heteroSim/docs/IO_VALIDATION_AND_DSE.md) — IO 验证与 DSE 方法论
-- [IO_CALIBRATION_RUNBOOK.md](file:///home/work01/Antigravity/heteroSim/docs/IO_CALIBRATION_RUNBOOK.md) — 真实硬件校准手册
-- [tools/hsim_image_ingest.py](file:///home/work01/Antigravity/heteroSim/tools/hsim_image_ingest.py) — 当前自动提取器源码（`v1.9.0`）
-- [tools/safe_catalog_unpack.py](file:///home/work01/Antigravity/heteroSim/tools/safe_catalog_unpack.py) — 上传安全网关与增量 merge 实现
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 整体 L1–L4 分层架构
+- [IO_NETWORK_DESIGN.md](IO_NETWORK_DESIGN.md) — Scale-Up IO 建模、Comm-IR 与 Shadow Sync 设计
+- [IO_VALIDATION_AND_DSE.md](IO_VALIDATION_AND_DSE.md) — IO 验证与 DSE 方法论
+- [IO_CALIBRATION_RUNBOOK.md](IO_CALIBRATION_RUNBOOK.md) — 真实硬件校准手册
+- [tools/hsim_image_ingest.py](../tools/hsim_image_ingest.py) — 当前自动提取器源码（`v1.9.0`）
+- [tools/safe_catalog_unpack.py](../tools/safe_catalog_unpack.py) — 上传安全网关与增量 merge 实现

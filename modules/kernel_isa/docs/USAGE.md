@@ -196,7 +196,7 @@ rep = evaluate_extended_operator_suite(gpu_key="mi300x", mode="fast", operator_b
 ```bash
 # 在框架镜像容器内、仓库挂到 /work 运行（依赖镜像内的 hipcc / triton / libzstd / objcopy）
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-  -v /home/work01/Antigravity/heteroSim:/work -w /work --entrypoint python3 \
+  -v "$(pwd)":/work -w /work --entrypoint python3 \
   lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915 \
   modules/kernel_isa/src/isa_path_pack.py \
   --pack-dir runs/dryrun_pack_ep8_mi300x --arch gfx942 \

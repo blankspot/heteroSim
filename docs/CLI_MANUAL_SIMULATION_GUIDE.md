@@ -55,7 +55,7 @@ flowchart TD
 
 ### 2.1 检查本地依赖与二进制
 ```bash
-cd /home/work01/Antigravity/heteroSim
+cd /path/to/heteroSim  # 进入仓库根目录
 
 # 1. 确认 C++ 微架构引擎可执行
 ./modules/microarch/heterosim_cpu --help | head -n 5
