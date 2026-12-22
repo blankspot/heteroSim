@@ -393,31 +393,35 @@ with tarfile.open("custom_catalog.tar.gz", "w:gz") as tar:
 
 #### Step 5：本地 4 条硬性验收命令（打包完必跑）
 ```bash
-# 1. 安全解包验证（模拟 Web UI 上传网关）
-python3 tools/safe_catalog_unpack.py --archive custom_catalog.tar.gz --dest /tmp/test_cat
+# 1. 安全解包验证（模拟 Web UI 上传网关；输出 JSON 含 catalog_id）
+python3 tools/safe_catalog_unpack.py \
+  --input custom_catalog.tar.gz \
+  --orig-name custom_catalog.tar.gz \
+  --catalogs-root /tmp/test_catalogs
+CAT_DIR="/tmp/test_catalogs/<catalog_id>"
 
 # 2. 纯净加载验证（关闭 ground-truth fallback，确认真实提取数据自洽）
-python3 -c '
+python3 -c "
 from modules.kernel_isa.src.kernel_store import KernelStore, load_host_launch_specs, lookup_mori_launch_config
-st = KernelStore.load("/tmp/test_cat", include_builtin=False)
-specs = load_host_launch_specs("/tmp/test_cat", include_io_ground_truth=False)
-print("entries:", len(st.entries), "binaries:", sum(e.has_binary for e in st.entries))
-print("disp_sel:", st.select_kernel(arch="gfx942", role="mori_comm", op_name="mori_ep_dispatch_a2a").to_dict())
-print("comb_sel:", st.select_kernel(arch="gfx942", role="mori_comm", op_name="mori_ep_combine_a2a").to_dict())
-print("tok32_disp:", lookup_mori_launch_config(phase="dispatch", ngpu=8, batch_tokens=32, hidden_dim=7168, dtype="bf16", arch="gfx942", host_specs=specs))
-'
+st = KernelStore.load('$CAT_DIR', include_builtin=False)
+specs = load_host_launch_specs('$CAT_DIR', include_io_ground_truth=False)
+print('entries:', len(st.entries), 'binaries:', sum(e.has_binary for e in st.entries))
+print('disp_sel:', st.select_kernel(arch='gfx942', role='mori_comm', op_name='mori_ep_dispatch_a2a').to_dict())
+print('comb_sel:', st.select_kernel(arch='gfx942', role='mori_comm', op_name='mori_ep_combine_a2a').to_dict())
+print('tok32_disp:', lookup_mori_launch_config(phase='dispatch', ngpu=8, batch_tokens=32, hidden_dim=7168, dtype='bf16', arch='gfx942', host_specs=specs))
+"
 
 # 3. CFG + Comm-IR + 防卡死 L1 仿真验证（检查 unresolved_count==0 与 host 耗时）
-python3 -c '
+python3 -c "
 import time
 from modules.kernel_isa.src.cfg_inspector import extract_kernel_cfg
 t0 = time.time()
-r = extract_kernel_cfg("/tmp/test_cat/co/<comm_kernel>.co", run_l1_sim=True, arch="mi300x", ctas=32, waves_per_cta=8)
-print(f"elapsed={time.time()-t0:.2f}s", r["metadata"]["loop_diagnostics"]["nested_aux_capped_loops"], r["comm_ir"]["validation"])
-'
+r = extract_kernel_cfg('$CAT_DIR/co/<comm_kernel>.co', run_l1_sim=True, arch='mi300x', ctas=32, waves_per_cta=8)
+print(f'elapsed={time.time()-t0:.2f}s', r['metadata']['loop_diagnostics']['nested_aux_capped_loops'], r['comm_ir']['validation'])
+"
 
 # 4. 清理临时目录
-rm -rf /tmp/test_cat
+rm -rf /tmp/test_catalogs
 ```
 
 ---

@@ -75,22 +75,64 @@ python3 tools/hsim_image_ingest.py image-ingest \
   --pack-mode curated \
   --out runs/my_gfx942_catalog.tar.gz
 
-# Step B: 安全解包到本地目录（等价于 Web UI 上传动作）
+# Step B: 安全解包到本地目录（等价于 Web UI 上传动作；输出 JSON 含 catalog_id）
 python3 tools/safe_catalog_unpack.py \
-  --archive runs/my_gfx942_catalog.tar.gz \
-  --dest runs/image_catalogs/my_gfx942
+  --input runs/my_gfx942_catalog.tar.gz \
+  --orig-name my_gfx942_catalog.tar.gz \
+  --catalogs-root runs/image_catalogs
 
-# Step C: 无 UI 注入当前 Shell 会话（所有下游 CLI 自动读取）
-export HSIM_IMAGE_CATALOG_DIR="$(pwd)/runs/image_catalogs/my_gfx942"
+# Step C: 无 UI 注入当前 Shell 会话（所有下游 CLI 自动读取；替换 <catalog_id> 为 Step B 输出值）
+export HSIM_IMAGE_CATALOG_DIR="$(pwd)/runs/image_catalogs/<catalog_id>"
 ```
 
-如需补充缺失算子（Tier-2）或生成完整 L1–L4 dry-run 资产包：
+如需无 UI 生成 `missing_kernels.json` 并执行 Tier-2 缺失算子回填：
 ```bash
-# Tier-2: 根据 missing_kernels.json 定向回填
+# 先生成 L3 计算图 bundle（若已有 orchestrator run 产物可跳过）
+python3 -m modules.framework_graph.cli \
+  --profile modules/framework_graph/assets/profiles/inferencex_dsr1_mi300x_sglang_v0519.json \
+  --gpu mi300x --parallel ep8 \
+  --out runs/01_framework_bundle.json
+
+# 方式 1（轻量推荐）：直接对 L3 计算图运行 KernelStore.audit_execution_graph()
+python3 - << 'PY'
+import json, os
+from modules.kernel_isa.src.kernel_store import KernelStore
+
+bundle = json.load(open("runs/01_framework_bundle.json", encoding="utf-8"))
+cat_dir = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "")
+store = KernelStore.load(catalog_dir=cat_dir, include_builtin=True)
+audit = store.audit_execution_graph(
+    bundle.get("execution_graph") or {},
+    arch="gfx942",
+    M_sample=32,
+    default_precision="fp8",
+)
+with open("runs/missing_kernels.json", "w", encoding="utf-8") as f:
+    json.dump({"schema": "hsim.missing_kernels.v1", **audit}, f, indent=2)
+print("counts:", audit["counts"], "| missing_requests:", len(audit["missing_requests"]))
+PY
+
+# 方式 2（与 Web UI 完全同源）：走 layer_probe.py 后提取 kernel_store_audit
+# python3 -m modules.kernel_isa.src.layer_probe \
+#   --bundle runs/01_framework_bundle.json --l2-mode fast --l1-mode fast \
+#   --concurrency 32 --image-catalog-dir "${HSIM_IMAGE_CATALOG_DIR:-}" --out runs/layer_probe.json
+# python3 -c 'import json; a=json.load(open("runs/layer_probe.json"))["kernel_store_audit"]; json.dump({"schema":"hsim.missing_kernels.v1",**a}, open("runs/missing_kernels.json","w"), indent=2)'
+
+# 方式 3（定向手写最小 JSON）：只填 {"schema": "hsim.missing_kernels.v1", "arch": "gfx942", "missing_requests": [{"op_name": "...", "role": "glue_rmsnorm", "precision": "fp8", "arch": "gfx942", "suggested_source": "triton_aot"}]}
+
+# Tier-2: 按 missing_kernels.json 在无 GPU Docker 中回填缺失算子
 python3 tools/hsim_image_ingest.py model-bind \
   --image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915 \
-  --missing missing_kernels.json \
+  --arch gfx942 \
+  --missing-json runs/missing_kernels.json \
   --out runs/backfill_pack.tar.gz
+
+# 增量合入已有 catalog 目录
+python3 tools/safe_catalog_unpack.py \
+  --input runs/backfill_pack.tar.gz \
+  --orig-name backfill_pack.tar.gz \
+  --catalogs-root runs/image_catalogs \
+  --merge-catalog-id <catalog_id>
 
 # 可选: 生成 dry-run 探测包（供 orchestrator --dryrun-pack-dir 使用）
 python3 tools/dryrun_pack.py \
