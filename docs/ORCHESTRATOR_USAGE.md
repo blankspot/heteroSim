@@ -17,9 +17,10 @@
 | `fast-des` | `fast` | `fast` | `fast` | `cycle` | **~0.2–2 s**；验证调度策略、KV 抢占、P99 尾延迟与 8 轴趋势回归 |
 | `hybrid-co-fast-serving` | `fast` | `cycle` | `fast` | `fast` | **数秒~十余秒**；用真实 `.co` 指令级仿真单步延迟 + 稳态快速外推 |
 | `hybrid-co` | `fast` | `cycle` | `fast` | `cycle` | **分钟级**；真实 `.co` + 标定微架构 + 完整 DES，高精度对齐常用组合 |
-| `full-cycle` | `cycle` | `cycle` | `cycle` | `cycle` | **最高机理保真度**；全栈严格工作机制仿真 |
+| `deep-cycle` | `cycle` | `cycle` | `cycle` | `cycle` | 全栈 `cycle` + `io_mode=microarch`（8 卡 `fast`）+ `all_loops` + `enable_cosim` + `fabric_topology`；支持 `--with-microscope` 旁路观察 |
+| `full-cycle` | `cycle` | `cycle` | `cycle` | `cycle` | **最高机理保真度主线**；在 `deep-cycle` 基础上开启 `strict_layer_trace`（4b/4c/4d 闭环、8 卡 `cycle` 全互连 mesh、NUNA/SDMA、精确循环与细网格）及 Stage 3.5 Microscope（与 `orchestrator/configs/full_cycle.json` 对齐） |
 
-> 除预设外，可通过 `--framework-mode`、`--kernel-mode`、`--microarch-mode`、`--serving-mode` 或 `--modes k=v,...` 任意覆盖单个模块的模式。注意：当 `kernel_isa=fast` 时，Layer 1 (`microarch`) 会被自动旁路（`bypassed`）。
+> 除预设外，可通过 `--framework-mode`、`--kernel-mode`、`--microarch-mode`、`--serving-mode` 或 `--modes k=v,...` 任意覆盖单个模块的模式。注意：当 `kernel_isa=fast` 时，Layer 1 (`microarch`) 会被自动旁路（`bypassed`）。在低内存宿主机（如 4 GB RAM）运行 `full-cycle` 时建议传 `--workers 1 --threads 2` 或设置 `HETEROSIM_MEM_BUDGET_GB=1.5` 以避免峰值内存溢出。
 
 ---
 
@@ -63,7 +64,8 @@ python3 -m orchestrator run \
 - `01_framework_bundle.json`（Layer 3 标准输出契约）
 - `02_serving_report.json`（Layer 4 标准输出契约）
 - `e2e_report.json`（端到端汇总报告；其中 `stage_timings_s["serving"]` 包含 Stage 3 回调 Layer 2/1 Oracle 的耗时）
-- `e2e_report.md`（含四层模式、阶段耗时、HBM 预算与服务指标表的可读报告）
+- `e2e_report.md`（含四层模式、阶段耗时、HBM 预算、L2-IO/Co-Sim 与 Microscope 指标的可读报告）
+- `microscope/microscope_report.json`（当开启 `--preset full-cycle` 或 `--with-microscope` 时，在单点 `run` 与批量 `run_matrix` 下均输出 4b CFG、4c L1 消融、4d Scale-Up IO 与 Perfetto 时间线）
 
 ### 3.2 跨模式对比（`compare`）
 

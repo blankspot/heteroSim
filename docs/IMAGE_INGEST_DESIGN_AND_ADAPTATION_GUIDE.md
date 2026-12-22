@@ -20,7 +20,7 @@
 
 ### 1.2 本文档解决什么问题？
 1. 明确**下游仿真器真正消费的最小标准契约**（无论用自动脚本、AI Agent 还是人工写 50 行 Python 构造，只要符合契约即可直接驱动全部仿真链路）。
-2. 完整拆解当前 `hsim_image_ingest.py` `v1.10.0` 的内部流水线与**强耦合点清单**。
+2. 完整拆解当前 `hsim_image_ingest.py` `v1.11.0` 的内部流水线与**强耦合点清单**。
 3. 提供适配 **vLLM / TensorRT-LLM** 与 **AMD `gfx950` / NVIDIA CUDA / 自研 NPU** 的具体映射方案。
 4. 提供可直接执行的 **AI / 人工手动提取 SOP、Docker 探测命令、Prompt 模板与真实踩坑矩阵**。
 
@@ -273,7 +273,7 @@ flowchart TD
 | `tools/hsim_image_ingest.py` 末尾 | `tools/hsim_image_ingest.py` 中 4 个子脚本内联为原始字符串，`def infer_meta` 与 `kernel_store.py` 存在两份实现 | 改规则容易漏改一处、单文件近 5000 行难维护 | 长远建议拆为 `tools/ingest_core/` 模块 + 构建脚本拼装单文件供 UI 下载 |
 | `modules/kernel_isa/src/cfg_inspector.py` & `isa_extractor.py` | 仅解码 CDNA3/CDNA4 二进制指令与 `NT_AMDGPU_METADATA` | NVIDIA SASS / NPU 指令需先走 `.htr` 或新增解码器 | 双轨制：短期 `.htr` 直通；长期新增 `sass_extractor.py` |
 | `modules/kernel_isa/src/io_image_extractor.py` | `config/io_image_ground_truth.json` 是特定镜像快照，被 `load_host_launch_specs` 默认作为 fallback 合并 | 调试新镜像时若不传 `include_io_ground_truth=False`，可能混入旧 MI300X/MI355X 数据 | **调试新镜像时务必用 `include_io_ground_truth=False` 做纯净验证** |
-| `modules/microarch/heterosim_cpu` | `--arch mi300x` `fast` 模式单 CU 限制 `waves_per_cu=8` | 调优表中的 `wpb=10` / `wpb=16` 会报 `workgroup waves > waves_per_cu (8)` | 对比脚本按 8 waves 封顶，或在引擎侧支持 multi-CU/更大 WG 槽位 |
+| `modules/microarch/heterosim_cpu` | `--arch mi300x` `fast` 模式单 CU 限制 `waves_per_cu=8`（`-hf` 支持 `32`） | 调优表中的 `wpb=10` / `wpb=16` 在裸 `fast` 模式会报 `workgroup waves > waves_per_cu (8)` | `cfg_inspector` 与 `microscope.py` 在 `cycle` 模式或 `waves_per_cta > 8` 时已自动映射至 `-hf`（32 waves/CU） |
 
 ### 推荐的未来插件化目录（演进参考）
 ```text
@@ -475,7 +475,7 @@ rm -rf /tmp/test_catalogs
 | `lookup_mori_launch_config` 读不到 MORI 调优表的 warp 数 | MORI `tuning_configs/*.json` 字段名为 `warp_per_block` 而非 `warp_num_per_block` | 提取时统一归一化为 `warp_num_per_block`，且用 realpath 去重避免重复计数（86 → 43） |
 | FlyDSL standalone intranode `lds_kib` 显示为 `154.0` | `comm_ir.py` 原先对 `aiter_megamoe` 在 `lds_bytes==0` 时一律套用 fused MegaMoE 的 154 KiB fallback | 当 `has_meta=True` 且 `lds_bytes==0` 时保留真实值 `0.0` |
 | `extract_kernel_cfg(..., run_l1_sim=True)` 在 579 BB 核上卡死 >60s | `_refine_loops_and_semantics()` 给多层嵌套 `aux_loop` 都设了 `trip=2`，触发 $8 \times 2^d$ 静态回边指数爆炸 | 按优先级处理回边，将所有与外层活跃循环重叠的 `aux_loop` 及未映射回边统一封顶 `trip=1`（`>60s` → `0.3s`） |
-| `heterosim_cpu`: `workgroup waves (10) > waves_per_cu (8)` | `heterosim_cpu --arch mi300x` `fast` 模式单 CU 槽位上限为 8 waves | 调优表含 `wpb=10`/`16` 时，L1 对比脚本需按 `<=8` 封顶或在引擎侧扩展槽位 |
+| `heterosim_cpu`: `workgroup waves (10) > waves_per_cu (8)` | `heterosim_cpu --arch mi300x` `fast` 模式单 CU 槽位上限为 8 waves | 使用 `--arch mi300x-hf` / `mi355x-hf`（32 waves/CU）；`cfg_inspector` 与 `microscope.py` 在 `cycle` 模式或 `waves_per_cta > 8` 时已自动切换 |
 | 调试新镜像时出现旧 MI300X/MI355X 数据 | `load_host_launch_specs()` 默认 `include_io_ground_truth=True` 会合并仓库内静态 ground-truth JSON | 验收新镜像时**必须**传 `include_io_ground_truth=False` 与 `include_builtin=False` |
 | 容器内 `shutil` / `subprocess` `NameError` | `_CONTAINER_INGEST_PY` 是独立注入容器执行的脚本，不会继承宿主机顶层 import | 在嵌入式脚本自身顶部或分支内显式 `import` 所需标准库 |
 
@@ -486,5 +486,5 @@ rm -rf /tmp/test_catalogs
 - [IO_NETWORK_DESIGN.md](IO_NETWORK_DESIGN.md) — Scale-Up IO 建模、Comm-IR 与 Shadow Sync 设计
 - [IO_VALIDATION_AND_DSE.md](IO_VALIDATION_AND_DSE.md) — IO 验证与 DSE 方法论
 - [IO_CALIBRATION_RUNBOOK.md](IO_CALIBRATION_RUNBOOK.md) — 真实硬件校准手册
-- [tools/hsim_image_ingest.py](../tools/hsim_image_ingest.py) — 当前自动提取器源码（`v1.9.0`）
+- [tools/hsim_image_ingest.py](../tools/hsim_image_ingest.py) — 当前自动提取器源码（`v1.11.0`）
 - [tools/safe_catalog_unpack.py](../tools/safe_catalog_unpack.py) — 上传安全网关与增量 merge 实现

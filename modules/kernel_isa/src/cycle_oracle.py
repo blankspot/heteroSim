@@ -232,7 +232,7 @@ class KernelSimCache(L2IoCoSimMixin):
             cat_mt = int(os.path.getmtime(cat_json)) if os.path.isfile(cat_json) else 0
             parts.append(f"cat_{os.path.basename(os.path.normpath(cat_dir))}_{cat_mt}")
         if getattr(self, "strict_layer_trace", False):
-            parts.append("strict_l1_v1")
+            parts.append("strict_l1_v1_exact32_fd48")
         sim_bin = getattr(self, "bin_path", "") or ""
         if sim_bin and os.path.isfile(sim_bin):
             try:
@@ -600,7 +600,11 @@ class KernelSimCache(L2IoCoSimMixin):
             baked = self._infer_unrolled_iters(co_name, r0.get("mfma_static", 64))
             scale = eff_iters / baked
             return r0["us"] * scale, r0["freq_ghz"], int(r0.get("cycles", 0) * scale)
-        exact_cap = 16.0 if getattr(self, "strict_layer_trace", False) else 4.0
+        strict_trace = bool(getattr(self, "strict_layer_trace", False))
+        if strict_trace:
+            exact_cap = 32.0 if int(sim_ctas) <= 64 else 16.0
+        else:
+            exact_cap = 4.0
         is_exact_small_int = (eff_iters <= exact_cap and abs(eff_iters - round(eff_iters)) < 1e-3 and round(eff_iters) >= 1)
         if is_exact_small_int:
             n_int = int(round(eff_iters))
@@ -615,22 +619,26 @@ class KernelSimCache(L2IoCoSimMixin):
                 scale = eff_iters / baked
                 return r["us"] * scale, r["freq_ghz"], int(r.get("cycles", 0) * scale)
             return r["us"], r["freq_ghz"], r.get("cycles", 0)
-        l1, l2 = 2, 4
+        l1, l2 = (4, 8) if strict_trace else (2, 4)
         gdim_key = _normalize_gdim_key(sharing_mode, grid_dim)
         k1 = ("co_exact_v3", arch, co_name, sim_ctas, waves, l1, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
         k2 = ("co_exact_v3", arch, co_name, sim_ctas, waves, l2, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
         with self._lock:
             both_uncached = (k1 not in self.cache) and (k2 not in self.cache)
 
+        mem_budget = float(getattr(getattr(self, "resource_plan", None), "mem_budget_gb", 4.0) or 4.0)
+        low_ram_strict = strict_trace and (mem_budget < 3.5)
         is_small_grid = int(sim_ctas) <= 64
         can_parallel_small = (
             self.backend == "cpu"
+            and (not low_ram_strict)
             and is_small_grid
             and both_uncached
             and self.resource_plan.parallel_small_l1_l2
         )
         can_parallel_large = (
             self.backend == "cpu"
+            and (not low_ram_strict)
             and (not is_small_grid)
             and both_uncached
             and self.resource_plan.parallel_large_l1_l2
@@ -673,8 +681,8 @@ class KernelSimCache(L2IoCoSimMixin):
                 sharing_mode=sharing_mode, grid_dim=grid_dim,
             )
         if r2["us"] < r1["us"]:
-            # Retry with warmer steady-state pair (3, 6) to eliminate cold-cache/DVFS window transient
-            l1, l2 = 3, 6
+            # Retry with warmer steady-state pair to eliminate cold-cache/DVFS window transient
+            l1, l2 = (6, 12) if strict_trace else (3, 6)
             r1 = self._run_co_exact(
                 arch, co_name, sim_ctas, waves, l1,
                 sharing_mode=sharing_mode, grid_dim=grid_dim,
@@ -761,7 +769,8 @@ class KernelSimCache(L2IoCoSimMixin):
         op_meta=None,
     ):
         sim_ctas = min(max(1, int(mla_ctas)), max(1, int(cus)))
-        mla_loop_cap = 16 if getattr(self, "strict_layer_trace", False) else 4
+        mem_budget = float(getattr(getattr(self, "resource_plan", None), "mem_budget_gb", 4.0) or 4.0)
+        mla_loop_cap = (32 if mem_budget < 3.5 else 64) if getattr(self, "strict_layer_trace", False) else 4
         sim_loops = min(max(1, int(kv_iters)), mla_loop_cap)
         gdim_key = _normalize_gdim_key("mla-stage1", grid_dim)
         key = ("mla_pers", arch, co_name, sim_ctas, waves, sim_loops, reduce_bytes, gdim_key, cus, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
@@ -807,7 +816,8 @@ class KernelSimCache(L2IoCoSimMixin):
                 pass
             tot_lines = max(8, int(math.ceil(reduce_bytes / LINE_BYTES)))
             r_ctas = min(cus, max(8, tot_lines // 64))
-            r_lines_w = max(1, min(16, tot_lines // (r_ctas * 4)))
+            r_lines_cap = (32 if mem_budget < 3.5 else 64) if getattr(self, "strict_layer_trace", False) else 16
+            r_lines_w = max(1, min(r_lines_cap, tot_lines // (r_ctas * 4)))
             with open(s2_path, "w", encoding="utf-8") as f:
                 f.write("# MLA Stage 2 Persistent-L2 Reduce\n")
                 for c in range(r_ctas):
@@ -837,6 +847,9 @@ class KernelSimCache(L2IoCoSimMixin):
                 run_cmd_l += ["--arch-override-json", self.arch_override_json]
             if self.addrstream_path and os.path.isfile(self.addrstream_path):
                 run_cmd_l += ["--addr-trace", self.addrstream_path]
+            if getattr(self, "strict_layer_trace", False):
+                n_iods = 2 if ("355" in str(arch).lower() or "350" in str(arch).lower()) else 4
+                run_cmd_l += ["--nuna-iods", str(n_iods), "--nuna-port-hash", "1", "--nuna-nps", "1", "--remote-lat-stats", "1"]
             try:
                 with self._sim_sem:
                     proc = subprocess.run(run_cmd_l, capture_output=True, text=True)
@@ -896,7 +909,8 @@ class KernelSimCache(L2IoCoSimMixin):
         ctas = min(cus, max(8, total_lines // 64))
         waves = 4
         lines_per_wave = max(1, total_lines // (ctas * waves))
-        sim_iters = min(lines_per_wave, 16)
+        glue_iter_cap = 64 if getattr(self, "strict_layer_trace", False) else 16
+        sim_iters = min(lines_per_wave, glue_iter_cap)
         iter_scale = float(lines_per_wave) / float(sim_iters)
 
         key = ("glue_v2", arch, ctas, sim_iters, valu_per_line, self.fidelity, self.no_cal, self._cal_sig)
@@ -984,7 +998,8 @@ class KernelSimCache(L2IoCoSimMixin):
             ctas = max(1, min(cap, max(8, total_lines // 64)))
         waves = max(1, int(p.get("waves", traits.get("waves_per_cu", 4))))
         lines_per_wave = max(1, total_lines // (ctas * waves))
-        sim_iters = max(1, min(lines_per_wave, 16))
+        op_iter_cap = 64 if getattr(self, "strict_layer_trace", False) else 16
+        sim_iters = max(1, min(lines_per_wave, op_iter_cap))
         iter_scale = float(lines_per_wave) / float(sim_iters)
 
         waves_total = ctas * waves

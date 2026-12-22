@@ -69,6 +69,57 @@ def _extract_profile_io_knobs(bundle: Any) -> Dict[str, Any]:
     }
 
 
+def _extract_topology_info(bundle: Any) -> Dict[str, int]:
+    """Read dp_size, ep_size, attn_tp_size from FrameworkBundle topology or parallel string."""
+    eg = getattr(bundle, "execution_graph", None) or {}
+    topo = (
+        (eg.get("topology") if isinstance(eg, dict) else None)
+        or getattr(bundle, "topology", None)
+        or {}
+    )
+    if not isinstance(topo, dict):
+        topo = {}
+    ep_size = int(topo.get("ep_size") or 0)
+    attn_tp_size = int(topo.get("attn_tp_size") or 0)
+    dp_size = int(topo.get("dp_size") or 0)
+
+    par = str(getattr(bundle, "parallel", "") or "").lower()
+    if ep_size <= 0 and "ep" in par:
+        m = re.search(r"ep(\d+)", par)
+        ep_size = int(m.group(1)) if m else 8
+    if attn_tp_size <= 0 and "tp" in par:
+        m = re.search(r"tp(\d+)", par)
+        attn_tp_size = int(m.group(1)) if m else 8
+    if dp_size <= 0:
+        if "dp" in par:
+            m = re.search(r"dp(\d+)", par)
+            dp_size = int(m.group(1)) if m else 1
+        elif ep_size > 1 and attn_tp_size <= 1:
+            dp_size = ep_size
+        else:
+            dp_size = 1
+    return {
+        "dp_size": max(1, dp_size),
+        "ep_size": max(1, ep_size),
+        "attn_tp_size": max(1, attn_tp_size),
+    }
+
+
+def _default_comm_path_for_topo(
+    topo_info: Dict[str, int],
+    batch_tokens: int,
+    hidden_dim: int,
+    combine_dtype: str,
+) -> Tuple[str, str]:
+    """Return `(kernel_path, routing_dist)` matching the active parallel topology (EP vs TP)."""
+    if int(topo_info.get("ep_size", 1)) > 1:
+        return ("mori_ep_staged", "hot_experts")
+    dtype_bytes = 1 if str(combine_dtype or "bf16").lower() == "fp8" else 2
+    msg_bytes = max(1, int(batch_tokens)) * max(1, int(hidden_dim)) * dtype_bytes
+    kp = "custom_allreduce_1stage" if msg_bytes <= 512 * 1024 else "custom_allreduce_2stage"
+    return (kp, "uniform")
+
+
 def _normalize_point(
     raw: Dict[str, Any],
     *,
@@ -81,6 +132,18 @@ def _normalize_point(
     if phase not in ("decode", "prefill"):
         phase = "decode" if tok <= 128 else "prefill"
     label = str(raw.get("label") or raw.get("id") or f"{phase}_tok{tok}_{idx}")
+    hidden_dim = int(raw.get("hidden_dim") or defaults["hidden_dim"])
+    combine_dtype = str(raw.get("combine_dtype") or raw.get("dtype") or defaults["combine_dtype"]).lower()
+    default_kp = str(defaults.get("kernel_path") or "mori_ep_staged")
+    if raw.get("kernel_path"):
+        kernel_path = str(raw["kernel_path"])
+    elif default_kp.startswith("custom_allreduce"):
+        dtype_bytes = 1 if combine_dtype == "fp8" else 2
+        msg_bytes = tok * hidden_dim * dtype_bytes
+        kernel_path = "custom_allreduce_1stage" if msg_bytes <= 512 * 1024 else "custom_allreduce_2stage"
+    else:
+        kernel_path = default_kp
+    routing_dist = str(raw.get("routing_dist") or defaults.get("routing_dist") or "hot_experts")
     return {
         "label": label,
         "slug": _slug(label),
@@ -88,16 +151,16 @@ def _normalize_point(
         "batch_tokens": tok,
         "tokens_per_rank": tok,
         "phase": phase,
-        "hidden_dim": int(raw.get("hidden_dim") or defaults["hidden_dim"]),
+        "hidden_dim": hidden_dim,
         "num_experts": int(raw.get("num_experts") or defaults["num_experts"]),
         "top_k": max(1, int(raw.get("top_k") or defaults["top_k"])),
         "num_ranks": max(1, int(raw.get("num_ranks") or defaults["num_ranks"])),
         "dispatch_dtype": str(raw.get("dispatch_dtype") or defaults["dispatch_dtype"]).lower(),
-        "combine_dtype": str(raw.get("combine_dtype") or raw.get("dtype") or defaults["combine_dtype"]).lower(),
+        "combine_dtype": combine_dtype,
         "eplb_enabled": bool(raw.get("eplb_enabled", defaults["eplb_enabled"])),
-        "kernel_path": str(raw.get("kernel_path") or "mori_ep_staged"),
+        "kernel_path": kernel_path,
         "transport": str(raw.get("transport") or "lsa").lower(),
-        "routing_dist": str(raw.get("routing_dist") or "hot_experts"),
+        "routing_dist": routing_dist,
         "gpu_arch": str(raw.get("gpu_arch") or defaults["gpu_arch"]),
         "hardware_id": str(raw.get("hardware_id") or defaults["hardware_id"]),
     }
@@ -122,8 +185,14 @@ def load_workload_points(
     """
     dims = _extract_model_dims(bundle)
     pknobs = _extract_profile_io_knobs(bundle)
+    topo_info = _extract_topology_info(bundle)
+    dp_size = max(1, int(topo_info["dp_size"]))
+    default_tok = max(1, int(batch_tokens or 32))
+    default_kp, default_routing = _default_comm_path_for_topo(
+        topo_info, default_tok, dims["hidden_dim"], pknobs["combine_dtype"]
+    )
     defaults: Dict[str, Any] = {
-        "batch_tokens": max(1, int(batch_tokens or 32)),
+        "batch_tokens": default_tok,
         "hidden_dim": dims["hidden_dim"],
         "num_experts": dims["num_experts"],
         "top_k": dims["top_k"],
@@ -131,6 +200,8 @@ def load_workload_points(
         "dispatch_dtype": pknobs["dispatch_dtype"],
         "combine_dtype": pknobs["combine_dtype"],
         "eplb_enabled": pknobs["eplb_enabled"],
+        "kernel_path": default_kp,
+        "routing_dist": default_routing,
         "gpu_arch": str(eff_gpu or "mi300x"),
         "hardware_id": _hw_id_for_gpu(eff_gpu),
     }
@@ -174,9 +245,9 @@ def load_workload_points(
                 chosen.insert(0, sorted_r[0])
         for i, row in enumerate(chosen[: max(1, max_auto_points)]):
             eff_c = max(1, int(round(float(row.get("eff_concurrency") or row.get("concurrency") or 1.0))))
-            tok_per_rank = max(1, int(round(eff_c / max(1, int(eff_gpus or 8)))))
-            if tok_per_rank < 1:
-                tok_per_rank = 1
+            # Under pure TP8 (`dp_size=1`), every rank processes the full batch `eff_c`;
+            # under DP8+EP8 (`dp_size=8`), tokens are sharded across DP ranks (`eff_c / dp_size`).
+            tok_per_rank = max(1, int(round(eff_c / dp_size)))
             lbl = f"l4_hotspot_{row.get('point_label') or f'C{eff_c}'}_tok{tok_per_rank}"
             pts.append(
                 _normalize_point(
@@ -300,15 +371,16 @@ def audit_and_fallback_operators(
 
     ks = KernelStore.load(eff_cat, include_builtin=False)
     fb_dir = os.path.join(out_dir, "fallback_traces") if out_dir else ""
-    seen_co = set()
+    seen_targets = set()
     for role_q, prec_q, op_q in queries:
         op_tag = op_q or role_q
         sel = ks.select_kernel(gfx_arch, role_q, prec_q, op_name=op_q)
         if sel and sel.entry and sel.entry.has_binary and sel.entry.rel_path:
             co_p = os.path.join(eff_cat, sel.entry.rel_path)
             if os.path.isfile(co_p):
-                if co_p not in seen_co:
-                    seen_co.add(co_p)
+                dedup_key = (co_p, str(sel.entry.symbol or ""), op_tag)
+                if dedup_key not in seen_targets:
+                    seen_targets.add(dedup_key)
                     resolved.append({
                         "role": role_q,
                         "op": op_tag,
@@ -526,7 +598,14 @@ def run_stage_4d_scaleup_io(
     perfetto_path = ""
     if export_perfetto:
         try:
-            pf = build_perfetto_trace({**io_cfg, "sim_scale": sim_scale}, engine="microarch")
+            pf = build_perfetto_trace(
+                {**io_cfg, "sim_scale": sim_scale},
+                engine="microarch",
+                study=study,
+                fidelity=fidelity,
+                max_ranks=min(int(point_ctx["num_ranks"]), 8),
+                threads=threads,
+            )
             perfetto_path = os.path.join(out_dir, "perfetto_timeline.json")
             with open(perfetto_path, "w", encoding="utf-8") as f:
                 json.dump(pf, f, indent=1, ensure_ascii=False)
@@ -563,112 +642,117 @@ def run_microscope_suite(
     run_ablations: bool = True,
 ) -> Dict[str, Any]:
     """Execute unified 4b -> 4c -> 4d microscope suite over resolved `points` with strict accounting."""
+    import tempfile
+    from contextlib import nullcontext
+
     ms_root = os.path.join(out_dir, "microscope") if out_dir else ""
     if ms_root:
         os.makedirs(ms_root, exist_ok=True)
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="hsim_microscope_") if not ms_root else nullcontext(ms_root)
 
-    ref_tok = int(points[0]["batch_tokens"]) if points else 32
-    resolved_ops, missing_ops = audit_and_fallback_operators(
-        bundle=bundle,
-        eff_gpu=eff_gpu,
-        cat_dir=cat_dir,
-        out_dir=ms_root or out_dir,
-        batch_tokens=ref_tok,
-    )
+    with tmp_ctx as work_root:
+        ref_tok = int(points[0]["batch_tokens"]) if points else 32
+        resolved_ops, missing_ops = audit_and_fallback_operators(
+            bundle=bundle,
+            eff_gpu=eff_gpu,
+            cat_dir=cat_dir,
+            out_dir=work_root,
+            batch_tokens=ref_tok,
+        )
 
-    eff_threads = int(threads) if int(threads or 0) > 0 else max(2, min(8, (os.cpu_count() or 4) // 2))
-    l1_fid = "cycle" if strict_layer_trace else "fast"
-    io_scale = "full" if strict_layer_trace else "fast"
+        eff_threads = int(threads) if int(threads or 0) > 0 else max(2, min(8, (os.cpu_count() or 4) // 2))
+        l1_fid = "cycle" if strict_layer_trace else "fast"
+        io_scale = "full" if strict_layer_trace else "fast"
 
-    point_reports: List[Dict[str, Any]] = []
-    n_4b = n_4c = n_4d = 0
-    errors: List[str] = []
+        point_reports: List[Dict[str, Any]] = []
+        n_4b = n_4c = n_4d = 0
+        errors: List[str] = []
 
-    for pt in points:
-        pt_dir = os.path.join(ms_root, pt["slug"]) if ms_root else ""
-        rec_4b: List[Dict[str, Any]] = []
-        rec_4c: List[Dict[str, Any]] = []
+        for pt in points:
+            pt_dir = os.path.join(work_root, pt["slug"])
+            os.makedirs(pt_dir, exist_ok=True)
+            rec_4b: List[Dict[str, Any]] = []
+            rec_4c: List[Dict[str, Any]] = []
 
-        # Stage 4b (+ 4c directly consuming 4b's cfg_trace.htr)
-        for target in resolved_ops:
-            op_slug = _slug(target["op"])
-            cfg_out = os.path.join(pt_dir, f"4b_{op_slug}") if pt_dir else ""
-            try:
-                r4b = run_stage_4b_cfg(
-                    co_path=target["co_path"],
-                    symbol=target["symbol"],
-                    role=target["role"],
-                    op_name=target["op"],
-                    point_ctx=pt,
-                    out_dir=cfg_out,
-                    run_l1_sim=bool(strict_layer_trace),
-                    fidelity=l1_fid,
-                    threads=eff_threads,
-                    from_bundle=from_bundle,
-                    image_catalog_dir=cat_dir,
-                )
-                rec_4b.append(r4b)
-                n_4b += 1
-                if strict_layer_trace and r4b.get("cfg_trace_path"):
+            # Stage 4b (+ 4c directly consuming 4b's cfg_trace.htr)
+            for target in resolved_ops:
+                op_slug = _slug(target["op"])
+                cfg_out = os.path.join(pt_dir, f"4b_{op_slug}")
+                try:
+                    r4b = run_stage_4b_cfg(
+                        co_path=target["co_path"],
+                        symbol=target["symbol"],
+                        role=target["role"],
+                        op_name=target["op"],
+                        point_ctx=pt,
+                        out_dir=cfg_out,
+                        run_l1_sim=bool(strict_layer_trace),
+                        fidelity=l1_fid,
+                        threads=eff_threads,
+                        from_bundle=from_bundle,
+                        image_catalog_dir=cat_dir,
+                    )
+                    rec_4b.append(r4b)
+                    n_4b += 1
+                    if strict_layer_trace and r4b.get("cfg_trace_path"):
+                        try:
+                            r4c = run_stage_4c_l1_microarch(
+                                htr_path=r4b["cfg_trace_path"],
+                                point_ctx=pt,
+                                fidelity=l1_fid,
+                                threads=eff_threads,
+                                run_ablations=run_ablations,
+                            )
+                            r4c["op"] = target["op"]
+                            r4c["role"] = target["role"]
+                            rec_4c.append(r4c)
+                            n_4c += 1
+                        except Exception as exc:
+                            errors.append(f"4c[{pt['label']}/{target['op']}]: {type(exc).__name__}: {exc}")
+                except Exception as exc:
+                    errors.append(f"4b[{pt['label']}/{target['op']}]: {type(exc).__name__}: {exc}")
+
+            # Run 4c on any synthesized fallback HTR traces for missing operators
+            for miss in missing_ops:
+                fb_htr = miss.get("fallback_trace") or ""
+                if strict_layer_trace and fb_htr and os.path.isfile(fb_htr):
                     try:
                         r4c = run_stage_4c_l1_microarch(
-                            htr_path=r4b["cfg_trace_path"],
+                            htr_path=fb_htr,
                             point_ctx=pt,
                             fidelity=l1_fid,
                             threads=eff_threads,
-                            run_ablations=run_ablations,
+                            run_ablations=False,
                         )
-                        r4c["op"] = target["op"]
-                        r4c["role"] = target["role"]
+                        r4c["op"] = miss["op"]
+                        r4c["role"] = miss["role"]
+                        r4c["is_fallback"] = True
                         rec_4c.append(r4c)
                         n_4c += 1
                     except Exception as exc:
-                        errors.append(f"4c[{pt['label']}/{target['op']}]: {type(exc).__name__}: {exc}")
-            except Exception as exc:
-                errors.append(f"4b[{pt['label']}/{target['op']}]: {type(exc).__name__}: {exc}")
+                        errors.append(f"4c_fallback[{pt['label']}/{miss['op']}]: {type(exc).__name__}: {exc}")
 
-        # Run 4c on any synthesized fallback HTR traces for missing operators
-        for miss in missing_ops:
-            fb_htr = miss.get("fallback_trace") or ""
-            if strict_layer_trace and fb_htr and os.path.isfile(fb_htr):
-                try:
-                    r4c = run_stage_4c_l1_microarch(
-                        htr_path=fb_htr,
-                        point_ctx=pt,
-                        fidelity=l1_fid,
-                        threads=eff_threads,
-                        run_ablations=False,
-                    )
-                    r4c["op"] = miss["op"]
-                    r4c["role"] = miss["role"]
-                    r4c["is_fallback"] = True
-                    rec_4c.append(r4c)
-                    n_4c += 1
-                except Exception as exc:
-                    errors.append(f"4c_fallback[{pt['label']}/{miss['op']}]: {type(exc).__name__}: {exc}")
-
-        # Stage 4d Scale-Up IO study + Perfetto timeline grounded in exact same `point_ctx`
-        rec_4d: Optional[Dict[str, Any]] = None
-        if pt_dir:
+            # Stage 4d Scale-Up IO study + Perfetto timeline grounded in exact same `point_ctx`
+            rec_4d: Optional[Dict[str, Any]] = None
             try:
                 rec_4d = run_stage_4d_scaleup_io(
                     point_ctx=pt,
                     out_dir=os.path.join(pt_dir, "4d_scaleup_io"),
-                    fidelity="fast",
+                    fidelity=l1_fid,
                     sim_scale=io_scale,
                     threads=eff_threads,
-                    export_perfetto=True,
+                    export_perfetto=bool(ms_root),
                 )
                 n_4d += 1
             except Exception as exc:
                 errors.append(f"4d[{pt['label']}]: {type(exc).__name__}: {exc}")
 
-        point_reports.append({
-            "point_context": pt,
-            "stage_4b": rec_4b,
-            "stage_4c": rec_4c,
-            "stage_4d": rec_4d,
-        })
+            point_reports.append({
+                "point_context": pt,
+                "stage_4b": rec_4b,
+                "stage_4c": rec_4c,
+                "stage_4d": rec_4d,
+            })
 
     if strict_layer_trace:
         accounting = {

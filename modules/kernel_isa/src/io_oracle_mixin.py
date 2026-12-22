@@ -207,10 +207,15 @@ class L2IoCoSimMixin:
         if coll_mode not in ("alltoall", "allreduce"):
             return None
         hw_id = "cdna4_mi355x_xgmi" if arch_key in ("mi355x", "mi350x") else "cdna3_mi300x_xgmi"
-        kpath = "mori_ep_staged" if coll_mode == "alltoall" else "custom_allreduce_1stage"
+        if coll_mode == "alltoall":
+            kpath = "mori_ep_staged"
+        else:
+            kpath = "custom_allreduce_1stage" if int(msg_b) <= 524288 else "custom_allreduce_2stage"
         hidden_dim = int(meta_dict.get("hidden_dim") or 7168)
         num_experts = int(meta_dict.get("num_experts") or 256)
         dtype = "fp8" if "fp8" in str(meta_dict.get("dtype") or "bf16").lower() else "bf16"
+        # Canonicalize dtype for mori_ep_staged so dispatch(fp8) and combine(bf16) share one 2-phase bundle
+        mio_dtype = "bf16" if kpath == "mori_ep_staged" else dtype
         eplb_on = bool(meta_dict.get("eplb_enabled", False))
         elem_b = 1 if dtype == "fp8" else 2
         raw_tok = int(
@@ -220,12 +225,16 @@ class L2IoCoSimMixin:
         tok_bucket = _bucket_tokens(raw_tok)
         phase_regime = "decode" if tok_bucket <= 128 else "prefill"
         routing_dist = "hot_experts" if coll_mode == "alltoall" else "uniform"
-        eff_sim_scale = "full" if getattr(self, "strict_layer_trace", False) else "fast"
-        # Level B cache key omits `dtype`: wire bytes scale explicitly in packet_us,
-        # while microarch sync/fence/barrier latency is verified identical across fp8/bf16.
-        m_key = ("mio_v1", eff_sim_scale, hw_id, kpath, n_gpu, tok_bucket, hidden_dim, num_experts, topk, routing_dist, eplb_on)
+        strict_flag = bool(getattr(self, "strict_layer_trace", False))
+        eff_sim_scale = "full" if strict_flag else "fast"
+        eff_mio_fid = "cycle" if strict_flag else "fast"
+        m_key = (
+            "mio_v2", eff_sim_scale, eff_mio_fid, hw_id, kpath, n_gpu,
+            tok_bucket, hidden_dim, num_experts, topk, routing_dist, eplb_on, mio_dtype,
+        )
 
         def _compute_mio() -> Dict[str, Any]:
+            from contextlib import nullcontext
             from modules.kernel_isa.src.io_modeling_studio import IoStudyConfig, _run_one_microarch_case
 
             io_cfg = IoStudyConfig.from_dict({
@@ -238,7 +247,7 @@ class L2IoCoSimMixin:
                 "top_k": max(1, topk),
                 "tokens_per_rank": tok_bucket,
                 "hidden_dim": hidden_dim,
-                "dtype": dtype,
+                "dtype": mio_dtype,
                 "routing_dist": routing_dist,
                 "eplb_enabled": eplb_on,
                 "address_port_hash": "nuna_locality_aware",
@@ -246,33 +255,38 @@ class L2IoCoSimMixin:
             })
             eff_threads = int(getattr(self, "threads", 0) or 0)
             sim_ranks = min(n_gpu, 8)
-            sim_full = _run_one_microarch_case(
-                io_cfg, sim_scale=eff_sim_scale, max_ranks=sim_ranks, fidelity="fast", threads=eff_threads
-            )
+            sim_gate = getattr(self, "_sim_sem", None)
+            with (sim_gate if sim_gate is not None else nullcontext()):
+                sim_full = _run_one_microarch_case(
+                    io_cfg, sim_scale=eff_sim_scale, max_ranks=sim_ranks, fidelity=eff_mio_fid, threads=eff_threads
+                )
             full_wall = float(sim_full.get("wall_us") or 0.0)
             zero_wall = 0.0
-            if kpath == "mori_ep_staged":
-                # Level A cache reuses baseline zero-IO wall time per (scale, hw, path, ranks, routing, eplb, regime)
-                z_key = (eff_sim_scale, hw_id, kpath, sim_ranks, routing_dist, eplb_on, phase_regime)
+            if kpath in ("mori_ep_staged", "custom_allreduce_1stage", "custom_allreduce_2stage"):
+                z_key = (
+                    "z_v2", eff_sim_scale, eff_mio_fid, hw_id, kpath, sim_ranks,
+                    routing_dist, eplb_on, phase_regime, tok_bucket, hidden_dim, mio_dtype,
+                )
                 with self._io_lock:
                     cached_z = self._zero_io_cache.get(z_key)
                     if cached_z is not None:
                         self.zero_io_hits += 1
                         zero_wall = float(cached_z)
                 if cached_z is None:
-                    sim_zero = _run_one_microarch_case(
-                        io_cfg,
-                        sim_scale=eff_sim_scale,
-                        max_ranks=sim_ranks,
-                        fidelity="fast",
-                        threads=eff_threads,
-                        extra_cli_args=["--zero-io-limit", "1"],
-                    )
+                    with (sim_gate if sim_gate is not None else nullcontext()):
+                        sim_zero = _run_one_microarch_case(
+                            io_cfg,
+                            sim_scale=eff_sim_scale,
+                            max_ranks=sim_ranks,
+                            fidelity=eff_mio_fid,
+                            threads=eff_threads,
+                            extra_cli_args=["--zero-io-limit", "1"],
+                        )
                     zero_wall = float(sim_zero.get("wall_us") or 0.0)
                     with self._io_lock:
                         self.zero_io_calls += 1
                         self._zero_io_cache[z_key] = zero_wall
-            pure_io_us = max(0.0, full_wall - zero_wall) if kpath == "mori_ep_staged" else full_wall
+            pure_io_us = max(0.0, full_wall - zero_wall)
             ft = dict(sim_full.get("fabric_telemetry") or {})
             ft_links = list(ft.get("links") or [])
             max_link_tx_b = max((float(l.get("tx_bytes") or 0.0) for l in ft_links), default=0.0)
@@ -289,7 +303,8 @@ class L2IoCoSimMixin:
                 "phase_regime": phase_regime,
                 "simulated_ranks": sim_ranks,
                 "requested_ranks": n_gpu,
-                "microarch_fidelity": "fast",
+                "microarch_fidelity": eff_mio_fid,
+                "mesh_all_to_all": bool((sim_full.get("bundle_meta") or {}).get("mesh_all_to_all", False)),
                 "cycles": int(sim_full.get("cycles") or 0),
                 "wall_us": round(full_wall, 4),
                 "zero_io_wall_us": round(zero_wall, 4),
@@ -670,10 +685,12 @@ class L2IoCoSimMixin:
                         comb_bpe = _dtype_bytes(meta_dict.get("combine_dtype") or meta_dict.get("dtype") or "bf16")
                         tot_bpe = max(1e-6, disp_bpe + comb_bpe)
                         phase_share = (disp_bpe / tot_bpe) if phase_tag == "dispatch" else (comb_bpe / tot_bpe)
+                        sync_phase_share = 0.5
                     else:
                         phase_share = 1.0
+                        sync_phase_share = 1.0
                     packet_us = makespan_us
-                    phase_sync_us = float(m_io.get("sync_overhead_us", 0.0)) * phase_share
+                    phase_sync_us = float(m_io.get("sync_overhead_us", 0.0)) * sync_phase_share
                     phase_io_us = float(m_io["pure_io_us"]) * phase_share
                     # Additive composition preserves both unclamped real wire/packet latency
                     # AND 4d 8-rank microarch atomic/fence/barrier/wait sync overhead.
@@ -709,13 +726,18 @@ class L2IoCoSimMixin:
                         **m_io,
                         "phase": phase_tag,
                         "phase_share": round(phase_share, 4),
+                        "sync_phase_share": round(sync_phase_share, 4),
                         "phase_sync_us": round(phase_sync_us, 4),
                         "phase_io_us": round(phase_io_us, 4),
                         "packet_us": round(packet_us, 4),
                         **closed_loop_meta,
                     }
-            except Exception:
-                pass
+            except Exception as exc:
+                import warnings
+                err_msg = f"{type(exc).__name__}: {exc}"
+                with self._io_lock:
+                    self._last_microarch_io_error = err_msg
+                warnings.warn(f"[io_oracle_mixin] microarch IO fallback to packet ({coll_mode}): {err_msg}", RuntimeWarning, stacklevel=2)
         if microarch_meta is not None:
             rep_meta = {**rep_meta, "microarch_io": microarch_meta}
         eff_bw = (float(msg_b) / (makespan_us * 1e3)) if makespan_us > 0.0 else 0.0
@@ -814,7 +836,7 @@ class L2IoCoSimMixin:
             "petit_combine_sync": "alltoall",
         }
         coll_mode = coll_map.get(str(mode).lower(), str(mode).lower())
-        fab_fid = "packet" if getattr(self, "io_mode", "scalar") == "packet" else "flow"
+        fab_fid = "packet" if getattr(self, "io_mode", "scalar") in ("packet", "microarch") else "flow"
         cache_key = (
             "cosim_v1", arch_key, coll_mode, n_gpu, gpn, round(c_us, 2),
             _bucket_bytes(msg_b), eff_algo, fab_fid, int(topk),
@@ -849,7 +871,7 @@ class L2IoCoSimMixin:
             topo,
             compute_tasks=tasks,
             fabric_stream=stream,
-            flow_launch="with_compute",
+            flow_launch="concurrent",
             fabric_fidelity=fab_fid,
             backend="python",
         )
@@ -935,4 +957,7 @@ class L2IoCoSimMixin:
         last_m = getattr(self, "_last_microarch_io", None)
         if last_m:
             summary["last_microarch_io"] = dict(last_m)
+        last_err = getattr(self, "_last_microarch_io_error", None)
+        if last_err:
+            summary["last_microarch_io_error"] = str(last_err)
         return summary

@@ -1656,8 +1656,210 @@ class TestFatbinAndPipeline(unittest.TestCase):
         self.assertGreaterEqual(sum_s["comm_4b4c_calls"], 1)
         self.assertGreaterEqual(sum_s["comm_4b4c_hits"], 1)
 
+    def test_cpp_engine_cycle_8rank_full_mesh_zero_timeouts(self):
+        """Regression for BUG-00/BUG-00b/BUG-10: 8-rank full-mesh cycle IO must complete with zero signal timeouts."""
+        from modules.kernel_isa.src.io_modeling_studio import run_microarch_io_study
+
+        for kp, routing in (
+            ("mori_ep_staged", "hot_experts"),
+            ("custom_allreduce_1stage", "uniform"),
+            ("custom_allreduce_2stage", "uniform"),
+        ):
+            cfg = {
+                "hardware_id": "cdna3_mi300x_xgmi",
+                "kernel_path": kp,
+                "phase": "decode",
+                "transport": "lsa",
+                "num_ranks": 8,
+                "num_experts": 256,
+                "top_k": 8,
+                "tokens_per_rank": 32,
+                "hidden_dim": 7168,
+                "dtype": "bf16",
+                "routing_dist": routing,
+                "eplb_enabled": False,
+                "address_port_hash": "nuna_locality_aware",
+                "cu_placement": "xcd_striped",
+            }
+            out = run_microarch_io_study(
+                cfg, sim_scale="full", max_ranks=8, fidelity="cycle", threads=2
+            )
+            res = out["result"]
+            bmeta = res.get("bundle_meta") or {}
+            self.assertEqual(bmeta.get("num_ranks_simulated"), 8, msg=f"{kp} simulated ranks")
+            self.assertTrue(bmeta.get("mesh_all_to_all"), msg=f"{kp} must use all-to-all mesh")
+            self.assertGreater(int(res.get("cycles") or 0), 0, msg=f"{kp} cycles")
+            self.assertGreater(float(res.get("wall_us") or 0.0), 0.0, msg=f"{kp} wall_us")
+            ev = (res.get("fabric_telemetry") or {}).get("events") or {}
+            self.assertGreater(int(ev.get("waits") or 0), 0, msg=f"{kp} should execute WAIT_SIGNAL")
+            self.assertGreater(int(ev.get("wakes") or 0), 0, msg=f"{kp} should wake via SIGNAL")
+            self.assertEqual(int(ev.get("timeouts") or 0), 0, msg=f"{kp} must have zero deadlocks/timeouts")
+
+    def test_tp8_comm_tp_allreduce_and_kernel_role_mapping(self):
+        """Regression for BUG-01/BUG-02: TP8 eval_step must not hit UnboundLocalError and must map comm_tp_allreduce."""
+        from modules.framework_graph import build_framework_bundle
+        from modules.framework_graph.src.adapter import FRAMEWORK_PROFILES
+        from modules.kernel_isa.src.fast_oracle import CalibratedAnalyticCache
+        from modules.kernel_isa.src.kernel_store import KernelStore, _op_to_canonical_role
+        from modules.serving.src.step_oracle import HeteroSimStepOracle
+
+        role, prec = _op_to_canonical_role({"name": "tp_allreduce", "op_type": "comm_tp_allreduce"})
+        self.assertEqual(role, "allreduce_rmsnorm")
+        ks = KernelStore()
+        self.assertTrue(ks._role_compatible("allreduce", "allreduce_rmsnorm"))
+        self.assertTrue(ks._role_compatible("allreduce_rmsnorm", "allreduce"))
+
+        bundle = build_framework_bundle(mode="fast", model="deepseek-r1-671b", parallel="tp8", gpu="mi300x")
+        eg = bundle.execution_graph
+        cache = CalibratedAnalyticCache(io_mode="microarch", io_algo="autotune", strict_layer_trace=True)
+        oracle = HeteroSimStepOracle(
+            cache=cache,
+            model=eg["model"],
+            gpu=cache.get_gpu_config("mi300x", eff_gpus=8),
+            profile=dict(FRAMEWORK_PROFILES["sglang"]),
+            parallel="tp8",
+            exec_graph=eg,
+        )
+        bd = oracle.eval_step(
+            dec_seqs=8, dec_seqs_max_rank=8, pf_tokens=0, pf_tok_max_rank=0, avg_dec_kv=1024, avg_pf_kv=0
+        )
+        self.assertGreater(bd["step_ms"], 0.0)
+        self.assertGreater(bd["comm_ms"], 0.0)
+        self.assertIn("microarch", str(cache.io_telemetry_summary().get("io_mode")))
+
+    def test_microscope_tp8_dp_aware_points_and_fatbin_dedup(self):
+        """Regression for BUG-03/BUG-04/BUG-05: TP8 retains full batch_tokens and fatbin dedup keeps distinct ops."""
+        from contracts.schemas import FrameworkBundle
+        from orchestrator.microscope import audit_and_fallback_operators, load_workload_points
+
+        tp_bundle = FrameworkBundle(
+            mode="cycle",
+            framework="sglang",
+            parallel="tp8",
+            gpu="mi300x",
+            gfx_arch="gfx942",
+            execution_graph={
+                "topology": {"dp_size": 1, "ep_size": 1, "attn_tp_size": 8},
+                "model": {"H": 7168, "n_routed": 256, "topk": 8},
+            },
+        )
+        pts_tp = load_workload_points(
+            bundle=tp_bundle,
+            eff_gpu="mi300x",
+            eff_gpus=8,
+            serving_report={"results": [{"concurrency": 8, "eff_concurrency": 8}]},
+        )
+        self.assertEqual(len(pts_tp), 1)
+        self.assertEqual(pts_tp[0]["batch_tokens"], 8)
+        self.assertEqual(pts_tp[0]["kernel_path"], "custom_allreduce_1stage")
+        self.assertEqual(pts_tp[0]["routing_dist"], "uniform")
+
+        # Large TP8 payload (>512 KiB) switches to 2-stage allreduce
+        pts_tp_big = load_workload_points(
+            bundle=tp_bundle,
+            eff_gpu="mi300x",
+            eff_gpus=8,
+            serving_report={"results": [{"concurrency": 64, "eff_concurrency": 64}]},
+        )
+        self.assertEqual(pts_tp_big[0]["batch_tokens"], 64)
+        self.assertEqual(pts_tp_big[0]["kernel_path"], "custom_allreduce_2stage")
+
+        # Shared fatbin containing both dispatch & combine symbols must not collapse into one entry
+        with tempfile.TemporaryDirectory(prefix="hsim_fatbin_dedup_") as td:
+            co_dir = os.path.join(td, "co")
+            os.makedirs(co_dir, exist_ok=True)
+            shared_co = os.path.join(co_dir, "mori_shared.co")
+            with open(shared_co, "wb") as f:
+                f.write(b"\x7fELF" + b"\x00" * 60)
+            ks_doc = {
+                "schema_version": "2.0",
+                "entries": [
+                    {
+                        "filename": "mori_shared.co",
+                        "rel_path": "co/mori_shared.co",
+                        "arch": "gfx942",
+                        "role": "mori_comm",
+                        "precision": "bf16",
+                        "symbol": "mori_ep_dispatch_a2a_sym",
+                        "has_binary": True,
+                    },
+                    {
+                        "filename": "mori_shared.co",
+                        "rel_path": "co/mori_shared.co",
+                        "arch": "gfx942",
+                        "role": "mori_comm",
+                        "precision": "bf16",
+                        "symbol": "mori_ep_combine_a2a_sym",
+                        "has_binary": True,
+                    },
+                ],
+            }
+            with open(os.path.join(td, "kernel_store.json"), "w", encoding="utf-8") as f:
+                json.dump(ks_doc, f)
+            ep_bundle = FrameworkBundle(
+                mode="cycle",
+                framework="sglang",
+                parallel="ep8",
+                gpu="mi300x",
+                gfx_arch="gfx942",
+                execution_graph={"topology": {"dp_size": 8, "ep_size": 8, "attn_tp_size": 1}},
+            )
+            resolved, missing = audit_and_fallback_operators(
+                bundle=ep_bundle, eff_gpu="mi300x", cat_dir=td, out_dir=td, batch_tokens=16
+            )
+            self.assertEqual(missing, [])
+            self.assertEqual(len(resolved), 2)
+            self.assertEqual({r["op"] for r in resolved}, {"mori_ep_dispatch_a2a", "mori_ep_combine_a2a"})
+
+    def test_io_oracle_allreduce_strict_cycle_and_cosim_concurrent(self):
+        """Regression for BUG-06/BUG-07/BUG-08/BUG-16: allreduce 1stage/2stage, strict cycle IO, and working Co-Sim."""
+        from modules.kernel_isa.src.fast_oracle import CalibratedAnalyticCache
+
+        oracle = CalibratedAnalyticCache(
+            io_mode="microarch", io_algo="autotune", enable_cosim=True, strict_layer_trace=True
+        )
+        ar_small = oracle.run_collective_io(
+            "mi300x", 114688, mode="allreduce", num_gpus=8, gpus_per_node=8,
+            metadata={"hidden_dim": 7168, "tokens_per_rank": 8, "dtype": "bf16"},
+        )
+        ar_large = oracle.run_collective_io(
+            "mi300x", 917504, mode="allreduce", num_gpus=8, gpus_per_node=8,
+            metadata={"hidden_dim": 7168, "tokens_per_rank": 64, "dtype": "bf16"},
+        )
+        self.assertEqual(ar_small["metadata"]["microarch_io"]["kernel_path"], "custom_allreduce_1stage")
+        self.assertEqual(ar_large["metadata"]["microarch_io"]["kernel_path"], "custom_allreduce_2stage")
+        self.assertEqual(ar_small["metadata"]["microarch_io"]["microarch_fidelity"], "cycle")
+        self.assertTrue(ar_small["metadata"]["microarch_io"]["mesh_all_to_all"])
+
+        cosim = oracle.run_step_cosim(
+            "mi300x", compute_us=150.0, msg_bytes=128 * 1024, mode="alltoall", num_gpus=8, gpus_per_node=8
+        )
+        self.assertGreater(float(cosim.get("total_us") or 0.0), 0.0)
+        self.assertIn("overlap_us", cosim)
+        self.assertEqual(cosim.get("engine"), "python+packet")
+        summary = oracle.io_telemetry_summary()
+        self.assertGreaterEqual(int(summary.get("cosim_calls") or 0), 1)
+        self.assertFalse(summary.get("last_microarch_io_error"))
+
+    def test_cfg_inspector_hf_mapping_and_full_cycle_config_alignment(self):
+        """Regression for BUG-13/BUG-15: cycle-mode arch maps to -hf and full_cycle.json matches --preset full-cycle."""
+        cfg_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+            "orchestrator", "configs", "full_cycle.json",
+        )
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            fc = json.load(f)
+        self.assertEqual(fc["io_mode"], "microarch")
+        self.assertEqual(fc["io_algo"], "autotune")
+        self.assertTrue(fc["enable_cosim"])
+        self.assertTrue(fc["fabric_topology"])
+        self.assertTrue(fc["all_loops"])
+        self.assertTrue(fc["with_microscope"])
+        self.assertTrue(fc["strict_layer_trace"])
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 

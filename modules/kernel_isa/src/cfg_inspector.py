@@ -1494,11 +1494,24 @@ def extract_kernel_cfg(
 
             runner = MicroarchRunner(threads=max(1, int(threads)))
             eff_fidelity = "cycle" if str(fidelity).lower() == "cycle" else "fast"
+            eff_arch = str(arch or "mi300x")
+            if (eff_fidelity == "cycle" or int(waves_per_cta or 0) > 8) and eff_arch.lower() in ("mi300x", "mi355x", "mi350x"):
+                eff_arch = f"{eff_arch.lower()}-hf"
+            extra_args: List[str] = []
+            if eff_fidelity == "cycle":
+                n_iods = 2 if ("355" in eff_arch or "350" in eff_arch) else 4
+                extra_args = [
+                    "--nuna-iods", str(n_iods),
+                    "--nuna-port-hash", "1",
+                    "--nuna-nps", "1",
+                    "--remote-lat-stats", "1",
+                ]
             job = TraceJob(
-                arch=arch,
+                arch=eff_arch,
                 mode=eff_fidelity,
                 htr_path=htr_path,
                 threads=max(1, int(threads)),
+                extra_args=extra_args,
             )
             m = runner.run(job, include_raw_stdout=True)
             extra = _parse_extra_l1_counters(m.raw_stdout)

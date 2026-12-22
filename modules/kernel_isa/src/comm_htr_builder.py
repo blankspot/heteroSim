@@ -119,8 +119,10 @@ def build_comm_htr_bundle(
 
     # Derive scaled payload lines so microarch simulation runs fast while preserving real contention,
     # and explicitly record target vs simulated wire bytes for unclamped downstream extrapolation.
+    use_mesh = (str(sim_scale) == "full" and len(active_ranks) > 2)
     row_bytes = int(cfg.hidden_dim) * (1 if cfg.dtype == "fp8" else 2)
-    payload_lines = max(2, min(16, (int(cfg.tokens_per_rank) * row_bytes) // (LINE_BYTES * R * 4) + 2))
+    payload_cap = 32 if use_mesh else 16
+    payload_lines = max(2, min(payload_cap, (int(cfg.tokens_per_rank) * row_bytes) // (LINE_BYTES * R * 4) + 2))
     gemm_iters = max(2, min(8, 2 + (int(cfg.tokens_per_rank) // 64)))
     sdma_bytes = max(65536, min(4 * 1024 * 1024, int(cfg.tokens_per_rank) * row_bytes))
     dirty_lines_per_wg = 4  # local write-back stores dirtied before release fence
@@ -131,7 +133,7 @@ def build_comm_htr_bundle(
             LINE_BYTES,
             int(cfg.tokens_per_rank) * row_bytes * max(1, int(cfg.top_k)) * (R - 1) // max(1, R),
         )
-    _sim_wgs = max(2, min(max_wgs_per_rank, 6))
+    _sim_wgs = max(2, min(max_wgs_per_rank, 8 if use_mesh else 6))
     simulated_wire_bytes = max(LINE_BYTES, len(active_ranks) * _sim_wgs * (min(4, waves_per_wg) + 1) * payload_lines * LINE_BYTES)
     payload_scale_factor = float(target_wire_bytes) / float(simulated_wire_bytes)
 
@@ -151,7 +153,9 @@ def build_comm_htr_bundle(
     if kpath in ("custom_allreduce_1stage", "custom_allreduce_2stage"):
         wgs = max(2, min(4, max_wgs_per_rank))
         for r in active_ranks:
+            other_ranks = [p for p in active_ranks if p != r]
             next_r = (r + 1) % R
+            peer_lines_ar = max(1, int(round(payload_lines / float(max(1, len(other_ranks)))))) if use_mesh else payload_lines
             for u in range(wgs):
                 xcd = u % max(1, int(hw.get("xcds_per_gpu", 2)))
                 lines.append(f"WG gpu={r} xcd={xcd} vgprs=64 lds=16384 granularity=fine")
@@ -163,23 +167,39 @@ def build_comm_htr_bundle(
                     if not use_wt:
                         for d in range(dirty_lines_per_wg):
                             lines.append(f"    ST 0x{LOCAL_ACT_OFF + (r * 16 + u * 4 + d) * LINE_BYTES:x} 1")
-                    # Signal peer on wave 0, peer waves wait causally for sender wave 0
-                    if w == 0:
-                        lines.append(f"    ST 0x{SYMM_HEAP_OFF + (u * 8) * LINE_BYTES:x} {payload_lines} {store_mod} peer={next_r} vc=lat".strip())
-                        lines.append(f"    {sync_fence}")
-                        lines.append(f"    ST 0x{flag_peer:x} 1 {sig_store_mod} peer={next_r} signal=1 vc=lat")
-                        if next_r not in active_ranks:
-                            ext_events.append({"cycle": 600, "addr": hex(flag_self_va), "value": 1, "op": "set"})
-                    lines.append(f"    LABEL spin_ar_{r}_{u}_{w}")
-                    lines.append(f"    CBR spin_ar_{r}_{u}_{w} wait=0x{flag_self_va:x} until=1 op=ge")
+                    if use_mesh:
+                        # All-to-all mesh: wave 0 publishes payload to every peer, fences once, then atomically signals every peer
+                        if w == 0:
+                            for p_idx, peer in enumerate(other_ranks):
+                                lines.append(f"    ST 0x{SYMM_HEAP_OFF + (u * 16 + p_idx * 2) * LINE_BYTES:x} {peer_lines_ar} {store_mod} peer={peer} vc=lat".strip())
+                            lines.append(f"    {sync_fence}")
+                            for peer in other_ranks:
+                                fp_p = FLAG_BASE_OFF + (peer * 64 + u) * LINE_BYTES
+                                lines.append(f"    ATOMIC 0x{fp_p:x} 1 {sig_store_mod} op=add dtype=i32 scope=system peer={peer} signal=1 vc=lat")
+                        lines.append(f"    LABEL spin_ar_{r}_{u}_{w}")
+                        lines.append(f"    CBR spin_ar_{r}_{u}_{w} wait=0x{flag_self_va:x} until={len(other_ranks)} op=ge")
+                    else:
+                        # Signal peer on wave 0, peer waves wait causally for sender wave 0
+                        if w == 0:
+                            lines.append(f"    ST 0x{SYMM_HEAP_OFF + (u * 8) * LINE_BYTES:x} {payload_lines} {store_mod} peer={next_r} vc=lat".strip())
+                            lines.append(f"    {sync_fence}")
+                            lines.append(f"    ST 0x{flag_peer:x} 1 {sig_store_mod} peer={next_r} signal=1 vc=lat")
+                            if next_r not in active_ranks:
+                                ext_events.append({"cycle": 600, "addr": hex(flag_self_va), "value": 1, "op": "set"})
+                        lines.append(f"    LABEL spin_ar_{r}_{u}_{w}")
+                        lines.append(f"    CBR spin_ar_{r}_{u}_{w} wait=0x{flag_self_va:x} until=1 op=ge")
                     # Peer gather + reduction compute
                     for p in range(1, R):
                         peer = (r + p) % R
-                        lines.append(f"    LD 0x{SYMM_HEAP_OFF + (u * 8 + w) * LINE_BYTES:x} {payload_lines} sc0 peer={peer} vc=lat")
+                        lines.append(f"    LD 0x{SYMM_HEAP_OFF + (u * 8 + w) * LINE_BYTES:x} {peer_lines_ar if use_mesh else payload_lines} sc0 peer={peer} vc=lat")
                     lines.append("    WAITCNT 0 -1")
                     if kpath == "custom_allreduce_2stage":
                         lines.append("    ALU 4 0 1")
-                        lines.append(f"    ST 0x{SYMM_HEAP_OFF + (u * 8 + w + 32) * LINE_BYTES:x} {payload_lines} {store_mod} peer={next_r} vc=lat".strip())
+                        if use_mesh:
+                            for p_idx, peer in enumerate(other_ranks):
+                                lines.append(f"    ST 0x{SYMM_HEAP_OFF + (u * 16 + w + 32 + p_idx) * LINE_BYTES:x} {peer_lines_ar} {store_mod} peer={peer} vc=lat".strip())
+                        else:
+                            lines.append(f"    ST 0x{SYMM_HEAP_OFF + (u * 8 + w + 32) * LINE_BYTES:x} {payload_lines} {store_mod} peer={next_r} vc=lat".strip())
                         lines.append(f"    {sync_fence}")
                         lines.append("    WAITCNT 0 -1")
                     else:
@@ -192,15 +212,24 @@ def build_comm_htr_bundle(
 
     elif kpath == "mori_ep_staged":
         # Staged Dispatch -> Release Fence -> GEMM -> Combine (separate phases, hard barriers)
-        wgs = max(2, min(max_wgs_per_rank, 6))
+        wgs = max(2, min(max_wgs_per_rank, 8 if use_mesh else 6))
         k_scale = max(1, min(4, int(round(int(cfg.hidden_dim) / 3584.0))))
         recv = routing.get("rank_recv_tokens") or [max(1, int(cfg.tokens_per_rank))] * R
         mean_tok = max(1.0, sum(recv[:R]) / max(1, min(R, len(recv))))
+        src_dst = routing.get("src_dst_matrix") or []
+        disp_row_b = int(cfg.hidden_dim) * 1  # FP8 dispatch activations
+        disp_payload_lines = max(2, min(payload_cap, (int(cfg.tokens_per_rank) * disp_row_b) // (LINE_BYTES * R * 4) + 2))
+        comb_payload_lines = payload_lines
         for r in active_ranks:
+            other_ranks = [p for p in active_ranks if p != r]
             next_r = (r + 1) % R
             r_tok = recv[r] if r < len(recv) else mean_tok
             skew_mult = max(0.75, min(2.0, r_tok / mean_tok))
             r_gemm_iters = max(2, min(10, int(round((2 + int(cfg.tokens_per_rank) // 128) * (0.5 + 0.5 * k_scale) * skew_mult))))
+            # Compute per-peer traffic weights from routing src_dst_matrix for hot-expert incast fidelity
+            row_vec = src_dst[r] if (isinstance(src_dst, list) and r < len(src_dst) and isinstance(src_dst[r], list)) else []
+            peer_raw = {p: float(row_vec[p]) if (p < len(row_vec) and float(row_vec[p]) > 0.0) else 1.0 for p in other_ranks}
+            peer_mean = max(1e-6, sum(peer_raw.values()) / float(max(1, len(other_ranks))))
             for u in range(wgs):
                 xcd = u % max(1, int(hw.get("xcds_per_gpu", 2)))
                 lines.append(f"WG gpu={r} xcd={xcd} vgprs=96 lds=32768 granularity=fine")
@@ -213,21 +242,47 @@ def build_comm_htr_bundle(
                     for d in range(dirty_lines_per_wg):
                         lines.append(f"    ST 0x{LOCAL_ACT_OFF + (r * 64 + u * 8 + d) * LINE_BYTES:x} 1")
                     if w == 0:
-                        if transport == "sdma":
-                            lines.append(
-                                f"    SDMA 0x{LOCAL_ACT_OFF:x} 0x{SYMM_HEAP_OFF + u * 4096:x} {sdma_bytes} "
-                                f"peer={next_r} vc=bulk signal=0x{(next_r << GPU_SHIFT) | flag_peer:x}:1"
-                            )
-                            lines.append("    SDMA_QUIET")
+                        if use_mesh:
+                            if transport == "sdma":
+                                per_peer_sdma_base = max(16384, sdma_bytes // max(1, len(other_ranks)))
+                                for p_idx, peer in enumerate(other_ranks):
+                                    w_ratio = max(0.5, min(2.5, peer_raw[peer] / peer_mean))
+                                    p_bytes = max(16384, int(round(per_peer_sdma_base * w_ratio)))
+                                    fp_p = FLAG_BASE_OFF + (peer * 128 + u) * LINE_BYTES
+                                    lines.append(
+                                        f"    SDMA 0x{LOCAL_ACT_OFF + p_idx * 4096:x} 0x{SYMM_HEAP_OFF + (u * 16 + p_idx) * 2048:x} {p_bytes} "
+                                        f"peer={peer} vc=bulk"
+                                    )
+                                    lines.append(f"    SDMA_ATOMIC 0x{fp_p:x} peer={peer} signal=1 vc=lat")
+                                lines.append("    SDMA_QUIET")
+                            else:
+                                base_peer_l = max(1.0, disp_payload_lines / float(max(1, len(other_ranks))))
+                                for p_idx, peer in enumerate(other_ranks):
+                                    w_ratio = max(0.5, min(2.5, peer_raw[peer] / peer_mean))
+                                    p_lines = max(1, min(payload_cap, int(round(base_peer_l * w_ratio))))
+                                    lines.append(f"    ST 0x{SYMM_HEAP_OFF + (u * 16 + p_idx * 2) * LINE_BYTES:x} {p_lines} {store_mod} peer={peer} vc=lat".strip())
+                                lines.append("    FENCE scope=agent sem=rel")
+                                for peer in other_ranks:
+                                    fp_p = FLAG_BASE_OFF + (peer * 128 + u) * LINE_BYTES
+                                    lines.append(f"    ATOMIC 0x{fp_p:x} 1 sc1 op=add dtype=i32 scope=system peer={peer} signal=1 vc=lat")
+                                lines.append("    WAITCNT 0 -1")
                         else:
-                            lines.append(f"    ST 0x{SYMM_HEAP_OFF + u * 8 * LINE_BYTES:x} {payload_lines} {store_mod} peer={next_r} vc=lat".strip())
-                            lines.append("    FENCE scope=agent sem=rel")
-                            lines.append(f"    ATOMIC 0x{flag_peer:x} 1 sc1 op=add dtype=i32 scope=system peer={next_r} signal=1 vc=lat")
-                            lines.append("    WAITCNT 0 -1")
-                        if next_r not in active_ranks:
-                            ext_events.append({"cycle": 800, "addr": hex(flag_self_va), "value": 1, "op": "set"})
+                            if transport == "sdma":
+                                lines.append(
+                                    f"    SDMA 0x{LOCAL_ACT_OFF:x} 0x{SYMM_HEAP_OFF + u * 4096:x} {sdma_bytes} "
+                                    f"peer={next_r} vc=bulk signal=0x{(next_r << GPU_SHIFT) | flag_peer:x}:1"
+                                )
+                                lines.append("    SDMA_QUIET")
+                            else:
+                                lines.append(f"    ST 0x{SYMM_HEAP_OFF + u * 8 * LINE_BYTES:x} {disp_payload_lines} {store_mod} peer={next_r} vc=lat".strip())
+                                lines.append("    FENCE scope=agent sem=rel")
+                                lines.append(f"    ATOMIC 0x{flag_peer:x} 1 sc1 op=add dtype=i32 scope=system peer={next_r} signal=1 vc=lat")
+                                lines.append("    WAITCNT 0 -1")
+                            if next_r not in active_ranks:
+                                ext_events.append({"cycle": 800, "addr": hex(flag_self_va), "value": 1, "op": "set"})
                     lines.append(f"    LABEL spin_mori_{r}_{u}_{w}")
-                    lines.append(f"    CBR spin_mori_{r}_{u}_{w} wait=0x{flag_self_va:x} until=1 op=ge")
+                    wait_cnt = len(other_ranks) if use_mesh else 1
+                    lines.append(f"    CBR spin_mori_{r}_{u}_{w} wait=0x{flag_self_va:x} until={wait_cnt} op=ge")
                     lines.append("    BARRIER")
                     # Inter-kernel launch boundary gap (dispatch -> GEMM1/2 kernel launch)
                     freq_ghz = 2.1 if cfg.hardware_id == "cdna3_mi300x_xgmi" else 2.4
@@ -247,12 +302,28 @@ def build_comm_htr_bundle(
                     # Inter-kernel launch boundary gap (GEMM1/2 -> combine kernel launch)
                     lines.append(f"    NOP {launch_gap_cyc}")
                     # Phase 3: Combine (P2P read or SDMA)
-                    if transport == "sdma" and w == 0:
-                        lines.append(f"    SDMA 0x{SYMM_HEAP_OFF + u * 4096:x} 0x{LOCAL_ACT_OFF + u * 4096:x} {sdma_bytes} peer={next_r} vc=bulk")
-                        lines.append("    SDMA_QUIET")
+                    if use_mesh:
+                        if transport == "sdma" and w == 0:
+                            per_peer_sdma_base = max(16384, sdma_bytes // max(1, len(other_ranks)))
+                            for p_idx, peer in enumerate(other_ranks):
+                                w_ratio = max(0.5, min(2.5, peer_raw[peer] / peer_mean))
+                                p_bytes = max(16384, int(round(per_peer_sdma_base * w_ratio)))
+                                lines.append(f"    SDMA 0x{SYMM_HEAP_OFF + (u * 16 + p_idx) * 2048:x} 0x{LOCAL_ACT_OFF + (u * 16 + p_idx) * 2048:x} {p_bytes} peer={peer} vc=bulk")
+                            lines.append("    SDMA_QUIET")
+                        else:
+                            base_comb_l = max(1.0, comb_payload_lines / float(max(1, len(other_ranks))))
+                            for p_idx, peer in enumerate(other_ranks):
+                                w_ratio = max(0.5, min(2.5, peer_raw[peer] / peer_mean))
+                                p_lines = max(1, min(payload_cap, int(round(base_comb_l * w_ratio))))
+                                lines.append(f"    LD 0x{SYMM_HEAP_OFF + (u * 16 + w + p_idx) * LINE_BYTES:x} {p_lines} sc0 peer={peer} vc=lat")
+                            lines.append("    WAITCNT 0 -1")
                     else:
-                        lines.append(f"    LD 0x{SYMM_HEAP_OFF + (u * 8 + w) * LINE_BYTES:x} {payload_lines} sc0 peer={next_r} vc=lat")
-                        lines.append("    WAITCNT 0 -1")
+                        if transport == "sdma" and w == 0:
+                            lines.append(f"    SDMA 0x{SYMM_HEAP_OFF + u * 4096:x} 0x{LOCAL_ACT_OFF + u * 4096:x} {sdma_bytes} peer={next_r} vc=bulk")
+                            lines.append("    SDMA_QUIET")
+                        else:
+                            lines.append(f"    LD 0x{SYMM_HEAP_OFF + (u * 8 + w) * LINE_BYTES:x} {comb_payload_lines} sc0 peer={next_r} vc=lat")
+                            lines.append("    WAITCNT 0 -1")
                     lines.append("    EXIT")
                     lines.append("  ENDWAVE")
                 lines.append("ENDWG")
@@ -561,6 +632,7 @@ def build_comm_htr_bundle(
         "requested_ranks": int(cfg.num_ranks),
         "active_ranks": active_ranks,
         "sim_scale": sim_scale,
+        "mesh_all_to_all": bool(use_mesh and kpath in ("mori_ep_staged", "custom_allreduce_1stage", "custom_allreduce_2stage")),
         "payload_lines": int(payload_lines),
         "target_wire_bytes": int(target_wire_bytes),
         "simulated_wire_bytes": int(simulated_wire_bytes),

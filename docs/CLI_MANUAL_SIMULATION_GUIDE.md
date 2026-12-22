@@ -1,6 +1,6 @@
 # HeteroSim 全功能无 UI 手动 CLI 仿真操作手册
 
-> **文档版本**：v2.2（对应仓库当前实现：`heterosim_cpu v2.9`、`hsim_image_ingest.py v1.11.0`、统一最细粒度 `--preset full-cycle` 含 `io_mode="microarch"` + `all_loops` + `enable_cosim` + `fabric_topology` + `cfg_comm_audit`）  
+> **文档版本**：v2.3（对应仓库当前实现：`heterosim_cpu v2.9+` 含 `FENCE`/`WAIT_SIGNAL` 零超时修复、`hsim_image_ingest.py v1.11.0`、严格闭环 `--preset full-cycle` 含 `io_mode="microarch"` 8 卡 `cycle` 全互连 mesh + `all_loops` + `enable_cosim` + `fabric_topology` + `strict_layer_trace` + Stage 3.5 Microscope）  
 > **阅读主线**：本文档按 **`L4(负载与并发约束输入) → L3 → 镜像提取 → L2 → L1 → L4(DES 闭环输出验证)`** 的闭环顺序组织，以 **`full-cycle`** 作为主线（§2），每一步输入输出首尾相连；各层独立仿真、`fast`/混合预设、A/B 对比、离线 `--from-docker` 提取、PD 分离、硬件标定与 8 轴回归等**全部既有功能**完整保留在 §3。  
 > **配套文档**：镜像提取设计见 [IMAGE_INGEST_DESIGN_AND_ADAPTATION_GUIDE.md](IMAGE_INGEST_DESIGN_AND_ADAPTATION_GUIDE.md)；硬件标定见 [IO_CALIBRATION_RUNBOOK.md](IO_CALIBRATION_RUNBOOK.md)；对齐方法论见 [SIMULATOR_ALIGNMENT_GUIDE.md](SIMULATOR_ALIGNMENT_GUIDE.md)。
 
@@ -204,9 +204,9 @@ PY
 - **`--all-loops`**：展开全部循环（不仅主循环）；
 - **`--io-mode microarch --io-algo autotune`**：节点内集合通信联合调用 packet 级 `L2IoEngine` 与缓存化的 C++ `io_modeling_studio` 多卡微架构（NUNA 4-IOD/2-IOD、热点路由倾斜、EPLB、SDMA 4 阶段、Shadow Sync，扣除 `--zero-io-limit` 避免重复计费 GEMM）；
 - **`--preset deep-cycle`（原 `full-cycle` 端到端预设）**：默认 `io_mode=microarch`, `all_loops`, `enable_cosim`, `fabric_topology`，支持可选 `--with-microscope` 启动 Stage 3.5 旁路观察窗（`feedback_mode=sidecar_observation_only`，4b/4c/4d **不**反写 L4 指标）；
-- **`--preset full-cycle`（全新严格闭环 L4→L1 预设）**：在 `deep-cycle` 基础上默认开启 `--with-microscope --strict-layer-trace`：① 计算缓存键隔离（`_cal_sig` 附加 `strict_l1_v1`，绝不误命中 `deep-cycle` 缓存），L2→L1 打开 `--nuna-iods / --remote-lat-stats 1` 并将精确循环上限由 `4` 放宽至 `16`；② L4 通信路径内**闭环执行** 4b/4c（真实通信 `.co`、`mi300x-hf`/`mi355x-hf` cycle、NUNA+SDMA + `--zero-io-limit 1` 分离本卡执行底盘 `T_local_4b4c`）与 4d（8 卡 `sim_scale=full` 统一时钟同步开销），按 `max(T_local_4b4c, T_fabric) + beta_serial * min(T_local_4b4c, T_fabric)` 直接驱动 L4 性能（`feedback_mode=closed_loop_l4_driven`）；③ 内置 single-flight 并发去重，避免 `op_workers=2` 重复跑相同 4d/4b4c；
-- **口径与防双计**：`deep-cycle --with-microscope` 下单卡 4b/4c 仅作旁路观察（不计入端到端通信总量）；`full-cycle` 闭环模式下仅取 4b/4c 的 `--zero-io-limit 1` 本卡执行时间 `T_local_4b4c`（不含远端线速），与 4d+packet 的 `T_fabric` 经 `max + beta_serial * min` 组合，避免重复计费远端线速；消融实验仍隔离在 `ablations` 下；缺失 `.co` 算子记录至 `missing_operators.json` 并生成回退 `.htr` trace（当前 DeepSeek-R1 EP8 缺失算子数为 `0`）；
-- **`--enable-cosim` + `--fabric-topology`**：计算/通信重叠与多跳拓扑路由；注意 `cosim` 仅在 MoE 层 TBO（two-batch overlap）激活时才被调用（`step_oracle._eval_tbo_overlap_us`），小并发下 `tbo_active_pct=0`、`cosim_calls=0` 属正常；
+- **`--preset full-cycle`（严格闭环 L4→L1 预设，与 `orchestrator/configs/full_cycle.json` 完全对齐）**：在 `deep-cycle` 基础上默认开启 `--with-microscope --strict-layer-trace`：① 计算缓存键隔离（`_cal_sig` 附加 `strict_l1_v1_exact32_fd48`，绝不误命中 `deep-cycle` 缓存），L2→L1 打开 `--nuna-iods / --nuna-port-hash 1 / --nuna-nps 1 / --remote-lat-stats 1`，将精确循环上限放宽至 `32`（大网格 `>64 CTA` 为 `16` 以控峰值内存）并启用稳态 `(4, 8)` 有限差分与更细的 token/KV/skew 量化网格；② L4 通信路径内**闭环执行** 4b/4c（真实通信 `.co`、`mi300x-hf`/`mi355x-hf` cycle、NUNA+SDMA + `--zero-io-limit 1` 分离本卡执行底盘 `T_local_4b4c`）与 4d（8 卡 `sim_scale=full` + **`fidelity=cycle` 真全互连 all-to-all mesh**，`ev_timeouts=0`；EP8 走路由加权 `mori_ep_staged`，TP8 按 512 KB 阈值自动切换 `custom_allreduce_1stage`/`2stage`），按 `max(T_local_4b4c, T_fabric) + beta_serial * min(T_local_4b4c, T_fabric)` 直接驱动 L4 性能（`feedback_mode=closed_loop_l4_driven`）；③ Stage 3.5 Microscope 在单点 `run` 与批量 `run_matrix` 下均执行，且按 `dp_size` 推导每卡 token 数（TP8 `dp_size=1` 保留完整 batch），Perfetto 时间线直接复用 Stage 4d 的 `cycle` 仿真结果；④ 内置 single-flight 去重与信号量限流，避免高并发计算核与 8 卡 IO 核同时运行导致低内存宿主机 OOM；
+- **口径与防双计**：`deep-cycle --with-microscope` 下单卡 4b/4c 仅作旁路观察（不计入端到端通信总量）；`full-cycle` 闭环模式下仅取 4b/4c 的 `--zero-io-limit 1` 本卡执行时间 `T_local_4b4c`（不含远端线速），与 4d+packet 的 `T_fabric`（`alltoall` 固定同步开销按 `0.5/0.5` 对称分摊）经 `max + beta_serial * min` 组合，避免重复计费远端线速；消融实验仍隔离在 `ablations` 下；缺失 `.co` 算子记录至 `missing_operators.json` 并生成回退 `.htr` trace（同一 fatbin 内多 symbol 通信核按 `(co_path, symbol, op_tag)` 去重）；
+- **`--enable-cosim` + `--fabric-topology`**：计算/通信重叠（`flow_launch="concurrent"`，按重叠比例作用到闭环通信耗时）与多跳拓扑路由；注意 `cosim` 仅在 MoE 层 TBO（two-batch overlap）激活时才被调用（`step_oracle._eval_tbo_overlap_us`），小并发下 `tbo_active_pct=0`、`cosim_calls=0` 属正常；
 - **统计提示**：`--num-requests` 过小（如 16 请求/并发 8）时 TTFT P50 会落在"补位请求"上而与 C=1 相同，建议 `--num-requests ≥ 并发×4` 并同时查看 P90/P99；
 - **`cfg_comm_audit`**：自动对镜像 Catalog 中的关键通信核（`mori_ep_dispatch`/`combine`/`allreduce_rmsnorm`）执行快速 CFG/Comm-IR/DWARF/launch 溯源审计并写入 `e2e_report.json`。
 
@@ -278,7 +278,7 @@ python3 -m modules.kernel_isa.src.cfg_inspector \
   - **`comm_ir.validation.unresolved_count` 应为 `0`**（非 0 说明存在无法归属 local/peer 的全局访存）；
   - `comm_ir.validation.lds_kib` 核对真实 ELF（如 FlyDSL standalone intranode 为 `0.0 / 0.06 KiB`，不要误成 `154.0`）；
   - `metadata.loop_diagnostics.nested_aux_capped_loops`：大核（如 579 BB 的 MORI Combine）确认嵌套回边已封顶 `×1`（耗时应 <1s）。
-- **约束提示**：`--fidelity cycle` 下 `waves_per_cu=32`，可原样跑 `10`/`16` waves；若改用 `--fidelity fast`（`waves_per_cu=8`），自动解析出的 `waves_per_cta > 8` 会自动封顶到 `8`（并在 `waves_capped_for_fast_mode=true` 标注），手动强传 `>8` 仍会报错 `workgroup waves > waves_per_cu (8)`。
+- **约束提示**：`--fidelity cycle` 或 `waves_per_cta > 8` 时，`cfg_inspector` 会自动将 `mi300x`/`mi355x`/`mi350x` 映射为 `-hf`（`waves_per_cu=32`）并透传 `--nuna-iods / --nuna-port-hash 1 / --nuna-nps 1 / --remote-lat-stats 1`，可原样跑 `10`/`16` waves；若改用 `--fidelity fast`（`waves_per_cu=8`），自动解析出的 `waves_per_cta > 8` 会封顶到 `8`（标注 `waves_capped_for_fast_mode=true`）。
 
 #### 4c · L1 C++ 微架构引擎直接运行（直接消费 4b 的 `cfg_trace.htr`）
 ```bash
@@ -372,7 +372,8 @@ python3 -m modules.serving.cli \
   - `fast-des`：L3/L2 `fast` + L4 `cycle`（DES 连续批处理，平衡速度与调度精度）
   - `hybrid-co`：L2 `cycle`（真实 `.co`）+ L1 `fast` + L4 `cycle`（推荐日常高精度折中）
   - `hybrid-co-fast-serving`：L2 `cycle` + L4 `fast`（稳态吞吐扫参）
-  - `full-cycle`：L2/L1/L4 全 `cycle`（主线，最细最慢）
+  - `deep-cycle`：L3/L2/L1/L4 全 `cycle` + `io_mode=microarch`（8 卡 `fast`）+ `all_loops` + `enable_cosim` + `fabric_topology`（可选 `--with-microscope` 旁路观察）
+  - `full-cycle`：最高机理精度主线，在 `deep-cycle` 基础上强制开启 `strict_layer_trace`（4b/4c/4d 闭环反写 L4、8 卡 `cycle` 真全互连 mesh、更细量化网格与精确循环上限）与 Stage 3.5 Microscope
 
 ```bash
 # 1. 混合预设（hybrid-co，DeepSeek-R1, 8x MI300X, EP8）
@@ -551,7 +552,7 @@ bash regress.sh
 | **1. `fast` (analytic) vs `cycle` (真实 `.co`)** | `fast` 模式用 roofline/解析公式估算，往往忽略指令发射、waitcnt 排水与 VGPR occupancy 限制，绝对延迟常偏乐观 | L2 / L4 | 精度对比务必走主线 `--preset full-cycle` / `--kernel-mode cycle`；缓存检查 `runs/kernel_cache_*.json` |
 | **2. 静态 CFG `loop_iters` 与分支概率** | 静态 `.co` 没有真实运行时的 `token_num` / `hidden_dim` 分支结果，默认 `branch_prob=0.25`，嵌套回边已封顶 `×1`；**不能把 L1 `wall_us` 直接等价为真机 kernel 耗时** | L1 / L2 | 依据 `launch_resolution` 核对或手动 `--loop-iters` 覆盖；动态分支需喂 `--rocprofv3` ATT `code.json` 或 `--addr-trace` |
 | **3. 单卡 L1 vs 多卡真实 xGMI 互联** | `cfg_inspector --run-l1-sim` 默认 `gpus=1`，**不包含跨卡 xGMI RTT、链路争用与远程原子排队** | L1 | 评估多卡通信必须走 `io_modeling_studio --engine microarch` 或 `heterosim_cpu --fabric-topology` |
-| **4. `fast` 模式 `waves_per_cu=8` vs `cycle` 模式 `32`** | `heterosim_cpu` 在 `cycle` 模式下硬件槽位为 `32`；`fast` 模式下限制为 `8`（`cfg_inspector` 自动解析在 `fast` 下会自动封顶到 `8`，手动强传 `>8` 仍会报错） | L1 | 高 wave 通信核（`wpb=10/16`）请优先使用主线 `--fidelity cycle` |
+| **4. `fast` 模式 `waves_per_cu=8` vs `cycle`/`-hf` 模式 `32`** | `heterosim_cpu` 在 `-hf` / `cycle` 模式下单 CU 槽位为 `32`（`cfg_inspector` 与 `microscope.py` 在 `cycle` 模式或 `waves_per_cta > 8` 时会自动映射至 `-hf`）；仅 `fast` 模式限制为 `8` | L1 | 高 wave 通信核（`wpb=10/16`）请优先使用主线 `--fidelity cycle` |
 | **5. 未校准的 IO / NUNA / SDMA 参数** | 默认 `hop_cyc=60`、`sdma_doorbell=1800`、`base_fabric_rtt_us` 为公开资料与文献初值，不同 BIOS/固件/驱动版本会有差异 | IO | 用 `tools/calibrate_io.py` 导入目标机 B1–B7 实测生成 `calibration_io.json`；配置位于 `modules/microarch/config/calibration_io.json` |
 | **6. Host / HIP Graph / 调度开销** | `full_decode_only` / `piecewise` 分桶填充与 Python CPU 发射间隙在低 batch decode 时占比极高（20–40%） | L4 | 检查 `modules/framework_graph/src/adapter.py` 中 `FRAMEWORK_PROFILES` 的 `host_prep_base_us`、`host_prep_per_seq_us`、`host_hip_graph_us_per_kernel`、`host_eager_us_per_kernel`；可传 `--rocprofv3-cal` 校准 |
 | **7. MoE 路由倾斜与 EPLB 假设** | 实测流量常有 4 个热点专家吃 60–80% token；误用 `uniform` 会大幅低估 incast 尾延迟和 MegaMoE 融合收益 | IO / L4 | 在 `IoStudyConfig` 显式设 `routing_dist="hot_experts"` 或 `"zipf"` 与 `eplb_enabled` |

@@ -2427,7 +2427,7 @@ default: return STALL_NONE;
           const int lw = (cp.fetch_rr + k) % n;
           const int fw = cu * n + lw;
           Wave& W = waves_[fw];
-          if (W.done || W.fetch_done || W.fetch_ready_t == INF32 || t < W.fetch_ready_t || W.ibuf_cnt >= ibuf_cap) continue;
+          if (W.done || W.at_fence || W.fetch_done || W.fetch_ready_t == INF32 || t < W.fetch_ready_t || W.ibuf_cnt >= ibuf_cap) continue;
           // Stall speculative fetch while an unresolved branch sits in ibuf (preserves loop_stk & loop_addr_off)
           bool has_pending_br = false;
           for (int bi = 0; bi < W.ibuf_cnt; ++bi) {
@@ -3310,7 +3310,7 @@ default: return STALL_NONE;
   void signal_write(uint64_t addr, uint8_t mode, uint64_t val) {
     if (mode == 1) signal_val_[addr] += val;
     else signal_val_[addr] = val;
-    signal_unknown_[addr] = 0;
+    signal_unknown_.erase(addr);
   }
   void schedule_signal(uint32_t t, uint64_t addr, uint8_t mode, uint64_t val) {
     events_.push_back(SimEvent{t, addr, val, mode});
@@ -3377,6 +3377,7 @@ default: return STALL_NONE;
   // Deadlock guard: all alive waves blocked on events with nothing scheduled to fire.
   bool force_wake_deadlock(uint32_t now) {
     if (count_event_waiters() == 0 || !events_.empty()) return false;
+    if (inflight_cnt_ > 0 || (mem_ && mem_->pending() > 0)) return false;
     int blocked = 0, alive = 0;
     for (int w = 0; w < nw_; ++w) {
       const Wave& W = waves_[w];
@@ -3409,7 +3410,7 @@ default: return STALL_NONE;
     return true;
   }
 
-  void exec_fence(XCtx& X, int x, int cu, int w, Wave& W, const Inst& in, uint32_t t, bool cycle_mode) {
+  void exec_fence(XCtx& X, int x, int cu, int w, Wave& W, const Inst& in, uint32_t t, bool /*cycle_mode*/) {
     ++X.S.fence_insts;
     const uint8_t scope = (uint8_t)(in.aux & 0xFFu);
     const uint8_t sem = (uint8_t)((in.aux >> 8) & 0xFFu);
@@ -3421,11 +3422,6 @@ default: return STALL_NONE;
     if (sem & FENCE_REL) {
       X.fences.push_back(FenceReq{w, x, cu, scope, t});
       W.at_fence = true;
-      if (cycle_mode) {
-        W.ibuf_cnt = 0;
-        W.ibuf_head = 0;
-        W.fetch_pc = (W.fetch_pc > 0) ? W.fetch_pc : 0;
-      }
     } else if (scope == FENCE_SYSTEM && !c_.zero_io_limit) {
       const uint32_t pen = (uint32_t)std::max(0, c_.coh_probe_lat);
       W.nop_until = umax(W.nop_until, t + pen);

@@ -444,10 +444,18 @@ class HeteroSimStepOracle:
                     num_gpus=max(2, int(ep_n)), gpus_per_node=self.gpus_per_node,
                     topk=int(topk), rdma_bw_gbps=rdma_gbps, rdma_lat_us=rdma_lat,
                 )
-                exposed = float(c_disp["comm_exposed_us"]) + float(c_comb["comm_exposed_us"]) + 0.25 * raw
-                return min(raw, exposed)
-            except Exception:
-                pass
+                d_active = float(c_disp.get("comm_active_us") or 0.0)
+                c_active = float(c_comb.get("comm_active_us") or 0.0)
+                d_ov_frac = min(1.0, max(0.0, float(c_disp.get("overlap_us") or 0.0) / d_active)) if d_active > 1e-6 else 0.0
+                c_ov_frac = min(1.0, max(0.0, float(c_comb.get("overlap_us") or 0.0) / c_active)) if c_active > 1e-6 else 0.0
+                d_hidden = min(disp_us * 0.5 * d_ov_frac, max(0.0, t_attn_shared * 0.5))
+                c_hidden = min(comb_us * 0.5 * c_ov_frac, max(0.0, t_routed * 0.5))
+                exposed_scaled = max(0.0, disp_us * 0.5 - d_hidden) + max(0.0, comb_us * 0.5 - c_hidden) + 0.25 * raw
+                exposed_raw = float(c_disp["comm_exposed_us"]) + float(c_comb["comm_exposed_us"]) + 0.25 * raw
+                return min(raw, max(exposed_raw, exposed_scaled))
+            except Exception as exc:
+                import warnings
+                warnings.warn(f"[step_oracle] TBO Co-Sim failed (falling back to analytic overlap): {exc}", RuntimeWarning, stacklevel=2)
         exp_d = max(0.0, disp_us * 0.5 - t_attn_shared * 0.5) + disp_us * 0.25
         exp_c = max(0.0, comb_us * 0.5 - t_routed * 0.5) + comb_us * 0.25
         return min(raw, exp_d + exp_c)
@@ -645,6 +653,7 @@ class HeteroSimStepOracle:
         cus = g["cus"]
         dp_ranks = self.dp_size
         ep_size = self.ep_size
+        H_model = int(m.get("H", 7168))
         mori_quant = self.profile.get("mori_quant", "bf16")
 
         if dp_ranks <= 1:
@@ -934,7 +943,7 @@ class HeteroSimStepOracle:
                 )
             elif otype == "comm_tp_allreduce":
                 b = M_a * pr["bytes_per_tok"]
-                d_comm += self._sim_tp_allreduce(multi_arch, b, tokens_per_rank=int(M_a), hidden_dim=int(H))
+                d_comm += self._sim_tp_allreduce(multi_arch, b, tokens_per_rank=int(M_a), hidden_dim=int(pr.get("H", H_model)))
             elif otype in (
                 "activation", "norm", "rope", "kv_cache", "quant", "dequant",
                 "sampling", "dsa_indexer", "indexer", "moe_align", "moe_permute",
@@ -1409,19 +1418,53 @@ class HeteroSimStepOracle:
                 graph_mode = "piecewise"
                 padded_tokens = raw_tokens
 
-        q_tot = padded_tokens if padded_tokens <= 64 else _snap_grid(padded_tokens, _TOKEN_GRID)
-        q_tot_rank = padded_tokens_rank if padded_tokens_rank <= 64 else _snap_grid(padded_tokens_rank, _TOKEN_GRID)
-        q_dec = dec_seqs if dec_seqs <= 32 else _snap_grid(dec_seqs, _TOKEN_GRID)
-        q_dec_max = dec_seqs_max_rank if dec_seqs_max_rank <= 32 else _snap_grid(dec_seqs_max_rank, _TOKEN_GRID)
-        q_pf = 0 if pf_tokens == 0 else _snap_grid(pf_tokens, _PF_GRID)
-        q_pf_rank = 0 if pf_tok_max_rank == 0 else _snap_grid(pf_tok_max_rank, _PF_GRID)
-        q_dkv = 0 if dec_seqs == 0 else _snap_grid(max(64, int(avg_dec_kv)), _KV_GRID)
-        q_pkv = 0 if pf_tokens == 0 else _snap_grid(max(64, int(avg_pf_kv)), _KV_GRID)
-        if skew_factor is None:
-            q_skew = None
+        strict_trace = bool(getattr(self.cache, "strict_layer_trace", False))
+        if strict_trace:
+            def _fine_tok(n: int) -> int:
+                if n <= 256:
+                    return int(n)
+                return max(256, int(round(n / 32.0)) * 32)
+
+            def _fine_pf(n: int) -> int:
+                if n <= 0:
+                    return 0
+                if n <= 256:
+                    return int(n)
+                if n <= 2048:
+                    return max(256, int(round(n / 64.0)) * 64)
+                return max(2048, int(round(n / 256.0)) * 256)
+
+            def _fine_kv(n: int) -> int:
+                n = max(64, int(n))
+                if n <= 4096:
+                    return max(64, int(round(n / 256.0)) * 256)
+                if n <= 16384:
+                    return max(4096, int(round(n / 512.0)) * 512)
+                return max(16384, int(round(n / 1024.0)) * 1024)
+
+            q_tot = _fine_tok(padded_tokens)
+            q_tot_rank = _fine_tok(padded_tokens_rank)
+            q_dec = _fine_tok(dec_seqs)
+            q_dec_max = _fine_tok(dec_seqs_max_rank)
+            q_pf = _fine_pf(pf_tokens)
+            q_pf_rank = _fine_pf(pf_tok_max_rank)
+            q_dkv = 0 if dec_seqs == 0 else _fine_kv(int(avg_dec_kv))
+            q_pkv = 0 if pf_tokens == 0 else _fine_kv(int(avg_pf_kv))
+            q_skew = None if skew_factor is None else round(float(skew_factor) * 50.0) / 50.0
         else:
-            sf = float(skew_factor)
-            q_skew = 1.05 if sf < 1.12 else (1.15 if sf < 1.22 else (1.25 if sf < 1.35 else 1.45))
+            q_tot = padded_tokens if padded_tokens <= 64 else _snap_grid(padded_tokens, _TOKEN_GRID)
+            q_tot_rank = padded_tokens_rank if padded_tokens_rank <= 64 else _snap_grid(padded_tokens_rank, _TOKEN_GRID)
+            q_dec = dec_seqs if dec_seqs <= 32 else _snap_grid(dec_seqs, _TOKEN_GRID)
+            q_dec_max = dec_seqs_max_rank if dec_seqs_max_rank <= 32 else _snap_grid(dec_seqs_max_rank, _TOKEN_GRID)
+            q_pf = 0 if pf_tokens == 0 else _snap_grid(pf_tokens, _PF_GRID)
+            q_pf_rank = 0 if pf_tok_max_rank == 0 else _snap_grid(pf_tok_max_rank, _PF_GRID)
+            q_dkv = 0 if dec_seqs == 0 else _snap_grid(max(64, int(avg_dec_kv)), _KV_GRID)
+            q_pkv = 0 if pf_tokens == 0 else _snap_grid(max(64, int(avg_pf_kv)), _KV_GRID)
+            if skew_factor is None:
+                q_skew = None
+            else:
+                sf = float(skew_factor)
+                q_skew = 1.05 if sf < 1.12 else (1.15 if sf < 1.22 else (1.25 if sf < 1.35 else 1.45))
 
         memo_key = (q_tot, q_tot_rank, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew, graph_mode, use_mtp)
         with self._memo_lock:

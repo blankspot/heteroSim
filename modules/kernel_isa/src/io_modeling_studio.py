@@ -1135,18 +1135,29 @@ def build_perfetto_trace(
     raw_config: Optional[Dict[str, Any]] = None,
     *,
     engine: Optional[str] = None,
+    study: Optional[Dict[str, Any]] = None,
+    fidelity: str = "fast",
+    max_ranks: int = 8,
+    threads: int = 0,
 ) -> Dict[str, Any]:
     """Generate a Perfetto-compatible Chrome traceEvents timeline for multi-rank IO & persistent WGs.
 
-    When `engine == "microarch"`, runs `heterosim_cpu` and grounds event durations and metadata
-    directly in real C++ cycle counts, stalls, fence writebacks, event wakes, persistent claims,
-    and fabric QoS/topology telemetry.
+    When `engine == "microarch"`, runs `heterosim_cpu` (or reuses a precomputed `study`) and grounds
+    event durations and metadata directly in real C++ cycle counts, stalls, fence writebacks, event
+    wakes, persistent claims, and fabric QoS/topology telemetry.
     """
     eff_engine = engine or str((raw_config or {}).get("engine") or "analytic")
     if eff_engine == "microarch":
         sim_scale = str((raw_config or {}).get("sim_scale") or "full")
-        study = run_microarch_io_study(raw_config, sim_scale=sim_scale)
-        cfg = IoStudyConfig.from_dict(raw_config)
+        if study is None:
+            study = run_microarch_io_study(
+                raw_config,
+                sim_scale=sim_scale,
+                max_ranks=max_ranks,
+                fidelity=fidelity,
+                threads=threads,
+            )
+        cfg = IoStudyConfig.from_dict(raw_config or study.get("config"))
         res = study["result"]
         stalls = res.get("stalls") or {}
         ft = res.get("fabric_telemetry") or {}
@@ -1478,6 +1489,7 @@ def _run_one_microarch_case(
                 "requested_ranks": bundle.get("requested_ranks", bundle["num_ranks_simulated"]),
                 "active_ranks": bundle["active_ranks"],
                 "sim_scale": bundle["sim_scale"],
+                "mesh_all_to_all": bool(bundle.get("mesh_all_to_all", False)),
                 "fidelity": fidelity,
                 "payload_lines": bundle.get("payload_lines", 0),
                 "target_wire_bytes": bundle.get("target_wire_bytes", 0),

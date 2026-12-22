@@ -10,6 +10,13 @@
   "model": "deepseek-r1-671b",
   "gpu": "mi300x",
   "parallel": "ep8",
+  "io_mode": "microarch",
+  "io_algo": "autotune",
+  "enable_cosim": true,
+  "fabric_topology": true,
+  "all_loops": true,
+  "with_microscope": true,
+  "strict_layer_trace": true,
   "threads": 0,
   "workers": 0,
   "workload": {

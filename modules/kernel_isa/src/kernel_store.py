@@ -283,7 +283,7 @@ def _op_to_canonical_role(op: Dict[str, Any], default_precision: str = "fp8") ->
         return "topk", "bf16"
     if otype in ("comm_ep_dispatch", "comm_ep_combine"):
         return "mori_comm", prec
-    if otype == "comm_allreduce":
+    if otype in ("comm_allreduce", "comm_tp_allreduce"):
         return "allreduce_rmsnorm", prec
     if "rmsnorm" in name or "norm" in name:
         return "glue_rmsnorm", prec
@@ -435,8 +435,10 @@ class KernelStore:
             return 0.30
         if tr == "mla_decode_mtp" and er == "mla_decode":
             return 0.70
-        if tr == "allreduce_rmsnorm" and er in ("allreduce_rmsnorm_qnt", "comm_allreduce"):
+        if tr == "allreduce_rmsnorm" and er in ("allreduce_rmsnorm_qnt", "comm_allreduce", "allreduce"):
             return 0.75
+        if tr in ("allreduce", "comm_allreduce") and er in ("allreduce_rmsnorm", "allreduce_rmsnorm_qnt", "comm_allreduce", "allreduce"):
+            return 0.80
         return 0.0
 
     def select_kernel(

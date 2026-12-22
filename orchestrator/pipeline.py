@@ -391,6 +391,65 @@ class HeteroSimOrchestrator:
 
         return e2e
 
+    def _run_stage35_microscope(
+        self,
+        bundle: FrameworkBundle,
+        eff_gpu: str,
+        eff_gpus: int,
+        out_dir: str,
+        artifacts: Dict[str, str],
+        kernel_summary: Dict[str, Any],
+        timings: Dict[str, float],
+        serving_report: ServingMetricsReport,
+    ) -> None:
+        """Stage 3.5: Extracted 4b / 4c / 4d Microscope Suite (shared by run() and run_matrix())."""
+        cfg = self.config
+        if not (bool(getattr(cfg, "with_microscope", False)) or bool(getattr(cfg, "strict_layer_trace", False))):
+            return
+        _emit_stage_progress(
+            "Stage 3.5 Microscope (4b/4c/4d"
+            + (", strict L4->L1" if getattr(cfg, "strict_layer_trace", False) else ", sidecar")
+            + ")"
+        )
+        t_ms = time.perf_counter()
+        try:
+            from .microscope import load_workload_points, run_microscope_suite
+            ms_points = load_workload_points(
+                workload_points_json=str(getattr(cfg, "workload_points_json", "") or ""),
+                batch_tokens=int(getattr(cfg, "batch_tokens", 0) or 0),
+                bundle=bundle,
+                eff_gpu=eff_gpu,
+                eff_gpus=eff_gpus,
+                serving_report=serving_report.to_dict(),
+            )
+            ms_report = run_microscope_suite(
+                points=ms_points,
+                bundle=bundle,
+                eff_gpu=eff_gpu,
+                out_dir=out_dir,
+                cat_dir=os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip(),
+                from_bundle=artifacts.get("framework_bundle", ""),
+                strict_layer_trace=bool(getattr(cfg, "strict_layer_trace", False)),
+                threads=int(getattr(cfg, "threads", 0) or 0),
+                run_ablations=True,
+            )
+            if ms_report.get("report_path"):
+                artifacts["microscope_report"] = str(ms_report["report_path"])
+            kernel_summary["microscope"] = {
+                "strict_layer_trace": ms_report["strict_layer_trace"],
+                "point_count": ms_report["point_count"],
+                "stage_4b_count": ms_report["stage_4b_count"],
+                "stage_4c_count": ms_report["stage_4c_count"],
+                "stage_4d_count": ms_report["stage_4d_count"],
+                "missing_operator_count": ms_report["missing_operator_count"],
+                "accounting": ms_report["accounting"],
+                "point_labels": [p["point_context"]["label"] for p in ms_report.get("points", [])],
+                "errors": ms_report.get("errors", []),
+            }
+        except Exception as exc:
+            kernel_summary["microscope_error"] = f"{type(exc).__name__}: {exc}"
+        timings["microscope"] = round(time.perf_counter() - t_ms, 6)
+
     def run(self) -> E2EPipelineReport:
         cfg = self.config
         modes = cfg.modes
@@ -447,56 +506,9 @@ class HeteroSimOrchestrator:
         kernel_summary = self._build_kernel_summary(
             bundle, eff_gpu, eff_gpus, gpu_cfg, mpath, manifest_error, topo_eff, topo_error, oracle, res_plan
         )
-
-        # ------------------------------------------------------------------
-        # Stage 3.5: Extracted 4b / 4c / 4d Microscope Suite
-        # Enabled via `--with-microscope` (on `deep-cycle`) or by default on strict `full-cycle`.
-        # Non-blocking: failures are recorded cleanly under `microscope_error`.
-        # ------------------------------------------------------------------
-        if bool(getattr(cfg, "with_microscope", False)) or bool(getattr(cfg, "strict_layer_trace", False)):
-            _emit_stage_progress(
-                "Stage 3.5 Microscope (4b/4c/4d"
-                + (", strict L4->L1" if getattr(cfg, "strict_layer_trace", False) else ", sidecar")
-                + ")"
-            )
-            t_ms = time.perf_counter()
-            try:
-                from .microscope import load_workload_points, run_microscope_suite
-                ms_points = load_workload_points(
-                    workload_points_json=str(getattr(cfg, "workload_points_json", "") or ""),
-                    batch_tokens=int(getattr(cfg, "batch_tokens", 0) or 0),
-                    bundle=bundle,
-                    eff_gpu=eff_gpu,
-                    eff_gpus=eff_gpus,
-                    serving_report=serving_report.to_dict(),
-                )
-                ms_report = run_microscope_suite(
-                    points=ms_points,
-                    bundle=bundle,
-                    eff_gpu=eff_gpu,
-                    out_dir=out_dir,
-                    cat_dir=os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip(),
-                    from_bundle=artifacts.get("framework_bundle", ""),
-                    strict_layer_trace=bool(getattr(cfg, "strict_layer_trace", False)),
-                    threads=int(getattr(cfg, "threads", 0) or 0),
-                    run_ablations=True,
-                )
-                if ms_report.get("report_path"):
-                    artifacts["microscope_report"] = str(ms_report["report_path"])
-                kernel_summary["microscope"] = {
-                    "strict_layer_trace": ms_report["strict_layer_trace"],
-                    "point_count": ms_report["point_count"],
-                    "stage_4b_count": ms_report["stage_4b_count"],
-                    "stage_4c_count": ms_report["stage_4c_count"],
-                    "stage_4d_count": ms_report["stage_4d_count"],
-                    "missing_operator_count": ms_report["missing_operator_count"],
-                    "accounting": ms_report["accounting"],
-                    "point_labels": [p["point_context"]["label"] for p in ms_report.get("points", [])],
-                    "errors": ms_report.get("errors", []),
-                }
-            except Exception as exc:
-                kernel_summary["microscope_error"] = f"{type(exc).__name__}: {exc}"
-            timings["microscope"] = round(time.perf_counter() - t_ms, 6)
+        self._run_stage35_microscope(
+            bundle, eff_gpu, eff_gpus, out_dir, artifacts, kernel_summary, timings, serving_report
+        )
 
         return self._finalize_report(
             out_dir, t_total, timings, artifacts, fw_analysis, kernel_summary, serving_report
@@ -621,6 +633,9 @@ class HeteroSimOrchestrator:
             bundle, eff_gpu, eff_gpus, gpu_cfg, mpath, manifest_error, topo_eff, topo_error, oracle, res_plan
         )
         kernel_summary["matrix_buckets_executed"] = len(buckets)
+        self._run_stage35_microscope(
+            bundle, eff_gpu, eff_gpus, eff_out_dir, artifacts, kernel_summary, timings, merged_report
+        )
         return self._finalize_report(
             eff_out_dir, t_total, timings, artifacts, fw_analysis, kernel_summary, merged_report
         )
