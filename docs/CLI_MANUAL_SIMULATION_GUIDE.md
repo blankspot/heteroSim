@@ -12,35 +12,53 @@
 
 ```mermaid
 flowchart TD
-    S0["Stage 0 · L4 负载与并发输入 (定义规格)<br/>export HSIM_MODEL / HSIM_PARALLEL / HSIM_CONCURRENCIES / HSIM_BATCH_TOKENS / HSIM_ISL / HSIM_OSL<br/>(决定 L3 并行模式选型 & L2/IO 算子/调优表命中)"]
-    S1["Stage 1 · L3 框架配置与计算图 (cycle)<br/>modules.framework_graph.cli / dryrun_pack.py<br/>产出: runs/01_framework_bundle.json"]
-    S2["Stage 2 · 镜像资产提取与激活<br/>tools/hsim_image_ingest.py --from-bundle ...<br/>safe_catalog_unpack.py<br/>产出: export HSIM_IMAGE_CATALOG_DIR=..."]
-    S3["Stage 3 · 一键 Full-Cycle 编排器 (推荐入口)<br/>python3 -m orchestrator run --preset full-cycle<br/>产出: runs/e2e_full_cycle/{01_framework_bundle,02_serving_report,e2e_report}.json"]
+    subgraph Main["主线流程 · Full-Cycle（§2，必走）"]
+        direction TB
+        S0["Stage 0 · L4 负载与并发输入<br/>export HSIM_MODEL / HSIM_PARALLEL / HSIM_CONCURRENCIES / HSIM_BATCH_TOKENS"]
+        S1["Stage 1 · L3 框架配置与计算图 (cycle)<br/>modules.framework_graph.cli<br/>产出: runs/01_framework_bundle.json"]
+        S2["Stage 2 · 镜像提取与激活<br/>hsim_image_ingest.py --from-bundle + safe_catalog_unpack.py<br/>产出: export HSIM_IMAGE_CATALOG_DIR"]
+        S3["Stage 3 · 一键 Full-Cycle 端到端<br/>python3 -m orchestrator run --preset full-cycle<br/>产出: runs/e2e_full_cycle/e2e_report.json"]
+        S4["闭环验收 · L4 SLA 检查<br/>不达标则回到 Stage 0 调整并行/并发/部署形态"]
+        S0 ==>|"并行模式 / 模型 / ISL / OSL"| S1
+        S1 ==>|"--from-bundle"| S2
+        S2 ==>|"bundle + catalog"| S3
+        S3 ==>|"TTFT / TPOT / 吞吐"| S4
+    end
 
-    S4A["4a · L2 算子套集评估 (cycle/cycle)<br/>modules.kernel_isa.cli<br/>产出: runs/02_l2_cycle.json"]
-    S4B["4b · L2 单核 CFG + Comm-IR (cycle)<br/>cfg_inspector --from-bundle --batch-tokens<br/>(自动获取 loop_iters/ctas/waves)<br/>产出: runs/cfg_mori_comb_p2p/{cfg_graph.json,cfg_trace.htr}"]
-    S4C["4c · L1 C++ 微架构引擎 (cycle)<br/>modules/microarch/heterosim_cpu --trace cfg_trace.htr<br/>产出: 周期 / IPC / Cache / Stall / IO 遥测"]
-    S4D["4d · L2-IO Scale-Up IO 协同仿真 (microarch)<br/>io_modeling_studio --engine microarch --from-bundle --batch-tokens<br/>产出: runs/io_microarch.json & perfetto trace"]
-    S4E["4e · L4 服务级 DES 闭环验证 (cycle/cycle/cycle)<br/>modules.serving.cli --bundle 01_framework_bundle.json<br/>产出: runs/03_serving_cycle.json & report.md"]
+    subgraph Drill["逐层手动串联 · 深度剖析（§2 Stage 4，可选替代 Stage 3）"]
+        direction TB
+        D1["4a · L2 算子套集 (cycle/cycle)<br/>modules.kernel_isa.cli -> 02_l2_cycle.json"]
+        D2["4b · L2 单核 CFG + Comm-IR (cycle)<br/>cfg_inspector --from-bundle --batch-tokens -> cfg_trace.htr"]
+        D3["4c · L1 C++ 微架构引擎 (cycle)<br/>heterosim_cpu --trace cfg_trace.htr"]
+        D4["4d · Scale-Up IO 协同 (microarch)<br/>io_modeling_studio --from-bundle --batch-tokens"]
+        D5["4e · L4 服务级 DES (cycle)<br/>modules.serving.cli --bundle -> 03_serving_cycle.json"]
+        D1 --> D2
+        D2 -->|"cfg_trace.htr"| D3
+        D3 --> D4
+        D4 --> D5
+    end
 
-    S0 -->|"并行模式 / 模型 / ISL / OSL"| S1
-    S0 -->|"batch_tokens"| S4B
-    S0 -->|"tokens_per_rank"| S4D
-    S0 -->|"concurrencies / MTP"| S4E
-    S1 -->|"--from-bundle"| S2
-    S1 --> S3
-    S2 --> S3
-    S1 --> S4A
-    S2 --> S4A
-    S1 -->|"--from-bundle"| S4B
-    S2 -->|"co/*.co + tuning"| S4B
-    S4B -->|"cfg_trace.htr"| S4C
-    S1 -->|"--from-bundle"| S4D
-    S2 -->|"MORI/FlyDSL .co & tuning"| S4D
-    S1 -->|"--bundle"| S4E
-    S2 --> S4E
-    S4E -.->|"若不达 SLA: 回退调整 HSIM_PARALLEL / 部署形态"| S0
+    subgraph Opt["可选额外功能（§3）"]
+        direction TB
+        O1["Dry-Run 探测包 (增强 Stage 1)<br/>tools/dryrun_pack.py -> deepseek_exec_info.json"]
+        O2["Fast / 混合预设 & A/B 对比<br/>orchestrator {--preset hybrid-co, compare}"]
+        O3["专项工具<br/>model-bind / --from-docker / isa_extractor / io_cli / PD 分离 / Open-loop"]
+        O4["硬件标定与 8 轴回归<br/>calibrate_io.py / orchestrator benchmark / regress.sh"]
+    end
+
+    S2 -.->|"复用 bundle + catalog + HSIM_BATCH_TOKENS"| D1
+    S1 -.-> O1
+    S3 -.-> O2
+
+    classDef mainNode fill:#1e3a5f,stroke:#58a6ff,stroke-width:2px,color:#f0f6fc;
+    classDef drillNode fill:#1f2937,stroke:#8b949e,stroke-width:1px,color:#e6edf3;
+    classDef optNode fill:#21262d,stroke:#6e7681,stroke-dasharray:4 3,stroke-width:1px,color:#c9d1d9;
+    class S0,S1,S2,S3,S4 mainNode;
+    class D1,D2,D3,D4,D5 drillNode;
+    class O1,O2,O3,O4 optNode;
 ```
+
+> **图例**：**粗实线（`==>`）+ 蓝框** = 必走 Full-Cycle 主线；**细实线（`-->`）+ 灰框** = 逐层手动拆解（替代 Stage 3 排查单层）；**虚线（`-.->`）+ 虚线框** = 可选额外功能（§3）。
 
 ### 命令速查（主线 Full-Cycle vs 额外功能）
 
