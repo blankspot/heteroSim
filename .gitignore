@@ -19,6 +19,7 @@ __pycache__/
 # Node / frontend dependencies and build output
 node_modules/
 dist/
+package-lock.json
 
 # Coverage / profiling artifacts
 .coverage
@@ -35,3 +36,7 @@ runs/
 # Editor swap files
 *.swp
 *.swo
+
+# Local scratch / offline ingest exports
+/hsim_image_ingest.py
+missing_kernels.json
