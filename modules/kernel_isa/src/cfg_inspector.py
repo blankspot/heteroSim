@@ -776,11 +776,28 @@ def _refine_loops_and_semantics(
     loop_records: List[Dict[str, Any]] = []
     spin_block_ids = set(folded_wait_ids)
     block_loop_kind: Dict[str, str] = {}
+    active_loop_intervals: List[Tuple[int, int]] = []
+    disjoint_aux_kept = 0
+    MAX_DISJOINT_AUX_TRIP2 = 4
+    nested_aux_capped_loops = 0
+    updated_op_ids: set[int] = set()
 
-    for e in back_edges:
+    # Order back-edges so primary loop claims its interval first, then spin-waits, then aux loops
+    # sorted by descending span size so outer disjoint aux loops take precedence over inner nested ones.
+    def _edge_priority(e: Dict[str, Any]) -> Tuple[int, int]:
+        h_i, l_i = int(e["dst_idx"]), int(e["src_idx"])
+        span_len = abs(l_i - h_i)
+        if e["id"] == primary_edge_id:
+            return (0, -span_len)
+        if e["id"] in spin_edge_ids:
+            return (1, -span_len)
+        return (2, -span_len)
+
+    for e in sorted(back_edges, key=_edge_priority):
         h_idx = int(e["dst_idx"])
         l_idx = int(e["src_idx"])
-        span = blocks[min(h_idx, l_idx) : max(h_idx, l_idx) + 1]
+        lo_idx, hi_idx = min(h_idx, l_idx), max(h_idx, l_idx)
+        span = blocks[lo_idx : hi_idx + 1]
         span_mfma = sum(int(b["inst_mix"]["MFMA"]) for b in span)
         span_insts = sum(int(b["inst_count"]) for b in span)
 
@@ -816,19 +833,37 @@ def _refine_loops_and_semantics(
                 exp_zh = (
                     f"核心计算主循环 —— 静态 .co 的规约维度来自运行时 kernarg，当前按 Loop Iters={new_trip} 展开。"
                 )
+            if new_trip > 1:
+                active_loop_intervals.append((lo_idx, hi_idx))
             for b in span:
                 block_loop_kind[b["id"]] = lkind
         else:
             lkind = "aux_loop"
-            # Non-primary helper/tail/reduction loops should NOT all inherit loop_iters=8
+            overlaps_active = any(not (hi_idx < a_lo or lo_idx > a_hi) for a_lo, a_hi in active_loop_intervals)
+            # Non-primary helper/tail/reduction loops should NOT all inherit loop_iters=8,
+            # and nested/overlapping aux loops MUST be capped to ×1 to prevent 2^d CFG blowup.
             if primary_loop_only or span_insts <= 14:
                 new_trip = 1
+                trip_src = "inferred_aux_tail"
+                e_label = "aux ×1"
+                exp_en = f"Auxiliary/tail loop ({span_insts} insts) — capped at ×1 so non-hot cleanup loops do not distort trace weight."
+                exp_zh = f"辅助/收尾循环（{span_insts} 条指令）—— 自动限制为 ×1，避免非热点循环误用主循环迭代次数。"
+            elif overlaps_active or disjoint_aux_kept >= MAX_DISJOINT_AUX_TRIP2:
+                new_trip = 1
+                trip_src = "nested_aux_capped"
+                e_label = "aux ×1 (nested)"
+                nested_aux_capped_loops += 1
+                exp_en = f"Nested/overlapping auxiliary loop ({span_insts} insts) — capped at ×1 to prevent exponential 2^d static CFG blowup inside outer loop."
+                exp_zh = f"嵌套/重叠辅助循环（{span_insts} 条指令）—— 自动限制为 ×1，避免静态 CFG 多层回边触发 2^d 指数级展开爆炸。"
             else:
                 new_trip = min(2, max(1, loop_iters))
-            trip_src = "inferred_aux_tail"
-            e_label = f"aux ×{new_trip}"
-            exp_en = f"Auxiliary/tail loop ({span_insts} insts) — capped at ×{new_trip} so non-hot cleanup loops do not distort trace weight."
-            exp_zh = f"辅助/收尾循环（{span_insts} 条指令）—— 自动限制为 ×{new_trip}，避免非热点循环误用主循环迭代次数。"
+                trip_src = "inferred_aux_tail"
+                e_label = f"aux ×{new_trip}"
+                exp_en = f"Auxiliary/tail loop ({span_insts} insts) — capped at ×{new_trip} so non-hot cleanup loops do not distort trace weight."
+                exp_zh = f"辅助/收尾循环（{span_insts} 条指令）—— 自动限制为 ×{new_trip}，避免非热点循环误用主循环迭代次数。"
+                if new_trip > 1:
+                    active_loop_intervals.append((lo_idx, hi_idx))
+                    disjoint_aux_kept += 1
             for b in span:
                 block_loop_kind.setdefault(b["id"], lkind)
 
@@ -851,6 +886,7 @@ def _refine_loops_and_semantics(
             if not cand.get("target") or cand.get("target") in hdr_labels:
                 cand["trip"] = new_trip
                 cand["loop_kind"] = lkind
+                updated_op_ids.add(id(cand))
                 updated_cbr = True
         if not updated_cbr:
             hdr_labels = [blocks[h_idx]["label"], *(blocks[h_idx].get("aliases") or [])]
@@ -858,6 +894,7 @@ def _refine_loops_and_semantics(
                 for cand in cbr_by_target_label.get(lbl, []):
                     cand["trip"] = new_trip
                     cand["loop_kind"] = lkind
+                    updated_op_ids.add(id(cand))
                     updated_cbr = True
 
         if h_idx <= l_idx:
@@ -875,6 +912,12 @@ def _refine_loops_and_semantics(
             "explanation_en": exp_en,
             "explanation_zh": exp_zh,
         })
+
+    # Safety sweep: cap any unmapped stray loop CBR op to trip=1 so it cannot retain raw loop_iters
+    for ins in ops:
+        if ins.get("op") == "CBR" and (ins.get("mode") == "loop" or "trip" in ins) and id(ins) not in updated_op_ids:
+            ins["trip"] = 1
+            ins.setdefault("loop_kind", "unmapped_capped")
 
     # Recompute est_exec_count and est_cycle_share_pct using refined loop trips
     n_blocks = len(blocks)
@@ -945,6 +988,7 @@ def _refine_loops_and_semantics(
         "primary_loops": sum(1 for r in loop_records if r["loop_kind"] in ("primary_compute", "comm_payload")),
         "spin_wait_loops": sum(1 for r in loop_records if r["loop_kind"] == "spin_wait"),
         "aux_loops": sum(1 for r in loop_records if r["loop_kind"] == "aux_loop"),
+        "nested_aux_capped_loops": nested_aux_capped_loops,
         "why_runtime_param_en": (
             "Static AMDGPU .co ELFs read dynamic loop bounds (tokens, hidden_dim, K tiles) from runtime kernarg registers. "
             "Spin-wait polls are auto-folded to ×1 and auxiliary/tail loops to ×1–2; only the primary loop uses Loop Iters."

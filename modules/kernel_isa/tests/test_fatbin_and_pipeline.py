@@ -970,6 +970,77 @@ class TestFatbinAndPipeline(unittest.TestCase):
         self.assertEqual(sel_mori.entry.filename, "mori_ep_intranode_dispatch_gfx942_jit.co")
         self.assertEqual(sel_flydsl.entry.filename, "flydsl_ep_intranode_dispatch_bf16_gfx942_jit.co")
 
+    def test_cfg_loop_refinement_caps_nested_aux_loops_no_blowup(self) -> None:
+        from modules.kernel_isa.src.cfg_inspector import _refine_loops_and_semantics
+
+        def _mk_blk(idx: int, label: str, insts: int, vmem: int, term_kind: str = "fallthrough", target: str = "", trip: int = 0) -> dict:
+            return {
+                "id": f"bb_{idx}",
+                "label": label,
+                "aliases": [],
+                "inst_count": insts,
+                "weighted_cost": float(insts),
+                "in_primary_loop": False,
+                "inst_mix": {"MFMA": 0, "VMEM": vmem, "LDS": 0, "ALU": insts - vmem, "SALU": 0, "SYNC": 0, "CTRL": 1 if term_kind != "fallthrough" else 0, "OTHER": 0},
+                "sample_ops": [{"op": "ST", "detail": ""}] if vmem > 0 else [],
+                "terminator": {"kind": term_kind, "target": target, "trip": trip, "prob": 0.0},
+            }
+
+        blocks = [
+            _mk_blk(0, "entry", 6, 0),
+            _mk_blk(1, "bb_primary_hdr", 20, 6),
+            _mk_blk(2, "bb_inner_a_hdr", 20, 4),
+            _mk_blk(3, "bb_inner_b_hdr", 20, 4, "cbr_loop", "bb_inner_a_hdr", 8),
+            _mk_blk(4, "bb_inner_c_end", 20, 4, "cbr_loop", "bb_inner_b_hdr", 8),
+            _mk_blk(5, "bb_primary_latch", 20, 6, "cbr_loop", "bb_primary_hdr", 8),
+            _mk_blk(6, "bb_disjoint_hdr", 20, 2),
+            _mk_blk(7, "bb_disjoint_latch", 20, 2, "cbr_loop", "bb_disjoint_hdr", 8),
+            _mk_blk(8, "exit", 2, 0, "exit"),
+        ]
+        # Primary spans 1..5 (100 insts, highest score); 3 nested inner loops overlap 1..5:
+        #   e_in_ab: 2..3, e_in_bc: 3..4, e_in_ac: 2..4 (simulated via latch targets)
+        # Disjoint outer aux loop spans 6..7.
+        ops = [
+            {"op": "LABEL", "name": "entry"}, {"op": "VALU"},
+            {"op": "LABEL", "name": "bb_primary_hdr"}, {"op": "ST"},
+            {"op": "LABEL", "name": "bb_inner_a_hdr"}, {"op": "ST"},
+            {"op": "LABEL", "name": "bb_inner_b_hdr"}, {"op": "ST"},
+            {"op": "CBR", "target": "bb_inner_a_hdr", "mode": "loop", "trip": 8},
+            {"op": "LABEL", "name": "bb_inner_c_end"}, {"op": "ST"},
+            {"op": "CBR", "target": "bb_inner_b_hdr", "mode": "loop", "trip": 8},
+            {"op": "LABEL", "name": "bb_primary_latch"}, {"op": "ST"},
+            {"op": "CBR", "target": "bb_primary_hdr", "mode": "loop", "trip": 8},
+            {"op": "LABEL", "name": "bb_disjoint_hdr"}, {"op": "ST"},
+            {"op": "LABEL", "name": "bb_disjoint_latch"}, {"op": "ST"},
+            {"op": "CBR", "target": "bb_disjoint_hdr", "mode": "loop", "trip": 8},
+            {"op": "LABEL", "name": "exit"}, {"op": "EXIT"},
+        ]
+        edges = [
+            {"id": "e_prim", "src_idx": 5, "dst_idx": 1, "kind": "loop_back", "is_back_edge": True, "trip": 8, "prob": 0.89},
+            {"id": "e_in_ab", "src_idx": 3, "dst_idx": 2, "kind": "loop_back", "is_back_edge": True, "trip": 8, "prob": 0.89},
+            {"id": "e_in_bc", "src_idx": 4, "dst_idx": 3, "kind": "loop_back", "is_back_edge": True, "trip": 8, "prob": 0.89},
+            {"id": "e_in_ac", "src_idx": 4, "dst_idx": 2, "kind": "loop_back", "is_back_edge": True, "trip": 8, "prob": 0.89},
+            {"id": "e_disjoint", "src_idx": 7, "dst_idx": 6, "kind": "loop_back", "is_back_edge": True, "trip": 8, "prob": 0.89},
+        ]
+        diag = _refine_loops_and_semantics(
+            ops=ops, blocks=blocks, edges=edges,
+            comm_ir={"kernel_family": "mori_ep", "annotations": [], "folded_waits": []},
+            loop_iters=8, primary_loop_only=False, co_filename="mori_ep_combine_test.co",
+        )
+        by_id = {e["id"]: e for e in edges}
+        self.assertEqual(by_id["e_prim"]["trip"], 8)
+        self.assertEqual(by_id["e_disjoint"]["trip"], 2)
+        for nid in ("e_in_ab", "e_in_bc", "e_in_ac"):
+            self.assertEqual(by_id[nid]["trip"], 1)
+            self.assertEqual(by_id[nid]["trip_source"], "nested_aux_capped")
+        self.assertEqual(diag["nested_aux_capped_loops"], 3)
+
+        cbr_by_tgt = {o["target"]: o["trip"] for o in ops if o["op"] == "CBR"}
+        self.assertEqual(cbr_by_tgt["bb_primary_hdr"], 8)
+        self.assertEqual(cbr_by_tgt["bb_disjoint_hdr"], 2)
+        self.assertEqual(cbr_by_tgt["bb_inner_a_hdr"], 1)
+        self.assertEqual(cbr_by_tgt["bb_inner_b_hdr"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
