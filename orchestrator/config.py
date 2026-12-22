@@ -3,7 +3,7 @@ orchestrator/config.py — Per-module mode presets, CLI mode-string parser, and 
 """
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from contracts import ModuleModes, PipelineConfig, validate_mode
 
@@ -37,6 +37,18 @@ MODE_PRESETS: Dict[str, Dict[str, str]] = {
         "kernel_isa": "cycle",
         "microarch": "cycle",
         "serving": "cycle",
+    },
+}
+
+# Finest-granularity default pipeline knobs activated by `--preset full-cycle`.
+# Explicit CLI flags / overrides always take precedence over these defaults.
+PRESET_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "full-cycle": {
+        "io_mode": "microarch",
+        "io_algo": "autotune",
+        "enable_cosim": True,
+        "fabric_topology": True,
+        "all_loops": True,
     },
 }
 
@@ -93,6 +105,8 @@ def resolve_pipeline_config(
         if preset not in MODE_PRESETS:
             raise ValueError(f"Unknown preset {preset!r}; choose from {sorted(MODE_PRESETS.keys())}")
         cfg.modes = ModuleModes(**MODE_PRESETS[preset])
+        for pk, pv in (PRESET_DEFAULTS.get(preset) or {}).items():
+            setattr(cfg, pk, pv)
 
     if modes_str:
         cfg.modes = parse_modes_string(modes_str, base=cfg.modes)

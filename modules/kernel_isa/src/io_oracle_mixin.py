@@ -44,6 +44,15 @@ def _bucket_bytes(msg_bytes: int) -> int:
     return ((b + 4095) // 4096) * 4096
 
 
+def _bucket_tokens(tok: int) -> int:
+    t = max(1, int(tok))
+    if t <= 64:
+        return t
+    if t <= 512:
+        return ((t + 31) // 32) * 32
+    return ((t + 127) // 128) * 128
+
+
 class L2IoCoSimMixin:
     """Mixin adding die-aware L2-io, L1-memio Co-Sim, and L4 DI helpers to OperatorOracle."""
 
@@ -59,7 +68,7 @@ class L2IoCoSimMixin:
         addrstream_path: str = "",
     ) -> None:
         m = str(io_mode or "scalar").lower().strip()
-        if m not in ("scalar", "flow", "packet"):
+        if m not in ("scalar", "flow", "packet", "microarch"):
             m = "scalar"
         self.io_mode = m
         self.io_algo = str(io_algo or "auto").lower().strip() or "auto"
@@ -78,15 +87,19 @@ class L2IoCoSimMixin:
         self._io_eng_cache: Dict[Tuple[Any, ...], Any] = {}
         self._io_comm_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._cosim_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._microarch_io_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 
         self.io_comm_calls = 0
         self.io_comm_hits = 0
+        self.microarch_io_calls = 0
+        self.microarch_io_hits = 0
         self.cosim_calls = 0
         self.cosim_hits = 0
         self.exposed_io_us_total = 0.0
         self.cosim_overlap_us_total = 0.0
         self._last_io_bottlenecks: List[str] = []
         self._last_topology_name: str = ""
+        self._last_microarch_io: Dict[str, Any] = {}
 
     def _resolve_io_topology(
         self,
@@ -140,6 +153,89 @@ class L2IoCoSimMixin:
                 self._io_eng_cache[key] = eng
         return eng
 
+    def _eval_microarch_io(
+        self,
+        arch_key: str,
+        coll_mode: str,
+        n_gpu: int,
+        msg_b: int,
+        topk: int,
+        meta_dict: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Run (or fetch cached) C++ Scale-Up IO microarch simulation (NUNA/SDMA/routing skew/Shadow Sync)."""
+        if coll_mode not in ("alltoall", "allreduce"):
+            return None
+        hw_id = "cdna4_mi355x_xgmi" if arch_key in ("mi355x", "mi350x") else "cdna3_mi300x_xgmi"
+        kpath = "mori_ep_staged" if coll_mode == "alltoall" else "custom_allreduce_1stage"
+        hidden_dim = int(meta_dict.get("hidden_dim") or 7168)
+        num_experts = int(meta_dict.get("num_experts") or 256)
+        dtype = "fp8" if "fp8" in str(meta_dict.get("dtype") or "bf16").lower() else "bf16"
+        eplb_on = bool(meta_dict.get("eplb_enabled", False))
+        elem_b = 1 if dtype == "fp8" else 2
+        raw_tok = int(
+            meta_dict.get("tokens_per_rank")
+            or max(1, msg_b // max(1, hidden_dim * max(1, topk) * elem_b))
+        )
+        tok_bucket = _bucket_tokens(raw_tok)
+        m_key = (hw_id, kpath, n_gpu, tok_bucket, hidden_dim, num_experts, topk, dtype, eplb_on)
+        with self._io_lock:
+            cached_m = self._microarch_io_cache.get(m_key)
+            if cached_m is not None:
+                self.microarch_io_hits += 1
+                return dict(cached_m)
+
+        from modules.kernel_isa.src.io_modeling_studio import IoStudyConfig, _run_one_microarch_case
+
+        io_cfg = IoStudyConfig.from_dict({
+            "hardware_id": hw_id,
+            "kernel_path": kpath,
+            "phase": "decode" if tok_bucket <= 128 else "prefill",
+            "transport": "lsa",
+            "num_ranks": n_gpu,
+            "num_experts": num_experts,
+            "top_k": max(1, topk),
+            "tokens_per_rank": tok_bucket,
+            "hidden_dim": hidden_dim,
+            "dtype": dtype,
+            "routing_dist": "hot_experts" if coll_mode == "alltoall" else "uniform",
+            "eplb_enabled": eplb_on,
+            "address_port_hash": "nuna_locality_aware",
+            "cu_placement": "xcd_striped",
+        })
+        eff_threads = int(getattr(self, "threads", 0) or 0)
+        sim_full = _run_one_microarch_case(
+            io_cfg, sim_scale="fast", max_ranks=min(n_gpu, 4), fidelity="fast", threads=eff_threads
+        )
+        full_wall = float(sim_full.get("wall_us") or 0.0)
+        zero_wall = 0.0
+        if kpath == "mori_ep_staged":
+            sim_zero = _run_one_microarch_case(
+                io_cfg,
+                sim_scale="fast",
+                max_ranks=min(n_gpu, 4),
+                fidelity="fast",
+                threads=eff_threads,
+                extra_cli_args=["--zero-io-limit", "1"],
+            )
+            zero_wall = float(sim_zero.get("wall_us") or 0.0)
+        pure_io_us = max(0.0, full_wall - zero_wall) if kpath == "mori_ep_staged" else full_wall
+        rec = {
+            "hardware_id": hw_id,
+            "kernel_path": kpath,
+            "tokens_bucket": tok_bucket,
+            "cycles": int(sim_full.get("cycles") or 0),
+            "wall_us": round(full_wall, 4),
+            "zero_io_wall_us": round(zero_wall, 4),
+            "pure_io_us": round(pure_io_us, 4),
+            "stalls": dict(sim_full.get("stalls") or {}),
+            "fabric_telemetry": dict(sim_full.get("fabric_telemetry") or {}),
+        }
+        with self._io_lock:
+            self.microarch_io_calls += 1
+            self._last_microarch_io = rec
+            self._microarch_io_cache[m_key] = rec
+        return dict(rec)
+
     def run_collective_io(
         self,
         multi_arch: str,
@@ -159,9 +255,9 @@ class L2IoCoSimMixin:
         topk: int = 8,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Evaluate collective/P2P communication via scalar or die-aware L2-io/L1-memio engine."""
+        """Evaluate collective/P2P communication via scalar or die-aware L2-io/L1-memio/microarch engine."""
         fid = str(fidelity_override or getattr(self, "io_mode", "scalar") or "scalar").lower().strip()
-        if fid not in ("scalar", "flow", "packet"):
+        if fid not in ("scalar", "flow", "packet", "microarch"):
             fid = "scalar"
         eff_algo = str(algo or getattr(self, "io_algo", "auto") or "auto").lower().strip()
         n_gpu = max(2, int(num_gpus))
@@ -201,7 +297,7 @@ class L2IoCoSimMixin:
                 "bottlenecks": [],
             }
 
-        eff_fid = "flow" if fid == "scalar" else fid
+        eff_fid = "flow" if fid == "scalar" else ("packet" if fid == "microarch" else fid)
         coll_map = {
             "p2p": "sendrecv",
             "xgpu_barrier": "barrier",
@@ -247,6 +343,32 @@ class L2IoCoSimMixin:
         exposed_us = float(rep.get("exposed_io_us", makespan_us) or 0.0)
         link_metrics = list(rep.get("link_metrics", []) or [])
         bottlenecks = list(rep.get("bottlenecks", []) or [])
+        eff_fid_out = str(rep.get("fidelity", eff_fid))
+        microarch_meta: Optional[Dict[str, Any]] = None
+        if fid == "microarch" and n_gpu <= gpn and coll_mode in ("alltoall", "allreduce"):
+            try:
+                m_io = self._eval_microarch_io(arch_key, coll_mode, n_gpu, msg_b, int(topk), meta_dict)
+                if m_io is not None:
+                    phase_tag = str(meta_dict.get("phase") or "dispatch").lower()
+                    phase_share = (0.55 if phase_tag == "dispatch" else 0.45) if coll_mode == "alltoall" else 1.0
+                    phase_io_us = float(m_io["pure_io_us"]) * phase_share
+                    eff_us = max(makespan_us, phase_io_us)
+                    packet_us = makespan_us
+                    delta_us = eff_us - makespan_us
+                    makespan_us = eff_us
+                    total_us = max(eff_us, total_us + max(0.0, delta_us))
+                    exposed_us = max(eff_us, exposed_us + max(0.0, delta_us))
+                    eff_fid_out = "microarch"
+                    microarch_meta = {
+                        **m_io,
+                        "phase": phase_tag,
+                        "phase_io_us": round(phase_io_us, 4),
+                        "packet_us": round(packet_us, 4),
+                    }
+            except Exception:
+                pass
+        if microarch_meta is not None:
+            rep_meta = {**rep_meta, "microarch_io": microarch_meta}
         eff_bw = (float(msg_b) / (makespan_us * 1e3)) if makespan_us > 0.0 else 0.0
 
         out = {
@@ -259,7 +381,7 @@ class L2IoCoSimMixin:
             "eff_bw_gbs": round(eff_bw, 2),
             "mode": str(mode),
             "algo": str(rep_meta.get("algo", eff_algo)),
-            "fidelity": str(rep.get("fidelity", eff_fid)),
+            "fidelity": eff_fid_out,
             "topology": str(getattr(topo, "name", f"{arch_key}-{n_gpu}g")),
             "topology_summary": topo.summary() if hasattr(topo, "summary") else {"gpus": n_gpu, "gpus_per_node": gpn},
             "top_links": link_metrics[:6],
@@ -438,13 +560,15 @@ class L2IoCoSimMixin:
         return _catalog_infer_role(op_type, precision, params)
 
     def io_telemetry_summary(self) -> Dict[str, Any]:
-        return {
+        summary = {
             "io_mode": getattr(self, "io_mode", "scalar"),
             "io_algo": getattr(self, "io_algo", "auto"),
             "enable_cosim": bool(getattr(self, "enable_cosim", False)),
             "fabric_topology": bool(getattr(self, "fabric_topology", False)),
             "io_comm_calls": int(getattr(self, "io_comm_calls", 0)),
             "io_comm_hits": int(getattr(self, "io_comm_hits", 0)),
+            "microarch_io_calls": int(getattr(self, "microarch_io_calls", 0)),
+            "microarch_io_hits": int(getattr(self, "microarch_io_hits", 0)),
             "cosim_calls": int(getattr(self, "cosim_calls", 0)),
             "cosim_hits": int(getattr(self, "cosim_hits", 0)),
             "exposed_io_us_total": round(float(getattr(self, "exposed_io_us_total", 0.0)), 3),
@@ -452,3 +576,7 @@ class L2IoCoSimMixin:
             "topology": getattr(self, "_last_topology_name", ""),
             "top_bottlenecks": list(getattr(self, "_last_io_bottlenecks", [])),
         }
+        last_m = getattr(self, "_last_microarch_io", None)
+        if last_m:
+            summary["last_microarch_io"] = dict(last_m)
+        return summary

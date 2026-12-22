@@ -39,6 +39,14 @@ def main(argv=None) -> int:
     ap.add_argument("--mode", default="cycle", choices=["cycle", "fast"], help="Layer 4 mode (cycle=DES, fast=steady-state)")
     ap.add_argument("--oracle-mode", default="fast", choices=["cycle", "fast"], help="Layer 2 operator oracle mode")
     ap.add_argument("--microarch-mode", default="fast", choices=["cycle", "fast"], help="Layer 1 microarch mode (when oracle-mode=cycle)")
+    ap.add_argument("--io-mode", default="scalar", choices=["scalar", "flow", "packet", "microarch"], help="Collective IO fidelity (scalar|flow|packet|microarch)")
+    ap.add_argument("--io-algo", default="auto", help="Collective algorithm (auto, ring, tree, rhd, oneshot, twoshot, hierarchical, sharp, autotune)")
+    ap.add_argument("--enable-cosim", action="store_true", help="Enable L1 compute+IO co-simulation overlap")
+    ap.add_argument("--fabric-topology", action="store_true", help="Enable multi-hop fabric topology routing in L1-memio")
+    ap.add_argument("--all-loops", action="store_true", help="Expand all loops in L2 cycle CFG extraction")
+    ap.add_argument("--cache-json", default="", help="Optional persistent kernel simulation cache JSON")
+    ap.add_argument("--threads", type=int, default=0, help="CPU threads per microarch worker (0=auto)")
+    ap.add_argument("--workers", type=int, default=0, help="Concurrent microarch workers (0=auto)")
     ap.add_argument("--bundle", default="", help="Path to FrameworkBundle JSON from Layer 3")
     ap.add_argument("--profile", default="inferencex_dsr1_mi300x_sglang_v0519", help="Fallback profile if --bundle omitted")
     ap.add_argument("--model", default="deepseek-r1-671b")
@@ -84,7 +92,18 @@ def main(argv=None) -> int:
         seed=args.seed,
     )
 
-    oracle = create_operator_oracle(mode=args.oracle_mode, microarch_mode=args.microarch_mode)
+    oracle = create_operator_oracle(
+        mode=args.oracle_mode,
+        microarch_mode=args.microarch_mode,
+        threads=args.threads,
+        workers=args.workers,
+        cache_json=args.cache_json,
+        io_mode=args.io_mode,
+        io_algo=args.io_algo,
+        enable_cosim=args.enable_cosim,
+        fabric_topology=args.fabric_topology,
+        all_loops=args.all_loops,
+    )
     report = run_serving_simulation(bundle, workload, oracle, mode=args.mode)
     if args.out:
         report.to_json(args.out)

@@ -1399,6 +1399,7 @@ def _run_one_microarch_case(
     dual_batch_sequential: bool = False,
     enable_nuna: bool = True,
     enable_sdma_4stage: bool = True,
+    threads: int = 0,
 ) -> Dict[str, Any]:
     import tempfile
     from modules.kernel_isa.src.comm_htr_builder import build_comm_htr_bundle
@@ -1408,7 +1409,8 @@ def _run_one_microarch_case(
     hw = HARDWARE_PROFILES[cfg.hardware_id]
     routing = generate_routing_schedule(cfg)
     va = synthesize_va_layout(cfg, hw, routing)
-    runner = MicroarchRunner(threads=2)
+    eff_threads = int(threads) if int(threads or 0) > 0 else max(2, min(12, (os.cpu_count() or 4) - 2))
+    runner = MicroarchRunner(threads=eff_threads)
 
     with tempfile.TemporaryDirectory() as td:
         bundle = build_comm_htr_bundle(
@@ -1484,6 +1486,7 @@ def run_microarch_io_study(
     sim_scale: str = "full",
     max_ranks: int = 4,
     fidelity: str = "fast",
+    threads: int = 0,
 ) -> Dict[str, Any]:
     """Execute real instruction-level scale-up IO simulation via `heterosim_cpu`."""
     cfg = IoStudyConfig.from_dict(raw_config)
@@ -1491,7 +1494,7 @@ def run_microarch_io_study(
     routing = generate_routing_schedule(cfg)
     va = synthesize_va_layout(cfg, hw, routing)
     primary = _run_one_microarch_case(
-        cfg, sim_scale=sim_scale, max_ranks=max_ranks, fidelity=fidelity
+        cfg, sim_scale=sim_scale, max_ranks=max_ranks, fidelity=fidelity, threads=threads
     )
     return {
         "schema": "hsim.io_microarch_study.v1",
@@ -1817,6 +1820,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--engine", choices=["analytic", "microarch"], default=None)
     ap.add_argument("--from-bundle", default="", help="Optional upstream 01_framework_bundle.json or dryrun_pack dir to seed IO config")
     ap.add_argument("--batch-tokens", type=int, default=None, help="Optional per-rank batch tokens (sets tokens_per_rank unless overridden in --config-json)")
+    ap.add_argument("--threads", type=int, default=0, help="CPU threads for heterosim_cpu (0=auto multi-core)")
     ap.add_argument("--config-json", default="", help="JSON string or file path with IoStudyConfig (keys override --from-bundle)")
     args = ap.parse_args(argv)
 
@@ -1860,7 +1864,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         }
     elif args.action == "astrasim3":
         from modules.kernel_isa.src.io_calibration_interfaces import export_astrasim3_workload
-        study = run_microarch_io_study(raw_cfg, sim_scale=sim_scale) if eff_engine == "microarch" else run_io_cosim_study(raw_cfg)
+        study = run_microarch_io_study(raw_cfg, sim_scale=sim_scale, threads=args.threads) if eff_engine == "microarch" else run_io_cosim_study(raw_cfg)
         out = export_astrasim3_workload(study)
     elif eff_engine == "microarch":
         if args.action == "verify":
@@ -1868,7 +1872,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif args.action == "perfetto":
             out = build_perfetto_trace(raw_cfg, engine="microarch")
         else:
-            out = run_microarch_io_study(raw_cfg, sim_scale=sim_scale)
+            out = run_microarch_io_study(raw_cfg, sim_scale=sim_scale, threads=args.threads)
     else:
         if args.action == "verify":
             out = run_verification_suite(raw_cfg)

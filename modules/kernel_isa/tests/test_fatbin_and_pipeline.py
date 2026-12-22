@@ -1530,6 +1530,49 @@ class TestFatbinAndPipeline(unittest.TestCase):
             self.assertEqual(seeded_dir["dtype"], "fp8")
             self.assertEqual(seeded_dir["tokens_per_rank"], 16)
 
+    def test_full_cycle_preset_defaults_and_microarch_io_mode(self) -> None:
+        from orchestrator.config import resolve_pipeline_config
+        from modules.kernel_isa.src.fast_oracle import CalibratedAnalyticCache
+
+        cfg = resolve_pipeline_config(preset="full-cycle")
+        self.assertEqual(cfg.modes.framework_graph, "cycle")
+        self.assertEqual(cfg.modes.kernel_isa, "cycle")
+        self.assertEqual(cfg.modes.microarch, "cycle")
+        self.assertEqual(cfg.modes.serving, "cycle")
+        self.assertEqual(cfg.io_mode, "microarch")
+        self.assertEqual(cfg.io_algo, "autotune")
+        self.assertTrue(cfg.enable_cosim)
+        self.assertTrue(cfg.fabric_topology)
+        self.assertTrue(cfg.all_loops)
+
+        # Explicit overrides win over preset defaults
+        cfg_ov = resolve_pipeline_config(
+            preset="full-cycle",
+            overrides={"io_mode": "packet", "all_loops": False},
+        )
+        self.assertEqual(cfg_ov.io_mode, "packet")
+        self.assertFalse(cfg_ov.all_loops)
+
+        # Microarch IO mode executes & caches real C++ multi-GPU microarch telemetry
+        oracle = CalibratedAnalyticCache(io_mode="microarch", io_algo="autotune")
+        r1 = oracle.run_collective_io(
+            "mi300x", 256 * 1024, mode="alltoall", num_gpus=8, gpus_per_node=8, topk=8,
+            metadata={"phase": "dispatch", "hidden_dim": 7168, "num_experts": 256, "tokens_per_rank": 32, "dtype": "bf16"},
+        )
+        r2 = oracle.run_collective_io(
+            "mi300x", 256 * 1024, mode="alltoall", num_gpus=8, gpus_per_node=8, topk=8,
+            metadata={"phase": "combine", "hidden_dim": 7168, "num_experts": 256, "tokens_per_rank": 32, "dtype": "bf16"},
+        )
+        self.assertEqual(r1["fidelity"], "microarch")
+        self.assertIn("microarch_io", r1["metadata"])
+        self.assertGreater(r1["us"], 0.0)
+        self.assertGreater(r2["us"], 0.0)
+        summary = oracle.io_telemetry_summary()
+        self.assertEqual(summary["io_mode"], "microarch")
+        self.assertEqual(summary["microarch_io_calls"], 1)
+        self.assertGreaterEqual(summary["microarch_io_hits"], 1)
+        self.assertIn("last_microarch_io", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

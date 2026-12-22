@@ -368,11 +368,11 @@ class HeteroSimStepOracle:
             sharing_mode="gemm-2d", grid_dim=(m_tiles, n_tiles, 1), op_meta=meta
         )["us"]
 
-    def _call_xgmi_comm(self, multi_arch, nbytes, mode, num_gpus, topk=8):
-        """Invoke Layer 2 collective IO (scalar xGMI/RDMA or die-aware L2-io flow/packet, R-01)."""
+    def _call_xgmi_comm(self, multi_arch, nbytes, mode, num_gpus, topk=8, metadata=None):
+        """Invoke Layer 2 collective IO (scalar xGMI/RDMA or die-aware L2-io flow/packet/microarch, R-01)."""
         rdma_gbps = self.profile.get("inter_node_nic_gbps")
         rdma_lat = self.profile.get("inter_node_rdma_lat_us")
-        if getattr(self.cache, "io_mode", "scalar") in ("flow", "packet") and hasattr(self.cache, "run_collective_io"):
+        if getattr(self.cache, "io_mode", "scalar") in ("flow", "packet", "microarch") and hasattr(self.cache, "run_collective_io"):
             try:
                 res = self.cache.run_collective_io(
                     multi_arch,
@@ -383,6 +383,7 @@ class HeteroSimStepOracle:
                     rdma_bw_gbps=rdma_gbps,
                     rdma_lat_us=rdma_lat,
                     topk=int(topk),
+                    metadata=metadata,
                 )
                 return float(res["us"])
             except Exception:
@@ -481,7 +482,7 @@ class HeteroSimStepOracle:
         eff_tok = max(1, int(math.ceil((avg_tok / max(p_act, 1e-6)) * float(skew_factor))))
         return active_exp_local, eff_tok, float(skew_factor)
 
-    def _sim_tp_allreduce(self, multi_arch, ar_bytes):
+    def _sim_tp_allreduce(self, multi_arch, ar_bytes, tokens_per_rank=0, hidden_dim=0):
         """
         Simulate TP AllReduce with QuickReduce inline quantization (NONE / INT4 / FP4 / INT3)
         and activation threshold (default 1 MB per AMD ROCm QuickReduce specification),
@@ -492,6 +493,12 @@ class HeteroSimStepOracle:
         tp_gpus = max(2, self.attn_tp if self.attn_tp > 1 else self.active_gpus)
         arch = self.gpu["single_arch"]
         cus = self.gpu["cus"]
+        io_meta = {
+            "phase": "allreduce",
+            "hidden_dim": int(hidden_dim or self.model.get("H", 7168)),
+            "tokens_per_rank": int(tokens_per_rank or 0),
+            "dtype": "bf16",
+        }
 
         if qr_quant in ("int4", "fp4", "int3") and ar_bytes >= qr_thresh:
             if qr_quant == "int3":
@@ -509,16 +516,25 @@ class HeteroSimStepOracle:
                 arch, codec_bytes, valu_per_line=codec_valu * 2, cus=cus, tag=f"qr_{qr_quant}_codec"
             )
             barrier_us = self._call_xgmi_comm(multi_arch, 64, mode="xgpu_barrier", num_gpus=tp_gpus)
-            comm_us = self._call_xgmi_comm(multi_arch, eff_bytes, mode="allreduce", num_gpus=tp_gpus)
+            comm_us = self._call_xgmi_comm(multi_arch, eff_bytes, mode="allreduce", num_gpus=tp_gpus, metadata=io_meta)
             return comm_us + codec_us + barrier_us
-        return self._call_xgmi_comm(multi_arch, max(16384, int(ar_bytes)), mode="allreduce", num_gpus=tp_gpus)
+        return self._call_xgmi_comm(multi_arch, max(16384, int(ar_bytes)), mode="allreduce", num_gpus=tp_gpus, metadata=io_meta)
 
-    def _sim_ep_alltoall(self, multi_arch, payload_bytes, ep_n, topk=8):
+    def _sim_ep_alltoall(self, multi_arch, payload_bytes, ep_n, topk=8, phase="dispatch", tokens_per_rank=0, hidden_dim=0, dtype="bf16"):
         b = max(16384, int(payload_bytes))
-        if getattr(self.cache, "oracle_mode", "") == "fast":
-            return self._call_xgmi_comm(multi_arch, b, mode="alltoall", num_gpus=ep_n, topk=topk)
+        io_meta = {
+            "phase": str(phase or "dispatch"),
+            "hidden_dim": int(hidden_dim or self.model.get("H", 7168)),
+            "num_experts": int(self.model.get("n_routed", 256) or 256),
+            "tokens_per_rank": int(tokens_per_rank or 0),
+            "dtype": str(dtype or "bf16"),
+            "eplb_enabled": bool(self.profile.get("eplb_enabled", False)),
+        }
+        io_mode = getattr(self.cache, "io_mode", "scalar")
+        if getattr(self.cache, "oracle_mode", "") == "fast" or io_mode == "microarch":
+            return self._call_xgmi_comm(multi_arch, b, mode="alltoall", num_gpus=ep_n, topk=topk, metadata=io_meta)
         bq = _snap_grid(b, _COMM_GRID)
-        return self._call_xgmi_comm(multi_arch, bq, mode="alltoall", num_gpus=ep_n, topk=topk) * (0.25 + 0.75 * (b / float(bq)))
+        return self._call_xgmi_comm(multi_arch, bq, mode="alltoall", num_gpus=ep_n, topk=topk, metadata=io_meta) * (0.25 + 0.75 * (b / float(bq)))
 
     def _sim_mla_decode_op(self, dec_seqs_rank, dec_q_len, hl, local_dec_kv, kv_lora, qk_rope, v_dim, kv_bpe, fused_mla, co_override=""):
         g = self.gpu
@@ -902,15 +918,21 @@ class HeteroSimStepOracle:
             elif otype == "comm_ep_dispatch":
                 ep_n = max(2, int(pr.get("ngpu", ep_size)))
                 b = int(M_a * pr["topk"] * pr["H"] * 1.0 * ((ep_n - 1.0) / float(ep_n)))
-                d_disp += self._sim_ep_alltoall(multi_arch, b, ep_n, topk=int(pr.get("topk", m.get("topk", 8))))
+                d_disp += self._sim_ep_alltoall(
+                    multi_arch, b, ep_n, topk=int(pr.get("topk", m.get("topk", 8))),
+                    phase="dispatch", tokens_per_rank=int(M_a), hidden_dim=int(pr["H"]), dtype="fp8",
+                )
             elif otype == "comm_ep_combine":
                 ep_n = max(2, int(pr.get("ngpu", ep_size)))
                 bpe = 2.0 if mori_quant == "bf16" else (1.008 if mori_quant == "fp8-blockwise" else 1.0)
                 b = int(M_a * pr["topk"] * pr["H"] * bpe * ((ep_n - 1.0) / float(ep_n)))
-                d_comb += self._sim_ep_alltoall(multi_arch, b, ep_n, topk=int(pr.get("topk", m.get("topk", 8))))
+                d_comb += self._sim_ep_alltoall(
+                    multi_arch, b, ep_n, topk=int(pr.get("topk", m.get("topk", 8))),
+                    phase="combine", tokens_per_rank=int(M_a), hidden_dim=int(pr["H"]), dtype=mori_quant,
+                )
             elif otype == "comm_tp_allreduce":
                 b = M_a * pr["bytes_per_tok"]
-                d_comm += self._sim_tp_allreduce(multi_arch, b)
+                d_comm += self._sim_tp_allreduce(multi_arch, b, tokens_per_rank=int(M_a), hidden_dim=int(H))
             elif otype in (
                 "activation", "norm", "rope", "kv_cache", "quant", "dequant",
                 "sampling", "dsa_indexer", "indexer", "moe_align", "moe_permute",
@@ -1279,14 +1301,20 @@ class HeteroSimStepOracle:
         if self.is_tp:
             ar_bytes = M_a * H * 2
             n_ar = 2.0 if (layer_type == "dense" or m["n_routed"] <= 0 or not self.is_ep or self.moe_tp > 1) else 1.0
-            comm_us += n_ar * self._sim_tp_allreduce(multi_arch, ar_bytes)
+            comm_us += n_ar * self._sim_tp_allreduce(multi_arch, ar_bytes, tokens_per_rank=int(M_a), hidden_dim=int(H))
         if self.is_ep and layer_type == "moe" and m["n_routed"] > 0:
             ep_n = max(2, ep_size)
             dispatch_bytes = int(M_a * m["topk"] * H * 1.0 * ((ep_n - 1.0) / float(ep_n)))
             comb_bpe = 2.0 if mori_quant == "bf16" else (1.008 if mori_quant == "fp8-blockwise" else 1.0)
             combine_bytes = int(M_a * m["topk"] * H * comb_bpe * ((ep_n - 1.0) / float(ep_n)))
-            disp_us = self._sim_ep_alltoall(multi_arch, dispatch_bytes, ep_n, topk=int(m["topk"]))
-            comb_us = self._sim_ep_alltoall(multi_arch, combine_bytes, ep_n, topk=int(m["topk"]))
+            disp_us = self._sim_ep_alltoall(
+                multi_arch, dispatch_bytes, ep_n, topk=int(m["topk"]),
+                phase="dispatch", tokens_per_rank=int(M_a), hidden_dim=int(H), dtype="fp8",
+            )
+            comb_us = self._sim_ep_alltoall(
+                multi_arch, combine_bytes, ep_n, topk=int(m["topk"]),
+                phase="combine", tokens_per_rank=int(M_a), hidden_dim=int(H), dtype=mori_quant,
+            )
             raw_comm_us = disp_us + comb_us
             if self._can_use_tbo(dec_seqs_rank, pf_tok_rank, dec_q_len=dec_q_len):
                 tbo_active = True

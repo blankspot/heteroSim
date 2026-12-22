@@ -14,7 +14,7 @@ VALID_MODES = ("cycle", "fast")
 VALID_BACKENDS = ("cpu", "gpu")
 VALID_WORKLOAD_MODES = ("closed-loop", "open-loop")
 VALID_WORKLOAD_DISTS = ("fixed", "inferencex", "gamma")
-VALID_IO_MODES = ("scalar", "flow", "packet")
+VALID_IO_MODES = ("scalar", "flow", "packet", "microarch")
 VALID_DEPLOYMENT_MODES = ("colocated", "pd_disaggregated")
 VALID_GRAPH_SOURCES = ("rule_spec_dag", "dryrun_pack", "pytorch_dryrun", "docker_ast")
 
@@ -451,11 +451,12 @@ class PipelineConfig(_JsonMixin):
     cache_json: str = ""
     arch_override_json: str = ""
     addrstream_path: str = ""
-    # R-01: Closed-loop L2-IO / L1-memio / Co-Sim / TopologyFabric
-    io_mode: str = "scalar"  # "scalar" | "flow" | "packet"
+    # R-01: Closed-loop L2-IO / L1-memio / Co-Sim / TopologyFabric / Scale-Up IO Microarch
+    io_mode: str = "scalar"  # "scalar" | "flow" | "packet" | "microarch"
     io_algo: str = "auto"
     enable_cosim: bool = False
     fabric_topology: bool = False
+    all_loops: bool = False
     # R-05: Cross-operator L2/MALL activation residency & multi-stream overlap
     l2_warm_residency: bool = True
     multi_stream_overlap: bool = True

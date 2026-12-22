@@ -199,6 +199,7 @@ class HeteroSimOrchestrator:
             system_topology=topo_eff,
             arch_override_json=cfg.arch_override_json,
             addrstream_path=cfg.addrstream_path,
+            all_loops=bool(getattr(cfg, "all_loops", False)),
         )
         res_plan = (
             oracle.resource_plan
@@ -299,6 +300,50 @@ class HeteroSimOrchestrator:
             )
         except Exception as exc:
             kernel_summary["calibration_provenance_error"] = f"{type(exc).__name__}: {exc}"
+
+        # Fast non-blocking Comm-IR / CFG / launch-resolution audit on catalog comm kernels in full-cycle mode
+        if modes.kernel_isa == "cycle" and modes.microarch == "cycle":
+            cat_dir = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip()
+            if cat_dir and os.path.isdir(cat_dir):
+                try:
+                    from modules.kernel_isa.src.cfg_inspector import extract_kernel_cfg
+                    from modules.kernel_isa.src.kernel_store import KernelStore
+                    ks = KernelStore.load(cat_dir, include_builtin=False)
+                    audits: List[Dict[str, Any]] = []
+                    seen_co = set()
+                    for role_q, prec_q, op_q in (
+                        ("mori_comm", "bf16", "mori_ep_dispatch_a2a"),
+                        ("mori_comm", "bf16", "mori_ep_combine_a2a"),
+                        ("allreduce_rmsnorm", "bf16", ""),
+                    ):
+                        sel = ks.select_kernel(bundle.gfx_arch, role_q, prec_q, op_name=op_q)
+                        if sel and sel.entry and sel.entry.has_binary and sel.entry.rel_path:
+                            co_p = os.path.join(cat_dir, sel.entry.rel_path)
+                            if os.path.isfile(co_p) and co_p not in seen_co:
+                                seen_co.add(co_p)
+                                cfg_r = extract_kernel_cfg(
+                                    co_path=co_p,
+                                    kernel_filter=sel.entry.symbol or "",
+                                    run_l1_sim=False,
+                                    arch=eff_gpu,
+                                    image_catalog_dir=cat_dir,
+                                )
+                                md_c = cfg_r.get("metadata") or {}
+                                val_c = ((cfg_r.get("comm_ir") or {}).get("validation") or {})
+                                audits.append({
+                                    "role": role_q,
+                                    "op": op_q or role_q,
+                                    "co_file": md_c.get("co_file"),
+                                    "has_dwarf": bool(md_c.get("has_dwarf")),
+                                    "cfg_blocks": int(md_c.get("cfg_blocks") or 0),
+                                    "unresolved_count": int(val_c.get("unresolved_count") or 0),
+                                    "lds_kib": val_c.get("lds_kib"),
+                                    "launch_resolution": md_c.get("launch_resolution"),
+                                })
+                    if audits:
+                        kernel_summary["cfg_comm_audit"] = audits
+                except Exception as exc:
+                    kernel_summary["cfg_comm_audit_error"] = f"{type(exc).__name__}: {exc}"
 
         return kernel_summary
 

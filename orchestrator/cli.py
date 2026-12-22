@@ -64,10 +64,13 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--threads", type=int, default=None, help="OpenMP threads per microarch worker (0=auto)")
     p.add_argument("--workers", type=int, default=None, help="Concurrent microarch workers (0=auto)")
     p.add_argument("--cache-json", default=None)
-    p.add_argument("--io-mode", default=None, choices=["scalar", "flow", "packet"], help="L2-IO / L1-memio collective simulation fidelity (R-01)")
+    p.add_argument("--io-mode", default=None, choices=["scalar", "flow", "packet", "microarch"], help="L2-IO / L1-memio / Scale-Up IO microarch collective fidelity (R-01)")
     p.add_argument("--io-algo", default=None, help="Collective algorithm (auto, ring, tree, rhd, oneshot, twoshot, hierarchical, sharp, autotune)")
     p.add_argument("--enable-cosim", action="store_true", default=None, help="Enable L1 compute+IO co-simulation overlap (R-01)")
     p.add_argument("--fabric-topology", action="store_true", default=None, help="Enable multi-hop fabric topology routing in L1-memio (R-01)")
+    loops_grp = p.add_mutually_exclusive_group()
+    loops_grp.add_argument("--all-loops", dest="all_loops", action="store_true", default=None, help="Expand all loops (not just primary loop) in L2 cycle CFG extraction")
+    loops_grp.add_argument("--no-all-loops", dest="all_loops", action="store_false", help="Restrict L2 cycle CFG extraction to primary loop")
     p.add_argument("--no-l2-warm-residency", dest="l2_warm_residency", action="store_false", default=None, help="Disable cross-operator L2/MALL warm activation residency (R-05)")
     p.add_argument("--no-multi-stream-overlap", dest="multi_stream_overlap", action="store_false", default=None, help="Disable multi-stream compute+comm overlap in step oracle (R-05)")
     p.add_argument("--deployment-mode", default=None, choices=["colocated", "pd_disaggregated"], help="Serving deployment mode (R-07)")
@@ -119,6 +122,7 @@ def _build_cfg_from_args(args):
         "io_algo": args.io_algo,
         "enable_cosim": args.enable_cosim,
         "fabric_topology": args.fabric_topology,
+        "all_loops": args.all_loops,
         "l2_warm_residency": args.l2_warm_residency,
         "multi_stream_overlap": args.multi_stream_overlap,
         "deployment_mode": args.deployment_mode,

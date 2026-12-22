@@ -1,6 +1,6 @@
 # HeteroSim 全功能无 UI 手动 CLI 仿真操作手册
 
-> **文档版本**：v2.1（对应仓库当前实现：`heterosim_cpu v2.9`、`hsim_image_ingest.py v1.11.0`、`cfg_inspector` / `io_modeling_studio` 上游 `--from-bundle` 自动解析）  
+> **文档版本**：v2.2（对应仓库当前实现：`heterosim_cpu v2.9`、`hsim_image_ingest.py v1.11.0`、统一最细粒度 `--preset full-cycle` 含 `io_mode="microarch"` + `all_loops` + `enable_cosim` + `fabric_topology` + `cfg_comm_audit`）  
 > **阅读主线**：本文档按 **`L4(负载与并发约束输入) → L3 → 镜像提取 → L2 → L1 → L4(DES 闭环输出验证)`** 的闭环顺序组织，以 **`full-cycle`** 作为主线（§2），每一步输入输出首尾相连；各层独立仿真、`fast`/混合预设、A/B 对比、离线 `--from-docker` 提取、PD 分离、硬件标定与 8 轴回归等**全部既有功能**完整保留在 §3。  
 > **配套文档**：镜像提取设计见 [IMAGE_INGEST_DESIGN_AND_ADAPTATION_GUIDE.md](IMAGE_INGEST_DESIGN_AND_ADAPTATION_GUIDE.md)；硬件标定见 [IO_CALIBRATION_RUNBOOK.md](IO_CALIBRATION_RUNBOOK.md)；对齐方法论见 [SIMULATOR_ALIGNMENT_GUIDE.md](SIMULATOR_ALIGNMENT_GUIDE.md)。
 
@@ -25,13 +25,13 @@ flowchart TD
         S3 ==>|"TTFT / TPOT / 吞吐"| S4
     end
 
-    subgraph Drill["逐层手动串联 · 深度剖析（§2 Stage 4，可选替代 Stage 3）"]
+    subgraph Drill["单层显微镜与逐层手动拆解（§2 Stage 4，按需排查）"]
         direction TB
-        D1["4a · L2 算子套集 (cycle/cycle)<br/>modules.kernel_isa.cli -> 02_l2_cycle.json"]
-        D2["4b · L2 单核 CFG + Comm-IR (cycle)<br/>cfg_inspector --from-bundle --batch-tokens -> cfg_trace.htr"]
-        D3["4c · L1 C++ 微架构引擎 (cycle)<br/>heterosim_cpu --trace cfg_trace.htr"]
-        D4["4d · Scale-Up IO 协同 (microarch)<br/>io_modeling_studio --from-bundle --batch-tokens"]
-        D5["4e · L4 服务级 DES (cycle)<br/>modules.serving.cli --bundle -> 03_serving_cycle.json"]
+        D1["4a · L2 算子套集 (同源 CycleOracle)<br/>modules.kernel_isa.cli -> 02_l2_cycle.json"]
+        D2["4b · L2 单核 CFG + Comm-IR (单核显微镜)<br/>cfg_inspector --from-bundle --batch-tokens -> cfg_trace.htr"]
+        D3["4c · L1 C++ 微架构引擎 (单核显微镜)<br/>heterosim_cpu --trace cfg_trace.htr"]
+        D4["4d · Scale-Up IO 协同 (多卡 IO 显微镜)<br/>io_modeling_studio --engine microarch --from-bundle --batch-tokens"]
+        D5["4e · L4 服务级 DES (同源 DES，传相同 IO 开关)<br/>modules.serving.cli --bundle --io-mode microarch -> 03_serving_cycle.json"]
         D1 --> D2
         D2 -->|"cfg_trace.htr"| D3
         D3 --> D4
@@ -197,19 +197,28 @@ PY
 
 ---
 
-### Stage 3 · 一键 Full-Cycle 端到端编排（推荐主线入口）
+### Stage 3 · 一键 Full-Cycle 端到端编排（统一最细粒度主线入口）
+
+`--preset full-cycle` 自动开启仓库内**全部最细粒度引擎开关**（显式命令行参数仍可覆盖）：
+- **4 层全 `cycle`**：`framework_graph=cycle` + `kernel_isa=cycle` + `microarch=cycle`（计算核严格 `heterosim_cpu --fidelity cycle`）+ `serving=cycle`（DES）；
+- **`--all-loops`**：展开全部循环（不仅主循环）；
+- **`--io-mode microarch --io-algo autotune`**：节点内集合通信联合调用 packet 级 `L2IoEngine` 与缓存化的 C++ `io_modeling_studio` 多卡微架构（NUNA 4-IOD/2-IOD、热点路由倾斜、EPLB、SDMA 4 阶段、Shadow Sync，扣除 `--zero-io-limit` 避免重复计费 GEMM）；
+- **`--enable-cosim` + `--fabric-topology`**：计算/通信重叠与多跳拓扑路由；
+- **`cfg_comm_audit`**：自动对镜像 Catalog 中的关键通信核（`mori_ep_dispatch`/`combine`/`allreduce_rmsnorm`）执行快速 CFG/Comm-IR/DWARF/launch 溯源审计并写入 `e2e_report.json`。
 
 ```bash
-# 全 4 层 cycle 模式（L3=cycle, L2=cycle, L1=cycle, L4=cycle）
+# 一键最细粒度 Full-Cycle（自动开启 io_mode=microarch, all_loops, enable_cosim, fabric_topology）
 python3 -m orchestrator run \
   --preset full-cycle \
   --profile "$HSIM_PROFILE" \
   --model "$HSIM_MODEL" --gpu "$HSIM_GPU" --parallel "$HSIM_PARALLEL" \
   --concurrencies $HSIM_CONCURRENCIES --isl "$HSIM_ISL" --osl "$HSIM_OSL" --num-requests "$HSIM_NUM_REQS" \
   --mtp-k "$HSIM_MTP_K" --mtp-alpha "$HSIM_MTP_ALPHA" \
-  --io-mode packet --enable-cosim --fabric-topology \
   --cache-json runs/kernel_cache_mi300x.json \
   --out-dir runs/e2e_full_cycle
+
+# 若需指定多核并行加速（0=自动按宿主机 CPU 核数调优）：
+#   --threads 6 --workers 2
 
 # 若 Stage 1 使用了 tools/dryrun_pack.py，可追加：
 #   --dryrun-pack-dir runs/dryrun_dsr1_mi300x
@@ -225,7 +234,11 @@ python3 -m orchestrator inspect runs/e2e_full_cycle/e2e_report.json
 
 ---
 
-### Stage 4 · 逐层手动串联 Full-Cycle（输入输出首尾相连，用于深度剖析）
+### Stage 4 · 单层显微镜与逐层手动拆解（口径对照见下）
+
+> **与 Stage 3（`--preset full-cycle`）的同源说明**：
+> - **4a / 4e**：与 Stage 3 共享同一底层（`CycleOracle` / `run_serving_simulation`）；给 4e 传入与 Stage 3 相同的 `--io-mode microarch --io-algo autotune --enable-cosim --fabric-topology --all-loops` 后数值口径完全一致。
+> - **4b / 4c / 4d**：是更聚焦的专项“显微镜”（4b/4c 看单个 `.co` 内部 CFG、Comm-IR 与单卡指令 stall 根因；4d 单独做 Scale-Up IO 架构对比与 Perfetto 时间线），不作为整模型服务吞吐的直接替代。
 
 按 **4a → 4b → 4c → 4d → 4e** 顺序执行，每一步直接消费上游产物：
 
@@ -333,6 +346,7 @@ python3 -m modules.kernel_isa.src.io_modeling_studio \
 python3 -m modules.serving.cli \
   --bundle runs/01_framework_bundle.json \
   --mode cycle --oracle-mode cycle --microarch-mode cycle \
+  --io-mode microarch --io-algo autotune --enable-cosim --fabric-topology --all-loops \
   --concurrencies $HSIM_CONCURRENCIES --isl "$HSIM_ISL" --osl "$HSIM_OSL" --num-requests "$HSIM_NUM_REQS" \
   --mtp-k "$HSIM_MTP_K" --mtp-alpha "$HSIM_MTP_ALPHA" --prefix-hit-rate 0.0 \
   --workload-mode closed-loop --seed 42 \

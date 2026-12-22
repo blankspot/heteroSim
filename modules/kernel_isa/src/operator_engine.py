@@ -38,6 +38,7 @@ def create_operator_oracle(
     system_topology: Any = None,
     arch_override_json: str = "",
     addrstream_path: str = "",
+    all_loops: bool = False,
 ):
     """Instantiate Layer 2 OperatorOracle in either `cycle` or `fast` mode."""
     m = validate_mode(mode, "kernel_isa")
@@ -70,6 +71,7 @@ def create_operator_oracle(
         system_topology=system_topology,
         arch_override_json=arch_override_json,
         addrstream_path=addrstream_path,
+        all_loops=bool(all_loops),
     )
 
 
