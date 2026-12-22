@@ -1325,6 +1325,211 @@ class TestFatbinAndPipeline(unittest.TestCase):
             self.assertEqual(dp_spec["bundle_required_roles"], ["comm_allreduce"])
             self.assertFalse(dp_spec["uses_ep"])
 
+    def test_cfg_inspector_upstream_launch_resolution_and_overrides(self) -> None:
+        from modules.kernel_isa.src.cfg_inspector import _resolve_upstream_launch_params
+
+        with tempfile.TemporaryDirectory() as td:
+            co_dir = os.path.join(td, "co")
+            os.makedirs(co_dir, exist_ok=True)
+            mori_co = os.path.join(co_dir, "mori_ep_intranode_combine_gfx942_jit.co")
+            with open(mori_co, "wb") as f:
+                f.write(b"\x7fELF")
+
+            cat_obj = {
+                "schema": "hsim.image_catalog.v1",
+                "catalog_id": "test_cfg_cat",
+                "model_spec": {
+                    "model_id": "deepseek-r1-671b",
+                    "hidden_dim": 7168,
+                    "ep_size": 8,
+                    "world_size": 8,
+                },
+                "host_launch_specs": {
+                    "schema": "hsim.host_launch_specs.v1",
+                    "io": {
+                        "mori_ep": {
+                            "present": True,
+                            "block_num_default": 64,
+                            "warp_num_per_block": 16,
+                            "tuning_tables": {
+                                "dispatch": [],
+                                "combine": [
+                                    {
+                                        "phase": "combine",
+                                        "gpu_arch": "gfx942",
+                                        "kernel_type": "IntraNode",
+                                        "ep_size": 8,
+                                        "hidden_dim": 7168,
+                                        "num_tokens": 32,
+                                        "dtype": "bf16",
+                                        "block_num": 32,
+                                        "warp_num_per_block": 10,
+                                        "zero_copy": False,
+                                    }
+                                ],
+                            },
+                        }
+                    },
+                },
+            }
+            with open(os.path.join(td, "image_catalog.json"), "w", encoding="utf-8") as f:
+                json.dump(cat_obj, f)
+
+            # 1. Auto-resolve in cycle mode -> uncapped 10 waves, ctas=32, loop_iters=7
+            r_cyc = _resolve_upstream_launch_params(
+                resolved=mori_co,
+                kernel_filter="EpCombineIntraNodeKernel_bf16_p2p",
+                hsaco_summary={"wavefront_size": 64, "max_flat_workgroup_size": 256},
+                arch="mi300x",
+                fidelity="cycle",
+                run_l1_sim=True,
+                manual_loop_iters=None,
+                manual_ctas=None,
+                manual_waves_per_cta=None,
+                batch_tokens=32,
+            )
+            self.assertEqual(r_cyc["loop_iters"], 7)
+            self.assertEqual(r_cyc["ctas"], 32)
+            self.assertEqual(r_cyc["waves_per_cta"], 10)
+            self.assertEqual(r_cyc["launch_resolution"]["ctas"]["source"], "image_mori_tuning_json")
+            self.assertEqual(r_cyc["launch_resolution"]["loop_iters"]["source"], "upstream_mori_hidden_chunks")
+            self.assertFalse(r_cyc["launch_resolution"]["waves_capped_for_fast_mode"])
+
+            # 2. Auto-resolve in fast mode with run_l1_sim=True -> caps 10 -> 8 safely
+            r_fast = _resolve_upstream_launch_params(
+                resolved=mori_co,
+                kernel_filter="EpCombineIntraNodeKernel_bf16_p2p",
+                hsaco_summary={"wavefront_size": 64, "max_flat_workgroup_size": 256},
+                arch="mi300x",
+                fidelity="fast",
+                run_l1_sim=True,
+                manual_loop_iters=None,
+                manual_ctas=None,
+                manual_waves_per_cta=None,
+                batch_tokens=32,
+            )
+            self.assertEqual(r_fast["waves_per_cta"], 8)
+            self.assertTrue(r_fast["launch_resolution"]["waves_capped_for_fast_mode"])
+            self.assertEqual(r_fast["launch_resolution"]["uncapped_waves_per_cta"], 10)
+
+            # 3. Manual overrides take 100% precedence
+            r_man = _resolve_upstream_launch_params(
+                resolved=mori_co,
+                kernel_filter="EpCombineIntraNodeKernel_bf16_p2p",
+                hsaco_summary={"wavefront_size": 64, "max_flat_workgroup_size": 256},
+                arch="mi300x",
+                fidelity="fast",
+                run_l1_sim=True,
+                manual_loop_iters=3,
+                manual_ctas=12,
+                manual_waves_per_cta=4,
+                batch_tokens=32,
+            )
+            self.assertEqual((r_man["loop_iters"], r_man["ctas"], r_man["waves_per_cta"]), (3, 12, 4))
+            for k in ("loop_iters", "ctas", "waves_per_cta"):
+                self.assertEqual(r_man["launch_resolution"][k]["source"], "manual_cli")
+
+            # 4. --from-bundle GEMM op launch geometry & K-tile loop_iters
+            bpath = os.path.join(td, "01_framework_bundle.json")
+            gemm_co = os.path.join(co_dir, "gfx942_gemm_a8w8_m128_splitK.co")
+            with open(gemm_co, "wb") as f:
+                f.write(b"\x7fELF")
+            with open(bpath, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "gfx_arch": "gfx942",
+                        "model_spec": {"H": 4096, "n_heads": 32, "head_dim": 128},
+                        "provenance": {"topology": {"world_size": 8, "ep_size": 8}},
+                        "execution_graph": {
+                            "dense_layer_ops": [
+                                {
+                                    "name": "qkv_proj",
+                                    "op_type": "gemm",
+                                    "co_role": "gemm_fp8",
+                                    "tile": [128, 128, 64],
+                                    "params": {"M": 32, "N": 4096, "K": 4096},
+                                    "launch_geometry": {
+                                        "block": [256, 1, 1],
+                                        "wavefront_size": 64,
+                                        "source": "image_aiter_tuned_csv",
+                                    },
+                                }
+                            ]
+                        },
+                    },
+                    f,
+                )
+            r_b = _resolve_upstream_launch_params(
+                resolved=gemm_co,
+                kernel_filter="",
+                hsaco_summary={"wavefront_size": 64, "max_flat_workgroup_size": 0},
+                arch="mi300x",
+                fidelity="cycle",
+                run_l1_sim=True,
+                manual_loop_iters=None,
+                manual_ctas=None,
+                manual_waves_per_cta=None,
+                from_bundle=bpath,
+                op_name="qkv_proj",
+                batch_tokens=32,
+            )
+            self.assertEqual(r_b["loop_iters"], 64)
+            self.assertEqual(r_b["launch_resolution"]["loop_iters"]["source"], "upstream_gemm_k_tiles")
+            self.assertEqual(r_b["launch_resolution"]["ctas"]["source"], "l3_bundle_launch_geometry")
+            self.assertEqual(r_b["waves_per_cta"], 4)
+            self.assertEqual(r_b["launch_resolution"]["matched_op"], "qkv_proj")
+            self.assertNotIn(td, json.dumps(r_b))
+
+    def test_io_modeling_studio_seed_from_bundle(self) -> None:
+        from modules.kernel_isa.src.io_modeling_studio import seed_io_config_from_bundle
+
+        with tempfile.TemporaryDirectory() as td:
+            bpath = os.path.join(td, "01_framework_bundle.json")
+            with open(bpath, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "gpu": "mi355x",
+                        "gfx_arch": "gfx950",
+                        "model_spec": {
+                            "H": 7168,
+                            "n_routed": 256,
+                            "topk": 8,
+                            "moe_precision": "fp8",
+                        },
+                        "framework_profile": {"mori_quant": "bf16"},
+                        "provenance": {"topology": {"ep_size": 8, "world_size": 8}},
+                    },
+                    f,
+                )
+            seeded = seed_io_config_from_bundle(bpath, batch_tokens=64)
+            self.assertEqual(seeded["hardware_id"], "cdna4_mi355x_xgmi")
+            self.assertEqual(seeded["num_ranks"], 8)
+            self.assertEqual(seeded["hidden_dim"], 7168)
+            self.assertEqual(seeded["num_experts"], 256)
+            self.assertEqual(seeded["top_k"], 8)
+            self.assertEqual(seeded["dtype"], "bf16")
+            self.assertEqual(seeded["tokens_per_rank"], 64)
+
+            # dryrun_pack directory lookup
+            pdir = os.path.join(td, "dryrun_pack")
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, "framework_bundle.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "gpu": "mi300x",
+                        "gfx_arch": "gfx942",
+                        "model_spec": {"H": 4096, "n_routed": 128, "topk": 8, "weight_precision": "fp8"},
+                        "provenance": {"topology": {"ep_size": 4, "world_size": 4}},
+                    },
+                    f,
+                )
+            seeded_dir = seed_io_config_from_bundle(pdir, batch_tokens=16)
+            self.assertEqual(seeded_dir["hardware_id"], "cdna3_mi300x_xgmi")
+            self.assertEqual(seeded_dir["num_ranks"], 4)
+            self.assertEqual(seeded_dir["hidden_dim"], 4096)
+            self.assertEqual(seeded_dir["dtype"], "fp8")
+            self.assertEqual(seeded_dir["tokens_per_rank"], 16)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import sys
 from dataclasses import asdict, dataclass, field
@@ -1751,20 +1752,85 @@ def run_microarch_verification_suite(raw_config: Optional[Dict[str, Any]] = None
     }
 
 
+def seed_io_config_from_bundle(from_bundle: str, batch_tokens: Optional[int] = None) -> Dict[str, Any]:
+    """Seed IoStudyConfig fields from an upstream 01_framework_bundle.json or dryrun_pack directory."""
+    seeded: Dict[str, Any] = {}
+    raw_p = str(from_bundle or "").strip()
+    if raw_p and os.path.exists(raw_p):
+        obj: Dict[str, Any] = {}
+        if os.path.isdir(raw_p):
+            for fn in ("01_framework_bundle.json", "framework_bundle.json"):
+                fp = os.path.join(raw_p, fn)
+                if os.path.isfile(fp):
+                    with open(fp, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        obj = loaded
+                    break
+        else:
+            with open(raw_p, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                obj = loaded
+
+        gpu_hint = f"{obj.get('gpu') or ''} {obj.get('gfx_arch') or ''}".lower()
+        if any(tok in gpu_hint for tok in ("355", "350", "gfx950")):
+            seeded["hardware_id"] = "cdna4_mi355x_xgmi"
+        elif any(tok in gpu_hint for tok in ("300", "325", "gfx942")):
+            seeded["hardware_id"] = "cdna3_mi300x_xgmi"
+
+        prov = obj.get("provenance") if isinstance(obj.get("provenance"), dict) else {}
+        topo = prov.get("topology") if isinstance(prov.get("topology"), dict) else {}
+        ep_sz = int(topo.get("ep_size") or 0)
+        world_sz = int(topo.get("world_size") or 0)
+        n_ranks = ep_sz if ep_sz > 1 else world_sz
+        if n_ranks >= 2:
+            seeded["num_ranks"] = n_ranks
+
+        ms = obj.get("model_spec") if isinstance(obj.get("model_spec"), dict) else {}
+        h_dim = int(ms.get("H") or ms.get("hidden_dim") or ms.get("hidden_size") or 0)
+        if h_dim > 0:
+            seeded["hidden_dim"] = h_dim
+        n_routed = int(ms.get("n_routed") if "n_routed" in ms else (ms.get("n_routed_experts") or 0))
+        if n_routed > 0:
+            seeded["num_experts"] = n_routed
+        topk = int(ms.get("topk") if "topk" in ms else (ms.get("experts_per_token") or 0))
+        if topk > 0:
+            seeded["top_k"] = topk
+
+        fw_prof = obj.get("framework_profile") if isinstance(obj.get("framework_profile"), dict) else {}
+        mori_q = str(fw_prof.get("mori_quant") or "").lower().strip()
+        w_prec = str(ms.get("moe_precision") or ms.get("weight_precision") or "").lower().strip()
+        if mori_q in ("fp8", "bf16", "fp4"):
+            seeded["dtype"] = mori_q
+        elif w_prec in ("fp8", "bf16", "fp4"):
+            seeded["dtype"] = w_prec
+
+    if batch_tokens is not None and int(batch_tokens) > 0:
+        seeded["tokens_per_rank"] = int(batch_tokens)
+    return seeded
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="HeteroSim-GPU S4-S7 Unified Scale-Up IO Modeling CLI")
     ap.add_argument("--action", choices=["run", "verify", "perfetto", "astrasim3", "inventory"], default="run")
     ap.add_argument("--engine", choices=["analytic", "microarch"], default=None)
-    ap.add_argument("--config-json", default="", help="JSON string or file path with IoStudyConfig")
+    ap.add_argument("--from-bundle", default="", help="Optional upstream 01_framework_bundle.json or dryrun_pack dir to seed IO config")
+    ap.add_argument("--batch-tokens", type=int, default=None, help="Optional per-rank batch tokens (sets tokens_per_rank unless overridden in --config-json)")
+    ap.add_argument("--config-json", default="", help="JSON string or file path with IoStudyConfig (keys override --from-bundle)")
     args = ap.parse_args(argv)
 
     raw_cfg: Dict[str, Any] = {}
+    if args.from_bundle or args.batch_tokens is not None:
+        raw_cfg.update(seed_io_config_from_bundle(args.from_bundle, batch_tokens=args.batch_tokens))
     if args.config_json:
         if args.config_json.strip().startswith("{"):
-            raw_cfg = json.loads(args.config_json)
+            user_cfg = json.loads(args.config_json)
         else:
             with open(args.config_json, "r", encoding="utf-8") as f:
-                raw_cfg = json.load(f)
+                user_cfg = json.load(f)
+        if isinstance(user_cfg, dict):
+            raw_cfg.update(user_cfg)
 
     eff_engine = args.engine or str(raw_cfg.get("engine") or "analytic")
     sim_scale = str(raw_cfg.get("sim_scale") or "full")

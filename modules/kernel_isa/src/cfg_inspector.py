@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -1001,9 +1002,366 @@ def _refine_loops_and_semantics(
     }
 
 
+def _load_upstream_bundle_for_cfg(from_bundle: str) -> Dict[str, Any]:
+    """Load model_spec, topology, gfx_arch & flattened DAG ops from a FrameworkBundle, execution_graph, or dryrun_pack dir."""
+    empty: Dict[str, Any] = {
+        "source_name": "",
+        "model_spec": None,
+        "topology": {},
+        "gfx_arch": "",
+        "ops": [],
+    }
+    raw_p = str(from_bundle or "").strip()
+    if not raw_p or not os.path.exists(raw_p):
+        return empty
+
+    obj: Dict[str, Any] = {}
+    exec_graph: Dict[str, Any] = {}
+    if os.path.isdir(raw_p):
+        for fn in ("01_framework_bundle.json", "framework_bundle.json"):
+            fp = os.path.join(raw_p, fn)
+            if os.path.isfile(fp):
+                with open(fp, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    obj = loaded
+                    if isinstance(loaded.get("execution_graph"), dict):
+                        exec_graph = loaded["execution_graph"]
+                break
+        if not exec_graph:
+            for fn in ("execution_graph.json", "exec_graph.json"):
+                fp = os.path.join(raw_p, fn)
+                if os.path.isfile(fp):
+                    with open(fp, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        exec_graph = loaded
+                    break
+    else:
+        with open(raw_p, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            return empty
+        obj = loaded
+        if isinstance(loaded.get("execution_graph"), dict):
+            exec_graph = loaded["execution_graph"]
+        elif any(isinstance(loaded.get(k), list) for k in ("dense_layer_ops", "moe_layer_ops", "ops")):
+            exec_graph = loaded
+
+    ms_raw = obj.get("model_spec")
+    model_spec: Optional[Dict[str, Any]] = None
+    if isinstance(ms_raw, dict) and (ms_raw.get("H") or ms_raw.get("hidden_dim") or ms_raw.get("hidden_size")):
+        model_spec = dict(ms_raw)
+        if "H" not in model_spec:
+            model_spec["H"] = int(ms_raw.get("hidden_dim") or ms_raw.get("hidden_size") or 7168)
+        if "n_routed" not in model_spec and "n_routed_experts" in ms_raw:
+            model_spec["n_routed"] = int(ms_raw.get("n_routed_experts") or 0)
+        if "topk" not in model_spec and "experts_per_token" in ms_raw:
+            model_spec["topk"] = int(ms_raw.get("experts_per_token") or 0)
+
+    prov = obj.get("provenance") if isinstance(obj.get("provenance"), dict) else {}
+    topo = prov.get("topology") if isinstance(prov.get("topology"), dict) else {}
+    if not topo and isinstance(exec_graph.get("topology"), dict):
+        topo = exec_graph["topology"]
+
+    ops: List[Dict[str, Any]] = []
+    for key in ("dense_layer_ops", "moe_layer_ops", "tail_ops", "mtp_draft_ops", "ops"):
+        grp = exec_graph.get(key)
+        if isinstance(grp, list):
+            for op in grp:
+                if isinstance(op, dict):
+                    ops.append(op)
+
+    return {
+        "source_name": os.path.basename(os.path.abspath(raw_p)),
+        "model_spec": model_spec,
+        "topology": dict(topo) if isinstance(topo, dict) else {},
+        "gfx_arch": str(obj.get("gfx_arch") or "").lower().strip(),
+        "ops": ops,
+    }
+
+
+def _match_bundle_op(
+    ops: List[Dict[str, Any]],
+    op_name: str,
+    km_role: str,
+    kernel_haystack: str,
+) -> Optional[Dict[str, Any]]:
+    if not ops:
+        return None
+    want = str(op_name or "").strip().lower()
+    if want:
+        for op in ops:
+            if str(op.get("name") or "").strip().lower() == want:
+                return op
+        for op in ops:
+            if want in str(op.get("name") or "").strip().lower():
+                return op
+        return None
+
+    low_hay = kernel_haystack.lower()
+    if km_role == "mori_comm":
+        if "combine" in low_hay:
+            for op in ops:
+                if op.get("op_type") == "comm_ep_combine" or "combine" in str(op.get("name") or "").lower():
+                    return op
+        if "dispatch" in low_hay:
+            for op in ops:
+                if op.get("op_type") == "comm_ep_dispatch" or "dispatch" in str(op.get("name") or "").lower():
+                    return op
+    elif km_role in ("comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt"):
+        for op in ops:
+            if op.get("co_role") == km_role or op.get("op_type") == "comm_tp_allreduce":
+                return op
+    if km_role:
+        for op in ops:
+            if op.get("co_role") == km_role or op.get("prefill_co_role") == km_role:
+                return op
+    return None
+
+
+def _resolve_upstream_launch_params(
+    resolved: str,
+    kernel_filter: str,
+    hsaco_summary: Dict[str, Any],
+    arch: str,
+    fidelity: str,
+    run_l1_sim: bool,
+    manual_loop_iters: Optional[int],
+    manual_ctas: Optional[int],
+    manual_waves_per_cta: Optional[int],
+    from_bundle: str = "",
+    op_name: str = "",
+    batch_tokens: int = 32,
+    image_catalog_dir: str = "",
+) -> Dict[str, Any]:
+    """Resolve loop_iters, ctas, and waves_per_cta from upstream bundle/catalog/ELF, with manual overrides winning."""
+    co_base = os.path.basename(resolved)
+    hay_m = f"{co_base} {kernel_filter}".lower()
+    batch_tok = max(1, int(batch_tokens or 32))
+
+    # 1. Determine catalog_dir
+    cat_dir = str(image_catalog_dir or "").strip()
+    if not cat_dir:
+        co_parent = os.path.dirname(os.path.abspath(resolved))
+        if os.path.basename(co_parent) == "co":
+            gp = os.path.dirname(co_parent)
+            if os.path.isfile(os.path.join(gp, "image_catalog.json")):
+                cat_dir = gp
+    if not cat_dir:
+        cat_dir = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip()
+
+    # 2. Load upstream bundle context (if provided) and catalog model_spec (fallback)
+    bundle_ctx = _load_upstream_bundle_for_cfg(from_bundle) if from_bundle else {
+        "source_name": "", "model_spec": None, "topology": {}, "gfx_arch": "", "ops": [],
+    }
+    b_ms = bundle_ctx.get("model_spec")
+    b_topo = bundle_ctx.get("topology") or {}
+
+    cat_ms: Dict[str, Any] = {}
+    if cat_dir:
+        cat_json = os.path.join(cat_dir, "image_catalog.json")
+        if os.path.isfile(cat_json):
+            try:
+                with open(cat_json, "r", encoding="utf-8") as f:
+                    cat_obj = json.load(f)
+                if isinstance(cat_obj.get("model_spec"), dict):
+                    cat_ms = cat_obj["model_spec"]
+            except Exception:
+                cat_ms = {}
+
+    hidden_dim = int(
+        (b_ms or {}).get("H")
+        or (b_ms or {}).get("hidden_dim")
+        or cat_ms.get("hidden_dim")
+        or 7168
+    )
+    ngpu = int(
+        b_topo.get("ep_size")
+        or b_topo.get("world_size")
+        or cat_ms.get("ep_size")
+        or cat_ms.get("world_size")
+        or 8
+    )
+    if ngpu <= 1:
+        ngpu = int(b_topo.get("world_size") or cat_ms.get("world_size") or 8)
+
+    arch_hint_l = (
+        bundle_ctx.get("gfx_arch")
+        or ("gfx950" if ("gfx950" in co_base.lower() or "mi35" in str(arch).lower()) else "gfx942")
+    )
+
+    km_meta: Dict[str, Any] = {}
+    km_role = ""
+    try:
+        from .kernel_store import (
+            infer_kernel_metadata,
+            lookup_allreduce_launch_config,
+            lookup_mori_launch_config,
+        )
+        km_meta = infer_kernel_metadata(co_base, symbol=str(kernel_filter or ""))
+        km_role = str(km_meta.get("role") or "")
+    except Exception:
+        lookup_allreduce_launch_config = None  # type: ignore[assignment]
+        lookup_mori_launch_config = None  # type: ignore[assignment]
+
+    matched_op = _match_bundle_op(bundle_ctx.get("ops") or [], op_name, km_role, hay_m)
+    ph = "combine" if "combine" in hay_m else "dispatch"
+    dt_m = "fp8" if "fp8" in hay_m else ("fp4" if "fp4" in hay_m else "bf16")
+
+    # 3. Resolve recommended (ctas, waves_per_cta, threads_per_block)
+    rec_ctas = 16
+    rec_wf = int(hsaco_summary.get("wavefront_size") or 64)
+    rec_threads = int(hsaco_summary.get("max_flat_workgroup_size") or 0)
+    if rec_threads > 0:
+        rec_waves = max(1, min(16, rec_threads // max(1, rec_wf)))
+        rec_source = "hsaco_elf_metadata"
+        rec_detail = f"AMDHSA max_flat_workgroup_size={rec_threads} (wf={rec_wf})"
+    else:
+        rec_waves = 4
+        rec_source = "default"
+        rec_detail = "fallback default (ctas=16, waves_per_cta=4)"
+
+    if km_role == "mori_comm" and lookup_mori_launch_config is not None:
+        try:
+            mc = lookup_mori_launch_config(
+                phase=ph,
+                ngpu=ngpu,
+                batch_tokens=batch_tok,
+                catalog_dir=cat_dir,
+                hidden_dim=hidden_dim,
+                dtype=dt_m,
+                arch=arch_hint_l,
+            )
+            if mc:
+                rec_ctas = int(mc["ctas"])
+                rec_waves = int(mc["waves_per_block"])
+                rec_threads = int(mc["threads_per_block"])
+                rec_source = str(mc["source"])
+                rec_detail = str(mc.get("detail") or "")
+        except Exception:
+            pass
+    elif km_role in ("comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt") and lookup_allreduce_launch_config is not None:
+        try:
+            ac = lookup_allreduce_launch_config(
+                msg_bytes=max(1, batch_tok) * hidden_dim * 2,
+                ngpu=ngpu,
+                catalog_dir=cat_dir,
+            )
+            if ac:
+                rec_ctas = int(ac["ctas"])
+                rec_waves = int(ac["waves_per_block"])
+                rec_threads = int(ac["threads_per_block"])
+                rec_source = str(ac["source"])
+                rec_detail = str(ac.get("detail") or "")
+        except Exception:
+            pass
+    elif matched_op is not None:
+        try:
+            from modules.framework_graph.src.dryrun_tracer import resolve_l3_launch_geometry_for_batch
+            geom = resolve_l3_launch_geometry_for_batch(
+                matched_op,
+                batch_tokens=batch_tok,
+                model=b_ms,
+                gfx_arch=arch_hint_l,
+            )
+            rec_ctas = max(1, min(256, int(geom.get("total_blocks") or rec_ctas)))
+            rec_waves = max(1, min(16, int(geom.get("waves_per_block") or rec_waves)))
+            rec_threads = int(geom.get("threads_per_block") or (rec_waves * rec_wf))
+            rec_source = "l3_bundle_launch_geometry"
+            rec_detail = f"op={matched_op.get('name')} batch={batch_tok} ({geom.get('source', '')})"
+        except Exception:
+            pass
+
+    # 4. Apply manual overrides for ctas / waves_per_cta
+    if manual_ctas is not None:
+        eff_ctas = max(1, min(256, int(manual_ctas)))
+        ctas_source = "manual_cli"
+        ctas_detail = "user --ctas"
+    else:
+        eff_ctas = max(1, min(256, int(rec_ctas)))
+        ctas_source = rec_source
+        ctas_detail = rec_detail
+
+    uncapped_waves: Optional[int] = None
+    waves_capped_for_fast_mode = False
+    if manual_waves_per_cta is not None:
+        eff_waves = max(1, min(16, int(manual_waves_per_cta)))
+        waves_source = "manual_cli"
+        waves_detail = "user --waves-per-cta"
+    else:
+        eff_waves = max(1, min(16, int(rec_waves)))
+        waves_source = rec_source
+        waves_detail = rec_detail
+        if run_l1_sim and str(fidelity).lower() != "cycle" and eff_waves > 8:
+            uncapped_waves = eff_waves
+            eff_waves = 8
+            waves_capped_for_fast_mode = True
+            waves_detail = f"{rec_detail} [capped {uncapped_waves}->8 for L1 fast mode waves_per_cu=8]"
+
+    # 5. Resolve loop_iters (manual wins if provided)
+    if manual_loop_iters is not None:
+        eff_loop_iters = max(1, min(64, int(manual_loop_iters)))
+        loop_source = "manual_cli"
+        loop_detail = "user --loop-iters"
+    elif km_role == "mori_comm":
+        elem_bytes = 1.0 if dt_m == "fp8" else (0.5 if dt_m == "fp4" else 2.0)
+        row_bytes = hidden_dim * elem_bytes
+        eff_loop_iters = max(1, min(64, int(math.ceil(row_bytes / 2048.0))))
+        loop_source = "upstream_mori_hidden_chunks"
+        loop_detail = f"hidden_dim={hidden_dim}, dtype={dt_m} -> ceil({int(row_bytes)}/2048)={eff_loop_iters}"
+    elif km_role in ("comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt"):
+        total_b = max(hidden_dim * 2, batch_tok * hidden_dim * 2)
+        per_iter = max(1, eff_ctas * eff_waves * 64 * 16)
+        eff_loop_iters = max(1, min(64, int(math.ceil(total_b / float(per_iter)))))
+        loop_source = "upstream_allreduce_chunks"
+        loop_detail = f"msg_bytes={total_b}, ctas={eff_ctas}, waves={eff_waves} -> {eff_loop_iters}"
+    elif km_role.startswith(("gemm_", "fmoe_")):
+        k_val = int((matched_op or {}).get("params", {}).get("K") or hidden_dim)
+        op_tile = (matched_op or {}).get("tile") or []
+        bk = int((op_tile[2] if len(op_tile) >= 3 else 0) or km_meta.get("tile_k") or 64)
+        eff_loop_iters = max(1, min(64, int(math.ceil(k_val / float(max(1, bk))))))
+        loop_source = "upstream_gemm_k_tiles"
+        loop_detail = f"K={k_val}, bk={bk} -> ceil({k_val}/{bk})={eff_loop_iters}"
+    elif km_role.startswith(("mla_", "fmha_", "paged_")):
+        eff_loop_iters = 8
+        loop_source = "upstream_attn_default"
+        loop_detail = "default attention loop_iters=8"
+    else:
+        eff_loop_iters = max(1, min(64, int(math.ceil(hidden_dim / 1024.0))))
+        loop_source = "upstream_hidden_chunks"
+        loop_detail = f"hidden_dim={hidden_dim} -> ceil({hidden_dim}/1024)={eff_loop_iters}"
+
+    return {
+        "loop_iters": eff_loop_iters,
+        "ctas": eff_ctas,
+        "waves_per_cta": eff_waves,
+        "recommended_launch": {
+            "ctas": rec_ctas,
+            "waves_per_cta": rec_waves,
+            "threads_per_block": rec_threads if rec_threads > 0 else rec_waves * rec_wf,
+            "max_flat_workgroup_size": int(hsaco_summary.get("max_flat_workgroup_size") or 0),
+            "source": rec_source,
+            "detail": rec_detail,
+        },
+        "launch_resolution": {
+            "loop_iters": {"value": eff_loop_iters, "source": loop_source, "detail": loop_detail},
+            "ctas": {"value": eff_ctas, "source": ctas_source, "detail": ctas_detail},
+            "waves_per_cta": {"value": eff_waves, "source": waves_source, "detail": waves_detail},
+            "hidden_dim": hidden_dim,
+            "ngpu": ngpu,
+            "batch_tokens": batch_tok,
+            "from_bundle": bundle_ctx.get("source_name") or "",
+            "matched_op": str((matched_op or {}).get("name") or ""),
+            "waves_capped_for_fast_mode": waves_capped_for_fast_mode,
+            **({"uncapped_waves_per_cta": uncapped_waves} if uncapped_waves is not None else {}),
+        },
+    }
+
+
 def extract_kernel_cfg(
     co_path: str,
-    loop_iters: int = 8,
+    loop_iters: Optional[int] = None,
     branch_prob: float = 0.25,
     primary_loop_only: bool = False,
     kernel_filter: str = "",
@@ -1011,10 +1369,14 @@ def extract_kernel_cfg(
     arch: str = "mi300x",
     fidelity: str = "fast",
     threads: int = 2,
-    ctas: int = 16,
-    waves_per_cta: int = 4,
+    ctas: Optional[int] = None,
+    waves_per_cta: Optional[int] = None,
     out_dir: str = "",
     max_ops_per_block: int = 80,
+    from_bundle: str = "",
+    op_name: str = "",
+    batch_tokens: int = 32,
+    image_catalog_dir: str = "",
 ) -> Dict[str, Any]:
     """Extract L2 Basic-Block CFG from a `.co` kernel and optionally overlay L1 simulation telemetry."""
     resolved = resolve_co_path(co_path) if not os.path.isabs(co_path) else co_path
@@ -1025,10 +1387,28 @@ def extract_kernel_cfg(
         else:
             raise FileNotFoundError(f"AMDGPU code object not found: {co_path}")
 
-    loop_iters = max(1, min(64, int(loop_iters)))
+    hsaco_meta = parse_hsaco_metadata(resolved)
+    hsaco_summary = summarize_hsaco_meta(hsaco_meta)
+
+    launch_res = _resolve_upstream_launch_params(
+        resolved=resolved,
+        kernel_filter=kernel_filter,
+        hsaco_summary=hsaco_summary,
+        arch=arch,
+        fidelity=fidelity,
+        run_l1_sim=run_l1_sim,
+        manual_loop_iters=loop_iters,
+        manual_ctas=ctas,
+        manual_waves_per_cta=waves_per_cta,
+        from_bundle=from_bundle,
+        op_name=op_name,
+        batch_tokens=batch_tokens,
+        image_catalog_dir=image_catalog_dir,
+    )
+    loop_iters = int(launch_res["loop_iters"])
+    ctas = int(launch_res["ctas"])
+    waves_per_cta = int(launch_res["waves_per_cta"])
     branch_prob = max(0.0, min(1.0, float(branch_prob)))
-    ctas = max(1, min(256, int(ctas)))
-    waves_per_cta = max(1, min(16, int(waves_per_cta)))
 
     meta, cached_ops, summary = parse_co_file_cached(
         resolved,
@@ -1054,8 +1434,6 @@ def extract_kernel_cfg(
         out_comm_ops=block_comm_ops,
     )
 
-    hsaco_meta = parse_hsaco_metadata(resolved)
-    hsaco_summary = summarize_hsaco_meta(hsaco_meta)
     real_lds_bytes = int(meta.get("lds_bytes", 0)) or int(hsaco_summary.get("lds_bytes", 0))
 
     comm_ir = annotate_cfg_with_comm_ir(
@@ -1198,53 +1576,6 @@ def extract_kernel_cfg(
         except Exception:
             pass
 
-    # Derive recommended CTA/wave launch geometry from AMDHSA ELF metadata + extracted image host specs
-    rec_ctas = ctas
-    rec_waves = waves_per_cta
-    rec_threads = int(hsaco_summary.get("max_flat_workgroup_size") or 0)
-    rec_wf = int(hsaco_summary.get("wavefront_size") or 64)
-    rec_source = "user_param"
-    rec_detail = ""
-    if rec_threads > 0:
-        rec_waves = max(1, min(16, rec_threads // max(1, rec_wf)))
-        rec_source = "hsaco_elf_metadata"
-        rec_detail = f"AMDHSA max_flat_workgroup_size={rec_threads} (wf={rec_wf})"
-    try:
-        from .kernel_store import (
-            infer_kernel_metadata,
-            lookup_allreduce_launch_config,
-            lookup_mori_launch_config,
-        )
-        inferred_cat_dir = ""
-        co_parent = os.path.dirname(os.path.abspath(resolved))
-        if os.path.basename(co_parent) == "co":
-            gp = os.path.dirname(co_parent)
-            if os.path.isfile(os.path.join(gp, "image_catalog.json")):
-                inferred_cat_dir = gp
-        arch_hint_l = "gfx950" if ("gfx950" in os.path.basename(resolved).lower() or "mi35" in str(arch).lower()) else "gfx942"
-        km_role = infer_kernel_metadata(os.path.basename(resolved), symbol=str(meta.get("kernel_name") or "")).get("role", "")
-        if km_role == "mori_comm":
-            hay_m = f"{os.path.basename(resolved)} {meta.get('kernel_name', '')}".lower()
-            ph = "combine" if "combine" in hay_m else "dispatch"
-            dt_m = "fp8" if "fp8" in hay_m else ("fp4" if "fp4" in hay_m else "bf16")
-            mc = lookup_mori_launch_config(phase=ph, catalog_dir=inferred_cat_dir, dtype=dt_m, arch=arch_hint_l)
-            if mc:
-                rec_ctas = int(mc["ctas"])
-                rec_waves = int(mc["waves_per_block"])
-                rec_threads = int(mc["threads_per_block"])
-                rec_source = str(mc["source"])
-                rec_detail = str(mc.get("detail") or "")
-        elif km_role in ("comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt"):
-            ac = lookup_allreduce_launch_config(catalog_dir=inferred_cat_dir)
-            if ac:
-                rec_ctas = int(ac["ctas"])
-                rec_waves = int(ac["waves_per_block"])
-                rec_threads = int(ac["threads_per_block"])
-                rec_source = str(ac["source"])
-                rec_detail = str(ac.get("detail") or "")
-    except Exception:
-        pass
-
     # Keep up to 256 kernel symbols; if a large multi-kernel fatbin has >256,
     # prioritize communication/dispatch/combine symbols so they are never truncated away.
     max_avail_ui = 256
@@ -1282,14 +1613,8 @@ def extract_kernel_cfg(
             "raw_edges": int(summary.get("raw_edges", 0)),
             "summary": {k: int(v) for k, v in summary.items() if isinstance(v, (int, float))},
             "loop_diagnostics": loop_diagnostics,
-            "recommended_launch": {
-                "ctas": rec_ctas,
-                "waves_per_cta": rec_waves,
-                "threads_per_block": rec_threads if rec_threads > 0 else rec_waves * rec_wf,
-                "max_flat_workgroup_size": int(hsaco_summary.get("max_flat_workgroup_size") or 0),
-                "source": rec_source,
-                "detail": rec_detail,
-            },
+            "recommended_launch": launch_res["recommended_launch"],
+            "launch_resolution": launch_res["launch_resolution"],
             "params": {
                 "loop_iters": loop_iters,
                 "branch_prob": branch_prob,
@@ -1299,6 +1624,8 @@ def extract_kernel_cfg(
                 "waves_per_cta": waves_per_cta,
                 "arch": arch,
                 "fidelity": fidelity,
+                "batch_tokens": int(batch_tokens or 32),
+                "op_name": str(op_name or ""),
             },
         },
         "blocks": blocks,
@@ -1325,7 +1652,11 @@ def extract_kernel_cfg(
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Extract L2 Basic-Block CFG from an AMDGPU .co binary and optionally run L1 simulation.")
     parser.add_argument("--co", required=True, help="Filename or path of AMDGPU .co kernel")
-    parser.add_argument("--loop-iters", type=int, default=8, help="Loop iteration count for back-edge trip annotation")
+    parser.add_argument("--from-bundle", default="", help="Optional upstream 01_framework_bundle.json, execution_graph.json, or dryrun_pack dir for auto launch/loop resolution")
+    parser.add_argument("--op-name", default="", help="Optional op name inside --from-bundle execution_graph")
+    parser.add_argument("--batch-tokens", type=int, default=32, help="Batch token count for upstream tuning/launch lookup (default: 32)")
+    parser.add_argument("--image-catalog-dir", default="", help="Optional image catalog directory (defaults to .co parent or HSIM_IMAGE_CATALOG_DIR)")
+    parser.add_argument("--loop-iters", type=int, default=None, help="Optional manual override; auto-resolved from upstream catalog/bundle/model when omitted")
     parser.add_argument("--branch-prob", type=float, default=0.25, help="Default conditional forward branch probability")
     parser.add_argument("--primary-loop-only", action="store_true", help="Restrict loop trip expansion to primary compute loop")
     parser.add_argument("--kernel-filter", default="", help="Optional ELF kernel symbol filter")
@@ -1333,8 +1664,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--arch", default="mi300x", help="Target GPU microarch preset for L1 simulation")
     parser.add_argument("--fidelity", default="fast", choices=["fast", "cycle"], help="L1 simulation fidelity")
     parser.add_argument("--threads", type=int, default=2, help="CPU threads for L1 simulation")
-    parser.add_argument("--ctas", type=int, default=16, help="CTAs per GPU for emitted .htr")
-    parser.add_argument("--waves-per-cta", type=int, default=4, help="Waves per CTA for emitted .htr")
+    parser.add_argument("--ctas", type=int, default=None, help="Optional manual override; auto-resolved from upstream catalog/bundle/ELF when omitted")
+    parser.add_argument("--waves-per-cta", type=int, default=None, help="Optional manual override; auto-resolved from upstream catalog/bundle/ELF when omitted")
     parser.add_argument("--out-dir", default="", help="Optional output directory to persist cfg_graph.json and cfg_trace.htr")
     parser.add_argument("--json", action="store_true", help="Print JSON output to stdout")
     args = parser.parse_args(argv)
@@ -1352,13 +1683,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         ctas=args.ctas,
         waves_per_cta=args.waves_per_cta,
         out_dir=args.out_dir,
+        from_bundle=args.from_bundle,
+        op_name=args.op_name,
+        batch_tokens=args.batch_tokens,
+        image_catalog_dir=args.image_catalog_dir,
     )
     if args.json:
         print(json.dumps(res))
     else:
         md = res["metadata"]
+        lr = md.get("launch_resolution") or {}
         print(f"Kernel: {md['kernel_name']} ({md['co_file']})")
         print(f"Blocks: {md['cfg_blocks']} | Edges: {md['cfg_edges']} | Loops: {md['cfg_loops']} | Insts: {md['total_insts']}")
+        if lr:
+            print(
+                f"Launch: loop_iters={lr['loop_iters']['value']} ({lr['loop_iters']['source']}), "
+                f"ctas={lr['ctas']['value']} ({lr['ctas']['source']}), "
+                f"waves_per_cta={lr['waves_per_cta']['value']} ({lr['waves_per_cta']['source']})"
+            )
         if res["l1_overlay"]:
             ov = res["l1_overlay"]
             print(f"L1 ({ov['arch']} {ov['fidelity']}): {ov['cycles']} cyc ({ov['wall_us']} us) | IPC={ov['ipc']} | SQC={ov['sqc_hit_pct']}% | SIMT div={ov['simt_div_branches']}")
