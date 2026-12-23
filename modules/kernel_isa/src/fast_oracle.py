@@ -331,6 +331,14 @@ class CalibratedAnalyticCache(L2IoCoSimMixin):
         arch_override_json: str = "",
         addrstream_path: str = "",
         strict_layer_trace: bool = False,
+        lockstep_layer: bool = False,
+        lockstep_gpus: int = 0,
+        lockstep_scope: str = "decode",
+        lockstep_layers: str = "representative",
+        lockstep_addr_trace: str = "",
+        lockstep_out_dir: str = "",
+        lockstep_model_spec: Optional[Dict[str, Any]] = None,
+        lockstep_fidelity: str = "fast",
     ):
         self._init_io_cosim(
             io_mode=io_mode,
@@ -341,6 +349,14 @@ class CalibratedAnalyticCache(L2IoCoSimMixin):
             arch_override_json=arch_override_json,
             addrstream_path=addrstream_path,
             strict_layer_trace=bool(strict_layer_trace),
+            lockstep_layer=bool(lockstep_layer),
+            lockstep_gpus=int(lockstep_gpus or 0),
+            lockstep_scope=str(lockstep_scope or "decode"),
+            lockstep_layers=str(lockstep_layers or "representative"),
+            lockstep_addr_trace=str(lockstep_addr_trace or ""),
+            lockstep_out_dir=str(lockstep_out_dir or ""),
+            lockstep_model_spec=lockstep_model_spec,
+            lockstep_fidelity=str(lockstep_fidelity or "fast"),
         )
         self.sim_calls = 0
         self.cache_hits = 0

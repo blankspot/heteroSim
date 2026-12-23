@@ -910,6 +910,8 @@ export interface MicroscopePointReport {
 }
 
 export interface LockstepLayerSummary {
+  closed_loop?: boolean;
+  feedback_mode?: string;
   num_gpus: number;
   num_nodes: number;
   multi_node: boolean;
@@ -924,6 +926,13 @@ export interface LockstepLayerSummary {
   real_co_kernels: number;
   kernel_count: number;
   rocprofv3_overridden_kernels: number;
+  l4_lockstep_calls?: number;
+  l4_lockstep_hits?: number;
+  l4_applied_steps?: number;
+  mean_step_delta_pct?: number;
+  mean_step_delta_us?: number;
+  mean_skew_overhead_us?: number;
+  mean_l2_saved_us?: number;
 }
 
 export interface LockstepKernelSummary {
@@ -1029,6 +1038,22 @@ export interface LockstepLayerReport {
   kernels: LockstepKernelSummary[];
   records: LockstepKernelGpuRecord[];
   phases?: Record<string, LockstepLayerReport>;
+  closed_loop?: boolean;
+  closed_loop_l4?: {
+    enabled?: boolean;
+    closed_loop?: boolean;
+    scope?: string;
+    layers_spec?: string;
+    l4_lockstep_calls?: number;
+    l4_lockstep_hits?: number;
+    l4_applied_steps?: number;
+    mean_step_delta_pct?: number;
+    mean_step_delta_us?: number;
+    mean_skew_overhead_us?: number;
+    mean_l2_saved_us?: number;
+    mean_heuristic_l2_stripped_us?: number;
+    mean_cross_kernel_hit_pct?: number;
+  };
 }
 
 export interface MicroscopeReport {

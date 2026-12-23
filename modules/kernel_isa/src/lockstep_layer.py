@@ -199,6 +199,33 @@ def resolve_real_co_for_role(
             "all_reduce.co",
         ]
     elif any(k in rh for k in ("dispatch", "combine", "mori", "alltoall", "ep_comm")):
+        # Prefer real MORI EP dispatch/combine .co binaries from an active image catalog when present
+        cat_dir = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip()
+        if cat_dir and os.path.isdir(cat_dir):
+            co_sub = os.path.join(cat_dir, "co")
+            search_dirs = [co_sub, cat_dir] if os.path.isdir(co_sub) else [cat_dir]
+            want_comb = "combine" in rh
+            want_disp = "dispatch" in rh
+            target_arch = "gfx950" if is_c4 else "gfx942"
+            for sdir in search_dirs:
+                try:
+                    for fn in sorted(os.listdir(sdir)):
+                        fl = fn.lower()
+                        if not fl.endswith(".co"):
+                            continue
+                        if "mori" not in fl and "flydsl_ep" not in fl:
+                            continue
+                        if target_arch not in fl and ("gfx942" in fl or "gfx950" in fl):
+                            continue
+                        if want_comb and "combine" not in fl:
+                            continue
+                        if want_disp and "dispatch" not in fl:
+                            continue
+                        full_p = os.path.join(sdir, fn)
+                        if os.path.isfile(full_p):
+                            return full_p, fn
+                except OSError:
+                    pass
         candidates = [
             "all_reduce.co",
             "allreduce_rmsnorm_qnt_N8192.co",
@@ -1408,3 +1435,247 @@ def run_lockstep_layer_simulation(
         json.dump(report, f, indent=2, ensure_ascii=False)
         f.write("\n")
     return report
+
+
+def extract_lockstep_layer_feedback(report: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract pure per-layer-kind closed-loop physics feedback from a Stage 4e lockstep report.
+
+    Captures the two cross-layer physical effects missing from isolated L2/L1 per-kernel simulations:
+      1. Continuous multi-GPU barrier arrival skew & finish tail dispersion (`comm` kernels
+         where clocks never reset between consecutive kernels/layers).
+      2. Continuous cross-kernel / cross-layer L2+MALL cache residency (`l2_mall_hit_rate_pct`
+         and `cross_kernel_cache_hit_rate_pct`), which replaces the heuristic `l2_warm_residency`
+         discount with zero double-counting.
+    """
+    if not isinstance(report, dict):
+        return {"valid": False, "by_kind": {}}
+
+    kernels = list(report.get("kernels") or [])
+    if not kernels:
+        return {"valid": False, "by_kind": {}}
+
+    global_ck_hit = max(0.0, min(100.0, float(report.get("cross_kernel_cache_hit_rate_pct", 0.0) or 0.0)))
+
+    # Group kernels by (layer_idx, layer_kind) preserving order
+    layer_buckets: Dict[Tuple[int, str], List[Dict[str, Any]]] = {}
+    for ke in kernels:
+        l_idx = int(ke.get("layer_idx", 0) or 0)
+        l_kind = str(ke.get("layer_kind", "moe") or "moe").lower().strip()
+        if l_kind not in ("dense", "moe"):
+            l_kind = "moe"
+        layer_buckets.setdefault((l_idx, l_kind), []).append(ke)
+
+    by_kind_raw: Dict[str, List[Dict[str, Any]]] = {}
+    for (l_idx, l_kind), klist in sorted(layer_buckets.items()):
+        comm_arr_skew = 0.0
+        comm_fin_tail = 0.0
+        comm_max_dur = 0.0
+        comm_med_dur = 0.0
+        comp_max_dur = 0.0
+        l2_h = 0
+        ic_h = 0
+        hbm_c = 0
+        for ke in klist:
+            role = str(ke.get("role", "compute")).lower()
+            max_d = max(0.0, float(ke.get("max_dur_us", 0.0) or 0.0))
+            med_d = max(0.0, float(ke.get("median_dur_us", max_d) or 0.0))
+            arr_s = max(0.0, float(ke.get("arrival_skew_us", 0.0) or 0.0))
+            if role == "comm":
+                comm_arr_skew += arr_s
+                comm_fin_tail += max(0.0, max_d - med_d)
+                comm_max_dur += max_d
+                comm_med_dur += med_d
+            else:
+                comp_max_dur += max_d
+            l2_h += int(ke.get("l2_hit", 0) or 0)
+            ic_h += int(ke.get("ic_hit", 0) or 0)
+            hbm_c += int(ke.get("hbm", 0) or 0)
+        mem_tot = l2_h + ic_h + hbm_c
+        layer_hit_pct = (100.0 * float(l2_h + ic_h) / float(mem_tot)) if mem_tot > 0 else global_ck_hit
+        by_kind_raw.setdefault(l_kind, []).append({
+            "layer_idx": l_idx,
+            "comm_arrival_skew_us": comm_arr_skew,
+            "comm_finish_tail_us": comm_fin_tail,
+            "comm_max_dur_us": comm_max_dur,
+            "comm_med_dur_us": comm_med_dur,
+            "compute_max_dur_us": comp_max_dur,
+            "l2_mall_hit_rate_pct": layer_hit_pct,
+        })
+
+    by_kind: Dict[str, Dict[str, Any]] = {}
+    for l_kind, items in by_kind_raw.items():
+        cnt = max(1, len(items))
+        tot_arr = sum(x["comm_arrival_skew_us"] for x in items)
+        tot_tail = sum(x["comm_finish_tail_us"] for x in items)
+        tot_comm_med = sum(x["comm_med_dur_us"] for x in items)
+        tot_comm_max = sum(x["comm_max_dur_us"] for x in items)
+        tot_comp_max = sum(x["compute_max_dur_us"] for x in items)
+        mean_hit = sum(x["l2_mall_hit_rate_pct"] for x in items) / float(cnt)
+        by_kind[l_kind] = {
+            "simulated_layers": len(items),
+            "layer_indices": [x["layer_idx"] for x in items],
+            "total_comm_arrival_skew_us": round(tot_arr, 4),
+            "mean_comm_arrival_skew_us": round(tot_arr / float(cnt), 4),
+            "total_comm_finish_tail_us": round(tot_tail, 4),
+            "mean_comm_finish_tail_us": round(tot_tail / float(cnt), 4),
+            "mean_comm_med_dur_us": round(tot_comm_med / float(cnt), 4),
+            "mean_comm_max_dur_us": round(tot_comm_max / float(cnt), 4),
+            "mean_compute_max_dur_us": round(tot_comp_max / float(cnt), 4),
+            "mean_l2_mall_hit_rate_pct": round(mean_hit, 2),
+        }
+
+    return {
+        "valid": bool(by_kind),
+        "phase": str(report.get("phase", "decode")),
+        "layers_spec": str(report.get("layers_spec", "representative")),
+        "num_gpus": int(report.get("num_gpus", 0)),
+        "total_us": float(report.get("total_us", 0.0) or 0.0),
+        "max_arrival_skew_us": float(report.get("max_arrival_skew_us", 0.0) or 0.0),
+        "cross_kernel_cache_hit_rate_pct": global_ck_hit,
+        "by_kind": by_kind,
+    }
+
+
+def apply_lockstep_closed_loop_to_step(
+    *,
+    d_layer: Dict[str, Any],
+    m_layer: Dict[str, Any],
+    n_d: int,
+    n_m: int,
+    feedback: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Apply Stage 4e continuous lockstep feedback to L4 step layer totals with ZERO double-counting.
+
+    Rules (double-counting guard):
+      - Only layer kinds (`dense` / `moe`) actually covered by the Stage 4e simulation are modified;
+        uncovered layer kinds keep their baseline L2/L1 timings untouched.
+      - On covered layer kinds:
+        1. Strip the heuristic `l2_warm_saved_us` discount (`glue_base = glue + l2_warm_saved_us`)
+           and replace it with the C++-measured continuous L2+MALL hit rate (`0.18 * hit_rate`).
+        2. When that layer kind performs multi-GPU collective communication (`layer['comm'] > 0`),
+           add the C++-measured continuous cross-layer barrier arrival skew + 0.5x barrier finish tail
+           (scaled by 0.5 when TBO double-buffering overlaps half of the arrival skew across microbatches).
+           If all `n_k` layers of that kind were simulated continuously (`simulated_layers == n_k`),
+           use the exact simulated sum; otherwise project the per-layer mean across `n_k` layers.
+        3. When `layer['comm'] <= 0` (e.g. DP-replicated dense layer with no collective), add zero
+           communication skew so no phantom collective is ever fabricated.
+    """
+    n_d_eff = max(0, int(n_d))
+    n_m_eff = max(0, int(n_m))
+
+    base_proj = n_d_eff * float(d_layer.get("proj", 0.0) or 0.0) + n_m_eff * float(m_layer.get("proj", 0.0) or 0.0)
+    base_attn = n_d_eff * float(d_layer.get("attn", 0.0) or 0.0) + n_m_eff * float(m_layer.get("attn", 0.0) or 0.0)
+    base_ffn = n_d_eff * float(d_layer.get("ffn", 0.0) or 0.0) + n_m_eff * float(m_layer.get("ffn", 0.0) or 0.0)
+    base_glue = n_d_eff * float(d_layer.get("glue", 0.0) or 0.0) + n_m_eff * float(m_layer.get("glue", 0.0) or 0.0)
+    base_comm = n_d_eff * float(d_layer.get("comm", 0.0) or 0.0) + n_m_eff * float(m_layer.get("comm", 0.0) or 0.0)
+    base_l2_saved = (
+        n_d_eff * float(d_layer.get("l2_warm_saved_us", 0.0) or 0.0)
+        + n_m_eff * float(m_layer.get("l2_warm_saved_us", 0.0) or 0.0)
+    )
+    base_total = base_proj + base_attn + base_ffn + base_glue + base_comm
+
+    if not isinstance(feedback, dict) or not feedback.get("valid"):
+        return {
+            "applied": False,
+            "tot_proj": base_proj,
+            "tot_attn": base_attn,
+            "tot_ffn": base_ffn,
+            "tot_glue": base_glue,
+            "tot_comm": base_comm,
+            "tot_l2_saved_us": base_l2_saved,
+            "heuristic_l2_stripped_us": 0.0,
+            "lockstep_l2_saved_us": 0.0,
+            "lockstep_skew_added_us": 0.0,
+            "lockstep_delta_us": 0.0,
+            "lockstep_delta_pct": 0.0,
+            "covered_dense_layers": 0,
+            "covered_moe_layers": 0,
+            "cross_kernel_hit_rate_pct": 0.0,
+        }
+
+    by_kind = feedback.get("by_kind") or {}
+    global_ck_hit = max(0.0, min(100.0, float(feedback.get("cross_kernel_cache_hit_rate_pct", 0.0) or 0.0)))
+
+    tot_glue = 0.0
+    tot_comm = 0.0
+    tot_l2_saved = 0.0
+    heuristic_l2_stripped = 0.0
+    lockstep_l2_saved = 0.0
+    lockstep_skew_added = 0.0
+    covered_d = 0
+    covered_m = 0
+
+    for kind_name, layer, n_k in (("dense", d_layer, n_d_eff), ("moe", m_layer, n_m_eff)):
+        if n_k <= 0:
+            continue
+        k_glue = float(layer.get("glue", 0.0) or 0.0)
+        k_comm = float(layer.get("comm", 0.0) or 0.0)
+        k_heur_l2 = float(layer.get("l2_warm_saved_us", 0.0) or 0.0)
+        k_fb = by_kind.get(kind_name)
+
+        if not isinstance(k_fb, dict):
+            tot_glue += n_k * k_glue
+            tot_comm += n_k * k_comm
+            tot_l2_saved += n_k * k_heur_l2
+            continue
+
+        if kind_name == "dense":
+            covered_d = n_k
+        else:
+            covered_m = n_k
+
+        # 1. Strip heuristic L2 warm bonus and apply C++-measured continuous L2/MALL residency
+        heuristic_l2_stripped += n_k * k_heur_l2
+        glue_unwarmed = max(0.0, k_glue + k_heur_l2)
+        hit_pct = float(k_fb.get("mean_l2_mall_hit_rate_pct", global_ck_hit) or global_ck_hit)
+        hit_frac = max(0.0, min(1.0, hit_pct / 100.0))
+        real_l2_save_per_layer = glue_unwarmed * min(0.25, 0.18 * hit_frac)
+        new_glue_per_layer = max(0.0, glue_unwarmed - real_l2_save_per_layer)
+        tot_glue += n_k * new_glue_per_layer
+        tot_l2_saved += n_k * real_l2_save_per_layer
+        lockstep_l2_saved += n_k * real_l2_save_per_layer
+
+        # 2. Apply C++-measured continuous multi-GPU barrier arrival skew & finish tail
+        #    ONLY when this layer kind actually executes collective communication (k_comm > 0).
+        if k_comm > 0.0:
+            sim_cnt = int(k_fb.get("simulated_layers", 0) or 0)
+            if sim_cnt == n_k and sim_cnt > 0:
+                raw_skew_total = (
+                    float(k_fb.get("total_comm_arrival_skew_us", 0.0) or 0.0)
+                    + 0.5 * float(k_fb.get("total_comm_finish_tail_us", 0.0) or 0.0)
+                )
+            else:
+                raw_skew_total = n_k * (
+                    float(k_fb.get("mean_comm_arrival_skew_us", 0.0) or 0.0)
+                    + 0.5 * float(k_fb.get("mean_comm_finish_tail_us", 0.0) or 0.0)
+                )
+            tbo_scale = 0.5 if bool(layer.get("tbo_active", False)) else 1.0
+            skew_added = max(0.0, raw_skew_total * tbo_scale)
+            lockstep_skew_added += skew_added
+            tot_comm += n_k * k_comm + skew_added
+        else:
+            tot_comm += 0.0
+
+    applied = (covered_d + covered_m) > 0
+    new_total = base_proj + base_attn + base_ffn + tot_glue + tot_comm
+    delta_us = new_total - base_total
+    delta_pct = (100.0 * delta_us / base_total) if base_total > 1e-9 else 0.0
+
+    return {
+        "applied": applied,
+        "tot_proj": base_proj,
+        "tot_attn": base_attn,
+        "tot_ffn": base_ffn,
+        "tot_glue": tot_glue,
+        "tot_comm": tot_comm,
+        "tot_l2_saved_us": tot_l2_saved,
+        "heuristic_l2_stripped_us": round(heuristic_l2_stripped, 4),
+        "lockstep_l2_saved_us": round(lockstep_l2_saved, 4),
+        "lockstep_skew_added_us": round(lockstep_skew_added, 4),
+        "lockstep_delta_us": round(delta_us, 4),
+        "lockstep_delta_pct": round(delta_pct, 4),
+        "covered_dense_layers": covered_d,
+        "covered_moe_layers": covered_m,
+        "cross_kernel_hit_rate_pct": round(global_ck_hit, 2),
+    }
+

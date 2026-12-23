@@ -255,11 +255,11 @@ export function inferActiveStageIndex(stageText: string | undefined): number {
   if (s.includes('telemetry probe') || s.includes('io fabric collective probe') || s.includes('finaliz')) {
     return 5;
   }
-  if (s.includes('microscope') || s.includes('3.5') || s.includes('4b/4c/4d') || s.includes('lockstep') || s.includes('4e')) {
-    return 4;
-  }
   if (s.includes('l4 serving') || s.includes('matrix sweep') || s.includes('serving')) {
     return 3;
+  }
+  if (s.includes('microscope') || s.includes('3.5') || s.includes('4b/4c/4d') || s.includes('lockstep') || s.includes('4e')) {
+    return 4;
   }
   if (s.includes('heterosim_cpu') || s.includes('l1') || s.includes('co-sim') || s.includes('microarch')) {
     return 2;
@@ -399,19 +399,29 @@ export function derivePipelineStages(params: {
       ? `C++ 周期引擎 (${activeModes.microarch}) · IO=${ioMode}${cosimOn ? ' + Co-Sim' : ''}`
       : `解析 L1 屋顶线 · IO=${ioMode}${cosimOn ? ' + Co-Sim' : ''}`;
 
-  // Stage 4: L4 Serving DES Sweep
+  // Stage 4: L4 Serving DES Sweep (+ Closed-Loop 4e Lockstep when enabled)
   const svPts = sv?.results?.length ?? 0;
   const peakTot = (sv?.results ?? []).reduce((acc, r) => Math.max(acc, r.tot_tok_s_gpu || 0), 0);
+  const lsClosedLoop = Boolean(lsSummary?.closed_loop || lsFull?.closed_loop);
+  const lsDeltaPct = lsSummary?.mean_step_delta_pct ?? lsFull?.closed_loop_l4?.mean_step_delta_pct;
   const l4SummaryEn = sv
-    ? `${svPts} point(s) · Peak ${peakTot.toFixed(0)} tok/s/GPU`
+    ? `${svPts} point(s) · Peak ${peakTot.toFixed(0)} tok/s/GPU${
+        lsClosedLoop && lsDeltaPct != null ? ` · 4e ${lsDeltaPct >= 0 ? '+' : ''}${lsDeltaPct.toFixed(2)}%` : ''
+      }`
     : activeModes.serving === 'cycle'
-      ? `DES sweep (${config.workload_mode === 'open-loop' ? `${config.qps} QPS` : `C=${config.concurrencies.join(',')}`})`
-      : `Steady-state sweep (${config.concurrencies.length} pts)`;
+      ? `DES sweep (${config.workload_mode === 'open-loop' ? `${config.qps} QPS` : `C=${config.concurrencies.join(',')}`})${
+          lockstepEnabled ? ' + 4e Lockstep Closed-Loop' : ''
+        }`
+      : `Steady-state sweep (${config.concurrencies.length} pts)${lockstepEnabled ? ' + 4e Closed-Loop' : ''}`;
   const l4SummaryZh = sv
-    ? `${svPts} 个扫描点 · 峰值 ${peakTot.toFixed(0)} tok/s/GPU`
+    ? `${svPts} 个扫描点 · 峰值 ${peakTot.toFixed(0)} tok/s/GPU${
+        lsClosedLoop && lsDeltaPct != null ? ` · 4e 闭环 ${lsDeltaPct >= 0 ? '+' : ''}${lsDeltaPct.toFixed(2)}%` : ''
+      }`
     : activeModes.serving === 'cycle'
-      ? `DES 离散事件调度 (${config.workload_mode === 'open-loop' ? `QPS=${config.qps}` : `C=${config.concurrencies.join(',')}`})`
-      : `稳态解析扫描 (${config.concurrencies.length} 个点)`;
+      ? `DES 离散事件调度 (${config.workload_mode === 'open-loop' ? `QPS=${config.qps}` : `C=${config.concurrencies.join(',')}`})${
+          lockstepEnabled ? ' · 含 4e 闭环锁步' : ''
+        }`
+      : `稳态解析扫描 (${config.concurrencies.length} 个点)${lockstepEnabled ? ' · 含 4e 闭环' : ''}`;
 
   // Stage 5: Stage 3.5 Microscope (4b / 4c / 4d + optional 4e Lockstep)
   const bCnt = msFull?.stage_4b_count ?? msSummary?.stage_4b_count ?? 0;
@@ -422,16 +432,20 @@ export function derivePipelineStages(params: {
   const msSummaryEn = hasMsError
     ? `Error: ${ks?.microscope_error}`
     : msSummary || msFull || lsSummary
-      ? `4b:${bCnt} CFG · 4c:${cCnt} L1 · 4d:${dCnt} 8-rank IO${lsFull || lsSummary ? ` · 4e:${lsGpus}G Lockstep` : ''}`
+      ? `4b:${bCnt} CFG · 4c:${cCnt} L1 · 4d:${dCnt} 8-rank IO${
+          lsFull || lsSummary ? ` · 4e:${lsGpus}G ${lsClosedLoop ? 'L4 Closed-Loop' : 'Lockstep'}` : ''
+        }`
       : microscopeEnabled
-        ? `4b/4c/4d${lockstepEnabled ? ` + 4e ${lsGpus > 0 ? `${lsGpus}G ` : ''}Lockstep Real .co` : ' + Perfetto'}`
+        ? `4b/4c/4d${lockstepEnabled ? ` + 4e ${lsGpus > 0 ? `${lsGpus}G ` : ''}Closed-Loop Timeline` : ' + Perfetto'}`
         : 'Disabled in current mode (enable in Full Cycle)';
   const msSummaryZh = hasMsError
     ? `异常：${ks?.microscope_error}`
     : msSummary || msFull || lsSummary
-      ? `4b:${bCnt} CFG · 4c:${cCnt} 消融 · 4d:${dCnt} IO${lsFull || lsSummary ? ` · 4e:${lsGpus}卡锁步` : ''}`
+      ? `4b:${bCnt} CFG · 4c:${cCnt} 消融 · 4d:${dCnt} IO${
+          lsFull || lsSummary ? ` · 4e:${lsGpus}卡${lsClosedLoop ? '闭环' : '锁步'}` : ''
+        }`
       : microscopeEnabled
-        ? `4b/4c/4d${lockstepEnabled ? ` + 4e ${lsGpus > 0 ? `${lsGpus}卡` : '多卡'}跨层锁步` : ' 与 Perfetto'}`
+        ? `4b/4c/4d${lockstepEnabled ? ` + 4e ${lsGpus > 0 ? `${lsGpus}卡` : '多卡'}闭环时间轴归档` : ' 与 Perfetto'}`
         : '当前模式未启用（Full Cycle 默认开启）';
 
   // Stage 6: Telemetry Probes & Artifacts

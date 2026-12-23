@@ -1548,6 +1548,54 @@ class HeteroSimStepOracle:
             tot_ffn = n_d * d_layer["ffn"] + n_m * m_layer["ffn"]
             tot_glue = n_d * d_layer["glue"] + n_m * m_layer["glue"]
             tot_comm = n_d * d_layer["comm"] + n_m * m_layer["comm"]
+            tot_l2_saved_us = n_d * d_layer.get("l2_warm_saved_us", 0.0) + n_m * m_layer.get("l2_warm_saved_us", 0.0)
+
+            # Stage 4e Closed-Loop Cross-Layer Lockstep Real .co feedback inside L4
+            lockstep_applied = False
+            lockstep_delta_us = 0.0
+            lockstep_skew_us = 0.0
+            lockstep_l2_hit_pct = 0.0
+            if bool(getattr(self.cache, "lockstep_layer", False)) and hasattr(self.cache, "eval_lockstep_layer_closed_loop"):
+                ls_phase = "decode" if (is_pure_decode or (is_mixed and pf_tokens <= dec_seqs * dec_q_len)) else "prefill"
+                ls_tok = int(q_tot_rank if self.dp_size > 1 else q_tot)
+                ls_dtype = str(m.get("moe_precision") or m.get("weight_precision") or "fp8")
+                ls_skew = float(m_layer.get("moe_straggler_skew", 1.45) or 1.45)
+                fb_4e = self.cache.eval_lockstep_layer_closed_loop(
+                    gpu_arch=str(g.get("multi_arch") or g.get("name") or "mi300x"),
+                    num_gpus=int(self.active_gpus),
+                    phase=ls_phase,
+                    batch_tokens=ls_tok,
+                    hidden_dim=int(H),
+                    top_k=max(1, int(m.get("topk") or 8)),
+                    dtype=ls_dtype,
+                    skew_factor=ls_skew,
+                    gpus_per_node=int(self.gpus_per_node),
+                    num_layers=int(m.get("num_layers") or (n_d + n_m)),
+                    dense_layers=int(n_d),
+                    moe_layers=int(n_m),
+                )
+                if isinstance(fb_4e, dict) and fb_4e.get("valid") and hasattr(self.cache, "apply_lockstep_closed_loop"):
+                    adj_4e = self.cache.apply_lockstep_closed_loop(
+                        d_layer=d_layer,
+                        m_layer=m_layer,
+                        n_d=n_d,
+                        n_m=n_m,
+                        feedback=fb_4e,
+                    )
+                    if adj_4e.get("applied"):
+                        tot_proj = float(adj_4e["tot_proj"])
+                        tot_attn = float(adj_4e["tot_attn"])
+                        tot_ffn = float(adj_4e["tot_ffn"])
+                        tot_glue = float(adj_4e["tot_glue"])
+                        tot_comm = float(adj_4e["tot_comm"])
+                        tot_l2_saved_us = float(adj_4e["tot_l2_saved_us"])
+                        lockstep_applied = True
+                        lockstep_delta_us = float(adj_4e.get("lockstep_delta_us", 0.0) or 0.0)
+                        lockstep_skew_us = float(adj_4e.get("lockstep_skew_added_us", 0.0) or 0.0)
+                        lockstep_l2_hit_pct = float(adj_4e.get("cross_kernel_hit_rate_pct", 0.0) or 0.0)
+                        if hasattr(self.cache, "record_lockstep_step_telemetry"):
+                            self.cache.record_lockstep_step_telemetry(adj_4e)
+
             tot_glue += lm_head_us + sample_us
 
             # Kernel dispatch overhead depends on Full HIP Graph vs Piecewise vs Eager
@@ -1613,7 +1661,6 @@ class HeteroSimStepOracle:
                 step_us = gpu_us + host_prep_us + host_sync_us
                 host_bound = True
 
-            tot_l2_saved_us = n_d * d_layer.get("l2_warm_saved_us", 0.0) + n_m * m_layer.get("l2_warm_saved_us", 0.0)
             tot_ms_saved_us = n_d * d_layer.get("multi_stream_saved_us", 0.0) + n_m * m_layer.get("multi_stream_saved_us", 0.0)
             res = {
                 "step_ms": step_us / 1000.0,
@@ -1633,6 +1680,10 @@ class HeteroSimStepOracle:
                 "multi_stream_overlap": self.multi_stream_overlap,
                 "l2_warm_saved_ms": round(tot_l2_saved_us / 1000.0, 4),
                 "multi_stream_saved_ms": round(tot_ms_saved_us / 1000.0, 4),
+                "lockstep_applied": lockstep_applied,
+                "lockstep_delta_ms": round(lockstep_delta_us / 1000.0, 4),
+                "lockstep_skew_ms": round(lockstep_skew_us / 1000.0, 4),
+                "lockstep_l2_hit_pct": round(lockstep_l2_hit_pct, 2),
             }
         except BaseException as exc:
             with self._memo_lock:

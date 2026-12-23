@@ -1543,14 +1543,14 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 <div>
                   <div className="text-xs font-semibold text-slate-800">
                     {t(
-                      'Stage 4e · Cross-Layer Continuous Real .co Lockstep',
-                      'Stage 4e · 跨整层全载荷真实 .co 连续锁步'
+                      'Stage 4e · Closed-Loop Cross-Layer Real .co Lockstep (L4 → L1)',
+                      'Stage 4e · 跨整层全载荷真实 .co 连续锁步（闭环接入 L4）'
                     )}
                   </div>
                   <div className="text-[11px] text-slate-500">
                     {t(
-                      'Opt-in ultra-precision single-process N-GPU execution preserving L2/MALL cache residency and cross-GPU skew across selected model layers.',
-                      '可选超精度单进程任意 N 卡连续执行，自动继承全局 GPU 规模并按模型异构层（Dense / MoE）选择精仿范围。'
+                      'Runs inside L4 Serving · L2/L1 .co microarch to feed real cross-layer L2/MALL cache residency and multi-GPU barrier arrival skew back into final TTFT / TPOT / Throughput (replaces heuristic L2 bonus with zero double-counting).',
+                      '直接嵌入 L4 Serving · L2/L1 .co 微架构闭环执行，将实测跨层 L2/MALL 缓存驻留与多卡到达偏斜回灌至最终 TTFT / TPOT / 吞吐结果（自动剥离启发式 L2 折扣，杜绝重复计费）。'
                     )}
                   </div>
                 </div>
@@ -1571,7 +1571,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 />
                 <span>
                   <strong className="font-medium text-slate-900">
-                    {t('Enable N-GPU Cross-Layer Real .co Lockstep', '启用任意 N 卡跨整层真实 .co 锁步')}
+                    {t('Enable Closed-Loop N-GPU Cross-Layer Real .co Lockstep', '启用任意 N 卡跨整层真实 .co 闭环锁步')}
                   </strong>{' '}
                   <code className="font-mono text-[10px] text-slate-500">--lockstep-layer</code>
                 </span>

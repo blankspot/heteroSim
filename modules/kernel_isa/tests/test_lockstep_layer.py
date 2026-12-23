@@ -197,6 +197,115 @@ class TestLockstepLayer(unittest.TestCase):
             self.assertEqual(report["kernels"][8]["layer_kind"], "moe")
             self.assertIn("moe_grouped_gemm", report["kernels"][8]["name"])
 
+    def test_closed_loop_feedback_zero_double_counting_and_layer_isolation(self):
+        from modules.kernel_isa.src.lockstep_layer import (
+            apply_lockstep_closed_loop_to_step,
+            extract_lockstep_layer_feedback,
+        )
+
+        mock_report = {
+            "phase": "decode",
+            "layers_spec": "representative",
+            "num_gpus": 8,
+            "total_us": 290.0,
+            "max_arrival_skew_us": 16.0,
+            "cross_kernel_cache_hit_rate_pct": 95.0,
+            "kernels": [
+                {"name": "L0_mla_qkv_gemm", "role": "compute", "layer_idx": 0, "layer_kind": "dense", "arrival_skew_us": 0.0, "median_dur_us": 20.0, "max_dur_us": 21.0, "l2_hit": 800, "ic_hit": 100, "hbm": 100},
+                {"name": "L0_attn_ar", "role": "comm", "layer_idx": 0, "layer_kind": "dense", "arrival_skew_us": 12.0, "median_dur_us": 20.0, "max_dur_us": 24.0, "l2_hit": 900, "ic_hit": 50, "hbm": 50},
+                {"name": "L3_moe_gemm", "role": "compute", "layer_idx": 3, "layer_kind": "moe", "arrival_skew_us": 2.0, "median_dur_us": 25.0, "max_dur_us": 26.0, "l2_hit": 900, "ic_hit": 50, "hbm": 50},
+                {"name": "L3_moe_comb", "role": "comm", "layer_idx": 3, "layer_kind": "moe", "arrival_skew_us": 10.0, "median_dur_us": 18.0, "max_dur_us": 22.0, "l2_hit": 920, "ic_hit": 40, "hbm": 40},
+            ],
+        }
+        fb = extract_lockstep_layer_feedback(mock_report)
+        self.assertTrue(fb["valid"])
+        self.assertIn("dense", fb["by_kind"])
+        self.assertIn("moe", fb["by_kind"])
+        self.assertAlmostEqual(fb["by_kind"]["dense"]["mean_comm_arrival_skew_us"], 12.0, places=3)
+        self.assertAlmostEqual(fb["by_kind"]["moe"]["mean_comm_arrival_skew_us"], 10.0, places=3)
+
+        # Case 1: EP8 where dense layer has comm=0 (DP-replicated), MoE has comm=40us with TBO=False
+        d_layer = {"proj": 100.0, "attn": 120.0, "ffn": 200.0, "glue": 18.0, "comm": 0.0, "l2_warm_saved_us": 2.0, "tbo_active": False}
+        m_layer = {"proj": 100.0, "attn": 120.0, "ffn": 250.0, "glue": 27.0, "comm": 40.0, "l2_warm_saved_us": 3.0, "tbo_active": False}
+        adj = apply_lockstep_closed_loop_to_step(d_layer=d_layer, m_layer=m_layer, n_d=3, n_m=58, feedback=fb)
+        self.assertTrue(adj["applied"])
+        # Heuristic L2 warm discount (3*2 + 58*3 = 180 us) must be stripped completely (zero double-counting)
+        self.assertAlmostEqual(adj["heuristic_l2_stripped_us"], 180.0, places=3)
+        # Dense comm=0 => zero phantom comm skew added for dense; MoE adds 58 * (10.0 + 0.5 * 4.0) = 696.0 us
+        self.assertAlmostEqual(adj["lockstep_skew_added_us"], 696.0, places=2)
+        self.assertAlmostEqual(adj["tot_comm"], 58 * 40.0 + 696.0, places=2)
+        # With TBO enabled on MoE, skew overhead is halved (0.5x double-buffering overlap)
+        m_tbo = dict(m_layer, tbo_active=True)
+        adj_tbo = apply_lockstep_closed_loop_to_step(d_layer=d_layer, m_layer=m_tbo, n_d=3, n_m=58, feedback=fb)
+        self.assertAlmostEqual(adj_tbo["lockstep_skew_added_us"], 348.0, places=2)
+
+        # Case 2: Dense-only feedback must leave MoE layers completely untouched
+        dense_only_fb = dict(fb, by_kind={"dense": fb["by_kind"]["dense"]})
+        adj_d = apply_lockstep_closed_loop_to_step(d_layer=d_layer, m_layer=m_layer, n_d=3, n_m=58, feedback=dense_only_fb)
+        self.assertEqual(adj_d["covered_dense_layers"], 3)
+        self.assertEqual(adj_d["covered_moe_layers"], 0)
+        self.assertAlmostEqual(adj_d["heuristic_l2_stripped_us"], 6.0, places=3)
+        self.assertAlmostEqual(adj_d["tot_comm"], 58 * 40.0, places=2)
+
+    def test_closed_loop_lockstep_inside_l4_changes_serving_latency_and_reuses_report(self):
+        from contracts import ModuleModes, PipelineConfig, WorkloadSpec
+        from orchestrator.pipeline import HeteroSimOrchestrator
+
+        with tempfile.TemporaryDirectory(prefix="hsim_cl4e_off_") as td_off, tempfile.TemporaryDirectory(
+            prefix="hsim_cl4e_on_"
+        ) as td_on:
+            cfg_off = PipelineConfig(
+                model="deepseek-r1-671b",
+                gpu="mi300x",
+                parallel="ep8",
+                modes=ModuleModes(framework_graph="fast", kernel_isa="fast", microarch="fast", serving="fast"),
+                workload=WorkloadSpec(isl=1024, osl=64, concurrencies=[16], num_requests=16),
+                io_mode="scalar",
+                out_dir=td_off,
+                lockstep_layer=False,
+            )
+            cfg_on = PipelineConfig(
+                model="deepseek-r1-671b",
+                gpu="mi300x",
+                parallel="ep8",
+                modes=ModuleModes(framework_graph="fast", kernel_isa="fast", microarch="fast", serving="fast"),
+                workload=WorkloadSpec(isl=1024, osl=64, concurrencies=[16], num_requests=16),
+                io_mode="scalar",
+                out_dir=td_on,
+                lockstep_layer=True,
+                lockstep_gpus=4,
+                lockstep_scope="decode",
+                lockstep_layers="representative",
+            )
+            rep_off = HeteroSimOrchestrator(cfg_off).run()
+            rep_on = HeteroSimOrchestrator(cfg_on).run()
+
+            ls_summary = rep_on.kernel_summary.get("lockstep_layer") or {}
+            self.assertTrue(ls_summary.get("closed_loop"), f"Expected closed_loop=True, got {ls_summary}")
+            self.assertEqual(ls_summary.get("feedback_mode"), "closed_loop_4e_lockstep")
+            self.assertGreaterEqual(int(ls_summary.get("l4_lockstep_calls", 0)), 1)
+            self.assertGreaterEqual(int(ls_summary.get("l4_applied_steps", 0)), 1)
+
+            # Final E2E serving metrics (ITL/TPOT / interactivity / throughput) must differ measurably
+            r_off = rep_off.serving_report["results"][0]
+            r_on = rep_on.serving_report["results"][0]
+            itl_off = float(r_off.get("itl_mean_ms", r_off.get("tpot_ms", 0.0)))
+            itl_on = float(r_on.get("itl_mean_ms", r_on.get("tpot_ms", 0.0)))
+            self.assertNotAlmostEqual(
+                itl_off,
+                itl_on,
+                places=3,
+                msg=f"Closed-loop Stage 4e must affect final ITL/TPOT: off={itl_off} vs on={itl_on}",
+            )
+            # Stage 3.5 consolidated report must record closed_loop_4e_lockstep without double-counting
+            ms_path = rep_on.artifacts.get("microscope_report")
+            self.assertTrue(ms_path and os.path.isfile(ms_path))
+            with open(ms_path, "r", encoding="utf-8") as f:
+                ms_doc = json.load(f)
+            self.assertEqual(ms_doc["accounting"]["feedback_mode"], "closed_loop_4e_lockstep")
+            self.assertEqual(ms_doc["accounting"]["double_counting_guard"], "passed")
+            self.assertTrue(ms_doc["lockstep_layer"].get("closed_loop"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,6 +40,13 @@ def create_operator_oracle(
     addrstream_path: str = "",
     all_loops: bool = False,
     strict_layer_trace: bool = False,
+    lockstep_layer: bool = False,
+    lockstep_gpus: int = 0,
+    lockstep_scope: str = "decode",
+    lockstep_layers: str = "representative",
+    lockstep_addr_trace: str = "",
+    lockstep_out_dir: str = "",
+    lockstep_model_spec: Optional[Dict[str, Any]] = None,
 ):
     """Instantiate Layer 2 OperatorOracle in either `cycle` or `fast` mode."""
     m = validate_mode(mode, "kernel_isa")
@@ -56,6 +63,14 @@ def create_operator_oracle(
             arch_override_json=arch_override_json,
             addrstream_path=addrstream_path,
             strict_layer_trace=bool(strict_layer_trace),
+            lockstep_layer=bool(lockstep_layer),
+            lockstep_gpus=int(lockstep_gpus or 0),
+            lockstep_scope=str(lockstep_scope or "decode"),
+            lockstep_layers=str(lockstep_layers or "representative"),
+            lockstep_addr_trace=str(lockstep_addr_trace or ""),
+            lockstep_out_dir=str(lockstep_out_dir or ""),
+            lockstep_model_spec=lockstep_model_spec,
+            lockstep_fidelity="cycle" if ma_mode == "cycle" else "fast",
         )
     return KernelSimCache(
         bin_path=bin_path,
@@ -75,6 +90,13 @@ def create_operator_oracle(
         addrstream_path=addrstream_path,
         all_loops=bool(all_loops),
         strict_layer_trace=bool(strict_layer_trace),
+        lockstep_layer=bool(lockstep_layer),
+        lockstep_gpus=int(lockstep_gpus or 0),
+        lockstep_scope=str(lockstep_scope or "decode"),
+        lockstep_layers=str(lockstep_layers or "representative"),
+        lockstep_addr_trace=str(lockstep_addr_trace or ""),
+        lockstep_out_dir=str(lockstep_out_dir or ""),
+        lockstep_model_spec=lockstep_model_spec,
     )
 
 

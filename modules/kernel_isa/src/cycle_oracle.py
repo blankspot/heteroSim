@@ -128,6 +128,13 @@ class KernelSimCache(L2IoCoSimMixin):
         arch_override_json: str = "",
         addrstream_path: str = "",
         strict_layer_trace: bool = False,
+        lockstep_layer: bool = False,
+        lockstep_gpus: int = 0,
+        lockstep_scope: str = "decode",
+        lockstep_layers: str = "representative",
+        lockstep_addr_trace: str = "",
+        lockstep_out_dir: str = "",
+        lockstep_model_spec=None,
     ):
         self.strict_layer_trace = bool(strict_layer_trace)
         self._init_io_cosim(
@@ -139,6 +146,14 @@ class KernelSimCache(L2IoCoSimMixin):
             arch_override_json=arch_override_json,
             addrstream_path=addrstream_path,
             strict_layer_trace=self.strict_layer_trace,
+            lockstep_layer=bool(lockstep_layer),
+            lockstep_gpus=int(lockstep_gpus or 0),
+            lockstep_scope=str(lockstep_scope or "decode"),
+            lockstep_layers=str(lockstep_layers or "representative"),
+            lockstep_addr_trace=str(lockstep_addr_trace or ""),
+            lockstep_out_dir=str(lockstep_out_dir or ""),
+            lockstep_model_spec=lockstep_model_spec,
+            lockstep_fidelity="cycle" if str(fidelity or "fast").lower() == "cycle" else "fast",
         )
         self.repo_root = repo_root or REPO_ROOT
         self.backend = backend
@@ -233,6 +248,10 @@ class KernelSimCache(L2IoCoSimMixin):
             parts.append(f"cat_{os.path.basename(os.path.normpath(cat_dir))}_{cat_mt}")
         if getattr(self, "strict_layer_trace", False):
             parts.append("strict_l1_v1_exact32_fd48")
+        if getattr(self, "lockstep_layer", False):
+            parts.append(
+                f"lockstep4e_{getattr(self, 'lockstep_gpus', 0)}_{getattr(self, 'lockstep_scope', 'decode')}_{getattr(self, 'lockstep_layers', 'representative')}"
+            )
         sim_bin = getattr(self, "bin_path", "") or ""
         if sim_bin and os.path.isfile(sim_bin):
             try:

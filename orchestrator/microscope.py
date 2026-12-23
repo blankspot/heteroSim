@@ -725,6 +725,8 @@ def run_microscope_suite(
     lockstep_scope: str = "decode",
     lockstep_layers: str = "representative",
     lockstep_addr_trace: str = "",
+    precomputed_lockstep_report: Optional[Dict[str, Any]] = None,
+    lockstep_telemetry: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute unified 4b -> 4c -> 4d (+ optional 4e lockstep) microscope suite with strict accounting."""
     import tempfile
@@ -840,35 +842,72 @@ def run_microscope_suite(
             })
 
         # Stage 4e: Opt-in Arbitrary N-GPU Cross-Layer Continuous Real `.co` Lockstep Execution
+        # Reuse the closed-loop Stage 4e report already executed inside L4 when present (zero duplicate C++ runs)
         lockstep_report: Optional[Dict[str, Any]] = None
-        if lockstep_layer and points:
-            ls_dir = os.path.join(work_root, "4e_lockstep_layer")
-            mspec = getattr(bundle, "model_spec", None) or {}
-            m_num_layers = int(mspec.get("num_layers") or 61)
-            m_dense = mspec.get("dense_layers")
-            m_moe = mspec.get("moe_layers")
-            try:
-                lockstep_report = run_stage_4e_lockstep_layer(
-                    point_ctx=points[-1],
-                    out_dir=ls_dir,
-                    num_gpus=int(lockstep_gpus or 0),
-                    scope=str(lockstep_scope or "decode"),
-                    layers_spec=str(lockstep_layers or "representative"),
-                    num_layers=m_num_layers,
-                    dense_layers=int(m_dense) if m_dense is not None else None,
-                    moe_layers=int(m_moe) if m_moe is not None else None,
-                    fidelity="cycle",
-                    threads=eff_threads,
-                    addr_trace_path=str(lockstep_addr_trace or ""),
-                )
-            except Exception as exc:
-                errors.append(f"4e_lockstep: {type(exc).__name__}: {exc}")
+        ls_closed_loop = bool(isinstance(lockstep_telemetry, dict) and lockstep_telemetry.get("closed_loop"))
+        if lockstep_layer:
+            if isinstance(precomputed_lockstep_report, dict) and precomputed_lockstep_report.get("kernels"):
+                lockstep_report = dict(precomputed_lockstep_report)
+                lockstep_report["closed_loop"] = True
+                if isinstance(lockstep_telemetry, dict):
+                    lockstep_report["closed_loop_l4"] = dict(lockstep_telemetry)
+                # Ensure canonical artifact files exist at work_root/4e_lockstep_layer/
+                if ms_root:
+                    ls_dir = os.path.join(work_root, "4e_lockstep_layer")
+                    os.makedirs(ls_dir, exist_ok=True)
+                    canon_rp = os.path.join(ls_dir, "lockstep_layer_report.json")
+                    lockstep_report["report_path"] = canon_rp
+                    with open(canon_rp, "w", encoding="utf-8") as f:
+                        json.dump(lockstep_report, f, indent=2, ensure_ascii=False)
+                        f.write("\n")
+            elif points:
+                ls_dir = os.path.join(work_root, "4e_lockstep_layer")
+                mspec = getattr(bundle, "model_spec", None) or {}
+                m_num_layers = int(mspec.get("num_layers") or 61)
+                m_dense = mspec.get("dense_layers")
+                m_moe = mspec.get("moe_layers")
+                try:
+                    lockstep_report = run_stage_4e_lockstep_layer(
+                        point_ctx=points[-1],
+                        out_dir=ls_dir,
+                        num_gpus=int(lockstep_gpus or 0),
+                        scope=str(lockstep_scope or "decode"),
+                        layers_spec=str(lockstep_layers or "representative"),
+                        num_layers=m_num_layers,
+                        dense_layers=int(m_dense) if m_dense is not None else None,
+                        moe_layers=int(m_moe) if m_moe is not None else None,
+                        fidelity="cycle",
+                        threads=eff_threads,
+                        addr_trace_path=str(lockstep_addr_trace or ""),
+                    )
+                except Exception as exc:
+                    errors.append(f"4e_lockstep: {type(exc).__name__}: {exc}")
 
-    if strict_layer_trace:
+    if strict_layer_trace and ls_closed_loop:
+        accounting = {
+            "feedback_mode": "closed_loop_4b4c4d_plus_4e_lockstep",
+            "comm_baseline_source": "closed_loop_4b4c_local_exec_plus_4d_8rank_sync_plus_4e_continuous_lockstep_skew_and_l2",
+            "single_card_4b_4c_role": "closed_loop_local_exec_zero_io_floor_and_overlap_ratio_into_l4",
+            "lockstep_4e_role": "closed_loop_in_l4_continuous_barrier_skew_and_l2_mall_residency_replacing_heuristic_l2",
+            "ablations_excluded_from_baseline": True,
+            "context_single_source_of_truth": True,
+            "double_counting_guard": "passed",
+        }
+    elif strict_layer_trace:
         accounting = {
             "feedback_mode": "closed_loop_l4_driven",
             "comm_baseline_source": "closed_loop_4b4c_local_exec_plus_4d_8rank_sync_plus_packet_framing",
             "single_card_4b_4c_role": "closed_loop_local_exec_zero_io_floor_and_overlap_ratio_into_l4",
+            "ablations_excluded_from_baseline": True,
+            "context_single_source_of_truth": True,
+            "double_counting_guard": "passed",
+        }
+    elif ls_closed_loop:
+        accounting = {
+            "feedback_mode": "closed_loop_4e_lockstep",
+            "comm_baseline_source": "8rank_microarch_fabric_plus_4e_continuous_lockstep_barrier_skew_and_l2_mall_residency",
+            "single_card_4b_4c_role": "sidecar_kernel_stall_microscope_only_excluded_from_e2e_comm_total",
+            "lockstep_4e_role": "closed_loop_in_l4_continuous_barrier_skew_and_l2_mall_residency_replacing_heuristic_l2",
             "ablations_excluded_from_baseline": True,
             "context_single_source_of_truth": True,
             "double_counting_guard": "passed",

@@ -157,7 +157,11 @@ export const MicroscopeResultPanel: React.FC<MicroscopeResultPanelProps> = ({
           </span>
           <span className="font-mono text-[10px] opacity-80 tabular-nums shrink-0">
             {hasLockstep
-              ? `${lockstepReport?.num_gpus ?? ks?.lockstep_layer?.num_gpus ?? resolvedNumGpus}G`
+              ? `${lockstepReport?.num_gpus ?? ks?.lockstep_layer?.num_gpus ?? resolvedNumGpus}G${
+                  lockstepReport?.closed_loop || ks?.lockstep_layer?.closed_loop
+                    ? ` · ${t('L4 Closed-Loop', 'L4 闭环')}`
+                    : ''
+                }`
               : t('Launch / Ready', '可即时运行')}
           </span>
         </button>
@@ -271,9 +275,25 @@ export const MicroscopeResultPanel: React.FC<MicroscopeResultPanelProps> = ({
                   )}
                 </h3>
                 <div className="text-xs font-mono text-slate-500 mt-0.5">
-                  {strictMode
-                    ? t('Mode: Strict L4→L1 Closed-Loop Trace (--strict-layer-trace)', '模式：严格 L4→L1 全闭环追溯 (--strict-layer-trace)')
-                    : t('Mode: Sidecar Diagnostic Observation (--with-microscope)', '模式：侧车诊断观测 (--with-microscope)')}
+                  {accounting?.feedback_mode === 'closed_loop_4b4c4d_plus_4e_lockstep'
+                    ? t(
+                        'Mode: Strict L4→L1 + 4e Cross-Layer Lockstep Closed-Loop',
+                        '模式：严格 L4→L1 + 4e 跨整层锁步双闭环反馈'
+                      )
+                    : accounting?.feedback_mode === 'closed_loop_4e_lockstep'
+                      ? t(
+                          'Mode: 4e Cross-Layer Lockstep Closed-Loop into L4',
+                          '模式：4e 跨整层真实 .co 锁步闭环接入 L4'
+                        )
+                      : strictMode
+                        ? t(
+                            'Mode: Strict L4→L1 Closed-Loop Trace (--strict-layer-trace)',
+                            '模式：严格 L4→L1 全闭环追溯 (--strict-layer-trace)'
+                          )
+                        : t(
+                            'Mode: Sidecar Diagnostic Observation (--with-microscope)',
+                            '模式：侧车诊断观测 (--with-microscope)'
+                          )}
                   {accounting && typeof accounting.double_counting_guard === 'string'
                     ? ` · ${accounting.double_counting_guard}`
                     : ''}

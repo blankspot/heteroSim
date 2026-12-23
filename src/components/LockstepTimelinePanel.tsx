@@ -524,6 +524,57 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
               </div>
             </div>
 
+            {/* Closed-Loop L4 Feedback Attribution Strip */}
+            {(activeReport.closed_loop || activeReport.closed_loop_l4?.closed_loop) && (() => {
+              const cl = activeReport.closed_loop_l4;
+              const deltaPct = cl?.mean_step_delta_pct ?? 0;
+              const deltaUs = cl?.mean_step_delta_us ?? 0;
+              const skewUs = cl?.mean_skew_overhead_us ?? 0;
+              const l2SavedUs = cl?.mean_l2_saved_us ?? 0;
+              const steps = cl?.l4_applied_steps ?? 0;
+              const calls = cl?.l4_lockstep_calls ?? 0;
+              const hits = cl?.l4_lockstep_hits ?? 0;
+              return (
+                <div
+                  data-testid="lockstep-closed-loop-banner"
+                  className="px-3 py-2.5 bg-emerald-50/60 border border-emerald-200 rounded-md flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="font-semibold text-emerald-900">
+                      {t('Closed-Loop L4 Feedback Active', '已闭环接入 L4 Serving · 影响最终结果')}
+                    </span>
+                    <span className="text-emerald-800/80 text-[11px]">
+                      {t(
+                        'Heuristic L2 discount stripped (zero double-counting); continuous barrier skew & L2/MALL hit rate applied to L4 steps.',
+                        '已剥离启发式 L2 折扣（零重复计费），并将连续跨卡到达偏斜与 L2/MALL 驻留直接计入 L4 步长。'
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums text-emerald-950 shrink-0">
+                    <span>
+                      {t('Step Δ:', '单步变化:')}{' '}
+                      <strong>
+                        {deltaPct >= 0 ? '+' : ''}
+                        {formatFixed(deltaPct, 2)}% ({deltaUs >= 0 ? '+' : ''}
+                        {formatFixed(deltaUs, 1)} µs)
+                      </strong>
+                    </span>
+                    <span>
+                      {t('Skew +:', '偏斜增量:')}{' '}
+                      <strong>+{formatFixed(skewUs, 1)} µs</strong>
+                    </span>
+                    <span>
+                      {t('L2/MALL -:', '缓存节省:')}{' '}
+                      <strong>-{formatFixed(l2SavedUs, 1)} µs</strong>
+                    </span>
+                    <span className="text-emerald-800">
+                      {steps} {t('steps', '步')} · {calls} {t('runs', '次仿真')} / {hits} {t('hits', '命中')}
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Quick Re-run Strip for arbitrary N-GPU comparison */}
             <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-1.5">

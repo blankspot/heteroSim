@@ -97,6 +97,14 @@ class L2IoCoSimMixin:
         arch_override_json: str = "",
         addrstream_path: str = "",
         strict_layer_trace: bool = False,
+        lockstep_layer: bool = False,
+        lockstep_gpus: int = 0,
+        lockstep_scope: str = "decode",
+        lockstep_layers: str = "representative",
+        lockstep_addr_trace: str = "",
+        lockstep_out_dir: str = "",
+        lockstep_model_spec: Optional[Dict[str, Any]] = None,
+        lockstep_fidelity: str = "fast",
     ) -> None:
         m = str(io_mode or "scalar").lower().strip()
         if m not in ("scalar", "flow", "packet", "microarch"):
@@ -106,6 +114,15 @@ class L2IoCoSimMixin:
         self.enable_cosim = bool(enable_cosim)
         self.fabric_topology = bool(fabric_topology)
         self.strict_layer_trace = bool(strict_layer_trace)
+        self.lockstep_layer = bool(lockstep_layer)
+        self.lockstep_gpus = max(0, int(lockstep_gpus or 0))
+        ls_sc = str(lockstep_scope or "decode").lower().strip()
+        self.lockstep_scope = ls_sc if ls_sc in ("decode", "prefill", "both") else "decode"
+        self.lockstep_layers = str(lockstep_layers or "representative").strip() or "representative"
+        self.lockstep_addr_trace = str(lockstep_addr_trace or "").strip()
+        self.lockstep_out_dir = str(lockstep_out_dir or "").strip()
+        self.lockstep_model_spec = dict(lockstep_model_spec) if isinstance(lockstep_model_spec, dict) else {}
+        self.lockstep_fidelity = "cycle" if str(lockstep_fidelity or "").lower() == "cycle" else "fast"
         self._system_topology = system_topology
         self.arch_override_json = str(
             arch_override_json or os.environ.get("HSIM_CUSTOM_HW_JSON", "") or ""
@@ -123,6 +140,10 @@ class L2IoCoSimMixin:
         self._microarch_io_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._comm_co_4b4c_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._zero_io_cache: Dict[Tuple[Any, ...], float] = {}
+        self._lockstep_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._lockstep_reports: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._primary_lockstep_report: Optional[Dict[str, Any]] = None
+        self._last_lockstep_error: str = ""
 
         self.io_comm_calls = 0
         self.io_comm_hits = 0
@@ -134,6 +155,15 @@ class L2IoCoSimMixin:
         self.zero_io_hits = 0
         self.cosim_calls = 0
         self.cosim_hits = 0
+        self.lockstep_calls = 0
+        self.lockstep_hits = 0
+        self.lockstep_applied_steps = 0
+        self._lockstep_delta_pct_sum = 0.0
+        self._lockstep_delta_us_sum = 0.0
+        self._lockstep_skew_us_sum = 0.0
+        self._lockstep_l2_saved_us_sum = 0.0
+        self._lockstep_heur_l2_stripped_us_sum = 0.0
+        self._lockstep_ck_hit_pct_sum = 0.0
         self.exposed_io_us_total = 0.0
         self.cosim_overlap_us_total = 0.0
         self._last_io_bottlenecks: List[str] = []
@@ -942,13 +972,243 @@ class L2IoCoSimMixin:
     ) -> str:
         return _catalog_infer_role(op_type, precision, params)
 
+    # ------------------------------------------------------------------
+    # Stage 4e Closed-Loop Cross-Layer Lockstep Execution inside L4
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _bucket_lockstep_tokens(raw_tokens: int, phase: str) -> int:
+        tok = max(1, int(raw_tokens or 1))
+        if str(phase).lower() == "prefill":
+            if tok <= 512:
+                return 256
+            return 512
+        # Decode regime: coarse physical buckets to keep closed-loop L4 sweeps fast
+        # while differentiating small-batch vs large-batch saturation
+        if tok <= 64:
+            return 32
+        return 128
+
+    def eval_lockstep_layer_closed_loop(
+        self,
+        *,
+        gpu_arch: str,
+        num_gpus: int,
+        phase: str,
+        batch_tokens: int,
+        hidden_dim: int = 7168,
+        top_k: int = 8,
+        dtype: str = "fp8",
+        skew_factor: float = 1.45,
+        gpus_per_node: int = 8,
+        num_layers: int = 61,
+        dense_layers: Optional[int] = None,
+        moe_layers: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Run (or fetch cached) Stage 4e real `.co` cross-layer lockstep simulation inside L4.
+
+        Thread-safe and deduplicated across parallel L4 workers; caches by coarse physical
+        regime `(arch, R, phase, tok_bucket, H, top_k, dtype, layers_spec, skew_bucket, fidelity)`
+        so DES sweeps only invoke C++ `heterosim_cpu --lockstep-manifest` once per distinct regime
+        and Stage 3.5 can reuse the exact primary report without running Stage 4e a second time.
+        """
+        if not bool(getattr(self, "lockstep_layer", False)):
+            return None
+        ph = "prefill" if str(phase or "decode").lower() == "prefill" else "decode"
+        scope = str(getattr(self, "lockstep_scope", "decode") or "decode").lower()
+        if scope != "both" and scope != ph:
+            return None
+
+        eff_gpus = int(getattr(self, "lockstep_gpus", 0) or 0) or int(num_gpus or 8)
+        eff_gpus = max(2, eff_gpus)
+        arch_key = _normalize_topo_arch(gpu_arch)
+        tok_bucket = self._bucket_lockstep_tokens(batch_tokens, ph)
+        skew_b = 1.15 if float(skew_factor or 1.45) < 1.28 else 1.45
+        layers_spec = str(getattr(self, "lockstep_layers", "representative") or "representative")
+        fid = str(getattr(self, "lockstep_fidelity", "fast") or "fast")
+        mspec = getattr(self, "lockstep_model_spec", None) or {}
+        eff_num_layers = int(mspec.get("num_layers") or num_layers or 61)
+        eff_dense = mspec.get("dense_layers") if mspec.get("dense_layers") is not None else dense_layers
+        eff_moe = mspec.get("moe_layers") if mspec.get("moe_layers") is not None else moe_layers
+        dt_norm = "fp8" if "fp8" in str(dtype or "fp8").lower() else "bf16"
+        addr_tr = str(getattr(self, "lockstep_addr_trace", "") or "")
+
+        cache_key = (
+            "lockstep_4e_v1", arch_key, eff_gpus, ph, tok_bucket,
+            int(hidden_dim or 7168), int(top_k or 8), dt_norm,
+            layers_spec, eff_num_layers, eff_dense, eff_moe, skew_b, fid, addr_tr,
+        )
+
+        with self._io_lock:
+            cached = self._lockstep_cache.get(cache_key)
+            if cached is not None:
+                self.lockstep_hits += 1
+                return dict(cached)
+            inflight = self._io_inflight.get(cache_key)
+            if inflight is None:
+                ev = threading.Event()
+                self._io_inflight[cache_key] = ev
+                is_owner = True
+            else:
+                ev = inflight
+                is_owner = False
+
+        if not is_owner:
+            ev.wait()
+            with self._io_lock:
+                cached = self._lockstep_cache.get(cache_key)
+                if cached is not None:
+                    self.lockstep_hits += 1
+                    return dict(cached)
+            return None
+
+        try:
+            import sys as _sys
+            import json as _json
+            import tempfile as _tempfile
+            from contextlib import nullcontext
+            from .lockstep_layer import extract_lockstep_layer_feedback, run_lockstep_layer_simulation
+
+            if os.environ.get("HETEROSIM_PROGRESS") == "1":
+                try:
+                    _sys.stderr.write(
+                        "__HSIM_PROGRESS__ "
+                        + _json.dumps({
+                            "stage": (
+                                f"L4 Serving · Stage 4e Lockstep Real .co "
+                                f"({eff_gpus} GPUs, {ph}, tok={tok_bucket}, layers={layers_spec})"
+                            )
+                        })
+                        + "\n"
+                    )
+                    _sys.stderr.flush()
+                except OSError:
+                    pass
+
+            base_out = str(getattr(self, "lockstep_out_dir", "") or "").strip()
+            if base_out:
+                run_sub = os.path.join(base_out, f"l4_{ph}_tok{tok_bucket}")
+            else:
+                run_sub = _tempfile.mkdtemp(prefix=f"hsim_l4_lockstep_{ph}_")
+            os.makedirs(run_sub, exist_ok=True)
+
+            eff_threads = int(getattr(self, "threads", 0) or 0)
+            sim_gate = getattr(self, "_sim_sem", None)
+            with (sim_gate if sim_gate is not None else nullcontext()):
+                rep = run_lockstep_layer_simulation(
+                    out_dir=run_sub,
+                    num_gpus=eff_gpus,
+                    gpus_per_node=min(int(gpus_per_node or 8), eff_gpus),
+                    gpu_arch=arch_key,
+                    batch_tokens=tok_bucket,
+                    hidden_dim=int(hidden_dim or 7168),
+                    top_k=max(1, int(top_k or 8)),
+                    dtype=dt_norm,
+                    phase=ph,
+                    skew_factor=skew_b,
+                    fidelity=fid,
+                    threads=eff_threads,
+                    addr_trace_path=addr_tr,
+                    bin_path=str(getattr(self, "bin_path", "") or ""),
+                    layers_spec=layers_spec,
+                    num_layers=eff_num_layers,
+                    dense_layers=int(eff_dense) if eff_dense is not None else None,
+                    moe_layers=int(eff_moe) if eff_moe is not None else None,
+                )
+            rep["scope"] = scope
+            rep["closed_loop"] = True
+            fb = extract_lockstep_layer_feedback(rep)
+            with self._io_lock:
+                self.lockstep_calls += 1
+                self._lockstep_cache[cache_key] = fb
+                self._lockstep_reports[cache_key] = rep
+                # Prefer decode (or largest-batch decode) as primary report for Stage 3.5 timeline
+                cur_primary = self._primary_lockstep_report
+                if (
+                    cur_primary is None
+                    or (ph == "decode" and cur_primary.get("phase") != "decode")
+                    or (ph == cur_primary.get("phase") and tok_bucket >= int(cur_primary.get("batch_tokens", 0) or 0))
+                ):
+                    self._primary_lockstep_report = rep
+            return dict(fb)
+        except Exception as exc:
+            with self._io_lock:
+                self._last_lockstep_error = f"{type(exc).__name__}: {exc}"
+            return None
+        finally:
+            with self._io_lock:
+                self._io_inflight.pop(cache_key, None)
+                ev.set()
+
+    def apply_lockstep_closed_loop(
+        self,
+        *,
+        d_layer: Dict[str, Any],
+        m_layer: Dict[str, Any],
+        n_d: int,
+        n_m: int,
+        feedback: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """R-09 DI wrapper so Layer 4 calls Stage 4e closed-loop calibration via oracle without importing Layer 2."""
+        from .lockstep_layer import apply_lockstep_closed_loop_to_step
+
+        return apply_lockstep_closed_loop_to_step(
+            d_layer=d_layer,
+            m_layer=m_layer,
+            n_d=n_d,
+            n_m=n_m,
+            feedback=feedback,
+        )
+
+    def record_lockstep_step_telemetry(self, adj: Dict[str, Any]) -> None:
+        if not isinstance(adj, dict) or not adj.get("applied"):
+            return
+        with self._io_lock:
+            self.lockstep_applied_steps += 1
+            self._lockstep_delta_pct_sum += float(adj.get("lockstep_delta_pct", 0.0) or 0.0)
+            self._lockstep_delta_us_sum += float(adj.get("lockstep_delta_us", 0.0) or 0.0)
+            self._lockstep_skew_us_sum += float(adj.get("lockstep_skew_added_us", 0.0) or 0.0)
+            self._lockstep_l2_saved_us_sum += float(adj.get("lockstep_l2_saved_us", 0.0) or 0.0)
+            self._lockstep_heur_l2_stripped_us_sum += float(adj.get("heuristic_l2_stripped_us", 0.0) or 0.0)
+            self._lockstep_ck_hit_pct_sum += float(adj.get("cross_kernel_hit_rate_pct", 0.0) or 0.0)
+
+    def get_primary_lockstep_report(self) -> Optional[Dict[str, Any]]:
+        with self._io_lock:
+            return dict(self._primary_lockstep_report) if isinstance(self._primary_lockstep_report, dict) else None
+
+    def lockstep_telemetry_summary(self) -> Dict[str, Any]:
+        with self._io_lock:
+            steps = int(getattr(self, "lockstep_applied_steps", 0))
+            denom = float(max(1, steps))
+            calls = int(getattr(self, "lockstep_calls", 0))
+            hits = int(getattr(self, "lockstep_hits", 0))
+            return {
+                "enabled": bool(getattr(self, "lockstep_layer", False)),
+                "closed_loop": bool(getattr(self, "lockstep_layer", False) and calls > 0 and steps > 0),
+                "scope": str(getattr(self, "lockstep_scope", "decode")),
+                "layers_spec": str(getattr(self, "lockstep_layers", "representative")),
+                "l4_lockstep_calls": calls,
+                "l4_lockstep_hits": hits,
+                "l4_applied_steps": steps,
+                "mean_step_delta_pct": round(self._lockstep_delta_pct_sum / denom, 3) if steps > 0 else 0.0,
+                "mean_step_delta_us": round(self._lockstep_delta_us_sum / denom, 2) if steps > 0 else 0.0,
+                "mean_skew_overhead_us": round(self._lockstep_skew_us_sum / denom, 2) if steps > 0 else 0.0,
+                "mean_l2_saved_us": round(self._lockstep_l2_saved_us_sum / denom, 2) if steps > 0 else 0.0,
+                "mean_heuristic_l2_stripped_us": round(self._lockstep_heur_l2_stripped_us_sum / denom, 2) if steps > 0 else 0.0,
+                "mean_cross_kernel_hit_pct": round(self._lockstep_ck_hit_pct_sum / denom, 2) if steps > 0 else 0.0,
+                "last_error": str(getattr(self, "_last_lockstep_error", "") or ""),
+            }
+
     def io_telemetry_summary(self) -> Dict[str, Any]:
         strict_flag = bool(getattr(self, "strict_layer_trace", False))
+        ls_tel = self.lockstep_telemetry_summary()
         summary = {
             "io_mode": getattr(self, "io_mode", "scalar"),
             "io_algo": getattr(self, "io_algo", "auto"),
             "strict_layer_trace": strict_flag,
             "closed_loop_4b4c4d": bool(strict_flag and int(getattr(self, "comm_4b4c_calls", 0)) > 0),
+            "lockstep_layer": bool(getattr(self, "lockstep_layer", False)),
+            "closed_loop_4e_lockstep": bool(ls_tel.get("closed_loop", False)),
+            "lockstep_telemetry": ls_tel,
             "enable_cosim": bool(getattr(self, "enable_cosim", False)),
             "fabric_topology": bool(getattr(self, "fabric_topology", False)),
             "io_comm_calls": int(getattr(self, "io_comm_calls", 0)),

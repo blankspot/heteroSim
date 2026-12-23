@@ -183,6 +183,7 @@ class HeteroSimOrchestrator:
         except Exception as exc:
             topo_error = f"{type(exc).__name__}: {exc}"
 
+        ls_out_dir_init = os.path.join(out_dir, "microscope", "4e_lockstep_layer") if out_dir else ""
         oracle = create_operator_oracle(
             mode=modes.kernel_isa,
             microarch_mode=modes.microarch,
@@ -201,6 +202,13 @@ class HeteroSimOrchestrator:
             addrstream_path=cfg.addrstream_path,
             all_loops=bool(getattr(cfg, "all_loops", False)),
             strict_layer_trace=bool(getattr(cfg, "strict_layer_trace", False)),
+            lockstep_layer=bool(getattr(cfg, "lockstep_layer", False)),
+            lockstep_gpus=int(getattr(cfg, "lockstep_gpus", 0) or 0),
+            lockstep_scope=str(getattr(cfg, "lockstep_scope", "decode") or "decode"),
+            lockstep_layers=str(getattr(cfg, "lockstep_layers", "representative") or "representative"),
+            lockstep_addr_trace=str(getattr(cfg, "lockstep_addr_trace", "") or ""),
+            lockstep_out_dir=ls_out_dir_init,
+            lockstep_model_spec=getattr(bundle, "model_spec", None),
         )
         res_plan = (
             oracle.resource_plan
@@ -401,8 +409,9 @@ class HeteroSimOrchestrator:
         kernel_summary: Dict[str, Any],
         timings: Dict[str, float],
         serving_report: ServingMetricsReport,
+        oracle: Any = None,
     ) -> None:
-        """Stage 3.5: Extracted 4b / 4c / 4d Microscope Suite & optional Stage 4e Cross-Layer Lockstep."""
+        """Stage 3.5: Extracted 4b / 4c / 4d Microscope Suite & Stage 4e Cross-Layer Lockstep consolidation."""
         cfg = self.config
         want_microscope = bool(getattr(cfg, "with_microscope", False)) or bool(getattr(cfg, "strict_layer_trace", False))
         want_lockstep = bool(getattr(cfg, "lockstep_layer", False))
@@ -416,12 +425,29 @@ class HeteroSimOrchestrator:
         m_num_layers = int(mspec.get("num_layers") or 61)
         m_dense = int(mspec["dense_layers"]) if mspec.get("dense_layers") is not None else None
         m_moe = int(mspec["moe_layers"]) if mspec.get("moe_layers") is not None else None
+
+        precomputed_ls = (
+            oracle.get_primary_lockstep_report()
+            if (oracle is not None and hasattr(oracle, "get_primary_lockstep_report"))
+            else None
+        )
+        ls_tel = (
+            oracle.lockstep_telemetry_summary()
+            if (oracle is not None and hasattr(oracle, "lockstep_telemetry_summary"))
+            else {}
+        )
+        ls_closed_loop = bool(isinstance(ls_tel, dict) and ls_tel.get("closed_loop"))
+
         stage_label = (
-            f"Stage 3.5 Microscope (4b/4c/4d{' + 4e Lockstep' if want_lockstep else ''}"
-            + (", strict L4->L1" if getattr(cfg, "strict_layer_trace", False) else ", sidecar")
+            f"Stage 3.5 Microscope (4b/4c/4d{' + 4e Lockstep Closed-Loop' if (want_lockstep and ls_closed_loop) else (' + 4e Lockstep' if want_lockstep else '')}"
+            + (", strict L4->L1" if getattr(cfg, "strict_layer_trace", False) else (", L4 closed-loop" if ls_closed_loop else ", sidecar"))
             + ")"
             if want_microscope
-            else f"Stage 4e Cross-Layer Lockstep Real .co ({ls_gpus or eff_gpus} GPUs, {ls_scope}, layers={ls_layers})"
+            else (
+                f"Stage 3.5 Consolidating 4e Closed-Loop Lockstep ({ls_gpus or eff_gpus} GPUs, {ls_scope}, layers={ls_layers})"
+                if precomputed_ls
+                else f"Stage 4e Cross-Layer Lockstep Real .co ({ls_gpus or eff_gpus} GPUs, {ls_scope}, layers={ls_layers})"
+            )
         )
         _emit_stage_progress(stage_label)
         t_ms = time.perf_counter()
@@ -451,6 +477,8 @@ class HeteroSimOrchestrator:
                     lockstep_scope=ls_scope,
                     lockstep_layers=ls_layers,
                     lockstep_addr_trace=ls_addr,
+                    precomputed_lockstep_report=precomputed_ls,
+                    lockstep_telemetry=ls_tel,
                 )
                 if ms_report.get("report_path"):
                     artifacts["microscope_report"] = str(ms_report["report_path"])
@@ -469,22 +497,34 @@ class HeteroSimOrchestrator:
                 }
             else:
                 ls_out_dir = os.path.join(out_dir, "microscope", "4e_lockstep_layer") if out_dir else ""
-                if not ls_out_dir:
-                    import tempfile
-                    ls_out_dir = tempfile.mkdtemp(prefix="hsim_lockstep_")
-                ls_rep = run_stage_4e_lockstep_layer(
-                    point_ctx=ms_points[-1],
-                    out_dir=ls_out_dir,
-                    num_gpus=ls_gpus,
-                    scope=ls_scope,
-                    layers_spec=ls_layers,
-                    num_layers=m_num_layers,
-                    dense_layers=m_dense,
-                    moe_layers=m_moe,
-                    fidelity="cycle" if cfg.modes.microarch == "cycle" else "fast",
-                    threads=int(getattr(cfg, "threads", 0) or 0),
-                    addr_trace_path=ls_addr,
-                )
+                if isinstance(precomputed_ls, dict) and precomputed_ls.get("kernels"):
+                    ls_rep = dict(precomputed_ls)
+                    ls_rep["closed_loop"] = True
+                    ls_rep["closed_loop_l4"] = dict(ls_tel)
+                    if ls_out_dir:
+                        os.makedirs(ls_out_dir, exist_ok=True)
+                        canon_rp = os.path.join(ls_out_dir, "lockstep_layer_report.json")
+                        ls_rep["report_path"] = canon_rp
+                        with open(canon_rp, "w", encoding="utf-8") as f:
+                            json.dump(ls_rep, f, indent=2, ensure_ascii=False)
+                            f.write("\n")
+                else:
+                    if not ls_out_dir:
+                        import tempfile
+                        ls_out_dir = tempfile.mkdtemp(prefix="hsim_lockstep_")
+                    ls_rep = run_stage_4e_lockstep_layer(
+                        point_ctx=ms_points[-1],
+                        out_dir=ls_out_dir,
+                        num_gpus=ls_gpus,
+                        scope=ls_scope,
+                        layers_spec=ls_layers,
+                        num_layers=m_num_layers,
+                        dense_layers=m_dense,
+                        moe_layers=m_moe,
+                        fidelity="cycle" if cfg.modes.microarch == "cycle" else "fast",
+                        threads=int(getattr(cfg, "threads", 0) or 0),
+                        addr_trace_path=ls_addr,
+                    )
                 if out_dir:
                     ms_root = os.path.join(out_dir, "microscope")
                     os.makedirs(ms_root, exist_ok=True)
@@ -494,7 +534,12 @@ class HeteroSimOrchestrator:
                         "strict_layer_trace": False,
                         "lockstep_layer_enabled": True,
                         "accounting": {
-                            "feedback_mode": "lockstep_layer_only",
+                            "feedback_mode": "closed_loop_4e_lockstep" if ls_closed_loop else "lockstep_layer_only",
+                            "lockstep_4e_role": (
+                                "closed_loop_in_l4_continuous_barrier_skew_and_l2_mall_residency_replacing_heuristic_l2"
+                                if ls_closed_loop
+                                else "standalone_post_l4_lockstep_probe"
+                            ),
                             "double_counting_guard": "passed",
                         },
                         "missing_operator_count": 0,
@@ -518,7 +563,14 @@ class HeteroSimOrchestrator:
                     artifacts["lockstep_layer_report"] = str(ls_rep["report_path"])
                 if ls_rep.get("perfetto_path"):
                     artifacts["perfetto_lockstep_timeline"] = str(ls_rep["perfetto_path"])
+                fb_mode = (
+                    "closed_loop_4b4c4d_plus_4e_lockstep"
+                    if (bool(getattr(cfg, "strict_layer_trace", False)) and ls_closed_loop)
+                    else ("closed_loop_4e_lockstep" if ls_closed_loop else "sidecar_lockstep_only")
+                )
                 kernel_summary["lockstep_layer"] = {
+                    "closed_loop": bool(ls_closed_loop),
+                    "feedback_mode": fb_mode,
                     "num_gpus": int(ls_rep.get("num_gpus", 0)),
                     "num_nodes": int(ls_rep.get("num_nodes", 1)),
                     "multi_node": bool(ls_rep.get("multi_node", False)),
@@ -533,6 +585,13 @@ class HeteroSimOrchestrator:
                     "real_co_kernels": int(ls_rep.get("real_co_kernels", 0)),
                     "kernel_count": int(ls_rep.get("kernel_count", 0)),
                     "rocprofv3_overridden_kernels": int(ls_rep.get("rocprofv3_overridden_kernels", 0)),
+                    "l4_lockstep_calls": int(ls_tel.get("l4_lockstep_calls", 0) or 0),
+                    "l4_lockstep_hits": int(ls_tel.get("l4_lockstep_hits", 0) or 0),
+                    "l4_applied_steps": int(ls_tel.get("l4_applied_steps", 0) or 0),
+                    "mean_step_delta_pct": float(ls_tel.get("mean_step_delta_pct", 0.0) or 0.0),
+                    "mean_step_delta_us": float(ls_tel.get("mean_step_delta_us", 0.0) or 0.0),
+                    "mean_skew_overhead_us": float(ls_tel.get("mean_skew_overhead_us", 0.0) or 0.0),
+                    "mean_l2_saved_us": float(ls_tel.get("mean_l2_saved_us", 0.0) or 0.0),
                 }
         except Exception as exc:
             kernel_summary["microscope_error"] = f"{type(exc).__name__}: {exc}"
@@ -570,6 +629,11 @@ class HeteroSimOrchestrator:
                 if modes.kernel_isa == "cycle"
                 else ""
             )
+            + (
+                f" · 4e Lockstep Closed-Loop ({int(getattr(cfg, 'lockstep_gpus', 0) or 0) or eff_gpus} GPUs)"
+                if bool(getattr(cfg, "lockstep_layer", False))
+                else ""
+            )
         )
         t2 = time.perf_counter()
         serving_report = run_serving_simulation(
@@ -595,7 +659,7 @@ class HeteroSimOrchestrator:
             bundle, eff_gpu, eff_gpus, gpu_cfg, mpath, manifest_error, topo_eff, topo_error, oracle, res_plan
         )
         self._run_stage35_microscope(
-            bundle, eff_gpu, eff_gpus, out_dir, artifacts, kernel_summary, timings, serving_report
+            bundle, eff_gpu, eff_gpus, out_dir, artifacts, kernel_summary, timings, serving_report, oracle=oracle
         )
 
         return self._finalize_report(
@@ -722,7 +786,7 @@ class HeteroSimOrchestrator:
         )
         kernel_summary["matrix_buckets_executed"] = len(buckets)
         self._run_stage35_microscope(
-            bundle, eff_gpu, eff_gpus, eff_out_dir, artifacts, kernel_summary, timings, merged_report
+            bundle, eff_gpu, eff_gpus, eff_out_dir, artifacts, kernel_summary, timings, merged_report, oracle=oracle
         )
         return self._finalize_report(
             eff_out_dir, t_total, timings, artifacts, fw_analysis, kernel_summary, merged_report
@@ -793,13 +857,20 @@ class HeteroSimOrchestrator:
             lines.append(f"- **Microscope Warning**: `{ks['microscope_error']}`")
         ls = ks.get("lockstep_layer") if isinstance(ks, dict) else None
         if isinstance(ls, dict):
+            cl_str = (
+                f" | closed_loop_L4=`{ls.get('feedback_mode', 'closed_loop_4e_lockstep')}` "
+                f"(steps={ls.get('l4_applied_steps', 0)}, delta={ls.get('mean_step_delta_pct', 0.0):+.2f}%, "
+                f"skew_added={ls.get('mean_skew_overhead_us', 0.0):.1f} us)"
+                if ls.get("closed_loop")
+                else ""
+            )
             lines.append(
                 f"- **Cross-Layer Lockstep (4e Real `.co`)**: `{ls.get('num_gpus', 0)} GPUs` "
                 f"(`{ls.get('num_nodes', 1)} nodes`, scope=`{ls.get('scope', 'decode')}`, layers=`{ls.get('layers_spec', 'representative')}`) | "
                 f"total=`{ls.get('total_us', 0.0):.2f} us` | "
                 f"max_skew=`{ls.get('max_arrival_skew_us', 0.0):.2f} us` | "
                 f"cross_kernel_L2/MALL=`{ls.get('cross_kernel_cache_hit_rate_pct', 0.0):.1f}%` | "
-                f"real_co=`{ls.get('real_co_kernels', 0)}/{ls.get('kernel_count', 0)}`"
+                f"real_co=`{ls.get('real_co_kernels', 0)}/{ls.get('kernel_count', 0)}`{cl_str}"
             )
         if ks.get("manifest_error"):
             lines.append(f"- **Manifest Warning**: `{ks['manifest_error']}`")

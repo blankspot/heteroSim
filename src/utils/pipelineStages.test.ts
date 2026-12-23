@@ -217,3 +217,73 @@ test('derivePipelineStages tracks running progress and microscope skipped vs ena
   assert.match(fastDoneStages[1].summaryEn, /24 analytic ops/);
   assert.doesNotMatch(fastDoneStages[1].summaryEn, /\.co calls/);
 });
+
+test('closed-loop Stage 4e progress maps to L4 Serving and displays step delta', () => {
+  assert.equal(
+    inferActiveStageIndex('L4 Serving · Stage 4e Lockstep Real .co (8 GPUs, decode, tok=32, layers=representative)'),
+    3
+  );
+  assert.equal(
+    inferActiveStageIndex('Stage 3.5 Consolidating 4e Closed-Loop Lockstep (8 GPUs, decode, layers=representative)'),
+    4
+  );
+
+  const cfg = applyFidelityPresetToConfig(makeBaseConfig(), 'lockstep-layer');
+  const closedLoopPayload = {
+    run_id: 'e2e-cl4e-001',
+    markdown: '',
+    artifact_dir: 'tmp/runs/e2e-cl4e-001',
+    artifacts: [],
+    report: {
+      modes: cfg.modes,
+      config: { io_mode: 'microarch', lockstep_layer: true, with_microscope: true, strict_layer_trace: true },
+      stage_timings_s: { framework_graph: 1.0, kernel_isa_setup: 0.5, serving: 42.0, microscope: 2.0 },
+      total_elapsed_s: 45.5,
+      framework_summary: { mode: 'cycle', framework: 'sglang', model: 'deepseek-r1-671b', gpu: 'mi300x', parallel: 'ep8' },
+      kernel_summary: {
+        mode: 'cycle',
+        oracle_sim_calls: 10,
+        oracle_cache_hits: 5,
+        lockstep_layer: {
+          closed_loop: true,
+          feedback_mode: 'closed_loop_4b4c4d_plus_4e_lockstep',
+          num_gpus: 8,
+          num_nodes: 1,
+          multi_node: false,
+          phase: 'decode',
+          scope: 'decode',
+          total_cycles: 500000,
+          total_us: 250.0,
+          max_arrival_skew_us: 14.5,
+          cross_kernel_cache_hit_rate_pct: 95.8,
+          real_co_kernels: 10,
+          kernel_count: 10,
+          rocprofv3_overridden_kernels: 0,
+          mean_step_delta_pct: 1.24,
+        },
+      },
+      serving_report: {
+        mode: 'cycle',
+        framework: 'sglang',
+        model: 'deepseek-r1-671b',
+        gpu: 'mi300x',
+        parallel: 'ep8',
+        oracle_mode: 'cycle',
+        results: [{ tot_tok_s_gpu: 398.2 }],
+        hbm_budget: {},
+        oracle_calls: 15,
+        oracle_hits: 5,
+        elapsed_s: 42.0,
+      },
+    },
+  } as unknown as SimulationRunPayload;
+
+  const stages = derivePipelineStages({
+    config: cfg,
+    loading: false,
+    progress: null,
+    runPayload: closedLoopPayload,
+  });
+  assert.match(stages[3].summaryEn, /4e \+1\.24%/);
+  assert.match(stages[4].summaryEn, /4e:8G L4 Closed-Loop/);
+});
