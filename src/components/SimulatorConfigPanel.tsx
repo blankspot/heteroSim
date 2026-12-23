@@ -3,10 +3,8 @@ import {
   AlertCircle,
   AlertTriangle,
   Info,
-  Play,
   Plus,
   RotateCcw,
-  Square,
   Wrench,
 } from 'lucide-react';
 import type {
@@ -50,6 +48,11 @@ import {
   syncPrimaryIslOsl,
 } from '../utils/workloadBuckets';
 import { resolveEffectiveLockstepGpus } from '../utils/lockstepTimeline';
+import {
+  deriveModelLayerProfile,
+  parseLockstepLayersSpec,
+  resolveGlobalClusterGpus,
+} from '../utils/lockstepLayers';
 import { L1MicroarchConfigSection } from './L1MicroarchConfigSection';
 import { useI18n } from '../i18n/I18nContext';
 
@@ -1330,6 +1333,22 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     </option>
                   ))}
               </select>
+              {(() => {
+                const selCat = imageCatalogs.find((c) => !c.is_builtin && c.catalog_id === config.image_catalog_id);
+                const targetGfx = String(config.gpu || '').toLowerCase().includes('355') ? 'gfx950' : 'gfx942';
+                const catGfx = String(selCat?.gfx_arch || '').toLowerCase();
+                if (selCat && catGfx && !catGfx.includes(targetGfx)) {
+                  return (
+                    <div className="px-2.5 py-1.5 bg-amber-50 border border-amber-200 rounded text-[11px] text-amber-900 font-mono">
+                      {t(
+                        `Arch mismatch: active catalog is ${selCat.gfx_arch}, while target GPU expects ${targetGfx}. MORI/operator .co binaries will fall back.`,
+                        `架构不匹配：当前镜像目录为 ${selCat.gfx_arch}，目标 GPU 需要 ${targetGfx}，MORI/算子 .co 将回退为合成轨迹。`
+                      )}
+                    </div>
+                  );
+                }
+                return null;
+              })()}
               <div className="font-mono text-[11px] text-slate-500 tabular-nums">
                 Zero Docker blocking at simulation startup — resolves local .co binaries &amp; audits missing ops for Tier-2 backfill.
               </div>
@@ -1530,8 +1549,8 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   </div>
                   <div className="text-[11px] text-slate-500">
                     {t(
-                      'Opt-in ultra-precision single-process N-GPU execution preserving L2/MALL cache residency and cross-GPU skew.',
-                      '可选超精度单进程任意 N 卡连续执行，跨算子保留 L2/MALL 缓存驻留并传递真实各卡时钟漂移。'
+                      'Opt-in ultra-precision single-process N-GPU execution preserving L2/MALL cache residency and cross-GPU skew across selected model layers.',
+                      '可选超精度单进程任意 N 卡连续执行，自动继承全局 GPU 规模并按模型异构层（Dense / MoE）选择精仿范围。'
                     )}
                   </div>
                 </div>
@@ -1559,62 +1578,337 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </label>
 
               {config.lockstep_layer && (() => {
-                const topo = resolveEffectiveLockstepGpus(config.lockstep_gpus, config.parallel);
+                const globalGpu = resolveGlobalClusterGpus(config);
                 const configuredGpus = config.lockstep_gpus ?? 0;
+                const isCustomGpuOverride = configuredGpus >= 2;
+                const effectiveTopo = resolveEffectiveLockstepGpus(
+                  isCustomGpuOverride ? configuredGpus : globalGpu.gpus,
+                  config.parallel,
+                  config.io_fabric?.gpus_per_node ?? 8
+                );
+                const activeModelSpec =
+                  catalog.models.find((m) => m.id === config.model) ?? null;
+                const layerProfile = deriveModelLayerProfile(activeModelSpec, config.model);
+                const layerSpec = config.lockstep_layers ?? 'representative';
+                const parsedLayers = parseLockstepLayersSpec(layerSpec, layerProfile);
+                const isCustomLayerMode = parsedLayers.mode === 'custom';
+
+                // Quick boundary layer chips for heterogeneous models (e.g. L0 Dense, L2 Dense, L3 MoE, L60 MoE)
+                const quickLayerChips: Array<{ label: string; spec: string }> = layerProfile.isHeterogeneous
+                  ? [
+                      {
+                        label: t(
+                          `L0 Dense + L${layerProfile.denseLayers} MoE`,
+                          `L0 Dense + L${layerProfile.denseLayers} MoE`
+                        ),
+                        spec: `0,${layerProfile.denseLayers}`,
+                      },
+                      {
+                        label: t(
+                          `L0–L${layerProfile.denseLayers - 1} + L${layerProfile.denseLayers}`,
+                          `L0–L${layerProfile.denseLayers - 1} + L${layerProfile.denseLayers}`
+                        ),
+                        spec: `0-${layerProfile.denseLayers - 1},${layerProfile.denseLayers}`,
+                      },
+                      {
+                        label: t(
+                          `First + Mid + Last (L0, L${layerProfile.denseLayers}, L${layerProfile.totalLayers - 1})`,
+                          `首/中/尾层 (L0, L${layerProfile.denseLayers}, L${layerProfile.totalLayers - 1})`
+                        ),
+                        spec: `0,${layerProfile.denseLayers},${layerProfile.totalLayers - 1}`,
+                      },
+                    ]
+                  : [
+                      {
+                        label: t('First + Last', `首尾层 (L0, L${layerProfile.totalLayers - 1})`),
+                        spec: `0,${layerProfile.totalLayers - 1}`,
+                      },
+                      {
+                        label: t('First 4 Layers (L0-L3)', '前 4 层 (L0-L3)'),
+                        spec: `0-${Math.min(3, layerProfile.totalLayers - 1)}`,
+                      },
+                    ];
+
                 return (
-                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-3">
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-1">
-                        <label htmlFor="l2-lockstep-gpus" className="text-xs font-medium text-slate-700">
-                          {t('Lockstep GPU Count', '锁步仿真卡数')}{' '}
-                          <code className="font-mono text-[10px] text-slate-500">--lockstep-gpus</code>
+                  <div
+                    data-testid="stage-4e-config-card"
+                    className="p-3.5 bg-slate-50 border border-slate-200 rounded-md space-y-4"
+                  >
+                    {/* 1. Global GPU Sync (auto-extracted from global simulation config) */}
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-semibold text-slate-800">
+                          {t('1. GPU Scale & Topology', '1. 锁步 GPU 数量与互联拓扑')}{' '}
+                          <code className="font-mono text-[10px] font-normal text-slate-500">
+                            --lockstep-gpus
+                          </code>
+                        </div>
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer select-none">
+                          <input
+                            id="l2-lockstep-custom-gpu-toggle"
+                            type="checkbox"
+                            checked={isCustomGpuOverride}
+                            onChange={(e) =>
+                              onConfigChange({
+                                ...config,
+                                lockstep_gpus: e.target.checked ? globalGpu.gpus : 0,
+                              })
+                            }
+                            className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
+                          />
+                          <span>{t('Override global GPU count', '自定义覆盖卡数')}</span>
                         </label>
-                        <span className="text-[11px] font-mono text-slate-600 tabular-nums">
-                          {t(topo.topologyLabelEn, topo.topologyLabelZh)}
+                      </div>
+
+                      <div
+                        data-testid="lockstep-global-gpu-readout"
+                        className="px-3 py-2 bg-white border border-slate-200 rounded flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                            {effectiveTopo.gpus} GPUs
+                          </span>
+                          <span className="text-slate-300">|</span>
+                          <span className="text-slate-600">
+                            {isCustomGpuOverride
+                              ? t('Custom override active', '已启用自定义卡数覆盖')
+                              : t(globalGpu.sourceLabelEn, globalGpu.sourceLabelZh)}
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                          {t(effectiveTopo.topologyLabelEn, effectiveTopo.topologyLabelZh)}
                         </span>
                       </div>
+
+                      {isCustomGpuOverride && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          {[2, 4, 8, 16, 32].map((n) => {
+                            const active = configuredGpus === n;
+                            return (
+                              <button
+                                key={n}
+                                type="button"
+                                onClick={() => onConfigChange({ ...config, lockstep_gpus: n })}
+                                className={`h-7 px-2.5 text-[11px] font-mono rounded border transition-colors ${
+                                  active
+                                    ? 'bg-slate-900 text-white border-slate-900'
+                                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                                }`}
+                              >
+                                {n}G
+                              </button>
+                            );
+                          })}
+                          <input
+                            id="l2-lockstep-gpus"
+                            type="number"
+                            min={2}
+                            max={64}
+                            step={1}
+                            value={configuredGpus}
+                            onChange={(e) => {
+                              const raw = Number.parseInt(e.target.value, 10);
+                              const next = Number.isFinite(raw) ? Math.max(2, Math.min(64, raw)) : globalGpu.gpus;
+                              onConfigChange({ ...config, lockstep_gpus: next });
+                            }}
+                            aria-label={t('Custom lockstep GPU count', '自定义锁步卡数')}
+                            className="w-20 h-7 px-2 text-xs font-mono bg-white border border-slate-300 rounded tabular-nums"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 2. Model-Aware Layer Selection (Dense vs MoE heterogeneity) */}
+                    <div className="pt-3 border-t border-slate-200/80 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-semibold text-slate-800">
+                          {t('2. Target Model Layers to Simulate', '2. 精仿目标层选择（支持异构层与全层）')}{' '}
+                          <code className="font-mono text-[10px] font-normal text-slate-500">
+                            --lockstep-layers
+                          </code>
+                        </div>
+                        <span
+                          data-testid="lockstep-model-layer-profile"
+                          className="text-[11px] font-mono text-slate-600 tabular-nums"
+                        >
+                          {layerProfile.modelName} · {layerProfile.totalLayers}L (
+                          {layerProfile.denseLayers > 0 ? `${layerProfile.denseLayers} Dense` : ''}
+                          {layerProfile.denseLayers > 0 && layerProfile.moeLayers > 0 ? ' + ' : ''}
+                          {layerProfile.moeLayers > 0 ? `${layerProfile.moeLayers} MoE` : ''})
+                        </span>
+                      </div>
+
+                      {/* Segmented Model Layer Heterogeneity Bar */}
+                      <div className="space-y-1">
+                        <div className="h-5 w-full flex rounded overflow-hidden border border-slate-200 bg-white text-[10px] font-mono">
+                          {layerProfile.segments.map((seg) => {
+                            const widthPct = Math.max(
+                              12,
+                              Math.round((seg.count / Math.max(1, layerProfile.totalLayers)) * 100)
+                            );
+                            const isDense = seg.kind === 'dense';
+                            return (
+                              <div
+                                key={`${seg.kind}-${seg.start}`}
+                                style={{ flexGrow: widthPct }}
+                                title={`L${seg.start}–L${seg.end}: ${seg.count} ${isDense ? 'Dense' : 'MoE'} layers`}
+                                className={`px-2 flex items-center justify-between truncate ${
+                                  isDense
+                                    ? 'bg-slate-800 text-white'
+                                    : 'bg-rose-700 text-white border-l border-white/40'
+                                }`}
+                              >
+                                <span className="truncate">
+                                  L{seg.start}
+                                  {seg.end > seg.start ? `–L${seg.end}` : ''}{' '}
+                                  {isDense ? 'Dense' : 'MoE'}
+                                </span>
+                                <span className="opacity-85 ml-1 shrink-0 tabular-nums">
+                                  ({seg.count})
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Layer Selection Mode Buttons */}
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {[0, 2, 4, 8, 16, 32].map((n) => {
-                          const active = configuredGpus === n;
-                          return (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onConfigChange({ ...config, lockstep_layers: 'representative' })
+                          }
+                          className={`h-7 px-2.5 text-[11px] font-medium rounded border transition-colors ${
+                            parsedLayers.mode === 'representative'
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          {layerProfile.isHeterogeneous
+                            ? t(
+                                `Representative (${layerProfile.representativeLayers.map((l) => `L${l.index}`).join('+')})`,
+                                `代表性异构层 (${layerProfile.representativeLayers.map((l) => `L${l.index}`).join('+')})`
+                              )
+                            : t('Single Representative Layer (L0)', '代表性单层 (L0)')}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => onConfigChange({ ...config, lockstep_layers: 'all' })}
+                          className={`h-7 px-2.5 text-[11px] font-medium rounded border transition-colors ${
+                            parsedLayers.mode === 'all'
+                              ? 'bg-rose-700 text-white border-rose-700'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          {t(`All ${layerProfile.totalLayers} Layers`, `全部 ${layerProfile.totalLayers} 层`)}
+                        </button>
+
+                        {layerProfile.isHeterogeneous && (
+                          <>
                             <button
-                              key={n}
                               type="button"
-                              onClick={() =>
-                                onConfigChange({ ...config, lockstep_gpus: n })
-                              }
-                              className={`h-7 px-2.5 text-[11px] font-mono rounded border transition-colors ${
-                                active
+                              onClick={() => onConfigChange({ ...config, lockstep_layers: 'dense' })}
+                              className={`h-7 px-2.5 text-[11px] font-medium rounded border transition-colors ${
+                                parsedLayers.mode === 'dense'
                                   ? 'bg-slate-900 text-white border-slate-900'
                                   : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
                               }`}
                             >
-                              {n === 0 ? t('Auto', '自动') : `${n}G`}
+                              {t(`Dense Only (${layerProfile.denseLayers}L)`, `仅 Dense 层 (${layerProfile.denseLayers}层)`)}
                             </button>
-                          );
-                        })}
-                        <input
-                          id="l2-lockstep-gpus"
-                          type="number"
-                          min={0}
-                          max={64}
-                          step={1}
-                          value={configuredGpus}
-                          onChange={(e) => {
-                            const raw = Number.parseInt(e.target.value, 10);
-                            const next = Number.isFinite(raw) ? Math.max(0, Math.min(64, raw)) : 0;
-                            onConfigChange({ ...config, lockstep_gpus: next });
+                            <button
+                              type="button"
+                              onClick={() => onConfigChange({ ...config, lockstep_layers: 'moe' })}
+                              className={`h-7 px-2.5 text-[11px] font-medium rounded border transition-colors ${
+                                parsedLayers.mode === 'moe'
+                                  ? 'bg-slate-900 text-white border-slate-900'
+                                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                              }`}
+                            >
+                              {t(`MoE Only (${layerProfile.moeLayers}L)`, `仅 MoE 层 (${layerProfile.moeLayers}层)`)}
+                            </button>
+                          </>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!isCustomLayerMode) {
+                              const seedSpec = layerProfile.isHeterogeneous
+                                ? `0,${layerProfile.denseLayers},${layerProfile.totalLayers - 1}`
+                                : `0,${Math.min(1, layerProfile.totalLayers - 1)}`;
+                              onConfigChange({ ...config, lockstep_layers: seedSpec });
+                            }
                           }}
-                          aria-label={t('Custom lockstep GPU count', '自定义锁步卡数')}
-                          className="w-20 h-7 px-2 text-xs font-mono bg-white border border-slate-300 rounded tabular-nums"
-                        />
+                          className={`h-7 px-2.5 text-[11px] font-medium rounded border transition-colors ${
+                            isCustomLayerMode
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          {t('Custom Indices', '自定义层索引')}
+                        </button>
+                      </div>
+
+                      {isCustomLayerMode && (
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              id="l2-lockstep-layers-input"
+                              type="text"
+                              value={layerSpec}
+                              onChange={(e) =>
+                                onConfigChange({ ...config, lockstep_layers: e.target.value })
+                              }
+                              placeholder={`e.g. 0-2, ${layerProfile.denseLayers}, ${layerProfile.totalLayers - 1}`}
+                              className="flex-1 min-w-[200px] h-8 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                            />
+                            <div className="flex flex-wrap items-center gap-1">
+                              {quickLayerChips.map((chip) => (
+                                <button
+                                  key={chip.spec}
+                                  type="button"
+                                  onClick={() =>
+                                    onConfigChange({ ...config, lockstep_layers: chip.spec })
+                                  }
+                                  className="h-7 px-2 text-[10px] font-mono text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded"
+                                >
+                                  {chip.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          {parsedLayers.invalidTokens.length > 0 && (
+                            <div className="text-[11px] text-amber-800">
+                              {t(
+                                `Ignored out-of-range/invalid layer tokens (valid 0–${layerProfile.totalLayers - 1}): ${parsedLayers.invalidTokens.join(', ')}`,
+                                `已忽略越界或无效层号（有效范围 0–${layerProfile.totalLayers - 1}）：${parsedLayers.invalidTokens.join(', ')}`
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Live Selected Layers Summary */}
+                      <div
+                        data-testid="lockstep-layers-summary"
+                        className="px-3 py-2 bg-white border border-slate-200 rounded text-[11px] font-mono text-slate-700 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <span>{t(parsedLayers.summaryEn, parsedLayers.summaryZh)}</span>
+                        <span className="text-slate-500 tabular-nums">
+                          {parsedLayers.selectedLayers.length * 5}{' '}
+                          {t('continuous .co kernels', '个连续 .co 算子')}
+                        </span>
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+                    {/* 3. Phase Scope & Optional rocprofv3 VA Override */}
+                    <div className="pt-3 border-t border-slate-200/80 grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
                       <div>
                         <label htmlFor="l2-lockstep-scope" className="block text-xs font-medium text-slate-700 mb-1">
-                          {t('Layer Scope', '仿真阶段')}{' '}
+                          {t('Phase Scope', '仿真阶段')}{' '}
                           <code className="font-mono text-[10px] text-slate-500">--lockstep-scope</code>
                         </label>
                         <select
@@ -1628,8 +1922,8 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                           }
                           className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded-md"
                         >
-                          <option value="decode">decode ({t('Decode Layer', 'Decode 单层')})</option>
-                          <option value="prefill">prefill ({t('Prefill Layer', 'Prefill 单层')})</option>
+                          <option value="decode">decode ({t('Decode Phase', 'Decode 阶段')})</option>
+                          <option value="prefill">prefill ({t('Prefill Phase', 'Prefill 阶段')})</option>
                           <option value="both">both ({t('Decode + Prefill', 'Decode + Prefill')})</option>
                         </select>
                       </div>
@@ -2234,61 +2528,6 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   </div>
                 );
               })}
-            </div>
-          )}
-        </div>
-
-        {/* ======================== ACTION CTA & LIVE PROGRESS ======================== */}
-        <div className="pt-2 space-y-2">
-          <div className="flex items-center gap-2">
-            <button
-              type="submit"
-              disabled={loading || blocking}
-              className={`flex-1 h-10 px-4 inline-flex items-center justify-center gap-2 text-xs font-semibold text-white disabled:opacity-50 rounded-md transition-colors whitespace-nowrap ${
-                config.modes.framework_graph === 'cycle' &&
-                config.modes.kernel_isa === 'cycle' &&
-                config.modes.microarch === 'cycle' &&
-                config.modes.serving === 'cycle'
-                  ? 'bg-rose-700 hover:bg-rose-800'
-                  : 'bg-slate-900 hover:bg-slate-800'
-              }`}
-            >
-              <Play className="w-3.5 h-3.5" />
-              {loading
-                ? t(`Simulating (${elapsedS}s)...`, `仿真运行中 (${elapsedS}s)...`)
-                : blocking
-                  ? t('Resolve Errors to Run', '请先修复错误再运行')
-                  : config.modes.framework_graph === 'cycle' &&
-                      config.modes.kernel_isa === 'cycle' &&
-                      config.modes.microarch === 'cycle' &&
-                      config.modes.serving === 'cycle'
-                    ? t('Run Full Cycle Simulation', '运行 Full Cycle 全周期仿真')
-                    : t('Run 4-Layer Simulation', '运行 4 层端到端仿真')}
-            </button>
-            {loading && (
-              <button
-                type="button"
-                onClick={onCancel}
-                className="h-10 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md whitespace-nowrap"
-              >
-                <Square className="w-3.5 h-3.5" />
-                {t('Stop', '停止')}
-              </button>
-            )}
-          </div>
-
-          {loading && progress && (
-            <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md text-[11px] font-mono text-slate-700 space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate font-semibold">{progress.stage}</span>
-                <span className="shrink-0 tabular-nums">{elapsedS}s</span>
-              </div>
-              {(progress.sim_calls > 0 || progress.cache_hits > 0 || progress.last_kernel) && (
-                <div className="text-slate-500 truncate">
-                  .co calls: {progress.sim_calls} · cache hits: {progress.cache_hits}
-                  {progress.last_kernel ? ` · ${progress.last_kernel}` : ''}
-                </div>
-              )}
             </div>
           )}
         </div>

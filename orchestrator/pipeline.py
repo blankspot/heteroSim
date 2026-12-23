@@ -410,13 +410,18 @@ class HeteroSimOrchestrator:
             return
         ls_gpus = int(getattr(cfg, "lockstep_gpus", 0) or 0)
         ls_scope = str(getattr(cfg, "lockstep_scope", "decode") or "decode")
+        ls_layers = str(getattr(cfg, "lockstep_layers", "representative") or "representative")
         ls_addr = str(getattr(cfg, "lockstep_addr_trace", "") or "")
+        mspec = getattr(bundle, "model_spec", None) or {}
+        m_num_layers = int(mspec.get("num_layers") or 61)
+        m_dense = int(mspec["dense_layers"]) if mspec.get("dense_layers") is not None else None
+        m_moe = int(mspec["moe_layers"]) if mspec.get("moe_layers") is not None else None
         stage_label = (
             f"Stage 3.5 Microscope (4b/4c/4d{' + 4e Lockstep' if want_lockstep else ''}"
             + (", strict L4->L1" if getattr(cfg, "strict_layer_trace", False) else ", sidecar")
             + ")"
             if want_microscope
-            else f"Stage 4e Cross-Layer Lockstep Real .co ({ls_gpus or eff_gpus} GPUs, {ls_scope})"
+            else f"Stage 4e Cross-Layer Lockstep Real .co ({ls_gpus or eff_gpus} GPUs, {ls_scope}, layers={ls_layers})"
         )
         _emit_stage_progress(stage_label)
         t_ms = time.perf_counter()
@@ -444,6 +449,7 @@ class HeteroSimOrchestrator:
                     lockstep_layer=want_lockstep,
                     lockstep_gpus=ls_gpus,
                     lockstep_scope=ls_scope,
+                    lockstep_layers=ls_layers,
                     lockstep_addr_trace=ls_addr,
                 )
                 if ms_report.get("report_path"):
@@ -471,6 +477,10 @@ class HeteroSimOrchestrator:
                     out_dir=ls_out_dir,
                     num_gpus=ls_gpus,
                     scope=ls_scope,
+                    layers_spec=ls_layers,
+                    num_layers=m_num_layers,
+                    dense_layers=m_dense,
+                    moe_layers=m_moe,
                     fidelity="cycle" if cfg.modes.microarch == "cycle" else "fast",
                     threads=int(getattr(cfg, "threads", 0) or 0),
                     addr_trace_path=ls_addr,
@@ -514,6 +524,8 @@ class HeteroSimOrchestrator:
                     "multi_node": bool(ls_rep.get("multi_node", False)),
                     "phase": str(ls_rep.get("phase", ls_scope)),
                     "scope": str(ls_rep.get("scope", ls_scope)),
+                    "layers_spec": str(ls_rep.get("layers_spec", ls_layers)),
+                    "selected_layers_count": len(ls_rep.get("selected_layers") or []),
                     "total_cycles": int(ls_rep.get("total_cycles", 0)),
                     "total_us": float(ls_rep.get("total_us", 0.0)),
                     "max_arrival_skew_us": float(ls_rep.get("max_arrival_skew_us", 0.0)),
@@ -783,7 +795,7 @@ class HeteroSimOrchestrator:
         if isinstance(ls, dict):
             lines.append(
                 f"- **Cross-Layer Lockstep (4e Real `.co`)**: `{ls.get('num_gpus', 0)} GPUs` "
-                f"(`{ls.get('num_nodes', 1)} nodes`, scope=`{ls.get('scope', 'decode')}`) | "
+                f"(`{ls.get('num_nodes', 1)} nodes`, scope=`{ls.get('scope', 'decode')}`, layers=`{ls.get('layers_spec', 'representative')}`) | "
                 f"total=`{ls.get('total_us', 0.0):.2f} us` | "
                 f"max_skew=`{ls.get('max_arrival_skew_us', 0.0):.2f} us` | "
                 f"cross_kernel_L2/MALL=`{ls.get('cross_kernel_cache_hit_rate_pct', 0.0):.1f}%` | "

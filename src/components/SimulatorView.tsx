@@ -1,13 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
-  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
   History,
-  Play,
   Terminal,
   Trash2,
 } from 'lucide-react';
@@ -20,12 +18,8 @@ import type {
 } from '../types';
 import { validateSimulationConfig } from '../utils/simValidation';
 import { formatOrchestratorCli, parseOrchestratorCli } from '../utils/cliCodec';
-import {
-  applyFidelityPresetToConfig,
-  type ResultTabTarget,
-} from '../utils/pipelineStages';
+import { applyFidelityPresetToConfig } from '../utils/pipelineStages';
 import { SimulatorConfigPanel } from './SimulatorConfigPanel';
-import { SimulationResultViewer } from './SimulationResultViewer';
 import { PipelineStageTracker } from './PipelineStageTracker';
 import { translatePresetLabel, useI18n } from '../i18n/I18nContext';
 
@@ -59,19 +53,18 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   onResetDefaults,
   onRun,
   onCancel,
-  onOpenStandaloneLayer,
   onOpenResultsHistory,
 }) => {
   const { lang, t } = useI18n();
   const [cliText, setCliText] = useState(() => formatOrchestratorCli(config));
   const [cliEditing, setCliEditing] = useState(false);
   const [cliDrawerOpen, setCliDrawerOpen] = useState(false);
+  const [otherModesOpen, setOtherModesOpen] = useState(false);
   const [cliFeedback, setCliFeedback] = useState<string | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
   const [cacheEntries, setCacheEntries] = useState<number>(0);
   const [clearingCache, setClearingCache] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
-  const [resultTab, setResultTab] = useState<ResultTabTarget>('overall');
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
 
   const generatedCli = useMemo(() => formatOrchestratorCli(config), [config]);
@@ -163,28 +156,6 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
     onConfigChange(applyFidelityPresetToConfig(config, presetId, found?.modes));
   };
 
-  const handleQuickScenario = (scenario: 'ep8-full-cycle' | 'tp8-full-cycle' | 'fast-des-preview') => {
-    if (scenario === 'fast-des-preview') {
-      const next = applyFidelityPresetToConfig(config, 'fast-des');
-      onConfigChange(next);
-      onRun(next);
-      return;
-    }
-    const targetParallel = scenario === 'tp8-full-cycle' ? 'tp8' : 'ep8';
-    const next = applyFidelityPresetToConfig(
-      {
-        ...config,
-        input_source: 'public',
-        profile: 'inferencex_dsr1_mi300x_sglang_v0519',
-        model: 'deepseek-r1-671b',
-        gpu: 'mi300x',
-        parallel: targetParallel,
-      },
-      'full-cycle'
-    );
-    onConfigChange(next);
-  };
-
   const handleCopyCli = () => {
     navigator.clipboard?.writeText(cliText).catch(() => {});
     setCopiedCli(true);
@@ -219,52 +190,83 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
     window.setTimeout(() => setCliFeedback(null), 4000);
   };
 
-  const orderedPresets = useMemo(() => {
-    const order = [
-      'full-cycle',
+  const { fullCyclePreset, secondaryPresets } = useMemo(() => {
+    const secondaryOrder = [
       'lockstep-layer',
       'hybrid-co',
       'hybrid-co-fast-serving',
       'fast-des',
       'full-fast',
     ];
-    return [...catalog.presets].sort((a, b) => {
-      const ia = order.indexOf(a.id);
-      const ib = order.indexOf(b.id);
-      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-    });
+    const fc = catalog.presets.find((p) => p.id === 'full-cycle') ?? {
+      id: 'full-cycle',
+      label: 'Full Cycle',
+      modes: { framework_graph: 'cycle' as const, kernel_isa: 'cycle' as const, microarch: 'cycle' as const, serving: 'cycle' as const },
+      description: 'Highest fidelity across all 4 layers + Stage 3.5 microscope',
+    };
+    const sec = catalog.presets
+      .filter((p) => p.id !== 'full-cycle')
+      .sort((a, b) => {
+        const ia = secondaryOrder.indexOf(a.id);
+        const ib = secondaryOrder.indexOf(b.id);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      });
+    return { fullCyclePreset: fc, secondaryPresets: sec };
   }, [catalog.presets]);
 
+  const activeSecondaryPreset = secondaryPresets.find((p) => p.id === activePresetId);
+  const isFullCyclePrimaryActive = activePresetId === 'full-cycle';
+
   return (
-    <div className="space-y-5">
-      {/* Top Strip: Fidelity Presets + Bidirectional CLI Command Bar */}
+    <div className="space-y-4">
+      {/* Top Strip: Primary Full-Cycle Mode + Folded Secondary Modes + Utilities */}
       <section className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-xs font-semibold text-slate-700 mr-1">
-              {t('Fidelity Presets:', '保真度预设：')}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-slate-700">
+              {t('Simulation Mode:', '仿真模式：')}
             </span>
-            {orderedPresets.map((preset) => {
-              const active = activePresetId === preset.id;
-              const isCycleHeavy = preset.modes.kernel_isa === 'cycle';
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => applyPreset(preset.id)}
-                  title={preset.description}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    active
-                      ? isCycleHeavy
-                        ? 'bg-rose-700 text-white'
-                        : 'bg-slate-900 text-white'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                  }`}
-                >
-                  {translatePresetLabel(preset.id, preset.label, lang)}
-                </button>
-              );
-            })}
+            <button
+              type="button"
+              onClick={() => applyPreset('full-cycle')}
+              title={fullCyclePreset.description}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                isFullCyclePrimaryActive
+                  ? 'bg-rose-700 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              {t('Full Cycle (Default)', '全周期仿真（默认）')}
+            </button>
+
+            <button
+              type="button"
+              data-testid="toggle-other-modes-btn"
+              aria-expanded={otherModesOpen}
+              onClick={() => setOtherModesOpen((v) => !v)}
+              className={`px-2.5 py-1.5 text-xs font-medium rounded-md inline-flex items-center gap-1.5 whitespace-nowrap transition-colors border ${
+                activeSecondaryPreset
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : otherModesOpen
+                    ? 'bg-slate-100 text-slate-900 border-slate-300'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <span>
+                {activeSecondaryPreset
+                  ? `${t('Other Modes:', '其他模式：')}${translatePresetLabel(
+                      activeSecondaryPreset.id,
+                      activeSecondaryPreset.label,
+                      lang
+                    )}`
+                  : t('Other Modes', '其他模式')}
+              </span>
+              {otherModesOpen ? (
+                <ChevronDown className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" />
+              )}
+            </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -320,7 +322,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
               disabled={clearingCache || loading}
               title={t(
                 'Clear cached L2/L1 .co cycle simulation results so the next Full Cycle run re-simulates every kernel from scratch',
-                '清空持久化的 L2/L1 .co 算子周期仿真缓存，下次 Full Cycle 将全部重新执行 C++ 周期仿真'
+                '清空持久化的 L2/L1 .co 算子周期仿真缓存，下次全周期仿真将全部重新执行 C++ 周期仿真'
               )}
               className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
             >
@@ -329,8 +331,8 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 {cacheNotice
                   ? cacheNotice
                   : cacheEntries > 0
-                  ? t(`Clear Cache (${cacheEntries})`, `清空算子缓存 (${cacheEntries})`)
-                  : t('Clear Cache', '清空算子缓存')}
+                    ? t(`Clear Cache (${cacheEntries})`, `清空算子缓存 (${cacheEntries})`)
+                    : t('Clear Cache', '清空算子缓存')}
               </span>
             </button>
             <button
@@ -343,6 +345,39 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Folded Secondary Fidelity Modes (collapsed by default) */}
+        {otherModesOpen && (
+          <div
+            data-testid="other-modes-drawer"
+            className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-1.5"
+          >
+            <span className="text-[11px] font-medium text-slate-500 mr-1">
+              {t('Alternative / Fast Modes:', '其他可选模式：')}
+            </span>
+            {secondaryPresets.map((preset) => {
+              const active = activePresetId === preset.id;
+              const isCycleHeavy = preset.modes.kernel_isa === 'cycle';
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => applyPreset(preset.id)}
+                  title={preset.description}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    active
+                      ? isCycleHeavy
+                        ? 'bg-rose-700 text-white'
+                        : 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {translatePresetLabel(preset.id, preset.label, lang)}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Collapsible Bidirectional Power-User CLI Bar (Collapsed by Default) */}
         {cliDrawerOpen && (
@@ -403,159 +438,51 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
         )}
       </section>
 
-      {/* Main 2-Column Simulator Workbench */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* Left: 5-Layer Hierarchical Parameter Console */}
-        <div className="xl:col-span-5 xl:sticky xl:top-4">
-          <SimulatorConfigPanel
-            catalog={catalog}
-            config={config}
-            profileDefaults={profileDefaults}
-            issues={issues}
-            loading={loading}
-            elapsedS={elapsedS}
-            progress={progress}
-            onConfigChange={onConfigChange}
-            onResetDefaults={onResetDefaults}
-            onRun={onRun}
-            onCancel={onCancel}
-          />
-        </div>
-
-        {/* Right: Full-Cycle Pipeline Stage Tracker + Interactive Layer Result Viewer */}
-        <div className="xl:col-span-7 space-y-4 min-w-0">
-          {error && (
-            <div
-              ref={errorBannerRef}
-              role="alert"
-              className="p-4 bg-rose-50 border border-rose-200 rounded-lg text-sm text-rose-900 space-y-2"
-            >
-              <div className="flex items-start gap-2 font-semibold">
-                <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-                <span>{t('Simulation execution failed:', '仿真执行失败：')} {error.message}</span>
-              </div>
-              {error.details && (
-                <pre className="p-2.5 bg-white border border-rose-200 rounded text-[11px] font-mono text-rose-900 overflow-x-auto max-h-40 whitespace-pre-wrap">
-                  {error.details}
-                </pre>
-              )}
-            </div>
-          )}
-
-          <PipelineStageTracker
-            config={config}
-            loading={loading}
-            elapsedS={elapsedS}
-            progress={progress}
-            runPayload={runPayload}
-            hasError={Boolean(error)}
-            activeResultTab={resultTab}
-            onSelectResultTab={setResultTab}
-            onRunCurrent={() => onRun(config)}
-            onCancel={onCancel}
-            onQuickScenario={handleQuickScenario}
-          />
-
-          {!runPayload ? (
-            <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
-              <div className="space-y-1">
-                <h3 className="text-sm font-semibold text-slate-900">
-                  {loading
-                    ? t(`Executing End-to-End Pipeline (${elapsedS}s)...`, `正在执行端到端仿真流水线 (${elapsedS}s)...`)
-                    : t('Full-Cycle Mainline Ready — No Run Loaded Yet', 'Full-Cycle 主线就绪 — 尚未载入仿真结果')}
-                </h3>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  {loading
-                    ? t(
-                        'Intermediate stage progress and live .co kernel calls are streaming in the pipeline tracker above. Results will populate automatically upon completion.',
-                        '上方流水线追踪器正在实时输出各阶段进度与 .co 算子仿真轨迹；运行完成后将自动展开每层中间过程与完整结果。'
-                      )
-                    : t(
-                        'Configured for highest-fidelity Full Cycle (L4 DES → L3 Strict Graph → L2 Real .co All-Loops → L1 C++ Microarch + 8-Rank IO + Stage 3.5 Microscope). Launch Full Cycle on your compute host, or click "Fast + DES Quick Preview" above for a ~2s interactive walkthrough.',
-                        '当前已按最高精度 Full Cycle 主线预设（L4 DES → L3 严格构图 → L2 真实 .co 全循环 → L1 C++ 微架构 + 8 卡 IO + Stage 3.5 显微镜）。可直接启动完整仿真，或点击上方「Fast + DES 秒级预览」在约 2 秒内体验全链路结果查看。'
-                      )}
-                </p>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs border-t border-slate-100 pt-3">
-                <div>
-                  <div className="text-slate-500">{t('Target Workload', '目标负载')}</div>
-                  <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                    {config.model} · ISL {config.isl}/OSL {config.osl}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-500">{t('Cluster & Parallelism', '集群与并行策略')}</div>
-                  <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                    {config.gpu.toUpperCase()} · {config.parallel.toUpperCase()} · {config.deployment_mode}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-500">{t('IO & Microscope', 'IO 与微观显微镜')}</div>
-                  <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                    IO={config.io_mode ?? 'scalar'} ·{' '}
-                    {config.with_microscope || config.strict_layer_trace ? '4b/4c/4d ON' : '4b/4c/4d OFF'}
-                    {config.lockstep_layer ? ' · 4e Lockstep' : ''}
-                  </div>
-                </div>
-              </div>
-              {!loading && (
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => onRun(config)}
-                    className={`h-9 px-4 inline-flex items-center gap-2 text-xs font-medium text-white rounded-md transition-colors ${
-                      activePresetId === 'full-cycle' || activePresetId === 'lockstep-layer'
-                        ? 'bg-rose-700 hover:bg-rose-800'
-                        : 'bg-slate-900 hover:bg-slate-800'
-                    }`}
-                  >
-                    <Play className="w-3.5 h-3.5" />
-                    {activePresetId === 'lockstep-layer'
-                      ? t('Run Cross-Layer Lockstep Simulation', '运行跨整层真实 .co 锁步仿真')
-                      : activePresetId === 'full-cycle'
-                        ? t('Run Full Cycle Simulation', '运行 Full Cycle 全周期仿真')
-                        : t('Run 4-Layer Simulation', '运行 4 层全栈仿真')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onOpenResultsHistory()}
-                    className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md"
-                  >
-                    <History className="w-3.5 h-3.5" />
-                    {t('Browse Saved Runs', '查看历史归档')}
-                  </button>
-                </div>
-              )}
-            </div>
-          ) : (
-            <SimulationResultViewer
-              catalog={catalog}
-              runPayload={runPayload}
-              activeTab={resultTab}
-              onTabChange={setResultTab}
-              onSwitchToFullCycle={() => applyPreset('full-cycle')}
-              onEnableLockstepInConfig={(numGpus?: number) => {
-                const base = applyFidelityPresetToConfig(config, 'lockstep-layer');
-                onConfigChange({
-                  ...base,
-                  lockstep_layer: true,
-                  ...(numGpus && numGpus >= 2 ? { lockstep_gpus: numGpus } : {}),
-                });
-              }}
-              onOpenStandaloneLayer={onOpenStandaloneLayer}
-              headerAction={
-                <button
-                  type="button"
-                  onClick={() => onOpenResultsHistory(runPayload.run_id)}
-                  className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded inline-flex items-center gap-1 whitespace-nowrap"
-                >
-                  {t('Open Full Results', '查看完整报告')}
-                  <ArrowUpRight className="w-3 h-3" />
-                </button>
-              }
-            />
+      {error && (
+        <div
+          ref={errorBannerRef}
+          role="alert"
+          className="p-4 bg-rose-50 border border-rose-200 rounded-lg text-sm text-rose-900 space-y-2"
+        >
+          <div className="flex items-start gap-2 font-semibold">
+            <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+            <span>{t('Simulation execution failed:', '仿真执行失败：')} {error.message}</span>
+          </div>
+          {error.details && (
+            <pre className="p-2.5 bg-white border border-rose-200 rounded text-[11px] font-mono text-rose-900 overflow-x-auto max-h-40 whitespace-pre-wrap">
+              {error.details}
+            </pre>
           )}
         </div>
+      )}
+
+      {/* Full-Width 6-Stage Execution Pipeline Status Strip (Zero duplicate launch buttons) */}
+      <PipelineStageTracker
+        config={config}
+        loading={loading}
+        elapsedS={elapsedS}
+        progress={progress}
+        runPayload={runPayload}
+        hasError={Boolean(error)}
+        onOpenResultsHistory={onOpenResultsHistory}
+        onCancel={onCancel}
+      />
+
+      {/* Full-Width 5-Layer Parameter Configuration Console */}
+      <div className="w-full" data-testid="full-width-config-console">
+        <SimulatorConfigPanel
+          catalog={catalog}
+          config={config}
+          profileDefaults={profileDefaults}
+          issues={issues}
+          loading={loading}
+          elapsedS={elapsedS}
+          progress={progress}
+          onConfigChange={onConfigChange}
+          onResetDefaults={onResetDefaults}
+          onRun={onRun}
+          onCancel={onCancel}
+        />
       </div>
     </div>
   );

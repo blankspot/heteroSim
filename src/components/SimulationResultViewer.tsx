@@ -243,8 +243,8 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
               ? ` · ${hwSummary.io_fabric.scale_up_tech} / ${hwSummary.io_fabric.scale_out_tech}`
               : ''}
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+            <span className="font-mono text-[11px] text-slate-500 tabular-nums truncate max-w-full">
               Run {runPayload.run_id} · {formatFixed(report.total_elapsed_s, 2)}s
             </span>
             {headerAction}

@@ -810,6 +810,94 @@ def export_lockstep_perfetto(
     return out_path
 
 
+def resolve_lockstep_layer_plan(
+    layers_spec: str = "representative",
+    *,
+    num_layers: int = 61,
+    dense_layers: Optional[int] = None,
+    moe_layers: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Resolve a user layer selection spec into an ordered list of `{index, kind}` layer entries.
+
+    Supports:
+      - `representative` (default): 1 representative layer per distinct layer type present in the model
+        (e.g., `[L0 dense, L3 moe]` for DeepSeek-R1 3 Dense + 58 MoE; `[L0 dense]` for Llama-3.3 80 Dense).
+      - `all`: all `0 .. num_layers - 1` layers continuously in lockstep.
+      - `dense`: all dense layers (falls back to `[0]` if model has no dense layers).
+      - `moe`: all MoE layers (falls back to `[0]` if model has no MoE layers).
+      - Explicit comma-separated indices / inclusive ranges such as `0,3`, `0-2,3,60`.
+    """
+    total = max(1, int(num_layers or 1))
+    if dense_layers is None and moe_layers is None:
+        d_cnt = 0
+        m_cnt = total
+    else:
+        d_cnt = max(0, min(total, int(dense_layers or 0)))
+        if moe_layers is None:
+            m_cnt = max(0, total - d_cnt)
+        else:
+            m_cnt = max(0, min(total - d_cnt, int(moe_layers or 0)))
+            if d_cnt + m_cnt < total:
+                d_cnt = total - m_cnt
+
+    def _kind_for(idx: int) -> str:
+        return "dense" if idx < d_cnt else "moe"
+
+    raw = str(layers_spec or "representative").strip().lower()
+    indices: List[int] = []
+
+    if raw in ("", "representative", "rep", "auto"):
+        if d_cnt > 0:
+            indices.append(0)
+        if m_cnt > 0:
+            indices.append(d_cnt)
+        if not indices:
+            indices.append(0)
+    elif raw == "all":
+        indices = list(range(total))
+    elif raw == "dense":
+        indices = list(range(d_cnt)) if d_cnt > 0 else [0]
+    elif raw == "moe":
+        indices = list(range(d_cnt, d_cnt + m_cnt)) if m_cnt > 0 else [0]
+    else:
+        seen = set()
+        for tok in raw.replace(";", ",").split(","):
+            part = tok.strip()
+            if not part:
+                continue
+            if part.startswith("l"):
+                part = part[1:]
+            if "-" in part:
+                pieces = part.split("-", 1)
+                try:
+                    a = int(pieces[0].strip().lstrip("l"))
+                    b = int(pieces[1].strip().lstrip("l"))
+                except ValueError:
+                    continue
+                lo, hi = (a, b) if a <= b else (b, a)
+                for i in range(max(0, lo), min(total - 1, hi) + 1):
+                    if i not in seen:
+                        seen.add(i)
+                        indices.append(i)
+            else:
+                try:
+                    i = int(part)
+                except ValueError:
+                    continue
+                if 0 <= i < total and i not in seen:
+                    seen.add(i)
+                    indices.append(i)
+        if not indices:
+            if d_cnt > 0:
+                indices.append(0)
+            if m_cnt > 0:
+                indices.append(d_cnt)
+            if not indices:
+                indices.append(0)
+
+    return [{"index": idx, "kind": _kind_for(idx)} for idx in indices]
+
+
 def build_default_layer_kernels(
     *,
     num_gpus: int,
@@ -822,18 +910,26 @@ def build_default_layer_kernels(
     gpu_arch: str = "mi300x",
     co_dir: str = "",
     max_ctas_per_rank: int = 0,
+    layer_plan: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Build a realistic full Transformer + MoE layer kernel sequence for arbitrary N GPUs.
+    """Build a realistic full Transformer (Dense / MoE) multi-layer kernel sequence for arbitrary N GPUs.
 
-    Order:
-      0. `mla_qkv_gemm` (compute, real GEMM `.co`) -> writes `ACT_CHAIN_BASE`
-      1. `mla_attention` (compute, real MLA `.co`) -> reads `ACT_CHAIN_BASE`, writes `ACT_CHAIN_BASE + 0x100000`
-      2. `attn_allreduce_1stage` (comm, real AllReduce+RMSNorm `.co`, One-Shot <=512KB else Two-Stage)
-         -> reads `ACT_CHAIN_BASE + 0x100000`, gathers across all N GPUs, writes `ACT_CHAIN_BASE + 0x200000`
-      3. `moe_grouped_gemm` (compute, real FMoE `.co`, with realistic per-rank expert routing skew!)
-         -> reads `ACT_CHAIN_BASE + 0x200000`, writes `ACT_CHAIN_BASE + 0x300000`
-      4. `moe_ep_combine_allreduce` (comm, real `.co`, catches real upstream MoE straggler arrival skew!)
-         -> reads `ACT_CHAIN_BASE + 0x300000`, writes `ACT_CHAIN_BASE + 0x400000`
+    Each Dense layer executes:
+      0. `qkv_gemm` (compute, real GEMM `.co`)
+      1. `attention` (compute, real MLA `.co`)
+      2. `attn_allreduce` (comm, real AllReduce+RMSNorm `.co`, One-Shot <=512KB else Two-Stage)
+      3. `dense_ffn_gemm` (compute, real GEMM `.co`, balanced across ranks)
+      4. `ffn_allreduce` (comm, real AllReduce+RMSNorm `.co`)
+
+    Each MoE layer executes:
+      0. `qkv_gemm` (compute, real GEMM `.co`)
+      1. `attention` (compute, real MLA `.co`)
+      2. `attn_allreduce` (comm, real AllReduce+RMSNorm `.co`)
+      3. `moe_grouped_gemm` (compute, real FMoE `.co`, with realistic per-rank expert routing skew)
+      4. `moe_ep_combine_allreduce` (comm, real `.co`, catches real upstream MoE straggler arrival skew)
+
+    Activation chain VAs continuously hand off across kernels and across consecutive layers so
+    real cross-kernel and cross-layer L2/MALL residency is preserved inside `heterosim_cpu`.
     """
     R = max(2, int(num_gpus))
     elem_b = 1 if str(dtype).lower() in ("fp8", "fp4", "int8") else 2
@@ -846,6 +942,7 @@ def build_default_layer_kernels(
         return min(v, int(max_ctas_per_rank)) if int(max_ctas_per_rank) > 0 else v
 
     base_gemm_ctas = _clamp(max(2, (batch_tokens * max(1, hidden_dim // 1024)) // max(1, R * 2)))
+    dense_ffn_ctas = _clamp(max(2, int(round(base_gemm_ctas * 1.5))))
     base_mla_ctas = _clamp(max(2, (batch_tokens * 2) // max(1, R)))
     base_comm_ctas = _clamp(max(2, int(math.ceil(msg_bytes / float(32 * 1024)))))
 
@@ -869,70 +966,144 @@ def build_default_layer_kernels(
     moe_co, _ = resolve_real_co_for_role("moe", gpu_arch, co_dir)
     comb_co, _ = resolve_real_co_for_role("combine", gpu_arch, co_dir)
 
-    return [
-        {
-            "name": "mla_qkv_gemm",
+    plan = list(layer_plan) if layer_plan else [{"index": 0, "kind": "moe"}]
+    multi_layer = len(plan) > 1
+    specs: List[Dict[str, Any]] = []
+    comm_stage = 0
+    va_slot = 0
+
+    def _slot_va(slot: int) -> int:
+        # Cycle cleanly inside a 16-slot (16 MB) activation ring so L2/MALL handoff stays physical even across 61+ layers
+        return ACT_CHAIN_BASE + ((slot % 16) * 0x00100000)
+
+    for layer_entry in plan:
+        l_idx = int(layer_entry.get("index", 0))
+        l_kind = str(layer_entry.get("kind", "moe")).lower()
+        prefix = f"L{l_idx}_" if multi_layer else ""
+
+        in0, out0 = _slot_va(va_slot), _slot_va(va_slot + 1)
+        va_slot += 1
+        specs.append({
+            "name": f"{prefix}mla_qkv_gemm",
             "role": "compute",
+            "layer_idx": l_idx,
+            "layer_kind": l_kind,
             "co_path": gemm_co,
             "per_rank_ctas": [base_gemm_ctas] * R,
             "waves_per_cta": 2,
             "loop_iters": loop_iters,
-            "input_va_base": ACT_CHAIN_BASE,
-            "output_va_base": ACT_CHAIN_BASE + 0x00100000,
+            "input_va_base": in0,
+            "output_va_base": out0,
             "payload_bytes_per_rank": msg_bytes,
-        },
-        {
-            "name": "mla_attention",
+        })
+
+        in1, out1 = _slot_va(va_slot), _slot_va(va_slot + 1)
+        va_slot += 1
+        specs.append({
+            "name": f"{prefix}mla_attention",
             "role": "compute",
+            "layer_idx": l_idx,
+            "layer_kind": l_kind,
             "co_path": mla_co,
             "per_rank_ctas": [base_mla_ctas] * R,
             "waves_per_cta": 2,
             "loop_iters": loop_iters,
-            "input_va_base": ACT_CHAIN_BASE + 0x00100000,
-            "output_va_base": ACT_CHAIN_BASE + 0x00200000,
+            "input_va_base": in1,
+            "output_va_base": out1,
             "payload_bytes_per_rank": msg_bytes,
-        },
-        {
-            "name": f"attn_{ar_pattern}",
+        })
+
+        in2, out2 = _slot_va(va_slot), _slot_va(va_slot + 1)
+        va_slot += 1
+        specs.append({
+            "name": f"{prefix}attn_{ar_pattern}",
             "role": "comm",
+            "layer_idx": l_idx,
+            "layer_kind": l_kind,
             "co_path": ar_co,
             "per_rank_ctas": [base_comm_ctas] * R,
             "waves_per_cta": 2,
             "loop_iters": 1,
-            "comm_stage_id": 0,
+            "comm_stage_id": comm_stage,
             "comm_pattern": ar_pattern,
-            "input_va_base": ACT_CHAIN_BASE + 0x00200000,
-            "output_va_base": ACT_CHAIN_BASE + 0x00300000,
+            "input_va_base": in2,
+            "output_va_base": out2,
             "payload_bytes_per_rank": msg_bytes,
             "use_write_through_sync": True,
-        },
-        {
-            "name": "moe_grouped_gemm",
-            "role": "compute",
-            "co_path": moe_co,
-            "per_rank_ctas": moe_ctas_by_rank,
-            "waves_per_cta": 2,
-            "loop_iters": loop_iters,
-            "input_va_base": ACT_CHAIN_BASE + 0x00300000,
-            "output_va_base": ACT_CHAIN_BASE + 0x00400000,
-            "payload_bytes_per_rank": msg_bytes * max(1, int(top_k)),
-        },
-        {
-            "name": "moe_ep_combine_allreduce",
-            "role": "comm",
-            "co_path": comb_co,
-            "per_rank_ctas": [base_comm_ctas] * R,
-            "waves_per_cta": 2,
-            "loop_iters": 1,
-            "comm_stage_id": 1,
-            "comm_pattern": ar_pattern,
-            "input_va_base": ACT_CHAIN_BASE + 0x00400000,
-            "output_va_base": ACT_CHAIN_BASE + 0x00500000,
-            "payload_bytes_per_rank": msg_bytes,
-            "use_write_through_sync": True,
-            "peer_traffic_matrix": traffic_mat,
-        },
-    ]
+        })
+        comm_stage += 1
+
+        in3, out3 = _slot_va(va_slot), _slot_va(va_slot + 1)
+        va_slot += 1
+        if l_kind == "dense":
+            specs.append({
+                "name": f"{prefix}dense_ffn_gemm",
+                "role": "compute",
+                "layer_idx": l_idx,
+                "layer_kind": "dense",
+                "co_path": gemm_co,
+                "per_rank_ctas": [dense_ffn_ctas] * R,
+                "waves_per_cta": 2,
+                "loop_iters": loop_iters,
+                "input_va_base": in3,
+                "output_va_base": out3,
+                "payload_bytes_per_rank": msg_bytes * 2,
+            })
+            in4, out4 = _slot_va(va_slot), _slot_va(va_slot + 1)
+            va_slot += 1
+            specs.append({
+                "name": f"{prefix}dense_ffn_{ar_pattern}",
+                "role": "comm",
+                "layer_idx": l_idx,
+                "layer_kind": "dense",
+                "co_path": ar_co,
+                "per_rank_ctas": [base_comm_ctas] * R,
+                "waves_per_cta": 2,
+                "loop_iters": 1,
+                "comm_stage_id": comm_stage,
+                "comm_pattern": ar_pattern,
+                "input_va_base": in4,
+                "output_va_base": out4,
+                "payload_bytes_per_rank": msg_bytes,
+                "use_write_through_sync": True,
+            })
+            comm_stage += 1
+        else:
+            specs.append({
+                "name": f"{prefix}moe_grouped_gemm",
+                "role": "compute",
+                "layer_idx": l_idx,
+                "layer_kind": "moe",
+                "co_path": moe_co,
+                "per_rank_ctas": moe_ctas_by_rank,
+                "waves_per_cta": 2,
+                "loop_iters": loop_iters,
+                "input_va_base": in3,
+                "output_va_base": out3,
+                "payload_bytes_per_rank": msg_bytes * max(1, int(top_k)),
+            })
+            in4, out4 = _slot_va(va_slot), _slot_va(va_slot + 1)
+            va_slot += 1
+            specs.append({
+                "name": f"{prefix}moe_ep_combine_allreduce",
+                "role": "comm",
+                "layer_idx": l_idx,
+                "layer_kind": "moe",
+                "co_path": comb_co,
+                "per_rank_ctas": [base_comm_ctas] * R,
+                "waves_per_cta": 2,
+                "loop_iters": 1,
+                "comm_stage_id": comm_stage,
+                "comm_pattern": ar_pattern,
+                "input_va_base": in4,
+                "output_va_base": out4,
+                "payload_bytes_per_rank": msg_bytes,
+                "use_write_through_sync": True,
+                "peer_traffic_matrix": traffic_mat,
+            })
+            comm_stage += 1
+
+    return specs
 
 
 def summarize_lockstep_engine_output(
@@ -945,6 +1116,8 @@ def summarize_lockstep_engine_output(
     hidden_dim: int = 7168,
     gpu_arch: str = "mi300x",
     perfetto_path: str = "",
+    layers_spec: str = "representative",
+    selected_layers: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Compute per-kernel skew, cross-kernel cache continuity, and UI-ready report summary."""
     num_gpus = int(engine_out.get("num_gpus", 2))
@@ -987,6 +1160,8 @@ def summarize_lockstep_engine_output(
             "index": k_idx,
             "name": str(kmeta.get("name", f"kernel_{k_idx}")),
             "role": str(kmeta.get("role", "compute")),
+            "layer_idx": int(lm.get("layer_idx", 0)) if lm.get("layer_idx") is not None else 0,
+            "layer_kind": str(lm.get("layer_kind", "moe")),
             "co_source": str(kmeta.get("co_source", lm.get("co_source", ""))),
             "binding_mode": str(kmeta.get("binding_mode", lm.get("binding_mode", ""))),
             "min_start_us": round(min(starts), 4),
@@ -1025,10 +1200,13 @@ def summarize_lockstep_engine_output(
 
     real_co_count = sum(1 for k in kernel_summaries if str(k.get("binding_mode", "")).startswith("real_co"))
     rocprof_count = sum(1 for k in kernel_summaries if k.get("binding_mode") == "real_co_rocprofv3")
+    layers_list = list(selected_layers) if selected_layers else [{"index": 0, "kind": "moe"}]
 
     return {
         "schema": "hsim.lockstep_layer_report.v1",
         "phase": phase,
+        "layers_spec": str(layers_spec or "representative"),
+        "selected_layers": layers_list,
         "gpu_arch": gpu_arch,
         "num_gpus": num_gpus,
         "gpus_per_node": int(topo_info.get("gpus_per_node", min(8, num_gpus))),
@@ -1085,12 +1263,23 @@ def run_lockstep_layer_simulation(
     cus_override: int = 0,
     max_ctas_per_rank: int = 0,
     timeout_sec: int = 600,
+    layers_spec: str = "representative",
+    num_layers: int = 61,
+    dense_layers: Optional[int] = None,
+    moe_layers: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Compile and execute an arbitrary N-GPU cross-layer real `.co` lockstep simulation."""
     R = max(2, int(num_gpus))
     os.makedirs(out_dir, exist_ok=True)
     _, arch_preset, default_xcds = _arch_to_microarch_preset(gpu_arch)
     eff_xcds = int(xcds_override) if int(xcds_override or 0) > 0 else default_xcds
+
+    layer_plan = resolve_lockstep_layer_plan(
+        layers_spec,
+        num_layers=num_layers,
+        dense_layers=dense_layers,
+        moe_layers=moe_layers,
+    )
 
     specs = kernel_specs or build_default_layer_kernels(
         num_gpus=R,
@@ -1103,6 +1292,7 @@ def run_lockstep_layer_simulation(
         gpu_arch=gpu_arch,
         co_dir=co_dir,
         max_ctas_per_rank=max_ctas_per_rank,
+        layer_plan=layer_plan,
     )
 
     routes_path = os.path.join(out_dir, "lockstep_fabric_routes.json")
@@ -1120,7 +1310,7 @@ def run_lockstep_layer_simulation(
     for idx, sp in enumerate(specs):
         kname = str(sp.get("name", f"kernel_{idx}"))
         role = str(sp.get("role", "compute"))
-        htr_path = os.path.join(out_dir, f"k{idx:02d}_{kname}.htr")
+        htr_path = os.path.join(out_dir, f"k{idx:03d}_{kname}.htr")
         meta = lift_real_co_for_lockstep(
             co_path=str(sp.get("co_path", "")),
             out_htr_path=htr_path,
@@ -1140,6 +1330,8 @@ def run_lockstep_layer_simulation(
             addr_trace_path=str(sp.get("addr_trace_path", addr_trace_path)),
             peer_traffic_matrix=sp.get("peer_traffic_matrix"),
         )
+        meta["layer_idx"] = int(sp.get("layer_idx", 0))
+        meta["layer_kind"] = str(sp.get("layer_kind", "moe"))
         lifted_meta.append(meta)
         manifest_kernels.append({
             "name": meta["name"],
@@ -1207,6 +1399,8 @@ def run_lockstep_layer_simulation(
         hidden_dim=hidden_dim,
         gpu_arch=gpu_arch,
         perfetto_path=perfetto_path,
+        layers_spec=layers_spec,
+        selected_layers=layer_plan,
     )
     report["manifest_path"] = manifest_path
     report["report_path"] = os.path.join(out_dir, "lockstep_layer_report.json")

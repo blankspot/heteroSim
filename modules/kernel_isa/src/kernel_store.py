@@ -478,8 +478,13 @@ class KernelStore:
             # Uploaded image catalog preferred slightly over builtin when binary exists
             if e.catalog_id != "builtin" and e.has_binary:
                 score += 6.0
-            # Precision match
-            if e.precision == target_prec:
+            # Precision match (also check multi-kernel MORI/FlyDSL TUs containing both bf16 & fp8 kernels)
+            extra_kernels_low = " ".join(str(x) for x in ((e.extra or {}).get("kernels") or [])).lower()
+            prec_matched = (e.precision == target_prec) or (
+                e.source in ("mori_hipcc_jit_co", "flydsl_mlir_jit_co")
+                and target_prec in extra_kernels_low
+            )
+            if prec_matched:
                 score += 15.0
             elif target_role.startswith("glue_") or target_role == "topk":
                 score += 8.0
@@ -517,6 +522,10 @@ class KernelStore:
                 hay = f"{e.filename} {e.symbol} {extra_ks}".lower()
                 op_low = str(op_name or "").lower()
                 is_umbp = "gatherfragments" in hay or "umbp" in hay
+                is_host_noise = (not e.has_binary) and any(
+                    k in hay
+                    for k in ("_mori_log_logger", "log_logger", "_zzn", "epdispatchcombinehandle", "epdispatchcombineconfig")
+                )
                 is_flydsl_entry = (e.source == "flydsl_mlir_jit_co") or ("flydsl" in hay)
                 is_flydsl_op = ("flydsl" in op_low) or ("megamoe" in op_low)
                 is_ep_disp = any(k in hay for k in ("epdispatch", "ep_dispatch", "dispatch_intra", "dispatch_inter"))
@@ -524,6 +533,9 @@ class KernelStore:
                 if is_umbp:
                     score -= 35.0
                     reason_parts.append("umbp-penalty")
+                if is_host_noise:
+                    score -= 60.0
+                    reason_parts.append("host-noise-penalty")
                 if is_ep_disp or is_ep_comb:
                     score += 18.0
                     reason_parts.append("mori-ep-kernel")
@@ -584,7 +596,16 @@ class KernelStore:
         else:
             # Exact vs approx tile distinction
             is_exact_role = best_entry.role == target_role
-            is_exact_prec = (best_entry.precision == target_prec) or target_role.startswith("glue_") or target_role == "topk"
+            best_extra_ks_low = " ".join(str(x) for x in ((best_entry.extra or {}).get("kernels") or [])).lower()
+            is_exact_prec = (
+                best_entry.precision == target_prec
+                or (
+                    best_entry.source in ("mori_hipcc_jit_co", "flydsl_mlir_jit_co")
+                    and target_prec in best_extra_ks_low
+                )
+                or target_role.startswith("glue_")
+                or target_role == "topk"
+            )
             tile_mismatch = (
                 target_role.startswith("gemm_")
                 and M > 0

@@ -22,6 +22,7 @@ import { useI18n } from '../i18n/I18nContext';
 
 interface LockstepTimelinePanelProps {
   report: LockstepLayerReport | null;
+  defaultModelId?: string;
   defaultGpuArch?: string;
   defaultNumGpus?: number;
   artifacts?: ArtifactEntry[];
@@ -50,6 +51,7 @@ function formatBytesCompact(bytes: number): string {
 
 export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
   report,
+  defaultModelId = 'deepseek-r1-671b',
   defaultGpuArch = 'mi300x',
   defaultNumGpus = 8,
   artifacts,
@@ -69,6 +71,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
     Math.max(2, Math.min(64, defaultNumGpus || 8))
   );
   const [launchPhase, setLaunchPhase] = useState<'decode' | 'prefill'>('decode');
+  const [launchLayersSpec, setLaunchLayersSpec] = useState<string>('representative');
   const [launchTokens, setLaunchTokens] = useState<number>(32);
 
   // Interactive Gantt controls
@@ -151,6 +154,8 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          model: defaultModelId,
+          layers_spec: launchLayersSpec || 'representative',
           num_gpus: Math.max(2, Math.min(64, launchGpus)),
           gpu_arch: defaultGpuArch,
           batch_tokens: Math.max(1, launchTokens),
@@ -289,6 +294,27 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
 
             <div>
               <label
+                htmlFor="lockstep-standalone-layers"
+                className="block text-[11px] font-medium text-slate-600 mb-1"
+              >
+                {t('Model Layers', '精仿层选择')}
+              </label>
+              <select
+                id="lockstep-standalone-layers"
+                value={launchLayersSpec}
+                onChange={(e) => setLaunchLayersSpec(e.target.value)}
+                className="h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+              >
+                <option value="representative">{t('Representative (Dense+MoE)', '代表性异构层 (Dense+MoE)')}</option>
+                <option value="0">{t('Layer 0 (Dense)', '仅第 0 层 (Dense)')}</option>
+                <option value="3">{t('Layer 3 (MoE)', '仅第 3 层 (MoE)')}</option>
+                <option value="dense">{t('All Dense Layers', '全部 Dense 层')}</option>
+                <option value="all">{t('All Model Layers', '模型全部层')}</option>
+              </select>
+            </div>
+
+            <div>
+              <label
                 htmlFor="lockstep-standalone-phase"
                 className="block text-[11px] font-medium text-slate-600 mb-1"
               >
@@ -371,7 +397,14 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                 </h3>
                 <div className="text-xs font-mono text-slate-500 mt-0.5 tabular-nums">
                   {activeReport.gpu_arch.toUpperCase()} · {lang === 'zh' ? kpi.scaleLabelZh : kpi.scaleLabelEn} ·{' '}
-                  {activeReport.phase} · {activeReport.batch_tokens} tok/rank · H={activeReport.hidden_dim} ·{' '}
+                  {activeReport.phase}
+                  {activeReport.selected_layers && activeReport.selected_layers.length > 0
+                    ? ` · ${activeReport.selected_layers.length}L (${activeReport.selected_layers
+                        .slice(0, 4)
+                        .map((l) => `L${l.index}:${l.kind === 'dense' ? 'Dense' : 'MoE'}`)
+                        .join('→')}${activeReport.selected_layers.length > 4 ? '…' : ''})`
+                    : ''}{' '}
+                  · {activeReport.batch_tokens} tok/rank · H={activeReport.hidden_dim} ·{' '}
                   {activeReport.fidelity} ({formatFixed(activeReport.effective_freq_ghz, 2)} GHz)
                 </div>
               </div>
@@ -875,7 +908,11 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                       <td className="py-2 px-3">
                         <div className="font-semibold text-slate-900">{k.name}</div>
                         <div className="text-[10px] text-slate-500">
-                          #{k.index} · {k.role}
+                          #{k.index}
+                          {k.layer_idx !== undefined
+                            ? ` · L${k.layer_idx} (${k.layer_kind === 'dense' ? 'Dense' : 'MoE'})`
+                            : ''}{' '}
+                          · {k.role}
                         </div>
                       </td>
                       <td className="py-2 px-2 max-w-[220px]">

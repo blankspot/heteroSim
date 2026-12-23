@@ -82,6 +82,7 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     ls_grp.add_argument("--no-lockstep-layer", dest="lockstep_layer", action="store_false", help="Disable Stage 4e cross-layer continuous lockstep execution")
     p.add_argument("--lockstep-gpus", type=int, default=None, help="Arbitrary GPU count N>=2 for cross-layer lockstep mode (0=inherit world_size)")
     p.add_argument("--lockstep-scope", default=None, choices=["decode", "prefill", "both"], help="Layer phase scope for cross-layer lockstep simulation")
+    p.add_argument("--lockstep-layers", default=None, help="Model layers to simulate in lockstep (representative | all | dense | moe | e.g. 0,3 or 0-2,3,60)")
     p.add_argument("--lockstep-addr-trace", default=None, help="Optional rocprofv3 dynamic VA trace JSON/CSV to override static peer bindings in lockstep mode")
     p.add_argument("--batch-tokens", type=int, default=None, help="Explicit per-rank batch tokens point for 4b/4c/4d microscope & full-cycle (0=auto from L4 hotspots)")
     p.add_argument("--workload-points-json", default=None, help="JSON file listing specific workload points for extracted 4b/4c/4d and strict full-cycle")
@@ -142,6 +143,7 @@ def _build_cfg_from_args(args):
         "lockstep_layer": args.lockstep_layer,
         "lockstep_gpus": args.lockstep_gpus,
         "lockstep_scope": args.lockstep_scope,
+        "lockstep_layers": args.lockstep_layers,
         "lockstep_addr_trace": args.lockstep_addr_trace,
         "batch_tokens": args.batch_tokens,
         "workload_points_json": args.workload_points_json,

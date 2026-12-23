@@ -190,6 +190,9 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
     if (cfg.lockstep_scope && cfg.lockstep_scope !== 'decode') {
       parts.push(`--lockstep-scope ${cfg.lockstep_scope}`);
     }
+    if (cfg.lockstep_layers && cfg.lockstep_layers.trim() && cfg.lockstep_layers.trim() !== 'representative') {
+      parts.push(`--lockstep-layers ${shellQuote(cfg.lockstep_layers.trim())}`);
+    }
     if (cfg.lockstep_addr_trace?.trim()) {
       parts.push(`--lockstep-addr-trace ${shellQuote(cfg.lockstep_addr_trace.trim())}`);
     }
@@ -721,6 +724,12 @@ export function parseOrchestratorCli(
       case '--lockstep-scope':
         if (val === 'decode' || val === 'prefill' || val === 'both') {
           next.lockstep_scope = val;
+          appliedFlags.push(flag);
+        }
+        break;
+      case '--lockstep-layers':
+        if (val.trim()) {
+          next.lockstep_layers = val.trim();
           appliedFlags.push(flag);
         }
         break;

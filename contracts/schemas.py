@@ -465,6 +465,7 @@ class PipelineConfig(_JsonMixin):
     lockstep_layer: bool = False
     lockstep_gpus: int = 0  # 0 => inherit effective world_size (min 2), or explicit arbitrary N >= 2
     lockstep_scope: str = "decode"  # "decode" | "prefill" | "both"
+    lockstep_layers: str = "representative"  # "representative" | "all" | "dense" | "moe" | "0,3,60" | "0-2,3"
     lockstep_addr_trace: str = ""  # optional rocprofv3 dynamic VA trace override
     batch_tokens: int = 0
     workload_points_json: str = ""
@@ -511,6 +512,7 @@ class PipelineConfig(_JsonMixin):
         self.lockstep_scope = _validate_choice(
             self.lockstep_scope, VALID_LOCKSTEP_SCOPES, "PipelineConfig.lockstep_scope"
         )
+        self.lockstep_layers = str(self.lockstep_layers or "representative").strip() or "representative"
         self.lockstep_addr_trace = str(self.lockstep_addr_trace or "")
         self.prefill_instances = max(1, int(self.prefill_instances or 1))
         self.decode_instances = max(1, int(self.decode_instances or 1))

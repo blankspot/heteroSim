@@ -2628,8 +2628,10 @@ _SO_KEYWORDS = (
 )
 _NOISE_SO_SUBSTRS = (
     b"pyproperty", b"pybind11", b"pyinit_", b"hipgetdeviceproperties",
-    b"hiplaunch", b"__cxa_", b"_zgv", b"_zti", b"_zts", b"_ztv",
+    b"hiplaunch", b"__cxa_", b"_zgv", b"_zti", b"_zts", b"_ztv", b"_zzn",
     b"basic_string", b"allocator", b"char_traits",
+    b"_mori_log_logger", b"log_logger", b"spdlog", b"shared_ptr", b"unique_ptr",
+    b"epdispatchcombinehandle", b"epdispatchcombineconfig",
 )
 _IDENT_BYTES = frozenset(
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
@@ -2641,7 +2643,7 @@ def _is_noise_sym_bytes(raw_sym):
     for bad in _NOISE_SO_SUBSTRS:
         if bad in low:
             return True
-    if raw_sym.endswith((b"D0Ev", b"D1Ev", b"D2Ev", b"C2ERKS_")):
+    if raw_sym.endswith((b"D0Ev", b"D1Ev", b"D2Ev", b"C1Ev", b"C2Ev", b"C2ERKS_")):
         return True
     return False
 
@@ -4484,7 +4486,8 @@ if PACK_MODE in ("curated", "full") and co_candidates:
                 # Also admit offline-compiled comm/glue binaries, hidden-matched TP AllReduce, and companion roles needing coverage
                 is_jit_synthesized = e.get("source") in ("mori_hipcc_jit_co", "flydsl_mlir_jit_co", "triton_aot")
                 is_tp_ar_target = MODEL_USES_TP_AR and bool((e.get("extra") or {}).get("tp_ar_hidden_match"))
-                needs_prim = is_jit_synthesized or is_tp_ar_target or (e["role"] != "other" and seen_role_prec.get(rp, 0) < 2)
+                role_floor = 6 if e["role"] in ("mori_comm", "comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt") else 2
+                needs_prim = is_jit_synthesized or is_tp_ar_target or (e["role"] != "other" and seen_role_prec.get(rp, 0) < role_floor)
                 needs_comp = any(seen_role_prec.get((cr, cm["precision"]), 0) < 2 for cr, cm, _ in (companions or []))
                 if not needs_prim and not needs_comp:
                     continue
@@ -4634,8 +4637,12 @@ if _mt["dispatch"] or _mt["combine"]:
     diag_verdict.append(
         f"Extracted {len(_mt['dispatch'])} MORI dispatch and {len(_mt['combine'])} combine tuning rules from {len(_mt['files'])} JSON files."
     )
+_flydsl_jit_ok = [a for a in flydsl_jit_attempts if a.get("ok")]
 _mega_fb_total = sum(float(x.get("fatbin_mb") or 0) for x in megamoe_audit["so_a_files"])
-if megamoe_audit["co_files"] or _mega_fb_total > 0:
+if _flydsl_jit_ok:
+    _fjit_desc = ", ".join(f"{a.get('component')} ({a.get('kernels', 0)}k, dwarf={a.get('has_dwarf', False)})" for a in _flydsl_jit_ok)
+    diag_verdict.append(f"Compiled {len(_flydsl_jit_ok)} FlyDSL EP dispatch/combine .co binary(s) via CPU MLIR COMPILE_ONLY=1: {_fjit_desc}.")
+elif megamoe_audit["co_files"] or _mega_fb_total > 0:
     diag_verdict.append(f"MegaMoE/FlyDSL has {len(megamoe_audit['co_files'])} .co files and {_mega_fb_total:.2f} MB .so fatbin.")
 elif megamoe_audit["py_json_files"] or megamoe_audit["bc_mlir_files"]:
     diag_verdict.append(

@@ -99,8 +99,10 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
       const resp = await fetch(`/api/image-catalogs/${encodeURIComponent(catalogId)}`);
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      const loadedEntries: KernelStoreEntryDto[] = Array.isArray(data.entries) ? data.entries : [];
       setInspectMeta(data.catalog ?? null);
-      setInspectEntries(Array.isArray(data.entries) ? data.entries : []);
+      setInspectEntries(loadedEntries);
+      setKsBinaryFilter(loadedEntries.some((e) => e.has_binary) ? 'binary' : 'all');
     } catch (err) {
       setUploadStatus({
         kind: 'err',
@@ -229,9 +231,10 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
       setUploadStatus({
         kind: 'ok',
         msg: mergeTargetId
-          ? `Merged into "${cat.catalog_id}": ${cat.stats.total_indexed_kernels} indexed kernels (${cat.stats.packed_co_binaries} local .co binaries).`
-          : `Imported catalog "${cat.catalog_id}": ${cat.stats.total_indexed_kernels} indexed kernels, ${cat.stats.packed_co_binaries} local .co binaries.`,
+          ? `Merged into "${cat.catalog_id}": ${cat.stats.total_indexed_kernels} indexed kernels (${cat.stats.packed_co_binaries} local .co binaries) — active in Simulator.`
+          : `Imported catalog "${cat.catalog_id}": ${cat.stats.total_indexed_kernels} indexed kernels, ${cat.stats.packed_co_binaries} local .co binaries — active in Simulator.`,
       });
+      onUseCatalogInSim(cat.catalog_id);
       await fetchCatalogs();
       await inspectCatalog(cat.catalog_id);
     } catch (err) {
@@ -751,21 +754,49 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
                 />
               </div>
               <div className="flex items-center bg-slate-100 p-0.5 rounded-md">
-                {(['all', 'binary', 'index'] as const).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={() => setKsBinaryFilter(mode)}
-                    className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
-                      ksBinaryFilter === mode
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {mode === 'all' ? 'All' : mode === 'binary' ? 'Local .co' : 'Index-Only'}
-                  </button>
-                ))}
+                {(['binary', 'all', 'index'] as const).map((mode) => {
+                  const cnt =
+                    mode === 'all'
+                      ? inspectEntries.length
+                      : mode === 'binary'
+                        ? inspectEntries.filter((e) => e.has_binary).length
+                        : inspectEntries.filter((e) => !e.has_binary).length;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setKsBinaryFilter(mode)}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors tabular-nums ${
+                        ksBinaryFilter === mode
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {mode === 'all'
+                        ? `All (${cnt})`
+                        : mode === 'binary'
+                          ? `Local .co (${cnt})`
+                          : `Index-Only (${cnt})`}
+                    </button>
+                  );
+                })}
               </div>
+              {inspectEntries.some((e) => e.has_binary && e.role === 'mori_comm') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setKsBinaryFilter('binary');
+                    setKsQuery((prev) => (prev === 'mori_comm' ? '' : 'mori_comm'));
+                  }}
+                  className={`h-8 px-2.5 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap tabular-nums ${
+                    ksQuery === 'mori_comm' && ksBinaryFilter === 'binary'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                  }`}
+                >
+                  MORI / EP .co ({inspectEntries.filter((e) => e.has_binary && e.role === 'mori_comm').length})
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setInspectingId(null)}

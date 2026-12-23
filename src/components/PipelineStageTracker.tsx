@@ -1,14 +1,13 @@
 import React from 'react';
 import {
   AlertCircle,
+  ArrowUpRight,
   CheckCircle2,
   Circle,
   Clock,
   Loader2,
   MinusCircle,
-  Play,
   Square,
-  Zap,
 } from 'lucide-react';
 import type { JobProgress, SimulationRequest, SimulationRunPayload } from '../types';
 import {
@@ -16,7 +15,6 @@ import {
   derivePipelineStages,
   type PipelineStageItem,
   type PipelineStageStatus,
-  type ResultTabTarget,
 } from '../utils/pipelineStages';
 import { useI18n } from '../i18n/I18nContext';
 
@@ -27,11 +25,8 @@ interface PipelineStageTrackerProps {
   progress: JobProgress | null;
   runPayload: SimulationRunPayload | null;
   hasError?: boolean;
-  activeResultTab: ResultTabTarget;
-  onSelectResultTab: (tab: ResultTabTarget) => void;
-  onRunCurrent: () => void;
+  onOpenResultsHistory: (runId?: string) => void;
   onCancel: () => void;
-  onQuickScenario: (scenario: 'ep8-full-cycle' | 'tp8-full-cycle' | 'fast-des-preview') => void;
 }
 
 function StatusGlyph({ status }: { status: PipelineStageStatus }) {
@@ -56,11 +51,8 @@ export const PipelineStageTracker: React.FC<PipelineStageTrackerProps> = ({
   progress,
   runPayload,
   hasError = false,
-  activeResultTab,
-  onSelectResultTab,
-  onRunCurrent,
+  onOpenResultsHistory,
   onCancel,
-  onQuickScenario,
 }) => {
   const { isZh, t } = useI18n();
 
@@ -68,29 +60,11 @@ export const PipelineStageTracker: React.FC<PipelineStageTrackerProps> = ({
     config,
     loading,
     progress,
-    runPayload,
+    runPayload: loading ? null : runPayload,
     hasError,
   });
 
-  const activeConfigForProfile: SimulationRequest = runPayload
-    ? {
-        ...config,
-        modes: runPayload.report.modes,
-        io_mode:
-          (runPayload.report.kernel_summary?.io_simulation?.io_mode as SimulationRequest['io_mode']) ??
-          (runPayload.report.config?.io_mode as SimulationRequest['io_mode']) ??
-          config.io_mode,
-        strict_layer_trace: Boolean(
-          runPayload.report.config?.strict_layer_trace ?? runPayload.microscope_report?.strict_layer_trace
-        ),
-      }
-    : config;
-
-  const profile = classifyFidelityProfile(activeConfigForProfile);
   const configProfile = classifyFidelityProfile(config);
-  const configDiffersFromLoadedRun = Boolean(
-    runPayload && !loading && configProfile.id !== profile.id
-  );
   const stageHistory = progress?.stage_history ?? [];
   const recentKernels = progress?.recent_kernels ?? [];
 
@@ -105,7 +79,7 @@ export const PipelineStageTracker: React.FC<PipelineStageTrackerProps> = ({
       case 'skipped':
         return t('Off', '未启用');
       default:
-        return t('Pending', '待执行');
+        return t('Ready', '就绪');
     }
   };
 
@@ -115,8 +89,8 @@ export const PipelineStageTracker: React.FC<PipelineStageTrackerProps> = ({
       className="bg-white border border-slate-200 rounded-lg overflow-hidden"
     >
       {/* Top Pipeline Header */}
-      <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0 space-y-0.5">
+      <div className="px-4 py-3 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex-1 min-w-0 space-y-0.5">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-semibold text-slate-900">
               {t('Full-Cycle Execution Pipeline', '全周期端到端执行流水线')}
@@ -124,21 +98,21 @@ export const PipelineStageTracker: React.FC<PipelineStageTrackerProps> = ({
             <span className="text-slate-300">·</span>
             <span
               className={`text-xs font-semibold ${
-                profile.isFullCycle ? 'text-rose-700' : 'text-slate-700'
+                configProfile.isFullCycle ? 'text-rose-700' : 'text-slate-700'
               }`}
             >
-              {isZh ? profile.labelZh : profile.labelEn}
+              {isZh ? configProfile.labelZh : configProfile.labelEn}
             </span>
           </div>
           <div className="text-[11px] font-mono text-slate-500 truncate">
-            {profile.stackSummary}
-            {runPayload
-              ? ` · Run ${runPayload.run_id}`
-              : ` · ${config.model} · ${config.gpu.toUpperCase()} ${config.parallel}`}
+            {configProfile.stackSummary} · {config.model} · {config.gpu.toUpperCase()} {config.parallel}
+            {config.lockstep_layer
+              ? ` · 4e Layers=${config.lockstep_layers || 'representative'}`
+              : ''}
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
           {loading ? (
             <>
               <span className="inline-flex items-center gap-1 text-xs font-mono font-semibold text-rose-700 tabular-nums">
@@ -154,66 +128,55 @@ export const PipelineStageTracker: React.FC<PipelineStageTrackerProps> = ({
                 {t('Stop', '中止')}
               </button>
             </>
-          ) : configDiffersFromLoadedRun ? (
-            <span className="text-[11px] text-rose-700 font-medium">
-              {t(
-                `Showing saved ${profile.labelEn} · Pending: ${configProfile.labelEn}`,
-                `当前展示已保存的 ${profile.labelZh} · 左侧待运行：${configProfile.labelZh}`
-              )}
-            </span>
+          ) : runPayload ? (
+            <button
+              type="button"
+              onClick={() => onOpenResultsHistory(runPayload.run_id)}
+              className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md whitespace-nowrap transition-colors"
+            >
+              <span>
+                {t(
+                  `Inspect Latest Result (${runPayload.run_id})`,
+                  `在历史结果中查看最新报告 (${runPayload.run_id})`
+                )}
+              </span>
+              <ArrowUpRight className="w-3.5 h-3.5" />
+            </button>
           ) : (
-            <span className="text-[11px] text-slate-500 hidden sm:inline">
-              {runPayload
-                ? t('Click any stage to inspect its intermediate outputs', '点击任意阶段直接查看该层中间结果')
-                : t('Select a scenario or run current pipeline', '可切换预设场景或按当前配置启动')}
+            <span className="text-[11px] text-slate-500">
+              {t(
+                'Completed runs are unified in Results History',
+                '运行完成后将在「历史结果记录」统一展示全链路报告'
+              )}
             </span>
           )}
         </div>
       </div>
 
-      {/* 6-Stage Clickable Pipeline Strip (gap-px guarantees uniform 1px grid hairlines on 2x3, 3x2, and 6x1) */}
-      <div className="grid grid-cols-2 md:grid-cols-3 2xl:grid-cols-6 gap-px bg-slate-200">
+      {/* Full-Width 6-Stage Pipeline Strip */}
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-px bg-slate-200">
         {stages.map((st) => {
-          const isSelected = Boolean(runPayload) && activeResultTab === st.targetTab;
-          const canJump = Boolean(runPayload);
           const isCurrent = st.status === 'active';
           return (
-            <button
+            <div
               key={st.id}
-              type="button"
-              disabled={!canJump}
-              onClick={() => {
-                if (canJump) onSelectResultTab(st.targetTab);
-              }}
-              className={`text-left p-3 transition-colors flex flex-col justify-between gap-1.5 min-w-0 ${
-                isSelected
-                  ? 'bg-slate-900 text-white'
-                  : isCurrent
-                    ? 'bg-rose-50/70 text-slate-900'
-                    : canJump
-                      ? 'bg-white text-slate-900 hover:bg-slate-50 cursor-pointer'
-                      : 'bg-white text-slate-900 cursor-default'
+              className={`p-3 flex flex-col justify-between gap-1.5 min-w-0 ${
+                isCurrent ? 'bg-rose-50/70 text-slate-900' : 'bg-white text-slate-900'
               }`}
             >
               <div className="flex items-center justify-between gap-1.5 w-full">
-                <span
-                  className={`font-mono text-[10px] font-medium truncate ${
-                    isSelected ? 'text-slate-300' : 'text-slate-500'
-                  }`}
-                >
+                <span className="font-mono text-[10px] font-medium text-slate-500 truncate">
                   {st.code}
                 </span>
                 <span className="inline-flex items-center gap-1 shrink-0">
                   <StatusGlyph status={st.status} />
                   <span
                     className={`text-[10px] font-mono ${
-                      isSelected
-                        ? 'text-slate-200'
-                        : st.status === 'active' || st.status === 'error'
-                          ? 'text-rose-700 font-semibold'
-                          : st.status === 'done'
-                            ? 'text-emerald-700'
-                            : 'text-slate-400'
+                      st.status === 'active' || st.status === 'error'
+                        ? 'text-rose-700 font-semibold'
+                        : st.status === 'done'
+                          ? 'text-emerald-700'
+                          : 'text-slate-400'
                     }`}
                   >
                     {st.elapsedS != null ? `${st.elapsedS}s` : statusText(st.status)}
@@ -228,11 +191,9 @@ export const PipelineStageTracker: React.FC<PipelineStageTrackerProps> = ({
                   </span>
                   <span
                     className={`font-mono text-[10px] shrink-0 ${
-                      isSelected
-                        ? 'text-rose-300'
-                        : st.modeBadge.includes('cycle') || st.modeBadge === 'strict'
-                          ? 'text-rose-700 font-medium'
-                          : 'text-slate-500'
+                      st.modeBadge.includes('cycle') || st.modeBadge === 'strict'
+                        ? 'text-rose-700 font-medium'
+                        : 'text-slate-500'
                     }`}
                   >
                     {st.modeBadge}
@@ -240,14 +201,12 @@ export const PipelineStageTracker: React.FC<PipelineStageTrackerProps> = ({
                 </div>
                 <p
                   title={isZh ? st.summaryZh : st.summaryEn}
-                  className={`text-[11px] leading-snug line-clamp-2 ${
-                    isSelected ? 'text-slate-300' : 'text-slate-500'
-                  }`}
+                  className="text-[11px] leading-snug text-slate-500 line-clamp-2"
                 >
                   {isZh ? st.summaryZh : st.summaryEn}
                 </p>
               </div>
-            </button>
+            </div>
           );
         })}
       </div>
@@ -273,7 +232,7 @@ export const PipelineStageTracker: React.FC<PipelineStageTrackerProps> = ({
                 <strong className="text-slate-900">{progress?.cache_hits ?? 0}</strong>
               </span>
               {progress?.last_kernel && (
-                <span className="hidden md:inline truncate max-w-[220px] text-slate-500">
+                <span className="hidden md:inline truncate max-w-[260px] text-slate-500">
                   {progress.last_kernel}
                 </span>
               )}
@@ -330,51 +289,6 @@ export const PipelineStageTracker: React.FC<PipelineStageTrackerProps> = ({
               </div>
             </div>
           )}
-        </div>
-      )}
-
-      {/* Ready-State Quick Launch Bar (only when idle & no loaded run yet) */}
-      {!loading && !runPayload && (
-        <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <span className="text-slate-500 mr-1">{t('Quick Scenarios:', '快捷场景：')}</span>
-            <button
-              type="button"
-              onClick={() => onQuickScenario('ep8-full-cycle')}
-              className="px-2.5 py-1 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-md whitespace-nowrap"
-            >
-              {t('DeepSeek-R1 EP8 · Full Cycle', 'DeepSeek-R1 EP8 · Full Cycle')}
-            </button>
-            <button
-              type="button"
-              onClick={() => onQuickScenario('tp8-full-cycle')}
-              className="px-2.5 py-1 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-md whitespace-nowrap"
-            >
-              {t('DeepSeek-R1 TP8 · Full Cycle', 'DeepSeek-R1 TP8 · Full Cycle')}
-            </button>
-            <button
-              type="button"
-              onClick={() => onQuickScenario('fast-des-preview')}
-              className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md inline-flex items-center gap-1 whitespace-nowrap"
-            >
-              <Zap className="w-3 h-3 text-slate-500" />
-              {t('Fast + DES Quick Preview (~2s)', 'Fast + DES 秒级预览 (~2s)')}
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={onRunCurrent}
-            className={`h-8 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-white rounded-md whitespace-nowrap transition-colors ${
-              profile.isFullCycle
-                ? 'bg-rose-700 hover:bg-rose-800'
-                : 'bg-slate-900 hover:bg-slate-800'
-            }`}
-          >
-            <Play className="w-3.5 h-3.5" />
-            {profile.isFullCycle
-              ? t('Run Full Cycle', '启动 Full Cycle 仿真')
-              : t('Run Simulation', '启动仿真')}
-          </button>
         </div>
       )}
     </section>

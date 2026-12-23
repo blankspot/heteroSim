@@ -1857,6 +1857,99 @@ class TestFatbinAndPipeline(unittest.TestCase):
         self.assertTrue(fc["with_microscope"])
         self.assertTrue(fc["strict_layer_trace"])
 
+    def test_mori_dispatch_combine_exact_match_and_arch_mismatch_diagnostics(self):
+        """MORI multi-precision .co TUs match exact_co for bf16/fp8, host logger symbols are filtered, and arch mismatch is surfaced."""
+        from contracts import FrameworkBundle
+        from modules.kernel_isa.src.kernel_store import KernelStore
+        from orchestrator.microscope import audit_and_fallback_operators
+
+        # Verify extractor noise filter rejects C++ host logger symbols in libmori_ops.so
+        ingest_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+            "tools", "hsim_image_ingest.py",
+        )
+        with open(ingest_path, "r", encoding="utf-8") as f:
+            ingest_src = f.read()
+        self.assertIn('b"_mori_log_logger"', ingest_src)
+        self.assertIn('b"_zzn"', ingest_src)
+        self.assertIn('b"epdispatchcombinehandle"', ingest_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            co_dir = os.path.join(td, "co")
+            os.makedirs(co_dir, exist_ok=True)
+            for fn in ("mori_ep_intranode_dispatch_gfx942_jit.co", "mori_ep_intranode_combine_gfx942_jit.co"):
+                with open(os.path.join(co_dir, fn), "wb") as f:
+                    f.write(b"\x7fELF" + b"\x00" * 64)
+            with open(os.path.join(td, "image_catalog.json"), "w", encoding="utf-8") as f:
+                json.dump({"catalog_id": "test_mori_gfx942", "gfx_arch": "gfx942"}, f)
+            with open(os.path.join(td, "kernel_store.json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "entries": [
+                        {
+                            "id": "noise:logger",
+                            "filename": "libmori_ops.so::_ZZN4mori3moe23EpDispatchCombineHandleC1ENS0_23EpDispatchCombineConfigEmE16_mori_log_logger_0",
+                            "arch": "gfx942",
+                            "role": "mori_comm",
+                            "precision": "bf16",
+                            "source": "mori_so",
+                            "rel_path": "",
+                            "has_binary": False,
+                            "symbol": "_ZZN4mori3moe23EpDispatchCombineHandleC1ENS0_23EpDispatchCombineConfigEmE16_mori_log_logger_0",
+                        },
+                        {
+                            "id": "jit:disp",
+                            "filename": "mori_ep_intranode_dispatch_gfx942_jit.co",
+                            "arch": "gfx942",
+                            "role": "mori_comm",
+                            "precision": "fp8",
+                            "source": "mori_hipcc_jit_co",
+                            "rel_path": "co/mori_ep_intranode_dispatch_gfx942_jit.co",
+                            "has_binary": True,
+                            "symbol": "EpDispatchIntraNodeKernel_bf16",
+                            "extra": {"kernels": ["EpDispatchIntraNodeKernel_bf16", "EpDispatchIntraNodeKernel_fp8_fnuz"]},
+                        },
+                        {
+                            "id": "jit:comb",
+                            "filename": "mori_ep_intranode_combine_gfx942_jit.co",
+                            "arch": "gfx942",
+                            "role": "mori_comm",
+                            "precision": "bf16",
+                            "source": "mori_hipcc_jit_co",
+                            "rel_path": "co/mori_ep_intranode_combine_gfx942_jit.co",
+                            "has_binary": True,
+                            "symbol": "EpCombineIntraNodeKernel_bf16_p2p",
+                            "extra": {"kernels": ["EpCombineIntraNodeKernel_bf16_p2p", "EpCombineIntraNodeKernel_bf16_nop2p_fp8_blockwise"]},
+                        },
+                    ]
+                }, f)
+
+            ks = KernelStore.load(td, include_builtin=False)
+            sel_disp_bf16 = ks.select_kernel("gfx942", "mori_comm", "bf16", op_name="mori_ep_dispatch_a2a")
+            sel_comb_bf16 = ks.select_kernel("gfx942", "mori_comm", "bf16", op_name="mori_ep_combine_a2a")
+            self.assertEqual(sel_disp_bf16.match_tier, "exact_co")
+            self.assertEqual(sel_disp_bf16.entry.filename, "mori_ep_intranode_dispatch_gfx942_jit.co")
+            self.assertEqual(sel_comb_bf16.match_tier, "exact_co")
+            self.assertEqual(sel_comb_bf16.entry.filename, "mori_ep_intranode_combine_gfx942_jit.co")
+
+            b_942 = FrameworkBundle(
+                mode="cycle", framework="sglang", parallel="ep8", gpu="mi300x", gfx_arch="gfx942",
+                execution_graph={"topology": {"ep_size": 8, "attn_tp_size": 1}},
+            )
+            res_942, miss_942 = audit_and_fallback_operators(bundle=b_942, eff_gpu="mi300x", cat_dir=td, out_dir=td)
+            self.assertEqual(miss_942, [])
+            self.assertEqual({r["op"] for r in res_942}, {"mori_ep_dispatch_a2a", "mori_ep_combine_a2a"})
+
+            # Mismatched gfx950 target against gfx942 catalog reports arch_mismatch_in_image_catalog with detail
+            b_950 = FrameworkBundle(
+                mode="cycle", framework="sglang", parallel="ep8", gpu="mi355x", gfx_arch="gfx950",
+                execution_graph={"topology": {"ep_size": 8, "attn_tp_size": 1}},
+            )
+            res_950, miss_950 = audit_and_fallback_operators(bundle=b_950, eff_gpu="mi355x", cat_dir=td, out_dir=td)
+            self.assertEqual(res_950, [])
+            self.assertEqual(len(miss_950), 2)
+            self.assertTrue(all(m["reason"] == "arch_mismatch_in_image_catalog" for m in miss_950))
+            self.assertTrue(all("gfx942" in m.get("detail", "") for m in miss_950))
+
 
 if __name__ == "__main__":
     unittest.main()

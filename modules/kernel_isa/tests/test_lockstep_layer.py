@@ -155,6 +155,48 @@ class TestLockstepLayer(unittest.TestCase):
             self.assertGreater(report["total_remote_lines"], 0)
             self.assertTrue(os.path.isfile(report["report_path"]))
 
+    def test_heterogeneous_dense_and_moe_layer_plan_and_execution(self):
+        from modules.kernel_isa.src.lockstep_layer import resolve_lockstep_layer_plan
+
+        rep_plan = resolve_lockstep_layer_plan("representative", num_layers=61, dense_layers=3, moe_layers=58)
+        self.assertEqual(rep_plan, [{"index": 0, "kind": "dense"}, {"index": 3, "kind": "moe"}])
+
+        all_plan = resolve_lockstep_layer_plan("all", num_layers=61, dense_layers=3, moe_layers=58)
+        self.assertEqual(len(all_plan), 61)
+        self.assertEqual(sum(1 for x in all_plan if x["kind"] == "dense"), 3)
+        self.assertEqual(sum(1 for x in all_plan if x["kind"] == "moe"), 58)
+
+        custom_plan = resolve_lockstep_layer_plan("0-2,3,60", num_layers=61, dense_layers=3, moe_layers=58)
+        self.assertEqual([x["index"] for x in custom_plan], [0, 1, 2, 3, 60])
+
+        with tempfile.TemporaryDirectory(prefix="hsim_lockstep_het_") as tmpdir:
+            report = run_lockstep_layer_simulation(
+                out_dir=tmpdir,
+                num_gpus=4,
+                gpus_per_node=8,
+                gpu_arch="mi300x",
+                batch_tokens=16,
+                hidden_dim=4096,
+                phase="decode",
+                fidelity="cycle",
+                layers_spec="representative",
+                num_layers=61,
+                dense_layers=3,
+                moe_layers=58,
+                xcds_override=2,
+                cus_override=2,
+                max_ctas_per_rank=2,
+            )
+            self.assertEqual(report["layers_spec"], "representative")
+            self.assertEqual(report["selected_layers"], [{"index": 0, "kind": "dense"}, {"index": 3, "kind": "moe"}])
+            self.assertEqual(report["kernel_count"], 10)
+            self.assertEqual(report["kernels"][3]["layer_idx"], 0)
+            self.assertEqual(report["kernels"][3]["layer_kind"], "dense")
+            self.assertIn("dense_ffn", report["kernels"][3]["name"])
+            self.assertEqual(report["kernels"][8]["layer_idx"], 3)
+            self.assertEqual(report["kernels"][8]["layer_kind"], "moe")
+            self.assertIn("moe_grouped_gemm", report["kernels"][8]["name"])
+
 
 if __name__ == "__main__":
     unittest.main()

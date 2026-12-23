@@ -10,6 +10,7 @@ import {
   Network,
   Play,
   SlidersHorizontal,
+  Square,
   X,
 } from 'lucide-react';
 import type {
@@ -241,6 +242,7 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
   lockstep_layer: false,
   lockstep_gpus: 0,
   lockstep_scope: 'decode',
+  lockstep_layers: 'representative',
   lockstep_addr_trace: '',
   l2_warm_residency: true,
   multi_stream_overlap: true,
@@ -373,7 +375,9 @@ export function App() {
         return;
       }
       setSimRunPayload(outcome.data);
+      setFocusResultRunId(outcome.data.run_id);
       setRunsRefreshSignal((n) => n + 1);
+      setActiveTab('results');
     } catch (err) {
       if (seq !== simSeqRef.current) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -542,6 +546,32 @@ export function App() {
         if (active) {
           setCatalogError(err instanceof Error ? err.message : 'Failed to initialize catalog');
         }
+      }
+    })();
+
+    // Auto-select the latest uploaded Image Catalog matching the default GPU arch (if any)
+    (async () => {
+      try {
+        const resp = await fetch('/api/image-catalogs');
+        if (!resp.ok || !active) return;
+        const data = await resp.json();
+        const list = Array.isArray(data?.catalogs) ? data.catalogs : [];
+        const uploaded = list.filter(
+          (c: { is_builtin?: boolean; stats?: { packed_co_binaries?: number } }) =>
+            !c.is_builtin && (c.stats?.packed_co_binaries ?? 0) > 0
+        );
+        if (uploaded.length === 0 || !active) return;
+        setSimConfig((prev) => {
+          if (prev.image_catalog_id) return prev;
+          const wantArch = String(prev.gpu || '').toLowerCase().includes('355') ? 'gfx950' : 'gfx942';
+          const match = uploaded.find(
+            (c: { gfx_arch?: string }) => String(c.gfx_arch || '').toLowerCase().includes(wantArch)
+          );
+          if (!match?.catalog_id) return prev;
+          return { ...prev, image_catalog_id: String(match.catalog_id) };
+        });
+      } catch {
+        // non-fatal
       }
     })();
 
@@ -783,6 +813,7 @@ export function App() {
             <LanguageToggle />
             <button
               type="button"
+              data-testid="primary-launch-btn"
               disabled={simLoading || simBlockingErrors > 0}
               title={
                 simBlockingErrors > 0
@@ -808,9 +839,19 @@ export function App() {
                 : simBlockingErrors > 0
                   ? t(`Config Blocked (${simBlockingErrors})`, `配置受阻 (${simBlockingErrors})`)
                   : activeFidelity.isFullCycle
-                    ? t('Run Full Cycle', '运行 Full Cycle')
+                    ? t('Run Full Cycle', '运行全周期仿真')
                     : t('Run Simulation', '运行仿真')}
             </button>
+            {simLoading && (
+              <button
+                type="button"
+                onClick={cancelSimulation}
+                className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-rose-800 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md whitespace-nowrap shrink-0"
+              >
+                <Square className="w-3 h-3" />
+                {t('Stop', '中止')}
+              </button>
+            )}
           </div>
         </header>
 
@@ -873,6 +914,47 @@ export function App() {
                   initialRunId={focusResultRunId}
                   refreshSignal={runsRefreshSignal}
                   onLoadConfigIntoSimulator={handleLoadConfigIntoSimulator}
+                  onSwitchToFullCycle={() => {
+                    setSimConfig((prev) => ({
+                      ...prev,
+                      modes: {
+                        framework_graph: 'cycle',
+                        kernel_isa: 'cycle',
+                        microarch: 'cycle',
+                        serving: 'cycle',
+                      },
+                      io_mode: FULL_CYCLE_DEFAULTS.io_mode ?? 'microarch',
+                      io_algo: FULL_CYCLE_DEFAULTS.io_algo ?? 'autotune',
+                      enable_cosim: true,
+                      fabric_topology: true,
+                      all_loops: true,
+                      with_microscope: true,
+                      strict_layer_trace: true,
+                      lockstep_layer: false,
+                    }));
+                    setActiveTab('simulator');
+                  }}
+                  onEnableLockstepInConfig={(numGpus?: number) => {
+                    setSimConfig((prev) => ({
+                      ...prev,
+                      modes: {
+                        framework_graph: 'cycle',
+                        kernel_isa: 'cycle',
+                        microarch: 'cycle',
+                        serving: 'cycle',
+                      },
+                      io_mode: FULL_CYCLE_DEFAULTS.io_mode ?? 'microarch',
+                      io_algo: FULL_CYCLE_DEFAULTS.io_algo ?? 'autotune',
+                      enable_cosim: true,
+                      fabric_topology: true,
+                      all_loops: true,
+                      with_microscope: true,
+                      strict_layer_trace: true,
+                      lockstep_layer: true,
+                      ...(numGpus && numGpus >= 2 ? { lockstep_gpus: numGpus } : {}),
+                    }));
+                    setActiveTab('simulator');
+                  }}
                   onOpenStandaloneLayer={handleOpenStandaloneLayer}
                   onOpenSimulator={() => setActiveTab('simulator')}
                 />

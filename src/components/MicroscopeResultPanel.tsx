@@ -166,6 +166,7 @@ export const MicroscopeResultPanel: React.FC<MicroscopeResultPanelProps> = ({
       {subView === 'lockstep' ? (
         <LockstepTimelinePanel
           report={lockstepReport}
+          defaultModelId={report.serving_report?.model || 'deepseek-r1-671b'}
           defaultGpuArch={resolvedGpuArch}
           defaultNumGpus={resolvedNumGpus}
           artifacts={artifacts}
@@ -684,14 +685,28 @@ export const MicroscopeResultPanel: React.FC<MicroscopeResultPanelProps> = ({
           <div className="divide-y divide-slate-100 text-xs font-mono">
             {missingOps.slice(0, 20).map((rawOp, i) => {
               const op = rawOp as Record<string, unknown>;
+              const detailText = typeof op.detail === 'string' && op.detail.trim() ? op.detail.trim() : '';
+              const archText = typeof op.arch === 'string' && op.arch.trim() ? op.arch.trim() : '';
               return (
-                <div key={i} className="px-4 py-2 flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold text-slate-900">
-                    {String(op.op ?? op.name ?? op.role ?? `op_${i}`)}
-                  </span>
-                  <span className="text-slate-500">
-                    {String(op.reason ?? op.source ?? op.fallback_htr ?? op.fallback ?? 'analytic_fallback')}
-                  </span>
+                <div key={i} className="px-4 py-2 space-y-0.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900">
+                      {String(op.op ?? op.name ?? op.role ?? `op_${i}`)}
+                      {archText ? (
+                        <span className="ml-1.5 text-[11px] font-normal text-slate-500">
+                          ({archText})
+                        </span>
+                      ) : null}
+                    </span>
+                    <span className="text-amber-800">
+                      {String(op.reason ?? op.source ?? op.fallback_htr ?? op.fallback ?? 'analytic_fallback')}
+                    </span>
+                  </div>
+                  {detailText && (
+                    <div className="text-[11px] text-slate-500 break-all">
+                      {detailText}
+                    </div>
+                  )}
                 </div>
               );
             })}

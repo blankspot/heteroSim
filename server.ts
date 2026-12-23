@@ -1150,13 +1150,20 @@ from modules.kernel_isa.src.gpu_registry import GPU_REGISTRY
 from modules.kernel_isa.src.resource_planner import plan_simulation_resources
 models = []
 for k, v in BUILTIN_MODELS.items():
+    num_layers = int(v.get("num_layers", 0))
+    n_routed = int(v.get("n_routed", 0))
+    dense_layers = int(v.get("dense_layers", num_layers if n_routed <= 0 else 0))
+    moe_layers = int(v.get("moe_layers", max(0, num_layers - dense_layers) if n_routed > 0 else 0))
     models.append({
         "id": k,
         "name": v.get("name", k),
         "attn_type": v.get("attn_type", "gqa"),
-        "num_layers": int(v.get("num_layers", 0)),
+        "num_layers": num_layers,
+        "dense_layers": dense_layers,
+        "moe_layers": moe_layers,
+        "mtp_layer_type": str(v.get("mtp_layer_type", "dense")),
         "total_params_b": float(v.get("total_params_b", 0.0)),
-        "n_routed": int(v.get("n_routed", 0)),
+        "n_routed": n_routed,
         "topk": int(v.get("topk", 0)),
         "weight_bytes_per_param": float(v.get("weight_bytes_per_param", 1.0)),
         "weight_precision": str(v.get("weight_precision", "fp8")),
@@ -1599,6 +1606,8 @@ async function createServer() {
       body.lockstep_scope === 'prefill' || body.lockstep_scope === 'both'
         ? body.lockstep_scope
         : 'decode';
+    const lockstepLayersRaw = sanitizeSafeText(body.lockstep_layers, 128).replace(/[^a-zA-Z0-9,\-\s]/g, '').trim();
+    const lockstepLayers = lockstepLayersRaw || 'representative';
     const lockstepAddrTrace = sanitizeSafeText(body.lockstep_addr_trace, 256);
     const deploymentMode: SimulationRequest['deployment_mode'] =
       body.deployment_mode === 'pd_disaggregated' ? 'pd_disaggregated' : 'colocated';
@@ -1846,6 +1855,9 @@ async function createServer() {
           }
           if (lockstepScope) {
             args.push('--lockstep-scope', lockstepScope);
+          }
+          if (lockstepLayers && lockstepLayers !== 'representative') {
+            args.push('--lockstep-layers', lockstepLayers);
           }
           if (lockstepAddrTrace) {
             const safeLsAddr = resolveSafeArtifactPath(lockstepAddrTrace);
@@ -2517,6 +2529,9 @@ async function createServer() {
     const hiddenDim = sanitizeInt(body.hidden_dim, 1024, 16384, 7168);
     const phase = body.phase === 'prefill' ? 'prefill' : 'decode';
     const fidelity = body.fidelity === 'fast' ? 'fast' : 'cycle';
+    const modelId = sanitizeSafeText(body.model, 80);
+    const layersSpecRaw = sanitizeSafeText(body.layers_spec, 128).replace(/[^a-zA-Z0-9,\-\s]/g, '').trim();
+    const layersSpec = layersSpecRaw || 'representative';
     const addrTraceRaw = sanitizeSafeText(body.addr_trace_path, 256);
     const safeAddrTrace = addrTraceRaw ? (resolveSafeArtifactPath(addrTraceRaw) ?? '') : '';
     const maxCtasPerRank = sanitizeInt(body.max_ctas_per_rank, 0, 256, 0);
@@ -2540,13 +2555,22 @@ async function createServer() {
       const { runId, absDir, relDir } = await createRunArtifactDir('lockstep');
       const pyScript = [
         'import json, sys',
+        'from modules.framework_graph.src.adapter import BUILTIN_MODELS',
         'from modules.kernel_isa.src.lockstep_layer import run_lockstep_layer_simulation',
         'cfg = json.loads(sys.argv[1])',
+        'mid = cfg.pop("model_id", "")',
+        'ms = BUILTIN_MODELS.get(mid) or {}',
+        'if ms:',
+        '    cfg.setdefault("num_layers", int(ms.get("num_layers", 61)))',
+        '    cfg.setdefault("dense_layers", int(ms.get("dense_layers", 0)))',
+        '    cfg.setdefault("moe_layers", int(ms.get("moe_layers", cfg["num_layers"] - cfg["dense_layers"])))',
         'rep = run_lockstep_layer_simulation(**cfg)',
         'print(json.dumps(rep))',
-      ].join('; ');
+      ].join('\n');
       const payload = {
         out_dir: absDir,
+        model_id: modelId,
+        layers_spec: layersSpec,
         num_gpus: numGpus,
         gpus_per_node: Math.min(8, numGpus),
         gpu_arch: gpuArch,

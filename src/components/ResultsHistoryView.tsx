@@ -26,6 +26,8 @@ interface ResultsHistoryViewProps {
   initialRunId?: string | null;
   refreshSignal: number;
   onLoadConfigIntoSimulator: (partial: Partial<SimulationRequest>) => void;
+  onSwitchToFullCycle?: () => void;
+  onEnableLockstepInConfig?: (numGpus?: number) => void;
   onOpenStandaloneLayer: (layer: 'l1' | 'l2' | 'l3' | 'l4', bundlePath?: string) => void;
   onOpenSimulator: () => void;
 }
@@ -53,6 +55,8 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
   initialRunId,
   refreshSignal,
   onLoadConfigIntoSimulator,
+  onSwitchToFullCycle,
+  onEnableLockstepInConfig,
   onOpenStandaloneLayer,
   onOpenSimulator,
 }) => {
@@ -355,6 +359,8 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
         <SimulationResultViewer
           catalog={catalog}
           runPayload={selectedPayload}
+          onSwitchToFullCycle={onSwitchToFullCycle}
+          onEnableLockstepInConfig={onEnableLockstepInConfig}
           onOpenStandaloneLayer={onOpenStandaloneLayer}
           headerAction={
             selectedPayload.request_snapshot ? (

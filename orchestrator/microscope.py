@@ -370,14 +370,17 @@ def audit_and_fallback_operators(
     from modules.kernel_isa.src.kernel_store import KernelStore
 
     ks = KernelStore.load(eff_cat, include_builtin=False)
+    cat_id = str((ks.catalog_meta or {}).get("catalog_id") or os.path.basename(eff_cat))
     fb_dir = os.path.join(out_dir, "fallback_traces") if out_dir else ""
     seen_targets = set()
     for role_q, prec_q, op_q in queries:
         op_tag = op_q or role_q
         sel = ks.select_kernel(gfx_arch, role_q, prec_q, op_name=op_q)
-        if sel and sel.entry and sel.entry.has_binary and sel.entry.rel_path:
-            co_p = os.path.join(eff_cat, sel.entry.rel_path)
-            if os.path.isfile(co_p):
+        if sel and sel.entry and sel.entry.has_binary:
+            co_p = sel.entry.abs_path or (
+                os.path.join(eff_cat, sel.entry.rel_path) if sel.entry.rel_path else ""
+            )
+            if co_p and os.path.isfile(co_p):
                 dedup_key = (co_p, str(sel.entry.symbol or ""), op_tag)
                 if dedup_key not in seen_targets:
                     seen_targets.add(dedup_key)
@@ -391,6 +394,23 @@ def audit_and_fallback_operators(
                         "is_fallback": False,
                     })
                 continue
+        other_arches = sorted({
+            e.arch for e in ks.entries
+            if e.has_binary and ks._role_compatible(e.role, role_q) > 0.0 and e.arch != gfx_arch
+        })
+        if other_arches:
+            miss_reason = "arch_mismatch_in_image_catalog"
+            miss_detail = (
+                f"target={gfx_arch}, catalog '{cat_id}' has {role_q} .co for {', '.join(other_arches)}"
+            )
+        elif sel and sel.entry and not sel.entry.has_binary:
+            miss_reason = "missing_co_in_image_catalog"
+            miss_detail = (
+                f"catalog '{cat_id}' only has index-only symbol ({sel.entry.filename}); no packed .co binary for {gfx_arch}"
+            )
+        else:
+            miss_reason = "missing_co_in_image_catalog"
+            miss_detail = f"no {role_q} .co binary in catalog '{cat_id}' for {gfx_arch}"
         fb_path = ""
         if fb_dir:
             fb_path = _write_synthetic_fallback_htr(
@@ -405,7 +425,10 @@ def audit_and_fallback_operators(
             "op": op_tag,
             "precision": prec_q,
             "arch": gfx_arch,
-            "reason": "missing_co_in_image_catalog",
+            "catalog_id": cat_id,
+            "catalog_arches": other_arches,
+            "reason": miss_reason,
+            "detail": miss_detail,
             "fallback_used": "synthetic_htr" if fb_path else "analytic",
             "fallback_trace": fb_path,
         })
@@ -635,6 +658,10 @@ def run_stage_4e_lockstep_layer(
     out_dir: str,
     num_gpus: int = 0,
     scope: str = "decode",
+    layers_spec: str = "representative",
+    num_layers: int = 61,
+    dense_layers: Optional[int] = None,
+    moe_layers: Optional[int] = None,
     fidelity: str = "cycle",
     threads: int = 0,
     addr_trace_path: str = "",
@@ -667,6 +694,10 @@ def run_stage_4e_lockstep_layer(
             threads=threads,
             co_dir=co_dir,
             addr_trace_path=addr_trace_path,
+            layers_spec=str(layers_spec or "representative"),
+            num_layers=int(num_layers or 61),
+            dense_layers=dense_layers,
+            moe_layers=moe_layers,
         )
 
     primary_phase = phases[0]
@@ -674,6 +705,7 @@ def run_stage_4e_lockstep_layer(
     if len(phases) > 1:
         primary["phases"] = phase_reports
     primary["scope"] = str(scope or "decode").lower()
+    primary["layers_spec"] = str(layers_spec or "representative")
     return primary
 
 
@@ -691,6 +723,7 @@ def run_microscope_suite(
     lockstep_layer: bool = False,
     lockstep_gpus: int = 0,
     lockstep_scope: str = "decode",
+    lockstep_layers: str = "representative",
     lockstep_addr_trace: str = "",
 ) -> Dict[str, Any]:
     """Execute unified 4b -> 4c -> 4d (+ optional 4e lockstep) microscope suite with strict accounting."""
@@ -810,12 +843,20 @@ def run_microscope_suite(
         lockstep_report: Optional[Dict[str, Any]] = None
         if lockstep_layer and points:
             ls_dir = os.path.join(work_root, "4e_lockstep_layer")
+            mspec = getattr(bundle, "model_spec", None) or {}
+            m_num_layers = int(mspec.get("num_layers") or 61)
+            m_dense = mspec.get("dense_layers")
+            m_moe = mspec.get("moe_layers")
             try:
                 lockstep_report = run_stage_4e_lockstep_layer(
                     point_ctx=points[-1],
                     out_dir=ls_dir,
                     num_gpus=int(lockstep_gpus or 0),
                     scope=str(lockstep_scope or "decode"),
+                    layers_spec=str(lockstep_layers or "representative"),
+                    num_layers=m_num_layers,
+                    dense_layers=int(m_dense) if m_dense is not None else None,
+                    moe_layers=int(m_moe) if m_moe is not None else None,
                     fidelity="cycle",
                     threads=eff_threads,
                     addr_trace_path=str(lockstep_addr_trace or ""),

@@ -439,17 +439,29 @@ class L2IoCoSimMixin:
 
             co_p = ""
             sym = ""
+            miss_reason = "image_catalog_dir_unset_or_missing" if not (cat_dir and os.path.isdir(cat_dir)) else "missing_co_in_image_catalog"
+            miss_detail = ""
             if cat_dir and os.path.isdir(cat_dir):
                 try:
                     from modules.kernel_isa.src.kernel_store import KernelStore
                     ks = KernelStore.load(cat_dir, include_builtin=False)
                     sel_op = "" if op_q == "allreduce_rmsnorm" else op_q
                     sel = ks.select_kernel(gfx_arch, role_q, "bf16", op_name=sel_op)
-                    if sel and sel.entry and sel.entry.has_binary and sel.entry.rel_path:
-                        cand = os.path.join(cat_dir, sel.entry.rel_path)
-                        if os.path.isfile(cand):
+                    if sel and sel.entry and sel.entry.has_binary:
+                        cand = sel.entry.abs_path or (
+                            os.path.join(cat_dir, sel.entry.rel_path) if sel.entry.rel_path else ""
+                        )
+                        if cand and os.path.isfile(cand):
                             co_p = cand
                             sym = str(sel.entry.symbol or "")
+                    if not co_p:
+                        other_arches = sorted({
+                            e.arch for e in ks.entries
+                            if e.has_binary and ks._role_compatible(e.role, role_q) > 0.0 and e.arch != gfx_arch
+                        })
+                        if other_arches:
+                            miss_reason = "arch_mismatch_in_image_catalog"
+                            miss_detail = f"target={gfx_arch}, catalog has {role_q} .co for {', '.join(other_arches)}"
                 except Exception:
                     co_p = ""
                     sym = ""
@@ -477,7 +489,6 @@ class L2IoCoSimMixin:
                     htr_path = os.path.join(td, "cfg_trace.htr")
                 else:
                     is_fallback = True
-                    reason = "image_catalog_dir_unset_or_missing" if not (cat_dir and os.path.isdir(cat_dir)) else "missing_co_in_image_catalog"
                     with self._io_lock:
                         mkey = (role_q, op_q, gfx_arch)
                         if mkey not in self._missing_comm_op_keys:
@@ -486,7 +497,8 @@ class L2IoCoSimMixin:
                                 "role": role_q,
                                 "op": op_q,
                                 "arch": gfx_arch,
-                                "reason": reason,
+                                "reason": miss_reason,
+                                "detail": miss_detail,
                                 "fallback_used": "synthetic_htr",
                             })
                     co_file = f"fallback_{op_q}.htr"

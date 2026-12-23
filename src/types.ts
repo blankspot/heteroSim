@@ -36,6 +36,9 @@ export interface ModelSpec {
   name: string;
   attn_type: string;
   num_layers: number;
+  dense_layers?: number;
+  moe_layers?: number;
+  mtp_layer_type?: string;
   total_params_b: number;
   n_routed: number;
   topk: number;
@@ -741,6 +744,7 @@ export interface SimulationRequest {
   lockstep_layer?: boolean;
   lockstep_gpus?: number;
   lockstep_scope?: LockstepScopeOption;
+  lockstep_layers?: string;
   lockstep_addr_trace?: string;
 
   // L1 Microarch
@@ -911,6 +915,8 @@ export interface LockstepLayerSummary {
   multi_node: boolean;
   phase: string;
   scope: string;
+  layers_spec?: string;
+  selected_layers_count?: number;
   total_cycles: number;
   total_us: number;
   max_arrival_skew_us: number;
@@ -924,6 +930,8 @@ export interface LockstepKernelSummary {
   index: number;
   name: string;
   role: 'compute' | 'comm' | string;
+  layer_idx?: number;
+  layer_kind?: 'dense' | 'moe' | string;
   co_source: string;
   binding_mode: string;
   min_start_us: number;
@@ -978,6 +986,8 @@ export interface LockstepLayerReport {
   schema?: string;
   phase: string;
   scope?: string;
+  layers_spec?: string;
+  selected_layers?: Array<{ index: number; kind: 'dense' | 'moe' | string }>;
   gpu_arch: string;
   num_gpus: number;
   gpus_per_node: number;
