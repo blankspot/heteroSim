@@ -20,6 +20,7 @@ import { formatFixed } from '../utils/simFormat';
 import { downloadArtifactViaFetch } from '../utils/download';
 import { useI18n } from '../i18n/I18nContext';
 import { LockstepTimelinePanel } from './LockstepTimelinePanel';
+import { CommBlockingSwimlane } from './CommBlockingSwimlane';
 
 interface MicroscopeResultPanelProps {
   report: E2EPipelineReport;
@@ -651,6 +652,14 @@ export const MicroscopeResultPanel: React.FC<MicroscopeResultPanelProps> = ({
                     </div>
                   )}
                 </section>
+              )}
+
+              {/* Stage 4d Communication IO / Compute Blocking & Queueing Swimlane */}
+              {activePoint.stage_4d && (
+                <CommBlockingSwimlane
+                  timeline={activePoint.stage_4d.comm_blocking_timeline}
+                  fallbackStage4d={activePoint.stage_4d}
+                />
               )}
             </>
           )}

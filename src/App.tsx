@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
   Compass,
   Cpu,
   GitCompare,
@@ -8,6 +11,8 @@ import {
   Layers,
   Menu,
   Network,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   SlidersHorizontal,
   Square,
@@ -19,6 +24,7 @@ import type {
   CatalogResponse,
   CompareRequest,
   ComparisonReport,
+  ImagePreflightReport,
   JobProgress,
   LayerMode,
   SimulationRequest,
@@ -65,86 +71,89 @@ interface NavItemDef {
   icon: React.FC<{ className?: string }>;
 }
 
-const NAV_SECTIONS: Array<{ title: string; titleZh: string; items: NavItemDef[] }> = [
+const NAV_SECTIONS: Array<{
+  id: 'primary' | 'other';
+  title: string;
+  titleZh: string;
+  collapsible?: boolean;
+  items: NavItemDef[];
+}> = [
   {
-    title: 'Simulation',
-    titleZh: '仿真工作台',
+    id: 'primary',
+    title: 'Full-Cycle Workflow',
+    titleZh: '全周期仿真主线',
     items: [
       {
         id: 'simulator',
-        label: 'Full-Cycle E2E',
-        labelZh: '全周期端到端仿真',
-        section: 'Simulation',
-        sectionZh: '仿真工作台',
+        label: 'Config & Live Monitor',
+        labelZh: '仿真配置与进度监控',
+        section: 'Full-Cycle Workflow',
+        sectionZh: '全周期仿真主线',
         icon: SlidersHorizontal,
       },
+      {
+        id: 'results',
+        label: 'Results History',
+        labelZh: '历史结果',
+        section: 'Full-Cycle Workflow',
+        sectionZh: '全周期仿真主线',
+        icon: History,
+      },
+    ],
+  },
+  {
+    id: 'other',
+    title: 'Other',
+    titleZh: '其他',
+    collapsible: true,
+    items: [
       {
         id: 'io_modeling',
         label: 'Scale-Up IO Co-Sim',
         labelZh: 'Scale-Up IO 协同仿真',
-        section: 'Simulation',
-        sectionZh: '仿真工作台',
+        section: 'Other',
+        sectionZh: '其他',
         icon: Network,
       },
       {
         id: 'layers',
         label: 'Layer Sandbox (L4–L1)',
         labelZh: '分层沙箱 (L4–L1)',
-        section: 'Simulation',
-        sectionZh: '仿真工作台',
+        section: 'Other',
+        sectionZh: '其他',
         icon: Cpu,
-      },
-    ],
-  },
-  {
-    title: 'Guide',
-    titleZh: '概览与引导',
-    items: [
-      {
-        id: 'overview',
-        label: 'Architecture & Guide',
-        labelZh: '架构与使用指南',
-        section: 'Guide',
-        sectionZh: '概览与引导',
-        icon: Compass,
-      },
-    ],
-  },
-  {
-    title: 'Analysis & Assets',
-    titleZh: '分析与资产',
-    items: [
-      {
-        id: 'results',
-        label: 'Results History',
-        labelZh: '历史结果记录',
-        section: 'Analysis & Assets',
-        sectionZh: '分析与资产',
-        icon: History,
       },
       {
         id: 'compare',
         label: 'Mode Comparison',
         labelZh: '模式对比分析',
-        section: 'Analysis & Assets',
-        sectionZh: '分析与资产',
+        section: 'Other',
+        sectionZh: '其他',
         icon: GitCompare,
       },
       {
         id: 'alignment',
         label: '8-Axis Alignment',
         labelZh: '8 轴对齐基准',
-        section: 'Analysis & Assets',
-        sectionZh: '分析与资产',
+        section: 'Other',
+        sectionZh: '其他',
         icon: Activity,
       },
       {
         id: 'catalog',
         label: 'Profiles & Kernels',
         labelZh: '配置与算子资产',
-        section: 'Analysis & Assets',
-        sectionZh: '分析与资产',
+        section: 'Other',
+        sectionZh: '其他',
         icon: Layers,
+      },
+      {
+        id: 'overview',
+        label: 'Architecture & Guide',
+        labelZh: '架构与使用指南',
+        section: 'Other',
+        sectionZh: '其他',
+        icon: Compass,
       },
     ],
   },
@@ -311,6 +320,35 @@ export function App() {
   const alignmentAbortRef = useRef<AbortController | null>(null);
   const alignmentJobIdRef = useRef<string | null>(null);
   const alignmentSeqRef = useRef(0);
+
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('hsim_sidebar_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [otherNavOpen, setOtherNavOpen] = useState<boolean>(true);
+  const [preflightReport, setPreflightReport] = useState<ImagePreflightReport | null>(null);
+  const [preflightLoading, setPreflightLoading] = useState(false);
+  const [preflightNonce, setPreflightNonce] = useState(0);
+  const [allowMissingOpsConfirmed, setAllowMissingOpsConfirmed] = useState(false);
+  const [noImageGuardOpen, setNoImageGuardOpen] = useState(false);
+  const [missingOpsGuardOpen, setMissingOpsGuardOpen] = useState(false);
+  const [expandTier2Signal, setExpandTier2Signal] = useState(0);
+  const [pendingRunReq, setPendingRunReq] = useState<SimulationRequest | null>(null);
+
+  const toggleSidebarCollapsed = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('hsim_sidebar_collapsed', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   const simElapsedS = useElapsedSeconds(simLoading);
   const compareElapsedS = useElapsedSeconds(compareLoading);
@@ -609,6 +647,98 @@ export function App() {
     };
   }, [loadSavedAlignment]);
 
+  // Run lightweight preflight operator coverage check whenever active image catalog / model / parallel / precision changes
+  useEffect(() => {
+    const cid = (simConfig.image_catalog_id || '').trim();
+    setAllowMissingOpsConfirmed(false);
+    if (!cid) {
+      setPreflightReport(null);
+      setPreflightLoading(false);
+      return;
+    }
+    let alive = true;
+    setPreflightLoading(true);
+    const qs = new URLSearchParams({
+      model: simConfig.model || 'deepseek-r1-671b',
+      parallel: simConfig.parallel || 'ep8',
+      precision: simConfig.precision || 'auto',
+      framework: simConfig.custom_profile?.base_framework || 'sglang',
+    });
+    fetch(`/api/image-catalogs/${encodeURIComponent(cid)}/preflight?${qs.toString()}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: ImagePreflightReport | null) => {
+        if (alive) {
+          setPreflightReport(data);
+        }
+      })
+      .catch(() => {
+        if (alive) setPreflightReport(null);
+      })
+      .finally(() => {
+        if (alive) setPreflightLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [
+    simConfig.image_catalog_id,
+    simConfig.model,
+    simConfig.parallel,
+    simConfig.precision,
+    simConfig.custom_profile?.base_framework,
+    preflightNonce,
+  ]);
+
+  // Auto-sync Public Benchmark Profile when an imported image catalog is first selected or auto-detected
+  const lastSyncedCatalogRef = useRef<string>('');
+  useEffect(() => {
+    const cid = (simConfig.image_catalog_id || '').trim();
+    if (!cid || !preflightReport || preflightReport.catalog_id !== cid) return;
+    if (lastSyncedCatalogRef.current === cid) return;
+    lastSyncedCatalogRef.current = cid;
+    const matchedPid = preflightReport.matched_profile_id;
+    if (matchedPid && simConfig.input_source === 'public' && matchedPid !== simConfig.profile) {
+      const defaults = PROFILE_DEFAULTS[matchedPid] ?? {};
+      const targetGpu = defaults.gpu ?? simConfig.gpu;
+      const preset = getGpuPresetSpec(targetGpu);
+      setSimConfig((prev) => ({
+        ...prev,
+        ...defaults,
+        profile: matchedPid,
+        gpu: preset.native_simulator_gpu,
+        gpu_preset_id: preset.id,
+        custom_gpu: { ...preset.spec },
+        io_fabric: buildIoConfigForGpu(preset.id),
+      }));
+    }
+  }, [preflightReport, simConfig.image_catalog_id, simConfig.input_source, simConfig.profile, simConfig.gpu]);
+
+  const requestRunSimulation = useCallback(
+    (req: SimulationRequest) => {
+      const hasImage = Boolean((req.image_catalog_id || '').trim());
+      const isPureFast = req.modes.kernel_isa === 'fast' && req.modes.microarch === 'fast';
+      if (!hasImage && !isPureFast) {
+        setPendingRunReq(req);
+        setNoImageGuardOpen(true);
+        return;
+      }
+      if (
+        hasImage &&
+        preflightReport &&
+        preflightReport.catalog_id === req.image_catalog_id &&
+        preflightReport.missing_ops.length > 0 &&
+        !allowMissingOpsConfirmed
+      ) {
+        setPendingRunReq(req);
+        setMissingOpsGuardOpen(true);
+        return;
+      }
+      setActiveTab('simulator');
+      runSimulation(req);
+    },
+    [allowMissingOpsConfirmed, preflightReport, runSimulation]
+  );
+
   const activeNavItem = ALL_NAV_ITEMS.find((n) => n.id === activeTab) ?? ALL_NAV_ITEMS[0];
   const activeNavLabel = isZh ? activeNavItem.labelZh : activeNavItem.label;
   const activeNavSection = isZh ? activeNavItem.sectionZh : activeNavItem.section;
@@ -679,63 +809,140 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col w-64 bg-white border-r border-slate-200 shrink-0">
-        <div className="h-14 px-5 border-b border-slate-200 flex items-center">
-          <a
-            href="#overview"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveTab('overview');
-            }}
-            className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap"
+      {/* Desktop Collapsible Sidebar (Full-Cycle Workflow Order) */}
+      <aside
+        data-testid="desktop-sidebar"
+        data-collapsed={sidebarCollapsed ? 'true' : 'false'}
+        className={`hidden lg:flex lg:flex-col bg-white border-r border-slate-200 shrink-0 transition-[width] duration-200 ${
+          sidebarCollapsed ? 'w-[60px]' : 'w-60'
+        }`}
+      >
+        <div
+          className={`h-14 border-b border-slate-200 flex items-center ${
+            sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-4'
+          }`}
+        >
+          {!sidebarCollapsed && (
+            <a
+              href="#simulator"
+              onClick={(e) => {
+                e.preventDefault();
+                setActiveTab('simulator');
+              }}
+              className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap truncate"
+            >
+              HeteroSim-GPU
+            </a>
+          )}
+          <button
+            type="button"
+            data-testid="sidebar-collapse-btn"
+            aria-label={
+              sidebarCollapsed
+                ? t('Expand sidebar', '展开侧边栏')
+                : t('Collapse sidebar', '收起侧边栏')
+            }
+            title={
+              sidebarCollapsed
+                ? t('Expand sidebar', '展开侧边栏')
+                : t('Collapse sidebar', '收起侧边栏')
+            }
+            onClick={toggleSidebarCollapsed}
+            className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0"
           >
-            HeteroSim-GPU
-          </a>
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="w-4 h-4" />
+            ) : (
+              <PanelLeftClose className="w-4 h-4" />
+            )}
+          </button>
         </div>
 
-        <nav className="flex-1 p-3 space-y-5 overflow-y-auto" aria-label={t('Primary navigation', '主导航')}>
-          {NAV_SECTIONS.map((section) => (
-            <div key={section.title} className="space-y-1">
-              <div className="px-3 text-[11px] font-medium text-slate-400">
-                {isZh ? section.titleZh : section.title}
+        <nav
+          className={`flex-1 overflow-y-auto ${sidebarCollapsed ? 'p-2 space-y-2' : 'p-3 space-y-4'}`}
+          aria-label={t('Primary navigation', '主导航')}
+        >
+          {NAV_SECTIONS.map((section) => {
+            const isOther = Boolean(section.collapsible);
+            const showItems = sidebarCollapsed || !isOther || otherNavOpen;
+            return (
+              <div
+                key={section.id}
+                className={
+                  sidebarCollapsed && isOther
+                    ? 'pt-2 border-t border-slate-200 space-y-1'
+                    : 'space-y-1'
+                }
+              >
+                {!sidebarCollapsed && (
+                  isOther ? (
+                    <button
+                      type="button"
+                      data-testid="sidebar-other-toggle"
+                      aria-expanded={otherNavOpen}
+                      onClick={() => setOtherNavOpen((v) => !v)}
+                      className="w-full px-3 py-1 flex items-center justify-between text-[11px] font-medium text-slate-500 hover:text-slate-800 rounded transition-colors"
+                    >
+                      <span>{isZh ? section.titleZh : section.title}</span>
+                      {otherNavOpen ? (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  ) : (
+                    <div className="px-3 text-[11px] font-medium text-slate-400">
+                      {isZh ? section.titleZh : section.title}
+                    </div>
+                  )
+                )}
+                {showItems &&
+                  section.items.map((item) => {
+                    const Icon = item.icon;
+                    const active = activeTab === item.id;
+                    const label = isZh ? item.labelZh : item.label;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        title={label}
+                        aria-label={label}
+                        onClick={() => setActiveTab(item.id)}
+                        className={`w-full flex items-center rounded-md transition-colors whitespace-nowrap ${
+                          sidebarCollapsed
+                            ? 'justify-center px-2 py-2.5'
+                            : 'gap-2.5 px-3 py-2 text-sm font-medium'
+                        } ${
+                          active
+                            ? 'bg-slate-900 text-white'
+                            : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" />
+                        {!sidebarCollapsed && <span className="truncate">{label}</span>}
+                      </button>
+                    );
+                  })}
               </div>
-              {section.items.map((item) => {
-                const Icon = item.icon;
-                const active = activeTab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setActiveTab(item.id)}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
-                      active
-                        ? 'bg-slate-900 text-white'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span className="truncate">{isZh ? item.labelZh : item.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          ))}
+            );
+          })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 text-xs text-slate-500 space-y-1">
-          <div className="font-mono text-slate-700">
-            {t(`Version ${catalog?.version ?? '—'} · 4-Layer Stack`, `版本 ${catalog?.version ?? '—'} · 4 层仿真栈`)}
+        {!sidebarCollapsed && (
+          <div className="p-4 border-t border-slate-200 text-xs text-slate-500 space-y-1">
+            <div className="font-mono text-slate-700">
+              {t(`Version ${catalog?.version ?? '—'} · 4-Layer Stack`, `版本 ${catalog?.version ?? '—'} · 4 层仿真栈`)}
+            </div>
+            <div className="tabular-nums">
+              {catalog
+                ? t(
+                    `${catalog.profiles.length} profiles · ${catalog.kernels.total_co_files} .co kernels`,
+                    `${catalog.profiles.length} 份基准配置 · ${catalog.kernels.total_co_files} 个 .co 算子`
+                  )
+                : t('Loading workspace...', '正在加载工作区...')}
+            </div>
           </div>
-          <div className="tabular-nums">
-            {catalog
-              ? t(
-                  `${catalog.profiles.length} profiles · ${catalog.kernels.total_co_files} .co kernels`,
-                  `${catalog.profiles.length} 份基准配置 · ${catalog.kernels.total_co_files} 个 .co 算子`
-                )
-              : t('Loading workspace...', '正在加载工作区...')}
-          </div>
-        </div>
+        )}
       </aside>
 
       {/* Mobile Drawer */}
@@ -824,8 +1031,7 @@ export function App() {
                   : t('Run simulation with current parameters', '按当前参数立即运行仿真')
               }
               onClick={() => {
-                setActiveTab('simulator');
-                runSimulation(simConfig);
+                requestRunSimulation(simConfig);
               }}
               className={`h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-white disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0 ${
                 activeFidelity.isFullCycle
@@ -898,9 +1104,15 @@ export function App() {
                   error={simError}
                   config={simConfig}
                   profileDefaults={PROFILE_DEFAULTS}
+                  preflightReport={preflightReport}
+                  preflightLoading={preflightLoading}
+                  allowMissingOpsConfirmed={allowMissingOpsConfirmed}
+                  expandTier2Signal={expandTier2Signal}
+                  onToggleAllowMissingOps={setAllowMissingOpsConfirmed}
+                  onRefreshPreflight={() => setPreflightNonce((n) => n + 1)}
                   onConfigChange={setSimConfig}
                   onResetDefaults={handleResetDefaults}
-                  onRun={runSimulation}
+                  onRun={requestRunSimulation}
                   onCancel={cancelSimulation}
                   onOpenStandaloneLayer={handleOpenStandaloneLayer}
                   onOpenResultsHistory={handleOpenResultsHistory}
@@ -1014,6 +1226,200 @@ export function App() {
           )}
         </main>
       </div>
+
+      {/* No-Image Launch Guard Modal */}
+      {noImageGuardOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
+          role="dialog"
+          aria-modal="true"
+          data-testid="no-image-guard-modal"
+        >
+          <div className="bg-white border border-slate-200 rounded-lg max-w-lg w-full p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    {t('No Docker Image Catalog Imported', '尚未导入离线 Docker 镜像信息')}
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-1">
+                    {t(
+                      'Full-Cycle simulation works best with an imported ROCm image catalog so real .co binaries and framework profiles stay aligned. If you prefer not to import an image, choose an alternative mode below:',
+                      '全周期仿真推荐在 L4 配置页导入离线 ROCm 镜像资产包，以对齐真实 .co 二进制与基准配置。如确认不导入镜像，请选择以下替代模式继续：'
+                    )}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label={t('Close', '关闭')}
+                onClick={() => setNoImageGuardOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5">
+              <button
+                type="button"
+                data-testid="guard-mode-builtin-co"
+                onClick={() => {
+                  const req = pendingRunReq ?? simConfig;
+                  setNoImageGuardOpen(false);
+                  setActiveTab('simulator');
+                  runSimulation(req);
+                }}
+                className="text-left p-3 border border-slate-200 rounded-md hover:border-slate-400 hover:bg-slate-50 transition-colors"
+              >
+                <div className="text-xs font-semibold text-slate-900">
+                  {t('Use Built-in 50 .co Kernel Library (Recommended Fallback)', '使用内置 50 个 .co 算子库继续仿真')}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  {t(
+                    'Keep Cycle fidelity and fall back to the bundled AITER .co binaries without an external Docker image.',
+                    '保留周期级仿真精度，使用平台内置的 50 个基础 AITER .co 算子直接运行。'
+                  )}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid="guard-mode-fast-analytic"
+                onClick={() => {
+                  const base = pendingRunReq ?? simConfig;
+                  const fastReq: SimulationRequest = {
+                    ...base,
+                    modes: {
+                      framework_graph: 'fast',
+                      kernel_isa: 'fast',
+                      microarch: 'fast',
+                      serving: 'fast',
+                    },
+                    io_mode: 'scalar',
+                    all_loops: false,
+                    with_microscope: false,
+                    strict_layer_trace: false,
+                    lockstep_layer: false,
+                  };
+                  setSimConfig(fastReq);
+                  setNoImageGuardOpen(false);
+                  setActiveTab('simulator');
+                  runSimulation(fastReq);
+                }}
+                className="text-left p-3 border border-slate-200 rounded-md hover:border-slate-400 hover:bg-slate-50 transition-colors"
+              >
+                <div className="text-xs font-semibold text-slate-900">
+                  {t('Switch to Fast Analytic Estimation Mode', '切换为快速解析估算模式（不依赖真实 .co）')}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  {t(
+                    'Runs L4–L1 analytical roofline & steady-state serving estimation in ~2 seconds with zero .co dependencies.',
+                    '以秒级解析模型估算全栈吞吐与延迟趋势，不依赖任何镜像或 .co 算子二进制。'
+                  )}
+                </div>
+              </button>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setNoImageGuardOpen(false);
+                  setActiveTab('simulator');
+                }}
+                className="px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
+              >
+                {t('Return to L4 to Import Image', '返回 L4 导入镜像')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Missing Operators Guard Modal */}
+      {missingOpsGuardOpen && preflightReport && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
+          role="dialog"
+          aria-modal="true"
+          data-testid="missing-ops-guard-modal"
+        >
+          <div className="bg-white border border-slate-200 rounded-lg max-w-lg w-full p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    {t(
+                      `${preflightReport.missing_ops.length} Missing .co Operator(s) Detected in Image`,
+                      `当前镜像存在 ${preflightReport.missing_ops.length} 个缺失 .co 算子`
+                    )}
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-1">
+                    {t(
+                      'Confirm whether to allow analytic fallback for these missing operators, or use Tier-2 secondary extraction in L4 to patch them first.',
+                      '请确认是否允许缺失算子使用回退估算继续仿真，或先在 L4 页内使用二次提取功能补齐缺失的 .co 二进制。'
+                    )}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label={t('Close', '关闭')}
+                onClick={() => setMissingOpsGuardOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="max-h-40 overflow-y-auto border border-slate-200 rounded-md divide-y divide-slate-100">
+              {preflightReport.missing_ops.map((op) => (
+                <div
+                  key={`${op.op_name}-${op.role}`}
+                  className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                >
+                  <span className="font-mono font-medium text-slate-900">{op.op_name}</span>
+                  <span className="text-[11px] text-slate-500 font-mono">
+                    {op.role} · {op.dtype} · {op.reason === 'index_only_no_packed_co' ? t('Index-only', '仅索引无 .co') : t('Missing', '缺失')}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                data-testid="guard-open-tier2-btn"
+                onClick={() => {
+                  setMissingOpsGuardOpen(false);
+                  setActiveTab('simulator');
+                  setExpandTier2Signal((n) => n + 1);
+                }}
+                className="px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
+              >
+                {t('Use Tier-2 Secondary Extraction in L4', '前往 L4 二次提取补齐')}
+              </button>
+              <button
+                type="button"
+                data-testid="guard-allow-missing-btn"
+                onClick={() => {
+                  const req = pendingRunReq ?? simConfig;
+                  setAllowMissingOpsConfirmed(true);
+                  setMissingOpsGuardOpen(false);
+                  setActiveTab('simulator');
+                  runSimulation(req);
+                }}
+                className="px-3.5 py-2 text-xs font-medium text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-md whitespace-nowrap"
+              >
+                {t('Allow Missing & Run Simulation', '确认允许缺失并继续仿真')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

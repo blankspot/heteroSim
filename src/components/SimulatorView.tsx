@@ -12,6 +12,7 @@ import {
 import type {
   ApiErrorState,
   CatalogResponse,
+  ImagePreflightReport,
   JobProgress,
   SimulationRequest,
   SimulationRunPayload,
@@ -20,7 +21,7 @@ import { validateSimulationConfig } from '../utils/simValidation';
 import { formatOrchestratorCli, parseOrchestratorCli } from '../utils/cliCodec';
 import { applyFidelityPresetToConfig } from '../utils/pipelineStages';
 import { SimulatorConfigPanel } from './SimulatorConfigPanel';
-import { PipelineStageTracker } from './PipelineStageTracker';
+import { LiveProgressMonitor } from './LiveProgressMonitor';
 import { translatePresetLabel, useI18n } from '../i18n/I18nContext';
 
 interface SimulatorViewProps {
@@ -32,6 +33,12 @@ interface SimulatorViewProps {
   error: ApiErrorState | null;
   config: SimulationRequest;
   profileDefaults: Record<string, Partial<SimulationRequest>>;
+  preflightReport: ImagePreflightReport | null;
+  preflightLoading: boolean;
+  allowMissingOpsConfirmed: boolean;
+  expandTier2Signal: number;
+  onToggleAllowMissingOps: (allowed: boolean) => void;
+  onRefreshPreflight: () => void;
   onConfigChange: (next: SimulationRequest) => void;
   onResetDefaults: () => void;
   onRun: (req: SimulationRequest) => void;
@@ -49,6 +56,12 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   error,
   config,
   profileDefaults,
+  preflightReport,
+  preflightLoading,
+  allowMissingOpsConfirmed,
+  expandTier2Signal,
+  onToggleAllowMissingOps,
+  onRefreshPreflight,
   onConfigChange,
   onResetDefaults,
   onRun,
@@ -456,8 +469,8 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
         </div>
       )}
 
-      {/* Full-Width 6-Stage Execution Pipeline Status Strip (Zero duplicate launch buttons) */}
-      <PipelineStageTracker
+      {/* Unified Real-Time Simulation Progress & Sweep Telemetry Monitor */}
+      <LiveProgressMonitor
         config={config}
         loading={loading}
         elapsedS={elapsedS}
@@ -468,7 +481,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
         onCancel={onCancel}
       />
 
-      {/* Full-Width 5-Layer Parameter Configuration Console */}
+      {/* Full-Width 4-Layer (L4–L1) Parameter Configuration Console */}
       <div className="w-full" data-testid="full-width-config-console">
         <SimulatorConfigPanel
           catalog={catalog}
@@ -478,6 +491,12 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           loading={loading}
           elapsedS={elapsedS}
           progress={progress}
+          preflightReport={preflightReport}
+          preflightLoading={preflightLoading}
+          allowMissingOpsConfirmed={allowMissingOpsConfirmed}
+          expandTier2Signal={expandTier2Signal}
+          onToggleAllowMissingOps={onToggleAllowMissingOps}
+          onRefreshPreflight={onRefreshPreflight}
           onConfigChange={onConfigChange}
           onResetDefaults={onResetDefaults}
           onRun={onRun}

@@ -30,6 +30,12 @@ import type {
 } from './src/types';
 import { buildIoConfigForGpu, getGpuPresetSpec } from './src/utils/hwPresets';
 import { resolveParallelGpuCount, validateHardwareAndIoFeasibility } from './src/utils/simValidation';
+import {
+  computeProgressEta,
+  evaluateImageCatalogCoverage,
+  type PreflightCatalogMeta,
+  type PreflightKernelEntry,
+} from './src/utils/imagePreflight';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = process.env.HETEROSIM_REPO_ROOT
@@ -848,6 +854,14 @@ function runPythonStreamed(
           if (typeof parsed.sim_calls === 'number') patch.sim_calls = parsed.sim_calls;
           if (typeof parsed.cache_hits === 'number') patch.cache_hits = parsed.cache_hits;
           if (typeof parsed.kernel === 'string') patch.last_kernel = parsed.kernel;
+          if (typeof parsed.overall_pct === 'number') patch.overall_pct = parsed.overall_pct;
+          if (typeof parsed.point_index === 'number') patch.point_index = parsed.point_index;
+          if (typeof parsed.total_points === 'number') patch.total_points = parsed.total_points;
+          if (typeof parsed.completed_points === 'number') patch.completed_points = parsed.completed_points;
+          if (typeof parsed.point_config === 'string') patch.point_config = parsed.point_config;
+          if (typeof parsed.point_pct === 'number') patch.point_pct = parsed.point_pct;
+          if (typeof parsed.graph_region === 'string') patch.graph_region = parsed.graph_region;
+          if (typeof parsed.point_elapsed_s === 'number') patch.point_elapsed_s = parsed.point_elapsed_s;
           opts.onProgress?.(patch);
         } catch {
           // Ignore malformed progress marker
@@ -943,6 +957,8 @@ interface InternalJob {
   status: AsyncJobStatus;
   startedAt: number;
   finishedAt?: number;
+  pointStartedAt: number;
+  completedPointDurationsS: number[];
   progress: JobProgress;
   result?: unknown;
   error?: { status: number; error: string; details?: string };
@@ -969,12 +985,33 @@ function pruneJobs(): void {
 
 function serializeJob(job: InternalJob) {
   const endTs = job.finishedAt ?? Date.now();
+  const totalElapsedS = Math.max(0, (endTs - job.startedAt) / 1000);
+  const pointElapsedS =
+    job.status === 'completed'
+      ? (job.progress.point_elapsed_s ?? totalElapsedS)
+      : Math.max(0, (endTs - job.pointStartedAt) / 1000);
+  const eta = computeProgressEta({
+    totalElapsedS,
+    pointElapsedS,
+    overallPct: job.status === 'completed' ? 100 : (job.progress.overall_pct ?? 2),
+    pointPct: job.status === 'completed' ? 100 : (job.progress.point_pct ?? 0),
+    completedPoints: job.progress.completed_points ?? 0,
+    totalPoints: job.progress.total_points ?? 1,
+    completedPointDurationsS: job.completedPointDurationsS,
+  });
   return {
     job_id: job.id,
     kind: job.kind,
     status: job.status,
-    elapsed_s: Math.round(((endTs - job.startedAt) / 1000) * 10) / 10,
-    progress: job.progress,
+    elapsed_s: Math.round(totalElapsedS * 10) / 10,
+    progress: {
+      ...job.progress,
+      overall_pct: eta.overallPct,
+      point_elapsed_s: eta.pointElapsedS,
+      point_eta_s: job.status === 'running' ? eta.pointEtaS : 0,
+      total_elapsed_s: eta.totalElapsedS,
+      total_eta_s: job.status === 'running' ? eta.totalEtaS : 0,
+    },
     ...(job.status === 'completed' ? { result: job.result } : {}),
     ...(job.status === 'failed' && job.error ? { error: job.error } : {}),
   };
@@ -997,15 +1034,24 @@ function startBackgroundJob<T>(
       existing.abortCtrl.abort();
     }
   }
+  const nowInit = Date.now();
   const job: InternalJob = {
     id: randomUUID(),
     kind,
     status: 'running',
-    startedAt: Date.now(),
+    startedAt: nowInit,
+    pointStartedAt: nowInit,
+    completedPointDurationsS: [],
     progress: {
       stage: 'Initializing pipeline',
       sim_calls: 0,
       cache_hits: 0,
+      overall_pct: 2,
+      point_index: 1,
+      total_points: 1,
+      completed_points: 0,
+      point_pct: 0,
+      graph_region: '初始化仿真环境与编排器',
       stage_history: [{ stage: 'Initializing pipeline', at_s: 0, sim_calls: 0, cache_hits: 0 }],
       recent_kernels: [],
     },
@@ -1015,12 +1061,32 @@ function startBackgroundJob<T>(
 
   const onProgress = (patch: Partial<JobProgress>) => {
     if (job.status !== 'running') return;
-    const elapsedS = Math.round(((Date.now() - job.startedAt) / 1000) * 10) / 10;
+    const nowTs = Date.now();
+    const elapsedS = Math.round(((nowTs - job.startedAt) / 1000) * 10) / 10;
     const prevStage = job.progress.stage;
     const nextStage = patch.stage ?? prevStage;
     const nextSimCalls = patch.sim_calls ?? job.progress.sim_calls;
     const nextCacheHits = patch.cache_hits ?? job.progress.cache_hits;
     const nextKernel = patch.last_kernel ?? job.progress.last_kernel;
+
+    if (
+      typeof patch.point_index === 'number' &&
+      patch.point_index !== job.progress.point_index &&
+      (patch.point_pct ?? 0) < 100
+    ) {
+      job.pointStartedAt = nowTs;
+    }
+    if (
+      typeof patch.point_elapsed_s === 'number' &&
+      patch.point_elapsed_s > 0.05 &&
+      (patch.point_pct ?? 0) >= 99.5
+    ) {
+      job.completedPointDurationsS.push(patch.point_elapsed_s);
+      if (job.completedPointDurationsS.length > 24) {
+        job.completedPointDurationsS.shift();
+      }
+      job.pointStartedAt = nowTs;
+    }
 
     const history = [...(job.progress.stage_history ?? [])];
     if (patch.stage && patch.stage !== prevStage) {
@@ -1047,9 +1113,16 @@ function startBackgroundJob<T>(
       if (recentKernels.length > 12) recentKernels.shift();
     }
 
+    // Keep overall_pct monotonically non-decreasing during normal progression
+    const mergedPct =
+      typeof patch.overall_pct === 'number'
+        ? Math.max(job.progress.overall_pct ?? 0, patch.overall_pct)
+        : (job.progress.overall_pct ?? 2);
+
     job.progress = {
       ...job.progress,
       ...patch,
+      overall_pct: mergedPct,
       stage: nextStage,
       sim_calls: nextSimCalls,
       cache_hits: nextCacheHits,
@@ -4439,6 +4512,70 @@ print(json.dumps({"entries": entries}))
         return copy;
       });
       res.json({ catalog: { ...cat, catalog_id: resolved.catalogId, is_builtin: false }, entries: safeEntries });
+    } catch {
+      res.status(404).json({ error: `Image catalog '${resolved.catalogId}' not found.` });
+    }
+  });
+
+  app.get('/api/image-catalogs/:id/preflight', async (req, res) => {
+    const rawId = String(req.params.id || '').trim();
+    const model = sanitizeSafeText(req.query.model, 128) || 'deepseek-r1-671b';
+    const parallel = sanitizeSafeText(req.query.parallel, 64) || 'ep8';
+    const precision = sanitizeSafeText(req.query.precision, 32) || 'auto';
+    const framework = sanitizeSafeText(req.query.framework, 32) || 'sglang';
+
+    let profiles: Array<{ profile_id: string; framework?: string; gpu?: string; model?: string; provenance?: { framework?: string; hardware?: string; docker_image?: string } }> = [];
+    try {
+      const catResp = await buildCatalog();
+      profiles = (catResp.profiles ?? []).map((p) => ({
+        profile_id: p.profile_id,
+        framework: p.framework,
+        gpu: typeof p.raw?.gpu === 'string' ? p.raw.gpu : undefined,
+        model: typeof p.raw?.model === 'string' ? p.raw.model : undefined,
+        provenance: p.provenance as { framework?: string; hardware?: string; docker_image?: string } | undefined,
+      }));
+    } catch {
+      // keep empty fallback
+    }
+
+    if (rawId === 'builtin') {
+      try {
+        const py = `
+import json
+from modules.kernel_isa.src.kernel_store import KernelStore
+store = KernelStore.load(include_builtin=True)
+entries = [e.to_dict() for e in store.entries]
+print(json.dumps({"entries": entries}))
+`;
+        const { stdout } = await runPython(['-c', py], 15_000);
+        const parsed = JSON.parse(stdout.trim()) as { entries: PreflightKernelEntry[] };
+        const meta: PreflightCatalogMeta = {
+          catalog_id: 'builtin',
+          is_builtin: true,
+          image_ref: 'HeteroSim Built-in AITER .co Library (gfx942 + gfx950)',
+          framework: 'sglang',
+          gfx_arch: 'gfx942',
+        };
+        res.json(evaluateImageCatalogCoverage(meta, parsed.entries ?? [], { model, parallel, precision, framework }, profiles));
+        return;
+      } catch (err) {
+        res.status(500).json({ error: 'Failed to preflight built-in KernelStore', details: String(err) });
+        return;
+      }
+    }
+
+    const resolved = resolveSafeImageCatalogDir(rawId);
+    if (!resolved) {
+      res.status(400).json({ error: 'Invalid catalog id' });
+      return;
+    }
+    try {
+      const cat = JSON.parse(await fs.readFile(path.join(resolved.absDir, 'image_catalog.json'), 'utf-8')) as PreflightCatalogMeta;
+      const ks = JSON.parse(await fs.readFile(path.join(resolved.absDir, 'kernel_store.json'), 'utf-8')) as {
+        entries?: PreflightKernelEntry[];
+      };
+      const meta: PreflightCatalogMeta = { ...cat, catalog_id: resolved.catalogId, is_builtin: false };
+      res.json(evaluateImageCatalogCoverage(meta, Array.isArray(ks.entries) ? ks.entries : [], { model, parallel, precision, framework }, profiles));
     } catch {
       res.status(404).json({ error: `Image catalog '${resolved.catalogId}' not found.` });
     }

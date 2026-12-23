@@ -635,6 +635,14 @@ def run_stage_4d_scaleup_io(
         except Exception as exc:
             perfetto_path = f"error:{type(exc).__name__}:{exc}"
 
+    comm_blocking_tl = None
+    try:
+        from modules.kernel_isa.src.comm_timeline import build_stage4d_comm_timeline
+        from modules.kernel_isa.src.io_modeling_studio import IoStudyConfig
+        comm_blocking_tl = build_stage4d_comm_timeline(study, IoStudyConfig.from_dict(io_cfg))
+    except Exception:
+        comm_blocking_tl = None
+
     res = study.get("result") or {}
     return {
         "hardware_id": io_cfg["hardware_id"],
@@ -649,6 +657,7 @@ def run_stage_4d_scaleup_io(
         "io_study_path": study_path,
         "perfetto_path": perfetto_path,
         "accounting_role": "scaleup_io_architecture_study_single_source",
+        "comm_blocking_timeline": comm_blocking_tl,
     }
 
 

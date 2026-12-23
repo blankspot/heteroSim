@@ -11,6 +11,9 @@ Produces:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import sys
 import time
 from typing import Any, Dict, List, Optional
 
@@ -28,6 +31,17 @@ from .pd_disagg import DisaggregatedPDServingModel
 from .step_oracle import HeteroSimStepOracle
 
 
+def _emit_serving_progress(**fields: Any) -> None:
+    if os.environ.get("HETEROSIM_PROGRESS") != "1":
+        return
+    try:
+        payload = {k: v for k, v in fields.items() if v is not None}
+        sys.stderr.write(f"__HSIM_PROGRESS__ {json.dumps(payload, ensure_ascii=False)}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
 def run_serving_simulation(
     bundle: FrameworkBundle,
     workload: WorkloadSpec,
@@ -43,6 +57,7 @@ def run_serving_simulation(
     prefill_parallel: str = "",
     decode_parallel: str = "",
     kv_transfer_mode: str = "layer_pipelined",
+    progress_meta: Optional[Dict[str, Any]] = None,
 ) -> ServingMetricsReport:
     m = validate_mode(mode, "serving")
     dep_mode = str(deployment_mode or "colocated").lower().strip()
@@ -91,8 +106,26 @@ def run_serving_simulation(
         pd_model.d_oracle.multi_stream_overlap = bool(multi_stream_overlap)
 
         eval_concs = [max(1, int(round(max(1.0, float(workload.qps)) * 8)))] if is_open_loop else concurrencies
+        pmeta = progress_meta or {}
+        point_offset = int(pmeta.get("point_offset", 0))
+        total_points = max(1, int(pmeta.get("total_points", len(eval_concs))))
+        bucket_tag = str(pmeta.get("bucket_label") or f"ISL {workload.isl} / OSL {workload.osl}")
         results: List[Dict[str, Any]] = []
         for idx, conc in enumerate(eval_concs):
+            pt_idx = point_offset + idx + 1
+            pt_cfg = f"{bucket_tag} · " + (f"QPS={float(workload.qps):g}" if is_open_loop else f"C={int(conc)}")
+            pt_t0 = time.perf_counter()
+            base_pct = 15.0 + 73.0 * ((pt_idx - 1) / float(total_points))
+            _emit_serving_progress(
+                stage=f"L4 PD-Disagg · {pt_cfg}",
+                graph_region="Prefill 实例 + KV RDMA 传输 + Decode 实例计算图评估",
+                point_index=pt_idx,
+                total_points=total_points,
+                completed_points=pt_idx - 1,
+                point_config=pt_cfg,
+                point_pct=10.0,
+                overall_pct=round(base_pct, 1),
+            )
             per_inst_conc = max(1, int(round(float(conc) / float(pd_model.num_d_inst))))
             pd_res = pd_model.run(
                 decode_concurrency_per_inst=per_inst_conc,
@@ -100,6 +133,16 @@ def run_serving_simulation(
                 osl=workload.osl,
                 prefix_hit_rate=workload.prefix_hit_rate,
                 include_network_detail=(idx == 0),
+            )
+            _emit_serving_progress(
+                graph_region="PD 分离扫描点汇总完成",
+                point_index=pt_idx,
+                total_points=total_points,
+                completed_points=pt_idx,
+                point_config=pt_cfg,
+                point_pct=100.0,
+                point_elapsed_s=round(time.perf_counter() - pt_t0, 2),
+                overall_pct=round(15.0 + 73.0 * (pt_idx / float(total_points)), 1),
             )
             itl_ms = float(pd_res["tpot_ms"])
             ttft_ms = float(pd_res["ttft_ms"])
@@ -213,7 +256,35 @@ def run_serving_simulation(
                 topology=topology,
             )
 
-        def _eval_point(conc: int):
+        pmeta = progress_meta or {}
+        point_offset = int(pmeta.get("point_offset", 0))
+        local_points = 1 if is_open_loop else max(1, len(concurrencies))
+        total_points = max(1, int(pmeta.get("total_points", local_points)))
+        bucket_tag = str(pmeta.get("bucket_label") or f"ISL {workload.isl} / OSL {workload.osl}")
+        completed_counter = [point_offset]
+
+        def _eval_point(args_tuple):
+            local_idx, conc = args_tuple
+            pt_idx = point_offset + local_idx + 1
+            pt_cfg = f"{bucket_tag} · " + (f"QPS={float(workload.qps):g}" if is_open_loop else f"C={int(conc)}")
+            pt_t0 = time.perf_counter()
+            base_pct = 15.0 + 73.0 * (min(completed_counter[0], total_points - 1) / float(total_points))
+            has_moe = int((bundle.model_spec or {}).get("num_routed_experts", 0) or 0) > 1
+            graph_desc = (
+                "Prefill/Decode 全层计算图（MLA 注意力 → MoE 路由 + MORI EP 通信）"
+                if has_moe
+                else "Prefill/Decode 全层计算图（Attention → FFN + All-Reduce 通信）"
+            )
+            _emit_serving_progress(
+                stage=f"L4 Serving ({m}) · {pt_cfg}",
+                graph_region=graph_desc,
+                point_index=pt_idx,
+                total_points=total_points,
+                completed_points=completed_counter[0],
+                point_config=pt_cfg,
+                point_pct=12.0,
+                overall_pct=round(base_pct, 1),
+            )
             eng = _make_engine()
             if is_open_loop and workload.num_requests <= 0:
                 n_req = max(64, min(1024, int(round(max(1.0, float(workload.qps)) * 16))))
@@ -238,6 +309,18 @@ def run_serving_simulation(
             res["output_tok_s"] = round(res["out_tok_s_gpu"] * eff_gpus, 3)
             res["serving_mode"] = m
             res["deployment_mode"] = "colocated"
+            completed_counter[0] = min(total_points, completed_counter[0] + 1)
+            done_pct = 15.0 + 73.0 * (completed_counter[0] / float(total_points))
+            _emit_serving_progress(
+                graph_region=f"扫描点 {pt_idx}/{total_points} 调度收敛（已完成 {int(res.get('steps', 0))} 步）",
+                point_index=pt_idx,
+                total_points=total_points,
+                completed_points=completed_counter[0],
+                point_config=pt_cfg,
+                point_pct=100.0,
+                point_elapsed_s=round(time.perf_counter() - pt_t0, 2),
+                overall_pct=round(done_pct, 1),
+            )
             return res, eng.hbm_budget
 
         plan = getattr(oracle, "resource_plan", None)
@@ -245,12 +328,13 @@ def run_serving_simulation(
 
         if is_open_loop:
             qps_hint = max(1, int(round(max(1.0, float(workload.qps)) * 8)))
-            pairs = [_eval_point(qps_hint)]
+            pairs = [_eval_point((0, qps_hint))]
         elif oracle_mode == "cycle" and len(concurrencies) > 1 and sweep_workers > 1:
+            indexed = list(enumerate(concurrencies))
             with ThreadPoolExecutor(max_workers=min(sweep_workers, len(concurrencies))) as pool:
-                pairs = list(pool.map(_eval_point, concurrencies))
+                pairs = list(pool.map(_eval_point, indexed))
         else:
-            pairs = [_eval_point(conc) for conc in concurrencies]
+            pairs = [_eval_point((i, conc)) for i, conc in enumerate(concurrencies)]
 
         results = [p[0] for p in pairs]
         hbm_budget = pairs[0][1] if pairs else _make_engine().hbm_budget

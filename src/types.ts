@@ -212,6 +212,120 @@ export interface JobProgress {
   last_kernel?: string;
   stage_history?: JobStageLogEntry[];
   recent_kernels?: string[];
+  overall_pct?: number;
+  point_index?: number;
+  total_points?: number;
+  completed_points?: number;
+  point_config?: string;
+  point_pct?: number;
+  graph_region?: string;
+  point_elapsed_s?: number;
+  point_eta_s?: number | null;
+  total_elapsed_s?: number;
+  total_eta_s?: number | null;
+}
+
+export interface ImagePreflightMissingOp {
+  op_name: string;
+  role: string;
+  dtype: string;
+  reason: string;
+  priority: 'critical' | 'recommended';
+}
+
+export interface ImagePreflightReport {
+  catalog_id: string;
+  is_builtin: boolean;
+  image_ref: string;
+  framework: string;
+  gfx_arch: string;
+  matched_profile_id: string | null;
+  matched_profile_reason?: string;
+  required_count: number;
+  covered_count: number;
+  missing_ops: ImagePreflightMissingOp[];
+  tier2_cmd?: string;
+}
+
+export type CommPhaseCategory =
+  | 'compute_pack'
+  | 'queue_wait'
+  | 'io_flight'
+  | 'sync_block'
+  | 'overlap_hidden';
+
+export interface CommTimelineSegment {
+  id: string;
+  label: string;
+  category: CommPhaseCategory;
+  lane: 'compute' | 'io_queue' | 'sync_block';
+  start_us: number;
+  end_us: number;
+  dur_us: number;
+  cycles?: number;
+  queue_cycles?: number;
+  stall_event_cycles?: number;
+  fence_wb_lines?: number;
+  remote_bytes?: number;
+  detail?: string;
+}
+
+export interface CommTimelineRankTrack {
+  rank: number;
+  node_id: number;
+  total_us: number;
+  compute_pack_us: number;
+  queue_wait_us: number;
+  io_flight_us: number;
+  sync_block_us: number;
+  overlap_hidden_us: number;
+  arrival_skew_us: number;
+  vc0_queue_cycles?: number;
+  vc1_queue_cycles?: number;
+  segments: CommTimelineSegment[];
+}
+
+export interface CommTimelineFlowEdge {
+  id: string;
+  from_rank: number;
+  to_rank: number;
+  start_us: number;
+  end_us: number;
+  kind: 'collective_send' | 'straggler_wake' | 'rdma_transfer';
+  label: string;
+}
+
+export interface CommBlockingOpTimeline {
+  op_id: string;
+  op_name: string;
+  protocol: string;
+  layer_label?: string;
+  total_us: number;
+  compute_pack_us: number;
+  queue_wait_us: number;
+  io_flight_us: number;
+  sync_block_us: number;
+  overlap_hidden_us: number;
+  max_arrival_skew_us: number;
+  bottleneck_class: 'link_queue' | 'barrier_skew' | 'fabric_flight' | 'compute_bound';
+  bottleneck_summary: string;
+  remote_bytes_per_rank: number;
+  ranks: CommTimelineRankTrack[];
+  flows: CommTimelineFlowEdge[];
+  counters?: {
+    timestamps_us: number[];
+    fabric_bw_gbps: number[];
+    queue_depth: number[];
+    l2_mall_hit_pct: number[];
+  };
+}
+
+export interface CommBlockingTimelinePayload {
+  schema?: string;
+  source: 'stage_4d_io' | 'stage_4e_lockstep';
+  hardware_id?: string;
+  num_ranks: number;
+  operators: CommBlockingOpTimeline[];
 }
 
 export type AsyncJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
@@ -884,6 +998,7 @@ export interface MicroscopeStage4dItem {
   io_study_path?: string;
   perfetto_path?: string;
   accounting_role?: string;
+  comm_blocking_timeline?: CommBlockingTimelinePayload | null;
 }
 
 export interface MicroscopePointReport {
@@ -1038,6 +1153,7 @@ export interface LockstepLayerReport {
   kernels: LockstepKernelSummary[];
   records: LockstepKernelGpuRecord[];
   phases?: Record<string, LockstepLayerReport>;
+  comm_blocking_timeline?: CommBlockingTimelinePayload | null;
   closed_loop?: boolean;
   closed_loop_l4?: {
     enabled?: boolean;

@@ -11,6 +11,7 @@ import type {
   CatalogResponse,
   CustomProfileOverrides,
   ImageCatalogSummary,
+  ImagePreflightReport,
   JobProgress,
   KvDtypeOption,
   LayerMode,
@@ -54,6 +55,7 @@ import {
   resolveGlobalClusterGpus,
 } from '../utils/lockstepLayers';
 import { L1MicroarchConfigSection } from './L1MicroarchConfigSection';
+import { L4ImageImportSection } from './L4ImageImportSection';
 import { useI18n } from '../i18n/I18nContext';
 
 export const DEFAULT_CUSTOM_PROFILE: CustomProfileOverrides = {
@@ -102,8 +104,7 @@ export function profileEntryToCustomOverrides(entry?: ProfileEntry): CustomProfi
 }
 
 const SUBMENU_TABS: Array<{ id: ConfigLayerTab; short: string; label: string; labelZh: string }> = [
-  { id: 'overall', short: 'Sys', label: 'Overall', labelZh: '全局' },
-  { id: 'l4', short: 'L4', label: 'Serving', labelZh: '推理服务' },
+  { id: 'l4', short: 'L4', label: 'Serving & Global', labelZh: '推理服务与全局' },
   { id: 'l3', short: 'L3', label: 'Framework', labelZh: '框架图' },
   { id: 'l2', short: 'L2', label: 'Kernel ISA', labelZh: '算子 ISA' },
   { id: 'l1', short: 'L1', label: 'Microarch', labelZh: '微架构' },
@@ -177,6 +178,12 @@ interface SimulatorConfigPanelProps {
   loading: boolean;
   elapsedS: number;
   progress: JobProgress | null;
+  preflightReport?: ImagePreflightReport | null;
+  preflightLoading?: boolean;
+  allowMissingOpsConfirmed?: boolean;
+  expandTier2Signal?: number;
+  onToggleAllowMissingOps?: (allowed: boolean) => void;
+  onRefreshPreflight?: () => void;
   onConfigChange: (next: SimulationRequest) => void;
   onResetDefaults: () => void;
   onRun: (req: SimulationRequest) => void;
@@ -191,18 +198,31 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
   loading,
   elapsedS,
   progress,
+  preflightReport = null,
+  preflightLoading = false,
+  allowMissingOpsConfirmed = false,
+  expandTier2Signal = 0,
+  onToggleAllowMissingOps,
+  onRefreshPreflight,
   onConfigChange,
   onResetDefaults,
   onRun,
   onCancel,
 }) => {
   const { isZh, t } = useI18n();
-  const [activeLayer, setActiveLayer] = useState<ConfigLayerTab>('overall');
+  const [activeLayer, setActiveLayer] = useState<ConfigLayerTab>('l4');
   const [imageCatalogs, setImageCatalogs] = useState<ImageCatalogSummary[]>([]);
+  const [imageCatalogNonce, setImageCatalogNonce] = useState(0);
   const [concText, setConcText] = useState(config.concurrencies.join(', '));
   const [qpsText, setQpsText] = useState(
     (config.qps_points && config.qps_points.length > 0 ? config.qps_points : [config.qps]).join(', ')
   );
+
+  useEffect(() => {
+    if (expandTier2Signal > 0) {
+      setActiveLayer('l4');
+    }
+  }, [expandTier2Signal]);
 
   useEffect(() => {
     let active = true;
@@ -217,7 +237,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
     return () => {
       active = false;
     };
-  }, [activeLayer, config.image_catalog_id]);
+  }, [activeLayer, config.image_catalog_id, imageCatalogNonce]);
 
   const concKey = config.concurrencies.join(', ');
   useEffect(() => {
@@ -380,7 +400,11 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
   };
 
   const issueCountForTab = (tab: ConfigLayerTab) =>
-    issues.filter((i) => i.layer === tab && i.severity !== 'info').length;
+    issues.filter(
+      (i) =>
+        (tab === 'l4' ? i.layer === 'l4' || i.layer === 'overall' : i.layer === tab) &&
+        i.severity !== 'info'
+    ).length;
 
   const selectedProfileObj = catalog.profiles.find((p) => p.profile_id === config.profile);
 
@@ -393,18 +417,18 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
       <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
         <div>
           <h2 className="text-sm font-semibold text-slate-900">
-            {t('5-Layer Parameter Console', '5 层参数配置控制台')}
+            {t('4-Layer Parameter Console (L4–L1)', '4 层参数配置控制台 (L4–L1)')}
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
             {config.input_source === 'public'
-              ? t('Public benchmark profile with optional reference overlay', '公开基准配置（支持自动叠加实测基线）')
+              ? t('Public benchmark profile aligned with imported image catalog', '公开基准配置（默认与已导入镜像资产保持一致）')
               : t('Custom environment & workload sweep (trend-only, no public baseline)', '自定义环境与负载扫描（纯趋势仿真，无公开基线）')}
           </p>
         </div>
         <button
           type="button"
           onClick={onResetDefaults}
-          title={t('Reset all 5 layers to defaults', '重置全部 5 层参数为默认值')}
+          title={t('Reset all 4 layers to defaults', '重置全部 4 层参数为默认值')}
           className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md whitespace-nowrap"
         >
           <RotateCcw className="w-3.5 h-3.5" />
@@ -412,11 +436,11 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
         </button>
       </div>
 
-      {/* 5-Layer Submenu Navigation */}
+      {/* 4-Layer Submenu Navigation (L4 Merged with Global -> L3 -> L2 -> L1) */}
       <div
         role="tablist"
         aria-label={t('Simulation configuration layers', '仿真配置分层')}
-        className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 grid grid-cols-5 gap-1"
+        className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 grid grid-cols-4 gap-1"
       >
         {SUBMENU_TABS.map((tab) => {
           const active = activeLayer === tab.id;
@@ -446,9 +470,28 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
 
       {/* Layer Form Body */}
       <div className="p-5 space-y-4">
-        {/* ======================== TAB 1: OVERALL / SYSTEM ======================== */}
-        {activeLayer === 'overall' && (
-          <div className="space-y-4">
+        {/* ======================== TAB 1: L4 UNIFIED (IMAGE + GLOBAL + SERVING) ======================== */}
+        {activeLayer === 'l4' && (
+          <div className="space-y-5">
+            {/* Offline Docker Image Import & Missing-Op Guard + Inline Tier-2 Extraction */}
+            <L4ImageImportSection
+              imageCatalogs={imageCatalogs}
+              activeCatalogId={config.image_catalog_id ?? ''}
+              targetArch={config.gpu}
+              preflightReport={preflightReport}
+              preflightLoading={preflightLoading}
+              allowMissingOpsConfirmed={allowMissingOpsConfirmed}
+              expandTier2Signal={expandTier2Signal}
+              onSelectCatalog={(catalogId) =>
+                onConfigChange({ ...config, image_catalog_id: catalogId })
+              }
+              onRefreshCatalogs={() => setImageCatalogNonce((n) => n + 1)}
+              onRefreshPreflight={() => onRefreshPreflight?.()}
+              onToggleAllowMissingOps={(allowed) => onToggleAllowMissingOps?.(allowed)}
+            />
+
+            {/* Global System, Benchmark Profile, Model & Fidelity Matrix */}
+            <div className="space-y-4">
             {/* Input Source Switch: Public Profile vs Custom Environment */}
             <div>
               <span className="block text-xs font-medium text-slate-700 mb-1.5">
@@ -967,6 +1010,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   </div>
                 )}
               </div>
+            </div>
             </div>
           </div>
         )}
@@ -2007,9 +2051,9 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
           />
         )}
 
-        {/* ======================== TAB 5: L4 SERVING WORKLOAD ======================== */}
+        {/* ======================== L4 SERVING WORKLOAD SECTION (MERGED IN L4 TAB) ======================== */}
         {activeLayer === 'l4' && (
-          <div className="space-y-4">
+          <div className="pt-5 border-t border-slate-200 space-y-4">
             <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
               <div>
                 <div className="text-xs font-semibold text-slate-900">
@@ -2240,13 +2284,9 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     <span className="text-[11px] font-medium text-slate-700">
                       ISL / OSL Matrix ({activeBuckets.length} buckets)
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setActiveLayer('overall')}
-                      className="text-[11px] font-medium text-rose-700 hover:underline whitespace-nowrap"
-                    >
-                      Edit in Overall
-                    </button>
+                    <span className="text-[11px] font-mono text-slate-500 whitespace-nowrap">
+                      {t('Configured above in L4', '已在上方负载桶配置')}
+                    </span>
                   </div>
                   <div className="mt-1 text-[11px] font-mono text-slate-600 tabular-nums truncate">
                     {activeBuckets.map((b) => `${b.isl}/${b.osl}`).join(' · ')}

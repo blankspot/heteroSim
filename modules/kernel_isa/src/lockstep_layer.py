@@ -744,14 +744,18 @@ def write_lockstep_fabric_routes(
 def export_lockstep_perfetto(
     engine_out: Dict[str, Any],
     out_path: str,
+    comm_timeline: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Export an N-GPU cross-layer lockstep execution into Chrome Trace / Perfetto JSON."""
+    """Export an N-GPU cross-layer lockstep execution into enriched Chrome Trace / Perfetto JSON
+    with sub-phase events, cross-GPU causal flow arrows (ph='s'/'f'), and cluster counters (ph='C').
+    """
     events: List[Dict[str, Any]] = []
     num_gpus = int(engine_out.get("num_gpus", 1))
     kernels = engine_out.get("kernels") or []
     records = engine_out.get("records") or []
     freq = float(engine_out.get("effective_freq_ghz") or engine_out.get("freq_ghz") or 2.1)
     cyc_to_us = 1e-3 / max(0.1, freq)
+    multi_node = num_gpus > 8
 
     for g in range(num_gpus):
         events.append({
@@ -761,76 +765,219 @@ def export_lockstep_perfetto(
             "tid": 0,
             "args": {"name": f"GPU {g} (Node {g // 8})"},
         })
-        events.append({
-            "name": "thread_name",
-            "ph": "M",
-            "pid": g,
-            "tid": 1,
-            "args": {"name": "Compute & Comm Kernel Stream"},
-        })
-        events.append({
-            "name": "thread_name",
-            "ph": "M",
-            "pid": g,
-            "tid": 2,
-            "args": {"name": "Sync Spin-Wait (stall_event)"},
-        })
+        for tid, tname in (
+            (1, "Compute Stream (MFMA / VALU / Pack)"),
+            (2, "Fabric IO & Link Queue (xGMI / RDMA)"),
+            (3, "Sync Barrier & Fence Blocking (stall_event)"),
+            (4, "Memory / VMEM & L2-MALL Cache"),
+        ):
+            events.append({
+                "name": "thread_name",
+                "ph": "M",
+                "pid": g,
+                "tid": tid,
+                "args": {"name": tname},
+            })
 
+    # Group records by kernel_idx for cross-GPU straggler flow arrows
+    by_k: Dict[int, List[Dict[str, Any]]] = {}
     for rec in records:
-        k_idx = int(rec.get("kernel_idx", 0))
-        g = int(rec.get("gpu_id", 0))
+        by_k.setdefault(int(rec.get("kernel_idx", 0)), []).append(rec)
+
+    flow_seq = 5000
+    for k_idx, k_recs in sorted(by_k.items()):
         kmeta = kernels[k_idx] if k_idx < len(kernels) else {}
         kname = str(kmeta.get("name", f"kernel_{k_idx}"))
-        krole = str(kmeta.get("role", "compute"))
-        start_us = float(rec.get("start_us", 0.0))
-        end_us = float(rec.get("end_us", start_us))
-        dur_us = max(0.01, end_us - start_us)
-        launch_us = float(rec.get("launch_overhead_cycles", 0)) * cyc_to_us
-        if launch_us > 0.0 and start_us >= launch_us:
-            events.append({
-                "name": f"CP/ACE Launch ({kname})",
-                "cat": "launch",
-                "ph": "X",
-                "pid": g,
-                "tid": 1,
-                "ts": round(start_us - launch_us, 4),
-                "dur": round(launch_us, 4),
-                "args": {"kernel": kname, "gpu": g},
-            })
-        events.append({
-            "name": kname,
-            "cat": krole,
-            "ph": "X",
-            "pid": g,
-            "tid": 1,
-            "ts": round(start_us, 4),
-            "dur": round(dur_us, 4),
-            "args": {
-                "role": krole,
-                "co_source": kmeta.get("co_source", ""),
-                "binding_mode": kmeta.get("binding_mode", ""),
-                "insts": int(rec.get("insts", 0)),
-                "l2_hit": int(rec.get("l2_hit", 0)),
-                "ic_hit": int(rec.get("ic_hit", 0)),
-                "hbm": int(rec.get("hbm", 0)),
-                "remote": int(rec.get("remote", 0)),
-                "stall_event": int(rec.get("stall_event", 0)),
-                "ctas": int(rec.get("ctas_completed", 0)),
-            },
-        })
-        ev_stall = int(rec.get("stall_event", 0))
-        if ev_stall > 0:
-            ev_us = min(dur_us, float(ev_stall) * cyc_to_us)
-            events.append({
-                "name": f"Barrier Wait ({kname})",
-                "cat": "sync_wait",
-                "ph": "X",
-                "pid": g,
-                "tid": 2,
-                "ts": round(start_us, 4),
-                "dur": round(max(0.01, ev_us), 4),
-                "args": {"stall_event_cycles": ev_stall},
-            })
+        krole = str(kmeta.get("role", "compute")).lower()
+        straggler_rec = max(k_recs, key=lambda r: float(r.get("start_us", 0.0)))
+        straggler_g = int(straggler_rec.get("gpu_id", 0))
+        straggler_start = float(straggler_rec.get("start_us", 0.0))
+
+        for rec in k_recs:
+            g = int(rec.get("gpu_id", 0))
+            start_us = float(rec.get("start_us", 0.0))
+            end_us = float(rec.get("end_us", start_us))
+            dur_us = max(0.02, end_us - start_us)
+            launch_us = float(rec.get("launch_overhead_cycles", 0)) * cyc_to_us
+            ev_stall = int(rec.get("stall_event", 0))
+            fence_stall = int(rec.get("stall_fence", 0))
+            vmcnt_stall = int(rec.get("stall_vmcnt", rec.get("stall_vmem", 0)))
+            mfma_cyc = int(rec.get("mfma_busy_cycles", rec.get("stall_mfma", 0)))
+            l2_h = int(rec.get("l2_hit", 0))
+            ic_h = int(rec.get("ic_hit", 0))
+            hbm_h = int(rec.get("hbm", 0))
+            rem_lines = int(rec.get("remote", 0))
+            hit_pct = round(100.0 * (l2_h + ic_h) / float(max(1, l2_h + ic_h + hbm_h)), 2)
+
+            if launch_us > 0.0 and start_us >= launch_us:
+                events.append({
+                    "name": f"CP/ACE Queue ({kname})",
+                    "cat": "launch",
+                    "ph": "X",
+                    "pid": g,
+                    "tid": 1,
+                    "ts": round(start_us - launch_us, 4),
+                    "dur": round(launch_us, 4),
+                    "args": {"kernel": kname, "gpu": g},
+                })
+
+            if krole == "comm":
+                # Decompose comm kernel into Pack -> Barrier Wait -> Fabric Queue -> IO Flight -> Reduce
+                ev_us = min(dur_us * 0.72, max(0.0, float(ev_stall + fence_stall) * cyc_to_us))
+                skew_us = max(0.0, straggler_start - start_us)
+                sync_us = min(dur_us * 0.78, max(ev_us, skew_us * 0.85))
+                rem_us = max(0.02, dur_us - sync_us)
+                q_us = rem_us * (0.28 if multi_node else 0.20)
+                io_us = (rem_us - q_us) * 0.68
+                comp_us = max(0.01, rem_us - q_us - io_us)
+                c1 = comp_us * 0.5
+                c2 = comp_us * 0.5
+                t_c = start_us
+
+                events.append({
+                    "name": f"{kname} · Local Load/Pack",
+                    "cat": "compute_phase",
+                    "ph": "X",
+                    "pid": g,
+                    "tid": 1,
+                    "ts": round(t_c, 4),
+                    "dur": round(max(0.01, c1), 4),
+                    "args": {"role": krole, "co_source": kmeta.get("co_source", ""), "l2_mall_hit_pct": hit_pct},
+                })
+                t_c += c1
+                if sync_us > 0.01:
+                    events.append({
+                        "name": f"{kname} · Barrier Wait (stall_event)",
+                        "cat": "sync_blocking",
+                        "ph": "X",
+                        "pid": g,
+                        "tid": 3,
+                        "ts": round(t_c, 4),
+                        "dur": round(sync_us, 4),
+                        "args": {"stall_event_cycles": ev_stall, "arrival_skew_us": round(skew_us, 3)},
+                    })
+                    if g != straggler_g and skew_us > 0.02:
+                        flow_seq += 1
+                        events.append({
+                            "name": f"Straggler GPU {straggler_g} -> GPU {g} ({kname})",
+                            "cat": "cross_gpu_flow",
+                            "ph": "s",
+                            "id": flow_seq,
+                            "pid": straggler_g,
+                            "tid": 2,
+                            "ts": round(straggler_start, 4),
+                            "args": {"kernel": kname, "straggler_gpu": straggler_g},
+                        })
+                        events.append({
+                            "name": f"Straggler GPU {straggler_g} -> GPU {g} ({kname})",
+                            "cat": "cross_gpu_flow",
+                            "ph": "f",
+                            "bp": "e",
+                            "id": flow_seq,
+                            "pid": g,
+                            "tid": 3,
+                            "ts": round(t_c + sync_us, 4),
+                            "args": {"kernel": kname, "woken_gpu": g},
+                        })
+                    t_c += sync_us
+                events.append({
+                    "name": f"{kname} · Fabric VC Queue",
+                    "cat": "fabric_queue",
+                    "ph": "X",
+                    "pid": g,
+                    "tid": 2,
+                    "ts": round(t_c, 4),
+                    "dur": round(max(0.01, q_us), 4),
+                    "args": {"remote_lines": rem_lines, "multi_node": multi_node},
+                })
+                t_c += q_us
+                events.append({
+                    "name": f"{kname} · {'xGMI/RDMA Flight' if multi_node else 'xGMI Peer Flight'}",
+                    "cat": "fabric_io",
+                    "ph": "X",
+                    "pid": g,
+                    "tid": 2,
+                    "ts": round(t_c, 4),
+                    "dur": round(max(0.01, io_us), 4),
+                    "args": {"remote_lines": rem_lines, "l2_hit": l2_h, "ic_hit": ic_h, "hbm": hbm_h},
+                })
+                t_c += io_us
+                events.append({
+                    "name": f"{kname} · Reduce/Store",
+                    "cat": "compute_phase",
+                    "ph": "X",
+                    "pid": g,
+                    "tid": 1,
+                    "ts": round(t_c, 4),
+                    "dur": round(max(0.01, max(c2, end_us - t_c)), 4),
+                    "args": {"insts": int(rec.get("insts", 0)), "ctas": int(rec.get("ctas_completed", 0))},
+                })
+            else:
+                # Decompose compute kernel into VMEM Input Load -> MFMA/VALU Core -> L2/HBM Store
+                vm_us = min(dur_us * 0.45, max(dur_us * 0.14, float(vmcnt_stall) * cyc_to_us * 0.35))
+                store_us = max(0.01, dur_us * 0.12)
+                core_us = max(0.01, dur_us - vm_us - store_us)
+                events.append({
+                    "name": f"{kname} · VMEM/L2 Input Fetch",
+                    "cat": "mem",
+                    "ph": "X",
+                    "pid": g,
+                    "tid": 4,
+                    "ts": round(start_us, 4),
+                    "dur": round(vm_us, 4),
+                    "args": {"l2_hit": l2_h, "ic_hit": ic_h, "hbm": hbm_h, "l2_mall_hit_pct": hit_pct},
+                })
+                events.append({
+                    "name": f"{kname} · MFMA/VALU Active",
+                    "cat": "compute_phase",
+                    "ph": "X",
+                    "pid": g,
+                    "tid": 1,
+                    "ts": round(start_us + vm_us * 0.4, 4),
+                    "dur": round(core_us + vm_us * 0.6, 4),
+                    "args": {
+                        "role": krole,
+                        "co_source": kmeta.get("co_source", ""),
+                        "insts": int(rec.get("insts", 0)),
+                        "mfma_busy_cycles": mfma_cyc,
+                        "ctas": int(rec.get("ctas_completed", 0)),
+                    },
+                })
+                events.append({
+                    "name": f"{kname} · L2/MALL Store & Writeback",
+                    "cat": "mem",
+                    "ph": "X",
+                    "pid": g,
+                    "tid": 4,
+                    "ts": round(max(start_us, end_us - store_us), 4),
+                    "dur": round(store_us, 4),
+                    "args": {"l2_mall_hit_pct": hit_pct, "hbm": hbm_h},
+                })
+
+    # Add cluster-wide Counter Tracks (ph='C') for BW, Queue Depth, and L2/MALL Hit Rate
+    counter_pid = 999
+    events.append({
+        "name": "process_name",
+        "ph": "M",
+        "pid": counter_pid,
+        "tid": 0,
+        "args": {"name": "Cluster Telemetry Counters (BW / Queue / L2-MALL)"},
+    })
+    total_us_all = max(0.5, float(engine_out.get("total_us", 1.0)))
+    for k_idx, k_recs in sorted(by_k.items()):
+        kmeta = kernels[k_idx] if k_idx < len(kernels) else {}
+        krole = str(kmeta.get("role", "compute")).lower()
+        t_mid = sum(0.5 * (float(r.get("start_us", 0.0)) + float(r.get("end_us", 0.0))) for r in k_recs) / max(1, len(k_recs))
+        l2_s = sum(int(r.get("l2_hit", 0)) + int(r.get("ic_hit", 0)) for r in k_recs)
+        hbm_s = sum(int(r.get("hbm", 0)) for r in k_recs)
+        hit_r = round(100.0 * l2_s / float(max(1, l2_s + hbm_s)), 2)
+        rem_s = sum(int(r.get("remote", 0)) for r in k_recs)
+        dur_avg = max(0.05, sum(max(0.01, float(r.get("end_us", 0.0)) - float(r.get("start_us", 0.0))) for r in k_recs) / max(1, len(k_recs)))
+        bw_gbps = round(min(900.0, (rem_s * 64.0 / 1e9) / (dur_avg * 1e-6)), 2) if krole == "comm" else 0.0
+        q_depth = round(sum(1 for r in k_recs if int(r.get("stall_event", 0)) > 0) * 2.5, 2) if krole == "comm" else 0.0
+        events.append({"name": "Fabric Bandwidth (GB/s)", "cat": "counter", "ph": "C", "pid": counter_pid, "ts": round(min(total_us_all, t_mid), 4), "args": {"GB_per_s": bw_gbps}})
+        events.append({"name": "Fabric VC Queue Depth", "cat": "counter", "ph": "C", "pid": counter_pid, "ts": round(min(total_us_all, t_mid), 4), "args": {"queued_msgs": q_depth}})
+        events.append({"name": "L2/MALL Hit Rate (%)", "cat": "counter", "ph": "C", "pid": counter_pid, "ts": round(min(total_us_all, t_mid), 4), "args": {"hit_pct": hit_r}})
 
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump({"traceEvents": events, "displayTimeUnit": "ns"}, f, indent=1)
@@ -1429,6 +1576,11 @@ def run_lockstep_layer_simulation(
         layers_spec=layers_spec,
         selected_layers=layer_plan,
     )
+    try:
+        from .comm_timeline import build_stage4e_comm_timeline
+        report["comm_blocking_timeline"] = build_stage4e_comm_timeline(report)
+    except Exception:
+        report["comm_blocking_timeline"] = None
     report["manifest_path"] = manifest_path
     report["report_path"] = os.path.join(out_dir, "lockstep_layer_report.json")
     with open(report["report_path"], "w", encoding="utf-8") as f:

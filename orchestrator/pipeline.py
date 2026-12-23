@@ -41,11 +41,15 @@ from modules.serving import analyze_serving_report, run_serving_simulation
 from modules.serving.analyzer import format_markdown_report as format_serving_md
 
 
-def _emit_stage_progress(stage: str) -> None:
+def _emit_stage_progress(stage: str, **extra: Any) -> None:
     if os.environ.get("HETEROSIM_PROGRESS") != "1":
         return
     try:
-        sys.stderr.write(f"__HSIM_PROGRESS__ {json.dumps({'stage': stage})}\n")
+        payload: Dict[str, Any] = {"stage": stage}
+        for k, v in extra.items():
+            if v is not None:
+                payload[k] = v
+        sys.stderr.write(f"__HSIM_PROGRESS__ {json.dumps(payload, ensure_ascii=False)}\n")
         sys.stderr.flush()
     except OSError:
         pass
@@ -109,7 +113,11 @@ class HeteroSimOrchestrator:
         # ------------------------------------------------------------------
         # Stage 1: Layer 3 (framework_graph)
         # ------------------------------------------------------------------
-        _emit_stage_progress(f"L3 Framework Graph ({modes.framework_graph})")
+        _emit_stage_progress(
+            f"L3 Framework Graph ({modes.framework_graph})",
+            overall_pct=5.0,
+            graph_region="L3 框架计算图解析、显存预算与算子 DAG 拓扑构建",
+        )
         t0 = time.perf_counter()
         bundle = build_framework_bundle(
             mode=modes.framework_graph,
@@ -144,7 +152,9 @@ class HeteroSimOrchestrator:
         # ------------------------------------------------------------------
         _emit_stage_progress(
             f"L2 Kernel ISA ({modes.kernel_isa})"
-            + (f" + L1 Microarch ({modes.microarch})" if modes.kernel_isa == "cycle" else "")
+            + (f" + L1 Microarch ({modes.microarch})" if modes.kernel_isa == "cycle" else ""),
+            overall_pct=11.0,
+            graph_region="L2 真实 .co 算子预言机与 L1 微架构引擎初始化",
         )
         t1 = time.perf_counter()
         eff_gpu = bundle.gpu or cfg.gpu
@@ -449,7 +459,11 @@ class HeteroSimOrchestrator:
                 else f"Stage 4e Cross-Layer Lockstep Real .co ({ls_gpus or eff_gpus} GPUs, {ls_scope}, layers={ls_layers})"
             )
         )
-        _emit_stage_progress(stage_label)
+        _emit_stage_progress(
+            stage_label,
+            overall_pct=90.0,
+            graph_region="微观显微镜（4b/4c/4d 通信阻塞排队与 4e 跨层锁步汇总）与 Perfetto 导出",
+        )
         t_ms = time.perf_counter()
         try:
             from .microscope import load_workload_points, run_microscope_suite, run_stage_4e_lockstep_layer
@@ -622,6 +636,8 @@ class HeteroSimOrchestrator:
         # ------------------------------------------------------------------
         # Stage 3: Layer 4 (serving)
         # ------------------------------------------------------------------
+        is_ol = str(cfg.workload.workload_mode).lower() == "open-loop"
+        total_pts = 1 if is_ol else max(1, len(cfg.workload.concurrencies or [16]))
         _emit_stage_progress(
             f"L4 Serving ({modes.serving})"
             + (
@@ -633,7 +649,13 @@ class HeteroSimOrchestrator:
                 f" · 4e Lockstep Closed-Loop ({int(getattr(cfg, 'lockstep_gpus', 0) or 0) or eff_gpus} GPUs)"
                 if bool(getattr(cfg, "lockstep_layer", False))
                 else ""
-            )
+            ),
+            overall_pct=15.0,
+            total_points=total_pts,
+            point_index=1,
+            completed_points=0,
+            point_config=f"ISL {cfg.workload.isl} / OSL {cfg.workload.osl}",
+            graph_region="L4 连续批处理调度与 L2/L1 算子预言机联合评估",
         )
         t2 = time.perf_counter()
         serving_report = run_serving_simulation(
@@ -650,6 +672,11 @@ class HeteroSimOrchestrator:
             prefill_parallel=cfg.prefill_parallel,
             decode_parallel=cfg.decode_parallel,
             kv_transfer_mode=cfg.kv_transfer_mode,
+            progress_meta={
+                "point_offset": 0,
+                "total_points": total_pts,
+                "bucket_label": f"ISL {cfg.workload.isl} / OSL {cfg.workload.osl}",
+            },
         )
         if hasattr(oracle, "save_cache"):
             oracle.save_cache()
@@ -707,13 +734,27 @@ class HeteroSimOrchestrator:
         matched_ref_comp: Optional[Dict[str, Any]] = None
         total_serving_elapsed = 0.0
 
+        is_ol = str(cfg.workload.workload_mode).lower() == "open-loop"
+        bucket_point_counts = [
+            1 if is_ol else max(1, len(b["concurrencies"]) if isinstance(b.get("concurrencies"), list) and b["concurrencies"] else len(cfg.workload.concurrencies or [16]))
+            for b in buckets
+        ]
+        total_matrix_points = max(1, sum(bucket_point_counts))
+        running_point_offset = 0
+
         for idx, b in enumerate(buckets):
             b_isl = int(b.get("isl", cfg.workload.isl))
             b_osl = int(b.get("osl", cfg.workload.osl))
             b_id = str(b.get("id") or f"b{idx}_{b_isl}_{b_osl}")
-            b_label = str(b.get("label") or f"{b_isl}/{b_osl}")
+            b_label = str(b.get("label") or f"ISL {b_isl} / OSL {b_osl}")
             _emit_stage_progress(
-                f"L4 Serving ({modes.serving}) · Bucket {idx + 1}/{len(buckets)} ({b_label})"
+                f"L4 Serving ({modes.serving}) · Bucket {idx + 1}/{len(buckets)} ({b_label})",
+                overall_pct=round(15.0 + 73.0 * (running_point_offset / float(total_matrix_points)), 1),
+                point_index=running_point_offset + 1,
+                total_points=total_matrix_points,
+                completed_points=running_point_offset,
+                point_config=b_label,
+                graph_region=f"负载分桶 {idx + 1}/{len(buckets)} ({b_label}) 计算图评估",
             )
 
             wl = copy.deepcopy(cfg.workload)
@@ -741,7 +782,13 @@ class HeteroSimOrchestrator:
                 prefill_parallel=cfg.prefill_parallel,
                 decode_parallel=cfg.decode_parallel,
                 kv_transfer_mode=cfg.kv_transfer_mode,
+                progress_meta={
+                    "point_offset": running_point_offset,
+                    "total_points": total_matrix_points,
+                    "bucket_label": b_label,
+                },
             )
+            running_point_offset += bucket_point_counts[idx]
             bucket_reports.append(rep)
             total_serving_elapsed += float(rep.elapsed_s or 0.0)
             if base_report is None:

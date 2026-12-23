@@ -19,6 +19,7 @@ import {
 import { formatFixed } from '../utils/simFormat';
 import { downloadArtifactViaFetch } from '../utils/download';
 import { useI18n } from '../i18n/I18nContext';
+import { CommBlockingSwimlane } from './CommBlockingSwimlane';
 
 interface LockstepTimelinePanelProps {
   report: LockstepLayerReport | null;
@@ -919,6 +920,12 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
               </div>
             )}
           </section>
+
+          {/* Communication IO / Compute Blocking & Queueing Swimlane for Stage 4e Collective Kernels */}
+          <CommBlockingSwimlane
+            timeline={activeReport.comm_blocking_timeline}
+            fallbackLockstep={activeReport}
+          />
 
           {/* Per-Kernel Cross-Layer Summary Table */}
           <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">

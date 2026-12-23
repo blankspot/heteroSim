@@ -1,0 +1,412 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  RefreshCw,
+  Upload,
+  Wrench,
+} from 'lucide-react';
+import type { ImageCatalogSummary, ImagePreflightReport } from '../types';
+import { useI18n } from '../i18n/I18nContext';
+
+interface L4ImageImportSectionProps {
+  imageCatalogs: ImageCatalogSummary[];
+  activeCatalogId: string;
+  targetArch: string;
+  preflightReport: ImagePreflightReport | null;
+  preflightLoading: boolean;
+  allowMissingOpsConfirmed: boolean;
+  expandTier2Signal: number;
+  onSelectCatalog: (catalogId: string, matchedProfileId?: string | null) => void;
+  onRefreshCatalogs: () => void;
+  onRefreshPreflight: () => void;
+  onToggleAllowMissingOps: (allowed: boolean) => void;
+}
+
+export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
+  imageCatalogs,
+  activeCatalogId,
+  targetArch,
+  preflightReport,
+  preflightLoading,
+  allowMissingOpsConfirmed,
+  expandTier2Signal,
+  onSelectCatalog,
+  onRefreshCatalogs,
+  onRefreshPreflight,
+  onToggleAllowMissingOps,
+}) => {
+  const { t } = useI18n();
+  const [uploading, setUploading] = useState(false);
+  const [uploadMsg, setUploadMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showTier1Cmd, setShowTier1Cmd] = useState(false);
+  const [showTier2Wizard, setShowTier2Wizard] = useState(false);
+  const [copiedTier1, setCopiedTier1] = useState(false);
+  const [copiedTier2, setCopiedTier2] = useState(false);
+  const tier1FileRef = useRef<HTMLInputElement | null>(null);
+  const tier2FileRef = useRef<HTMLInputElement | null>(null);
+  const tier2BoxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (expandTier2Signal > 0) {
+      setShowTier2Wizard(true);
+      window.setTimeout(() => {
+        tier2BoxRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 60);
+    }
+  }, [expandTier2Signal]);
+
+  const userCatalogs = imageCatalogs.filter((c) => !c.is_builtin);
+  const activeCatalog = userCatalogs.find((c) => c.catalog_id === activeCatalogId) ?? null;
+  const effArch = targetArch.toLowerCase().includes('950') || targetArch.toLowerCase().includes('355') || targetArch.toLowerCase().includes('350')
+    ? 'gfx950'
+    : 'gfx942';
+  const tier1Cmd = `python3 hsim_image_ingest.py image-ingest --image lmsysorg/sglang:v0.5.19-rocm700-mi30x --arch ${effArch} --pack-mode curated --max-co-mb 256 --out sglang_${effArch}_catalog.tar.gz`;
+
+  const uploadArchive = async (file: File, mergeTargetId?: string) => {
+    setUploading(true);
+    setUploadMsg(null);
+    try {
+      const qs = new URLSearchParams({ filename: file.name });
+      if (mergeTargetId) qs.set('merge_into_catalog_id', mergeTargetId);
+      const resp = await fetch(`/api/image-catalogs/upload-raw?${qs.toString()}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || `Upload failed (HTTP ${resp.status})`);
+      }
+      const cat = data.catalog as ImageCatalogSummary | undefined;
+      onRefreshCatalogs();
+      if (cat?.catalog_id) {
+        onSelectCatalog(cat.catalog_id);
+      }
+      onRefreshPreflight();
+      setUploadMsg({
+        ok: true,
+        text: mergeTargetId
+          ? t(
+              `Merged Tier-2 pack into "${cat?.catalog_id ?? mergeTargetId}" (${cat?.stats?.packed_co_binaries ?? 0} local .co).`,
+              `已将二次提取增量包合并至「${cat?.catalog_id ?? mergeTargetId}」（共 ${cat?.stats?.packed_co_binaries ?? 0} 个本地 .co）。`
+            )
+          : t(
+              `Imported image catalog "${cat?.catalog_id ?? file.name}" (${cat?.stats?.packed_co_binaries ?? 0} local .co).`,
+              `已导入镜像资产「${cat?.catalog_id ?? file.name}」（含 ${cat?.stats?.packed_co_binaries ?? 0} 个本地 .co）。`
+            ),
+      });
+    } catch (err) {
+      setUploadMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : t('Upload failed', '上传失败'),
+      });
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const missingOps = preflightReport?.missing_ops ?? [];
+  const hasMissing = Boolean(activeCatalogId) && missingOps.length > 0;
+
+  return (
+    <div
+      data-testid="l4-image-import-section"
+      className="border border-slate-200 rounded-md p-4 bg-slate-50/70 space-y-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-xs font-semibold text-slate-900">
+            {t('Offline Docker Image & Operator Assets', '离线 Docker 镜像导入与算子覆盖校验')}
+          </h3>
+          <p className="text-[11px] text-slate-500 mt-0.5">
+            {t(
+              'Public benchmark profile automatically stays aligned with the selected image catalog.',
+              '导入或选择镜像后，「公开基准配置文件」将默认自动与镜像框架及架构保持一致。'
+            )}
+          </p>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <input
+            ref={tier1FileRef}
+            type="file"
+            accept=".tar.gz,.tgz,.zip,.json,.co,.hsaco"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void uploadArchive(f);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => tier1FileRef.current?.click()}
+            className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-md whitespace-nowrap"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            {uploading ? t('Uploading...', '导入中...') : t('Import Image Pack', '导入镜像包')}
+          </button>
+          <a
+            href="/api/image-catalogs/download-extractor"
+            className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            {t('Extractor .py', '提取脚本')}
+          </a>
+          <button
+            type="button"
+            onClick={() => setShowTier1Cmd((v) => !v)}
+            className="h-8 px-2 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 rounded-md inline-flex items-center gap-1 whitespace-nowrap"
+          >
+            {showTier1Cmd ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            {t('Command', '命令')}
+          </button>
+        </div>
+      </div>
+
+      {/* Image Catalog Selector */}
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+        <div className="md:col-span-8">
+          <label htmlFor="l4-image-catalog-select" className="sr-only">
+            {t('Imported Docker Image Catalog', '已导入的 Docker 镜像资产')}
+          </label>
+          <select
+            id="l4-image-catalog-select"
+            data-testid="l4-image-catalog-select"
+            value={activeCatalogId}
+            onChange={(e) => onSelectCatalog(e.target.value)}
+            className="w-full h-9 px-2.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+          >
+            <option value="">
+              {t('-- No Docker image imported (will prompt before run) --', '-- 未导入 Docker 镜像（启动仿真时将提醒导入或选择其他模式）--')}
+            </option>
+            {userCatalogs.map((c) => (
+              <option key={c.catalog_id} value={c.catalog_id}>
+                {c.catalog_id} · {c.gfx_arch} · {c.stats?.packed_co_binaries ?? 0} .co ({c.image_ref})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="md:col-span-4 flex items-center justify-between md:justify-end gap-2 text-[11px] text-slate-600">
+          {activeCatalog ? (
+            <span className="font-mono tabular-nums truncate">
+              {activeCatalog.framework} · {activeCatalog.gfx_arch} · {activeCatalog.stats?.packed_co_binaries ?? 0} .co
+            </span>
+          ) : (
+            <span className="text-amber-700 font-medium">
+              {t('No image selected', '未导入镜像')}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              onRefreshCatalogs();
+              onRefreshPreflight();
+            }}
+            title={t('Refresh image catalog and coverage check', '刷新镜像列表与算子覆盖校验')}
+            className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-white rounded border border-transparent hover:border-slate-200"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${preflightLoading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+      </div>
+
+      {/* Tier-1 CLI helper */}
+      {showTier1Cmd && (
+        <div className="p-2.5 bg-slate-900 text-slate-100 rounded-md flex items-center justify-between gap-2 text-[11px] font-mono">
+          <code className="overflow-x-auto whitespace-nowrap">{tier1Cmd}</code>
+          <button
+            type="button"
+            onClick={() => {
+              navigator.clipboard?.writeText(tier1Cmd).catch(() => {});
+              setCopiedTier1(true);
+              window.setTimeout(() => setCopiedTier1(false), 1500);
+            }}
+            className="px-2 py-1 bg-slate-800 hover:bg-slate-700 rounded text-slate-200 inline-flex items-center gap-1 shrink-0"
+          >
+            {copiedTier1 ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+            {copiedTier1 ? t('Copied', '已复制') : t('Copy', '复制')}
+          </button>
+        </div>
+      )}
+
+      {uploadMsg && (
+        <div
+          className={`text-xs px-3 py-2 rounded-md border ${
+            uploadMsg.ok
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-rose-50 border-rose-200 text-rose-900'
+          }`}
+        >
+          {uploadMsg.text}
+        </div>
+      )}
+
+      {/* Case A: No image imported reminder */}
+      {!activeCatalogId && (
+        <div
+          data-testid="l4-no-image-reminder"
+          className="flex items-start gap-2 px-3 py-2.5 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900"
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <div className="font-medium">
+              {t(
+                'Image catalog not imported — please import an offline Docker image pack.',
+                '当前未导入镜像信息，建议先点击上方「导入镜像包」载入目标 ROCm 镜像。'
+              )}
+            </div>
+            <div className="text-[11px] text-amber-800">
+              {t(
+                'If you confirm not importing an image when starting, you can choose between the built-in 50 .co library or Fast Analytic estimation mode.',
+                '如确认不导入镜像，在点击启动仿真时可选择使用「内置 50 个 .co 算子库」或切换为「快速解析估算模式」。'
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Case B: Image imported & fully covered */}
+      {activeCatalogId && preflightReport && !hasMissing && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-emerald-50 border border-emerald-200 rounded-md text-xs text-emerald-900">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span className="font-medium">
+              {t(
+                `All ${preflightReport.required_count} required operator roles covered by local .co binaries`,
+                `当前模型所需 ${preflightReport.required_count} 类核心算子已全部命中镜像本地 .co`
+              )}
+            </span>
+          </div>
+          {preflightReport.matched_profile_id && (
+            <span className="text-[11px] font-mono text-emerald-800">
+              {t('Aligned profile:', '已对齐基准配置：')} {preflightReport.matched_profile_id}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Case C: Image imported with missing operators -> confirmation + inline Tier-2 secondary extraction */}
+      {hasMissing && preflightReport && (
+        <div
+          ref={tier2BoxRef}
+          data-testid="l4-missing-ops-panel"
+          className="bg-amber-50 border border-amber-300 rounded-md p-3 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <div className="text-xs font-semibold text-amber-950">
+                  {t(
+                    `${missingOps.length} required .co operator(s) missing in this image (${preflightReport.covered_count}/${preflightReport.required_count} covered)`,
+                    `当前镜像检测到 ${missingOps.length} 个缺失 .co 算子（已覆盖 ${preflightReport.covered_count}/${preflightReport.required_count}）`
+                  )}
+                </div>
+                <div className="text-[11px] text-amber-900 mt-0.5 font-mono">
+                  {missingOps.map((m) => m.op_name).join(' · ')}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="l4-toggle-tier2-btn"
+              onClick={() => setShowTier2Wizard((v) => !v)}
+              className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
+            >
+              <Wrench className="w-3 h-3" />
+              {showTier2Wizard
+                ? t('Hide Tier-2 Extraction', '收起二次提取')
+                : t('Tier-2 Secondary Extraction', '二次提取补齐')}
+            </button>
+          </div>
+
+          <label className="flex items-center gap-2 text-xs text-amber-950 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              data-testid="l4-allow-missing-checkbox"
+              checked={allowMissingOpsConfirmed}
+              onChange={(e) => onToggleAllowMissingOps(e.target.checked)}
+              className="w-4 h-4 rounded border-amber-400 text-slate-900 focus:ring-slate-900"
+            />
+            <span>
+              {t(
+                'Confirm allowing missing operators (use analytic fallback for missing ops and continue simulation)',
+                '我已确认允许上述缺失算子（缺失算子将采用回退估算并继续全周期仿真）'
+              )}
+            </span>
+          </label>
+
+          {/* Inline Tier-2 Secondary Extraction Wizard */}
+          {showTier2Wizard && (
+            <div
+              data-testid="l4-inline-tier2-wizard"
+              className="pt-2.5 border-t border-amber-200 space-y-2.5"
+            >
+              <div className="text-[11px] text-amber-950 font-medium">
+                {t(
+                  'Step 1: Run targeted Tier-2 extraction on your host to compile/extract missing .co binaries:',
+                  '步骤 1：在宿主镜像环境运行定向二次提取命令，编译/补齐缺失算子的 .co：'
+                )}
+              </div>
+              <div className="p-2.5 bg-slate-900 text-slate-100 rounded-md flex items-center justify-between gap-2 text-[11px] font-mono">
+                <code className="overflow-x-auto whitespace-nowrap">
+                  {preflightReport.tier2_cmd}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(preflightReport.tier2_cmd || '').catch(() => {});
+                    setCopiedTier2(true);
+                    window.setTimeout(() => setCopiedTier2(false), 1500);
+                  }}
+                  className="px-2 py-1 bg-slate-800 hover:bg-slate-700 rounded text-slate-200 inline-flex items-center gap-1 shrink-0"
+                >
+                  {copiedTier2 ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                  {copiedTier2 ? t('Copied', '已复制') : t('Copy', '复制')}
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-amber-950">
+                  {t(
+                    `Step 2: Upload the generated Tier-2 patch archive to merge directly into "${activeCatalogId}":`,
+                    `步骤 2：直接上传生成的二次提取增量包，将自动合并至当前镜像「${activeCatalogId}」并重新校验：`
+                  )}
+                </span>
+                <input
+                  ref={tier2FileRef}
+                  type="file"
+                  accept=".tar.gz,.tgz,.zip,.json,.co,.hsaco"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void uploadArchive(f, activeCatalogId);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => tier2FileRef.current?.click()}
+                  className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-50 rounded-md whitespace-nowrap"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  {uploading
+                    ? t('Merging Tier-2...', '合并上传中...')
+                    : t('Upload & Merge Tier-2 Pack', '上传并合并二次提取包')}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

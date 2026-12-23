@@ -1177,71 +1177,25 @@ def build_perfetto_trace(
             raw_us = max(0.0, float(cyc_val or 0.0) * cyc_to_us)
             return round(min(total_us, raw_us), 3)
 
+        from .comm_timeline import (
+            append_comm_timeline_to_perfetto_events,
+            build_stage4d_comm_timeline,
+        )
+
+        comm_tl = build_stage4d_comm_timeline(study, cfg)
         events: List[Dict[str, Any]] = []
         for r in active_ranks:
             pid = int(r) + 1
             events.append({"name": "process_name", "ph": "M", "pid": pid, "args": {"name": f"GPU Rank {r} ({cfg.hardware_id}, microarch)"}})
             for tid, tname in (
-                (1, "CU Execution (heterosim_cpu)"),
-                (2, f"Fabric {cfg.transport.upper()} / QoS VC"),
-                (3, "Causal Sync / Fence / Persistent"),
-                (4, "Memory & Fabric Stalls"),
+                (1, "Compute / Pack / Reduce (Phased)"),
+                (2, f"Fabric {cfg.transport.upper()} IO & VC Queue"),
+                (3, "Sync Barrier & Fence Blocking"),
+                (4, "Memory / VMEM & L2-MALL Stalls"),
             ):
                 events.append({"name": "thread_name", "ph": "M", "pid": pid, "tid": tid, "args": {"name": tname}})
 
-            events.append({
-                "name": f"{cfg.kernel_path}_exec",
-                "cat": "compute",
-                "ph": "X",
-                "pid": pid,
-                "tid": 1,
-                "ts": 0.0,
-                "dur": round(total_us, 3),
-                "args": {
-                    "cycles": wall_cyc,
-                    "insts": res.get("insts", 0),
-                    "ctas": res.get("ctas", 0),
-                    "remote_reqs": res.get("remote", 0),
-                    "l1_hit": res.get("l1_hit", 0),
-                    "l2_hit": res.get("l2_hit", 0),
-                    "hbm": res.get("hbm", 0),
-                },
-            })
-            fab_stall_us = _frac_us(topo.get("scoreboard_stall_cycles", 0))
-            if fab_stall_us > 0.0:
-                events.append({
-                    "name": "fabric_scoreboard_stall",
-                    "cat": "fabric",
-                    "ph": "X",
-                    "pid": pid,
-                    "tid": 2,
-                    "ts": 0.0,
-                    "dur": fab_stall_us,
-                    "args": {
-                        "vc0_queue_cycles": qos.get("vc0_queue_cycles", 0),
-                        "vc1_queue_cycles": qos.get("vc1_queue_cycles", 0),
-                        "topology_queue_cycles": topo.get("queue_cycles", 0),
-                    },
-                })
-            fence_us = _frac_us(fence.get("stall_cycles", 0))
-            events.append({
-                "name": "causal_sync_and_fence",
-                "cat": "sync",
-                "ph": "X",
-                "pid": pid,
-                "tid": 3,
-                "ts": 0.0,
-                "dur": round(max(0.05, fence_us), 3),
-                "args": {
-                    "waits": ev.get("waits", 0),
-                    "wakes": ev.get("wakes", 0),
-                    "timeouts": ev.get("timeouts", 0),
-                    "fence_insts": fence.get("insts", 0),
-                    "fence_wb_lines": fence.get("wb_lines", 0),
-                    "tickets_claimed": pers.get("tickets", 0),
-                    "tiles_claimed": pers.get("tiles", 0),
-                },
-            })
+            # Keep VMEM waitcnt & stall breakdown on tid=4 aligned cleanly without monolithic overlap
             wait_us = _frac_us(stalls.get("waitcnt", 0) or stalls.get("stall_waitcnt", 0))
             if wait_us > 0.0:
                 events.append({
@@ -1250,15 +1204,31 @@ def build_perfetto_trace(
                     "ph": "X",
                     "pid": pid,
                     "tid": 4,
-                    "ts": 0.0,
-                    "dur": wait_us,
-                    "args": {"stalls": stalls},
+                    "ts": round(total_us * 0.12, 3),
+                    "dur": round(min(total_us * 0.85, wait_us), 3),
+                    "args": {
+                        "stalls": stalls,
+                        "l1_hit": res.get("l1_hit", 0),
+                        "l2_hit": res.get("l2_hit", 0),
+                        "hbm": res.get("hbm", 0),
+                        "fence_wb_lines": fence.get("wb_lines", 0),
+                        "tickets_claimed": pers.get("tickets", 0),
+                    },
                 })
+
+        # Emit decomposed phased sub-events, cross-GPU causal flow arrows (ph='s'/'f'), and counter tracks (ph='C')
+        append_comm_timeline_to_perfetto_events(
+            events,
+            comm_tl,
+            pid_offset=1,
+            time_offset_us=0.0,
+            flow_id_base=4000,
+        )
 
         return {
             "displayTimeUnit": "ns",
             "metadata": {
-                "generator": "HeteroSim-GPU IO Modeling Studio (S4-S7)",
+                "generator": "HeteroSim-GPU IO Modeling Studio (Phased Perfetto v2)",
                 "engine": "microarch",
                 "sim_scale": sim_scale,
                 "hardware": cfg.hardware_id,
