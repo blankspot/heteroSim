@@ -38,6 +38,7 @@ interface SimulationResultViewerProps {
   activeTab?: ResultSubmenuTab;
   onTabChange?: (tab: ResultSubmenuTab) => void;
   onSwitchToFullCycle?: () => void;
+  onEnableLockstepInConfig?: (numGpus?: number) => void;
   onOpenStandaloneLayer: (layer: 'l1' | 'l2' | 'l3' | 'l4', bundlePath?: string) => void;
 }
 
@@ -49,6 +50,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
   activeTab,
   onTabChange,
   onSwitchToFullCycle,
+  onEnableLockstepInConfig,
   onOpenStandaloneLayer,
 }) => {
   const { t } = useI18n();
@@ -218,7 +220,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
     {
       id: 'microscope',
       label: t('Microscope', '显微镜'),
-      short: hasMicroscope ? '4b–4d' : '4b–4d',
+      short: hasMicroscope || runPayload.microscope_report?.lockstep_layer ? '4b–4e' : '4b–4e',
     },
     {
       id: 'files',
@@ -694,14 +696,17 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
         />
       )}
 
-      {/* ==================== RESULT TAB 5b: STAGE 3.5 MICROSCOPE (4b/4c/4d) ==================== */}
+      {/* ==================== RESULT TAB 5b: STAGE 3.5 MICROSCOPE (4b/4c/4d/4e) ==================== */}
       {resultTab === 'microscope' && (
         <MicroscopeResultPanel
           report={report}
           microscopeReport={runPayload.microscope_report}
           artifacts={runPayload.artifacts}
+          defaultGpuArch={report.framework_summary?.gpu ?? 'mi300x'}
+          defaultNumGpus={report.kernel_summary?.effective_gpus ?? 8}
           onInspectArtifact={setInspectArtifact}
           onSwitchToFullCycle={onSwitchToFullCycle}
+          onEnableLockstepInConfig={onEnableLockstepInConfig}
         />
       )}
 

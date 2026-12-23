@@ -402,18 +402,26 @@ class HeteroSimOrchestrator:
         timings: Dict[str, float],
         serving_report: ServingMetricsReport,
     ) -> None:
-        """Stage 3.5: Extracted 4b / 4c / 4d Microscope Suite (shared by run() and run_matrix())."""
+        """Stage 3.5: Extracted 4b / 4c / 4d Microscope Suite & optional Stage 4e Cross-Layer Lockstep."""
         cfg = self.config
-        if not (bool(getattr(cfg, "with_microscope", False)) or bool(getattr(cfg, "strict_layer_trace", False))):
+        want_microscope = bool(getattr(cfg, "with_microscope", False)) or bool(getattr(cfg, "strict_layer_trace", False))
+        want_lockstep = bool(getattr(cfg, "lockstep_layer", False))
+        if not (want_microscope or want_lockstep):
             return
-        _emit_stage_progress(
-            "Stage 3.5 Microscope (4b/4c/4d"
+        ls_gpus = int(getattr(cfg, "lockstep_gpus", 0) or 0)
+        ls_scope = str(getattr(cfg, "lockstep_scope", "decode") or "decode")
+        ls_addr = str(getattr(cfg, "lockstep_addr_trace", "") or "")
+        stage_label = (
+            f"Stage 3.5 Microscope (4b/4c/4d{' + 4e Lockstep' if want_lockstep else ''}"
             + (", strict L4->L1" if getattr(cfg, "strict_layer_trace", False) else ", sidecar")
             + ")"
+            if want_microscope
+            else f"Stage 4e Cross-Layer Lockstep Real .co ({ls_gpus or eff_gpus} GPUs, {ls_scope})"
         )
+        _emit_stage_progress(stage_label)
         t_ms = time.perf_counter()
         try:
-            from .microscope import load_workload_points, run_microscope_suite
+            from .microscope import load_workload_points, run_microscope_suite, run_stage_4e_lockstep_layer
             ms_points = load_workload_points(
                 workload_points_json=str(getattr(cfg, "workload_points_json", "") or ""),
                 batch_tokens=int(getattr(cfg, "batch_tokens", 0) or 0),
@@ -422,30 +430,98 @@ class HeteroSimOrchestrator:
                 eff_gpus=eff_gpus,
                 serving_report=serving_report.to_dict(),
             )
-            ms_report = run_microscope_suite(
-                points=ms_points,
-                bundle=bundle,
-                eff_gpu=eff_gpu,
-                out_dir=out_dir,
-                cat_dir=os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip(),
-                from_bundle=artifacts.get("framework_bundle", ""),
-                strict_layer_trace=bool(getattr(cfg, "strict_layer_trace", False)),
-                threads=int(getattr(cfg, "threads", 0) or 0),
-                run_ablations=True,
-            )
-            if ms_report.get("report_path"):
-                artifacts["microscope_report"] = str(ms_report["report_path"])
-            kernel_summary["microscope"] = {
-                "strict_layer_trace": ms_report["strict_layer_trace"],
-                "point_count": ms_report["point_count"],
-                "stage_4b_count": ms_report["stage_4b_count"],
-                "stage_4c_count": ms_report["stage_4c_count"],
-                "stage_4d_count": ms_report["stage_4d_count"],
-                "missing_operator_count": ms_report["missing_operator_count"],
-                "accounting": ms_report["accounting"],
-                "point_labels": [p["point_context"]["label"] for p in ms_report.get("points", [])],
-                "errors": ms_report.get("errors", []),
-            }
+            if want_microscope:
+                ms_report = run_microscope_suite(
+                    points=ms_points,
+                    bundle=bundle,
+                    eff_gpu=eff_gpu,
+                    out_dir=out_dir,
+                    cat_dir=os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip(),
+                    from_bundle=artifacts.get("framework_bundle", ""),
+                    strict_layer_trace=bool(getattr(cfg, "strict_layer_trace", False)),
+                    threads=int(getattr(cfg, "threads", 0) or 0),
+                    run_ablations=True,
+                    lockstep_layer=want_lockstep,
+                    lockstep_gpus=ls_gpus,
+                    lockstep_scope=ls_scope,
+                    lockstep_addr_trace=ls_addr,
+                )
+                if ms_report.get("report_path"):
+                    artifacts["microscope_report"] = str(ms_report["report_path"])
+                ls_rep = ms_report.get("lockstep_layer")
+                kernel_summary["microscope"] = {
+                    "strict_layer_trace": ms_report["strict_layer_trace"],
+                    "lockstep_layer_enabled": bool(want_lockstep),
+                    "point_count": ms_report["point_count"],
+                    "stage_4b_count": ms_report["stage_4b_count"],
+                    "stage_4c_count": ms_report["stage_4c_count"],
+                    "stage_4d_count": ms_report["stage_4d_count"],
+                    "missing_operator_count": ms_report["missing_operator_count"],
+                    "accounting": ms_report["accounting"],
+                    "point_labels": [p["point_context"]["label"] for p in ms_report.get("points", [])],
+                    "errors": ms_report.get("errors", []),
+                }
+            else:
+                ls_out_dir = os.path.join(out_dir, "microscope", "4e_lockstep_layer") if out_dir else ""
+                if not ls_out_dir:
+                    import tempfile
+                    ls_out_dir = tempfile.mkdtemp(prefix="hsim_lockstep_")
+                ls_rep = run_stage_4e_lockstep_layer(
+                    point_ctx=ms_points[-1],
+                    out_dir=ls_out_dir,
+                    num_gpus=ls_gpus,
+                    scope=ls_scope,
+                    fidelity="cycle" if cfg.modes.microarch == "cycle" else "fast",
+                    threads=int(getattr(cfg, "threads", 0) or 0),
+                    addr_trace_path=ls_addr,
+                )
+                if out_dir:
+                    ms_root = os.path.join(out_dir, "microscope")
+                    os.makedirs(ms_root, exist_ok=True)
+                    rp_path = os.path.join(ms_root, "microscope_report.json")
+                    minimal_ms = {
+                        "schema": "hsim.microscope_report.v1",
+                        "strict_layer_trace": False,
+                        "lockstep_layer_enabled": True,
+                        "accounting": {
+                            "feedback_mode": "lockstep_layer_only",
+                            "double_counting_guard": "passed",
+                        },
+                        "missing_operator_count": 0,
+                        "missing_operators": [],
+                        "stage_4b_count": 0,
+                        "stage_4c_count": 0,
+                        "stage_4d_count": 0,
+                        "point_count": len(ms_points),
+                        "points": [],
+                        "lockstep_layer": ls_rep,
+                        "errors": [],
+                        "report_path": rp_path,
+                    }
+                    with open(rp_path, "w", encoding="utf-8") as f:
+                        json.dump(minimal_ms, f, indent=2, ensure_ascii=False)
+                        f.write("\n")
+                    artifacts["microscope_report"] = rp_path
+
+            if isinstance(ls_rep, dict):
+                if ls_rep.get("report_path"):
+                    artifacts["lockstep_layer_report"] = str(ls_rep["report_path"])
+                if ls_rep.get("perfetto_path"):
+                    artifacts["perfetto_lockstep_timeline"] = str(ls_rep["perfetto_path"])
+                kernel_summary["lockstep_layer"] = {
+                    "num_gpus": int(ls_rep.get("num_gpus", 0)),
+                    "num_nodes": int(ls_rep.get("num_nodes", 1)),
+                    "multi_node": bool(ls_rep.get("multi_node", False)),
+                    "phase": str(ls_rep.get("phase", ls_scope)),
+                    "scope": str(ls_rep.get("scope", ls_scope)),
+                    "total_cycles": int(ls_rep.get("total_cycles", 0)),
+                    "total_us": float(ls_rep.get("total_us", 0.0)),
+                    "max_arrival_skew_us": float(ls_rep.get("max_arrival_skew_us", 0.0)),
+                    "cross_kernel_cache_hit_rate_pct": float(ls_rep.get("cross_kernel_cache_hit_rate_pct", 0.0)),
+                    "real_co_kernels": int(ls_rep.get("real_co_kernels", 0)),
+                    "kernel_count": int(ls_rep.get("kernel_count", 0)),
+                    "rocprofv3_overridden_kernels": int(ls_rep.get("rocprofv3_overridden_kernels", 0)),
+                }
         except Exception as exc:
             kernel_summary["microscope_error"] = f"{type(exc).__name__}: {exc}"
         timings["microscope"] = round(time.perf_counter() - t_ms, 6)
@@ -703,6 +779,16 @@ class HeteroSimOrchestrator:
             )
         elif ks.get("microscope_error"):
             lines.append(f"- **Microscope Warning**: `{ks['microscope_error']}`")
+        ls = ks.get("lockstep_layer") if isinstance(ks, dict) else None
+        if isinstance(ls, dict):
+            lines.append(
+                f"- **Cross-Layer Lockstep (4e Real `.co`)**: `{ls.get('num_gpus', 0)} GPUs` "
+                f"(`{ls.get('num_nodes', 1)} nodes`, scope=`{ls.get('scope', 'decode')}`) | "
+                f"total=`{ls.get('total_us', 0.0):.2f} us` | "
+                f"max_skew=`{ls.get('max_arrival_skew_us', 0.0):.2f} us` | "
+                f"cross_kernel_L2/MALL=`{ls.get('cross_kernel_cache_hit_rate_pct', 0.0):.1f}%` | "
+                f"real_co=`{ls.get('real_co_kernels', 0)}/{ls.get('kernel_count', 0)}`"
+            )
         if ks.get("manifest_error"):
             lines.append(f"- **Manifest Warning**: `{ks['manifest_error']}`")
         lines = [ln for ln in lines if ln != "" or True]

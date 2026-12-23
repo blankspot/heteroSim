@@ -629,6 +629,54 @@ def run_stage_4d_scaleup_io(
     }
 
 
+def run_stage_4e_lockstep_layer(
+    *,
+    point_ctx: Dict[str, Any],
+    out_dir: str,
+    num_gpus: int = 0,
+    scope: str = "decode",
+    fidelity: str = "cycle",
+    threads: int = 0,
+    addr_trace_path: str = "",
+    co_dir: str = "",
+) -> Dict[str, Any]:
+    """Stage 4e: Arbitrary N-GPU, full-payload, cross-layer continuous real `.co` lockstep simulation."""
+    from modules.kernel_isa.src.lockstep_layer import run_lockstep_layer_simulation
+
+    eff_gpus = max(2, int(num_gpus or point_ctx.get("num_ranks") or 8))
+    phases = ["decode", "prefill"] if str(scope).lower() == "both" else [str(scope or "decode").lower()]
+    phase_reports: Dict[str, Any] = {}
+    for ph in phases:
+        ph_dir = os.path.join(out_dir, f"lockstep_{ph}") if len(phases) > 1 else out_dir
+        ph_tokens = int(point_ctx.get("batch_tokens") or 32)
+        if ph == "prefill" and ph_tokens < 128:
+            ph_tokens = 256
+        elif ph == "decode" and ph_tokens > 256:
+            ph_tokens = 64
+        phase_reports[ph] = run_lockstep_layer_simulation(
+            out_dir=ph_dir,
+            num_gpus=eff_gpus,
+            gpus_per_node=min(8, eff_gpus),
+            gpu_arch=str(point_ctx.get("gpu_arch") or "mi300x"),
+            batch_tokens=ph_tokens,
+            hidden_dim=int(point_ctx.get("hidden_dim") or 7168),
+            top_k=int(point_ctx.get("top_k") or 8),
+            dtype=str(point_ctx.get("dispatch_dtype") or "fp8"),
+            phase=ph,
+            fidelity=fidelity,
+            threads=threads,
+            co_dir=co_dir,
+            addr_trace_path=addr_trace_path,
+        )
+
+    primary_phase = phases[0]
+    primary = dict(phase_reports[primary_phase])
+    if len(phases) > 1:
+        primary["phases"] = phase_reports
+    primary["scope"] = str(scope or "decode").lower()
+    return primary
+
+
 def run_microscope_suite(
     *,
     points: List[Dict[str, Any]],
@@ -640,8 +688,12 @@ def run_microscope_suite(
     strict_layer_trace: bool = False,
     threads: int = 0,
     run_ablations: bool = True,
+    lockstep_layer: bool = False,
+    lockstep_gpus: int = 0,
+    lockstep_scope: str = "decode",
+    lockstep_addr_trace: str = "",
 ) -> Dict[str, Any]:
-    """Execute unified 4b -> 4c -> 4d microscope suite over resolved `points` with strict accounting."""
+    """Execute unified 4b -> 4c -> 4d (+ optional 4e lockstep) microscope suite with strict accounting."""
     import tempfile
     from contextlib import nullcontext
 
@@ -754,6 +806,23 @@ def run_microscope_suite(
                 "stage_4d": rec_4d,
             })
 
+        # Stage 4e: Opt-in Arbitrary N-GPU Cross-Layer Continuous Real `.co` Lockstep Execution
+        lockstep_report: Optional[Dict[str, Any]] = None
+        if lockstep_layer and points:
+            ls_dir = os.path.join(work_root, "4e_lockstep_layer")
+            try:
+                lockstep_report = run_stage_4e_lockstep_layer(
+                    point_ctx=points[-1],
+                    out_dir=ls_dir,
+                    num_gpus=int(lockstep_gpus or 0),
+                    scope=str(lockstep_scope or "decode"),
+                    fidelity="cycle",
+                    threads=eff_threads,
+                    addr_trace_path=str(lockstep_addr_trace or ""),
+                )
+            except Exception as exc:
+                errors.append(f"4e_lockstep: {type(exc).__name__}: {exc}")
+
     if strict_layer_trace:
         accounting = {
             "feedback_mode": "closed_loop_l4_driven",
@@ -775,6 +844,7 @@ def run_microscope_suite(
     report: Dict[str, Any] = {
         "schema": "hsim.microscope_report.v1",
         "strict_layer_trace": bool(strict_layer_trace),
+        "lockstep_layer_enabled": bool(lockstep_layer),
         "accounting": accounting,
         "missing_operator_count": len(missing_ops),
         "missing_operators": missing_ops,
@@ -783,6 +853,7 @@ def run_microscope_suite(
         "stage_4d_count": n_4d,
         "point_count": len(points),
         "points": point_reports,
+        "lockstep_layer": lockstep_report,
         "errors": errors,
     }
     if ms_root:

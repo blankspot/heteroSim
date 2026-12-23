@@ -77,6 +77,12 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     st_grp = p.add_mutually_exclusive_group()
     st_grp.add_argument("--strict-layer-trace", dest="strict_layer_trace", action="store_true", default=None, help="Enable strict L4->L3->L2->L1 trace/ablation/Perfetto execution (default on --preset full-cycle)")
     st_grp.add_argument("--no-strict-layer-trace", dest="strict_layer_trace", action="store_false", help="Disable strict L4->L1 trace/ablation mode")
+    ls_grp = p.add_mutually_exclusive_group()
+    ls_grp.add_argument("--lockstep-layer", dest="lockstep_layer", action="store_true", default=None, help="Enable arbitrary N-GPU cross-layer continuous real .co lockstep execution (Stage 4e)")
+    ls_grp.add_argument("--no-lockstep-layer", dest="lockstep_layer", action="store_false", help="Disable Stage 4e cross-layer continuous lockstep execution")
+    p.add_argument("--lockstep-gpus", type=int, default=None, help="Arbitrary GPU count N>=2 for cross-layer lockstep mode (0=inherit world_size)")
+    p.add_argument("--lockstep-scope", default=None, choices=["decode", "prefill", "both"], help="Layer phase scope for cross-layer lockstep simulation")
+    p.add_argument("--lockstep-addr-trace", default=None, help="Optional rocprofv3 dynamic VA trace JSON/CSV to override static peer bindings in lockstep mode")
     p.add_argument("--batch-tokens", type=int, default=None, help="Explicit per-rank batch tokens point for 4b/4c/4d microscope & full-cycle (0=auto from L4 hotspots)")
     p.add_argument("--workload-points-json", default=None, help="JSON file listing specific workload points for extracted 4b/4c/4d and strict full-cycle")
     p.add_argument("--no-l2-warm-residency", dest="l2_warm_residency", action="store_false", default=None, help="Disable cross-operator L2/MALL warm activation residency (R-05)")
@@ -133,6 +139,10 @@ def _build_cfg_from_args(args):
         "all_loops": args.all_loops,
         "with_microscope": args.with_microscope,
         "strict_layer_trace": args.strict_layer_trace,
+        "lockstep_layer": args.lockstep_layer,
+        "lockstep_gpus": args.lockstep_gpus,
+        "lockstep_scope": args.lockstep_scope,
+        "lockstep_addr_trace": args.lockstep_addr_trace,
         "batch_tokens": args.batch_tokens,
         "workload_points_json": args.workload_points_json,
         "l2_warm_residency": args.l2_warm_residency,

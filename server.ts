@@ -1211,6 +1211,13 @@ print(json.dumps({"models": models, "gpus": gpus, "host_resources": host_resourc
           'Primary maximum-fidelity pipeline: L4 DES + L3 strict DAG + L2 real .co (all loops) + L1 C++ cycle engine + 8-rank microarch IO & Co-Sim + Stage 3.5 Microscope (4b/4c/4d).',
       },
       {
+        id: 'lockstep-layer',
+        label: 'Lockstep Real .co',
+        modes: { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
+        description:
+          'Ultra-precision mode: extends Full Cycle with single-process arbitrary N-GPU (2/4/8/16+) cross-layer continuous real .co lockstep execution, preserving L2/MALL residency and GPU arrival skew.',
+      },
+      {
         id: 'hybrid-co',
         label: 'Hybrid .co + DES',
         modes: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'cycle' },
@@ -1585,6 +1592,14 @@ async function createServer() {
     const allLoops = Boolean(body.all_loops);
     const withMicroscope = Boolean(body.with_microscope);
     const strictLayerTrace = Boolean(body.strict_layer_trace);
+    const lockstepLayer = Boolean(body.lockstep_layer);
+    const rawLockstepGpus = sanitizeInt(body.lockstep_gpus, 0, 64, 0);
+    const lockstepGpus = rawLockstepGpus === 1 ? 2 : rawLockstepGpus;
+    const lockstepScope: SimulationRequest['lockstep_scope'] =
+      body.lockstep_scope === 'prefill' || body.lockstep_scope === 'both'
+        ? body.lockstep_scope
+        : 'decode';
+    const lockstepAddrTrace = sanitizeSafeText(body.lockstep_addr_trace, 256);
     const deploymentMode: SimulationRequest['deployment_mode'] =
       body.deployment_mode === 'pd_disaggregated' ? 'pd_disaggregated' : 'colocated';
     const prefillInstances = sanitizeInt(body.prefill_instances, 1, 64, 1);
@@ -1672,7 +1687,7 @@ async function createServer() {
       onProgress?: (patch: Partial<JobProgress>) => void;
     }) => {
       const { runId, absDir, relDir } = await createRunArtifactDir('e2e');
-      const usesCycleKernel = modes.kernel_isa === 'cycle';
+      const usesCycleKernel = modes.kernel_isa === 'cycle' || lockstepLayer;
       if (usesCycleKernel) {
         ctx.onProgress?.({ stage: 'Preparing heterosim_cpu' });
         await ensureHeterosimCpu();
@@ -1823,6 +1838,19 @@ async function createServer() {
         }
         if (strictLayerTrace) {
           args.push('--strict-layer-trace');
+        }
+        if (lockstepLayer) {
+          args.push('--lockstep-layer');
+          if (lockstepGpus >= 2) {
+            args.push('--lockstep-gpus', String(lockstepGpus));
+          }
+          if (lockstepScope) {
+            args.push('--lockstep-scope', lockstepScope);
+          }
+          if (lockstepAddrTrace) {
+            const safeLsAddr = resolveSafeArtifactPath(lockstepAddrTrace);
+            if (safeLsAddr) args.push('--lockstep-addr-trace', safeLsAddr);
+          }
         }
         if (deploymentMode === 'pd_disaggregated') {
           args.push(
@@ -2247,6 +2275,21 @@ async function createServer() {
             });
           }
         }
+        const lsRep = microscopeReport?.lockstep_layer;
+        if (lsRep?.report_path) {
+          artifactSpecs.push({
+            absPath: lsRep.report_path,
+            layer: 'l1',
+            description: `Stage 4e Cross-Layer Lockstep Real .co Report JSON (${lsRep.num_gpus} GPUs, ${lsRep.phase})`,
+          });
+        }
+        if (lsRep?.perfetto_path) {
+          artifactSpecs.push({
+            absPath: lsRep.perfetto_path,
+            layer: 'l1',
+            description: `Stage 4e Cross-Layer Lockstep Perfetto Timeline JSON (${lsRep.num_gpus} GPUs)`,
+          });
+        }
       } catch {
         microscopeReport = null;
       }
@@ -2441,6 +2484,10 @@ async function createServer() {
         { absPath: path.join(absDir, 'e2e_report.json'), layer: 'overall', description: 'Unified E2E Report JSON' },
         { absPath: path.join(absDir, 'e2e_report.md'), layer: 'overall', description: 'Rendered Markdown Report' },
       ]);
+      const microscopeReport = await fs
+        .readFile(path.join(absDir, 'microscope', 'microscope_report.json'), 'utf-8')
+        .then((t) => JSON.parse(t) as SimulationRunPayload['microscope_report'])
+        .catch(() => null);
       const st = await fs.stat(path.join(absDir, 'e2e_report.json')).catch(() => null);
       const reconstructed: SimulationRunPayload = {
         report,
@@ -2452,11 +2499,89 @@ async function createServer() {
         framework_bundle: frameworkBundle,
         layer_io_probe: layerIoProbe,
         layer_compute_probe: layerComputeProbe,
+        microscope_report: microscopeReport,
         input_source: 'public',
       };
       res.json(reconstructed);
     } catch {
       res.status(404).json({ error: `Saved simulation run '${runId}' not found` });
+    }
+  });
+
+  // Standalone Stage 4e Cross-Layer Real .co Lockstep Runner (POST /api/lockstep-layer)
+  app.post('/api/lockstep-layer', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const numGpus = sanitizeInt(body.num_gpus, 2, 64, 8);
+    const gpuArch = ALLOWED_GPUS.has(String(body.gpu_arch ?? 'mi300x')) ? String(body.gpu_arch) : 'mi300x';
+    const batchTokens = sanitizeInt(body.batch_tokens, 1, 8192, 32);
+    const hiddenDim = sanitizeInt(body.hidden_dim, 1024, 16384, 7168);
+    const phase = body.phase === 'prefill' ? 'prefill' : 'decode';
+    const fidelity = body.fidelity === 'fast' ? 'fast' : 'cycle';
+    const addrTraceRaw = sanitizeSafeText(body.addr_trace_path, 256);
+    const safeAddrTrace = addrTraceRaw ? (resolveSafeArtifactPath(addrTraceRaw) ?? '') : '';
+    const maxCtasPerRank = sanitizeInt(body.max_ctas_per_rank, 0, 256, 0);
+    const reqXcds = sanitizeInt(body.xcds_override, 0, 16, 0);
+    const reqCus = sanitizeInt(body.cus_override, 0, 64, 0);
+    const autoXcds =
+      reqXcds > 0
+        ? reqXcds
+        : maxCtasPerRank > 0 && maxCtasPerRank <= 8
+          ? Math.min(numGpus > 8 ? 1 : 2, maxCtasPerRank)
+          : 0;
+    const autoCus =
+      reqCus > 0
+        ? reqCus
+        : maxCtasPerRank > 0 && maxCtasPerRank <= 8
+          ? Math.max(2, Math.min(4, Math.ceil(maxCtasPerRank / Math.max(1, autoXcds))))
+          : 0;
+
+    try {
+      await ensureHeterosimCpu();
+      const { runId, absDir, relDir } = await createRunArtifactDir('lockstep');
+      const pyScript = [
+        'import json, sys',
+        'from modules.kernel_isa.src.lockstep_layer import run_lockstep_layer_simulation',
+        'cfg = json.loads(sys.argv[1])',
+        'rep = run_lockstep_layer_simulation(**cfg)',
+        'print(json.dumps(rep))',
+      ].join('; ');
+      const payload = {
+        out_dir: absDir,
+        num_gpus: numGpus,
+        gpus_per_node: Math.min(8, numGpus),
+        gpu_arch: gpuArch,
+        batch_tokens: batchTokens,
+        hidden_dim: hiddenDim,
+        phase,
+        fidelity,
+        addr_trace_path: safeAddrTrace,
+        max_ctas_per_rank: maxCtasPerRank,
+        ...(autoXcds > 0 ? { xcds_override: autoXcds } : {}),
+        ...(autoCus > 0 ? { cus_override: autoCus } : {}),
+      };
+      const { stdout } = await runPython(['-c', pyScript, JSON.stringify(payload)], 300_000);
+      const report = JSON.parse(stdout.trim());
+      const artifacts = await collectArtifacts([
+        {
+          absPath: path.join(absDir, 'lockstep_layer_report.json'),
+          layer: 'l1',
+          description: `Cross-Layer Lockstep Real .co Report JSON (${numGpus} GPUs, ${phase})`,
+        },
+        {
+          absPath: path.join(absDir, 'perfetto_lockstep_timeline.json'),
+          layer: 'l1',
+          description: `Cross-Layer Lockstep Perfetto Timeline JSON (${numGpus} GPUs)`,
+        },
+      ]);
+      res.json({
+        run_id: runId,
+        artifact_dir: relDir,
+        artifacts,
+        lockstep_layer: report,
+      });
+    } catch (err) {
+      const formatted = formatPythonError(err, 'Cross-layer lockstep simulation failed');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
     }
   });
 

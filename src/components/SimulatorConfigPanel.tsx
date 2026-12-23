@@ -16,6 +16,7 @@ import type {
   JobProgress,
   KvDtypeOption,
   LayerMode,
+  LockstepScopeOption,
   ModuleModes,
   PrecisionOption,
   ProfileEntry,
@@ -48,6 +49,7 @@ import {
   resolveWorkloadBucket,
   syncPrimaryIslOsl,
 } from '../utils/workloadBuckets';
+import { resolveEffectiveLockstepGpus } from '../utils/lockstepTimeline';
 import { L1MicroarchConfigSection } from './L1MicroarchConfigSection';
 import { useI18n } from '../i18n/I18nContext';
 
@@ -1514,6 +1516,143 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   </span>
                 </label>
               </div>
+            </div>
+
+            {/* Stage 4e: Arbitrary N-GPU Cross-Layer Continuous Real .co Lockstep */}
+            <div className="pt-3 border-t border-slate-100 space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-slate-800">
+                    {t(
+                      'Stage 4e · Cross-Layer Continuous Real .co Lockstep',
+                      'Stage 4e · 跨整层全载荷真实 .co 连续锁步'
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    {t(
+                      'Opt-in ultra-precision single-process N-GPU execution preserving L2/MALL cache residency and cross-GPU skew.',
+                      '可选超精度单进程任意 N 卡连续执行，跨算子保留 L2/MALL 缓存驻留并传递真实各卡时钟漂移。'
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                <input
+                  id="l2-lockstep-layer"
+                  type="checkbox"
+                  checked={Boolean(config.lockstep_layer)}
+                  onChange={(e) =>
+                    onConfigChange({
+                      ...config,
+                      lockstep_layer: e.target.checked,
+                    })
+                  }
+                  className="mt-0.5 rounded border-slate-300 text-rose-700 focus:ring-rose-500"
+                />
+                <span>
+                  <strong className="font-medium text-slate-900">
+                    {t('Enable N-GPU Cross-Layer Real .co Lockstep', '启用任意 N 卡跨整层真实 .co 锁步')}
+                  </strong>{' '}
+                  <code className="font-mono text-[10px] text-slate-500">--lockstep-layer</code>
+                </span>
+              </label>
+
+              {config.lockstep_layer && (() => {
+                const topo = resolveEffectiveLockstepGpus(config.lockstep_gpus, config.parallel);
+                const configuredGpus = config.lockstep_gpus ?? 0;
+                return (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-3">
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <label htmlFor="l2-lockstep-gpus" className="text-xs font-medium text-slate-700">
+                          {t('Lockstep GPU Count', '锁步仿真卡数')}{' '}
+                          <code className="font-mono text-[10px] text-slate-500">--lockstep-gpus</code>
+                        </label>
+                        <span className="text-[11px] font-mono text-slate-600 tabular-nums">
+                          {t(topo.topologyLabelEn, topo.topologyLabelZh)}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {[0, 2, 4, 8, 16, 32].map((n) => {
+                          const active = configuredGpus === n;
+                          return (
+                            <button
+                              key={n}
+                              type="button"
+                              onClick={() =>
+                                onConfigChange({ ...config, lockstep_gpus: n })
+                              }
+                              className={`h-7 px-2.5 text-[11px] font-mono rounded border transition-colors ${
+                                active
+                                  ? 'bg-slate-900 text-white border-slate-900'
+                                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                              }`}
+                            >
+                              {n === 0 ? t('Auto', '自动') : `${n}G`}
+                            </button>
+                          );
+                        })}
+                        <input
+                          id="l2-lockstep-gpus"
+                          type="number"
+                          min={0}
+                          max={64}
+                          step={1}
+                          value={configuredGpus}
+                          onChange={(e) => {
+                            const raw = Number.parseInt(e.target.value, 10);
+                            const next = Number.isFinite(raw) ? Math.max(0, Math.min(64, raw)) : 0;
+                            onConfigChange({ ...config, lockstep_gpus: next });
+                          }}
+                          aria-label={t('Custom lockstep GPU count', '自定义锁步卡数')}
+                          className="w-20 h-7 px-2 text-xs font-mono bg-white border border-slate-300 rounded tabular-nums"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+                      <div>
+                        <label htmlFor="l2-lockstep-scope" className="block text-xs font-medium text-slate-700 mb-1">
+                          {t('Layer Scope', '仿真阶段')}{' '}
+                          <code className="font-mono text-[10px] text-slate-500">--lockstep-scope</code>
+                        </label>
+                        <select
+                          id="l2-lockstep-scope"
+                          value={config.lockstep_scope ?? 'decode'}
+                          onChange={(e) =>
+                            onConfigChange({
+                              ...config,
+                              lockstep_scope: e.target.value as LockstepScopeOption,
+                            })
+                          }
+                          className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded-md"
+                        >
+                          <option value="decode">decode ({t('Decode Layer', 'Decode 单层')})</option>
+                          <option value="prefill">prefill ({t('Prefill Layer', 'Prefill 单层')})</option>
+                          <option value="both">both ({t('Decode + Prefill', 'Decode + Prefill')})</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label htmlFor="l2-lockstep-addr-trace" className="block text-xs font-medium text-slate-700 mb-1">
+                          {t('rocprofv3 VA Override', 'rocprofv3 地址覆盖')}{' '}
+                          <code className="font-mono text-[10px] text-slate-500">--lockstep-addr-trace</code>
+                        </label>
+                        <input
+                          id="l2-lockstep-addr-trace"
+                          type="text"
+                          value={config.lockstep_addr_trace ?? ''}
+                          onChange={(e) =>
+                            onConfigChange({ ...config, lockstep_addr_trace: e.target.value })
+                          }
+                          placeholder={t('Optional rocprofv3 JSON/CSV path', '可选 rocprofv3 JSON/CSV 路径')}
+                          className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Cross-Operator Memory & Multi-Stream Physics */}

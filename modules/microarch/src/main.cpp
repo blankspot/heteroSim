@@ -551,6 +551,192 @@ static Stats run_grid(const Config& c, IMemBackend* be, SchedPolicy p,
   return s;
 }
 
+static std::string json_escape(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (char ch : s) {
+    if (ch == '\\') out += "\\\\";
+    else if (ch == '"') out += "\\\"";
+    else if (ch == '\n') out += "\\n";
+    else if (ch == '\r') out += "\\r";
+    else if (ch == '\t') out += "\\t";
+    else out.push_back(ch);
+  }
+  return out;
+}
+
+static bool load_lockstep_manifest(const std::string& path,
+                                   std::vector<KernelDispatch>& out_kernels,
+                                   int& out_gpus,
+                                   int gpu_shift,
+                                   std::string& err) {
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) { err = "cannot open lockstep manifest " + path; return false; }
+  std::stringstream ss;
+  ss << ifs.rdbuf();
+  const std::string text = ss.str();
+  hsim_io::JVal root;
+  hsim_io::JParser jp(text);
+  if (!jp.parse(root) || root.type != hsim_io::JVal::OBJ) {
+    err = "invalid JSON in lockstep manifest " + path;
+    return false;
+  }
+  out_gpus = (int)hsim_io::jnum(root.get("gpus"), 0.0);
+  const hsim_io::JVal* ks = root.get("kernels");
+  if (!ks || ks->type != hsim_io::JVal::ARR || ks->arr.empty()) {
+    err = "lockstep manifest missing non-empty kernels[]";
+    return false;
+  }
+  std::string base_dir;
+  const size_t sl = path.find_last_of("/\\");
+  if (sl != std::string::npos) base_dir = path.substr(0, sl + 1);
+
+  auto resolve_path = [&](const std::string& p) -> std::string {
+    if (p.empty() || p[0] == '/' || base_dir.empty()) return p;
+    std::ifstream chk(p);
+    if (chk.is_open()) return p;
+    return base_dir + p;
+  };
+
+  out_kernels.clear();
+  out_kernels.reserve(ks->arr.size());
+  for (size_t i = 0; i < ks->arr.size(); ++i) {
+    const auto& item = ks->arr[i];
+    if (item.type != hsim_io::JVal::OBJ) continue;
+    KernelDispatch kd;
+    kd.name = hsim_io::jstr(item.get("name"), "kernel_" + std::to_string(i));
+    kd.role = hsim_io::jstr(item.get("role"), "compute");
+    kd.co_source = hsim_io::jstr(item.get("co_source"), "");
+    kd.binding_mode = hsim_io::jstr(item.get("binding_mode"), "real_co_compute");
+    kd.launch_cyc = (int)hsim_io::jnum(item.get("launch_cyc"), -1.0);
+    kd.start_delay_cyc = (uint32_t)std::max(0.0, hsim_io::jnum(item.get("start_delay_cyc"), 0.0));
+    kd.flush_l1 = hsim_io::jbool(item.get("flush_l1"), true);
+    kd.flush_l2 = hsim_io::jbool(item.get("flush_l2"), false);
+    const std::string tpath = resolve_path(hsim_io::jstr(item.get("trace"), ""));
+    if (tpath.empty()) {
+      err = "kernel[" + std::to_string(i) + "] (" + kd.name + ") missing trace path";
+      return false;
+    }
+    if (!load_htr_trace(tpath, kd.grid, gpu_shift)) {
+      err = "failed to load trace " + tpath + " for kernel " + kd.name;
+      return false;
+    }
+    const std::string apath = resolve_path(hsim_io::jstr(item.get("addr_trace"), ""));
+    if (!apath.empty()) {
+      if (!load_dynamic_addr_trace(apath, kd.grid, gpu_shift)) {
+        err = "failed to load addr_trace " + apath + " for kernel " + kd.name;
+        return false;
+      }
+    }
+    out_kernels.push_back(std::move(kd));
+  }
+  if (out_kernels.empty()) { err = "no kernels loaded from lockstep manifest"; return false; }
+  return true;
+}
+
+static LockstepResult run_lockstep_grid(const Config& c, IMemBackend* be, SchedPolicy p,
+                                        const std::vector<KernelDispatch>& kernels, double* ms) {
+  Sim sim(c, be, p);
+  sim.set_shared_clock(g_shared_clock);
+  if (!g_routing_plan.empty()) sim.set_routing_plan(g_routing_plan);
+  inject_signals(sim);
+  auto t0 = std::chrono::steady_clock::now();
+  LockstepResult res = sim.run_lockstep(kernels);
+  *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return res;
+}
+
+static bool write_lockstep_json(const std::string& out_path,
+                                const Config& c,
+                                const LockstepResult& res,
+                                double host_ms,
+                                const TopologyFabric* topo) {
+  std::ofstream ofs(out_path);
+  if (!ofs.is_open()) {
+    std::fprintf(stderr, "ERROR: cannot write --lockstep-out %s\n", out_path.c_str());
+    return false;
+  }
+  const double f_eff = effective_freq_ghz(c, res.total);
+  const double cyc_to_us = (f_eff > 0.0) ? (1e-3 / f_eff) : (1e-3 / std::max(0.1, c.freq_ghz));
+  ofs << "{\n";
+  ofs << "  \"schema\": \"hsim.lockstep_engine_out.v1\",\n";
+  ofs << "  \"num_gpus\": " << c.sim_gpus() << ",\n";
+  ofs << "  \"fidelity\": \"" << (c.cycle_mode ? "cycle" : "fast") << "\",\n";
+  ofs << "  \"freq_ghz\": " << c.freq_ghz << ",\n";
+  ofs << "  \"effective_freq_ghz\": " << f_eff << ",\n";
+  ofs << "  \"total_cycles\": " << res.total.cycles << ",\n";
+  ofs << "  \"total_us\": " << ((double)res.total.cycles * cyc_to_us) << ",\n";
+  ofs << "  \"host_ms\": " << host_ms << ",\n";
+  ofs << "  \"total_insts\": " << res.total.insts << ",\n";
+  ofs << "  \"total_ctas\": " << res.total.ctas_completed << ",\n";
+  ofs << "  \"l1_hit\": " << res.total.l1_hit << ", \"l1_miss\": " << res.total.l1_miss << ",\n";
+  ofs << "  \"l2_hit\": " << res.total.l2_hit << ", \"ic_hit\": " << res.total.ic_hit << ", \"hbm\": " << res.total.hbm << ",\n";
+  ofs << "  \"remote_lines\": " << res.total.remote << ",\n";
+  ofs << "  \"stall_event\": " << res.total.stall_event << ", \"stall_fence\": " << res.total.stall_fence << ",\n";
+  ofs << "  \"cross_kernel_l2_hits\": " << res.cross_kernel_l2_hits << ",\n";
+  ofs << "  \"cross_kernel_ic_hits\": " << res.cross_kernel_ic_hits << ",\n";
+  ofs << "  \"gpu_finish_cycles\": [";
+  for (size_t g = 0; g < res.total.gpu_finish.size(); ++g) {
+    if (g) ofs << ", ";
+    ofs << res.total.gpu_finish[g];
+  }
+  ofs << "],\n";
+  if (topo) {
+    ofs << "  \"fabric\": {\n";
+    ofs << "    \"routes\": " << topo->route_count() << ",\n";
+    ofs << "    \"packets\": " << topo->packets() << ",\n";
+    ofs << "    \"tx_bytes\": " << topo->tx_bytes() << ",\n";
+    ofs << "    \"queue_cycles\": " << topo->queue_cycles() << ",\n";
+    ofs << "    \"credit_stall_cycles\": " << topo->credit_stall_cycles() << ",\n";
+    ofs << "    \"ecn_marks\": " << topo->ecn_marks() << ",\n";
+    ofs << "    \"pfc_frames\": " << topo->pfc_frames() << ",\n";
+    ofs << "    \"pfc_pause_cycles\": " << topo->pfc_pause_cycles() << ",\n";
+    ofs << "    \"atomic_reqs\": " << topo->atomic_reqs() << "\n";
+    ofs << "  },\n";
+  } else {
+    ofs << "  \"fabric\": null,\n";
+  }
+  ofs << "  \"kernels\": [\n";
+  for (size_t k = 0; k < res.kernel_names.size(); ++k) {
+    ofs << "    {\"index\": " << k
+        << ", \"name\": \"" << json_escape(res.kernel_names[k]) << "\""
+        << ", \"role\": \"" << json_escape(res.kernel_roles[k]) << "\""
+        << ", \"co_source\": \"" << json_escape(res.kernel_co_sources[k]) << "\""
+        << ", \"binding_mode\": \"" << json_escape(res.kernel_binding_modes[k]) << "\"}";
+    if (k + 1 < res.kernel_names.size()) ofs << ",";
+    ofs << "\n";
+  }
+  ofs << "  ],\n";
+  ofs << "  \"records\": [\n";
+  for (size_t i = 0; i < res.records.size(); ++i) {
+    const auto& r = res.records[i];
+    ofs << "    {\"kernel_idx\": " << r.kernel_idx
+        << ", \"gpu_id\": " << r.gpu_id
+        << ", \"start_cycle\": " << r.start_cycle
+        << ", \"end_cycle\": " << r.end_cycle
+        << ", \"start_us\": " << ((double)r.start_cycle * cyc_to_us)
+        << ", \"end_us\": " << ((double)r.end_cycle * cyc_to_us)
+        << ", \"launch_overhead_cycles\": " << r.launch_overhead_cycles
+        << ", \"insts\": " << r.insts
+        << ", \"mfma_busy_cycles\": " << r.mfma_busy_cycles
+        << ", \"stall_event\": " << r.stall_event
+        << ", \"stall_fence\": " << r.stall_fence
+        << ", \"stall_vmcnt\": " << r.stall_vmcnt
+        << ", \"l1_hit\": " << r.l1_hit
+        << ", \"l1_miss\": " << r.l1_miss
+        << ", \"l2_hit\": " << r.l2_hit
+        << ", \"ic_hit\": " << r.ic_hit
+        << ", \"hbm\": " << r.hbm
+        << ", \"remote\": " << r.remote
+        << ", \"ctas_completed\": " << r.ctas_completed << "}";
+    if (i + 1 < res.records.size()) ofs << ",";
+    ofs << "\n";
+  }
+  ofs << "  ]\n";
+  ofs << "}\n";
+  return true;
+}
+
 // ------------------------------------------------------------------ --bench chase
 static std::vector<std::vector<Inst>> gen_chase(const Config& c, uint64_t base, uint64_t lines,
                                                 int warm, int n, uint64_t stride_bytes = 0) {
@@ -1174,8 +1360,9 @@ int main(int argc, char** argv) {
   std::string io_stream_path, io_out_path, io_fidelity = "flow";
   long long io_max_packets = -1;
   std::string cosim_stream_path, cosim_out_path, fabric_spec, fabric_topology_path, signal_events_path, routing_plan_path;
+  std::string lockstep_manifest_path, lockstep_out_path;
   int fabric_dcqcn = -1, fabric_pfc = -1, fabric_qos = -1;
-  bool xgmi_explicit = false;
+  bool xgmi_explicit = false, gpus_explicit = false;
   bool est_4060 = false, no_cal = false;
   SchedPolicy pol = SchedPolicy::GTO;
   MoeParams mp;
@@ -1205,6 +1392,8 @@ int main(int argc, char** argv) {
       "  --io-max-packets <N>      Packet budget override (default: trace params)\n"
       "  --cosim-stream <json>     Run joint compute/comm co-simulation on one timeline\n"
       "  --cosim-out <json>        Output path for co-simulation result JSON\n"
+      "  --lockstep-manifest <j>   Run arbitrary N-GPU cross-layer continuous lockstep manifest\n"
+      "  --lockstep-out <json>     Output path for lockstep multi-kernel per-GPU JSON report\n"
       "  --fabric-feedback <bw_gbps>,<lat_us>,<credit_bytes>,<mtu>  Feed cycle-exact packet/credit\n"
       "                            fabric completion cycles into the kernel memory scoreboard\n"
       "  --fabric-topology <json>  Route remote LD/ST/ATOMIC through a SystemTopology-derived route table\n"
@@ -1316,7 +1505,7 @@ int main(int argc, char** argv) {
     if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", k.c_str()); return 1; }
     std::string vs = argv[++i];
     int v = std::atoi(vs.c_str());
-    if (k == "--gpus") c.num_gpu = v;
+    if (k == "--gpus") { c.num_gpu = v; gpus_explicit = true; }
     else if (k == "--sym") c.sym = v != 0;
     else if (k == "--xcds") c.xcd_per_gpu = v;
     else if (k == "--cus") c.cu_per_xcd = v;
@@ -1415,6 +1604,8 @@ int main(int argc, char** argv) {
     else if (k == "--io-max-packets") io_max_packets = std::atoll(vs.c_str());
     else if (k == "--cosim-stream") cosim_stream_path = vs;
     else if (k == "--cosim-out") cosim_out_path = vs;
+    else if (k == "--lockstep-manifest") lockstep_manifest_path = vs;
+    else if (k == "--lockstep-out") lockstep_out_path = vs;
     else if (k == "--fabric-feedback") fabric_spec = vs;
     else if (k == "--fabric-topology") fabric_topology_path = vs;
     else if (k == "--fabric-dcqcn") fabric_dcqcn = v;
@@ -1435,6 +1626,17 @@ int main(int argc, char** argv) {
       return 1;
     }
     return hsim_io::run_io_trace_file(io_stream_path, io_fidelity, io_out_path, io_max_packets);
+  }
+  std::vector<KernelDispatch> lockstep_kernels;
+  if (!lockstep_manifest_path.empty()) {
+    int manifest_gpus = 0;
+    std::string lerr;
+    if (!load_lockstep_manifest(lockstep_manifest_path, lockstep_kernels, manifest_gpus, c.gpu_shift, lerr)) {
+      std::fprintf(stderr, "ERROR: %s\n", lerr.c_str());
+      return 1;
+    }
+    if (!gpus_explicit && manifest_gpus > 0) c.num_gpu = manifest_gpus;
+    c.sym = false;  // lockstep multi-GPU always simulates every GPU explicitly
   }
   if (!c.validate()) return 1;
   if (c.nps_mode > c.n_iod() && c.n_iod() > 1) {
@@ -1471,7 +1673,11 @@ int main(int argc, char** argv) {
 
   std::vector<std::string> trace_paths;
   std::vector<std::vector<Workgroup>> multi_grids;
-  if (!trace_path.empty()) {
+  if (!lockstep_manifest_path.empty()) {
+    use_grid = true;
+    std::printf("Loaded %zu lockstep kernels (%d GPUs) from %s\n",
+                lockstep_kernels.size(), c.sim_gpus(), lockstep_manifest_path.c_str());
+  } else if (!trace_path.empty()) {
     size_t pos = 0;
     while (pos <= trace_path.size()) {
       size_t comma = trace_path.find(',', pos);
@@ -1529,8 +1735,25 @@ int main(int argc, char** argv) {
     }
   }
 
+  LockstepResult last_lockstep;
+  double last_lockstep_ms = 0.0;
   auto run_backend = [&](IMemBackend* be) -> Stats {
     Stats last_s;
+    if (!lockstep_kernels.empty()) {
+      double kms = 0.0;
+      last_lockstep = run_lockstep_grid(c, be, pol, lockstep_kernels, &kms);
+      last_lockstep_ms = kms;
+      last_s = last_lockstep.total;
+      std::printf("\n[Lockstep Cross-Layer Multi-GPU Total] gpus=%d | kernels=%zu | total_cycles=%llu (%.2f us @ %.3f GHz) | cross_kernel_L2_hit=%llu | cross_kernel_IC_hit=%llu | host=%.1f ms\n",
+                  c.sim_gpus(), lockstep_kernels.size(), (unsigned long long)last_s.cycles,
+                  (double)last_s.cycles / (effective_freq_ghz(c, last_s) * 1e3),
+                  effective_freq_ghz(c, last_s),
+                  (unsigned long long)last_lockstep.cross_kernel_l2_hits,
+                  (unsigned long long)last_lockstep.cross_kernel_ic_hits, kms);
+      print(be->name(), c, last_s, kms);
+      print_p2a(last_s);
+      return last_s;
+    }
     if (multi_grids.size() > 1) {
       uint64_t tot_cyc = 0, tot_l2_hit = 0, tot_l2_miss = 0, tot_ic_hit = 0, tot_hbm = 0;
       double tot_ms = 0.0, tot_ns = 0.0;
@@ -1709,6 +1932,11 @@ int main(int argc, char** argv) {
                     (unsigned long long)f.last_completion_cycle(),
                     (unsigned long long)(g_shared_clock ? g_shared_clock->now() : 0));
       }
+    }
+    if (!lockstep_out_path.empty() && !lockstep_kernels.empty()) {
+      if (!write_lockstep_json(lockstep_out_path, c, last_lockstep, last_lockstep_ms, topo_fabric.get()))
+        return 1;
+      std::printf("Wrote lockstep report JSON to %s\n", lockstep_out_path.c_str());
     }
     have_cpu = true;
   }

@@ -61,6 +61,7 @@ export const PRESET_CONFIG_PATCHES: Record<
     all_loops?: boolean;
     with_microscope?: boolean;
     strict_layer_trace?: boolean;
+    lockstep_layer?: boolean;
   }
 > = {
   'full-cycle': {
@@ -72,6 +73,18 @@ export const PRESET_CONFIG_PATCHES: Record<
     all_loops: true,
     with_microscope: true,
     strict_layer_trace: true,
+    lockstep_layer: false,
+  },
+  'lockstep-layer': {
+    modes: { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
+    io_mode: 'microarch',
+    io_algo: 'autotune',
+    enable_cosim: true,
+    fabric_topology: true,
+    all_loops: true,
+    with_microscope: true,
+    strict_layer_trace: true,
+    lockstep_layer: true,
   },
   'hybrid-co': {
     modes: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'cycle' },
@@ -82,6 +95,7 @@ export const PRESET_CONFIG_PATCHES: Record<
     all_loops: false,
     with_microscope: false,
     strict_layer_trace: false,
+    lockstep_layer: false,
   },
   'hybrid-co-fast-serving': {
     modes: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'fast' },
@@ -92,6 +106,7 @@ export const PRESET_CONFIG_PATCHES: Record<
     all_loops: false,
     with_microscope: false,
     strict_layer_trace: false,
+    lockstep_layer: false,
   },
   'fast-des': {
     modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'cycle' },
@@ -102,6 +117,7 @@ export const PRESET_CONFIG_PATCHES: Record<
     all_loops: false,
     with_microscope: false,
     strict_layer_trace: false,
+    lockstep_layer: false,
   },
   'full-fast': {
     modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'fast' },
@@ -112,6 +128,7 @@ export const PRESET_CONFIG_PATCHES: Record<
     all_loops: false,
     with_microscope: false,
     strict_layer_trace: false,
+    lockstep_layer: false,
   },
 };
 
@@ -138,6 +155,7 @@ export function applyFidelityPresetToConfig(
     ...(patch.all_loops !== undefined ? { all_loops: patch.all_loops } : {}),
     ...(patch.with_microscope !== undefined ? { with_microscope: patch.with_microscope } : {}),
     ...(patch.strict_layer_trace !== undefined ? { strict_layer_trace: patch.strict_layer_trace } : {}),
+    ...(patch.lockstep_layer !== undefined ? { lockstep_layer: patch.lockstep_layer } : {}),
   };
 }
 
@@ -153,9 +171,21 @@ export function classifyFidelityProfile(config: SimulationRequest): FidelityProf
     m.serving === 'cycle';
   const ioLabel = config.io_mode ?? 'scalar';
   const l1Label = m.kernel_isa === 'fast' ? 'analytic' : m.microarch;
-  const stackSummary = `L4=${m.serving} · L3=${m.framework_graph} · L2=${m.kernel_isa} · L1=${l1Label} · IO=${ioLabel}`;
+  const stackSummary = `L4=${m.serving} · L3=${m.framework_graph} · L2=${m.kernel_isa} · L1=${l1Label} · IO=${ioLabel}${
+    config.lockstep_layer ? ' · 4e Lockstep' : ''
+  }`;
 
   if (isAllCycle) {
+    if (config.lockstep_layer) {
+      return {
+        id: 'lockstep-layer',
+        labelEn: 'Lockstep Real .co (Ultra)',
+        labelZh: '跨层锁步真实 .co (超精度)',
+        isFullCycle: true,
+        isCycleHeavy: true,
+        stackSummary,
+      };
+    }
     const strict = Boolean(config.strict_layer_trace);
     return {
       id: 'full-cycle',
@@ -225,7 +255,7 @@ export function inferActiveStageIndex(stageText: string | undefined): number {
   if (s.includes('telemetry probe') || s.includes('io fabric collective probe') || s.includes('finaliz')) {
     return 5;
   }
-  if (s.includes('microscope') || s.includes('3.5') || s.includes('4b/4c/4d')) {
+  if (s.includes('microscope') || s.includes('3.5') || s.includes('4b/4c/4d') || s.includes('lockstep') || s.includes('4e')) {
     return 4;
   }
   if (s.includes('l4 serving') || s.includes('matrix sweep') || s.includes('serving')) {
@@ -273,13 +303,21 @@ export function derivePipelineStages(params: {
   const msSummary = ks?.microscope ?? null;
   const msFull = runPayload?.microscope_report ?? null;
 
+  const lsSummary = ks?.lockstep_layer ?? null;
+  const lsFull = msFull?.lockstep_layer ?? null;
+
+  const lockstepEnabled = runPayload
+    ? Boolean(lsSummary || lsFull || (report?.config && report.config.lockstep_layer))
+    : Boolean(config.lockstep_layer);
+
   const microscopeEnabled = runPayload
     ? Boolean(
         msSummary ||
           msFull ||
+          lockstepEnabled ||
           (report?.config && (report.config.with_microscope || report.config.strict_layer_trace))
       )
-    : Boolean(config.with_microscope || config.strict_layer_trace);
+    : Boolean(config.with_microscope || config.strict_layer_trace || config.lockstep_layer);
 
   const ioMode =
     (ks?.io_simulation?.io_mode as string | undefined) ??
@@ -375,24 +413,25 @@ export function derivePipelineStages(params: {
       ? `DES 离散事件调度 (${config.workload_mode === 'open-loop' ? `QPS=${config.qps}` : `C=${config.concurrencies.join(',')}`})`
       : `稳态解析扫描 (${config.concurrencies.length} 个点)`;
 
-  // Stage 5: Stage 3.5 Microscope (4b / 4c / 4d)
+  // Stage 5: Stage 3.5 Microscope (4b / 4c / 4d + optional 4e Lockstep)
   const bCnt = msFull?.stage_4b_count ?? msSummary?.stage_4b_count ?? 0;
   const cCnt = msFull?.stage_4c_count ?? msSummary?.stage_4c_count ?? 0;
   const dCnt = msFull?.stage_4d_count ?? msSummary?.stage_4d_count ?? 0;
+  const lsGpus = lsFull?.num_gpus ?? lsSummary?.num_gpus ?? (config.lockstep_gpus || 0);
   const hasMsError = Boolean(ks?.microscope_error);
   const msSummaryEn = hasMsError
     ? `Error: ${ks?.microscope_error}`
-    : msSummary || msFull
-      ? `4b:${bCnt} CFG · 4c:${cCnt} L1 · 4d:${dCnt} 8-rank IO`
+    : msSummary || msFull || lsSummary
+      ? `4b:${bCnt} CFG · 4c:${cCnt} L1 · 4d:${dCnt} 8-rank IO${lsFull || lsSummary ? ` · 4e:${lsGpus}G Lockstep` : ''}`
       : microscopeEnabled
-        ? '4b CFG/Comm-IR · 4c L1 Ablation · 4d 8-rank IO + Perfetto'
+        ? `4b/4c/4d${lockstepEnabled ? ` + 4e ${lsGpus > 0 ? `${lsGpus}G ` : ''}Lockstep Real .co` : ' + Perfetto'}`
         : 'Disabled in current mode (enable in Full Cycle)';
   const msSummaryZh = hasMsError
     ? `异常：${ks?.microscope_error}`
-    : msSummary || msFull
-      ? `4b:${bCnt} CFG · 4c:${cCnt} 消融 · 4d:${dCnt} 8卡 IO`
+    : msSummary || msFull || lsSummary
+      ? `4b:${bCnt} CFG · 4c:${cCnt} 消融 · 4d:${dCnt} IO${lsFull || lsSummary ? ` · 4e:${lsGpus}卡锁步` : ''}`
       : microscopeEnabled
-        ? '4b CFG/Comm-IR · 4c L1 消融 · 4d 8卡 IO 与 Perfetto'
+        ? `4b/4c/4d${lockstepEnabled ? ` + 4e ${lsGpus > 0 ? `${lsGpus}卡` : '多卡'}跨层锁步` : ' 与 Perfetto'}`
         : '当前模式未启用（Full Cycle 默认开启）';
 
   // Stage 6: Telemetry Probes & Artifacts
@@ -466,11 +505,13 @@ export function derivePipelineStages(params: {
     {
       id: 'microscope',
       order: 5,
-      code: 'Stage 3.5 · 4b–4d',
-      labelEn: 'Microscope',
-      labelZh: '微观显微镜',
+      code: lockstepEnabled ? 'Stage 3.5 · 4b–4e' : 'Stage 3.5 · 4b–4d',
+      labelEn: lockstepEnabled ? 'Microscope + Lockstep' : 'Microscope',
+      labelZh: lockstepEnabled ? '显微镜 + 跨层锁步' : '微观显微镜',
       modeBadge: microscopeEnabled
-        ? (config.strict_layer_trace || msSummary?.strict_layer_trace ? 'strict' : 'sidecar')
+        ? lockstepEnabled
+          ? '4e lockstep'
+          : (config.strict_layer_trace || msSummary?.strict_layer_trace ? 'strict' : 'sidecar')
         : 'off',
       status: hasMsError ? 'error' : resolveStatus(4, !microscopeEnabled),
       elapsedS: tMs,

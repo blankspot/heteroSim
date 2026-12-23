@@ -340,6 +340,7 @@ export interface E2EPipelineReport {
     }>;
     microscope?: {
       strict_layer_trace: boolean;
+      lockstep_layer_enabled?: boolean;
       point_count: number;
       stage_4b_count: number;
       stage_4c_count: number;
@@ -350,6 +351,7 @@ export interface E2EPipelineReport {
       errors?: string[];
     };
     microscope_error?: string;
+    lockstep_layer?: LockstepLayerSummary;
   };
   serving_report: {
     mode: string;
@@ -378,6 +380,7 @@ export type KvDtypeOption = 'auto' | 'fp8' | 'bf16' | 'fp16';
 export type MicroarchBackend = 'cpu' | 'gpu';
 export type IoModeOption = 'scalar' | 'flow' | 'packet' | 'microarch';
 export type DeploymentModeOption = 'colocated' | 'pd_disaggregated';
+export type LockstepScopeOption = 'decode' | 'prefill' | 'both';
 
 export interface CustomProfileOverrides {
   base_framework: 'sglang' | 'vllm';
@@ -735,6 +738,10 @@ export interface SimulationRequest {
   all_loops?: boolean;
   with_microscope?: boolean;
   strict_layer_trace?: boolean;
+  lockstep_layer?: boolean;
+  lockstep_gpus?: number;
+  lockstep_scope?: LockstepScopeOption;
+  lockstep_addr_trace?: string;
 
   // L1 Microarch
   backend: MicroarchBackend;
@@ -898,9 +905,126 @@ export interface MicroscopePointReport {
   stage_4d: MicroscopeStage4dItem | null;
 }
 
+export interface LockstepLayerSummary {
+  num_gpus: number;
+  num_nodes: number;
+  multi_node: boolean;
+  phase: string;
+  scope: string;
+  total_cycles: number;
+  total_us: number;
+  max_arrival_skew_us: number;
+  cross_kernel_cache_hit_rate_pct: number;
+  real_co_kernels: number;
+  kernel_count: number;
+  rocprofv3_overridden_kernels: number;
+}
+
+export interface LockstepKernelSummary {
+  index: number;
+  name: string;
+  role: 'compute' | 'comm' | string;
+  co_source: string;
+  binding_mode: string;
+  min_start_us: number;
+  max_start_us: number;
+  arrival_skew_us: number;
+  min_end_us: number;
+  max_end_us: number;
+  finish_skew_us: number;
+  min_dur_us: number;
+  median_dur_us: number;
+  max_dur_us: number;
+  l2_hit: number;
+  ic_hit: number;
+  hbm: number;
+  l2_mall_hit_rate_pct: number;
+  remote_lines: number;
+  stall_event_cycles: number;
+  stall_event_us_avg: number;
+  lifted_peer_ops: number;
+  lifted_signal_ops: number;
+  lifted_spin_waits: number;
+  payload_bytes_per_rank: number;
+}
+
+export interface LockstepKernelGpuRecord {
+  kernel_idx: number;
+  gpu_id: number;
+  start_cycle: number;
+  end_cycle: number;
+  start_us: number;
+  end_us: number;
+  launch_overhead_cycles: number;
+  insts: number;
+  ctas_completed: number;
+  l2_hit: number;
+  ic_hit: number;
+  hbm: number;
+  remote: number;
+  stall_event: number;
+  stall_fence?: number;
+  stall_vmcnt?: number;
+  mfma_busy_cycles?: number;
+  l1_hit?: number;
+  l1_miss?: number;
+  stall_vmem?: number;
+  stall_barrier?: number;
+  stall_dep?: number;
+  stall_mfma?: number;
+}
+
+export interface LockstepLayerReport {
+  schema?: string;
+  phase: string;
+  scope?: string;
+  gpu_arch: string;
+  num_gpus: number;
+  gpus_per_node: number;
+  num_nodes: number;
+  multi_node: boolean;
+  batch_tokens: number;
+  hidden_dim: number;
+  fidelity: string;
+  freq_ghz: number;
+  effective_freq_ghz: number;
+  total_cycles: number;
+  total_us: number;
+  host_ms: number;
+  max_arrival_skew_us: number;
+  max_finish_skew_us: number;
+  cross_kernel_l2_hits: number;
+  cross_kernel_ic_hits: number;
+  cross_kernel_cache_hit_rate_pct: number;
+  total_l2_hit: number;
+  total_ic_hit: number;
+  total_hbm: number;
+  total_remote_lines: number;
+  total_event_wait_cycles: number;
+  real_co_kernels: number;
+  rocprofv3_overridden_kernels: number;
+  kernel_count: number;
+  fabric?: Record<string, unknown> | null;
+  topology?: {
+    path?: string;
+    num_gpus?: number;
+    gpus_per_node?: number;
+    num_nodes?: number;
+    multi_node?: boolean;
+    route_count?: number;
+  };
+  manifest_path?: string;
+  report_path?: string;
+  perfetto_path?: string;
+  kernels: LockstepKernelSummary[];
+  records: LockstepKernelGpuRecord[];
+  phases?: Record<string, LockstepLayerReport>;
+}
+
 export interface MicroscopeReport {
   schema?: string;
   strict_layer_trace: boolean;
+  lockstep_layer_enabled?: boolean;
   accounting?: Record<string, unknown>;
   missing_operator_count: number;
   missing_operators?: Array<Record<string, unknown>>;
@@ -909,6 +1033,7 @@ export interface MicroscopeReport {
   stage_4d_count: number;
   point_count: number;
   points: MicroscopePointReport[];
+  lockstep_layer?: LockstepLayerReport | null;
   errors?: string[];
   report_path?: string;
 }

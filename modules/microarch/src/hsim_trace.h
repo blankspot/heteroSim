@@ -188,6 +188,7 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         return false;
       }
       uint64_t offs[4] = {0, 0, 0, 0};
+      uint64_t flag_off = 0;
       int wave_peer = -1;
       std::string kv;
       while (iss >> kv) {
@@ -195,6 +196,7 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         else if (kv.rfind("off1=", 0) == 0) offs[1] = parse_u64(kv.substr(5));
         else if (kv.rfind("off2=", 0) == 0) offs[2] = parse_u64(kv.substr(5));
         else if (kv.rfind("off3=", 0) == 0) offs[3] = parse_u64(kv.substr(5));
+        else if (kv.rfind("flag_off=", 0) == 0) flag_off = parse_u64(kv.substr(9));
         else if (kv.rfind("peer=", 0) == 0) wave_peer = parse_i32(kv.substr(5));
       }
       if (in_wg) {
@@ -203,7 +205,15 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         const size_t n = insts.size();
         for (size_t i = 0; i < n; ++i) {
           uint8_t g = wt.addr_grps[i];
-          if (g < 4) insts[i].addr = fold_remote_addr(insts[i].addr, offs[g], gpu_shift);
+          const bool is_ev_wait = (insts[i].op == OP_CBRANCH && branch_mode(insts[i].aux) == BR_EVENT);
+          const bool is_sig_op = (insts[i].has_explicit_signal != 0);
+          if (flag_off != 0 && (is_ev_wait || is_sig_op)) {
+            insts[i].addr = fold_remote_addr(insts[i].addr, flag_off, gpu_shift);
+            if (insts[i].sdma_signal_addr != 0)
+              insts[i].sdma_signal_addr = fold_remote_addr(insts[i].sdma_signal_addr, flag_off, gpu_shift);
+          } else if (g < 4) {
+            insts[i].addr = fold_remote_addr(insts[i].addr, offs[g], gpu_shift);
+          }
           if (wave_peer >= 0) apply_peer_inst(insts[i], wave_peer, gpu_shift);
         }
         cur_wg.waves.push_back(std::move(insts));

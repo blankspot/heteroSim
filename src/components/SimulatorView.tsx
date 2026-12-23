@@ -134,15 +134,29 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   );
 
   const activePresetId = useMemo(() => {
+    const isAllCycle =
+      config.modes.framework_graph === 'cycle' &&
+      config.modes.kernel_isa === 'cycle' &&
+      config.modes.microarch === 'cycle' &&
+      config.modes.serving === 'cycle';
+    if (isAllCycle) {
+      if (config.lockstep_layer && catalog.presets.some((p) => p.id === 'lockstep-layer')) {
+        return 'lockstep-layer';
+      }
+      if (catalog.presets.some((p) => p.id === 'full-cycle')) {
+        return 'full-cycle';
+      }
+    }
     const match = catalog.presets.find(
       (p) =>
+        p.id !== 'lockstep-layer' &&
         p.modes.framework_graph === config.modes.framework_graph &&
         p.modes.kernel_isa === config.modes.kernel_isa &&
         p.modes.microarch === config.modes.microarch &&
         p.modes.serving === config.modes.serving
     );
     return match?.id ?? 'custom';
-  }, [catalog.presets, config.modes]);
+  }, [catalog.presets, config.modes, config.lockstep_layer]);
 
   const applyPreset = (presetId: string) => {
     const found = catalog.presets.find((p) => p.id === presetId);
@@ -206,7 +220,14 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   };
 
   const orderedPresets = useMemo(() => {
-    const order = ['full-cycle', 'hybrid-co', 'hybrid-co-fast-serving', 'fast-des', 'full-fast'];
+    const order = [
+      'full-cycle',
+      'lockstep-layer',
+      'hybrid-co',
+      'hybrid-co-fast-serving',
+      'fast-des',
+      'full-fast',
+    ];
     return [...catalog.presets].sort((a, b) => {
       const ia = order.indexOf(a.id);
       const ib = order.indexOf(b.id);
@@ -473,6 +494,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                   <div className="font-mono font-semibold text-slate-900 mt-0.5">
                     IO={config.io_mode ?? 'scalar'} ·{' '}
                     {config.with_microscope || config.strict_layer_trace ? '4b/4c/4d ON' : '4b/4c/4d OFF'}
+                    {config.lockstep_layer ? ' · 4e Lockstep' : ''}
                   </div>
                 </div>
               </div>
@@ -482,15 +504,17 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     type="button"
                     onClick={() => onRun(config)}
                     className={`h-9 px-4 inline-flex items-center gap-2 text-xs font-medium text-white rounded-md transition-colors ${
-                      activePresetId === 'full-cycle'
+                      activePresetId === 'full-cycle' || activePresetId === 'lockstep-layer'
                         ? 'bg-rose-700 hover:bg-rose-800'
                         : 'bg-slate-900 hover:bg-slate-800'
                     }`}
                   >
                     <Play className="w-3.5 h-3.5" />
-                    {activePresetId === 'full-cycle'
-                      ? t('Run Full Cycle Simulation', '运行 Full Cycle 全周期仿真')
-                      : t('Run 4-Layer Simulation', '运行 4 层全栈仿真')}
+                    {activePresetId === 'lockstep-layer'
+                      ? t('Run Cross-Layer Lockstep Simulation', '运行跨整层真实 .co 锁步仿真')
+                      : activePresetId === 'full-cycle'
+                        ? t('Run Full Cycle Simulation', '运行 Full Cycle 全周期仿真')
+                        : t('Run 4-Layer Simulation', '运行 4 层全栈仿真')}
                   </button>
                   <button
                     type="button"
@@ -510,6 +534,14 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
               activeTab={resultTab}
               onTabChange={setResultTab}
               onSwitchToFullCycle={() => applyPreset('full-cycle')}
+              onEnableLockstepInConfig={(numGpus?: number) => {
+                const base = applyFidelityPresetToConfig(config, 'lockstep-layer');
+                onConfigChange({
+                  ...base,
+                  lockstep_layer: true,
+                  ...(numGpus && numGpus >= 2 ? { lockstep_gpus: numGpus } : {}),
+                });
+              }}
               onOpenStandaloneLayer={onOpenStandaloneLayer}
               headerAction={
                 <button

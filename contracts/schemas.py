@@ -17,6 +17,7 @@ VALID_WORKLOAD_DISTS = ("fixed", "inferencex", "gamma")
 VALID_IO_MODES = ("scalar", "flow", "packet", "microarch")
 VALID_DEPLOYMENT_MODES = ("colocated", "pd_disaggregated")
 VALID_GRAPH_SOURCES = ("rule_spec_dag", "dryrun_pack", "pytorch_dryrun", "docker_ast")
+VALID_LOCKSTEP_SCOPES = ("decode", "prefill", "both")
 
 
 def validate_mode(mode: str, module_name: str = "") -> str:
@@ -460,6 +461,11 @@ class PipelineConfig(_JsonMixin):
     # Optional extracted 4b/4c/4d microscope suite & strict L4->L1 full-cycle mode
     with_microscope: bool = False
     strict_layer_trace: bool = False
+    # Opt-in arbitrary N-GPU, full-payload, cross-layer continuous real .co lockstep mode
+    lockstep_layer: bool = False
+    lockstep_gpus: int = 0  # 0 => inherit effective world_size (min 2), or explicit arbitrary N >= 2
+    lockstep_scope: str = "decode"  # "decode" | "prefill" | "both"
+    lockstep_addr_trace: str = ""  # optional rocprofv3 dynamic VA trace override
     batch_tokens: int = 0
     workload_points_json: str = ""
     # R-05: Cross-operator L2/MALL activation residency & multi-stream overlap
@@ -497,6 +503,15 @@ class PipelineConfig(_JsonMixin):
         self.batch_tokens = int(self.batch_tokens or 0)
         self.with_microscope = bool(self.with_microscope)
         self.strict_layer_trace = bool(self.strict_layer_trace)
+        self.lockstep_layer = bool(self.lockstep_layer)
+        ls_g = int(self.lockstep_gpus or 0)
+        if ls_g < 0 or ls_g == 1:
+            raise ValueError(f"PipelineConfig.lockstep_gpus must be 0 (auto) or >= 2, got {self.lockstep_gpus!r}")
+        self.lockstep_gpus = ls_g
+        self.lockstep_scope = _validate_choice(
+            self.lockstep_scope, VALID_LOCKSTEP_SCOPES, "PipelineConfig.lockstep_scope"
+        )
+        self.lockstep_addr_trace = str(self.lockstep_addr_trace or "")
         self.prefill_instances = max(1, int(self.prefill_instances or 1))
         self.decode_instances = max(1, int(self.decode_instances or 1))
 

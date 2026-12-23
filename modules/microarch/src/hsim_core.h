@@ -150,6 +150,45 @@ struct Stats {
   bool same(const Stats& o) const { return diff(o).empty(); }
 };
 
+struct KernelDispatch {
+  std::string name;
+  std::string role = "compute";          // "compute" | "comm"
+  std::string co_source;                 // real .co basename or "fallback"
+  std::string binding_mode = "real_co";  // "real_co_compute" | "real_co_static_peer" | "real_co_rocprofv3" | "synthetic_fallback"
+  int launch_cyc = -1;                   // <0 => inherit Config::launch_cyc
+  uint32_t start_delay_cyc = 0;          // optional initial launch offset (kernel 0)
+  bool flush_l1 = true;                  // real ROCm CP/ACE invalidates per-CU vL1 on kernel switch
+  bool flush_l2 = false;                 // preserve L2/MALL/TLB/HBM across kernels by default
+  std::vector<Workgroup> grid;
+};
+
+struct KernelGpuRecord {
+  int kernel_idx = 0;
+  int gpu_id = 0;
+  uint32_t start_cycle = 0;
+  uint32_t end_cycle = 0;
+  uint32_t launch_overhead_cycles = 0;
+  uint64_t insts = 0;
+  uint64_t mfma_busy_cycles = 0;
+  uint64_t stall_event = 0;
+  uint64_t stall_fence = 0;
+  uint64_t stall_vmcnt = 0;
+  uint64_t l1_hit = 0, l1_miss = 0;
+  uint64_t l2_hit = 0, ic_hit = 0, hbm = 0, remote = 0;
+  uint64_t ctas_completed = 0;
+};
+
+struct LockstepResult {
+  Stats total;
+  std::vector<KernelGpuRecord> records;
+  std::vector<std::string> kernel_names;
+  std::vector<std::string> kernel_roles;
+  std::vector<std::string> kernel_co_sources;
+  std::vector<std::string> kernel_binding_modes;
+  uint64_t cross_kernel_l2_hits = 0;
+  uint64_t cross_kernel_ic_hits = 0;
+};
+
 
 // First-principles precision-aware CMOS TDP power-envelope DVFS clock model (no per-kernel fitting).
 // Mantissa multiplier switching power scales physically with bit-width:
@@ -618,6 +657,503 @@ class Sim {
     return tot;
   }
 
+  // Compute CDNA3/CDNA4 hardware occupancy (wg_size, wgs_per_cu) for a kernel workgroup grid.
+  void compute_grid_occupancy(const std::vector<Workgroup>& grid, int& out_wg_size, int& out_wgs_per_cu) const {
+    int max_wg_waves = 0;
+    for (size_t gi = 0; gi < grid.size(); ++gi) {
+      if ((int)grid[gi].waves.size() > max_wg_waves) max_wg_waves = (int)grid[gi].waves.size();
+    }
+    int wg_sz = (max_wg_waves > 0) ? max_wg_waves : c_.waves_per_cu;
+    if (wg_sz > c_.waves_per_cu) {
+      std::fprintf(stderr, "workgroup waves (%d) > waves_per_cu (%d)\n", wg_sz, c_.waves_per_cu);
+      std::exit(1);
+    }
+    int wgs_cu = std::max(1, c_.waves_per_cu / wg_sz);
+    if (c_.occ_en && !grid.empty()) {
+      int max_vgpr = 0, max_sgpr = 0, max_lds = 0;
+      for (const auto& wg : grid) {
+        if (wg.vgprs_per_wave > max_vgpr) max_vgpr = wg.vgprs_per_wave;
+        if (wg.sgprs_per_wave > max_sgpr) max_sgpr = wg.sgprs_per_wave;
+        if (wg.lds_bytes > max_lds) max_lds = wg.lds_bytes;
+      }
+      int max_w_simd = c_.waves_per_cu / std::max(1, c_.simd_per_cu);
+      if (max_vgpr > 0) {
+        const int v_gran = (c_.cdna_gen >= 4) ? 8 : 4;
+        const int v_alloc = ((max_vgpr + v_gran - 1) / v_gran) * v_gran;
+        max_w_simd = std::min(max_w_simd, c_.vgprs_per_simd / v_alloc);
+      }
+      if (max_sgpr > 0 && c_.sgprs_per_simd > 0) {
+        const int s_alloc = ((max_sgpr + 15) / 16) * 16;
+        max_w_simd = std::min(max_w_simd, c_.sgprs_per_simd / s_alloc);
+      }
+      if (max_vgpr > 0 || max_sgpr > 0) {
+        const int max_w = c_.simd_per_cu * std::max(1, max_w_simd);
+        wgs_cu = std::min(wgs_cu, std::max(1, max_w / wg_sz));
+      }
+      if (max_lds > 0) {
+        const int lds_alloc = ((max_lds + 255) / 256) * 256;
+        const int max_wg = c_.lds_size_bytes / lds_alloc;
+        wgs_cu = std::min(wgs_cu, std::max(1, max_wg));
+      }
+      bool uses_barrier = false;
+      for (const auto& wg : grid) {
+        for (const auto& wv : wg.waves) {
+          for (const auto& ins : wv) {
+            if (ins.op == OP_BARRIER) { uses_barrier = true; break; }
+          }
+          if (uses_barrier) break;
+        }
+        if (uses_barrier) break;
+      }
+      int wg_cap = 16;
+      if (uses_barrier && c_.barrier_slots_per_cu > 0)
+        wg_cap = std::min(wg_cap, c_.barrier_slots_per_cu);
+      wgs_cu = std::max(1, std::min(wgs_cu, wg_cap));
+    }
+    out_wg_size = wg_sz;
+    out_wgs_per_cu = std::max(1, std::min(wgs_cu, 16));
+  }
+
+  // Continuous multi-kernel, arbitrary N-GPU lockstep execution on a single shared global clock.
+  // Each GPU advances through `kernels[]` asynchronously via its own CP/ACE stream queue:
+  //   - L1/TCP is invalidated per GPU at kernel switch (matching ROCm hardware semantics)
+  //   - L2 / MALL (IC) / TLB / HBM row-buffers & TopologyFabric stay warm and continuous
+  //   - Per-GPU arrival skew from upstream compute flows naturally into downstream collectives.
+  LockstepResult run_lockstep(const std::vector<KernelDispatch>& kernels) {
+    LockstepResult res;
+    const int K = (int)kernels.size();
+    const int ng = c_.sim_gpus();
+    const int nx = c_.n_xcd();
+    res.kernel_names.reserve(K);
+    res.kernel_roles.reserve(K);
+    res.kernel_co_sources.reserve(K);
+    res.kernel_binding_modes.reserve(K);
+    for (const auto& kd : kernels) {
+      res.kernel_names.push_back(kd.name);
+      res.kernel_roles.push_back(kd.role);
+      res.kernel_co_sources.push_back(kd.co_source);
+      res.kernel_binding_modes.push_back(kd.binding_mode);
+    }
+    if (K == 0) return res;
+
+    // Validate all workgroups end with OP_EXIT and compute per-kernel occupancy + XCD queues.
+    std::vector<int> k_wg_size(K, 1), k_wgs_per_cu(K, 1);
+    std::vector<std::vector<std::vector<int>>> k_xcd_queues(K, std::vector<std::vector<int>>(nx));
+    lockstep_grids_.assign(K, nullptr);
+    bool any_coarse = false;
+    for (int k = 0; k < K; ++k) {
+      const auto& grid = kernels[k].grid;
+      lockstep_grids_[k] = &grid;
+      for (size_t gi = 0; gi < grid.size(); ++gi) {
+        if (grid[gi].granularity_coarse) any_coarse = true;
+        if (grid[gi].waves.empty()) {
+          std::fprintf(stderr, "ERROR: lockstep kernel[%d].grid[%zu] has 0 waves\n", k, gi);
+          std::exit(1);
+        }
+        for (size_t wi = 0; wi < grid[gi].waves.size(); ++wi) {
+          const auto& tr = grid[gi].waves[wi];
+          if (tr.empty() || tr.back().op != OP_EXIT) {
+            std::fprintf(stderr, "ERROR: lockstep kernel[%d].grid[%zu].wave[%zu] missing OP_EXIT\n", k, gi, wi);
+            std::exit(1);
+          }
+        }
+      }
+      compute_grid_occupancy(grid, k_wg_size[k], k_wgs_per_cu[k]);
+      int rr = 0;
+      std::vector<int> gpu_rr(ng, 0);
+      for (int i = 0; i < (int)grid.size(); ++i) {
+        const Workgroup& wg = grid[i];
+        int x = 0;
+        if (wg.target_gpu >= 0) {
+          int g = wg.target_gpu % ng;
+          int lx = (wg.target_xcd >= 0) ? (wg.target_xcd % c_.xcd_per_gpu) : (gpu_rr[g]++ % c_.xcd_per_gpu);
+          x = g * c_.xcd_per_gpu + lx;
+        } else {
+          x = rr++ % nx;
+        }
+        k_xcd_queues[k][x].push_back(i);
+      }
+    }
+
+    lockstep_mode_ = true;
+    grid_mode_ = true;
+    nw_ = c_.n_waves();
+    init_hw_state();
+    coarse_granularity_ = any_coarse;
+    wgs_stride_ = std::max(1, std::min(16, c_.waves_per_cu));
+    wgs_.assign((size_t)c_.n_cu() * wgs_stride_, WgState{});
+    for (int i = 0; i < nw_; ++i) waves_[i].done = true;
+    for (int cu = 0; cu < c_.n_cu(); ++cu) cu_alive_[cu] = 0;
+
+    ctx_.assign(nx, XCtx());
+    for (int x = 0; x < nx; ++x) {
+      if (c_.tlb_en)
+        ctx_[x].tlb.assign((size_t)c_.tlb_sets * c_.tlb_ways, CacheLine{NO_TAG, 0, 0});
+    }
+
+    gpu_cur_k_.assign(ng, 0);
+    gpu_wg_size_.assign(ng, k_wg_size[0]);
+    gpu_wgs_per_cu_.assign(ng, k_wgs_per_cu[0]);
+    gpu_inflight_.assign(ng, 0ull);
+    gpu_l2_hit_.assign(ng, 0ull);
+    gpu_ic_hit_.assign(ng, 0ull);
+    gpu_hbm_.assign(ng, 0ull);
+    gpu_remote_.assign(ng, 0ull);
+
+    struct GpuStreamSnap {
+      uint64_t insts = 0, mfma = 0, ev = 0, fence = 0, vmcnt = 0;
+      uint64_t l1_hit = 0, l1_miss = 0, l2_hit = 0, ic_hit = 0, hbm = 0, remote = 0, ctas = 0;
+    };
+    struct GpuStream {
+      int cur_k = 0;
+      bool waiting_launch = true;
+      uint32_t launch_at = 0;
+      uint32_t k_start_t = 0;
+      uint32_t k_launch_ovh = 0;
+      uint32_t last_end_t = 0;
+      GpuStreamSnap snap;
+    };
+    std::vector<GpuStream> streams(ng);
+    lockstep_pending_launches_.assign(ng, 0u);
+    for (int g = 0; g < ng; ++g) {
+      streams[g].cur_k = 0;
+      streams[g].waiting_launch = true;
+      streams[g].launch_at = kernels[0].start_delay_cyc;
+      streams[g].k_launch_ovh = kernels[0].start_delay_cyc;
+      lockstep_pending_launches_[g] = 1u;
+    }
+
+    auto take_snap = [&](int g) -> GpuStreamSnap {
+      GpuStreamSnap s;
+      const int x0 = g * c_.xcd_per_gpu, x1 = x0 + c_.xcd_per_gpu;
+      for (int x = x0; x < x1; ++x) {
+        const Stats& xs = ctx_[x].S;
+        s.insts += xs.insts;
+        s.mfma += xs.mfma_busy_cycles;
+        s.ev += xs.stall_event;
+        s.fence += xs.stall_fence;
+        s.vmcnt += xs.stall_vmcnt;
+        s.l1_hit += xs.l1_hit;
+        s.l1_miss += xs.l1_miss;
+        s.ctas += xs.ctas_completed;
+      }
+      s.l2_hit = gpu_l2_hit_[g];
+      s.ic_hit = gpu_ic_hit_[g];
+      s.hbm = gpu_hbm_[g];
+      s.remote = gpu_remote_[g];
+      return s;
+    };
+
+    auto launch_gpu_k = [&](int g, int k, uint32_t t) -> size_t {
+      gpu_cur_k_[g] = k;
+      gpu_wg_size_[g] = k_wg_size[k];
+      gpu_wgs_per_cu_[g] = k_wgs_per_cu[k];
+      const int cu0 = g * c_.cus_per_gpu(), cu1 = cu0 + c_.cus_per_gpu();
+      for (int cu = cu0; cu < cu1; ++cu) {
+        if (kernels[k].flush_l1) l1_invalidate_cu(cu);
+        cu_alive_[cu] = 0;
+        mshr_busy_[cu] = 0;
+        mshr_rel_[cu].clear();
+        vmem_q_rel_[cu].clear();
+        if (c_.cycle_mode) {
+          for (auto& oc : cu_pipe_[cu].oc) oc = CollectorUnit{};
+          cu_pipe_[cu].wb_q.clear();
+        }
+        for (int s = 0; s < wgs_stride_; ++s) {
+          WgState& wg = wgs_[(size_t)cu * wgs_stride_ + s];
+          wg.size = 0; wg.alive = 0; wg.arrived = 0;
+          wg.base_w = cu * c_.waves_per_cu + s * gpu_wg_size_[g];
+        }
+        const int w0 = cu * c_.waves_per_cu, w1 = w0 + c_.waves_per_cu;
+        for (int w = w0; w < w1; ++w) waves_[w].done = true;
+      }
+      streams[g].snap = take_snap(g);
+      streams[g].k_start_t = t;
+      streams[g].waiting_launch = false;
+      lockstep_pending_launches_[g] = 0u;
+      size_t total_ctas = 0;
+      const int x0 = g * c_.xcd_per_gpu, x1 = x0 + c_.xcd_per_gpu;
+      for (int x = x0; x < x1; ++x) {
+        ctx_[x].cta_queue = k_xcd_queues[k][x];
+        ctx_[x].cta_next = 0;
+        ctx_[x].alive = 0;
+        ctx_[x].cur_k_max_finish = t;
+        total_ctas += ctx_[x].cta_queue.size();
+        dispatch_xcd_ctas(x, t);
+      }
+      return total_ctas;
+    };
+
+    res.records.resize((size_t)K * (size_t)ng);
+    auto record_gpu_k = [&](int g, int k, uint32_t end_t) {
+      const GpuStreamSnap now_s = take_snap(g);
+      const GpuStreamSnap& s0 = streams[g].snap;
+      KernelGpuRecord rec;
+      rec.kernel_idx = k;
+      rec.gpu_id = g;
+      rec.start_cycle = streams[g].k_start_t;
+      rec.end_cycle = end_t;
+      rec.launch_overhead_cycles = streams[g].k_launch_ovh;
+      rec.insts = now_s.insts - s0.insts;
+      rec.mfma_busy_cycles = now_s.mfma - s0.mfma;
+      rec.stall_event = now_s.ev - s0.ev;
+      rec.stall_fence = now_s.fence - s0.fence;
+      rec.stall_vmcnt = now_s.vmcnt - s0.vmcnt;
+      rec.l1_hit = now_s.l1_hit - s0.l1_hit;
+      rec.l1_miss = now_s.l1_miss - s0.l1_miss;
+      rec.l2_hit = now_s.l2_hit - s0.l2_hit;
+      rec.ic_hit = now_s.ic_hit - s0.ic_hit;
+      rec.hbm = now_s.hbm - s0.hbm;
+      rec.remote = now_s.remote - s0.remote;
+      rec.ctas_completed = now_s.ctas - s0.ctas;
+      res.records[(size_t)k * (size_t)ng + (size_t)g] = rec;
+      if (k >= 1) {
+        res.cross_kernel_l2_hits += rec.l2_hit;
+        res.cross_kernel_ic_hits += rec.ic_hit;
+      }
+      streams[g].last_end_t = end_t;
+    };
+
+    auto advance_streams = [&](uint32_t now_cyc) {
+      for (int g = 0; g < ng; ++g) {
+        GpuStream& st = streams[g];
+        if (st.cur_k >= K) continue;
+        // Check completion of currently active kernel on GPU g.
+        if (!st.waiting_launch) {
+          bool gpu_done = (gpu_inflight_[g] == 0) && (sdma_free_at(g) <= now_cyc);
+          uint32_t max_fin = st.k_start_t;
+          if (gpu_done) {
+            const int x0 = g * c_.xcd_per_gpu, x1 = x0 + c_.xcd_per_gpu;
+            for (int x = x0; x < x1; ++x) {
+              if (ctx_[x].alive > 0 || ctx_[x].cta_next < ctx_[x].cta_queue.size()) {
+                gpu_done = false;
+                break;
+              }
+              if (ctx_[x].cur_k_max_finish > max_fin) max_fin = ctx_[x].cur_k_max_finish;
+            }
+          }
+          if (gpu_done) {
+            const uint32_t end_t = std::max(st.k_start_t, max_fin);
+            record_gpu_k(g, st.cur_k, end_t);
+            ++st.cur_k;
+            if (st.cur_k < K) {
+              const uint32_t lcyc = (uint32_t)((kernels[st.cur_k].launch_cyc >= 0)
+                                                   ? kernels[st.cur_k].launch_cyc
+                                                   : c_.launch_cyc);
+              st.waiting_launch = true;
+              st.launch_at = end_t + lcyc;
+              st.k_launch_ovh = lcyc;
+              lockstep_pending_launches_[g] = 1u;
+            }
+          }
+        }
+        // Launch due kernel(s) on GPU g (handling 0-CTA kernels transparently).
+        while (st.cur_k < K && st.waiting_launch && now_cyc >= st.launch_at) {
+          const uint32_t lt = st.launch_at;
+          const size_t nctas = launch_gpu_k(g, st.cur_k, lt);
+          if (nctas == 0) {
+            record_gpu_k(g, st.cur_k, lt);
+            ++st.cur_k;
+            if (st.cur_k < K) {
+              const uint32_t lcyc = (uint32_t)((kernels[st.cur_k].launch_cyc >= 0)
+                                                   ? kernels[st.cur_k].launch_cyc
+                                                   : c_.launch_cyc);
+              st.waiting_launch = true;
+              st.launch_at = lt + lcyc;
+              st.k_launch_ovh = lcyc;
+              lockstep_pending_launches_[g] = 1u;
+            }
+          }
+        }
+      }
+    };
+
+    auto next_launch_horizon = [&](uint32_t now_cyc) -> uint32_t {
+      uint32_t h = INF32;
+      for (int g = 0; g < ng; ++g) {
+        if (streams[g].cur_k < K && streams[g].waiting_launch && streams[g].launch_at > now_cyc &&
+            streams[g].launch_at < h)
+          h = streams[g].launch_at;
+      }
+      return h;
+    };
+
+    auto any_stream_active = [&]() -> bool {
+      for (int g = 0; g < ng; ++g)
+        if (streams[g].cur_k < K) return true;
+      return false;
+    };
+
+    auto count_alive_waves = [&]() -> int {
+      int a = 0;
+      for (int x = 0; x < nx; ++x) {
+        a += ctx_[x].alive;
+        if (ctx_[x].cta_next < ctx_[x].cta_queue.size()) a += 1;
+      }
+      return a;
+    };
+
+    const uint32_t W = (uint32_t)c_.eff_window();
+    Stats tot;
+    std::vector<MemReq> nr;
+    std::vector<Done> done;
+    uint32_t cycle = 0;
+    if (clock_) clock_->cycle = 0;
+    inflight_cnt_ = 0;
+
+    while (any_stream_active()) {
+      drain_sig_writes();
+      drain_fence_reqs(tot);
+      process_events(cycle);
+      advance_streams(cycle);
+      if (!any_stream_active()) break;
+
+      if (force_wake_deadlock(cycle)) {
+        std::fprintf(stderr, "WARN: lockstep deadlock guard woke blocked waves\n");
+      }
+
+      const int alive_w = count_alive_waves();
+      const uint32_t nl = next_launch_horizon(cycle);
+      if (inflight_cnt_ == 0) {
+        // Fast-forward idle gaps when all GPUs are waiting for launch_at or pure blocking signals.
+        if (alive_w == 0 && nl != INF32 && nl > cycle) {
+          cycle = nl;
+          if (clock_) clock_->advance_to(cycle);
+          continue;
+        }
+        if (alive_w > 0 && !events_.empty()) {
+          const int ev_w = count_event_waiters();
+          if (ev_w == alive_w) {
+            bool all_pure_block = true;
+            for (int w = 0; w < nw_; ++w) {
+              const Wave& Ww = waves_[w];
+              if (!Ww.done && Ww.ev_wait && Ww.ev_wake_t != INF32) { all_pure_block = false; break; }
+            }
+            if (all_pure_block) {
+              const uint32_t nh = std::min(next_event_horizon(cycle), nl);
+              if (nh != INF32 && nh > cycle) {
+                cycle = nh;
+                if (clock_) clock_->advance_to(cycle);
+                continue;
+              }
+            }
+          }
+        }
+      }
+
+      uint32_t step = W;
+      if (nl != INF32 && nl > cycle && (nl - cycle) < step) step = std::max<uint32_t>(1u, nl - cycle);
+      if (has_pending_events()) {
+        const uint32_t nh = next_event_horizon(cycle);
+        uint32_t ev_step = (nh != INF32 && nh > cycle && (nh - cycle) < step)
+                               ? std::max<uint32_t>(1u, nh - cycle)
+                               : std::min<uint32_t>(step, 64u);
+        if (ev_step < step) step = ev_step;
+      }
+      const uint32_t end = cycle + step;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+      for (int x = 0; x < nx; ++x) run_window(x, cycle, end);
+
+      nr.clear();
+      for (int x = 0; x < nx; ++x) {
+        XCtx& X = ctx_[x];
+        const int g_id = x / c_.xcd_per_gpu;
+        for (size_t i = 0; i < X.out.size(); ++i) {
+          if (X.out[i].ctx_id != NO_CTX) {
+            ++inflight_cnt_;
+            ++gpu_inflight_[g_id];
+          }
+          nr.push_back(X.out[i]);
+        }
+        X.out.clear();
+      }
+      std::sort(nr.begin(), nr.end(), [](const MemReq& a, const MemReq& b) { return a.gseq < b.gseq; });
+
+      if (clock_) clock_->advance_to(end);
+      if (!nr.empty() || inflight_cnt_ > 0) {
+        mem_->advance(nr, end, done);
+        ++tot.batches; tot.reqs += nr.size();
+        for (const Done& d : done) apply_done(d, tot);
+      }
+      ++tot.windows;
+      cycle = end;
+      if (cycle > 2000000000u) { std::fprintf(stderr, "lockstep deadlock?\n"); std::exit(2); }
+    }
+
+    for (int drain_it = 0; drain_it < 8; ++drain_it) {
+      mem_->advance(std::vector<MemReq>(), INF32, done);
+      for (const Done& d : done) count_done(d, tot);
+      if (mem_->pending() == 0) break;
+    }
+
+    for (auto& x : ctx_) {
+      tot.insts += x.S.insts; tot.l1_hit += x.S.l1_hit; tot.l1_merge += x.S.l1_merge;
+      tot.l1_miss += x.S.l1_miss; tot.l1_bypass += x.S.l1_bypass;
+      tot.nt_reqs += x.S.nt_reqs; tot.smem_conflict_cycles += x.S.smem_conflict_cycles;
+      tot.tlb_hit += x.S.tlb_hit; tot.tlb_miss += x.S.tlb_miss;
+      tot.utcl1_hit += x.S.utcl1_hit; tot.utcl1_miss += x.S.utcl1_miss;
+      tot.valu_insts += x.S.valu_insts; tot.sfu_insts += x.S.sfu_insts;
+      tot.mfma_insts += x.S.mfma_insts; tot.salu_insts += x.S.salu_insts;
+      tot.smem_insts += x.S.smem_insts; tot.lds_insts += x.S.lds_insts;
+      tot.lds_atomic_insts += x.S.lds_atomic_insts;
+      tot.vmem_insts += x.S.vmem_insts; tot.atomic_insts += x.S.atomic_insts;
+      tot.barrier_insts += x.S.barrier_insts;
+      tot.total_flops += x.S.total_flops; tot.mfma_busy_cycles += x.S.mfma_busy_cycles;
+      tot.mfma_fp16_cyc += x.S.mfma_fp16_cyc; tot.mfma_bf16_cyc += x.S.mfma_bf16_cyc;
+      tot.mfma_fp8_cyc += x.S.mfma_fp8_cyc; tot.mfma_fp4_cyc += x.S.mfma_fp4_cyc;
+      tot.stall_vmcnt += x.S.stall_vmcnt; tot.stall_vscnt += x.S.stall_vscnt;
+      tot.stall_lgkm += x.S.stall_lgkm; tot.stall_barrier += x.S.stall_barrier;
+      tot.stall_dep += x.S.stall_dep; tot.stall_waw += x.S.stall_waw;
+      tot.stall_pipe += x.S.stall_pipe; tot.stall_mshr += x.S.stall_mshr;
+      tot.stall_vmemq += x.S.stall_vmemq; tot.stall_rf_bank += x.S.stall_rf_bank;
+      tot.stall_oc_full += x.S.stall_oc_full; tot.stall_ifetch += x.S.stall_ifetch;
+      tot.stall_event += x.S.stall_event; tot.ev_waits += x.S.ev_waits;
+      tot.sdma_ops += x.S.sdma_ops; tot.sdma_bytes += x.S.sdma_bytes;
+      tot.sdma_stall_cycles += x.S.sdma_stall_cycles;
+      tot.sdma_ctrl_cycles += x.S.sdma_ctrl_cycles; tot.sdma_sched_cycles += x.S.sdma_sched_cycles;
+      tot.sdma_copy_cycles += x.S.sdma_copy_cycles; tot.sdma_sync_cycles += x.S.sdma_sync_cycles;
+      tot.sdma_bcst_ops += x.S.sdma_bcst_ops; tot.sdma_atomic_ops += x.S.sdma_atomic_ops;
+      tot.signal_writes += x.S.signal_writes; tot.atomic_if_reqs += x.S.atomic_if_reqs;
+      tot.atomic_downgraded += x.S.atomic_downgraded; tot.atomic_unsupported += x.S.atomic_unsupported;
+      tot.fence_insts += x.S.fence_insts;
+      tot.rf_bank_conflicts += x.S.rf_bank_conflicts; tot.wb_bank_conflicts += x.S.wb_bank_conflicts;
+      tot.oc_dispatched += x.S.oc_dispatched;
+      tot.sqc_hit += x.S.sqc_hit; tot.sqc_miss += x.S.sqc_miss; tot.sqc_pf += x.S.sqc_pf;
+      tot.sl1_hit += x.S.sl1_hit; tot.sl1_miss += x.S.sl1_miss;
+      tot.simt_div_branches += x.S.simt_div_branches;
+      tot.branches_taken += x.S.branches_taken; tot.branches_not_taken += x.S.branches_not_taken;
+      tot.dyn_addr_replayed += x.S.dyn_addr_replayed; tot.dyn_addr_wraps += x.S.dyn_addr_wraps;
+      tot.dyn_addr_unique += x.S.dyn_addr_unique; tot.ctas_completed += x.S.ctas_completed;
+    }
+    tot.ev_wakes += ev_stats_.ev_wakes;
+    tot.ev_timeouts += ev_stats_.ev_timeouts;
+    tot.ev_polls += ev_stats_.ev_polls;
+    tot.signal_writes += ev_stats_.signal_writes;
+    tot.tickets_claimed += ev_stats_.tickets_claimed;
+    tot.tiles_claimed += ev_stats_.tiles_claimed;
+    tot.wave_finish = finish_;
+    tot.gpu_finish.assign((size_t)ng, 0u);
+    uint32_t mx = 0;
+    for (int g = 0; g < ng; ++g) {
+      tot.gpu_finish[g] = streams[g].last_end_t;
+      if (streams[g].last_end_t > mx) mx = streams[g].last_end_t;
+    }
+    tot.cycles = (uint64_t)mx;
+    if (c_.cal.pwr.enabled && c_.tdp_watts > 0.0 && mx > 0) {
+      const double f_ghz = dvfs_window_freq_ghz(
+          c_, (uint64_t)mx,
+          tot.mfma_fp16_cyc, tot.mfma_bf16_cyc, tot.mfma_fp8_cyc, tot.mfma_fp4_cyc,
+          tot.mfma_busy_cycles, tot.valu_insts, tot.hbm, tot.insts);
+      tot.dyn_time_ns = (double)mx / f_ghz;
+    }
+    lockstep_mode_ = false;
+    res.total = std::move(tot);
+    return res;
+  }
+
  private:
   static constexpr int kRegs = 640;  // Native CDNA3/CDNA4: 256 VGPR (0..255) + 256 AGPR (256..511) + 128 SGPR (512..639)
   static constexpr int kRegWords = (kRegs + 63) / 64;
@@ -819,6 +1355,7 @@ class Sim {
     std::vector<SigWrite> sig;
     std::vector<FenceReq> fences;
     size_t cta_next = 0;
+    uint32_t cur_k_max_finish = 0;
     Stats S;
     int alive = 0;
   };
@@ -873,14 +1410,17 @@ class Sim {
   void dispatch_xcd_ctas(int x, uint32_t t) {
     XCtx& X = ctx_[x];
     if (X.cta_next >= X.cta_queue.size()) return;
-    const int wgs_per_cu = wgs_per_cu_;
+    const int g_id = x / c_.xcd_per_gpu;
+    const int wgs_per_cu = lockstep_mode_ ? gpu_wgs_per_cu_[g_id] : wgs_per_cu_;
+    const int stride = lockstep_mode_ ? wgs_stride_ : wgs_per_cu_;
+    const std::vector<Workgroup>& gvec = lockstep_mode_ ? (*lockstep_grids_[gpu_cur_k_[g_id]]) : grid_storage_;
     const int cu0 = x * c_.cu_per_xcd, cu1 = cu0 + c_.cu_per_xcd;
     auto try_slot = [&](int cu, int g) {
-      int wg_idx = cu * wgs_per_cu + g;
+      int wg_idx = cu * stride + g;
       WgState& wg = wgs_[wg_idx];
       if (wg.alive == 0) {
         const int cta_id = X.cta_queue[X.cta_next++];
-        const Workgroup& src = grid_storage_[cta_id];
+        const Workgroup& src = gvec[cta_id];
         const int n = (int)src.waves.size();
         wg.size = n; wg.alive = n; wg.arrived = 0;
         for (int k = 0; k < n; ++k) {
@@ -1193,12 +1733,14 @@ default: return STALL_NONE;
     --X.alive;
     --cu_alive_[cu];
     if (waves_[w].finish > finish_[w]) finish_[w] = waves_[w].finish;
+    if (waves_[w].finish > X.cur_k_max_finish) X.cur_k_max_finish = waves_[w].finish;
     WgState& wg = wgs_[waves_[w].wg_idx];
     if (--wg.alive == 0) {
       ++X.S.ctas_completed;
       if (grid_mode_ && X.cta_next < X.cta_queue.size()) {
         const int cta_id = X.cta_queue[X.cta_next++];
-        const Workgroup& src = grid_storage_[cta_id];
+        const int g_id = cu / c_.cus_per_gpu();
+        const Workgroup& src = lockstep_mode_ ? (*lockstep_grids_[gpu_cur_k_[g_id]])[cta_id] : grid_storage_[cta_id];
         const int n = (int)src.waves.size();
         wg.size = n; wg.alive = n; wg.arrived = 0;
         for (int k = 0; k < n; ++k) {
@@ -3184,7 +3726,18 @@ default: return STALL_NONE;
     count_done(d, S);
     if (d.ctx_id == NO_CTX) return;
     --inflight_cnt_;
-    XCtx& X = ctx_[(int)(d.ctx_id >> 20)];
+    const int x_id = (int)(d.ctx_id >> 20);
+    if (lockstep_mode_) {
+      const int g_id = x_id / c_.xcd_per_gpu;
+      if (g_id >= 0 && g_id < (int)gpu_inflight_.size()) {
+        if (gpu_inflight_[g_id] > 0) --gpu_inflight_[g_id];
+        if (d.level == 2) ++gpu_l2_hit_[g_id];
+        else if (d.level == 3) ++gpu_ic_hit_[g_id];
+        else if (d.level != 5) ++gpu_hbm_[g_id];
+        if (d.remote) ++gpu_remote_[g_id];
+      }
+    }
+    XCtx& X = ctx_[x_id];
     int pid = (int)(d.ctx_id & 0xFFFFFu);
     Pend& p = X.pends[pid];
     for (const Waiter& wt : p.w) {
@@ -3374,8 +3927,14 @@ default: return STALL_NONE;
       }
     }
   }
+  bool has_pending_lockstep_launches() const {
+    if (!lockstep_mode_) return false;
+    for (uint8_t f : lockstep_pending_launches_) if (f) return true;
+    return false;
+  }
   // Deadlock guard: all alive waves blocked on events with nothing scheduled to fire.
   bool force_wake_deadlock(uint32_t now) {
+    if (has_pending_lockstep_launches()) return false;
     if (count_event_waiters() == 0 || !events_.empty()) return false;
     if (inflight_cnt_ > 0 || (mem_ && mem_->pending() > 0)) return false;
     int blocked = 0, alive = 0;
@@ -3624,10 +4183,16 @@ default: return STALL_NONE;
   SharedCycleClock* clock_ = nullptr;
   SchedPolicy pol_;
   bool grid_mode_ = false;
+  bool lockstep_mode_ = false;
   int nw_ = 0;
   int wg_size_ = 8;
   int wgs_per_cu_ = 1;
+  int wgs_stride_ = 1;
   uint64_t inflight_cnt_ = 0;
+  std::vector<const std::vector<Workgroup>*> lockstep_grids_;
+  std::vector<int> gpu_cur_k_, gpu_wg_size_, gpu_wgs_per_cu_;
+  std::vector<uint8_t> lockstep_pending_launches_;
+  std::vector<uint64_t> gpu_inflight_, gpu_l2_hit_, gpu_ic_hit_, gpu_hbm_, gpu_remote_;
   std::vector<Wave> waves_;
   std::vector<WgState> wgs_;
   std::vector<Workgroup> grid_storage_;

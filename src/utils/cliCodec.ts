@@ -182,6 +182,18 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
   if (cfg.strict_layer_trace) {
     parts.push('--strict-layer-trace');
   }
+  if (cfg.lockstep_layer) {
+    parts.push('--lockstep-layer');
+    if (cfg.lockstep_gpus && cfg.lockstep_gpus >= 2) {
+      parts.push(`--lockstep-gpus ${cfg.lockstep_gpus}`);
+    }
+    if (cfg.lockstep_scope && cfg.lockstep_scope !== 'decode') {
+      parts.push(`--lockstep-scope ${cfg.lockstep_scope}`);
+    }
+    if (cfg.lockstep_addr_trace?.trim()) {
+      parts.push(`--lockstep-addr-trace ${shellQuote(cfg.lockstep_addr_trace.trim())}`);
+    }
+  }
 
   // L4 PD Disaggregation (R-07)
   if (cfg.deployment_mode === 'pd_disaggregated') {
@@ -232,6 +244,7 @@ const PRESET_MODES: Record<
   'hybrid-co-fast-serving': { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'fast' },
   'hybrid-co': { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'cycle' },
   'full-cycle': { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
+  'lockstep-layer': { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
 };
 
 const VALID_PRECISIONS = new Set<PrecisionOption>(['auto', 'fp8', 'fp4', 'mxfp4', 'int4', 'bf16', 'fp16']);
@@ -376,6 +389,18 @@ export function parseOrchestratorCli(
       i += 1;
       continue;
     }
+    if (flag === '--lockstep-layer') {
+      next.lockstep_layer = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--no-lockstep-layer') {
+      next.lockstep_layer = false;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
     if (flag === '--concurrencies') {
       const nums: number[] = [];
       let j = i + 1;
@@ -464,7 +489,7 @@ export function parseOrchestratorCli(
         const presetModes = PRESET_MODES[key];
         if (presetModes) {
           next.modes = { ...presetModes };
-          if (key === 'full-cycle') {
+          if (key === 'full-cycle' || key === 'lockstep-layer') {
             next.io_mode = 'microarch';
             next.io_algo = 'autotune';
             next.enable_cosim = true;
@@ -472,6 +497,7 @@ export function parseOrchestratorCli(
             next.all_loops = true;
             next.with_microscope = true;
             next.strict_layer_trace = true;
+            next.lockstep_layer = key === 'lockstep-layer';
           }
           appliedFlags.push(flag);
         }
@@ -682,6 +708,24 @@ export function parseOrchestratorCli(
         break;
       case '--addrstream-path':
         next.addrstream_path = val;
+        appliedFlags.push(flag);
+        break;
+      case '--lockstep-gpus': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && (n === 0 || n >= 2)) {
+          next.lockstep_gpus = Math.min(64, n);
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--lockstep-scope':
+        if (val === 'decode' || val === 'prefill' || val === 'both') {
+          next.lockstep_scope = val;
+          appliedFlags.push(flag);
+        }
+        break;
+      case '--lockstep-addr-trace':
+        next.lockstep_addr_trace = val;
         appliedFlags.push(flag);
         break;
       case '--deployment-mode':

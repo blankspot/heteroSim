@@ -44,6 +44,12 @@ MODE_PRESETS: Dict[str, Dict[str, str]] = {
         "microarch": "cycle",
         "serving": "cycle",
     },
+    "lockstep-layer": {
+        "framework_graph": "cycle",
+        "kernel_isa": "cycle",
+        "microarch": "cycle",
+        "serving": "cycle",
+    },
 }
 
 # Preset-specific pipeline defaults. Explicit CLI flags / overrides always take precedence.
@@ -51,6 +57,8 @@ MODE_PRESETS: Dict[str, Dict[str, str]] = {
 #                 Supports opt-in `--with-microscope` sidecar (4b/4c/4d).
 # - `full-cycle`: strict top-down L4 -> L3 -> L2 -> L1 finest-granularity preset combining `deep-cycle`
 #                 with mandatory extracted 4b/4c/4d trace+ablation+Perfetto execution and accounting guards.
+# - `lockstep-layer`: ultra-precision preset adding single-process arbitrary N-GPU cross-layer continuous
+#                     real `.co` lockstep execution on top of `full-cycle`.
 PRESET_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "deep-cycle": {
         "io_mode": "microarch",
@@ -60,6 +68,7 @@ PRESET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "all_loops": True,
         "with_microscope": False,
         "strict_layer_trace": False,
+        "lockstep_layer": False,
     },
     "full-cycle": {
         "io_mode": "microarch",
@@ -69,6 +78,17 @@ PRESET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "all_loops": True,
         "with_microscope": True,
         "strict_layer_trace": True,
+        "lockstep_layer": False,
+    },
+    "lockstep-layer": {
+        "io_mode": "microarch",
+        "io_algo": "autotune",
+        "enable_cosim": True,
+        "fabric_topology": True,
+        "all_loops": True,
+        "with_microscope": True,
+        "strict_layer_trace": True,
+        "lockstep_layer": True,
     },
 }
 

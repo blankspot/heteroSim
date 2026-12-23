@@ -19,13 +19,17 @@ import type {
 import { formatFixed } from '../utils/simFormat';
 import { downloadArtifactViaFetch } from '../utils/download';
 import { useI18n } from '../i18n/I18nContext';
+import { LockstepTimelinePanel } from './LockstepTimelinePanel';
 
 interface MicroscopeResultPanelProps {
   report: E2EPipelineReport;
   microscopeReport?: MicroscopeReport | null;
   artifacts?: ArtifactEntry[];
+  defaultGpuArch?: string;
+  defaultNumGpus?: number;
   onInspectArtifact: (artifact: ArtifactEntry) => void;
   onSwitchToFullCycle?: () => void;
+  onEnableLockstepInConfig?: (numGpus?: number) => void;
 }
 
 function shortBasename(p?: string): string {
@@ -48,8 +52,11 @@ export const MicroscopeResultPanel: React.FC<MicroscopeResultPanelProps> = ({
   report,
   microscopeReport,
   artifacts,
+  defaultGpuArch,
+  defaultNumGpus,
   onInspectArtifact,
   onSwitchToFullCycle,
+  onEnableLockstepInConfig,
 }) => {
   const { t } = useI18n();
   const [selectedPointIdx, setSelectedPointIdx] = useState(0);
@@ -63,6 +70,13 @@ export const MicroscopeResultPanel: React.FC<MicroscopeResultPanelProps> = ({
     microscopeReport?.missing_operator_count ?? ks?.missing_operator_count ?? missingOps.length;
 
   const points: MicroscopePointReport[] = microscopeReport?.points ?? [];
+  const lockstepReport = microscopeReport?.lockstep_layer ?? null;
+  const hasLockstep = Boolean(lockstepReport || ks?.lockstep_layer);
+
+  const [subView, setSubView] = useState<'microscope' | 'lockstep'>(() =>
+    lockstepReport && points.length === 0 ? 'lockstep' : 'microscope'
+  );
+
   const activePoint: MicroscopePointReport | null =
     points.length > 0 ? points[Math.min(selectedPointIdx, points.length - 1)] : null;
 
@@ -86,10 +100,80 @@ export const MicroscopeResultPanel: React.FC<MicroscopeResultPanelProps> = ({
     [artifacts]
   );
 
-  const hasMicroscopeData = Boolean(microscopeReport || msSummary);
+  const hasMicroscopeData = Boolean(
+    (microscopeReport && (points.length > 0 || (microscopeReport.stage_4b_count ?? 0) > 0)) ||
+      (msSummary && ((msSummary.stage_4b_count ?? 0) > 0 || (msSummary.stage_4c_count ?? 0) > 0 || (msSummary.stage_4d_count ?? 0) > 0))
+  );
+
+  const resolvedGpuArch = defaultGpuArch ?? report.framework_summary?.gpu ?? 'mi300x';
+  const resolvedNumGpus =
+    defaultNumGpus ??
+    lockstepReport?.num_gpus ??
+    ks?.lockstep_layer?.num_gpus ??
+    ks?.effective_gpus ??
+    8;
 
   return (
     <div className="space-y-4">
+      {/* Stage 3.5 Sub-View Switcher: 4b-4d vs 4e N-GPU Lockstep */}
+      <div
+        role="tablist"
+        aria-label={t('Stage 3.5 Microscope sub-views', 'Stage 3.5 微观显微镜子视图')}
+        className="bg-white border border-slate-200 rounded-lg p-1.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subView === 'microscope'}
+          onClick={() => setSubView('microscope')}
+          className={`px-3 py-2 rounded-md text-xs font-medium transition-colors flex items-center justify-between gap-2 ${
+            subView === 'microscope'
+              ? 'bg-slate-900 text-white'
+              : 'bg-slate-50 text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <span className="truncate">
+            {t('4b–4d · CFG / L1 Ablation / 8-Rank IO', '4b–4d · CFG / L1 消融 / 8 卡 IO')}
+          </span>
+          <span className="font-mono text-[10px] opacity-80 tabular-nums shrink-0">
+            {hasMicroscopeData
+              ? `${microscopeReport?.stage_4b_count ?? msSummary?.stage_4b_count ?? 0} ops`
+              : t('Off', '未开启')}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subView === 'lockstep'}
+          onClick={() => setSubView('lockstep')}
+          className={`px-3 py-2 rounded-md text-xs font-medium transition-colors flex items-center justify-between gap-2 ${
+            subView === 'lockstep'
+              ? 'bg-rose-700 text-white'
+              : 'bg-slate-50 text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <span className="truncate">
+            {t('4e · N-GPU Cross-Layer Lockstep Timeline', '4e · 任意 N 卡跨整层锁步时间轴')}
+          </span>
+          <span className="font-mono text-[10px] opacity-80 tabular-nums shrink-0">
+            {hasLockstep
+              ? `${lockstepReport?.num_gpus ?? ks?.lockstep_layer?.num_gpus ?? resolvedNumGpus}G`
+              : t('Launch / Ready', '可即时运行')}
+          </span>
+        </button>
+      </div>
+
+      {subView === 'lockstep' ? (
+        <LockstepTimelinePanel
+          report={lockstepReport}
+          defaultGpuArch={resolvedGpuArch}
+          defaultNumGpus={resolvedNumGpus}
+          artifacts={artifacts}
+          onInspectArtifact={onInspectArtifact}
+          onEnableLockstepInConfig={onEnableLockstepInConfig}
+        />
+      ) : (
+      <>
       {/* Error Alert if Stage 3.5 reported an error */}
       {msError && (
         <div
@@ -625,6 +709,8 @@ export const MicroscopeResultPanel: React.FC<MicroscopeResultPanelProps> = ({
             )}
           </span>
         </div>
+      )}
+      </>
       )}
     </div>
   );
