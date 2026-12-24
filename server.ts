@@ -2049,7 +2049,7 @@ async function createServer() {
         matrixJsonPath
       );
       await runPythonStreamed(runArgs, {
-        timeoutMs: usesCycleKernel ? 3_600_000 : 300_000,
+        timeoutMs: usesCycleKernel ? 36_000_000 : 300_000,
         signal: ctx.signal,
         onProgress: ctx.onProgress,
         extraEnv: childEnv,
