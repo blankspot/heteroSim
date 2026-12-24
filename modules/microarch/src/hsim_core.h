@@ -529,6 +529,7 @@ class Sim {
       // parallel window, then fire due signal events and resume blocked waves.
       drain_sig_writes();
       drain_fence_reqs(tot);
+      refresh_waiters();
       process_events(cycle);
       if (force_wake_deadlock(cycle)) {
         std::fprintf(stderr, "WARN: all alive waves blocked on event waits with no pending signal; forced wake\n");
@@ -539,7 +540,7 @@ class Sim {
         const int ev_w = count_event_waiters();
         if (ev_w > 0 && ev_w == alive) {
           bool all_pure_block = true;
-          for (int w = 0; w < nw_; ++w) {
+          for (int w : waiters_) {
             const Wave& Ww = waves_[w];
             if (!Ww.done && Ww.ev_wait && Ww.ev_wake_t != INF32) { all_pure_block = false; break; }
           }
@@ -578,7 +579,7 @@ class Sim {
         }
         X.out.clear();
       }
-      std::sort(nr.begin(), nr.end(), [](const MemReq& a, const MemReq& b) { return a.gseq < b.gseq; });
+      sort_reqs_by_gseq(nr);
       if (prof_en) { t_sort_ms += ms_since(tp0); tp0 = ProfClk::now(); }
 #ifdef HSIM_CHECK_ORDER
       for (size_t i = 1; i < nr.size(); ++i) {
@@ -1115,6 +1116,7 @@ class Sim {
     while (any_stream_active()) {
       drain_sig_writes();
       drain_fence_reqs(tot);
+      refresh_waiters();
       process_events(cycle);
       advance_streams(cycle);
       if (!any_stream_active()) break;
@@ -1136,7 +1138,7 @@ class Sim {
           const int ev_w = count_event_waiters();
           if (ev_w == alive_w) {
             bool all_pure_block = true;
-            for (int w = 0; w < nw_; ++w) {
+            for (int w : waiters_) {
               const Wave& Ww = waves_[w];
               if (!Ww.done && Ww.ev_wait && Ww.ev_wake_t != INF32) { all_pure_block = false; break; }
             }
@@ -1181,7 +1183,7 @@ class Sim {
         }
         X.out.clear();
       }
-      std::sort(nr.begin(), nr.end(), [](const MemReq& a, const MemReq& b) { return a.gseq < b.gseq; });
+      sort_reqs_by_gseq(nr);
 
       if (clock_) clock_->advance_to(end);
       if (!nr.empty() || inflight_cnt_ > 0) {
@@ -1298,6 +1300,7 @@ class Sim {
     uint32_t nop_until = 0;
     // Event-driven spin wait (BR_EVENT): wave blocks until the watched signal satisfies the condition
     bool ev_wait = false;
+    bool ev_queued = false;  // P0-1: already present in `waiters_` (or XCD-local pending queue)
     bool at_fence = false;
     bool claim_wait = false;
     uint32_t ev_wait_start_t = 0;  // cycle when wave blocked on BR_EVENT / OP_SDMA_POLL
@@ -1471,7 +1474,9 @@ class Sim {
     uint8_t unknown = 0;  // 1 = store payload unknown in a trace-driven model
     int16_t src_gpu = -1;
   };
-  struct XCtx {
+  // P0-2: one cache line per XCD context. Each context is advanced by exactly one OpenMP thread
+  // at a time and updates its own Stats counters every cycle; padding removes cross-XCD false sharing.
+  struct alignas(64) XCtx {
     std::vector<Pend> pends;
     std::vector<int> freelist;
     std::vector<MemReq> out;
@@ -1480,6 +1485,9 @@ class Sim {
     std::vector<SigWrite> sig;
     std::vector<FenceReq> fences;
     std::unordered_map<int, PhaseSpan> phases;
+    // P0-1: waves that entered an event wait inside this XCD's parallel window. Drained into the
+    // shared `waiters_` list from the single-threaded section, so no cross-thread vector mutation.
+    std::vector<int> new_waiters;
     size_t cta_next = 0;
     uint32_t cur_k_max_finish = 0;
     Stats S;
@@ -2668,7 +2676,9 @@ default: return STALL_NONE;
           W.ev_poll = in.wait_poll;
           W.ev_wake_t = (in.wait_poll > 0) ? (t + (uint32_t)in.wait_poll) : INF32;
           W.ev_deadline = (in.wait_timeout > 0) ? (t + in.wait_timeout) : INF32;
-          ++X.S.ev_waits;  // per-XCD counter: aggregated single-threaded in run()
+          ++X.S.ev_waits;
+          if (!W.ev_queued) { W.ev_queued = true; X.new_waiters.push_back(w); }  // P0-1: dedup + deferred drain  // per-XCD counter: aggregated single-threaded in run()
+          if (!W.ev_queued) { W.ev_queued = true; X.new_waiters.push_back(w); }  // P0-1: dedup + deferred drain
           W.ibuf_cnt = 0;
           W.ibuf_head = 0;
           W.fetch_done = true;  // no speculative fetch past a blocking branch
@@ -2813,6 +2823,7 @@ default: return STALL_NONE;
           W.ev_wake_t = INF32;
           W.ev_deadline = (in.wait_timeout > 0) ? (t + in.wait_timeout) : INF32;
           ++X.S.ev_waits;
+          if (!W.ev_queued) { W.ev_queued = true; X.new_waiters.push_back(w); }  // P0-1: dedup + deferred drain
           W.ibuf_cnt = 0;
           W.ibuf_head = 0;
           W.fetch_done = true;
@@ -3665,7 +3676,9 @@ default: return STALL_NONE;
           W.ev_poll = in.wait_poll;
           W.ev_wake_t = (in.wait_poll > 0) ? (t + (uint32_t)in.wait_poll) : INF32;
           W.ev_deadline = (in.wait_timeout > 0) ? (t + in.wait_timeout) : INF32;
-          ++X.S.ev_waits;  // per-XCD counter: aggregated single-threaded in run()
+          ++X.S.ev_waits;
+          if (!W.ev_queued) { W.ev_queued = true; X.new_waiters.push_back(w); }  // P0-1: dedup + deferred drain  // per-XCD counter: aggregated single-threaded in run()
+          if (!W.ev_queued) { W.ev_queued = true; X.new_waiters.push_back(w); }  // P0-1: dedup + deferred drain
           break;
         }
         CfgBranchState* st = W.get_br_state(cur_pc);
@@ -3776,6 +3789,7 @@ default: return STALL_NONE;
           W.ev_wake_t = INF32;
           W.ev_deadline = (in.wait_timeout > 0) ? (t + in.wait_timeout) : INF32;
           ++X.S.ev_waits;
+          if (!W.ev_queued) { W.ev_queued = true; X.new_waiters.push_back(w); }  // P0-1: dedup + deferred drain
         }
         break;
       }
@@ -4068,18 +4082,40 @@ default: return STALL_NONE;
   void schedule_signal(uint32_t t, uint64_t addr, uint8_t mode, uint64_t val, int16_t src_gpu = -1) {
     events_.push_back(SimEvent{t, addr, val, mode, src_gpu});
   }
-  // Waves blocked on an event-driven wait; recomputed on demand so parallel windows never write it.
-  int count_event_waiters() const {
-    int n = 0;
-    for (int w = 0; w < nw_; ++w)
-      if (waves_[w].ev_wait && !waves_[w].done) ++n;
-    return n;
+  // P0-1: compact waiter bookkeeping. Waves register inside parallel windows into their XCD-local
+  // `new_waiters`; this drains them into `waiters_` and drops stale entries from the single-threaded
+  // section. Semantics are identical to scanning all waves, but cost is O(waiters) not O(waves).
+  void refresh_waiters() {
+    bool appended = false;
+    for (auto& X : ctx_) {
+      if (X.new_waiters.empty()) continue;
+      waiters_.insert(waiters_.end(), X.new_waiters.begin(), X.new_waiters.end());
+      X.new_waiters.clear();
+      appended = true;
+    }
+    if (appended) {
+      // Keep the historical ascending-wave iteration order: wake-side telemetry (wake flows) and
+      // phase spans are appended in this order, so sorting makes the compact list bit-identical.
+      std::sort(waiters_.begin(), waiters_.end());
+      waiters_.erase(std::unique(waiters_.begin(), waiters_.end()), waiters_.end());
+    }
+    if (waiters_.empty()) return;
+    size_t keep = 0;
+    for (size_t i = 0; i < waiters_.size(); ++i) {
+      const int w = waiters_[i];
+      Wave& W = waves_[w];
+      if (W.done) { W.ev_wait = false; W.ev_queued = false; continue; }  // kernel relaunch / CTA reset
+      if (!W.ev_wait) { W.ev_queued = false; continue; }                // already woken elsewhere
+      waiters_[keep++] = w;
+    }
+    waiters_.resize(keep);
   }
-  bool has_pending_events() const { return !events_.empty() || count_event_waiters() > 0; }
+  int count_event_waiters() const { return (int)waiters_.size(); }
+  bool has_pending_events() const { return !events_.empty() || !waiters_.empty(); }
   uint32_t next_event_horizon(uint32_t now) const {
     uint32_t h = INF32;
     for (const auto& e : events_) if (e.t > now && e.t < h) h = e.t;
-    for (int w = 0; w < nw_; ++w) {
+    for (int w : waiters_) {
       const Wave& W = waves_[w];
       if (!W.ev_wait || W.done) continue;
       if (W.ev_wake_t > now && W.ev_wake_t < h) h = W.ev_wake_t;
@@ -4100,15 +4136,17 @@ default: return STALL_NONE;
       }
       events_.erase(events_.begin(), events_.begin() + (long)i);
     }
-    if (count_event_waiters() == 0) return;
-    for (int w = 0; w < nw_; ++w) {
+    if (waiters_.empty()) return;
+    size_t keep = 0;
+    for (size_t wi = 0; wi < waiters_.size(); ++wi) {
+      const int w = waiters_[wi];
       Wave& W = waves_[w];
-      if (!W.ev_wait || W.done) continue;
+      if (!W.ev_wait || W.done) { if (W.ev_wait && W.done) W.ev_wait = false; W.ev_queued = false; continue; }
       const bool unknown = signal_unknown_.count(W.ev_addr) > 0;
       const bool sat = unknown || signal_cond(signal_peek(W.ev_addr), W.ev_val, W.ev_op);
       const bool timeout = !sat && W.ev_deadline != INF32 && now >= W.ev_deadline;
       const bool poll_due = !sat && W.ev_poll > 0 && now >= W.ev_wake_t;
-      if (!sat && !timeout && !poll_due) continue;  // keep waiting for a write / poll / timeout
+      if (!sat && !timeout && !poll_due) { waiters_[keep++] = w; continue; }  // keep waiting
       const uint32_t next = (sat || timeout) ? (W.ev_pc + 1u) : W.ev_tgt;
       const uint32_t waited = (now > W.ev_wait_start_t) ? (now - W.ev_wait_start_t) : 1u;
       const int wx = (w / c_.waves_per_cu) / c_.cu_per_xcd;
@@ -4132,6 +4170,7 @@ default: return STALL_NONE;
       else if (timeout) ++ev_stats_.ev_timeouts;
       else ++ev_stats_.ev_polls;
       W.ev_wait = false;
+      W.ev_queued = false;
       W.ev_wake_t = 0;
       W.ev_deadline = 0;
       if (c_.cycle_mode) {
@@ -4144,6 +4183,7 @@ default: return STALL_NONE;
         W.pc = next;
       }
     }
+    waiters_.resize(keep);
   }
   bool has_pending_lockstep_launches() const {
     if (!lockstep_mode_) return false;
@@ -4153,20 +4193,17 @@ default: return STALL_NONE;
   // Deadlock guard: all alive waves blocked on events with nothing scheduled to fire.
   bool force_wake_deadlock(uint32_t now) {
     if (has_pending_lockstep_launches()) return false;
-    if (count_event_waiters() == 0 || !events_.empty()) return false;
+    if (waiters_.empty() || !events_.empty()) return false;
     if (inflight_cnt_ > 0 || (mem_ && mem_->pending() > 0)) return false;
-    int blocked = 0, alive = 0;
+    int alive = 0;
     for (int w = 0; w < nw_; ++w) {
       const Wave& W = waves_[w];
       if (W.done) continue;
       ++alive;
-      if (W.ev_wait) {
-        ++blocked;
-        if (W.ev_deadline != INF32) return false;  // timeout armed: not a deadlock
-      }
+      if (W.ev_wait && W.ev_deadline != INF32) return false;  // timeout armed: not a deadlock
     }
-    if (alive == 0 || blocked != alive) return false;
-    for (int w = 0; w < nw_; ++w) {
+    if (alive == 0 || (int)waiters_.size() != alive) return false;
+    for (int w : waiters_) {
       Wave& W = waves_[w];
       if (!W.ev_wait || W.done) continue;
       const uint32_t next = W.ev_pc + 1u;
@@ -4181,6 +4218,7 @@ default: return STALL_NONE;
         }
       }
       W.ev_wait = false;
+      W.ev_queued = false;
       W.ev_wake_t = 0;
       W.ev_deadline = 0;
       ++ev_stats_.ev_timeouts;
@@ -4194,6 +4232,7 @@ default: return STALL_NONE;
         W.pc = next;
       }
     }
+    waiters_.clear();
     return true;
   }
 
@@ -4480,6 +4519,8 @@ default: return STALL_NONE;
     signal_last_writer_.clear();
     claim_counters_.clear();
     events_.clear();
+    waiters_.clear();
+    for (auto& X : ctx_) X.new_waiters.clear();
     wake_flows_.clear();
     wake_dedup_.clear();
     sdma_.assign((size_t)std::max(1, c_.sim_gpus()) * (size_t)std::max(1, c_.sdma_engines), SdmaEngine{});
@@ -4526,6 +4567,50 @@ default: return STALL_NONE;
   std::unordered_map<uint64_t, uint64_t> claim_counters_;
   std::vector<TilePlan> routing_plan_;
   std::vector<SimEvent> events_;
+  // P0-1: compact list of waves currently blocked on an event wait (single-threaded view).
+  std::vector<int> waiters_;
+  // P1-2: scratch buffers for counting sort of MemReq by gseq (cycle bucket + low-bit sort).
+  std::vector<size_t> sort_scratch_;
+  std::vector<MemReq> sort_tmp_;
+
+  // P1-2: exact ascending-gseq order without full O(n log n) sort. Requests inside one window have
+  // cycle = gseq >> 32 in a narrow range; bucket by cycle, then sort each small bucket by the low
+  // 32 bits. Resulting permutation is identical to std::sort by gseq (keys are unique).
+  void sort_reqs_by_gseq(std::vector<MemReq>& nr) {
+    const size_t n = nr.size();
+    if (n < 2) return;
+    uint32_t tmin = INF32, tmax = 0;
+    for (const auto& r : nr) {
+      const uint32_t t = (uint32_t)(r.gseq >> 32);
+      if (t < tmin) tmin = t;
+      if (t > tmax) tmax = t;
+    }
+    const uint64_t span = (uint64_t)tmax - tmin + 1ull;
+    if (span > 65536ull || n > (1ull << 22)) {
+      sort_reqs_by_gseq(nr);
+      return;
+    }
+    sort_scratch_.assign((size_t)span + 1, 0);
+    for (const auto& r : nr) ++sort_scratch_[(size_t)((uint32_t)(r.gseq >> 32) - tmin) + 1];
+    for (size_t i = 1; i < sort_scratch_.size(); ++i) sort_scratch_[i] += sort_scratch_[i - 1];
+    sort_tmp_.resize(n);
+    for (const auto& r : nr) {
+      const size_t b = (size_t)((uint32_t)(r.gseq >> 32) - tmin);
+      sort_tmp_[sort_scratch_[b]++] = r;
+    }
+    size_t s = 0;
+    while (s < n) {
+      const uint32_t b = (uint32_t)(sort_tmp_[s].gseq >> 32);
+      size_t e = s + 1;
+      while (e < n && (uint32_t)(sort_tmp_[e].gseq >> 32) == b) ++e;
+      if (e - s > 1) {
+        std::sort(sort_tmp_.begin() + (long)s, sort_tmp_.begin() + (long)e,
+                  [](const MemReq& a, const MemReq& b) { return a.gseq < b.gseq; });
+      }
+      s = e;
+    }
+    nr.swap(sort_tmp_);
+  }
   std::vector<WakeFlow> wake_flows_;
   std::unordered_map<uint64_t, size_t> wake_dedup_;
   TimelineSnapshot timeline_snap_;

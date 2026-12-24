@@ -6,8 +6,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -98,7 +102,7 @@ inline uint8_t parse_atomic_dtype(const std::string& s) {
   return ADT_I32;
 }
 
-inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid, int gpu_shift = 40) {
+inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgroup>& grid, int gpu_shift = 40) {
   std::ifstream ifs(path);
   if (!ifs.is_open()) {
     std::fprintf(stderr, "failed to open trace: %s\n", path.c_str());
@@ -695,6 +699,32 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
     std::fprintf(stderr, "WARN: %s: unclosed WG at EOF\n", path.c_str());
     if (!cur_wg.empty_waves()) grid.push_back(std::move(cur_wg));
   }
+  return !grid.empty();
+}
+
+// P1-1: in-process parse cache keyed by (path, size, mtime, gpu_shift). Returns a copy of the parsed
+// grid so callers keep full ownership; the cached copy is never mutated. Capped to avoid growth when
+// a manifest references many distinct traces.
+inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid, int gpu_shift = 40) {
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0) return load_htr_trace_uncached(path, grid, gpu_shift);
+  using Key = std::tuple<std::string, long long, long long, int>;
+  static std::mutex mu;
+  static std::map<Key, std::vector<Workgroup>> cache;
+  const Key key(path, (long long)st.st_size, (long long)st.st_mtime, gpu_shift);
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cache.find(key);
+    if (it != cache.end()) { grid = it->second; return !grid.empty(); }
+  }
+  std::vector<Workgroup> parsed;
+  if (!load_htr_trace_uncached(path, parsed, gpu_shift)) { grid.clear(); return false; }
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (cache.size() >= 32) cache.erase(cache.begin());
+    cache[key] = parsed;
+  }
+  grid = std::move(parsed);
   return !grid.empty();
 }
 

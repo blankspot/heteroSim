@@ -10,9 +10,12 @@ Supports dual execution modes:
 """
 from __future__ import annotations
 
+import copy
+import hashlib
 import os
 import re
 import subprocess
+import threading
 import time
 from typing import Dict
 
@@ -20,6 +23,55 @@ from contracts import MicroarchMetrics, TraceJob, validate_mode
 
 MODULE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO_ROOT = os.path.dirname(os.path.dirname(MODULE_DIR))
+
+# P0-4: content-addressed result cache. Threads never change simulated results (verified bit-exact
+# across 1/4/8 threads), so `--threads` is normalized in the key; every other token that names an
+# existing file contributes a content signature, so different traces/binaries/calibration never alias.
+_RESULT_CACHE: Dict[tuple, MicroarchMetrics] = {}
+_RESULT_CACHE_LOCK = threading.Lock()
+_FILE_SIG_CACHE: Dict[tuple, str] = {}
+_RESULT_CACHE_MAX = 2048
+
+
+def _file_signature(path: str) -> str:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    key = (os.path.abspath(path), int(st.st_size), int(st.st_mtime_ns))
+    with _RESULT_CACHE_LOCK:
+        cached = _FILE_SIG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    h = hashlib.sha1()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return ""
+    sig = f"{key[1]}:{h.hexdigest()[:20]}"
+    with _RESULT_CACHE_LOCK:
+        _FILE_SIG_CACHE[key] = sig
+    return sig
+
+
+def command_cache_key(cmd) -> tuple:
+    """Build a content-addressed key: file args carry their hash, `--threads` is normalized."""
+    norm = []
+    normalize_next = False
+    for tok in cmd:
+        if normalize_next:
+            norm.append("0")
+            normalize_next = False
+            continue
+        if tok == "--threads":
+            norm.append(tok)
+            normalize_next = True
+            continue
+        sig = _file_signature(tok) if os.path.isfile(tok) else ""
+        norm.append(tok + ("|" + sig if sig else ""))
+    return tuple(norm)
 
 
 def _ensure_executable(path: str) -> bool:
@@ -331,6 +383,8 @@ class MicroarchRunner:
         self._explicit_cal_file = cal_file
         self.cal_file = cal_file or find_default_cal_file()
         self.no_cal = bool(no_cal)
+        self.cache_hits = 0
+        self.cache_misses = 0
 
     def build_command(self, job: TraceJob) -> list:
         mode = validate_mode(job.mode, "microarch")
@@ -380,6 +434,16 @@ class MicroarchRunner:
 
     def run(self, job: TraceJob, include_raw_stdout: bool = False) -> MicroarchMetrics:
         cmd = self.build_command(job)
+        # P0-4: reuse an identical (binary, trace, args) result instead of re-spawning the engine.
+        # Raw-stdout callers bypass the cache because the text blob is large and only used for inspection.
+        cache_key = None
+        if not include_raw_stdout:
+            cache_key = command_cache_key(cmd)
+            with _RESULT_CACHE_LOCK:
+                cached = _RESULT_CACHE.get(cache_key)
+            if cached is not None:
+                self.cache_hits += 1
+                return copy.deepcopy(cached)
         t0 = time.perf_counter()
         sub_env = os.environ.copy()
         sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
@@ -392,4 +456,10 @@ class MicroarchRunner:
         metrics = parse_microarch_output(proc.stdout, arch=job.arch, mode=job.mode, elapsed_host_s=elapsed)
         if not include_raw_stdout:
             metrics.raw_stdout = ""
+        if cache_key is not None:
+            self.cache_misses += 1
+            with _RESULT_CACHE_LOCK:
+                if len(_RESULT_CACHE) >= _RESULT_CACHE_MAX:
+                    _RESULT_CACHE.pop(next(iter(_RESULT_CACHE)), None)
+                _RESULT_CACHE[cache_key] = copy.deepcopy(metrics)
         return metrics
