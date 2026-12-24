@@ -3,6 +3,7 @@ import {
   Clock,
   FolderOpen,
   History,
+  Lock,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -25,10 +26,9 @@ interface ResultsHistoryViewProps {
   latestRunPayload: SimulationRunPayload | null;
   initialRunId?: string | null;
   refreshSignal: number;
+  simRunning?: boolean;
   onLoadConfigIntoSimulator: (partial: Partial<SimulationRequest>) => void;
-  onSwitchToFullCycle?: () => void;
-  onEnableLockstepInConfig?: (numGpus?: number) => void;
-  onOpenStandaloneLayer: (layer: 'l1' | 'l2' | 'l3' | 'l4', bundlePath?: string) => void;
+  onSwitchToCycleMode?: () => void;
   onOpenSimulator: () => void;
 }
 
@@ -54,10 +54,9 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
   latestRunPayload,
   initialRunId,
   refreshSignal,
+  simRunning = false,
   onLoadConfigIntoSimulator,
-  onSwitchToFullCycle,
-  onEnableLockstepInConfig,
-  onOpenStandaloneLayer,
+  onSwitchToCycleMode,
   onOpenSimulator,
 }) => {
   const { t } = useI18n();
@@ -201,12 +200,12 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
             <History className="w-4 h-4 text-slate-700" />
             <div>
               <h2 className="text-sm font-semibold text-slate-900">
-                {t(`Saved Simulation Results History (${runs.length})`, `历史仿真结果记录 (${runs.length})`)}
+                {t(`Simulation Results History (${runs.length})`, `仿真结果与历史记录 (${runs.length})`)}
               </h2>
               <p className="text-xs text-slate-500">
                 {t(
-                  'Browse, sort, and inspect any previously completed E2E run — decoupled from the Simulator configuration panel.',
-                  '浏览、排序与复查任意已完成的端到端仿真记录，与仿真器参数配置面板解耦。'
+                  'Select any completed Cycle (.co) or Fast (heuristic) run to inspect performance, comm/XCD lockstep, and artifacts.',
+                  '选择任意已完成的 Cycle（.co 精仿）或 Fast（启发式估算）记录，查看性能总览、算子通信锁步与产物。'
                 )}
               </p>
             </div>
@@ -238,7 +237,7 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
               className="h-8 px-3 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              {t('New Simulation', '新建仿真')}
+              {t('Simulation Config', '返回仿真配置')}
             </button>
           </div>
         </div>
@@ -257,8 +256,8 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
                 ? t('Loading saved simulation runs...', '正在加载历史仿真记录...')
                 : runs.length === 0
                   ? t(
-                      'No saved simulation runs found yet. Run a simulation in the Simulator tab and it will appear here automatically.',
-                      '暂无已保存的仿真记录。在「端到端仿真器」运行一次后将自动记录在此。'
+                      'No saved simulation runs found yet. Run a Cycle or Fast simulation in the Config tab and it will appear here automatically.',
+                      '暂无已保存的仿真记录。在「仿真配置」运行一次 Cycle 或 Fast 仿真后将自动记录在此。'
                     )
                   : t('No saved runs match your filter.', '没有匹配当前筛选条件的记录。')}
             </div>
@@ -271,7 +270,7 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
                   <SortableTh label={t('Run / Time', '运行 ID / 时间')} sortKey="created_at" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" className="py-2 px-3 whitespace-nowrap" />
                   <SortableTh label={t('Model & Framework', '模型与框架')} sortKey="model" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-3 whitespace-nowrap" />
                   <SortableTh label={t('GPU / Parallel', 'GPU / 并行策略')} sortKey="gpu" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-2 px-3 whitespace-nowrap" />
-                  <th className="py-2 px-2 font-medium whitespace-nowrap">{t('Modes (L3/L2/L4)', '精度模式 (L3/L2/L4)')}</th>
+                  <th className="py-2 px-2 font-medium whitespace-nowrap">{t('Mode', '仿真模式')}</th>
                   <SortableTh label={t('Peak Tot/GPU', '峰值吞吐/GPU')} sortKey="peak_tot" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
                   <SortableTh label={t('Peak Inter', '峰值交互速度')} sortKey="peak_inter" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
                   <SortableTh label={t('Min TTFT', '最低 TTFT')} sortKey="min_ttft" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" align="right" className="py-2 px-2 whitespace-nowrap" />
@@ -283,16 +282,17 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
               <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
                 {filteredAndSortedRuns.map((run) => {
                   const isSelected = run.run_id === selectedRunId;
+                  const isCycleRun = run.modes?.kernel_isa === 'cycle';
                   return (
                     <tr
                       key={run.run_id}
                       onClick={() => handleSelectRun(run.run_id)}
                       className={`cursor-pointer transition-colors ${
-                        isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50/80'
+                        isSelected ? 'bg-slate-100/90' : 'hover:bg-slate-50/80'
                       }`}
                     >
                       <td className="py-2 px-3 whitespace-nowrap">
-                        <div className={`font-semibold ${isSelected ? 'text-blue-900' : 'text-slate-900'}`}>
+                        <div className={`font-semibold ${isSelected ? 'text-rose-800' : 'text-slate-900'}`}>
                           {run.run_id}
                         </div>
                         <div className="text-[10px] text-slate-500 flex items-center gap-1">
@@ -308,8 +308,10 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
                         <div className="text-slate-900">{run.gpu}</div>
                         <div className="text-[10px] text-slate-500 uppercase">{run.parallel}</div>
                       </td>
-                      <td className="py-2 px-2 text-[10px] text-slate-600 whitespace-nowrap">
-                        {run.modes?.framework_graph ?? 'fast'}/{run.modes?.kernel_isa ?? 'fast'}/{run.modes?.serving ?? 'cycle'}
+                      <td className="py-2 px-2 text-[11px] whitespace-nowrap">
+                        <span className={isCycleRun ? 'font-semibold text-rose-700' : 'text-slate-600'}>
+                          {isCycleRun ? 'Cycle · .co' : 'Fast'}
+                        </span>
                       </td>
                       <td className="py-2 px-2 text-right font-semibold text-rose-700 whitespace-nowrap">
                         {formatFixed(run.peak_tot_per_gpu, 1)}
@@ -331,7 +333,7 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
                           type="button"
                           disabled={deletingId === run.run_id}
                           onClick={(e) => handleDeleteRun(run.run_id, e)}
-                          title="Delete saved run"
+                          title={t('Delete saved run', '删除此记录')}
                           className="p-1 text-slate-400 hover:text-rose-700 rounded hover:bg-rose-50 transition-colors"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -359,17 +361,21 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
         <SimulationResultViewer
           catalog={catalog}
           runPayload={selectedPayload}
-          onSwitchToFullCycle={onSwitchToFullCycle}
-          onEnableLockstepInConfig={onEnableLockstepInConfig}
-          onOpenStandaloneLayer={onOpenStandaloneLayer}
+          onSwitchToCycleMode={onSwitchToCycleMode}
           headerAction={
             selectedPayload.request_snapshot ? (
               <button
                 type="button"
+                disabled={simRunning}
+                title={
+                  simRunning
+                    ? t('Simulation running — configuration is locked', '仿真运行中，配置已锁定')
+                    : t('Load this run configuration into the simulator', '将此运行配置加载到仿真配置页')
+                }
                 onClick={() => onLoadConfigIntoSimulator(selectedPayload.request_snapshot!)}
-                className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded inline-flex items-center gap-1 whitespace-nowrap"
+                className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 disabled:cursor-not-allowed rounded inline-flex items-center gap-1 whitespace-nowrap"
               >
-                <SlidersHorizontal className="w-3 h-3" />
+                {simRunning ? <Lock className="w-3 h-3" /> : <SlidersHorizontal className="w-3 h-3" />}
                 {t('Load Config', '加载此配置')}
               </button>
             ) : undefined
@@ -378,8 +384,8 @@ export const ResultsHistoryView: React.FC<ResultsHistoryViewProps> = ({
       ) : (
         <div className="bg-white border border-slate-200 rounded-lg py-14 px-6 text-center text-sm text-slate-500">
           {t(
-            'Select a saved simulation run above to inspect its E2E metrics, Model Architecture, PyTorch Compute Graph, CUDA/HIP Graph, L2/L1 kernels, and artifacts.',
-            '在上方列表中选择任意历史仿真记录，查看其端到端指标、模型结构、计算图、L2/L1 算子及完整产物。'
+            'Select a saved simulation run above to inspect Performance Overview, Kernels & XCD Lockstep, and Artifacts.',
+            '在上方列表中选择任意历史仿真记录，查看性能总览、算子与通信锁步分析以及产物导出。'
           )}
         </div>
       )}

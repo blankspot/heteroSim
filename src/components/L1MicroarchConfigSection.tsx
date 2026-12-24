@@ -2,12 +2,10 @@ import React, { useState } from 'react';
 import { Copy, Cpu, Network, Settings2 } from 'lucide-react';
 import type {
   CatalogResponse,
-  CollectiveAlgoOption,
   CustomGpuMicroarch,
   GpuIsaFamily,
   HbmGenOption,
   IoFabricConfig,
-  LayerMode,
   ScaleUpFlowControl,
   ScaleUpTopology,
   SimulationRequest,
@@ -37,14 +35,12 @@ interface L1MicroarchConfigSectionProps {
   catalog: CatalogResponse;
   config: SimulationRequest;
   onConfigChange: (next: SimulationRequest) => void;
-  onSetMicroarchMode: (mode: LayerMode) => void;
 }
 
 export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> = ({
   catalog,
   config,
   onConfigChange,
-  onSetMicroarchMode,
 }) => {
   const [subTab, setSubTab] = useState<L1SubTab>('compute');
 
@@ -122,33 +118,13 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
 
   return (
     <div className="space-y-4">
-      {/* Header + L1 fast/cycle toggle */}
-      <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
-        <div>
-          <div className="text-xs font-semibold text-slate-900">
-            L1 Microarchitecture: Compute Silicon &amp; IO Fabric
-          </div>
-          <div className="text-[11px] text-slate-500">
-            Configure predefined or custom GPU architecture and scale-up/scale-out links.
-          </div>
+      {/* Header */}
+      <div className="pb-2 border-b border-slate-100">
+        <div className="text-xs font-semibold text-slate-900">
+          L1 Microarchitecture: Compute Silicon &amp; IO Fabric
         </div>
-        <div className="inline-flex rounded-md bg-slate-100 p-0.5 shrink-0">
-          {(['fast', 'cycle'] as LayerMode[]).map((m) => (
-            <button
-              key={m}
-              type="button"
-              onClick={() => onSetMicroarchMode(m)}
-              className={`px-2.5 py-1 text-[11px] font-medium rounded ${
-                config.modes.microarch === m
-                  ? m === 'cycle'
-                    ? 'bg-rose-700 text-white'
-                    : 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-500'
-              }`}
-            >
-              {m}
-            </button>
-          ))}
+        <div className="text-[11px] text-slate-500">
+          Configure predefined or custom GPU architecture and scale-up/scale-out links.
         </div>
       </div>
 
@@ -1051,38 +1027,6 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                   onChange={(e) => updateIo({ ecn_max_prob: safeFloat(e.target.value, 0.5) })}
                   className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
                 />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label htmlFor="io-algo" className="block text-[11px] text-slate-600 mb-0.5">Collective Algorithm</label>
-                <select
-                  id="io-algo"
-                  value={io.collective_algo}
-                  onChange={(e) => updateIo({ collective_algo: e.target.value as CollectiveAlgoOption })}
-                  className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                >
-                  <option value="auto">auto (topology-aware)</option>
-                  <option value="ring">ring</option>
-                  <option value="tree">tree</option>
-                  <option value="halving_doubling">halving_doubling (RHD)</option>
-                  <option value="hierarchical">hierarchical (scale-up+out)</option>
-                  <option value="nvls_sharp">nvls_sharp (SHARP)</option>
-                  <option value="alltoall_direct">alltoall_direct</option>
-                </select>
-              </div>
-              <div>
-                <label htmlFor="io-fid" className="block text-[11px] text-slate-600 mb-0.5">L2-IO Probe Fidelity</label>
-                <select
-                  id="io-fid"
-                  value={io.io_fidelity}
-                  onChange={(e) => updateIo({ io_fidelity: e.target.value === 'packet' ? 'packet' : 'flow' })}
-                  className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                >
-                  <option value="flow">flow (fast analytic)</option>
-                  <option value="packet">packet (FLIT/MTU DES)</option>
-                </select>
               </div>
             </div>
 

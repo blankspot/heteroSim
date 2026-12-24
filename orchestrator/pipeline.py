@@ -582,8 +582,12 @@ class HeteroSimOrchestrator:
                     if (bool(getattr(cfg, "strict_layer_trace", False)) and ls_closed_loop)
                     else ("closed_loop_4e_lockstep" if ls_closed_loop else "sidecar_lockstep_only")
                 )
+                cw_v3 = ls_rep.get("comm_window_v3")
+                if cw_v3 is None and isinstance(io_tel, dict):
+                    cw_v3 = io_tel.get("comm_window_v3")
                 kernel_summary["lockstep_layer"] = {
                     "closed_loop": bool(ls_closed_loop),
+                    "comm_window_v3_active": bool(ls_tel.get("comm_window_v3_active", False) or bool(cw_v3)),
                     "feedback_mode": fb_mode,
                     "num_gpus": int(ls_rep.get("num_gpus", 0)),
                     "num_nodes": int(ls_rep.get("num_nodes", 1)),
@@ -606,6 +610,7 @@ class HeteroSimOrchestrator:
                     "mean_step_delta_us": float(ls_tel.get("mean_step_delta_us", 0.0) or 0.0),
                     "mean_skew_overhead_us": float(ls_tel.get("mean_skew_overhead_us", 0.0) or 0.0),
                     "mean_l2_saved_us": float(ls_tel.get("mean_l2_saved_us", 0.0) or 0.0),
+                    **({"comm_window_v3": cw_v3} if isinstance(cw_v3, dict) else {}),
                 }
         except Exception as exc:
             kernel_summary["microscope_error"] = f"{type(exc).__name__}: {exc}"

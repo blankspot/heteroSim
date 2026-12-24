@@ -264,7 +264,7 @@ class CpuBackend : public IMemBackend {
     keep_.reserve(pool_.size());
     for (const MemReq& r : pool_) {
       if (r.stage == ST_DONE)
-        done.push_back(Done{r.gseq, r.t, r.ctx_id, r.level, (uint8_t)is_remote(c_, r), r.wb, r.iod_rem});
+        done.push_back(Done{r.gseq, r.t, r.ctx_id, r.level, (uint8_t)is_remote(c_, r), r.wb, r.iod_rem, r.arrive_t});
       else
         keep_.push_back(r);
     }
@@ -420,11 +420,14 @@ class FabricFeedbackBackend : public IMemBackend {
     req_info_.clear();
     atomic_meta_.clear();
     fabric_requests_ = fabric_stalled_ = scoreboard_stall_cycles_ = 0;
-    nuna_cross_iod_reqs_ = nuna_local_iod_reqs_ = nuna_hop_cycles_ = 0;
+    nuna_cross_iod_reqs_ = nuna_local_iod_reqs_ = nuna_hop_cycles_ = nuna_iod_queue_cycles_ = 0;
     remote_lats_.clear();
     nuna_min_lat_ = UINT64_MAX;
     nuna_max_lat_ = 0;
     gpu_fab_.assign((size_t)std::max(1, c_.sim_gpus()), GpuFabricCounters{});
+    std::fill(iod_egress_free_.begin(), iod_egress_free_.end(), 0ull);
+    std::fill(iod_ingress_free_.begin(), iod_ingress_free_.end(), 0ull);
+    xcd_io_.clear();
     fab_samples_.clear();
   }
   void annotate_atomic(uint64_t gseq, uint8_t op, uint8_t dtype, uint8_t scope, bool if_unit) override {
@@ -472,15 +475,25 @@ class FabricFeedbackBackend : public IMemBackend {
     for (const MemReq& r : nr) {
       if (!is_remote(c_, r)) continue;
       ReqInfo info;
-      info.bytes = (uint64_t)c_.line_bytes;
+      const bool is_at = (r.kind == REQ_ATOMIC);
+      // Representative CTA full-CTA IO scaling: scale non-atomic payload bytes by io_scale_x16/16
+      // while preserving 1:1 causal atomic signal delivery counts.
+      if (!is_at && r.io_scale_x16 > 16u) {
+        info.bytes = (uint64_t)std::max<int64_t>(
+            (int64_t)c_.line_bytes,
+            (int64_t)std::llround((double)c_.line_bytes * ((double)r.io_scale_x16 / 16.0)));
+      } else {
+        info.bytes = (uint64_t)c_.line_bytes;
+      }
       info.stamp = advance_stamp_;
       info.issue_t = r.t;
       info.src = (int)gpu_of_cu(c_, r.cu);
       info.dst = (int)home_gpu(c_, r.addr);
       info.cu = r.cu;
       info.addr = r.addr;
-      info.is_atomic = (r.kind == REQ_ATOMIC);
+      info.is_atomic = is_at;
       info.vc = r.vc_class;
+      info.io_scale_x16 = r.io_scale_x16;
       auto am = atomic_meta_.find(r.gseq);
       if (am != atomic_meta_.end()) {
         info.if_unit = am->second.if_unit;
@@ -496,7 +509,7 @@ class FabricFeedbackBackend : public IMemBackend {
       if (it == req_info_.end()) continue;
       const ReqInfo info = it->second;
       req_info_.erase(it);
-      uint64_t fd;
+      uint64_t fd = 0ull;
       const uint64_t submit_t = info.issue_t > 0 ? info.issue_t : (clock_ ? clock_->now() : (uint64_t)B);
       ensure_gpu_fab();
       const uint64_t prev_tx = topo_ ? topo_->tx_bytes() : fabric_.tx_bytes();
@@ -506,13 +519,32 @@ class FabricFeedbackBackend : public IMemBackend {
       const uint64_t prev_cred = topo_ ? topo_->credit_stall_cycles() : fabric_.credit_stall_cycles();
       const uint64_t prev_ecn = topo_ ? topo_->ecn_marks() : 0ull;
       const uint64_t prev_pfc = topo_ ? topo_->pfc_pause_cycles() : 0ull;
+      // Split scaled representative-CTA data-plane transfers into staggered CU micro-bursts so
+      // concurrent CUs saturate link bandwidth without artificial jumbo-packet HOL blocking on vc=lat flags.
+      int n_bursts = 1;
+      if (!info.is_atomic && info.io_scale_x16 > 16u) {
+        n_bursts = std::max(1, std::min(8, (int)((info.io_scale_x16 + 8u) >> 4)));
+      }
       if (topo_ && info.is_atomic && info.if_unit) {
         // MI300/MI350: remote atomicRMW executes in Infinity Fabric, serialized per (dst, line).
         fd = topo_->submit_atomic(submit_t, info.src, info.dst,
                                   (uint64_t)(info.addr / (uint64_t)c_.line_bytes), info.bytes,
                                   (uint64_t)std::max(0, c_.atomic_if_exec_cyc));
       } else if (topo_) {
-        fd = topo_->submit(submit_t, info.src, info.dst, info.bytes, info.vc);
+        if (n_bursts <= 1) {
+          fd = topo_->submit(submit_t, info.src, info.dst, info.bytes, info.vc);
+        } else {
+          const uint64_t base_b = std::max<uint64_t>(1ull, info.bytes / (uint64_t)n_bursts);
+          uint64_t rem_b = info.bytes;
+          constexpr uint64_t kCuBurstStride = 2ull;
+          for (int bi = 0; bi < n_bursts && rem_b > 0ull; ++bi) {
+            const uint64_t psz = (bi == n_bursts - 1) ? rem_b : std::min(base_b, rem_b);
+            rem_b -= psz;
+            const uint64_t bi_fd = topo_->submit(submit_t + (uint64_t)bi * kCuBurstStride,
+                                                 info.src, info.dst, psz, info.vc);
+            if (bi_fd > fd) fd = bi_fd;
+          }
+        }
       } else {
         fd = fabric_.submit(submit_t, info.bytes);
       }
@@ -530,7 +562,11 @@ class FabricFeedbackBackend : public IMemBackend {
         const int src_xcd = (int)(info.cu / (uint32_t)cpx) % xpg;
         const int src_iod = (src_xcd * c_.nuna_iods) / xpg;
         int egress_iod = src_iod;
-        if (c_.nuna_port_hash != 1) {
+        if (c_.nuna_port_hash == 2) {
+          // Unified physical peer-to-IOD affinity (matches hsim_model.h xgmi_port_iod_n):
+          // MI300X 4 IODs: (2,2,2,1); MI350X 2 IODs: (4,3).
+          egress_iod = (int)xgmi_port_iod_n((uint32_t)c_.nuna_iods, (uint32_t)info.src, (uint32_t)info.dst);
+        } else if (c_.nuna_port_hash != 1) {
           egress_iod = (int)((info.addr / (uint64_t)std::max(1, c_.line_bytes)) % (uint64_t)c_.nuna_iods);
           if (c_.nuna_nps == 2) {
             if (c_.nuna_iods >= 4) {
@@ -542,11 +578,47 @@ class FabricFeedbackBackend : public IMemBackend {
             egress_iod = src_iod;
           }
         }
-        const int diff = std::abs(egress_iod - src_iod);
-        const int hops = std::min(diff, c_.nuna_iods - diff);
+        const int hops = (int)iod_hop_dist_n((uint32_t)c_.nuna_iods, (uint32_t)src_iod, (uint32_t)egress_iod);
         const uint64_t cu_skew = (uint64_t)(info.cu % (uint32_t)cpx) * (uint64_t)(c_.nuna_port_hash == 0 ? 4u : 1u);
         const uint64_t nuna_pen = (uint64_t)hops * (uint64_t)std::max(0, c_.nuna_hop_cyc) + cu_skew;
-        fd += nuna_pen;
+        uint64_t iod_q = 0ull;
+        if (c_.nuna_iod_queue_en) {
+          ensure_iod_state();
+          const double links_per_iod = std::max(1.0, (double)std::max(1, c_.sim_gpus() - 1) / (double)c_.nuna_iods);
+          const double iod_bw_bpc = std::max(16.0, (c_.xgmi_raw_gbs * links_per_iod) / std::max(0.5, c_.freq_ghz));
+          const uint64_t svc = std::max<uint64_t>(1ull, (uint64_t)std::ceil((double)info.bytes / iod_bw_bpc));
+          // Source egress IOD port queueing (concurrent multi-CU TX)
+          uint64_t eg_end = submit_t + nuna_pen + svc;
+          const size_t eg_slot = (size_t)std::max(0, info.src) * (size_t)c_.nuna_iods + (size_t)egress_iod;
+          if (eg_slot < iod_egress_free_.size()) {
+            const uint64_t t_arr = submit_t + nuna_pen;
+            const uint64_t t_start = std::max(t_arr, iod_egress_free_[eg_slot]);
+            eg_end = t_start + svc;
+            iod_egress_free_[eg_slot] = eg_end;
+            iod_q += (t_start - t_arr);
+          }
+          // Destination ingress IOD port queueing (concurrent multi-CU RX / incast)
+          const int ingress_iod = (int)xgmi_port_iod_n((uint32_t)c_.nuna_iods, (uint32_t)info.dst, (uint32_t)info.src);
+          const size_t in_slot = (size_t)std::max(0, info.dst) * (size_t)c_.nuna_iods + (size_t)ingress_iod;
+          if (in_slot < iod_ingress_free_.size()) {
+            const uint64_t t_in_arr = eg_end + (uint64_t)std::max(0, c_.xgmi_prop_lat);
+            const uint64_t t_in_start = std::max(t_in_arr, iod_ingress_free_[in_slot]);
+            iod_ingress_free_[in_slot] = t_in_start + svc;
+            iod_q += (t_in_start - t_in_arr);
+          }
+          const size_t xslot = (size_t)std::max(0, info.src) * (size_t)xpg + (size_t)src_xcd;
+          if (xslot < xcd_io_.size()) {
+            XcdIoCounters& xc = xcd_io_[xslot];
+            ++xc.total_reqs;
+            if (hops > 0) ++xc.cross_iod_reqs;
+            else ++xc.local_iod_reqs;
+            xc.tx_bytes += info.bytes;
+            xc.hop_cycles += nuna_pen;
+            xc.iod_queue_cycles += iod_q;
+          }
+          nuna_iod_queue_cycles_ += iod_q;
+        }
+        fd += nuna_pen + iod_q;
         if (hops > 0) ++nuna_cross_iod_reqs_;
         else ++nuna_local_iod_reqs_;
         nuna_hop_cycles_ += nuna_pen;
@@ -558,6 +630,11 @@ class FabricFeedbackBackend : public IMemBackend {
         if (lat > nuna_max_lat_) nuna_max_lat_ = lat;
       }
       fabric_requests_++;
+      // Propagate one-way fabric + IOD queueing into d.arrive_t (so remote signals feel congestion
+      // without waiting for the return ACK), while keeping d.t >= d.arrive_t.
+      if (d.arrive_t > 0u && fd > (uint64_t)d.arrive_t) {
+        d.arrive_t = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
+      }
       if (fd > d.t) {
         scoreboard_stall_cycles_ += (fd - (uint64_t)d.t);
         d.t = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
@@ -571,6 +648,8 @@ class FabricFeedbackBackend : public IMemBackend {
   uint64_t nuna_cross_iod_reqs() const { return nuna_cross_iod_reqs_; }
   uint64_t nuna_local_iod_reqs() const { return nuna_local_iod_reqs_; }
   uint64_t nuna_hop_cycles() const { return nuna_hop_cycles_; }
+  uint64_t nuna_iod_queue_cycles() const { return nuna_iod_queue_cycles_; }
+  const std::vector<XcdIoCounters>& xcd_io_counters() const { return xcd_io_; }
   void compute_remote_lat_summary(uint64_t& count, uint64_t& p50, uint64_t& p99,
                                   uint64_t& min_v, uint64_t& max_v) const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -627,6 +706,26 @@ class FabricFeedbackBackend : public IMemBackend {
     if (gpu_fab_.size() < (size_t)std::max(1, c_.sim_gpus()))
       gpu_fab_.resize((size_t)std::max(1, c_.sim_gpus()));
   }
+  void ensure_iod_state() {
+    const int ng = std::max(1, c_.sim_gpus());
+    const int niod = std::max(1, c_.nuna_iods);
+    const int xpg = std::max(1, c_.xcd_per_gpu);
+    if (iod_egress_free_.size() < (size_t)ng * (size_t)niod)
+      iod_egress_free_.assign((size_t)ng * (size_t)niod, 0ull);
+    if (iod_ingress_free_.size() < (size_t)ng * (size_t)niod)
+      iod_ingress_free_.assign((size_t)ng * (size_t)niod, 0ull);
+    if (xcd_io_.size() < (size_t)ng * (size_t)xpg) {
+      xcd_io_.resize((size_t)ng * (size_t)xpg);
+      for (int g = 0; g < ng; ++g) {
+        for (int x = 0; x < xpg; ++x) {
+          XcdIoCounters& xc = xcd_io_[(size_t)g * (size_t)xpg + (size_t)x];
+          xc.gpu_id = g;
+          xc.xcd_id = x;
+          xc.src_iod = (x * niod) / xpg;
+        }
+      }
+    }
+  }
   void record_gpu_fab(int src, int dst, uint64_t submit_t, uint64_t finish_t, uint64_t bytes, uint8_t vc,
                       uint64_t dq, uint64_t dvc0, uint64_t dvc1, uint64_t dcred, uint64_t decn, uint64_t dpfc) {
     ensure_gpu_fab();
@@ -673,6 +772,7 @@ class FabricFeedbackBackend : public IMemBackend {
     bool is_atomic = false;
     bool if_unit = false;
     uint8_t vc = 0;
+    uint16_t io_scale_x16 = 16;
   };
   Config c_;
   std::unique_ptr<IMemBackend> inner_;
@@ -688,10 +788,13 @@ class FabricFeedbackBackend : public IMemBackend {
   static constexpr size_t kMaxRemoteLatSamples = 65536;
   static constexpr size_t kMaxFabSamples = 65536;
   uint64_t fabric_requests_ = 0, fabric_stalled_ = 0, scoreboard_stall_cycles_ = 0;
-  uint64_t nuna_cross_iod_reqs_ = 0, nuna_local_iod_reqs_ = 0, nuna_hop_cycles_ = 0;
+  uint64_t nuna_cross_iod_reqs_ = 0, nuna_local_iod_reqs_ = 0, nuna_hop_cycles_ = 0, nuna_iod_queue_cycles_ = 0;
   std::vector<uint64_t> remote_lats_;
   uint64_t nuna_min_lat_ = UINT64_MAX, nuna_max_lat_ = 0;
   std::vector<GpuFabricCounters> gpu_fab_;
+  std::vector<uint64_t> iod_egress_free_;
+  std::vector<uint64_t> iod_ingress_free_;
+  std::vector<XcdIoCounters> xcd_io_;
   std::vector<FabricSample> fab_samples_;
   uint64_t fab_sample_seen_ = 0;
 };

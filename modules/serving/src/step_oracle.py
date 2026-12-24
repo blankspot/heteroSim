@@ -490,6 +490,40 @@ class HeteroSimStepOracle:
         eff_tok = max(1, int(math.ceil((avg_tok / max(p_act, 1e-6)) * float(skew_factor))))
         return active_exp_local, eff_tok, float(skew_factor)
 
+    def _resolve_moe_rank_ratios(self, total_tokens_padded, n_routed, topk, ep_ranks, skew_factor):
+        """Return descending per-rank MoE load ratios (len=ep_ranks, max=1.0) for Hybrid-Clock Ledger."""
+        r_n = max(1, int(ep_ranks))
+        if r_n == 1 or int(n_routed or 0) <= 0:
+            return [1.0] * r_n
+        eplb_on = bool(self.profile.get("eplb_enabled", False))
+        eplb_extra = int(self.profile.get("eplb_num_redundant_experts", 0)) if eplb_on else 0
+        if skew_factor is None:
+            zipf_alpha = float(self.profile.get("moe_zipf_alpha", 0.45))
+            stats = compute_moe_routing_stats(
+                num_tokens=int(max(1, total_tokens_padded)),
+                n_routed=int(n_routed),
+                topk=int(max(1, topk)),
+                ep_size=r_n,
+                zipf_alpha=zipf_alpha,
+                eplb_enabled=eplb_on,
+                eplb_redundant_experts=eplb_extra,
+            )
+            ratios = list(stats.get("per_rank_load_ratios") or [])
+            if len(ratios) == r_n:
+                return [float(x) for x in ratios]
+        sk = max(1.0, float(skew_factor or 1.25))
+        # Bottleneck rank = 1.0; remaining ranks share (R - sk) / (R - 1) linearly tapered
+        mean_rem = max(0.2, (float(r_n) - sk) / float(max(1, r_n - 1))) / sk
+        mean_rem = min(0.98, mean_rem)
+        if r_n == 2:
+            return [1.0, mean_rem]
+        spread = min(0.25 * mean_rem, max(0.0, 1.0 - mean_rem) * 0.4)
+        out = [1.0]
+        for idx in range(r_n - 1):
+            u = 1.0 - 2.0 * (float(idx) / float(max(1, r_n - 2)))
+            out.append(max(0.15, min(1.0, mean_rem + spread * u)))
+        return out
+
     def _sim_tp_allreduce(self, multi_arch, ar_bytes, tokens_per_rank=0, hidden_dim=0):
         """
         Simulate TP AllReduce with QuickReduce inline quantization (NONE / INT4 / FP4 / INT3)
@@ -1055,6 +1089,7 @@ class HeteroSimStepOracle:
 
         return {
             "proj": proj_us, "attn": attn_us, "ffn": ffn_us,
+            "shared_ffn": shared_ffn_us, "routed_ffn": routed_us,
             "fmoe_s1": fmoe_s1_us, "fmoe_s2": fmoe_s2_us,
             "glue": glue_us, "synthetic": glue_us, "comm": comm_us,
             "active_exp_local": active_exp_local, "moe_straggler_skew": moe_straggler_skew,
@@ -1346,6 +1381,8 @@ class HeteroSimStepOracle:
             "proj": proj_us,
             "attn": attn_us,
             "ffn": ffn_us,
+            "shared_ffn": shared_ffn_us,
+            "routed_ffn": fmoe_s1_us + fmoe_s2_us,
             "fmoe_s1": fmoe_s1_us,
             "fmoe_s2": fmoe_s2_us,
             "glue": glue_us,
@@ -1358,7 +1395,211 @@ class HeteroSimStepOracle:
             "multi_stream_saved_us": ms_saved_us,
         }
 
-    def eval_step(self, dec_seqs, dec_seqs_max_rank, pf_tokens, pf_tok_max_rank, avg_dec_kv, avg_pf_kv, skew_factor=None):
+    def _eval_hybrid_comm_window_ledger(
+        self,
+        *,
+        d_layer,
+        m_layer,
+        n_d: int,
+        n_m: int,
+        ls_phase: str,
+        ls_tok: int,
+        q_tot: int,
+        q_skew,
+        rank_pf=None,
+        rank_dec=None,
+        dec_q_len: int = 1,
+    ):
+        """Run Hybrid-Clock Ledger (L[0..R-1]) across all Dense & MoE layers using cached
+        representative-layer Comm-Window v3 response surfaces (XCD->IOD + RepCTA + WarpSpec).
+
+        Returns dict with ledger_comm_us, ledger_skew_us, surfaces_used, applied flag.
+        """
+        if not bool(getattr(self.cache, "lockstep_layer", False)):
+            return {"applied": False}
+        if not hasattr(self.cache, "eval_comm_window_surface"):
+            return {"applied": False}
+        if self.active_gpus < 2 or bool(m_layer.get("tbo_active", False)):
+            return {"applied": False}
+        if not (self.is_ep or self.is_tp):
+            return {"applied": False}
+
+        m = self.model
+        g = self.gpu
+        H = int(m.get("H", 7168))
+        R = min(max(2, int(self.active_gpus)), max(2, int(self.gpus_per_node)))
+        multi_arch = str(g.get("multi_arch") or g.get("name") or "mi300x")
+        mori_quant = str(self.profile.get("mori_quant", "bf16") or "bf16").lower()
+
+        # 1. Per-rank DP-Attention compute ratio vector (sorted descending; uniform if DP=1)
+        if self.dp_size > 1 and (rank_pf or rank_dec):
+            dp_n = max(1, len(rank_pf or rank_dec))
+            raw_dp = [
+                float((rank_pf[i] if (rank_pf and i < len(rank_pf)) else 0)
+                      + (rank_dec[i] if (rank_dec and i < len(rank_dec)) else 0) * max(1, dec_q_len))
+                for i in range(dp_n)
+            ]
+            max_dp = max(1.0, max(raw_dp))
+            dp_ratios = [max(0.15, x / max_dp) for x in raw_dp]
+            # Tile or fold onto R intra-node GPUs
+            attn_ratios = [dp_ratios[i % len(dp_ratios)] for i in range(R)]
+        else:
+            attn_ratios = [1.0] * R
+
+        # 2. Per-rank MoE routed FFN ratio vector (from first-principles Zipf/EPLB order stats)
+        n_routed = int(m.get("n_routed", 0) or 0)
+        topk = max(1, int(m.get("topk", 8) or 8))
+        moe_ratios = (
+            self._resolve_moe_rank_ratios(q_tot, n_routed, topk, R, q_skew)
+            if (self.is_ep and n_routed > 0)
+            else [1.0] * R
+        )
+
+        # Estimate typical arrival skew (µs) for response-surface anchor placement
+        d_pre_max = float(d_layer["proj"]) + float(d_layer["attn"]) + float(d_layer["glue"]) * 0.5
+        d_ffn_max = float(d_layer["ffn"]) + float(d_layer["glue"]) * 0.5
+        m_pre_max = float(m_layer["proj"]) + float(m_layer["attn"]) + float(m_layer["glue"]) * 0.5
+        m_shared = float(m_layer.get("shared_ffn", 0.0) or 0.0)
+        m_routed = float(m_layer.get("routed_ffn", 0.0) or 0.0)
+        if m_routed <= 0.0 and float(m_layer["ffn"]) > 0.0:
+            m_routed = max(0.0, float(m_layer["ffn"]) - m_shared)
+        m_post_max = float(m_layer["glue"]) * 0.5
+
+        attn_skew_us = m_pre_max * (max(attn_ratios) - min(attn_ratios))
+        moe_skew_us = m_routed * (max(moe_ratios) - min(moe_ratios))
+        typical_skew = max(2.0, min(60.0, max(attn_skew_us, moe_skew_us, 4.0)))
+
+        # 3. Build/fetch representative-layer response surfaces (1 surface per distinct op kind!)
+        disp_surf = None
+        comb_surf = None
+        ar_surf = None
+        if self.is_ep and n_m > 0 and n_routed > 0:
+            ep_n = max(2, min(int(self.ep_size), R))
+            disp_bytes = max(16384, int(ls_tok * topk * H * 1.0 * ((ep_n - 1.0) / float(ep_n))))
+            comb_bpe = 2.0 if mori_quant == "bf16" else (1.008 if mori_quant == "fp8-blockwise" else 1.0)
+            comb_bytes = max(16384, int(ls_tok * topk * H * comb_bpe * ((ep_n - 1.0) / float(ep_n))))
+            disp_surf = self.cache.eval_comm_window_surface(
+                op_kind="comm_ep_dispatch",
+                gpu_arch=multi_arch,
+                num_gpus=ep_n,
+                gpus_per_node=int(self.gpus_per_node),
+                phase=ls_phase,
+                batch_tokens=ls_tok,
+                hidden_dim=H,
+                dtype="fp8",
+                payload_bytes_per_rank=disp_bytes,
+                typical_skew_us=max(2.0, attn_skew_us if attn_skew_us > 0.5 else typical_skew),
+                fitted_layer_count=n_m,
+            )
+            comb_surf = self.cache.eval_comm_window_surface(
+                op_kind="comm_ep_combine",
+                gpu_arch=multi_arch,
+                num_gpus=ep_n,
+                gpus_per_node=int(self.gpus_per_node),
+                phase=ls_phase,
+                batch_tokens=ls_tok,
+                hidden_dim=H,
+                dtype="fp8" if "fp8" in mori_quant else "bf16",
+                payload_bytes_per_rank=comb_bytes,
+                typical_skew_us=max(2.0, moe_skew_us if moe_skew_us > 0.5 else typical_skew),
+                fitted_layer_count=n_m,
+            )
+
+        if self.is_tp and (n_d + n_m) > 0:
+            tp_n = max(2, min(int(self.attn_tp), R))
+            ar_bytes = max(16384, int(ls_tok * H * 2))
+            ar_layers = (2 * n_d) + (n_m * (2 if (n_routed <= 0 or not self.is_ep or self.moe_tp > 1) else 1))
+            ar_surf = self.cache.eval_comm_window_surface(
+                op_kind="comm_tp_allreduce",
+                gpu_arch=multi_arch,
+                num_gpus=tp_n,
+                gpus_per_node=int(self.gpus_per_node),
+                phase=ls_phase,
+                batch_tokens=ls_tok,
+                hidden_dim=H,
+                dtype="bf16",
+                payload_bytes_per_rank=ar_bytes,
+                typical_skew_us=typical_skew,
+                fitted_layer_count=max(1, ar_layers),
+            )
+
+        if disp_surf is None and comb_surf is None and ar_surf is None:
+            return {"applied": False}
+
+        # 4. Run Hybrid-Clock Ledger across all n_d Dense + n_m MoE layers (microseconds!)
+        L = [0.0] * R
+        total_arrival_skew_us = 0.0
+        total_finish_tail_us = 0.0
+        comm_window_calls = 0
+
+        def _advance_comm(surf, clocks):
+            nonlocal total_arrival_skew_us, total_finish_tail_us, comm_window_calls
+            sub_r = surf.num_gpus
+            if sub_r == len(clocks):
+                ev = surf.evaluate(clocks)
+                total_arrival_skew_us += float(ev["arrival_skew_us"])
+                total_finish_tail_us += float(ev["finish_tail_us"])
+                comm_window_calls += 1
+                return list(ev["end_us_by_gpu"])
+            # Sub-group collective (e.g. TP4 inside 8-GPU node): evaluate per subgroup
+            out_c = list(clocks)
+            for base in range(0, len(clocks), sub_r):
+                seg = clocks[base:base + sub_r]
+                if len(seg) == sub_r:
+                    ev = surf.evaluate(seg)
+                    out_c[base:base + sub_r] = ev["end_us_by_gpu"]
+                    total_arrival_skew_us += float(ev["arrival_skew_us"])
+                    total_finish_tail_us += float(ev["finish_tail_us"])
+                    comm_window_calls += 1
+            return out_c
+
+        for _ in range(n_d):
+            for r_i in range(R):
+                L[r_i] += d_pre_max * attn_ratios[r_i]
+            if ar_surf is not None:
+                L = _advance_comm(ar_surf, L)
+            for r_i in range(R):
+                L[r_i] += d_ffn_max * attn_ratios[r_i]
+            if ar_surf is not None:
+                L = _advance_comm(ar_surf, L)
+
+        tp_second_ar = bool(ar_surf is not None and (n_routed <= 0 or not self.is_ep or self.moe_tp > 1))
+        for lay_idx in range(n_m):
+            # Rotate hot-expert rank assignment deterministically across layers so skew propagates realistically
+            rot = lay_idx % R
+            for r_i in range(R):
+                L[r_i] += m_pre_max * attn_ratios[r_i]
+            if ar_surf is not None:
+                L = _advance_comm(ar_surf, L)
+            if disp_surf is not None:
+                L = _advance_comm(disp_surf, L)
+            for r_i in range(R):
+                # Bottleneck MoE FFN scales with per-rank routed ratio; shared FFN scales with attn/DP ratio
+                L[r_i] += m_shared * attn_ratios[r_i] + m_routed * moe_ratios[(r_i + rot) % R]
+            if comb_surf is not None:
+                L = _advance_comm(comb_surf, L)
+            elif tp_second_ar:
+                L = _advance_comm(ar_surf, L)
+            for r_i in range(R):
+                L[r_i] += m_post_max * attn_ratios[r_i]
+
+        ledger_total_us = max(L)
+        compute_only_us = (
+            n_d * (float(d_layer["proj"]) + float(d_layer["attn"]) + float(d_layer["ffn"]) + float(d_layer["glue"]))
+            + n_m * (float(m_layer["proj"]) + float(m_layer["attn"]) + float(m_layer["ffn"]) + float(m_layer["glue"]))
+        )
+        # Effective closed-loop communication + cross-layer skew exposure inside step makespan
+        ledger_comm_us = max(0.0, ledger_total_us - compute_only_us)
+        return {
+            "applied": True,
+            "ledger_total_us": ledger_total_us,
+            "ledger_comm_us": ledger_comm_us,
+            "total_arrival_skew_us": total_arrival_skew_us,
+            "total_finish_tail_us": total_finish_tail_us,
+            "comm_window_calls": comm_window_calls,
+        }
+
+    def eval_step(self, dec_seqs, dec_seqs_max_rank, pf_tokens, pf_tok_max_rank, avg_dec_kv, avg_pf_kv, skew_factor=None, rank_pf=None, rank_dec=None):
         """
         Evaluate 1 full forward iteration (all layers + LM Head + optional Speculative/MTP draft +
         Framework HIP Graph / Piecewise / Eager dispatch + Overlap Host CPU scheduling).
@@ -1477,7 +1718,20 @@ class HeteroSimStepOracle:
                 sf = float(skew_factor)
                 q_skew = 1.05 if sf < 1.12 else (1.15 if sf < 1.22 else (1.25 if sf < 1.35 else 1.45))
 
-        memo_key = (q_tot, q_tot_rank, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew, graph_mode, use_mtp)
+        q_rank_spread = 0
+        if self.dp_size > 1 and (rank_pf or rank_dec):
+            dp_n = max(1, len(rank_pf or rank_dec))
+            rt = [
+                (rank_pf[i] if (rank_pf and i < len(rank_pf)) else 0)
+                + (rank_dec[i] if (rank_dec and i < len(rank_dec)) else 0) * dec_q_len
+                for i in range(dp_n)
+            ]
+            rmax = max(1, max(rt))
+            rmin = min(rt)
+            # Coarse 0..4 bucket of rank imbalance so step_memo retains high hit rate
+            q_rank_spread = int(round(4.0 * (1.0 - float(rmin) / float(rmax))))
+
+        memo_key = (q_tot, q_tot_rank, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew, q_rank_spread, graph_mode, use_mtp)
         with self._memo_lock:
             if memo_key in self.step_memo:
                 self.oracle_hits += 1
@@ -1561,51 +1815,85 @@ class HeteroSimStepOracle:
             tot_comm = n_d * d_layer["comm"] + n_m * m_layer["comm"]
             tot_l2_saved_us = n_d * d_layer.get("l2_warm_saved_us", 0.0) + n_m * m_layer.get("l2_warm_saved_us", 0.0)
 
-            # Stage 4e Closed-Loop Cross-Layer Lockstep Real .co feedback inside L4
+            # Stage 4e Hybrid Comm-Window v3 Ledger + Option A L2/MALL Closed-Loop Feedback inside L4
             lockstep_applied = False
+            comm_window_v3_applied = False
             lockstep_delta_us = 0.0
             lockstep_skew_us = 0.0
             lockstep_l2_hit_pct = 0.0
-            if bool(getattr(self.cache, "lockstep_layer", False)) and hasattr(self.cache, "eval_lockstep_layer_closed_loop"):
+            if bool(getattr(self.cache, "lockstep_layer", False)):
                 ls_phase = "decode" if (is_pure_decode or (is_mixed and pf_tokens <= dec_seqs * dec_q_len)) else "prefill"
                 ls_tok = int(q_tot_rank if self.dp_size > 1 else q_tot)
                 ls_dtype = str(m.get("moe_precision") or m.get("weight_precision") or "fp8")
                 ls_skew = float(m_layer.get("moe_straggler_skew", 1.45) or 1.45)
-                fb_4e = self.cache.eval_lockstep_layer_closed_loop(
-                    gpu_arch=str(g.get("multi_arch") or g.get("name") or "mi300x"),
-                    num_gpus=int(self.active_gpus),
-                    phase=ls_phase,
-                    batch_tokens=ls_tok,
-                    hidden_dim=int(H),
-                    top_k=max(1, int(m.get("topk") or 8)),
-                    dtype=ls_dtype,
-                    skew_factor=ls_skew,
-                    gpus_per_node=int(self.gpus_per_node),
-                    num_layers=int(m.get("num_layers") or (n_d + n_m)),
-                    dense_layers=int(n_d),
-                    moe_layers=int(n_m),
+
+                # 1. Hybrid Comm-Window v3 Ledger (XCD-IOD + RepCTA + WarpSpec + Representative Fitting)
+                cw_res = self._eval_hybrid_comm_window_ledger(
+                    d_layer=d_layer,
+                    m_layer=m_layer,
+                    n_d=n_d,
+                    n_m=n_m,
+                    ls_phase=ls_phase,
+                    ls_tok=ls_tok,
+                    q_tot=q_tot,
+                    q_skew=q_skew,
+                    rank_pf=rank_pf,
+                    rank_dec=rank_dec,
+                    dec_q_len=dec_q_len,
                 )
-                if isinstance(fb_4e, dict) and fb_4e.get("valid") and hasattr(self.cache, "apply_lockstep_closed_loop"):
-                    adj_4e = self.cache.apply_lockstep_closed_loop(
-                        d_layer=d_layer,
-                        m_layer=m_layer,
-                        n_d=n_d,
-                        n_m=n_m,
-                        feedback=fb_4e,
+                base_comm_us = tot_comm
+                if cw_res.get("applied"):
+                    tot_comm = float(cw_res["ledger_comm_us"])
+                    comm_window_v3_applied = True
+                    lockstep_applied = True
+                    lockstep_delta_us += (tot_comm - base_comm_us)
+                    lockstep_skew_us += float(cw_res.get("total_finish_tail_us", 0.0) or 0.0)
+
+                # 2. Option A: Representative Stage 4e L2/MALL residency feedback (zero skew double-count when comm_window_v3 active)
+                if hasattr(self.cache, "eval_lockstep_layer_closed_loop"):
+                    fb_4e = self.cache.eval_lockstep_layer_closed_loop(
+                        gpu_arch=str(g.get("multi_arch") or g.get("name") or "mi300x"),
+                        num_gpus=int(self.active_gpus),
+                        phase=ls_phase,
+                        batch_tokens=ls_tok,
+                        hidden_dim=int(H),
+                        top_k=max(1, int(m.get("topk") or 8)),
+                        dtype=ls_dtype,
+                        skew_factor=ls_skew,
+                        gpus_per_node=int(self.gpus_per_node),
+                        num_layers=int(m.get("num_layers") or (n_d + n_m)),
+                        dense_layers=int(n_d),
+                        moe_layers=int(n_m),
                     )
-                    if adj_4e.get("applied"):
-                        tot_proj = float(adj_4e["tot_proj"])
-                        tot_attn = float(adj_4e["tot_attn"])
-                        tot_ffn = float(adj_4e["tot_ffn"])
-                        tot_glue = float(adj_4e["tot_glue"])
-                        tot_comm = float(adj_4e["tot_comm"])
-                        tot_l2_saved_us = float(adj_4e["tot_l2_saved_us"])
-                        lockstep_applied = True
-                        lockstep_delta_us = float(adj_4e.get("lockstep_delta_us", 0.0) or 0.0)
-                        lockstep_skew_us = float(adj_4e.get("lockstep_skew_added_us", 0.0) or 0.0)
-                        lockstep_l2_hit_pct = float(adj_4e.get("cross_kernel_hit_rate_pct", 0.0) or 0.0)
-                        if hasattr(self.cache, "record_lockstep_step_telemetry"):
-                            self.cache.record_lockstep_step_telemetry(adj_4e)
+                    if isinstance(fb_4e, dict) and fb_4e.get("valid") and hasattr(self.cache, "apply_lockstep_closed_loop"):
+                        adj_4e = self.cache.apply_lockstep_closed_loop(
+                            d_layer=d_layer,
+                            m_layer=m_layer,
+                            n_d=n_d,
+                            n_m=n_m,
+                            feedback=fb_4e,
+                            comm_window_active=comm_window_v3_applied,
+                        )
+                        if adj_4e.get("applied"):
+                            tot_proj = float(adj_4e["tot_proj"])
+                            tot_attn = float(adj_4e["tot_attn"])
+                            tot_ffn = float(adj_4e["tot_ffn"])
+                            tot_glue = float(adj_4e["tot_glue"])
+                            if not comm_window_v3_applied:
+                                tot_comm = float(adj_4e["tot_comm"])
+                            tot_l2_saved_us = float(adj_4e["tot_l2_saved_us"])
+                            lockstep_applied = True
+                            l2_delta = float(adj_4e.get("lockstep_delta_us", 0.0) or 0.0)
+                            lockstep_delta_us = (lockstep_delta_us + l2_delta) if comm_window_v3_applied else l2_delta
+                            if not comm_window_v3_applied:
+                                lockstep_skew_us = float(adj_4e.get("lockstep_skew_added_us", 0.0) or 0.0)
+                            lockstep_l2_hit_pct = float(adj_4e.get("cross_kernel_hit_rate_pct", 0.0) or 0.0)
+                            if hasattr(self.cache, "record_lockstep_step_telemetry"):
+                                tel_adj = dict(adj_4e)
+                                if comm_window_v3_applied:
+                                    tel_adj["lockstep_delta_us"] = round(lockstep_delta_us, 3)
+                                    tel_adj["lockstep_skew_added_us"] = round(lockstep_skew_us, 3)
+                                self.cache.record_lockstep_step_telemetry(tel_adj)
 
             tot_glue += lm_head_us + sample_us
 
@@ -1692,6 +1980,7 @@ class HeteroSimStepOracle:
                 "l2_warm_saved_ms": round(tot_l2_saved_us / 1000.0, 4),
                 "multi_stream_saved_ms": round(tot_ms_saved_us / 1000.0, 4),
                 "lockstep_applied": lockstep_applied,
+                "comm_window_v3_applied": comm_window_v3_applied,
                 "lockstep_delta_ms": round(lockstep_delta_us / 1000.0, 4),
                 "lockstep_skew_ms": round(lockstep_skew_us / 1000.0, 4),
                 "lockstep_l2_hit_pct": round(lockstep_l2_hit_pct, 2),

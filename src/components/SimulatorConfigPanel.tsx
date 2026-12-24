@@ -3,6 +3,7 @@ import {
   AlertCircle,
   AlertTriangle,
   Info,
+  Lock,
   Plus,
   RotateCcw,
   Wrench,
@@ -14,9 +15,7 @@ import type {
   ImagePreflightReport,
   JobProgress,
   KvDtypeOption,
-  LayerMode,
   LockstepScopeOption,
-  ModuleModes,
   PrecisionOption,
   ProfileEntry,
   SimulationRequest,
@@ -25,6 +24,7 @@ import type {
   WorkloadDist,
   WorkloadMode,
 } from '../types';
+import type { BinarySimMode } from '../App';
 import { parseConcurrencies } from '../utils/simFormat';
 import {
   hasBlockingErrors,
@@ -106,50 +106,8 @@ export function profileEntryToCustomOverrides(entry?: ProfileEntry): CustomProfi
 const SUBMENU_TABS: Array<{ id: ConfigLayerTab; short: string; label: string; labelZh: string }> = [
   { id: 'l4', short: 'L4', label: 'Serving & Global', labelZh: '推理服务与全局' },
   { id: 'l3', short: 'L3', label: 'Framework', labelZh: '框架图' },
-  { id: 'l2', short: 'L2', label: 'Kernel ISA', labelZh: '算子 ISA' },
+  { id: 'l2', short: 'L2', label: 'Kernel & Comm', labelZh: '算子与通信' },
   { id: 'l1', short: 'L1', label: 'Microarch', labelZh: '微架构' },
-];
-
-const LAYER_META: Array<{
-  key: keyof ModuleModes;
-  layer: string;
-  name: string;
-  nameZh: string;
-  cycleHint: string;
-  cycleHintZh: string;
-}> = [
-  {
-    key: 'serving',
-    layer: 'L4',
-    name: 'Serving Engine',
-    nameZh: '推理服务调度引擎',
-    cycleHint: 'Discrete-event scheduler (DES)',
-    cycleHintZh: '离散事件调度仿真 (DES)',
-  },
-  {
-    key: 'framework_graph',
-    layer: 'L3',
-    name: 'Framework Graph',
-    nameZh: '框架计算图',
-    cycleHint: 'Strict launch/AST parse & DAG',
-    cycleHintZh: '严格启动参数/AST 解析与 DAG',
-  },
-  {
-    key: 'kernel_isa',
-    layer: 'L2',
-    name: 'Kernel ISA',
-    nameZh: '算子 ISA 预言机',
-    cycleHint: 'Real .co disassembly oracle',
-    cycleHintZh: '真实 .co 二进制反汇编预言机',
-  },
-  {
-    key: 'microarch',
-    layer: 'L1',
-    name: 'Microarch',
-    nameZh: 'GPU 微架构引擎',
-    cycleHint: 'Cycle VGPR/HBM/SIMT stalls',
-    cycleHintZh: '周期级 VGPR/HBM/SIMT 停顿仿真',
-  },
 ];
 
 function safeParseInt(raw: string, fallback: number): number {
@@ -173,6 +131,7 @@ function parseQpsList(raw: string): number[] {
 interface SimulatorConfigPanelProps {
   catalog: CatalogResponse;
   config: SimulationRequest;
+  binaryMode: BinarySimMode;
   profileDefaults: Record<string, Partial<SimulationRequest>>;
   issues: ValidationIssue[];
   loading: boolean;
@@ -182,8 +141,10 @@ interface SimulatorConfigPanelProps {
   preflightLoading?: boolean;
   allowMissingOpsConfirmed?: boolean;
   expandTier2Signal?: number;
+  focusImageImportSignal?: number;
   onToggleAllowMissingOps?: (allowed: boolean) => void;
   onRefreshPreflight?: () => void;
+  onSwitchBinaryMode?: (mode: BinarySimMode) => void;
   onConfigChange: (next: SimulationRequest) => void;
   onResetDefaults: () => void;
   onRun: (req: SimulationRequest) => void;
@@ -193,21 +154,21 @@ interface SimulatorConfigPanelProps {
 export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
   catalog,
   config,
+  binaryMode,
   profileDefaults,
   issues,
   loading,
-  elapsedS,
-  progress,
   preflightReport = null,
   preflightLoading = false,
   allowMissingOpsConfirmed = false,
   expandTier2Signal = 0,
+  focusImageImportSignal = 0,
   onToggleAllowMissingOps,
   onRefreshPreflight,
+  onSwitchBinaryMode,
   onConfigChange,
   onResetDefaults,
   onRun,
-  onCancel,
 }) => {
   const { isZh, t } = useI18n();
   const [activeLayer, setActiveLayer] = useState<ConfigLayerTab>('l4');
@@ -219,10 +180,10 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
   );
 
   useEffect(() => {
-    if (expandTier2Signal > 0) {
+    if (expandTier2Signal > 0 || focusImageImportSignal > 0) {
       setActiveLayer('l4');
     }
-  }, [expandTier2Signal]);
+  }, [expandTier2Signal, focusImageImportSignal]);
 
   useEffect(() => {
     let active = true;
@@ -386,16 +347,9 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
     });
   };
 
-  const setLayerMode = (key: keyof ModuleModes, mode: LayerMode) => {
-    onConfigChange({
-      ...config,
-      modes: { ...config.modes, [key]: mode },
-    });
-  };
-
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (blocking) return;
+    if (blocking || loading) return;
     onRun(config);
   };
 
@@ -416,20 +370,27 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
       {/* Panel Header */}
       <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-slate-900">
-            {t('4-Layer Parameter Console (L4–L1)', '4 层参数配置控制台 (L4–L1)')}
+          <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+            <span>{t('4-Layer Parameter Console (L4–L1)', '4 层参数配置控制台 (L4–L1)')}</span>
+            {loading && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700">
+                <Lock className="w-3 h-3" />
+                {t('Locked', '已锁定')}
+              </span>
+            )}
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            {config.input_source === 'public'
-              ? t('Public benchmark profile aligned with imported image catalog', '公开基准配置（默认与已导入镜像资产保持一致）')
-              : t('Custom environment & workload sweep (trend-only, no public baseline)', '自定义环境与负载扫描（纯趋势仿真，无公开基线）')}
+            {binaryMode === 'cycle'
+              ? t('Cycle mode · Image-extracted .co high-precision parameters', 'Cycle 模式 · 基于镜像提取真实 .co 的高精度仿真参数')
+              : t('Fast mode · Heuristic & analytical numerical estimation parameters', 'Fast 模式 · 启发式与数值估算参数')}
           </p>
         </div>
         <button
           type="button"
+          disabled={loading}
           onClick={onResetDefaults}
           title={t('Reset all 4 layers to defaults', '重置全部 4 层参数为默认值')}
-          className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md whitespace-nowrap"
+          className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed rounded-md whitespace-nowrap"
         >
           <RotateCcw className="w-3.5 h-3.5" />
           {t('Reset', '重置')}
@@ -468,8 +429,12 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
         })}
       </div>
 
-      {/* Layer Form Body */}
-      <div className="p-5 space-y-4">
+      {/* Layer Form Body — Native Fieldset Lock During Simulation */}
+      <fieldset
+        disabled={loading}
+        data-testid="config-form-fieldset"
+        className={`p-5 space-y-4 min-w-0 border-0 ${loading ? 'opacity-65' : ''}`}
+      >
         {/* ======================== TAB 1: L4 UNIFIED (IMAGE + GLOBAL + SERVING) ======================== */}
         {activeLayer === 'l4' && (
           <div className="space-y-5">
@@ -478,19 +443,23 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               imageCatalogs={imageCatalogs}
               activeCatalogId={config.image_catalog_id ?? ''}
               targetArch={config.gpu}
+              binaryMode={binaryMode}
+              disabled={loading}
               preflightReport={preflightReport}
               preflightLoading={preflightLoading}
               allowMissingOpsConfirmed={allowMissingOpsConfirmed}
               expandTier2Signal={expandTier2Signal}
+              focusSignal={focusImageImportSignal}
               onSelectCatalog={(catalogId) =>
                 onConfigChange({ ...config, image_catalog_id: catalogId })
               }
               onRefreshCatalogs={() => setImageCatalogNonce((n) => n + 1)}
               onRefreshPreflight={() => onRefreshPreflight?.()}
               onToggleAllowMissingOps={(allowed) => onToggleAllowMissingOps?.(allowed)}
+              onSwitchToFast={() => onSwitchBinaryMode?.('fast')}
             />
 
-            {/* Global System, Benchmark Profile, Model & Fidelity Matrix */}
+            {/* Global System, Benchmark Profile & Model */}
             <div className="space-y-4">
             {/* Input Source Switch: Public Profile vs Custom Environment */}
             <div>
@@ -720,69 +689,6 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
             </div>
 
-            {/* Per-Layer Fast vs Cycle Mode Matrix */}
-            <div className="pt-3 border-t border-slate-100">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-medium text-slate-700">
-                  {t('4-Layer Fidelity Matrix (Fast vs Cycle)', '4 层保真度矩阵（Fast 快速 vs Cycle 精确）')}
-                </span>
-                <span className="text-[11px] font-mono text-slate-500">
-                  {Object.values(config.modes).filter((m) => m === 'cycle').length}/4 cycle
-                </span>
-              </div>
-              <div className="divide-y divide-slate-100 border border-slate-200 rounded-md">
-                {LAYER_META.map((item) => {
-                  const val = config.modes[item.key];
-                  const l1Bypassed =
-                    item.key === 'microarch' && config.modes.kernel_isa === 'fast';
-                  return (
-                    <div
-                      key={item.key}
-                      className="px-3 py-2 flex items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium text-slate-900 flex items-center gap-1.5">
-                          <span className="font-mono text-[11px] text-slate-500">{item.layer}</span>
-                          <span>{isZh ? item.nameZh : item.name}</span>
-                          {l1Bypassed && (
-                            <span className="text-[10px] font-mono text-amber-700">
-                              {t('· bypassed (L2=fast)', '· 旁路（L2=fast）')}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-slate-500 truncate">
-                          {isZh ? item.cycleHintZh : item.cycleHint}
-                        </div>
-                      </div>
-                      <div className="inline-flex rounded-md bg-slate-100 p-0.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => setLayerMode(item.key, 'fast')}
-                          className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
-                            val === 'fast'
-                              ? 'bg-white text-slate-900 shadow-xs'
-                              : 'text-slate-500 hover:text-slate-900'
-                          }`}
-                        >
-                          fast
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setLayerMode(item.key, 'cycle')}
-                          className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
-                            val === 'cycle'
-                              ? 'bg-rose-700 text-white shadow-xs'
-                              : 'text-slate-500 hover:text-slate-900'
-                          }`}
-                        >
-                          cycle
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
             {/* Industry Multi-Dimensional Sweep Matrix ((ISL, OSL) Buckets + SLO Goodput) */}
             <div className="pt-3 border-t border-slate-100 space-y-2.5">
               <div className="flex items-center justify-between">
@@ -1018,35 +924,15 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
         {/* ======================== TAB 2: L3 FRAMEWORK GRAPH ======================== */}
         {activeLayer === 'l3' && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
-              <div>
-                <div className="text-xs font-semibold text-slate-900">
-                  {t('L3 Framework Graph Parameters', 'L3 框架计算图参数')}
-                </div>
-                <div className="text-[11px] text-slate-500">
-                  {t(
-                    'Scheduler policies, HBM headroom, HIP Graph capture, and launch/AST extraction.',
-                    '调度策略、HBM 显存预留、HIP-Graph 捕获模式以及启动命令/AST 解析配置。'
-                  )}
-                </div>
+            <div className="pb-2 border-b border-slate-100">
+              <div className="text-xs font-semibold text-slate-900">
+                {t('L3 Framework Graph Parameters', 'L3 框架计算图参数')}
               </div>
-              <div className="inline-flex rounded-md bg-slate-100 p-0.5">
-                {(['fast', 'cycle'] as LayerMode[]).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setLayerMode('framework_graph', m)}
-                    className={`px-2.5 py-1 text-[11px] font-medium rounded ${
-                      config.modes.framework_graph === m
-                        ? m === 'cycle'
-                          ? 'bg-rose-700 text-white'
-                          : 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-500'
-                    }`}
-                  >
-                    {m}
-                  </button>
-                ))}
+              <div className="text-[11px] text-slate-500">
+                {t(
+                  'Scheduler policies, HBM headroom, HIP Graph capture, and launch/AST extraction.',
+                  '调度策略、HBM 显存预留、HIP-Graph 捕获模式以及启动命令/AST 解析配置。'
+                )}
               </div>
             </div>
 
@@ -1322,305 +1208,114 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
         {/* ======================== TAB 3: L2 KERNEL ISA ======================== */}
         {activeLayer === 'l2' && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
-              <div>
-                <div className="text-xs font-semibold text-slate-900">
-                  L2 Kernel ISA & Operator Oracle
-                </div>
-                <div className="text-[11px] text-slate-500">
-                  Analytic rooflines (fast) vs real AMDGPU .co disassembly & cache (cycle).
-                </div>
+            <div className="pb-2 border-b border-slate-100">
+              <div className="text-xs font-semibold text-slate-900">
+                {t('L2 Kernel .co & Communication Engine', 'L2 算子 .co 与通信仿真引擎')}
               </div>
-              <div className="inline-flex rounded-md bg-slate-100 p-0.5">
-                {(['fast', 'cycle'] as LayerMode[]).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setLayerMode('kernel_isa', m)}
-                    className={`px-2.5 py-1 text-[11px] font-medium rounded ${
-                      config.modes.kernel_isa === m
-                        ? m === 'cycle'
-                          ? 'bg-rose-700 text-white'
-                          : 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-500'
-                    }`}
-                  >
-                    {m}
-                  </button>
-                ))}
+              <div className="text-[11px] text-slate-500">
+                {binaryMode === 'cycle'
+                  ? t(
+                      'Cycle mode executes imported .co binaries with Hybrid Comm-Window v3 (XCD→IOD affinity, Warp Specialization & cross-layer lockstep).',
+                      'Cycle 模式自动基于导入镜像的真实 .co 执行周期级算子与 XCD→IOD / Warp Specialization 跨层锁步通信仿真。'
+                    )
+                  : t(
+                      'Fast mode uses heuristic roofline & analytical communication estimation without .co binaries.',
+                      'Fast 模式使用启发式 Roofline 与数值解析模型估算算子与通信耗时，不执行 .co 微架构仿真。'
+                    )}
               </div>
             </div>
 
-            <div className="p-3 bg-slate-50 border border-slate-200 rounded-md text-xs space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <label htmlFor="l2-image-catalog" className="font-medium text-slate-800">
-                  Active Image Catalog / KernelStore (Non-Blocking)
-                </label>
-                <span className="font-mono text-[10px] text-slate-500">
-                  {imageCatalogs.filter((c) => !c.is_builtin).length} uploaded
-                </span>
-              </div>
-              <select
-                id="l2-image-catalog"
-                value={config.image_catalog_id ?? ''}
-                onChange={(e) => onConfigChange({ ...config, image_catalog_id: e.target.value })}
-                className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
-              >
-                <option value="">
-                  Built-in 50 AITER .co Library ({catalog.kernels.gfx942_count} gfx942 · {catalog.kernels.gfx950_count} gfx950)
-                </option>
-                {imageCatalogs
-                  .filter((c) => !c.is_builtin)
-                  .map((c) => (
-                    <option key={c.catalog_id} value={c.catalog_id}>
-                      {c.catalog_id} ({c.gfx_arch} · {c.stats?.packed_co_binaries ?? 0} .co / {c.stats?.total_indexed_kernels ?? 0} ops)
+            {binaryMode === 'cycle' ? (
+              <>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-md text-xs space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="l2-image-catalog" className="font-medium text-slate-800">
+                      {t('Active Image Catalog (.co Source)', '当前生效镜像资产 (.co 来源)')}
+                    </label>
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {imageCatalogs.filter((c) => !c.is_builtin).length} {t('imported', '已导入')}
+                    </span>
+                  </div>
+                  <select
+                    id="l2-image-catalog"
+                    value={config.image_catalog_id ?? ''}
+                    onChange={(e) => onConfigChange({ ...config, image_catalog_id: e.target.value })}
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
+                  >
+                    <option value="">
+                      {t('-- No image catalog imported (required for Cycle) --', '-- 未导入离线镜像（Cycle 模式需先在 L4 导入）--')}
                     </option>
-                  ))}
-              </select>
-              {(() => {
-                const selCat = imageCatalogs.find((c) => !c.is_builtin && c.catalog_id === config.image_catalog_id);
-                const targetGfx = String(config.gpu || '').toLowerCase().includes('355') ? 'gfx950' : 'gfx942';
-                const catGfx = String(selCat?.gfx_arch || '').toLowerCase();
-                if (selCat && catGfx && !catGfx.includes(targetGfx)) {
-                  return (
-                    <div className="px-2.5 py-1.5 bg-amber-50 border border-amber-200 rounded text-[11px] text-amber-900 font-mono">
+                    {imageCatalogs
+                      .filter((c) => !c.is_builtin)
+                      .map((c) => (
+                        <option key={c.catalog_id} value={c.catalog_id}>
+                          {c.catalog_id} ({c.gfx_arch} · {c.stats?.packed_co_binaries ?? 0} .co / {c.stats?.total_indexed_kernels ?? 0} ops)
+                        </option>
+                      ))}
+                  </select>
+                  {(() => {
+                    const selCat = imageCatalogs.find((c) => !c.is_builtin && c.catalog_id === config.image_catalog_id);
+                    const targetGfx = String(config.gpu || '').toLowerCase().includes('355') ? 'gfx950' : 'gfx942';
+                    const catGfx = String(selCat?.gfx_arch || '').toLowerCase();
+                    if (selCat && catGfx && !catGfx.includes(targetGfx)) {
+                      return (
+                        <div className="px-2.5 py-1.5 bg-amber-50 border border-amber-200 rounded text-[11px] text-amber-900 font-mono">
+                          {t(
+                            `Arch mismatch: active catalog is ${selCat.gfx_arch}, while target GPU expects ${targetGfx}.`,
+                            `架构不匹配：当前镜像目录为 ${selCat.gfx_arch}，目标 GPU 需要 ${targetGfx}。`
+                          )}
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="l2-manifest" className="block text-xs font-medium text-slate-700 mb-1">
+                      {t('Kernel Manifest Path', '算子清单路径')} (<code className="font-mono text-[11px]">--manifest</code>)
+                    </label>
+                    <input
+                      id="l2-manifest"
+                      type="text"
+                      value={config.manifest_path}
+                      onChange={(e) => onConfigChange({ ...config, manifest_path: e.target.value })}
+                      placeholder="Default: modules/kernel_isa/assets/kernel_manifest.json"
+                      className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="l2-cache" className="block text-xs font-medium text-slate-700 mb-1">
+                      {t('Persistent .co Cache JSON', '持久化 .co 缓存路径')} (<code className="font-mono text-[11px]">--cache-json</code>)
+                    </label>
+                    <input
+                      id="l2-cache"
+                      type="text"
+                      value={config.cache_json}
+                      onChange={(e) => onConfigChange({ ...config, cache_json: e.target.value })}
+                      placeholder="Default: shared tmp heterosim_web_oracle_cache.json"
+                      className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                    />
+                  </div>
+                </div>
+
+                {/* Cross-Layer Lockstep & Comm-Window Scope (Always Enabled in Cycle Mode) */}
+                <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-800">
                       {t(
-                        `Arch mismatch: active catalog is ${selCat.gfx_arch}, while target GPU expects ${targetGfx}. MORI/operator .co binaries will fall back.`,
-                        `架构不匹配：当前镜像目录为 ${selCat.gfx_arch}，目标 GPU 需要 ${targetGfx}，MORI/算子 .co 将回退为合成轨迹。`
+                        'Cross-Layer .co Lockstep & Comm-Window Scope',
+                        '跨整层真实 .co 锁步与通信窗口范围'
                       )}
                     </div>
-                  );
-                }
-                return null;
-              })()}
-              <div className="font-mono text-[11px] text-slate-500 tabular-nums">
-                Zero Docker blocking at simulation startup — resolves local .co binaries &amp; audits missing ops for Tier-2 backfill.
-              </div>
-            </div>
-
-            <div>
-              <label htmlFor="l2-manifest" className="block text-xs font-medium text-slate-700 mb-1">
-                Kernel Manifest Path (<code className="font-mono text-[11px]">--manifest</code>)
-              </label>
-              <input
-                id="l2-manifest"
-                type="text"
-                value={config.manifest_path}
-                onChange={(e) => onConfigChange({ ...config, manifest_path: e.target.value })}
-                placeholder="Default: modules/kernel_isa/assets/kernel_manifest.json"
-                className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="l2-cache" className="block text-xs font-medium text-slate-700 mb-1">
-                Persistent .co Oracle Cache JSON (<code className="font-mono text-[11px]">--cache-json</code>)
-              </label>
-              <input
-                id="l2-cache"
-                type="text"
-                value={config.cache_json}
-                onChange={(e) => onConfigChange({ ...config, cache_json: e.target.value })}
-                placeholder="Default: shared tmp heterosim_web_oracle_cache.json"
-                className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
-              />
-              <p className="text-[11px] text-slate-500 mt-1">
-                Cache keys include fidelity, calibration signature, and kernel shape so Cycle runs accelerate dramatically on repeats.
-              </p>
-            </div>
-
-            {/* Closed-Loop L2-IO & Co-Sim Engine */}
-            <div className="pt-3 border-t border-slate-100 space-y-3">
-              <div>
-                <div className="text-xs font-semibold text-slate-800">
-                  Closed-Loop L2-IO &amp; Compute/IO Co-Sim
-                </div>
-                <div className="text-[11px] text-slate-500">
-                  Feeds L2-IO collective latency and optional compute/comm overlap directly into L4 serving step latency.
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label htmlFor="l2-io-mode" className="block text-xs font-medium text-slate-700 mb-1">
-                    Collective IO Mode (<code className="font-mono text-[11px]">--io-mode</code>)
-                  </label>
-                  <select
-                    id="l2-io-mode"
-                    value={config.io_mode ?? 'scalar'}
-                    onChange={(e) =>
-                      onConfigChange({
-                        ...config,
-                        io_mode: e.target.value as SimulationRequest['io_mode'],
-                      })
-                    }
-                    className="w-full h-9 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                  >
-                    <option value="scalar">scalar (fast α-β)</option>
-                    <option value="flow">flow (L2-IO ring/tree)</option>
-                    <option value="packet">packet (flit/credit DES)</option>
-                    <option value="microarch">microarch (8-rank C++ full-mesh)</option>
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="l2-io-algo" className="block text-xs font-medium text-slate-700 mb-1">
-                    Collective Algo (<code className="font-mono text-[11px]">--io-algo</code>)
-                  </label>
-                  <select
-                    id="l2-io-algo"
-                    value={config.io_algo ?? 'auto'}
-                    onChange={(e) => onConfigChange({ ...config, io_algo: e.target.value })}
-                    className="w-full h-9 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                  >
-                    <option value="auto">auto</option>
-                    <option value="ring">ring</option>
-                    <option value="tree">tree</option>
-                    <option value="rhd">rhd</option>
-                    <option value="oneshot">oneshot</option>
-                    <option value="twoshot">twoshot</option>
-                    <option value="hierarchical">hierarchical</option>
-                    <option value="sharp">sharp</option>
-                    <option value="autotune">autotune</option>
-                  </select>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                  <input
-                    id="l2-enable-cosim"
-                    type="checkbox"
-                    checked={Boolean(config.enable_cosim)}
-                    onChange={(e) => onConfigChange({ ...config, enable_cosim: e.target.checked })}
-                    className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
-                  />
-                  <span>Enable Compute/IO Co-Sim</span>
-                </label>
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                  <input
-                    id="l2-fabric-topo"
-                    type="checkbox"
-                    checked={Boolean(config.fabric_topology)}
-                    onChange={(e) =>
-                      onConfigChange({ ...config, fabric_topology: e.target.checked })
-                    }
-                    className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
-                  />
-                  <span>Switch-Aware Fabric Topology</span>
-                </label>
-              </div>
-            </div>
-
-            {/* Full Cycle Strict Trace & Stage 3.5 Microscope */}
-            <div className="pt-3 border-t border-slate-100 space-y-2.5">
-              <div>
-                <div className="text-xs font-semibold text-slate-800">
-                  {t('Full-Cycle Deep Trace & Microscope (Stage 3.5)', 'Full-Cycle 深度追溯与微观显微镜 (Stage 3.5)')}
-                </div>
-                <div className="text-[11px] text-slate-500">
-                  {t(
-                    'Controls all-loop .co HTR tracing, strict L4→L1 provenance, and 4b/4c/4d microarch + 8-rank IO studies.',
-                    '控制 .co 全循环指令追踪、严格 L4→L1 闭环追溯以及 4b/4c/4d 微架构与 8 卡 IO 显微镜产物。'
-                  )}
-                </div>
-              </div>
-              <div className="space-y-2">
-                <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                  <input
-                    id="l2-strict-layer-trace"
-                    type="checkbox"
-                    checked={Boolean(config.strict_layer_trace)}
-                    onChange={(e) =>
-                      onConfigChange({
-                        ...config,
-                        strict_layer_trace: e.target.checked,
-                        ...(e.target.checked ? { with_microscope: true } : {}),
-                      })
-                    }
-                    className="mt-0.5 rounded border-slate-300 text-rose-700 focus:ring-rose-500"
-                  />
-                  <span>
-                    <strong className="font-medium text-slate-900">
-                      {t('Strict Layer Trace', '严格逐层闭环追溯')}
-                    </strong>{' '}
-                    <code className="font-mono text-[10px] text-slate-500">--strict-layer-trace</code>
-                  </span>
-                </label>
-                <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                  <input
-                    id="l2-with-microscope"
-                    type="checkbox"
-                    checked={Boolean(config.with_microscope)}
-                    onChange={(e) =>
-                      onConfigChange({ ...config, with_microscope: e.target.checked })
-                    }
-                    className="mt-0.5 rounded border-slate-300 text-rose-700 focus:ring-rose-500"
-                  />
-                  <span>
-                    <strong className="font-medium text-slate-900">
-                      {t('Stage 3.5 Microscope (4b/4c/4d + Perfetto)', '开启微观显微镜 (4b/4c/4d + Perfetto)')}
-                    </strong>{' '}
-                    <code className="font-mono text-[10px] text-slate-500">--with-microscope</code>
-                  </span>
-                </label>
-                <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                  <input
-                    id="l2-all-loops"
-                    type="checkbox"
-                    checked={Boolean(config.all_loops)}
-                    onChange={(e) =>
-                      onConfigChange({ ...config, all_loops: e.target.checked })
-                    }
-                    className="mt-0.5 rounded border-slate-300 text-rose-700 focus:ring-rose-500"
-                  />
-                  <span>
-                    <strong className="font-medium text-slate-900">
-                      {t('All-Loops .co HTR Tracing', '全循环 .co HTR 精确追踪')}
-                    </strong>{' '}
-                    <code className="font-mono text-[10px] text-slate-500">--all-loops</code>
-                  </span>
-                </label>
-              </div>
-            </div>
-
-            {/* Stage 4e: Arbitrary N-GPU Cross-Layer Continuous Real .co Lockstep */}
-            <div className="pt-3 border-t border-slate-100 space-y-2.5">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="text-xs font-semibold text-slate-800">
-                    {t(
-                      'Stage 4e · Closed-Loop Cross-Layer Real .co Lockstep (L4 → L1)',
-                      'Stage 4e · 跨整层全载荷真实 .co 连续锁步（闭环接入 L4）'
-                    )}
+                    <div className="text-[11px] text-slate-500">
+                      {t(
+                        'Automatically enabled in Cycle mode: runs representative-layer response surfaces, XCD→IOD affinity queueing, and Warp Specialization inside L4.',
+                        'Cycle 模式默认开启：自动在代表层构建到达偏斜响应面、XCD→IOD 亲和排队与 Warp 分工，并将实测跨层缓存与阻塞反馈至 L4。'
+                      )}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-slate-500">
-                    {t(
-                      'Runs inside L4 Serving · L2/L1 .co microarch to feed real cross-layer L2/MALL cache residency and multi-GPU barrier arrival skew back into final TTFT / TPOT / Throughput (replaces heuristic L2 bonus with zero double-counting).',
-                      '直接嵌入 L4 Serving · L2/L1 .co 微架构闭环执行，将实测跨层 L2/MALL 缓存驻留与多卡到达偏斜回灌至最终 TTFT / TPOT / 吞吐结果（自动剥离启发式 L2 折扣，杜绝重复计费）。'
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                <input
-                  id="l2-lockstep-layer"
-                  type="checkbox"
-                  checked={Boolean(config.lockstep_layer)}
-                  onChange={(e) =>
-                    onConfigChange({
-                      ...config,
-                      lockstep_layer: e.target.checked,
-                    })
-                  }
-                  className="mt-0.5 rounded border-slate-300 text-rose-700 focus:ring-rose-500"
-                />
-                <span>
-                  <strong className="font-medium text-slate-900">
-                    {t('Enable Closed-Loop N-GPU Cross-Layer Real .co Lockstep', '启用任意 N 卡跨整层真实 .co 闭环锁步')}
-                  </strong>{' '}
-                  <code className="font-mono text-[10px] text-slate-500">--lockstep-layer</code>
-                </span>
-              </label>
-
               {config.lockstep_layer && (() => {
                 const globalGpu = resolveGlobalClusterGpus(config);
                 const configuredGpus = config.lockstep_gpus ?? 0;
@@ -1991,53 +1686,54 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   </div>
                 );
               })()}
-            </div>
+                </div>
 
-            {/* Cross-Operator Memory & Multi-Stream Physics */}
-            <div className="pt-3 border-t border-slate-100 space-y-2.5">
-              <div className="text-xs font-semibold text-slate-800">
-                Cross-Operator Memory &amp; Stream Physics
+                {/* Cross-Operator Memory & Multi-Stream Physics */}
+                <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                  <div className="text-xs font-semibold text-slate-800">
+                    {t('Cross-Operator Memory & Stream Physics', '跨算子显存与多流重叠设置')}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                      <input
+                        id="l2-l2warm"
+                        type="checkbox"
+                        checked={config.l2_warm_residency !== false}
+                        onChange={(e) =>
+                          onConfigChange({ ...config, l2_warm_residency: e.target.checked })
+                        }
+                        className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
+                      />
+                      <span>L2/MALL Warm Residency</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                      <input
+                        id="l2-multistream"
+                        type="checkbox"
+                        checked={config.multi_stream_overlap !== false}
+                        onChange={(e) =>
+                          onConfigChange({ ...config, multi_stream_overlap: e.target.checked })
+                        }
+                        className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
+                      />
+                      <span>Multi-Stream Overlap</span>
+                    </label>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-md text-xs text-slate-600 space-y-1">
+                <div className="font-semibold text-slate-800">
+                  {t('Fast Heuristic Estimation Active', '当前为 Fast 启发式数值估算模式')}
+                </div>
+                <p className="text-[11px] leading-relaxed">
+                  {t(
+                    'All compute operators and collective communications are evaluated via fast roofline & α-β numerical models. Switch to Cycle mode at the top to configure imported .co catalogs and cross-layer lockstep.',
+                    '当前所有计算算子与集合通信均由快速 Roofline 与解析公式估算；如需配置镜像 .co 与跨层锁步，请在顶部切换至 Cycle 模式。'
+                  )}
+                </p>
               </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                  <input
-                    id="l2-l2warm"
-                    type="checkbox"
-                    checked={config.l2_warm_residency !== false}
-                    onChange={(e) =>
-                      onConfigChange({ ...config, l2_warm_residency: e.target.checked })
-                    }
-                    className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
-                  />
-                  <span>L2/MALL Warm Residency</span>
-                </label>
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                  <input
-                    id="l2-multistream"
-                    type="checkbox"
-                    checked={config.multi_stream_overlap !== false}
-                    onChange={(e) =>
-                      onConfigChange({ ...config, multi_stream_overlap: e.target.checked })
-                    }
-                    className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
-                  />
-                  <span>Multi-Stream Overlap</span>
-                </label>
-              </div>
-              <div>
-                <label htmlFor="l2-addrstream" className="block text-xs font-medium text-slate-700 mb-1">
-                  L1-MemIO Addrstream JSON (<code className="font-mono text-[11px]">--addrstream-path</code>)
-                </label>
-                <input
-                  id="l2-addrstream"
-                  type="text"
-                  value={config.addrstream_path ?? ''}
-                  onChange={(e) => onConfigChange({ ...config, addrstream_path: e.target.value })}
-                  placeholder="Optional HTR / addrstream JSON trace path"
-                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                />
-              </div>
-            </div>
+            )}
           </div>
         )}
 
@@ -2047,42 +1743,26 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             catalog={catalog}
             config={config}
             onConfigChange={onConfigChange}
-            onSetMicroarchMode={(m) => setLayerMode('microarch', m)}
           />
         )}
 
         {/* ======================== L4 SERVING WORKLOAD SECTION (MERGED IN L4 TAB) ======================== */}
         {activeLayer === 'l4' && (
           <div className="pt-5 border-t border-slate-200 space-y-4">
-            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
-              <div>
-                <div className="text-xs font-semibold text-slate-900">
-                  {t('L4 Serving Engine & Business Workload', 'L4 推理服务引擎与业务负载')}
-                </div>
-                <div className="text-[11px] text-slate-500">
-                  {t(
-                    'Cycle DES models queueing, chunked prefill, preemption, and HIP graph misses.',
-                    'Cycle (DES) 模式精确仿真请求排队、分块 Prefill、显存抢占与 HIP-Graph 未命中开销。'
-                  )}
-                </div>
+            <div className="pb-2 border-b border-slate-100">
+              <div className="text-xs font-semibold text-slate-900">
+                {t('L4 Serving Engine & Business Workload', 'L4 推理服务引擎与业务负载')}
               </div>
-              <div className="inline-flex rounded-md bg-slate-100 p-0.5">
-                {(['fast', 'cycle'] as LayerMode[]).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setLayerMode('serving', m)}
-                    className={`px-2.5 py-1 text-[11px] font-medium rounded ${
-                      config.modes.serving === m
-                        ? m === 'cycle'
-                          ? 'bg-rose-700 text-white'
-                          : 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-500'
-                    }`}
-                  >
-                    {m === 'cycle' ? 'cycle (DES)' : 'fast'}
-                  </button>
-                ))}
+              <div className="text-[11px] text-slate-500">
+                {binaryMode === 'cycle'
+                  ? t(
+                      'Discrete-event scheduler (DES) modeling queueing, chunked prefill, preemption, and HIP graph misses.',
+                      '离散事件调度器 (DES)，精确仿真请求排队、分块 Prefill、显存抢占与 HIP-Graph 开销。'
+                    )
+                  : t(
+                      'Steady-state numerical serving estimator for rapid sweep evaluation.',
+                      '稳态数值解析服务引擎，用于秒级评估吞吐与延迟趋势。'
+                    )}
               </div>
             </div>
 
@@ -2571,7 +2251,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             </div>
           )}
         </div>
-      </div>
+      </fieldset>
     </form>
   );
 };

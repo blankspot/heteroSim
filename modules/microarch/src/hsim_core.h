@@ -40,6 +40,7 @@ struct Workgroup {
   int sgprs_per_wave = 0;
   int lds_bytes = 0;
   int granularity_coarse = 0;  // 1 = coarse-grained memory (system-scope atomics downgrade to device scope)
+  double io_scale = 1.0;       // >=1.0: per-XCD representative CTA full-CTA IO scaling factor
 
   size_t num_waves() const { return !wave_tmpls.empty() ? wave_tmpls.size() : waves.size(); }
   bool empty_waves() const { return num_waves() == 0; }
@@ -184,6 +185,7 @@ struct KernelDispatch {
   std::string binding_mode = "real_co";  // "real_co_compute" | "real_co_static_peer" | "real_co_rocprofv3" | "synthetic_fallback"
   int launch_cyc = -1;                   // <0 => inherit Config::launch_cyc
   uint32_t start_delay_cyc = 0;          // optional initial launch offset (kernel 0)
+  std::vector<uint32_t> arrival_offset_cyc_by_gpu;  // optional per-GPU arrival offset (cycles)
   bool flush_l1 = true;                  // real ROCm CP/ACE invalidates per-CU vL1 on kernel switch
   bool flush_l2 = false;                 // preserve L2/MALL/TLB/HBM across kernels by default
   std::vector<Workgroup> grid;
@@ -195,6 +197,7 @@ struct KernelGpuRecord {
   uint32_t start_cycle = 0;
   uint32_t end_cycle = 0;
   uint32_t launch_overhead_cycles = 0;
+  uint32_t arrival_offset_cycles = 0;
   uint64_t insts = 0;
   uint64_t mfma_busy_cycles = 0;
   uint64_t stall_event = 0;
@@ -908,12 +911,17 @@ class Sim {
       uint32_t last_end_t = 0;
       GpuStreamSnap snap;
     };
+    auto goff = [&](int k, int g) -> uint32_t {
+      if (k < 0 || k >= K) return 0u;
+      const auto& v = kernels[k].arrival_offset_cyc_by_gpu;
+      return (g >= 0 && (size_t)g < v.size()) ? v[(size_t)g] : 0u;
+    };
     std::vector<GpuStream> streams(ng);
     lockstep_pending_launches_.assign(ng, 0u);
     for (int g = 0; g < ng; ++g) {
       streams[g].cur_k = 0;
       streams[g].waiting_launch = true;
-      streams[g].launch_at = kernels[0].start_delay_cyc;
+      streams[g].launch_at = kernels[0].start_delay_cyc + goff(0, g);
       streams[g].k_launch_ovh = kernels[0].start_delay_cyc;
       lockstep_pending_launches_[g] = 1u;
     }
@@ -995,6 +1003,7 @@ class Sim {
       rec.start_cycle = streams[g].k_start_t;
       rec.end_cycle = end_t;
       rec.launch_overhead_cycles = streams[g].k_launch_ovh;
+      rec.arrival_offset_cycles = goff(k, g);
       rec.insts = now_s.insts - s0.insts;
       rec.mfma_busy_cycles = now_s.mfma - s0.mfma;
       rec.stall_event = now_s.ev - s0.ev;
@@ -1053,7 +1062,7 @@ class Sim {
                                                    ? kernels[st.cur_k].launch_cyc
                                                    : c_.launch_cyc);
               st.waiting_launch = true;
-              st.launch_at = end_t + lcyc;
+              st.launch_at = end_t + lcyc + goff(st.cur_k, g);
               st.k_launch_ovh = lcyc;
               lockstep_pending_launches_[g] = 1u;
             }
@@ -1071,7 +1080,7 @@ class Sim {
                                                    ? kernels[st.cur_k].launch_cyc
                                                    : c_.launch_cyc);
               st.waiting_launch = true;
-              st.launch_at = lt + lcyc;
+              st.launch_at = lt + lcyc + goff(st.cur_k, g);
               st.k_launch_ovh = lcyc;
               lockstep_pending_launches_[g] = 1u;
             }
@@ -1134,7 +1143,7 @@ class Sim {
           if (clock_) clock_->advance_to(cycle);
           continue;
         }
-        if (alive_w > 0 && !events_.empty()) {
+        if (alive_w > 0 && (!events_.empty() || nl != INF32)) {
           const int ev_w = count_event_waiters();
           if (ev_w == alive_w) {
             bool all_pure_block = true;
@@ -1490,6 +1499,7 @@ class Sim {
     std::vector<int> new_waiters;
     size_t cta_next = 0;
     uint32_t cur_k_max_finish = 0;
+    uint16_t cur_io_scale_x16 = 16;
     Stats S;
     int alive = 0;
   };
@@ -1555,6 +1565,7 @@ class Sim {
       if (wg.alive == 0) {
         const int cta_id = X.cta_queue[X.cta_next++];
         const Workgroup& src = gvec[cta_id];
+        X.cur_io_scale_x16 = (uint16_t)std::max(16, std::min(65535, (int)std::llround(src.io_scale * 16.0)));
         const int n = (int)src.num_waves();
         wg.size = n; wg.alive = n; wg.arrived = 0;
         for (int k = 0; k < n; ++k) {
@@ -3326,10 +3337,12 @@ default: return STALL_NONE;
     const uint8_t g = (W.tr_grps && pc < W.tr_grps->size()) ? (*W.tr_grps)[pc] : 255u;
     const bool is_ev_wait = (in.op == OP_CBRANCH && branch_mode(in.aux) == BR_EVENT);
     const bool is_sig_op = (in.has_explicit_signal != 0);
-    if (wb.flag_off != 0 && (is_ev_wait || is_sig_op)) {
-      in.addr = (in.addr & ~va_mask) | ((in.addr + wb.flag_off) & va_mask);
-      if (in.sdma_signal_addr != 0)
-        in.sdma_signal_addr = (in.sdma_signal_addr & ~va_mask) | ((in.sdma_signal_addr + wb.flag_off) & va_mask);
+    if (is_ev_wait || is_sig_op) {
+      if (wb.flag_off != 0) {
+        in.addr = (in.addr & ~va_mask) | ((in.addr + wb.flag_off) & va_mask);
+        if (in.sdma_signal_addr != 0)
+          in.sdma_signal_addr = (in.sdma_signal_addr & ~va_mask) | ((in.sdma_signal_addr + wb.flag_off) & va_mask);
+      }
     } else if (g < 4) {
       in.addr = (in.addr & ~va_mask) | ((in.addr + wb.offs[g]) & va_mask);
     }
@@ -3904,6 +3917,8 @@ default: return STALL_NONE;
     r.ctx_id = (pid >= 0) ? (((uint32_t)x << 20) | (uint32_t)pid) : NO_CTX;
     r.cu = (uint16_t)cu; r.kind = (uint8_t)k; r.stage = c_.zero_io_limit ? ST_DONE : ST_L2; r.level = c_.zero_io_limit ? 2 : 0;
     r.wb = 0; r.flags = flags; r.iod_rem = 0; r.vc_class = vc_class;
+    r.io_scale_x16 = X.cur_io_scale_x16;
+    r.arrive_t = 0;
     X.out.push_back(r);
     if (k == REQ_ST && !defer_signal) {
       SigWrite s;
@@ -4001,9 +4016,11 @@ default: return STALL_NONE;
       L1Line& L = arr[p.l1_idx];
       if (L.tag == p.tag && L.pend == pid) { L.ready = d.t; L.pend = -1; }
     }
-    // Causal signal delivery: schedule the signal at the real arrival cycle d.t.
+    // Causal signal delivery: for remote writes/atomics, the flag becomes visible to the receiver
+    // at one-way destination commit cycle d.arrive_t (before return ACK ST_LINK); local signals use d.t.
     if (p.sig_mode != 0) {
-      schedule_signal(d.t, p.sig_addr, (p.sig_mode == 2) ? 1 : 0, p.sig_val, p.sig_src_gpu);
+      const uint32_t sig_t = (d.remote && d.arrive_t > 0u && d.arrive_t <= d.t) ? d.arrive_t : d.t;
+      schedule_signal(sig_t, p.sig_addr, (p.sig_mode == 2) ? 1 : 0, p.sig_val, p.sig_src_gpu);
     }
     // Persistent kernel dynamic claiming (OP_CLAIM_TICKET / OP_CLAIM_TILE):
     // single-threaded arrival order determines the returned ticket / tile index.

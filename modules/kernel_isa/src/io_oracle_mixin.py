@@ -144,6 +144,9 @@ class L2IoCoSimMixin:
         self._lockstep_reports: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._primary_lockstep_report: Optional[Dict[str, Any]] = None
         self._last_lockstep_error: str = ""
+        self._comm_window_surface_cache: Dict[Tuple[Any, ...], Any] = {}
+        self._comm_window_reports: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._last_comm_window_error: str = ""
 
         self.io_comm_calls = 0
         self.io_comm_hits = 0
@@ -158,6 +161,9 @@ class L2IoCoSimMixin:
         self.lockstep_calls = 0
         self.lockstep_hits = 0
         self.lockstep_applied_steps = 0
+        self.comm_window_surface_builds = 0
+        self.comm_window_surface_hits = 0
+        self.comm_window_evals = 0
         self._lockstep_delta_pct_sum = 0.0
         self._lockstep_delta_us_sum = 0.0
         self._lockstep_skew_us_sum = 0.0
@@ -452,7 +458,13 @@ class L2IoCoSimMixin:
             role_q, op_q = "allreduce_rmsnorm", "allreduce_rmsnorm"
 
         hidden_dim = int(meta_dict.get("hidden_dim") or 7168)
-        c_key = ("4b4c_v1", arch_key, op_q, int(n_gpu), int(tok_bucket), hidden_dim)
+        eff_dtype = str(
+            meta_dict.get("dispatch_dtype") if (coll_mode == "alltoall" and str(phase_tag or "dispatch").lower() == "dispatch")
+            else (meta_dict.get("combine_dtype") if coll_mode == "alltoall" else meta_dict.get("dtype"))
+            or meta_dict.get("dtype")
+            or ("fp8" if (coll_mode == "alltoall" and str(phase_tag or "dispatch").lower() == "dispatch") else "bf16")
+        ).lower().strip()
+        c_key = ("4b4c_v2", arch_key, op_q, eff_dtype, int(n_gpu), int(tok_bucket), hidden_dim)
 
         def _compute_4b4c() -> Dict[str, Any]:
             import tempfile
@@ -476,7 +488,7 @@ class L2IoCoSimMixin:
                     from modules.kernel_isa.src.kernel_store import KernelStore
                     ks = KernelStore.load(cat_dir, include_builtin=False)
                     sel_op = "" if op_q == "allreduce_rmsnorm" else op_q
-                    sel = ks.select_kernel(gfx_arch, role_q, "bf16", op_name=sel_op)
+                    sel = ks.select_kernel(gfx_arch, role_q, eff_dtype, op_name=sel_op)
                     if sel and sel.entry and sel.entry.has_binary:
                         cand = sel.entry.abs_path or (
                             os.path.join(cat_dir, sel.entry.rel_path) if sel.entry.rel_path else ""
@@ -511,6 +523,7 @@ class L2IoCoSimMixin:
                         batch_tokens=int(tok_bucket),
                         out_dir=td,
                         op_name=op_q,
+                        dtype=eff_dtype,
                         image_catalog_dir=cat_dir,
                     )
                     md = cfg_r.get("metadata") or {}
@@ -1149,6 +1162,7 @@ class L2IoCoSimMixin:
         n_d: int,
         n_m: int,
         feedback: Dict[str, Any],
+        comm_window_active: bool = False,
     ) -> Dict[str, Any]:
         """R-09 DI wrapper so Layer 4 calls Stage 4e closed-loop calibration via oracle without importing Layer 2."""
         from .lockstep_layer import apply_lockstep_closed_loop_to_step
@@ -1159,7 +1173,166 @@ class L2IoCoSimMixin:
             n_d=n_d,
             n_m=n_m,
             feedback=feedback,
+            comm_window_active=comm_window_active,
         )
+
+    def eval_comm_window_surface(
+        self,
+        *,
+        op_kind: str,
+        gpu_arch: str,
+        num_gpus: int,
+        gpus_per_node: int = 8,
+        phase: str = "decode",
+        batch_tokens: int = 32,
+        hidden_dim: int = 7168,
+        dtype: str = "fp8",
+        payload_bytes_per_rank: int = 65536,
+        typical_skew_us: float = 4.0,
+        fitted_layer_count: int = 1,
+        anchor_count: int = 3,
+        rep_cta_per_xcd: bool = True,
+        image_catalog_dir: str = "",
+    ) -> Optional[Any]:
+        """Build or fetch cached representative-layer Comm-Window v3 response surface.
+
+        Thread-safe single-flight across parallel L4 workers. Combines uploaded ROCm image
+        `.co` binaries + MORI/AllReduce tuning, XCD->IOD affinity + port queueing, per-XCD
+        representative CTA scaling, and Warp Specialization into a 2-3 anchor response surface
+        evaluated in microseconds across all identical model layers.
+        """
+        if not bool(getattr(self, "lockstep_layer", False)):
+            return None
+        ph = "prefill" if str(phase or "decode").lower() == "prefill" else "decode"
+        scope = str(getattr(self, "lockstep_scope", "decode") or "decode").lower()
+        if scope != "both" and scope != ph:
+            return None
+
+        R = max(2, int(num_gpus or 8))
+        gpn = min(max(2, int(gpus_per_node or 8)), R)
+        arch_key = _normalize_topo_arch(gpu_arch)
+        tok_b = self._bucket_lockstep_tokens(batch_tokens, ph)
+        # Coarse power-of-2 payload regime bucketing (64KB .. 64MB) so DES sweeps build
+        # only 1-2 representative surfaces per op and evaluate all remaining steps in <1ms.
+        raw_pay = max(16384, int(payload_bytes_per_rank or 16384))
+        p2 = 65536
+        while p2 < raw_pay and p2 < (64 * 1024 * 1024):
+            p2 *= 2
+        pay_b = p2
+        dt_norm = "fp8" if "fp8" in str(dtype or "fp8").lower() else "bf16"
+        fid = str(getattr(self, "lockstep_fidelity", "fast") or "fast")
+        cat_dir = str(image_catalog_dir or os.environ.get("HSIM_IMAGE_CATALOG_DIR", "") or "").strip()
+
+        cache_key = (
+            "cw_surf_v3", str(op_kind), arch_key, R, gpn, ph,
+            tok_b, int(hidden_dim or 7168), dt_norm, pay_b, fid,
+            bool(rep_cta_per_xcd), cat_dir,
+        )
+
+        while True:
+            ev: Optional[threading.Event] = None
+            is_owner = False
+            with self._io_lock:
+                cached = self._comm_window_surface_cache.get(cache_key)
+                if cached is not None:
+                    self.comm_window_surface_hits += 1
+                    if fitted_layer_count > cached.fitted_layer_count:
+                        cached.fitted_layer_count = int(fitted_layer_count)
+                    return cached
+                existing = self._io_inflight.get(cache_key)
+                if existing is None:
+                    ev = threading.Event()
+                    self._io_inflight[cache_key] = ev
+                    is_owner = True
+                else:
+                    ev = existing
+            if not is_owner:
+                ev.wait()
+                continue
+            try:
+                import sys as _sys
+                import json as _json
+                from contextlib import nullcontext
+                from .comm_window import build_comm_window_response_surface
+
+                if os.environ.get("HETEROSIM_PROGRESS") == "1":
+                    try:
+                        _sys.stderr.write(
+                            "__HSIM_PROGRESS__ "
+                            + _json.dumps({
+                                "stage": (
+                                    f"L4 Serving · Hybrid Comm-Window v3 ({op_kind}, "
+                                    f"{R} GPUs, {ph}, tok={tok_b}, XCD-IOD + WarpSpec)"
+                                )
+                            })
+                            + "\n"
+                        )
+                        _sys.stderr.flush()
+                    except OSError:
+                        pass
+
+                eff_threads = max(1, int(getattr(self, "threads", 0) or 4))
+                sim_gate = (
+                    getattr(self, "_lockstep_sem", None)
+                    or getattr(self, "_comm_sim_sem", None)
+                    or getattr(self, "_sim_sem", None)
+                )
+                with (sim_gate if sim_gate is not None else nullcontext()):
+                    surf = build_comm_window_response_surface(
+                        op_kind=str(op_kind),
+                        gpu_arch=arch_key,
+                        num_gpus=R,
+                        gpus_per_node=gpn,
+                        batch_tokens=tok_b,
+                        hidden_dim=int(hidden_dim or 7168),
+                        dtype=dt_norm,
+                        payload_bytes_per_rank=pay_b,
+                        typical_skew_us=max(1.5, float(typical_skew_us or 4.0)),
+                        fidelity=fid,
+                        threads=eff_threads,
+                        anchor_count=max(2, min(3, int(anchor_count or 3))),
+                        rep_cta_per_xcd=bool(rep_cta_per_xcd),
+                        fitted_layer_count=max(1, int(fitted_layer_count or 1)),
+                        image_catalog_dir=cat_dir,
+                        bin_path=str(getattr(self, "bin_path", "") or ""),
+                        cal_file=str(getattr(self, "cal_file", "") or ""),
+                        no_cal=bool(getattr(self, "no_cal", False)),
+                    )
+                with self._io_lock:
+                    self.comm_window_surface_builds += 1
+                    self._comm_window_surface_cache[cache_key] = surf
+                    self._comm_window_reports[cache_key] = surf.summary()
+                return surf
+            except Exception as exc:
+                with self._io_lock:
+                    self._last_comm_window_error = f"{type(exc).__name__}: {exc}"
+                return None
+            finally:
+                with self._io_lock:
+                    self._io_inflight.pop(cache_key, None)
+                    ev.set()
+
+    def get_comm_window_report(self) -> Optional[Dict[str, Any]]:
+        """Return aggregated Hybrid Comm-Window v3 report across all built representative surfaces."""
+        with self._io_lock:
+            if not self._comm_window_surface_cache:
+                return None
+            surfaces = [surf.summary() for surf in self._comm_window_surface_cache.values()]
+            total_evals = sum(int(s.get("eval_count", 0) or 0) for s in surfaces)
+            total_fitted_layers = sum(int(s.get("fitted_layer_count", 0) or 0) for s in surfaces)
+            total_anchors = sum(int(s.get("anchor_count", 0) or 0) for s in surfaces)
+            return {
+                "schema": "hsim.comm_window_report.v3",
+                "enabled": True,
+                "surface_count": len(surfaces),
+                "surface_builds": int(getattr(self, "comm_window_surface_builds", 0)),
+                "surface_hits": int(getattr(self, "comm_window_surface_hits", 0)),
+                "total_anchor_runs": total_anchors,
+                "total_fitted_layers": total_fitted_layers,
+                "total_ledger_evals": total_evals,
+                "last_error": str(getattr(self, "_last_comm_window_error", "") or ""),
+                "surfaces": surfaces,
+            }
 
     def record_lockstep_step_telemetry(self, adj: Dict[str, Any]) -> None:
         if not isinstance(adj, dict) or not adj.get("applied"):
@@ -1175,7 +1348,11 @@ class L2IoCoSimMixin:
 
     def get_primary_lockstep_report(self) -> Optional[Dict[str, Any]]:
         with self._io_lock:
-            return dict(self._primary_lockstep_report) if isinstance(self._primary_lockstep_report, dict) else None
+            rep = dict(self._primary_lockstep_report) if isinstance(self._primary_lockstep_report, dict) else None
+        cw_rep = self.get_comm_window_report()
+        if rep is not None and cw_rep is not None:
+            rep["comm_window_v3"] = cw_rep
+        return rep
 
     def lockstep_telemetry_summary(self) -> Dict[str, Any]:
         with self._io_lock:
@@ -1183,9 +1360,14 @@ class L2IoCoSimMixin:
             denom = float(max(1, steps))
             calls = int(getattr(self, "lockstep_calls", 0))
             hits = int(getattr(self, "lockstep_hits", 0))
+            cw_builds = int(getattr(self, "comm_window_surface_builds", 0))
+            cw_hits = int(getattr(self, "comm_window_surface_hits", 0))
             return {
                 "enabled": bool(getattr(self, "lockstep_layer", False)),
-                "closed_loop": bool(getattr(self, "lockstep_layer", False) and calls > 0 and steps > 0),
+                "closed_loop": bool(getattr(self, "lockstep_layer", False) and (calls > 0 or cw_builds > 0) and steps > 0),
+                "comm_window_v3_active": bool(cw_builds > 0),
+                "comm_window_surface_builds": cw_builds,
+                "comm_window_surface_hits": cw_hits,
                 "scope": str(getattr(self, "lockstep_scope", "decode")),
                 "layers_spec": str(getattr(self, "lockstep_layers", "representative")),
                 "l4_lockstep_calls": calls,
@@ -1197,7 +1379,7 @@ class L2IoCoSimMixin:
                 "mean_l2_saved_us": round(self._lockstep_l2_saved_us_sum / denom, 2) if steps > 0 else 0.0,
                 "mean_heuristic_l2_stripped_us": round(self._lockstep_heur_l2_stripped_us_sum / denom, 2) if steps > 0 else 0.0,
                 "mean_cross_kernel_hit_pct": round(self._lockstep_ck_hit_pct_sum / denom, 2) if steps > 0 else 0.0,
-                "last_error": str(getattr(self, "_last_lockstep_error", "") or ""),
+                "last_error": str(getattr(self, "_last_lockstep_error", "") or getattr(self, "_last_comm_window_error", "") or ""),
             }
 
     def io_telemetry_summary(self) -> Dict[str, Any]:
@@ -1228,6 +1410,9 @@ class L2IoCoSimMixin:
             "topology": getattr(self, "_last_topology_name", ""),
             "top_bottlenecks": list(getattr(self, "_last_io_bottlenecks", [])),
         }
+        cw_rep = self.get_comm_window_report()
+        if cw_rep is not None:
+            summary["comm_window_v3"] = cw_rep
         last_m = getattr(self, "_last_microarch_io", None)
         if last_m:
             summary["last_microarch_io"] = dict(last_m)

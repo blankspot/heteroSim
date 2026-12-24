@@ -1327,6 +1327,9 @@ def summarize_lockstep_engine_output(
         durs = [max(0.0, e - s) for s, e in zip(starts, ends)]
         arr_skew = max(starts) - min(starts)
         fin_skew = max(ends) - min(ends)
+        sorted_ends = sorted(ends)
+        med_end = sorted_ends[len(sorted_ends) // 2]
+        fin_tail = max(0.0, max(ends) - med_end)
         if arr_skew > max_arrival_skew_us:
             max_arrival_skew_us = arr_skew
         if fin_skew > max_finish_skew_us:
@@ -1353,8 +1356,10 @@ def summarize_lockstep_engine_output(
             "max_start_us": round(max(starts), 4),
             "arrival_skew_us": round(arr_skew, 4),
             "min_end_us": round(min(ends), 4),
+            "median_end_us": round(med_end, 4),
             "max_end_us": round(max(ends), 4),
             "finish_skew_us": round(fin_skew, 4),
+            "finish_tail_us": round(fin_tail, 4),
             "min_dur_us": round(min(durs), 4),
             "median_dur_us": round(sorted(durs)[len(durs) // 2], 4),
             "max_dur_us": round(max(durs), 4),
@@ -1717,6 +1722,7 @@ def apply_lockstep_closed_loop_to_step(
     n_d: int,
     n_m: int,
     feedback: Dict[str, Any],
+    comm_window_active: bool = False,
 ) -> Dict[str, Any]:
     """Apply Stage 4e continuous lockstep feedback to L4 step layer totals with ZERO double-counting.
 
@@ -1810,8 +1816,9 @@ def apply_lockstep_closed_loop_to_step(
         lockstep_l2_saved += n_k * real_l2_save_per_layer
 
         # 2. Apply C++-measured continuous multi-GPU barrier arrival skew & finish tail
-        #    ONLY when this layer kind actually executes collective communication (k_comm > 0).
-        if k_comm > 0.0:
+        #    ONLY when this layer kind actually executes collective communication (k_comm > 0)
+        #    AND Hybrid Comm-Window lockstep is NOT already accounting for skew (Option A L2-only mode).
+        if k_comm > 0.0 and not comm_window_active:
             sim_cnt = int(k_fb.get("simulated_layers", 0) or 0)
             if sim_cnt == n_k and sim_cnt > 0:
                 raw_skew_total = (
@@ -1828,7 +1835,7 @@ def apply_lockstep_closed_loop_to_step(
             lockstep_skew_added += skew_added
             tot_comm += n_k * k_comm + skew_added
         else:
-            tot_comm += 0.0
+            tot_comm += n_k * k_comm if k_comm > 0.0 else 0.0
 
     applied = (covered_d + covered_m) > 0
     new_total = base_proj + base_attn + base_ffn + tot_glue + tot_comm

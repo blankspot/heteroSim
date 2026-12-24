@@ -1048,6 +1048,110 @@ export interface LockstepLayerSummary {
   mean_step_delta_us?: number;
   mean_skew_overhead_us?: number;
   mean_l2_saved_us?: number;
+  comm_window_v3_active?: boolean;
+  comm_window_v3?: CommWindowV3Report | null;
+}
+
+export interface CommWindowV3Anchor {
+  label: string;
+  skew_us: number;
+  max_end_rel_us: number;
+  finish_tail_us: number;
+  host_ms: number;
+}
+
+export interface CommWindowV3XcdBucket {
+  iod?: number;
+  xcd?: number;
+  src_iod: number;
+  total_reqs: number;
+  local_iod_reqs: number;
+  cross_iod_reqs: number;
+  local_iod_pct: number;
+  tx_mb: number;
+  avg_hop_us: number;
+  avg_iod_queue_us: number;
+  total_iod_queue_us: number;
+}
+
+export interface CommWindowV3XcdIo {
+  enabled: boolean;
+  n_iods: number;
+  total_reqs: number;
+  local_iod_reqs: number;
+  cross_iod_reqs: number;
+  local_iod_pct: number;
+  total_tx_bytes: number;
+  avg_hop_us_per_req: number;
+  avg_iod_queue_us_per_req: number;
+  avg_hop_us_per_gpu?: number;
+  avg_iod_queue_us_per_gpu?: number;
+  by_iod: CommWindowV3XcdBucket[];
+  by_xcd: CommWindowV3XcdBucket[];
+}
+
+export interface CommWindowV3WarpPhase {
+  role: string;
+  avg_dur_us: number;
+  max_dur_us: number;
+  avg_ev_wait_us: number;
+  active_exec_us: number;
+  start_us: number;
+  end_us: number;
+  insts: number;
+}
+
+export interface CommWindowV3CatalogProvenance {
+  catalog_id?: string | null;
+  co_source?: string | null;
+  co_source_kind?: string | null;
+  launch_source?: string | null;
+  launch_detail?: string | null;
+  measured_latency_us?: number;
+  measured_bandwidth_gbps?: number;
+  delta_vs_measured_pct?: number | null;
+  ep_variant?: string | null;
+  recommended_transport?: string | null;
+}
+
+export interface CommWindowV3Surface {
+  op_kind: string;
+  op_q: string;
+  comm_pattern: string;
+  num_gpus: number;
+  payload_bytes_per_rank: number;
+  anchor_count: number;
+  fitted_layer_count: number;
+  eval_count: number;
+  anchors: CommWindowV3Anchor[];
+  xcd_io?: CommWindowV3XcdIo | null;
+  warp_phases?: CommWindowV3WarpPhase[];
+  warp_specialization?: {
+    mode?: string;
+    raw_waves_per_cta?: number;
+    sim_waves_per_cta?: number;
+    role_counts?: Record<string, number>;
+  };
+  cta_reduction?: {
+    active?: boolean;
+    total_ctas_per_rank?: number;
+    sim_ctas_per_rank?: number;
+    factor?: number;
+  };
+  catalog_provenance?: CommWindowV3CatalogProvenance | null;
+}
+
+export interface CommWindowV3Report {
+  schema?: string;
+  enabled: boolean;
+  surface_count: number;
+  surface_builds: number;
+  surface_hits: number;
+  total_anchor_runs: number;
+  total_fitted_layers: number;
+  total_ledger_evals: number;
+  last_error?: string;
+  surfaces: CommWindowV3Surface[];
 }
 
 export interface LockstepKernelSummary {
@@ -1169,7 +1273,11 @@ export interface LockstepLayerReport {
     mean_l2_saved_us?: number;
     mean_heuristic_l2_stripped_us?: number;
     mean_cross_kernel_hit_pct?: number;
+    comm_window_v3_active?: boolean;
+    comm_window_surface_builds?: number;
+    comm_window_surface_hits?: number;
   };
+  comm_window_v3?: CommWindowV3Report | null;
 }
 
 export interface MicroscopeReport {

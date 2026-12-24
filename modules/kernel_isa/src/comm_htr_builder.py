@@ -266,13 +266,18 @@ def build_comm_htr_bundle(
                                 lines.append("    SDMA_QUIET")
                             else:
                                 base_peer_l = max(1.0, disp_payload_lines / float(max(1, len(other_ranks))))
-                                for p_idx, peer in enumerate(other_ranks):
+                                slot_tx_off = SYMM_HEAP_OFF + (u * R + r) * 32 * LINE_BYTES
+                                meta_tx_off = slot_tx_off + 28 * LINE_BYTES
+                                for peer in other_ranks:
                                     w_ratio = max(0.5, min(2.5, peer_raw[peer] / peer_mean))
                                     p_lines = max(1, min(payload_cap, int(round(base_peer_l * w_ratio))))
-                                    lines.append(f"    ST 0x{SYMM_HEAP_OFF + (u * 16 + p_idx * 2) * LINE_BYTES:x} {p_lines} {store_mod} peer={peer} vc=lat".strip())
-                                lines.append("    FENCE scope=agent sem=rel")
+                                    lines.append(f"    ST 0x{slot_tx_off:x} {p_lines} {store_mod} peer={peer} vc=bulk".strip())
+                                    lines.append(f"    ST 0x{meta_tx_off:x} 1 sc1 peer={peer} vc=lat")
+                                # Release fence + drain guarantees remote payload/metadata visibility before flags
+                                lines.append("    FENCE scope=system sem=rel")
+                                lines.append("    WAITCNT 0 -1")
                                 for peer in other_ranks:
-                                    fp_p = FLAG_BASE_OFF + (peer * 128 + u) * LINE_BYTES
+                                    fp_p = FLAG_BASE_OFF + (peer * 256 + r * 16 + u) * LINE_BYTES
                                     lines.append(f"    ATOMIC 0x{fp_p:x} 1 sc1 op=add dtype=i32 scope=system peer={peer} signal=1 vc=lat")
                                 lines.append("    WAITCNT 0 -1")
                         else:
@@ -283,16 +288,37 @@ def build_comm_htr_bundle(
                                 )
                                 lines.append("    SDMA_QUIET")
                             else:
-                                lines.append(f"    ST 0x{SYMM_HEAP_OFF + u * 8 * LINE_BYTES:x} {disp_payload_lines} {store_mod} peer={next_r} vc=lat".strip())
-                                lines.append("    FENCE scope=agent sem=rel")
+                                slot_tx_off = SYMM_HEAP_OFF + (u * R + r) * 32 * LINE_BYTES
+                                lines.append(f"    ST 0x{slot_tx_off:x} {disp_payload_lines} {store_mod} peer={next_r} vc=bulk".strip())
+                                lines.append("    FENCE scope=system sem=rel")
+                                lines.append("    WAITCNT 0 -1")
                                 lines.append(f"    ATOMIC 0x{flag_peer:x} 1 sc1 op=add dtype=i32 scope=system peer={next_r} signal=1 vc=lat")
                                 lines.append("    WAITCNT 0 -1")
                             if next_r not in active_ranks:
                                 ext_events.append({"cycle": 800, "addr": hex(flag_self_va), "value": 1, "op": "set"})
                     lines.append("    PHASE dispatch_wait")
-                    lines.append(f"    LABEL spin_mori_{r}_{u}_{w}")
-                    wait_cnt = len(other_ranks) if use_mesh else 1
-                    lines.append(f"    CBR spin_mori_{r}_{u}_{w} wait=0x{flag_self_va:x} until={wait_cnt} op=ge")
+                    if use_mesh and transport != "sdma":
+                        # Per-sender pipelined event wait -> acquire fence -> flag clear -> local payload+metadata read
+                        base_peer_l = max(1.0, disp_payload_lines / float(max(1, len(other_ranks))))
+                        for peer in other_ranks:
+                            f_in = FLAG_BASE_OFF + (r * 256 + peer * 16 + u) * LINE_BYTES
+                            f_in_va = (r << GPU_SHIFT) | f_in
+                            lines.append(f"    LABEL spin_mori_{r}_{u}_{w}_{peer}")
+                            lines.append(f"    CBR spin_mori_{r}_{u}_{w}_{peer} wait=0x{f_in_va:x} until=1 op=ge")
+                            lines.append("    FENCE scope=system sem=acq")
+                            if w == 0:
+                                lines.append(f"    ST 0x{f_in:x} 1 sc1 peer={r} signal=0 vc=lat")
+                                slot_rx_off = SYMM_HEAP_OFF + (u * R + peer) * 32 * LINE_BYTES
+                                meta_rx_off = slot_rx_off + 28 * LINE_BYTES
+                                lines.append(f"    LD 0x{meta_rx_off:x} 1 sc0 peer={r}")
+                                lines.append(f"    LD 0x{slot_rx_off:x} {max(1, int(round(base_peer_l)))} sc0 peer={r}")
+                        if w == 0:
+                            lines.append("    WAITCNT 0 -1")
+                    else:
+                        lines.append(f"    LABEL spin_mori_{r}_{u}_{w}")
+                        wait_cnt = len(other_ranks) if use_mesh else 1
+                        lines.append(f"    CBR spin_mori_{r}_{u}_{w} wait=0x{flag_self_va:x} until={wait_cnt} op=ge")
+                        lines.append("    FENCE scope=system sem=acq")
                     lines.append("    BARRIER")
                     # Inter-kernel launch boundary gap (dispatch -> GEMM1/2 kernel launch)
                     freq_ghz = float(hw.get("clock_ghz", 2.1 if cfg.hardware_id == "cdna3_mi300x_xgmi" else 2.4))

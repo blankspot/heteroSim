@@ -23,28 +23,36 @@ interface L4ImageImportSectionProps {
   imageCatalogs: ImageCatalogSummary[];
   activeCatalogId: string;
   targetArch: string;
+  binaryMode: 'cycle' | 'fast';
+  disabled?: boolean;
   preflightReport: ImagePreflightReport | null;
   preflightLoading: boolean;
   allowMissingOpsConfirmed: boolean;
   expandTier2Signal: number;
+  focusSignal?: number;
   onSelectCatalog: (catalogId: string, matchedProfileId?: string | null) => void;
   onRefreshCatalogs: () => void;
   onRefreshPreflight: () => void;
   onToggleAllowMissingOps: (allowed: boolean) => void;
+  onSwitchToFast?: () => void;
 }
 
 export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
   imageCatalogs,
   activeCatalogId,
   targetArch,
+  binaryMode,
+  disabled = false,
   preflightReport,
   preflightLoading,
   allowMissingOpsConfirmed,
   expandTier2Signal,
+  focusSignal = 0,
   onSelectCatalog,
   onRefreshCatalogs,
   onRefreshPreflight,
   onToggleAllowMissingOps,
+  onSwitchToFast,
 }) => {
   const { t } = useI18n();
   const [uploading, setUploading] = useState(false);
@@ -54,6 +62,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
   const [showTier2Wizard, setShowTier2Wizard] = useState(false);
   const [copiedTier1, setCopiedTier1] = useState(false);
   const [copiedTier2, setCopiedTier2] = useState(false);
+  const sectionRef = useRef<HTMLDivElement | null>(null);
   const tier1FileRef = useRef<HTMLInputElement | null>(null);
   const tier2FileRef = useRef<HTMLInputElement | null>(null);
   const tier2BoxRef = useRef<HTMLDivElement | null>(null);
@@ -66,6 +75,14 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
       }, 60);
     }
   }, [expandTier2Signal]);
+
+  useEffect(() => {
+    if (focusSignal > 0) {
+      window.setTimeout(() => {
+        sectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 60);
+    }
+  }, [focusSignal]);
 
   const userCatalogs = imageCatalogs.filter((c) => !c.is_builtin);
   const activeCatalog = userCatalogs.find((c) => c.catalog_id === activeCatalogId) ?? null;
@@ -119,6 +136,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
 
   return (
     <div
+      ref={sectionRef}
       data-testid="l4-image-import-section"
       className="border border-slate-200 rounded-md p-4 bg-slate-50/70 space-y-3"
     >
@@ -148,7 +166,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
           />
           <button
             type="button"
-            disabled={uploading}
+            disabled={uploading || disabled}
             onClick={() => tier1FileRef.current?.click()}
             className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-md whitespace-nowrap"
           >
@@ -182,12 +200,13 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
           <select
             id="l4-image-catalog-select"
             data-testid="l4-image-catalog-select"
+            disabled={disabled}
             value={activeCatalogId}
             onChange={(e) => onSelectCatalog(e.target.value)}
-            className="w-full h-9 px-2.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+            className="w-full h-9 px-2.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15 disabled:opacity-60"
           >
             <option value="">
-              {t('-- No Docker image imported (will prompt before run) --', '-- 未导入 Docker 镜像（启动仿真时将提醒导入或选择其他模式）--')}
+              {t('-- No Docker image imported (required for Cycle mode) --', '-- 未导入离线 Docker 镜像（Cycle 模式需先导入）--')}
             </option>
             {userCatalogs.map((c) => (
               <option key={c.catalog_id} value={c.catalog_id}>
@@ -272,26 +291,47 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
       )}
 
       {/* Case A: No image imported reminder */}
-      {!activeCatalogId && (
+      {!activeCatalogId && binaryMode === 'cycle' && (
         <div
           data-testid="l4-no-image-reminder"
-          className="flex items-start gap-2 px-3 py-2.5 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900"
+          className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900"
         >
-          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-          <div className="space-y-0.5">
-            <div className="font-medium">
-              {t(
-                'Image catalog not imported — please import an offline Docker image pack.',
-                '当前未导入镜像信息，建议先点击上方「导入镜像包」载入目标 ROCm 镜像。'
-              )}
-            </div>
-            <div className="text-[11px] text-amber-800">
-              {t(
-                'If you confirm not importing an image when starting, you can choose between the built-in 50 .co library or Fast Analytic estimation mode.',
-                '如确认不导入镜像，在点击启动仿真时可选择使用「内置 50 个 .co 算子库」或切换为「快速解析估算模式」。'
-              )}
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-medium">
+                {t(
+                  'Offline image catalog required to launch Cycle mode.',
+                  'Cycle 模式需先导入离线 ROCm 镜像资产包才可启动。'
+                )}
+              </div>
+              <div className="text-[11px] text-amber-800">
+                {t(
+                  'Import an extracted .co image archive above, or switch to Fast mode for heuristic estimation.',
+                  '请点击上方「导入镜像包」上传提取的 .co 资产包，或切换至 Fast 模式进行启发式数值估算。'
+                )}
+              </div>
             </div>
           </div>
+          {onSwitchToFast && (
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={onSwitchToFast}
+              className="h-7 px-2.5 text-[11px] font-medium text-slate-900 bg-white border border-amber-300 hover:bg-amber-100 disabled:opacity-50 rounded-md whitespace-nowrap shrink-0"
+            >
+              {t('Switch to Fast Mode', '切换至 Fast 模式')}
+            </button>
+          )}
+        </div>
+      )}
+
+      {!activeCatalogId && binaryMode === 'fast' && (
+        <div className="px-3 py-2 bg-white border border-slate-200 rounded-md text-[11px] text-slate-600">
+          {t(
+            'Fast mode uses heuristic numerical estimation and runs directly without an imported Docker image.',
+            '当前为 Fast 启发式估算模式，无需导入镜像即可直接运行；如需高精度 .co 仿真，可随时导入镜像并切至 Cycle 模式。'
+          )}
         </div>
       )}
 

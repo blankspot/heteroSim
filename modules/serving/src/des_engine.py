@@ -534,6 +534,8 @@ class SingleNodeServingDES:
                 avg_dec_kv=avg_dec_kv,
                 avg_pf_kv=avg_pf_kv,
                 skew_factor=skew,
+                rank_pf=rank_pf,
+                rank_dec=rank_dec,
             )
 
             dt_ms = step_info["step_ms"]

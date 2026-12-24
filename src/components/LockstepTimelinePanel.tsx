@@ -8,9 +8,8 @@ import {
   Loader2,
   Play,
   Search,
-  SlidersHorizontal,
 } from 'lucide-react';
-import type { ArtifactEntry, LockstepLayerReport } from '../types';
+import type { ArtifactEntry, CommWindowV3Report, LockstepLayerReport } from '../types';
 import {
   buildGanttLayout,
   summarizeLockstepMetrics,
@@ -20,15 +19,16 @@ import { formatFixed } from '../utils/simFormat';
 import { downloadArtifactViaFetch } from '../utils/download';
 import { useI18n } from '../i18n/I18nContext';
 import { CommBlockingSwimlane } from './CommBlockingSwimlane';
+import { CommWindowV3Panel } from './CommWindowV3Panel';
 
 interface LockstepTimelinePanelProps {
   report: LockstepLayerReport | null;
+  commWindowReport?: CommWindowV3Report | null;
   defaultModelId?: string;
   defaultGpuArch?: string;
   defaultNumGpus?: number;
   artifacts?: ArtifactEntry[];
   onInspectArtifact?: (artifact: ArtifactEntry) => void;
-  onEnableLockstepInConfig?: (numGpus?: number) => void;
 }
 
 const GPU_QUICK_COUNTS = [2, 4, 8, 16];
@@ -52,12 +52,12 @@ function formatBytesCompact(bytes: number): string {
 
 export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
   report,
+  commWindowReport,
   defaultModelId = 'deepseek-r1-671b',
   defaultGpuArch = 'mi300x',
   defaultNumGpus = 8,
   artifacts,
   onInspectArtifact,
-  onEnableLockstepInConfig,
 }) => {
   const { lang, t } = useI18n();
 
@@ -114,6 +114,11 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
     }
     return rootReport;
   }, [rootReport, selectedPhaseKey]);
+
+  const activeCommWindow: CommWindowV3Report | null = useMemo(
+    () => activeReport?.comm_window_v3 ?? rootReport?.comm_window_v3 ?? commWindowReport ?? null,
+    [activeReport, rootReport, commWindowReport]
+  );
 
   const kpi = useMemo(
     () => (activeReport ? summarizeLockstepMetrics(activeReport) : null),
@@ -368,19 +373,13 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                   ? t(`Running ${launchGpus}-GPU C++ Lockstep...`, `正在运行 ${launchGpus} 卡 C++ 锁步仿真...`)
                   : t(`Run ${launchGpus}-GPU Lockstep Now`, `立即运行 ${launchGpus} 卡跨层锁步`)}
               </button>
-              {onEnableLockstepInConfig && (
-                <button
-                  type="button"
-                  onClick={() => onEnableLockstepInConfig(launchGpus)}
-                  className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap"
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5" />
-                  {t('Enable in E2E Config', '在左侧配置中开启')}
-                </button>
-              )}
             </div>
           </div>
         </section>
+      )}
+
+      {!activeReport && activeCommWindow && (
+        <CommWindowV3Panel report={activeCommWindow} />
       )}
 
       {/* Populated Multi-GPU Cross-Layer Lockstep View */}
@@ -926,6 +925,9 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
             timeline={activeReport.comm_blocking_timeline}
             fallbackLockstep={activeReport}
           />
+
+          {/* Hybrid Comm-Window v3: XCD-IOD Affinity, Warp Specialization & Layer Fitting */}
+          <CommWindowV3Panel report={activeCommWindow} />
 
           {/* Per-Kernel Cross-Layer Summary Table */}
           <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">

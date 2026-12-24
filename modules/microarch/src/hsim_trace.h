@@ -230,6 +230,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
         else if (kv.rfind("sgprs=", 0) == 0) cur_wg.sgprs_per_wave = parse_i32(kv.substr(6));
         else if (kv.rfind("lds=", 0) == 0) cur_wg.lds_bytes = parse_i32(kv.substr(4));
         else if (kv.rfind("granularity=", 0) == 0) cur_wg.granularity_coarse = (kv.substr(12) == "coarse") ? 1 : 0;
+        else if (kv.rfind("io_scale=", 0) == 0) cur_wg.io_scale = std::max(1.0, std::strtod(kv.substr(9).c_str(), nullptr));
       }
     } else if (tok == "ENDWG") {
       if (in_wg && !cur_wg.empty_waves()) grid.push_back(std::move(cur_wg));

@@ -1134,6 +1134,7 @@ def _resolve_upstream_launch_params(
     op_name: str = "",
     batch_tokens: int = 32,
     image_catalog_dir: str = "",
+    dtype: str = "",
 ) -> Dict[str, Any]:
     """Resolve loop_iters, ctas, and waves_per_cta from upstream bundle/catalog/ELF, with manual overrides winning."""
     co_base = os.path.basename(resolved)
@@ -1207,7 +1208,11 @@ def _resolve_upstream_launch_params(
 
     matched_op = _match_bundle_op(bundle_ctx.get("ops") or [], op_name, km_role, hay_m)
     ph = "combine" if "combine" in hay_m else "dispatch"
-    dt_m = "fp8" if "fp8" in hay_m else ("fp4" if "fp4" in hay_m else "bf16")
+    explicit_dt = str(dtype or "").lower().strip()
+    if explicit_dt:
+        dt_m = "fp8" if "fp8" in explicit_dt else ("fp4" if "fp4" in explicit_dt else "bf16")
+    else:
+        dt_m = "fp8" if "fp8" in hay_m else ("fp4" if "fp4" in hay_m else "bf16")
 
     # 3. Resolve recommended (ctas, waves_per_cta, threads_per_block)
     rec_ctas = 16
@@ -1377,6 +1382,7 @@ def extract_kernel_cfg(
     op_name: str = "",
     batch_tokens: int = 32,
     image_catalog_dir: str = "",
+    dtype: str = "",
 ) -> Dict[str, Any]:
     """Extract L2 Basic-Block CFG from a `.co` kernel and optionally overlay L1 simulation telemetry."""
     resolved = resolve_co_path(co_path) if not os.path.isabs(co_path) else co_path
@@ -1404,6 +1410,7 @@ def extract_kernel_cfg(
         op_name=op_name,
         batch_tokens=batch_tokens,
         image_catalog_dir=image_catalog_dir,
+        dtype=dtype,
     )
     loop_iters = int(launch_res["loop_iters"])
     ctas = int(launch_res["ctas"])

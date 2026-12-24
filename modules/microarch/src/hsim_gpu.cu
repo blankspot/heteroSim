@@ -1218,7 +1218,7 @@ __global__ void k_scatter_done_and_keep(FastAddr fa, const MemReq* pool, int n,
   const uint32_t dp = done_pos[i];
   const uint32_t is_d = flags[i];
   if (is_d) {
-    done_dev[dp] = Done{r.gseq, r.t, r.ctx_id, r.level, (uint8_t)fa.is_remote(r), r.wb, r.iod_rem};
+    done_dev[dp] = Done{r.gseq, r.t, r.ctx_id, r.level, (uint8_t)fa.is_remote(r), r.wb, r.iod_rem, r.arrive_t};
   } else {
     keep_out[(uint32_t)i - dp] = r;
   }

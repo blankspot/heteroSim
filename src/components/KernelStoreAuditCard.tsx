@@ -186,7 +186,7 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
 
           <div className="space-y-1.5">
             <div className="text-[11px] font-medium text-slate-700">
-              Tier-2 Backfill Command (Run locally on Docker host, then upload &amp; merge in Profiles &amp; Kernels):
+              Tier-2 Backfill Command (Run locally on Docker host, then import &amp; merge in L4 Image Import):
             </div>
             <div className="relative bg-slate-900 text-slate-100 rounded-md p-2.5 pr-20 font-mono text-[11px] overflow-x-auto">
               <code>{tier2CliCommand}</code>

@@ -229,7 +229,14 @@ def compute_moe_routing_stats(
             z_ord = expected_normal_max(k_eff)
         else:
             z_ord = 0.0
-        bottleneck_toks = mu_max + z_ord * sigma_max
+        bottleneck_toks = min(total_draws, mu_max + z_ord * sigma_max)
+        if g == 1:
+            per_rank_toks = (float(total_draws),)
+        else:
+            rem_toks = max(0.0, total_draws - bottleneck_toks)
+            rem_prob_sum = max(1e-12, sum(gpu_loads[1:]))
+            tail_toks = [rem_toks * (pg / rem_prob_sum) for pg in gpu_loads[1:]]
+            per_rank_toks = tuple([float(bottleneck_toks)] + [float(x) for x in tail_toks])
     else:
         probs = zipf_probabilities(e, alpha_q)
         slots_per_gpu = (
@@ -243,6 +250,7 @@ def compute_moe_routing_stats(
             mu_max = total_draws
             sigma_max = 0.0
             bottleneck_toks = total_draws
+            per_rank_toks = (float(total_draws),)
         else:
             # Exact finite-population variance of static popularity-blind partitioning into G GPUs
             p_bar = 1.0 / float(e)
@@ -276,13 +284,31 @@ def compute_moe_routing_stats(
                 z_ord = expected_normal_max(k_eff)
             else:
                 z_ord = 0.0
-            bottleneck_toks = mu_max + z_ord * sigma_max
+            bottleneck_toks = min(total_draws, mu_max + z_ord * sigma_max)
+            # Construct descending order-statistic per-rank token profile conserving total_draws
+            rem_toks = max(0.0, total_draws - bottleneck_toks)
+            if g == 2:
+                per_rank_toks = (float(bottleneck_toks), float(rem_toks))
+            else:
+                # Linearly tapered weights around mean of remaining G-1 ranks, bounded below bottleneck_toks
+                mean_rem = rem_toks / float(g - 1)
+                spread = min(0.35 * mean_rem, max(0.0, bottleneck_toks - mean_rem) * 0.5)
+                tail = []
+                for idx in range(g - 1):
+                    # idx=0 heaviest among remaining, idx=g-2 lightest; symmetric around 0 so sum is exact
+                    u = 1.0 - 2.0 * (float(idx) / float(max(1, g - 2)))
+                    tail.append(max(0.0, mean_rem + spread * u))
+                t_sum = max(1e-12, sum(tail))
+                tail = [rem_toks * (x / t_sum) for x in tail]
+                per_rank_toks = tuple([float(bottleneck_toks)] + [float(x) for x in tail])
 
     exp_active_clamped = max(1.0, min(float(slots_per_gpu), exp_active))
     active_exp_local = max(1, min(slots_per_gpu, int(math.ceil(exp_active_clamped - 1e-9))))
     eff_tok_per_exp = max(1, int(math.ceil(bottleneck_toks / exp_active_clamped)))
     straggler_skew = max(1.0, bottleneck_toks / max(1e-9, mean_tok_gpu))
     static_imbalance = max(1.0, p_max * float(g))
+    bn_denom = max(1e-9, bottleneck_toks)
+    per_rank_ratios = tuple(round(max(0.05, min(1.0, float(x) / bn_denom)), 4) for x in per_rank_toks)
 
     return {
         "active_exp_local": int(active_exp_local),
@@ -293,4 +319,6 @@ def compute_moe_routing_stats(
         "static_imbalance": float(static_imbalance),
         "dynamic_std": float(sigma_max),
         "slots_per_gpu": int(slots_per_gpu),
+        "per_rank_routed_tokens": per_rank_toks,
+        "per_rank_load_ratios": per_rank_ratios,
     }

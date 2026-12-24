@@ -158,9 +158,10 @@ struct Config {
   int sdma_queue_depth = 64;    // outstanding SDMA commands per GPU engine
   int sdma_engines = 16;        // SDMA engines per GPU (MI300X=16, MI350 parameterized)
   int nuna_iods = 0;            // 0 = off; 2 = CDNA4 MI355X, 4 = CDNA3 MI300X
-  int nuna_port_hash = 0;       // 0 = low_bits_baseline, 1 = locality_aware
+  int nuna_port_hash = 0;       // 0 = low_bits_baseline, 1 = locality_aware, 2 = xcd_peer_affinity
   int nuna_nps = 1;             // 1 = NPS1, 2 = NPS2, 4 = NPS4
   int nuna_hop_cyc = 60;        // cycles per cross-IOD on-package hop
+  int nuna_iod_queue_en = 0;    // 1 = model per-(GPU,IOD) egress port queueing & XCD-origin IO counters
   int remote_lat_stats = 0;     // 1 = record remote request latency distribution P50/P99/Max
   int zero_io_limit = 0;        // 1 = extreme self-check: zero fabric/HBM/IC delay
   int force_peer_local = 0;     // 1 = ablation self-check: rewrite peer accesses to local GPU
@@ -330,6 +331,18 @@ struct GpuFabricCounters {
   uint64_t pfc_pause_cycles = 0;
   uint32_t first_io_cycle = INF32;
   uint32_t last_io_cycle = 0;
+};
+
+struct XcdIoCounters {
+  int gpu_id = 0;
+  int xcd_id = 0;
+  int src_iod = 0;
+  uint64_t total_reqs = 0;
+  uint64_t local_iod_reqs = 0;
+  uint64_t cross_iod_reqs = 0;
+  uint64_t tx_bytes = 0;
+  uint64_t hop_cycles = 0;
+  uint64_t iod_queue_cycles = 0;
 };
 
 struct FabricTimeBucket {
@@ -510,9 +523,11 @@ struct MemReq {          // 40 bytes
   uint8_t flags;         // MemFlags (MEM_SC0 | MEM_SC1 | MEM_NT)
   uint8_t iod_rem;       // 1 if request traversed on-package cross-IOD fabric
   uint8_t vc_class = 0;  // 0 = VC_LATENCY, 1 = VC_BULK
+  uint16_t io_scale_x16 = 16;  // Fixed-point 1/16x IO multiplier (16 = 1.0x; >16 = per-XCD representative CTA)
+  uint32_t arrive_t = 0;       // One-way destination commit cycle for remote requests (before return ST_LINK)
 };
 
-struct Done {            // 24 bytes
+struct Done {            // 24 bytes (arrive_t fills former 4-byte tail padding; stays 8-byte uint2 aligned)
   uint64_t gseq;
   uint32_t t;
   uint32_t ctx_id;
@@ -520,6 +535,7 @@ struct Done {            // 24 bytes
   uint8_t remote;
   uint8_t wb;
   uint8_t iod_rem;
+  uint32_t arrive_t = 0;
 };
 
 constexpr uint32_t DIRTY_BIT = 0x80000000u;
@@ -630,14 +646,19 @@ HSIM_HD inline uint32_t hbm_channel_req(const Config& c, const MemReq& r, uint64
 
 // Exact 4-IOD 2x2 ring Manhattan hop distance: 0 (Local), 1 (Adjacent WE/NS), 2 (Opposite/Diagonal)
 // Verified by UW-Madison PingPoint (SIGCOMM'26: +53/+104 ns) & SJTU arXiv:2609.24270 (+110/+219 clk).
-HSIM_HD inline uint32_t iod_hop_dist(const Config& c, uint32_t src_iod, uint32_t dst_iod) {
-  if (src_iod == dst_iod || c.n_iod() <= 1) return 0u;
-  if (c.n_iod() == 4) {
+HSIM_HD inline uint32_t iod_hop_dist_n(uint32_t niod, uint32_t src_iod, uint32_t dst_iod) {
+  if (src_iod == dst_iod || niod <= 1u) return 0u;
+  if (niod == 4u) {
     const uint32_t sx = src_iod & 1u, sy = (src_iod >> 1) & 1u;
     const uint32_t dx = dst_iod & 1u, dy = (dst_iod >> 1) & 1u;
     return (sx != dx ? 1u : 0u) + (sy != dy ? 1u : 0u);
   }
-  return 1u;
+  const uint32_t diff = src_iod > dst_iod ? (src_iod - dst_iod) : (dst_iod - src_iod);
+  return diff < (niod - diff) ? diff : (niod - diff);
+}
+
+HSIM_HD inline uint32_t iod_hop_dist(const Config& c, uint32_t src_iod, uint32_t dst_iod) {
+  return iod_hop_dist_n((uint32_t)c.n_iod(), src_iod, dst_iod);
 }
 
 HSIM_HD inline uint32_t iod_hops_req(const Config& c, const MemReq& r, uint32_t ch) {
@@ -654,11 +675,22 @@ HSIM_HD inline bool is_cross_iod(const Config& c, const MemReq& r, uint32_t ch) 
   return iod_hops_req(c, r, ch) > 0u;
 }
 
-HSIM_HD inline uint32_t xgmi_port_iod(const Config& c, uint32_t local_gpu, uint32_t peer_gpu) {
-  const uint32_t niod = (uint32_t)c.n_iod();
+HSIM_HD inline uint32_t xgmi_port_iod_n(uint32_t niod, uint32_t local_gpu, uint32_t peer_gpu) {
   if (niod <= 1u || peer_gpu == local_gpu) return 0u;
   const uint32_t pidx = (peer_gpu > local_gpu) ? (peer_gpu - 1u) : peer_gpu;
   return (pidx / 2u) % niod;
+}
+
+HSIM_HD inline uint32_t xgmi_port_iod(const Config& c, uint32_t local_gpu, uint32_t peer_gpu) {
+  return xgmi_port_iod_n((uint32_t)c.n_iod(), local_gpu, peer_gpu);
+}
+
+// Scale data-plane occupancy/wire bytes by representative-CTA multiplier io_scale_x16 (16 = 1.0x).
+// Control-plane atomics remain 1:1 (apply = false) and default io_scale_x16 <= 16 is an exact no-op.
+HSIM_HD inline uint32_t scale_by_io(uint32_t base, uint16_t io_scale_x16, bool apply) {
+  if (!apply || io_scale_x16 <= 16u || base == 0u) return base;
+  const uint64_t v = ((uint64_t)base * (uint64_t)io_scale_x16 + 8ull) >> 4;
+  return v > 0ull ? (uint32_t)v : 1u;
 }
 
 HSIM_HD inline uint32_t xgmi_wire_subticks(const Config& c, uint32_t wire_bytes) {
@@ -669,13 +701,21 @@ HSIM_HD inline uint32_t xgmi_wire_subticks(const Config& c, uint32_t wire_bytes)
 }
 
 HSIM_HD inline uint32_t xgmi_tx_packet(const Config& c, XgmiLinkState& ls, uint64_t& wire_next_subtick,
-                                       uint32_t arr_t, uint32_t wire_bytes, bool use_credit) {
+                                       uint32_t arr_t, uint32_t wire_bytes, bool use_credit,
+                                       uint32_t cred_cnt = 1u) {
   uint32_t start = arr_t;
   const int ncred = (c.xgmi_credits > 0)
                         ? (c.xgmi_credits < kMaxXgmiCredits ? c.xgmi_credits : kMaxXgmiCredits)
                         : 0;
-  if (use_credit && ncred > 0) {
-    const uint32_t c_ready = ls.cred_ring[ls.cred_head];
+  const uint32_t n_consume = (use_credit && ncred > 0)
+                                 ? (cred_cnt <= 1u ? 1u : (cred_cnt < (uint32_t)ncred ? cred_cnt : (uint32_t)ncred))
+                                 : 0u;
+  if (n_consume > 0u) {
+    uint32_t c_ready = ls.cred_ring[ls.cred_head];
+    for (uint32_t k = 1u; k < n_consume; ++k) {
+      const uint32_t cr = ls.cred_ring[(ls.cred_head + k) % (uint32_t)ncred];
+      if (cr > c_ready) c_ready = cr;
+    }
     if (c_ready > start) { start = c_ready; ++ls.credit_stalls; }
   }
   const uint32_t ser_sub = xgmi_wire_subticks(c, wire_bytes);
@@ -685,10 +725,13 @@ HSIM_HD inline uint32_t xgmi_tx_packet(const Config& c, XgmiLinkState& ls, uint6
   wire_next_subtick = end_sub;
   ls.next_subtick = end_sub;
   const uint32_t dep_t = (uint32_t)((end_sub + 15ull) >> 4);
-  if (use_credit && ncred > 0) {
+  if (n_consume > 0u) {
     const uint32_t extra = (c.cal.xgmi_cred_turn_extra > 0) ? (uint32_t)c.cal.xgmi_cred_turn_extra : 0u;
-    ls.cred_ring[ls.cred_head] = dep_t + (uint32_t)(2 * c.xgmi_prop_lat) + extra;
-    ls.cred_head = (ls.cred_head + 1u) % (uint32_t)ncred;
+    const uint32_t ret_t = dep_t + (uint32_t)(2 * c.xgmi_prop_lat) + extra;
+    for (uint32_t k = 0u; k < n_consume; ++k) {
+      ls.cred_ring[ls.cred_head] = ret_t;
+      ls.cred_head = (ls.cred_head + 1u) % (uint32_t)ncred;
+    }
   }
   ls.last_active_t = dep_t;
   ++ls.pkts;
@@ -864,7 +907,7 @@ HSIM_HD inline void hbm_issue_one(const Config& c, const DevState& d, MemReq& r,
       bk.last = final_cas;
       bk.last_wr = is_wr;
       bk.open_row = row;
-      ch.bus_free = t0 + (uint32_t)c.hbm_burst;
+      ch.bus_free = t0 + scale_by_io((uint32_t)c.hbm_burst, r.io_scale_x16, r.kind != REQ_ATOMIC);
       ch.last_cmd_t = final_cas;
       ch.last_cmd_bg = bg;
       ch.last_cmd_wr = is_wr;
@@ -881,7 +924,7 @@ HSIM_HD inline void hbm_issue_one(const Config& c, const DevState& d, MemReq& r,
       const uint32_t ready = start + lat;
       bk.free_at = start + occ; bk.last = start; bk.last_wr = is_wr; bk.open_row = row;
       t0 = umax(ready, ch.bus_free);
-      ch.bus_free = t0 + (uint32_t)c.hbm_burst;
+      ch.bus_free = t0 + scale_by_io((uint32_t)c.hbm_burst, r.io_scale_x16, r.kind != REQ_ATOMIC);
       ctrl = (uint32_t)c.hbm_ctrl;
     }
   } else {
@@ -890,15 +933,18 @@ HSIM_HD inline void hbm_issue_one(const Config& c, const DevState& d, MemReq& r,
     const uint32_t ready = start + lat;
     bk.free_at = ready; bk.last = start; bk.last_wr = is_wr; bk.open_row = row;
     t0 = umax(ready, ch.bus_free);
-    ch.bus_free = t0 + (uint32_t)c.hbm_burst;
+    ch.bus_free = t0 + scale_by_io((uint32_t)c.hbm_burst, r.io_scale_x16, r.kind != REQ_ATOMIC);
   }
 
   const uint32_t hop = (uint32_t)r.iod_rem * (uint32_t)c.iod_hop_lat;
   r.level = 4;
   if (remote && r.kind != REQ_WB) {
+    // One-way destination commit time at target HBM (before return-leg IOD hop & ST_LINK)
+    const uint32_t arrive = t0 + (uint32_t)c.hbm_burst + ctrl;
+    r.arrive_t = arrive;
     // Include home-side IOD hop before entering ST_LINK so ST_LINK sorts by actual egress arrival
     const uint32_t dst_hop = c.xgmi_en ? hop : 0u;
-    r.t = t0 + (uint32_t)c.hbm_burst + ctrl + dst_hop;
+    r.t = arrive + dst_hop;
     r.stage = ST_LINK;
   } else if (!remote && r.kind != REQ_WB && c.noc_flit_en && r.iod_rem > 0u &&
              (r.kind == REQ_LD || r.kind == REQ_ASYNC)) {
@@ -1061,12 +1107,13 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
           const int sc1_m = (c.cal.enabled && c.cal.sc1_atomic_mult > 0) ? c.cal.sc1_atomic_mult : 1;
           ch_occ = is_sc1 ? (c.l2_atomic_cycles * sc1_m) : c.l2_atomic_cycles;
         }
-        if (c.l2_channels) { st = umax(a, d.l2ch[unit]); d.l2ch[unit] = st + (uint32_t)ch_occ; }
+        const bool scale_io = (r.kind != REQ_ATOMIC && r.io_scale_x16 > 16u);
+        if (c.l2_channels) { st = umax(a, d.l2ch[unit]); d.l2ch[unit] = st + scale_by_io((uint32_t)ch_occ, r.io_scale_x16, scale_io); }
 
         if (remote && c.xgmi_en) {
           // CDNA3 fine-grained P2P over xGMI: remote GPU addresses bypass local XCD L2 caching
           if (c.l2_channels && c.l2_iod_cycles > ch_occ)
-            d.l2ch[unit] += (uint32_t)(c.l2_iod_cycles - ch_occ);
+            d.l2ch[unit] += scale_by_io((uint32_t)(c.l2_iod_cycles - ch_occ), r.io_scale_x16, scale_io);
           const uint32_t src_gpu = gpu_of_cu(c, r.cu);
           const uint32_t dst_gpu = home_gpu(c, r.addr);
           const uint32_t niod = (uint32_t)c.n_iod();
@@ -1141,7 +1188,7 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
           }
 
           if (c.l2_channels && c.l2_iod_cycles > ch_occ) {
-            d.l2ch[unit] += (uint32_t)(c.l2_iod_cycles - ch_occ);
+            d.l2ch[unit] += scale_by_io((uint32_t)(c.l2_iod_cycles - ch_occ), r.io_scale_x16, scale_io);
           }
           const uint64_t f = fold_line(c, r.addr);
           const uint32_t ch = hbm_channel_req(c, r, f);
@@ -1186,6 +1233,7 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
         // Directed xGMI3 Request VC (src -> home):
         //   REQ_ST / REQ_ATOMIC / REQ_WB carry 128B data (170B wire); REQ_LD / REQ_ASYNC carry 1-flit req (34B wire).
         const bool carries_data = (r.kind == REQ_ST || r.kind == REQ_ATOMIC || r.kind == REQ_WB);
+        const bool scale_io = (r.kind != REQ_ATOMIC && r.io_scale_x16 > 16u);
         uint32_t wb = carries_data ? (uint32_t)c.xgmi_data_wire_bytes : (uint32_t)c.xgmi_ctrl_wire_bytes;
         // If opposite-direction writes are active, rsp_link[unit] carries reverse acks on the same physical wire
         if (carries_data && c.xgmi_ack_piggy_bytes > 0 && d.xgmi_rsp) {
@@ -1194,7 +1242,9 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
           const uint32_t bwin = (c.cal.enabled && c.cal.xgmi_bidi_win_cyc > 0) ? (uint32_t)c.cal.xgmi_bidi_win_cyc : arch_bdp_win;
           if (rsp_t > 0u && a <= rsp_t + bwin) wb += (uint32_t)c.xgmi_ack_piggy_bytes;
         }
-        const uint32_t dep_t = xgmi_tx_packet(c, d.xgmi_req[unit], d.xgmi_req[unit].next_subtick, a, wb, carries_data);
+        wb = scale_by_io(wb, r.io_scale_x16, scale_io);
+        const uint32_t cred_cnt = (carries_data && scale_io) ? (((uint32_t)r.io_scale_x16 + 8u) >> 4) : 1u;
+        const uint32_t dep_t = xgmi_tx_packet(c, d.xgmi_req[unit], d.xgmi_req[unit].next_subtick, a, wb, carries_data, cred_cnt);
         // On destination GPU, route from ingress xGMI IOD to target MALL/HBM IOD
         uint32_t dst_hop = 0u;
         if (c.xgmi_iod_map && c.iod_hop_lat > 0 && c.n_iod() > 1 && c.hbm_channels >= c.n_iod()) {
@@ -1219,7 +1269,8 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
           // Remote xGMI arrivals enter ST_IC directly (bypassing ST_NOC), so charge NUNA IO-IO ingress contention
           const uint32_t xiod_occ = (c.noc_flit_en && !remote) ? 0u : ((uint32_t)r.iod_rem * (uint32_t)c.ic_xiod_cycles);
           const uint32_t atom_occ = (r.kind == REQ_ATOMIC) ? (uint32_t)c.ic_atomic_cycles : 0u;
-          const uint32_t occ = (uint32_t)c.ic_ch_cycles + xiod_occ + atom_occ;
+          const bool scale_io = (r.kind != REQ_ATOMIC && r.io_scale_x16 > 16u);
+          const uint32_t occ = scale_by_io((uint32_t)c.ic_ch_cycles + xiod_occ + atom_occ, r.io_scale_x16, scale_io);
           st = umax(a, d.icch[unit]);
           d.icch[unit] = st + occ;
         }
@@ -1256,6 +1307,8 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
           uint32_t data = umax(st + (uint32_t)c.ic_lat + dir_pen, h->ready);
           r.level = 3;
           if (remote) {
+            // One-way destination commit time at target MALL (before return-leg IOD hop & ST_LINK)
+            r.arrive_t = data;
             const uint32_t dst_hop = c.xgmi_en ? hop : 0u;
             r.t = data + dst_hop;
             r.stage = ST_LINK;
@@ -1293,6 +1346,7 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
         break;
       }
       default: {  // ST_LINK / ST_XGMI_RSP (and combined ST_XGMI_REQ on shared physical wire)
+        const bool scale_io = (r.kind != REQ_ATOMIC && r.io_scale_x16 > 16u);
         if (c.xgmi_en && r.stage == ST_XGMI_REQ) {
           const uint32_t wunit = stage_unit(c, ST_XGMI_REQ, r);
           const bool carries_data = (r.kind == REQ_ST || r.kind == REQ_ATOMIC || r.kind == REQ_WB);
@@ -1303,7 +1357,9 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
             const uint32_t bwin = (c.cal.enabled && c.cal.xgmi_bidi_win_cyc > 0) ? (uint32_t)c.cal.xgmi_bidi_win_cyc : arch_bdp_win;
             if (rsp_t > 0u && a <= rsp_t + bwin) wb += (uint32_t)c.xgmi_ack_piggy_bytes;
           }
-          const uint32_t dep_t = xgmi_tx_packet(c, d.xgmi_req[wunit], d.xgmi_req[wunit].next_subtick, a, wb, carries_data);
+          wb = scale_by_io(wb, r.io_scale_x16, scale_io);
+          const uint32_t cred_cnt = (carries_data && scale_io) ? (((uint32_t)r.io_scale_x16 + 8u) >> 4) : 1u;
+          const uint32_t dep_t = xgmi_tx_packet(c, d.xgmi_req[wunit], d.xgmi_req[wunit].next_subtick, a, wb, carries_data, cred_cnt);
           uint32_t dst_hop = 0u;
           if (c.xgmi_iod_map && c.iod_hop_lat > 0 && c.n_iod() > 1 && c.hbm_channels >= c.n_iod()) {
             const uint32_t src_gpu = gpu_of_cu(c, r.cu);
@@ -1329,7 +1385,9 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
             const uint32_t bwin = (c.cal.enabled && c.cal.xgmi_bidi_win_cyc > 0) ? (uint32_t)c.cal.xgmi_bidi_win_cyc : arch_bdp_win;
             if (req_t > 0u && a <= req_t + bwin) wb += (uint32_t)c.xgmi_ack_piggy_bytes;
           }
-          const uint32_t dep_t = xgmi_tx_packet(c, d.xgmi_rsp[unit], d.xgmi_req[unit].next_subtick, a, wb, carries_data);
+          wb = scale_by_io(wb, r.io_scale_x16, scale_io);
+          const uint32_t cred_cnt = (carries_data && scale_io) ? (((uint32_t)r.io_scale_x16 + 8u) >> 4) : 1u;
+          const uint32_t dep_t = xgmi_tx_packet(c, d.xgmi_rsp[unit], d.xgmi_req[unit].next_subtick, a, wb, carries_data, cred_cnt);
           uint32_t src_hop = 0u;
           if (c.xgmi_iod_map && c.iod_hop_lat > 0 && c.n_iod() > 1) {
             const uint32_t src_gpu = gpu_of_cu(c, r.cu);
@@ -1343,7 +1401,7 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
           r.stage = ST_DONE;
         } else {
           uint32_t start = a > d.link[unit] ? a : d.link[unit];
-          d.link[unit] = start + (uint32_t)c.link_burst;
+          d.link[unit] = start + scale_by_io((uint32_t)c.link_burst, r.io_scale_x16, scale_io);
           r.t = start + (uint32_t)c.link_lat + (uint32_t)c.fabric_lat + (uint32_t)c.noc_lat; r.stage = ST_DONE;
         }
         break;

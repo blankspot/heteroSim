@@ -614,6 +614,12 @@ static bool load_lockstep_manifest(const std::string& path,
     kd.binding_mode = hsim_io::jstr(item.get("binding_mode"), "real_co_compute");
     kd.launch_cyc = (int)hsim_io::jnum(item.get("launch_cyc"), -1.0);
     kd.start_delay_cyc = (uint32_t)std::max(0.0, hsim_io::jnum(item.get("start_delay_cyc"), 0.0));
+    if (const hsim_io::JVal* aov = item.get("arrival_offset_cyc_by_gpu"); aov && aov->type == hsim_io::JVal::ARR) {
+      kd.arrival_offset_cyc_by_gpu.reserve(aov->arr.size());
+      for (const auto& elem : aov->arr) {
+        kd.arrival_offset_cyc_by_gpu.push_back((uint32_t)std::max(0.0, hsim_io::jnum(&elem, 0.0)));
+      }
+    }
     kd.flush_l1 = hsim_io::jbool(item.get("flush_l1"), true);
     kd.flush_l2 = hsim_io::jbool(item.get("flush_l2"), false);
     const std::string tpath = resolve_path(hsim_io::jstr(item.get("trace"), ""));
@@ -862,6 +868,7 @@ static bool write_lockstep_json(const std::string& out_path,
         << ", \"start_us\": " << ((double)r.start_cycle * cyc_to_us)
         << ", \"end_us\": " << ((double)r.end_cycle * cyc_to_us)
         << ", \"launch_overhead_cycles\": " << r.launch_overhead_cycles
+        << ", \"arrival_offset_cycles\": " << r.arrival_offset_cycles
         << ", \"insts\": " << r.insts
         << ", \"mfma_busy_cycles\": " << r.mfma_busy_cycles
         << ", \"stall_event\": " << r.stall_event
@@ -882,6 +889,52 @@ static bool write_lockstep_json(const std::string& out_path,
         << ", \"ctas_completed\": " << r.ctas_completed << "}";
     if (i + 1 < res.records.size()) ofs << ",";
     ofs << "\n";
+  }
+  ofs << "  ],\n";
+  ofs << "  \"phases\": [\n";
+  for (size_t i = 0; i < res.phases.size(); ++i) {
+    const auto& p = res.phases[i];
+    const uint32_t sc = (p.start_cycle == INF32) ? 0u : p.start_cycle;
+    const uint32_t ec = (p.end_cycle >= sc) ? p.end_cycle : sc;
+    ofs << "    {\"gpu\": " << p.gpu
+        << ", \"name\": \"" << json_escape(phase_name(p.phase_id)) << "\""
+        << ", \"start_cycle\": " << sc
+        << ", \"end_cycle\": " << ec
+        << ", \"start_us\": " << ((double)sc * cyc_to_us)
+        << ", \"end_us\": " << ((double)ec * cyc_to_us)
+        << ", \"dur_us\": " << ((double)(ec - sc) * cyc_to_us)
+        << ", \"insts\": " << p.insts
+        << ", \"mfma_cyc\": " << p.mfma_cyc
+        << ", \"ev_wait_cyc\": " << p.ev_wait_cyc
+        << ", \"ev_wait_us\": " << ((double)p.ev_wait_cyc * cyc_to_us)
+        << ", \"fence_cyc\": " << p.fence_cyc
+        << ", \"vmcnt_cyc\": " << p.vmcnt_cyc << "}";
+    if (i + 1 < res.phases.size()) ofs << ",";
+    ofs << "\n";
+  }
+  ofs << "  ],\n";
+  ofs << "  \"xcd_io_stats\": [\n";
+  if (fb) {
+    const auto& xcs = fb->xcd_io_counters();
+    bool first_xc = true;
+    for (size_t i = 0; i < xcs.size(); ++i) {
+      const auto& xc = xcs[i];
+      if (xc.total_reqs == 0) continue;
+      if (!first_xc) ofs << ",\n";
+      first_xc = false;
+      ofs << "    {\"gpu\": " << xc.gpu_id
+          << ", \"xcd\": " << xc.xcd_id
+          << ", \"src_iod\": " << xc.src_iod
+          << ", \"total_reqs\": " << xc.total_reqs
+          << ", \"local_iod_reqs\": " << xc.local_iod_reqs
+          << ", \"cross_iod_reqs\": " << xc.cross_iod_reqs
+          << ", \"tx_bytes\": " << xc.tx_bytes
+          << ", \"hop_cycles\": " << xc.hop_cycles
+          << ", \"hop_us\": " << ((double)xc.hop_cycles * cyc_to_us)
+          << ", \"iod_queue_cycles\": " << xc.iod_queue_cycles
+          << ", \"iod_queue_us\": " << ((double)xc.iod_queue_cycles * cyc_to_us) << "}";
+    }
+    if (!first_xc) ofs << "\n";
   }
   ofs << "  ],\n";
   write_wake_and_buckets_json(ofs, res.wake_flows, fb, res.total.cycles, cyc_to_us, false);
@@ -1563,7 +1616,8 @@ int main(int argc, char** argv) {
       "  --sdma-tlb-cyc <N>         SDMA stage-3a src/dst TLB lookup cycles (default: 0)\n"
       "  --sdma-signal-cyc <N>      SDMA stage-4 completion signal cycles (default: 0)\n"
       "  --nuna-iods <N>            Enable NUNA multi-IOD routing (2=MI355X, 4=MI300X, 0=off)\n"
-      "  --nuna-port-hash <0|1>     0=low_bits_baseline, 1=locality_aware\n"
+      "  --nuna-port-hash <0|1|2>   0=low_bits_baseline, 1=locality_aware, 2=xcd_peer_affinity\n"
+      "  --nuna-iod-queue <0|1>     Enable per-(GPU,IOD) egress port queueing & XCD IO counters\n"
       "  --nuna-nps <1|2|4>         Memory partition NPS mode for NUNA routing\n"
       "  --nuna-hop-cyc <N>         On-package cross-IOD hop cycles (default: 60)\n"
       "  --remote-lat-stats <0|1>   Collect remote request latency P50/P99/Max & dispersion\n"
@@ -1741,7 +1795,8 @@ int main(int argc, char** argv) {
     else if (k == "--sdma-signal-cyc") c.sdma_signal_cyc = std::max(0, v);
     else if (k == "--sdma-engines") c.sdma_engines = std::max(1, v);
     else if (k == "--nuna-iods") c.nuna_iods = std::max(0, v);
-    else if (k == "--nuna-port-hash") c.nuna_port_hash = (v != 0) ? 1 : 0;
+    else if (k == "--nuna-port-hash") c.nuna_port_hash = std::max(0, std::min(2, v));
+    else if (k == "--nuna-iod-queue") c.nuna_iod_queue_en = (v != 0) ? 1 : 0;
     else if (k == "--nuna-nps") c.nuna_nps = std::max(1, v);
     else if (k == "--nuna-hop-cyc") c.nuna_hop_cyc = std::max(0, v);
     else if (k == "--remote-lat-stats") c.remote_lat_stats = (v != 0) ? 1 : 0;
