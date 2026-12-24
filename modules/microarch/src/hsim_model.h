@@ -3,6 +3,12 @@
 #define HSIM_VERSION "2.9"
 #include <cstddef>
 #include <cstdint>
+#ifndef __CUDACC__
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#endif
 #include "hsim_calibration.h"
 
 #if defined(__CUDACC__)
@@ -285,8 +291,88 @@ enum Op : uint8_t {
   OP_SDMA_ATOMIC, // SDMA completion/signaling atomic op
   OP_FENCE,       // explicit memory fence (scope=wg|agent|system, sem=acq|rel|acq_rel)
   OP_CLAIM_TICKET,// persistent kernel atomic ticket role claim
-  OP_CLAIM_TILE   // persistent kernel atomic dynamic tile claim
+  OP_CLAIM_TILE,  // persistent kernel atomic dynamic tile claim
+  OP_PHASE        // zero-cycle instruction-stream phase marker for hardware-timer timelines
 };
+
+struct PhaseSpan {
+  int gpu = 0;
+  int phase_id = 0;
+  uint32_t start_cycle = INF32;
+  uint32_t end_cycle = 0;
+  uint64_t insts = 0;
+  uint64_t mfma_cyc = 0;
+  uint64_t ev_wait_cyc = 0;
+  uint64_t fence_cyc = 0;
+  uint64_t vmcnt_cyc = 0;
+};
+
+struct WakeFlow {
+  int src_gpu = -1;
+  int dst_gpu = -1;
+  int phase_id = -1;
+  int kernel_idx = -1;
+  uint32_t wait_start_cycle = 0;
+  uint32_t signal_cycle = 0;
+  uint32_t wake_cycle = 0;
+  uint64_t addr = 0;
+};
+
+struct GpuFabricCounters {
+  uint64_t remote_reqs = 0;
+  uint64_t tx_bytes = 0;
+  uint64_t rx_bytes = 0;
+  uint64_t queue_cycles = 0;
+  uint64_t vc0_queue_cycles = 0;
+  uint64_t vc1_queue_cycles = 0;
+  uint64_t credit_stall_cycles = 0;
+  uint64_t ecn_marks = 0;
+  uint64_t pfc_pause_cycles = 0;
+  uint32_t first_io_cycle = INF32;
+  uint32_t last_io_cycle = 0;
+};
+
+struct FabricTimeBucket {
+  uint32_t start_cycle = 0;
+  uint32_t end_cycle = 0;
+  uint64_t tx_bytes = 0;
+  uint64_t queue_cycles = 0;
+  uint64_t vc0_queue_cycles = 0;
+  uint64_t vc1_queue_cycles = 0;
+  uint64_t remote_reqs = 0;
+};
+
+#ifndef __CUDACC__
+struct PhaseRegistry {
+  std::mutex mu;
+  std::unordered_map<std::string, uint32_t> name_to_id;
+  std::vector<std::string> id_to_name;
+  static PhaseRegistry& instance() {
+    static PhaseRegistry reg;
+    return reg;
+  }
+  uint32_t intern(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = name_to_id.find(name);
+    if (it != name_to_id.end()) return it->second;
+    const uint32_t id = (uint32_t)id_to_name.size();
+    id_to_name.push_back(name);
+    name_to_id[name] = id;
+    return id;
+  }
+  std::string name(int id) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (id < 0 || (size_t)id >= id_to_name.size()) return "unknown";
+    return id_to_name[(size_t)id];
+  }
+};
+inline uint32_t intern_phase(const std::string& name) {
+  return PhaseRegistry::instance().intern(name);
+}
+inline std::string phase_name(int id) {
+  return PhaseRegistry::instance().name(id);
+}
+#endif
 enum FenceScope : uint8_t { FENCE_WG = 0, FENCE_AGENT = 1, FENCE_SYSTEM = 2 };
 enum FenceSem : uint8_t { FENCE_ACQ = 1, FENCE_REL = 2, FENCE_ACQ_REL = 3 };
 inline uint32_t fence_aux(FenceScope sc, FenceSem sm) {

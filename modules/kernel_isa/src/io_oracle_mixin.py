@@ -285,7 +285,7 @@ class L2IoCoSimMixin:
             })
             eff_threads = int(getattr(self, "threads", 0) or 0)
             sim_ranks = min(n_gpu, 8)
-            sim_gate = getattr(self, "_sim_sem", None)
+            sim_gate = getattr(self, "_comm_sim_sem", None) or getattr(self, "_sim_sem", None)
             with (sim_gate if sim_gate is not None else nullcontext()):
                 sim_full = _run_one_microarch_case(
                     io_cfg, sim_scale=eff_sim_scale, max_ranks=sim_ranks, fidelity=eff_mio_fid, threads=eff_threads
@@ -1092,7 +1092,7 @@ class L2IoCoSimMixin:
             os.makedirs(run_sub, exist_ok=True)
 
             eff_threads = int(getattr(self, "threads", 0) or 0)
-            sim_gate = getattr(self, "_sim_sem", None)
+            sim_gate = getattr(self, "_lockstep_sem", None) or getattr(self, "_comm_sim_sem", None) or getattr(self, "_sim_sem", None)
             with (sim_gate if sim_gate is not None else nullcontext()):
                 rep = run_lockstep_layer_simulation(
                     out_dir=run_sub,
@@ -1113,6 +1113,8 @@ class L2IoCoSimMixin:
                     num_layers=eff_num_layers,
                     dense_layers=int(eff_dense) if eff_dense is not None else None,
                     moe_layers=int(eff_moe) if eff_moe is not None else None,
+                    cal_file=str(getattr(self, "cal_file", "") or ""),
+                    no_cal=bool(getattr(self, "no_cal", False)),
                 )
             rep["scope"] = scope
             rep["closed_loop"] = True

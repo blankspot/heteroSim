@@ -200,6 +200,8 @@ class KernelSimCache(L2IoCoSimMixin):
         self._zero_loop_cos = set()
         self._lock = threading.Lock()
         self._sim_sem = threading.Semaphore(self.max_concurrent_sims)
+        self._comm_sim_sem = threading.Semaphore(max(1, int(getattr(self.resource_plan, "comm_worker_concurrency", 1))))
+        self._lockstep_sem = threading.Semaphore(1)
         self._small_pair_sem = threading.Semaphore(max(2, self.max_concurrent_sims))
         self._inflight = {}
         self._progress_enabled = (os.environ.get("HETEROSIM_PROGRESS") == "1")
@@ -434,9 +436,12 @@ class KernelSimCache(L2IoCoSimMixin):
             if getattr(self, "strict_layer_trace", False):
                 n_iods = "2" if ("355" in str(arch).lower() or "350" in str(arch).lower() or "950" in str(arch).lower()) else "4"
                 cmd += ["--nuna-iods", n_iods, "--nuna-port-hash", "1", "--nuna-nps", "1", "--remote-lat-stats", "1"]
-            sem = self._small_pair_sem if use_small_pair_sem else self._sim_sem
+            is_multi_gpu = ("-8g" in str(arch or "").lower())
+            sem = self._small_pair_sem if use_small_pair_sem else (self._comm_sim_sem if is_multi_gpu else self._sim_sem)
+            sub_env = os.environ.copy()
+            sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
             with sem:
-                p = subprocess.run(cmd, capture_output=True, text=True)
+                p = subprocess.run(cmd, capture_output=True, text=True, env=sub_env)
             if p.returncode != 0:
                 raise RuntimeError(f"Microarch execution failed (rc={p.returncode}, cmd={' '.join(cmd)}): {p.stderr}\n{p.stdout}")
             res = self._parse_sim_output(p.stdout)

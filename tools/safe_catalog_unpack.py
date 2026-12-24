@@ -6,8 +6,8 @@ Enforces strict security invariants on user-uploaded `.tar.gz`, `.tgz`, `.zip`, 
   - Rejects absolute paths, `..` traversal, symlinks, hardlinks, FIFOs, and device nodes.
   - Confines every extracted file via `os.path.realpath(dest).startswith(os.path.realpath(dest_dir) + os.sep)`.
   - Enforces extension allowlist (`.json`, `.co`, `.hsaco`, `.htr`, `.txt`, `.md`).
-  - Enforces file count cap (5000), single-file size cap (256 MB), and total uncompressed cap (1024 MB).
-  - Supports Tier-1 fresh catalog creation AND Tier-2 `model_bind` incremental merge into an existing catalog.
+  - Enforces file count cap (20000), single-file size cap (1024 MB), and total uncompressed cap (8192 MB).
+  - Supports Tier-1 fresh catalog creation, Tier-2 `model_bind` incremental merge, and embedded/standalone `dryrun/` packs.
 """
 from __future__ import annotations
 
@@ -34,10 +34,21 @@ from modules.kernel_isa.src.kernel_store import (
 )
 
 ALLOWED_EXTS = {".json", ".co", ".hsaco", ".htr", ".txt", ".md"}
-MAX_FILES = 5000
-MAX_SINGLE_FILE_BYTES = 256 * 1024 * 1024
-MAX_TOTAL_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+MAX_FILES = 20000
+MAX_SINGLE_FILE_BYTES = 1024 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED_BYTES = 8 * 1024 * 1024 * 1024
 SAFE_CATALOG_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,96}$")
+_STANDALONE_DRYRUN_FILES = (
+    "dryrun_pack.json",
+    "framework_profile.json",
+    "runtime_probe.json",
+    "deepseek_exec_info.json",
+    "sglang_exec_probe.json",
+    "exec_probe.json",
+    "execution_graph.json",
+    "framework_bundle.json",
+    "report.md",
+)
 
 
 class UnsafeArchiveError(ValueError):
@@ -73,7 +84,7 @@ def safe_extract_archive(src_file: str, dest_dir: str, orig_filename: str = "") 
     if name_low.endswith(".json"):
         sz = os.path.getsize(src_file)
         if sz > MAX_SINGLE_FILE_BYTES:
-            raise UnsafeArchiveError("JSON payload exceeds 256 MB limit.")
+            raise UnsafeArchiveError("JSON payload exceeds 1024 MB limit.")
         with open(src_file, "r", encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict):
@@ -87,6 +98,14 @@ def safe_extract_archive(src_file: str, dest_dir: str, orig_filename: str = "") 
             if isinstance(data.get("sglang_kernels_registry"), dict):
                 with open(os.path.join(dest_dir, "sglang_kernels_registry.json"), "w", encoding="utf-8") as f:
                     json.dump(data["sglang_kernels_registry"], f, indent=2, ensure_ascii=False)
+            if isinstance(data.get("dryrun_pack_files"), dict):
+                dr_dir = os.path.join(dest_dir, "dryrun")
+                os.makedirs(dr_dir, exist_ok=True)
+                for fn, obj in data["dryrun_pack_files"].items():
+                    safe_fn = re.sub(r"[^a-zA-Z0-9._-]", "_", os.path.basename(str(fn)))
+                    if safe_fn.endswith(".json") and isinstance(obj, dict):
+                        with open(os.path.join(dr_dir, safe_fn), "w", encoding="utf-8") as f:
+                            json.dump(obj, f, indent=2, ensure_ascii=False)
         elif isinstance(data.get("entries"), list):
             with open(os.path.join(dest_dir, "kernel_store.json"), "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
@@ -132,7 +151,7 @@ def safe_extract_archive(src_file: str, dest_dir: str, orig_filename: str = "") 
                         written += len(chunk)
                         total_bytes += len(chunk)
                         if written > MAX_SINGLE_FILE_BYTES or total_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
-                            raise UnsafeArchiveError("Archive exceeds uncompressed size limit (1024 MB).")
+                            raise UnsafeArchiveError("Archive exceeds uncompressed size limit (8192 MB).")
                         out_f.write(chunk)
                 extracted.append(os.path.relpath(dest_path, dest_dir).replace(os.sep, "/"))
         return extracted
@@ -167,7 +186,7 @@ def safe_extract_archive(src_file: str, dest_dir: str, orig_filename: str = "") 
                         written += len(chunk)
                         total_bytes += len(chunk)
                         if written > MAX_SINGLE_FILE_BYTES or total_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
-                            raise UnsafeArchiveError("Archive exceeds uncompressed size limit (1024 MB).")
+                            raise UnsafeArchiveError("Archive exceeds uncompressed size limit (8192 MB).")
                         out_f.write(chunk)
                 extracted.append(os.path.relpath(dest_path, dest_dir).replace(os.sep, "/"))
         return extracted
@@ -289,6 +308,81 @@ def _normalize_entries(raw_entries: List[Dict[str, Any]], catalog_dir: str, cata
     return out
 
 
+def _sync_embedded_dryrun_artifacts(work_dir: str, target_dir: str) -> Dict[str, Any]:
+    """Copy embedded `dryrun/` or standalone dry-run pack files into `<target_dir>/dryrun/`."""
+    dst_root = os.path.join(target_dir, "dryrun")
+    copied: List[str] = []
+
+    def _copy_tree(src_base: str, dst_base: str, rel_prefix: str = "") -> None:
+        if not os.path.isdir(src_base):
+            return
+        for dp, _, fns in os.walk(src_base):
+            for fn in sorted(fns):
+                ext = os.path.splitext(fn)[1].lower()
+                if ext not in ALLOWED_EXTS:
+                    continue
+                src_fp = os.path.join(dp, fn)
+                rel = os.path.relpath(src_fp, src_base).replace(os.sep, "/")
+                dst_fp = os.path.join(dst_base, *rel.split("/"))
+                os.makedirs(os.path.dirname(dst_fp), exist_ok=True)
+                shutil.copy2(src_fp, dst_fp)
+                full_rel = f"{rel_prefix}{rel}" if rel_prefix else rel
+                if full_rel not in copied:
+                    copied.append(full_rel)
+
+    emb_src = os.path.join(work_dir, "dryrun")
+    if os.path.isdir(emb_src):
+        _copy_tree(emb_src, dst_root)
+
+    for fn in _STANDALONE_DRYRUN_FILES:
+        src_fp = os.path.join(work_dir, fn)
+        if os.path.isfile(src_fp):
+            os.makedirs(dst_root, exist_ok=True)
+            shutil.copy2(src_fp, os.path.join(dst_root, fn))
+            if fn not in copied:
+                copied.append(fn)
+
+    for sub in ("isa_path", "traces"):
+        sub_src = os.path.join(work_dir, sub)
+        if os.path.isdir(sub_src):
+            _copy_tree(sub_src, os.path.join(dst_root, sub), rel_prefix=f"{sub}/")
+
+    if not os.path.isdir(dst_root):
+        return {}
+
+    existing_files: List[str] = []
+    for dp, _, fns in os.walk(dst_root):
+        for fn in sorted(fns):
+            existing_files.append(os.path.relpath(os.path.join(dp, fn), dst_root).replace(os.sep, "/"))
+    if not existing_files:
+        return {}
+
+    sim_ov_keys: List[str] = []
+    for probe_fn in ("deepseek_exec_info.json", "exec_probe.json", "sglang_exec_probe.json"):
+        pp = os.path.join(dst_root, probe_fn)
+        if os.path.isfile(pp):
+            try:
+                with open(pp, "r", encoding="utf-8") as _pf:
+                    pdoc = json.load(_pf)
+                if isinstance(pdoc, dict) and isinstance(pdoc.get("sim_overrides"), dict):
+                    sim_ov_keys = sorted(str(k) for k in pdoc["sim_overrides"].keys())
+                    break
+            except Exception:
+                pass
+
+    return {
+        "embedded": True,
+        "rel_dir": "dryrun",
+        "files": sorted(existing_files),
+        "sim_overrides_keys": sim_ov_keys,
+        "has_framework_profile": "framework_profile.json" in existing_files,
+        "has_exec_probe": any(f in existing_files for f in ("deepseek_exec_info.json", "exec_probe.json", "sglang_exec_probe.json")),
+        "has_execution_graph": "execution_graph.json" in existing_files,
+        "has_isa_path": any(f == "isa_path/isa_path.json" or f == "isa_path.json" for f in existing_files),
+        "has_runtime_probe": "runtime_probe.json" in existing_files,
+    }
+
+
 def install_or_merge_catalog(
     src_file: str,
     orig_filename: str,
@@ -304,7 +398,10 @@ def install_or_merge_catalog(
         work_dir = tmp
         if len(root_entries) == 1 and os.path.isdir(os.path.join(tmp, root_entries[0])):
             cand = os.path.join(tmp, root_entries[0])
-            if os.path.isfile(os.path.join(cand, "image_catalog.json")) or os.path.isfile(os.path.join(cand, "kernel_store.json")):
+            if any(
+                os.path.isfile(os.path.join(cand, marker))
+                for marker in ("image_catalog.json", "kernel_store.json", "dryrun_pack.json", "framework_profile.json")
+            ):
                 work_dir = cand
 
         cat_path = os.path.join(work_dir, "image_catalog.json")
@@ -320,17 +417,22 @@ def install_or_merge_catalog(
             with open(ks_path, "r", encoding="utf-8") as f:
                 ks_raw = json.load(f)
 
+        has_dryrun = os.path.isdir(os.path.join(work_dir, "dryrun")) or any(
+            os.path.isfile(os.path.join(work_dir, fn))
+            for fn in ("dryrun_pack.json", "framework_profile.json", "deepseek_exec_info.json")
+        )
+
         new_entries_raw = (ks_raw.get("entries") or []) if isinstance(ks_raw, dict) else (ks_raw if isinstance(ks_raw, list) else [])
         if not cat_meta and not new_entries_raw:
-            # Also allow pure `.co` archive uploads by auto-indexing extracted `.co` files
+            # Allow pure `.co` archive uploads and standalone dry-run pack archives
             co_found = []
             for dp, _, fns in os.walk(work_dir):
                 for fn in sorted(fns):
                     if fn.lower().endswith((".co", ".hsaco")):
                         rel = os.path.relpath(os.path.join(dp, fn), work_dir).replace(os.sep, "/")
                         co_found.append({"filename": fn, "rel_path": rel, "source": "uploaded_co"})
-            if not co_found:
-                raise UnsafeArchiveError("Archive contains neither image_catalog.json, kernel_store.json, nor .co binaries.")
+            if not co_found and not has_dryrun:
+                raise UnsafeArchiveError("Archive contains neither image_catalog.json, kernel_store.json, dryrun_pack.json, nor .co binaries.")
             new_entries_raw = co_found
 
         now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -390,6 +492,9 @@ def install_or_merge_catalog(
                 existing_cat["host_launch_specs"] = cat_meta["host_launch_specs"]
             if isinstance(cat_meta.get("ingest_diagnostics"), dict):
                 existing_cat["ingest_diagnostics"] = cat_meta["ingest_diagnostics"]
+            merged_dryrun = _sync_embedded_dryrun_artifacts(work_dir, target_dir)
+            if merged_dryrun:
+                existing_cat["dryrun_pack"] = merged_dryrun
             existing_cat["last_merge"] = {
                 "merged_at": now_iso,
                 "pack_kind": str(cat_meta.get("pack_kind") or "model_bind"),
@@ -446,10 +551,31 @@ def install_or_merge_catalog(
         reg_count = int((cat_meta.get("stats") or {}).get("registry_ops_count") or 0)
         if os.path.isfile(os.path.join(target_dir, "sglang_kernels_registry.json")):
             try:
-                reg_doc = json.load(open(os.path.join(target_dir, "sglang_kernels_registry.json"), "r", encoding="utf-8"))
+                with open(os.path.join(target_dir, "sglang_kernels_registry.json"), "r", encoding="utf-8") as _rf:
+                    reg_doc = json.load(_rf)
                 reg_count = len(reg_doc.get("ops") or [])
             except Exception:
                 pass
+        fresh_dryrun = _sync_embedded_dryrun_artifacts(work_dir, target_dir)
+        if not cat_meta and has_dryrun:
+            for _dr_fn in ("dryrun_pack.json", "framework_profile.json"):
+                _dr_p = os.path.join(target_dir, "dryrun", _dr_fn)
+                if os.path.isfile(_dr_p):
+                    try:
+                        with open(_dr_p, "r", encoding="utf-8") as _dpf:
+                            _dd = json.load(_dpf)
+                        if isinstance(_dd, dict):
+                            _tgt = _dd.get("target") if isinstance(_dd.get("target"), dict) else {}
+                            cat_meta.setdefault("pack_kind", "dryrun_pack")
+                            if _tgt.get("framework") or _dd.get("framework"):
+                                cat_meta.setdefault("framework", _tgt.get("framework") or _dd.get("framework"))
+                            if _tgt.get("gfx_arch"):
+                                cat_meta.setdefault("gfx_arch", _tgt.get("gfx_arch"))
+                            if _tgt.get("image_ref"):
+                                cat_meta.setdefault("image_ref", _tgt.get("image_ref"))
+                    except Exception:
+                        pass
+            default_arch = str(cat_meta.get("gfx_arch") or default_arch)
 
         final_cat: Dict[str, Any] = {
             "schema": CATALOG_SCHEMA,
@@ -483,6 +609,8 @@ def install_or_merge_catalog(
             final_cat["host_launch_specs"] = cat_meta["host_launch_specs"]
         if isinstance(cat_meta.get("ingest_diagnostics"), dict):
             final_cat["ingest_diagnostics"] = cat_meta["ingest_diagnostics"]
+        if fresh_dryrun:
+            final_cat["dryrun_pack"] = fresh_dryrun
         if isinstance(cat_meta.get("extractor_version"), str) and cat_meta["extractor_version"]:
             final_cat["extractor_version"] = cat_meta["extractor_version"]
         with open(os.path.join(target_dir, "image_catalog.json"), "w", encoding="utf-8") as f:

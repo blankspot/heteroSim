@@ -1420,27 +1420,38 @@ class HeteroSimStepOracle:
 
         strict_trace = bool(getattr(self.cache, "strict_layer_trace", False))
         if strict_trace:
+            def _round_to(x: int, step: int) -> int:
+                return max(step, int(round(x / float(step))) * step)
+
             def _fine_tok(n: int) -> int:
-                if n <= 256:
+                if n <= 16:
                     return int(n)
-                return max(256, int(round(n / 32.0)) * 32)
+                if n <= 64:
+                    return _round_to(n, 4)
+                if n <= 256:
+                    return _round_to(n, 16)
+                if n <= 1024:
+                    return _round_to(n, 64)
+                return _round_to(n, 128)
 
             def _fine_pf(n: int) -> int:
                 if n <= 0:
                     return 0
-                if n <= 256:
-                    return int(n)
+                if n <= 64:
+                    return _round_to(n, 16)
+                if n <= 512:
+                    return _round_to(n, 64)
                 if n <= 2048:
-                    return max(256, int(round(n / 64.0)) * 64)
-                return max(2048, int(round(n / 256.0)) * 256)
+                    return _round_to(n, 256)
+                return _round_to(n, 512)
 
             def _fine_kv(n: int) -> int:
                 n = max(64, int(n))
                 if n <= 4096:
-                    return max(64, int(round(n / 256.0)) * 256)
+                    return _round_to(n, 512)
                 if n <= 16384:
-                    return max(4096, int(round(n / 512.0)) * 512)
-                return max(16384, int(round(n / 1024.0)) * 1024)
+                    return _round_to(n, 1024)
+                return _round_to(n, 2048)
 
             q_tot = _fine_tok(padded_tokens)
             q_tot_rank = _fine_tok(padded_tokens_rank)
@@ -1450,7 +1461,7 @@ class HeteroSimStepOracle:
             q_pf_rank = _fine_pf(pf_tok_max_rank)
             q_dkv = 0 if dec_seqs == 0 else _fine_kv(int(avg_dec_kv))
             q_pkv = 0 if pf_tokens == 0 else _fine_kv(int(avg_pf_kv))
-            q_skew = None if skew_factor is None else round(float(skew_factor) * 50.0) / 50.0
+            q_skew = None if skew_factor is None else round(float(skew_factor) * 10.0) / 10.0
         else:
             q_tot = padded_tokens if padded_tokens <= 64 else _snap_grid(padded_tokens, _TOKEN_GRID)
             q_tot_rank = padded_tokens_rank if padded_tokens_rank <= 64 else _snap_grid(padded_tokens_rank, _TOKEN_GRID)

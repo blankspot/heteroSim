@@ -137,21 +137,23 @@ python3 -m modules.framework_graph.cli \
 - **检查点**：打开 `runs/01_framework_bundle.json`，核对并行切分（`tp_size`/`dp_size`/`ep_size`）、每卡权重显存、剩余 KV Cache 块数、`kv_block_size`、`hip_graph_mode`；若已激活 `HSIM_IMAGE_CATALOG_DIR`，核对算子 Launch 几何来源是否为 `image_mori_tuning_json` / `image_aiter_tuned_csv` / `image_host_allreduce`（而非 `heuristic`）。
 
 #### 可选增强：`tools/dryrun_pack.py`（离线深度探测包）
-如果需要同时抽取镜像内的 `ServerArgs` 默认值、SGLang+DeepSeek AST 级 `sim_overrides`（HIP Graph decode buckets、`torch.compile` 开关、MTP/NEXTN draft 配置、forward 引用算子清单）与预解析 `.htr`，可用 `dryrun_pack.py` 替代单步 L3：
+> **v1.12.0 一体化提取**：`tools/hsim_image_ingest.py image-ingest` 已内置零依赖 L3/L4 框架探针，会自动在同一个 `.tar.gz` 内打包 `dryrun/{runtime_probe,framework_profile,deepseek_exec_info,dryrun_pack}.json`。跨主机场景下只需在镜像主机执行一次 `hsim_image_ingest.py`，将 `.tar.gz` 通过 Web UI 流式上传（最大 **2 GB**）或 `tools/safe_catalog_unpack.py` 解包至仿真主机，设置 `export HSIM_IMAGE_CATALOG_DIR=<catalog_dir>` 后，L3 会自动消费内嵌的 `dryrun/` 配置与 `sim_overrides`（显式 `--launch-cmd` 与 `--dryrun-pack-dir` 始终优先级最高）。
+
+如果需要额外抽取 SGLang `execution_graph.json`、`sglang_kernels_registry.json` 与 `isa_path/` 全路径采集包，仍可运行 `dryrun_pack.py`（支持 `--pack-tar` 直接打包用于离线跨机上传）：
 ```bash
 python3 tools/dryrun_pack.py \
   --model deepseek-r1 --gpu "$HSIM_GPU" --gpus 8 --parallel "$HSIM_PARALLEL" \
-  --out-dir runs/dryrun_dsr1_mi300x
+  --out-dir runs/dryrun_dsr1_mi300x --pack-tar runs/dryrun_dsr1_mi300x.tar.gz
 ```
 - **5 类实际产出**：① `framework_profile.json` + `runtime_probe.json`；② `deepseek_exec_info.json`（SGLang+DeepSeek AST 剖析回写 `sim_overrides`）；③ `framework_bundle.json` + `execution_graph.json`；④ `isa_path/` + `traces/*.htr` + `sglang_kernels_registry.json`（可选）；⑤ `dryrun_pack.json` + `report.md`（明确列出无 GPU 拿不到的 `gaps` 及真机 `rocprofv3` 命令）。
 - **关于 `--enable-pytorch-dryrun` 的诚实说明**：`dryrun_tracer.py` 中的该开关**并未真正执行** SGLang/vLLM 自己的 `model.forward()`，只在 `torch.device("meta")` 下运行一段手工合成的 `mm`/`bmm`/`rms_norm` 探针，图结构仍是 `rule_spec_dag`（`trace_metadata_only=True`），仅附加 `traced_mm_ops`/`traced_bmm_ops` 计数和 `raw_traced_aten_ops`。日常仿真**无需特意开启**。
-- **职责分工**：`dryrun_pack.py` / `modules.framework_graph.cli` 管 **L3/L4 框架策略、拓扑与显存预算**；`hsim_image_ingest.py` 管 **L1/L2/IO 算子二进制与调优表**，通过 `--from-bundle` 串联互补。
+- **职责分工**：`hsim_image_ingest.py`（`v1.12.0+`）一次产出 L1/L2/IO `.co` 与内嵌 `dryrun/` 框架探针（适合镜像与仿真器分离的跨主机单包离线搬运）；`dryrun_pack.py` 在需要完整仓库侧 `execution_graph.json` / `isa_path/` 时作为增强包使用，通过 `--dryrun-pack-dir` 或 `--pack-tar` 离线上传串联。
 
 ---
 
 ### Stage 2 · 镜像算子资产提取与激活（消费 Stage 1 → 输出 `HSIM_IMAGE_CATALOG_DIR`）
 
-`hsim_image_ingest.py v1.11.0` 在**一次提取**内完成按真实模型和并行拓扑的自适应提取：
+`hsim_image_ingest.py v1.12.0` 在**一次提取**内完成按真实模型和并行拓扑的自适应提取（含内嵌 L3/L4 `dryrun/` 框架探针，默认 `--max-co-mb 512`）：
 - **启用 EP（`is_moe && ep_size > 1`）**：按目标 `(ep_size, experts_per_rank, hidden_dim, scale_dim)` 编译 MORI/FlyDSL 通信核并排序调优表；
 - **纯 TP / Dense（`ep_size == 1`）**：自动跳过 MORI/FlyDSL EP 编译（大幅提速），并将匹配 `N{hidden_dim}` 的 AllReduce 核（如 `N8192`、`N7168`）提权到 Pass-0 必打包；
 - **自动补全缺失 `glue_*`**：扫描完 `.co`/`.so` 后，对仍缺失的必需 `glue_*` 角色自动执行 CPU-only Triton AOT 编译。
@@ -204,7 +206,7 @@ PY
 - **`--all-loops`**：展开全部循环（不仅主循环）；
 - **`--io-mode microarch --io-algo autotune`**：节点内集合通信联合调用 packet 级 `L2IoEngine` 与缓存化的 C++ `io_modeling_studio` 多卡微架构（NUNA 4-IOD/2-IOD、热点路由倾斜、EPLB、SDMA 4 阶段、Shadow Sync，扣除 `--zero-io-limit` 避免重复计费 GEMM）；
 - **`--preset deep-cycle`（原 `full-cycle` 端到端预设）**：默认 `io_mode=microarch`, `all_loops`, `enable_cosim`, `fabric_topology`，支持可选 `--with-microscope` 启动 Stage 3.5 旁路观察窗（`feedback_mode=sidecar_observation_only`，4b/4c/4d **不**反写 L4 指标）；
-- **`--preset full-cycle`（严格闭环 L4→L1 预设，与 `orchestrator/configs/full_cycle.json` 完全对齐）**：在 `deep-cycle` 基础上默认开启 `--with-microscope --strict-layer-trace`：① 计算缓存键隔离（`_cal_sig` 附加 `strict_l1_v1_exact32_fd48`，绝不误命中 `deep-cycle` 缓存），L2→L1 打开 `--nuna-iods / --nuna-port-hash 1 / --nuna-nps 1 / --remote-lat-stats 1`，将精确循环上限放宽至 `32`（大网格 `>64 CTA` 为 `16` 以控峰值内存）并启用稳态 `(4, 8)` 有限差分与更细的 token/KV/skew 量化网格；② L4 通信路径内**闭环执行** 4b/4c（真实通信 `.co`、`mi300x-hf`/`mi355x-hf` cycle、NUNA+SDMA + `--zero-io-limit 1` 分离本卡执行底盘 `T_local_4b4c`）与 4d（8 卡 `sim_scale=full` + **`fidelity=cycle` 真全互连 all-to-all mesh**，`ev_timeouts=0`；EP8 走路由加权 `mori_ep_staged`，TP8 按 512 KB 阈值自动切换 `custom_allreduce_1stage`/`2stage`），按 `max(T_local_4b4c, T_fabric) + beta_serial * min(T_local_4b4c, T_fabric)` 直接驱动 L4 性能（`feedback_mode=closed_loop_l4_driven`）；③ Stage 3.5 Microscope 在单点 `run` 与批量 `run_matrix` 下均执行，且按 `dp_size` 推导每卡 token 数（TP8 `dp_size=1` 保留完整 batch），Perfetto 时间线直接复用 Stage 4d 的 `cycle` 仿真结果；④ 内置 single-flight 去重与信号量限流，避免高并发计算核与 8 卡 IO 核同时运行导致低内存宿主机 OOM；
+- **`--preset full-cycle`（默认严格闭环 L4→L1 预设，与 `orchestrator/configs/full_cycle.json` 完全对齐）**：在 `deep-cycle` 基础上默认开启 `--with-microscope --strict-layer-trace --lockstep-layer --lockstep-scope both`（Stage 4e `4e_lockstep_layer` 已纳入默认配置；如需跳过可传 `--no-lockstep-layer` 或改用 `--preset deep-cycle`）：① 计算缓存键隔离（`_cal_sig` 附加 `strict_l1_v1_exact32_fd48`，绝不误命中 `deep-cycle` 缓存），L2→L1 打开 `--nuna-iods / --nuna-port-hash 1 / --nuna-nps 1 / --remote-lat-stats 1`，将精确循环上限放宽至 `32`（大网格 `>64 CTA` 为 `16` 以控峰值内存）并启用稳态 `(4, 8)` 有限差分与更细的 token/KV/skew 量化网格；② L4 通信路径内**闭环执行** 4b/4c（真实通信 `.co`、`mi300x-hf`/`mi355x-hf` cycle、NUNA+SDMA + `--zero-io-limit 1` 分离本卡执行底盘 `T_local_4b4c`）与 4d（8 卡 `sim_scale=full` + **`fidelity=cycle` 真全互连 all-to-all mesh**，`ev_timeouts=0`；EP8 走路由加权 `mori_ep_staged`，TP8 按 512 KB 阈值自动切换 `custom_allreduce_1stage`/`2stage`），按 `max(T_local_4b4c, T_fabric) + beta_serial * min(T_local_4b4c, T_fabric)` 直接驱动 L4 性能（`feedback_mode=closed_loop_l4_driven`）；③ Stage 4e 跨层连续真实 `.co` 锁步默认覆盖 `decode+prefill`（`lockstep_layers=representative`），并透传 `cal_file` / `no_cal`；Stage 3.5 Microscope 在单点 `run` 与批量 `run_matrix` 下均执行，且按 `dp_size` 推导每卡 token 数（TP8 `dp_size=1` 保留完整 batch），Perfetto 时间线直接复用 Stage 4d 的 `cycle` 仿真结果；④ 内置 single-flight 去重与信号量限流，避免高并发计算核与 8 卡 IO 核同时运行导致低内存宿主机 OOM；⑤ **默认校准与 dry-run 策略**：`no_cal=false`（开启 `calibration.json` 硬件机理级延迟与 SMU TDP DVFS 校准，不默认开启 `--no-cal`）；`enable_pytorch_dryrun=false`（仅合成 meta-tensor 探针、不提升精度；若已有离线镜像探测包请显式传 `--dryrun-pack-dir`）；
 - **口径与防双计**：`deep-cycle --with-microscope` 下单卡 4b/4c 仅作旁路观察（不计入端到端通信总量）；`full-cycle` 闭环模式下仅取 4b/4c 的 `--zero-io-limit 1` 本卡执行时间 `T_local_4b4c`（不含远端线速），与 4d+packet 的 `T_fabric`（`alltoall` 固定同步开销按 `0.5/0.5` 对称分摊）经 `max + beta_serial * min` 组合，避免重复计费远端线速；消融实验仍隔离在 `ablations` 下；缺失 `.co` 算子记录至 `missing_operators.json` 并生成回退 `.htr` trace（同一 fatbin 内多 symbol 通信核按 `(co_path, symbol, op_tag)` 去重）；
 - **`--enable-cosim` + `--fabric-topology`**：计算/通信重叠（`flow_launch="concurrent"`，按重叠比例作用到闭环通信耗时）与多跳拓扑路由；注意 `cosim` 仅在 MoE 层 TBO（two-batch overlap）激活时才被调用（`step_oracle._eval_tbo_overlap_us`），小并发下 `tbo_active_pct=0`、`cosim_calls=0` 属正常；
 - **统计提示**：`--num-requests` 过小（如 16 请求/并发 8）时 TTFT P50 会落在"补位请求"上而与 C=1 相同，建议 `--num-requests ≥ 并发×4` 并同时查看 P90/P99；

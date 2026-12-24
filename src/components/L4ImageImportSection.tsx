@@ -13,6 +13,11 @@ import {
 } from 'lucide-react';
 import type { ImageCatalogSummary, ImagePreflightReport } from '../types';
 import { useI18n } from '../i18n/I18nContext';
+import {
+  formatUploadMb,
+  uploadCatalogArchiveRaw,
+  type UploadProgress,
+} from '../utils/uploadArchive';
 
 interface L4ImageImportSectionProps {
   imageCatalogs: ImageCatalogSummary[];
@@ -43,6 +48,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
 }) => {
   const { t } = useI18n();
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [uploadMsg, setUploadMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [showTier1Cmd, setShowTier1Cmd] = useState(false);
   const [showTier2Wizard, setShowTier2Wizard] = useState(false);
@@ -66,39 +72,35 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
   const effArch = targetArch.toLowerCase().includes('950') || targetArch.toLowerCase().includes('355') || targetArch.toLowerCase().includes('350')
     ? 'gfx950'
     : 'gfx942';
-  const tier1Cmd = `python3 hsim_image_ingest.py image-ingest --image lmsysorg/sglang:v0.5.19-rocm700-mi30x --arch ${effArch} --pack-mode curated --max-co-mb 256 --out sglang_${effArch}_catalog.tar.gz`;
+  const tier1Cmd = `python3 hsim_image_ingest.py image-ingest --image lmsysorg/sglang:v0.5.19-rocm700-mi30x --arch ${effArch} --pack-mode curated --max-co-mb 512 --out sglang_${effArch}_catalog.tar.gz`;
 
   const uploadArchive = async (file: File, mergeTargetId?: string) => {
     setUploading(true);
+    setUploadProgress({ loaded: 0, total: file.size, pct: 0, phase: 'uploading' });
     setUploadMsg(null);
     try {
-      const qs = new URLSearchParams({ filename: file.name });
-      if (mergeTargetId) qs.set('merge_into_catalog_id', mergeTargetId);
-      const resp = await fetch(`/api/image-catalogs/upload-raw?${qs.toString()}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: file,
+      const { catalog: cat } = await uploadCatalogArchiveRaw(file, {
+        mergeIntoCatalogId: mergeTargetId,
+        onProgress: setUploadProgress,
       });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        throw new Error(data.error || `Upload failed (HTTP ${resp.status})`);
-      }
-      const cat = data.catalog as ImageCatalogSummary | undefined;
       onRefreshCatalogs();
       if (cat?.catalog_id) {
         onSelectCatalog(cat.catalog_id);
       }
       onRefreshPreflight();
+      const drCount = cat?.dryrun_pack?.embedded ? (cat.dryrun_pack.files?.length ?? 0) : 0;
+      const drSuffixEn = drCount > 0 ? `, +${drCount} L3 dry-run JSON` : '';
+      const drSuffixZh = drCount > 0 ? `，含 ${drCount} 个 L3 框架探针 JSON` : '';
       setUploadMsg({
         ok: true,
         text: mergeTargetId
           ? t(
-              `Merged Tier-2 pack into "${cat?.catalog_id ?? mergeTargetId}" (${cat?.stats?.packed_co_binaries ?? 0} local .co).`,
-              `已将二次提取增量包合并至「${cat?.catalog_id ?? mergeTargetId}」（共 ${cat?.stats?.packed_co_binaries ?? 0} 个本地 .co）。`
+              `Merged Tier-2 pack into "${cat?.catalog_id ?? mergeTargetId}" (${cat?.stats?.packed_co_binaries ?? 0} local .co${drSuffixEn}).`,
+              `已将二次提取增量包合并至「${cat?.catalog_id ?? mergeTargetId}」（共 ${cat?.stats?.packed_co_binaries ?? 0} 个本地 .co${drSuffixZh}）。`
             )
           : t(
-              `Imported image catalog "${cat?.catalog_id ?? file.name}" (${cat?.stats?.packed_co_binaries ?? 0} local .co).`,
-              `已导入镜像资产「${cat?.catalog_id ?? file.name}」（含 ${cat?.stats?.packed_co_binaries ?? 0} 个本地 .co）。`
+              `Imported image catalog "${cat?.catalog_id ?? file.name}" (${cat?.stats?.packed_co_binaries ?? 0} local .co${drSuffixEn}).`,
+              `已导入镜像资产「${cat?.catalog_id ?? file.name}」（含 ${cat?.stats?.packed_co_binaries ?? 0} 个本地 .co${drSuffixZh}）。`
             ),
       });
     } catch (err) {
@@ -108,6 +110,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
       });
     } finally {
       setUploading(false);
+      setUploadProgress(null);
     }
   };
 
@@ -237,6 +240,25 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
         </div>
       )}
 
+      {uploading && uploadProgress && (
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-[11px] font-mono text-slate-600">
+            <span>
+              {uploadProgress.phase === 'unpacking'
+                ? t('Unpacking & indexing offline bundle...', '正在安全解包并索引离线资产包...')
+                : `${formatUploadMb(uploadProgress.loaded)} / ${formatUploadMb(uploadProgress.total)} (${uploadProgress.pct}%)`}
+            </span>
+            <span>{uploadProgress.pct}%</span>
+          </div>
+          <div className="h-1.5 w-full bg-slate-200 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-slate-900 transition-all duration-150"
+              style={{ width: `${uploadProgress.pct}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {uploadMsg && (
         <div
           className={`text-xs px-3 py-2 rounded-md border ${
@@ -285,11 +307,18 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
               )}
             </span>
           </div>
-          {preflightReport.matched_profile_id && (
-            <span className="text-[11px] font-mono text-emerald-800">
-              {t('Aligned profile:', '已对齐基准配置：')} {preflightReport.matched_profile_id}
-            </span>
-          )}
+          <div className="flex items-center gap-2 flex-wrap">
+            {activeCatalog?.dryrun_pack?.embedded && (
+              <span className="px-1.5 py-0.5 rounded bg-emerald-100 border border-emerald-300 text-emerald-900 text-[10px] font-medium">
+                {t('L3 Dry-Run Embedded', '含 L3 框架探针')}
+              </span>
+            )}
+            {preflightReport.matched_profile_id && (
+              <span className="text-[11px] font-mono text-emerald-800">
+                {t('Aligned profile:', '已对齐基准配置：')} {preflightReport.matched_profile_id}
+              </span>
+            )}
+          </div>
         </div>
       )}
 

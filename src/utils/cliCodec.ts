@@ -246,6 +246,7 @@ const PRESET_MODES: Record<
   'fast-des': { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'cycle' },
   'hybrid-co-fast-serving': { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'fast' },
   'hybrid-co': { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'cycle' },
+  'deep-cycle': { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
   'full-cycle': { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
   'lockstep-layer': { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
 };
@@ -500,7 +501,17 @@ export function parseOrchestratorCli(
             next.all_loops = true;
             next.with_microscope = true;
             next.strict_layer_trace = true;
-            next.lockstep_layer = key === 'lockstep-layer';
+            next.lockstep_layer = true;
+            next.lockstep_scope = 'both';
+          } else if (key === 'deep-cycle') {
+            next.io_mode = 'microarch';
+            next.io_algo = 'autotune';
+            next.enable_cosim = true;
+            next.fabric_topology = true;
+            next.all_loops = true;
+            next.with_microscope = false;
+            next.strict_layer_trace = false;
+            next.lockstep_layer = false;
           }
           appliedFlags.push(flag);
         }

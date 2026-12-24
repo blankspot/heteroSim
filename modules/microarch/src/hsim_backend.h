@@ -39,6 +39,8 @@ struct IMemBackend {
     flushed_lines = 0;
     return now_t;
   }
+  // Optional per-GPU fabric counter snapshot (implemented by FabricFeedbackBackend).
+  virtual const std::vector<GpuFabricCounters>* gpu_fabric_counters() const { return nullptr; }
 };
 
 struct StateSizes {
@@ -422,6 +424,8 @@ class FabricFeedbackBackend : public IMemBackend {
     remote_lats_.clear();
     nuna_min_lat_ = UINT64_MAX;
     nuna_max_lat_ = 0;
+    gpu_fab_.assign((size_t)std::max(1, c_.sim_gpus()), GpuFabricCounters{});
+    fab_samples_.clear();
   }
   void annotate_atomic(uint64_t gseq, uint8_t op, uint8_t dtype, uint8_t scope, bool if_unit) override {
     // Called from parallel per-XCD windows: the metadata map and the fabric are shared state.
@@ -432,8 +436,24 @@ class FabricFeedbackBackend : public IMemBackend {
   uint64_t fabric_submit(uint64_t now, int src, int dst, uint64_t bytes, int vc = 0) override {
     std::lock_guard<std::mutex> lk(mu_);
     if (c_.zero_io_limit) return now;
-    if (topo_) return topo_->submit(now, src, dst, bytes, vc);
-    return fabric_.submit(now, bytes);
+    ensure_gpu_fab();
+    const uint64_t prev_tx = topo_ ? topo_->tx_bytes() : fabric_.tx_bytes();
+    const uint64_t prev_q = topo_ ? topo_->queue_cycles() : fabric_.queue_cycles();
+    const uint64_t prev_vc0 = topo_ ? topo_->vc0_queue_cycles() : 0ull;
+    const uint64_t prev_vc1 = topo_ ? topo_->vc1_queue_cycles() : 0ull;
+    const uint64_t prev_cred = topo_ ? topo_->credit_stall_cycles() : fabric_.credit_stall_cycles();
+    const uint64_t prev_ecn = topo_ ? topo_->ecn_marks() : 0ull;
+    const uint64_t prev_pfc = topo_ ? topo_->pfc_pause_cycles() : 0ull;
+    const uint64_t fd = topo_ ? topo_->submit(now, src, dst, bytes, vc) : fabric_.submit(now, bytes);
+    const uint64_t dtx = (topo_ ? topo_->tx_bytes() : fabric_.tx_bytes()) - prev_tx;
+    const uint64_t dq = (topo_ ? topo_->queue_cycles() : fabric_.queue_cycles()) - prev_q;
+    const uint64_t dvc0 = (topo_ ? topo_->vc0_queue_cycles() : 0ull) - prev_vc0;
+    const uint64_t dvc1 = (topo_ ? topo_->vc1_queue_cycles() : 0ull) - prev_vc1;
+    const uint64_t dcred = (topo_ ? topo_->credit_stall_cycles() : fabric_.credit_stall_cycles()) - prev_cred;
+    const uint64_t decn = (topo_ ? topo_->ecn_marks() : 0ull) - prev_ecn;
+    const uint64_t dpfc = (topo_ ? topo_->pfc_pause_cycles() : 0ull) - prev_pfc;
+    record_gpu_fab(src, dst, now, fd, dtx, (uint8_t)(vc ? 1 : 0), dq, dvc0, dvc1, dcred, decn, dpfc);
+    return fd;
   }
   uint32_t flush_xcd_l2_dirty(int xcd, uint32_t now_t, uint32_t& flushed_lines) override {
     std::lock_guard<std::mutex> lk(mu_);
@@ -478,6 +498,14 @@ class FabricFeedbackBackend : public IMemBackend {
       req_info_.erase(it);
       uint64_t fd;
       const uint64_t submit_t = info.issue_t > 0 ? info.issue_t : (clock_ ? clock_->now() : (uint64_t)B);
+      ensure_gpu_fab();
+      const uint64_t prev_tx = topo_ ? topo_->tx_bytes() : fabric_.tx_bytes();
+      const uint64_t prev_q = topo_ ? topo_->queue_cycles() : fabric_.queue_cycles();
+      const uint64_t prev_vc0 = topo_ ? topo_->vc0_queue_cycles() : 0ull;
+      const uint64_t prev_vc1 = topo_ ? topo_->vc1_queue_cycles() : 0ull;
+      const uint64_t prev_cred = topo_ ? topo_->credit_stall_cycles() : fabric_.credit_stall_cycles();
+      const uint64_t prev_ecn = topo_ ? topo_->ecn_marks() : 0ull;
+      const uint64_t prev_pfc = topo_ ? topo_->pfc_pause_cycles() : 0ull;
       if (topo_ && info.is_atomic && info.if_unit) {
         // MI300/MI350: remote atomicRMW executes in Infinity Fabric, serialized per (dst, line).
         fd = topo_->submit_atomic(submit_t, info.src, info.dst,
@@ -488,6 +516,14 @@ class FabricFeedbackBackend : public IMemBackend {
       } else {
         fd = fabric_.submit(submit_t, info.bytes);
       }
+      const uint64_t dtx = (topo_ ? topo_->tx_bytes() : fabric_.tx_bytes()) - prev_tx;
+      const uint64_t dq = (topo_ ? topo_->queue_cycles() : fabric_.queue_cycles()) - prev_q;
+      const uint64_t dvc0 = (topo_ ? topo_->vc0_queue_cycles() : 0ull) - prev_vc0;
+      const uint64_t dvc1 = (topo_ ? topo_->vc1_queue_cycles() : 0ull) - prev_vc1;
+      const uint64_t dcred = (topo_ ? topo_->credit_stall_cycles() : fabric_.credit_stall_cycles()) - prev_cred;
+      const uint64_t decn = (topo_ ? topo_->ecn_marks() : 0ull) - prev_ecn;
+      const uint64_t dpfc = (topo_ ? topo_->pfc_pause_cycles() : 0ull) - prev_pfc;
+      record_gpu_fab(info.src, info.dst, submit_t, fd, dtx, info.vc, dq, dvc0, dvc1, dcred, decn, dpfc);
       if (c_.nuna_iods > 1 && !c_.zero_io_limit) {
         const int xpg = std::max(1, c_.xcd_per_gpu);
         const int cpx = std::max(1, c_.cu_per_xcd);
@@ -549,8 +585,79 @@ class FabricFeedbackBackend : public IMemBackend {
     p99 = tmp[i99];
   }
   const CycleFabric& fabric() const { return fabric_; }
+  const std::vector<GpuFabricCounters>* gpu_fabric_counters() const override { return &gpu_fab_; }
+  std::vector<FabricTimeBucket> build_time_buckets(uint32_t total_cycles, int n_buckets = 24) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    const int nb = std::max(1, n_buckets);
+    std::vector<FabricTimeBucket> out((size_t)nb);
+    const uint64_t tot = std::max<uint64_t>(1ull, (uint64_t)total_cycles);
+    for (int i = 0; i < nb; ++i) {
+      out[i].start_cycle = (uint32_t)(((uint64_t)i * tot) / (uint64_t)nb);
+      out[i].end_cycle = (uint32_t)(((uint64_t)(i + 1) * tot) / (uint64_t)nb);
+    }
+    const double scale = (fab_sample_seen_ > fab_samples_.size() && !fab_samples_.empty())
+                             ? ((double)fab_sample_seen_ / (double)fab_samples_.size())
+                             : 1.0;
+    for (const auto& s : fab_samples_) {
+      const uint64_t t_mid = ((uint64_t)s.submit_t + (uint64_t)std::max(s.submit_t, s.finish_t)) / 2ull;
+      int idx = (int)((std::min<uint64_t>(t_mid, tot - 1ull) * (uint64_t)nb) / tot);
+      if (idx < 0) idx = 0;
+      if (idx >= nb) idx = nb - 1;
+      FabricTimeBucket& b = out[(size_t)idx];
+      b.tx_bytes += (uint64_t)std::llround((double)s.bytes * scale);
+      b.queue_cycles += (uint64_t)std::llround((double)s.q_cyc * scale);
+      if (s.vc == 0) b.vc0_queue_cycles += (uint64_t)std::llround((double)s.q_cyc * scale);
+      else b.vc1_queue_cycles += (uint64_t)std::llround((double)s.q_cyc * scale);
+      b.remote_reqs += (uint64_t)std::llround(scale);
+    }
+    return out;
+  }
 
  private:
+  struct FabricSample {
+    uint32_t submit_t = 0;
+    uint32_t finish_t = 0;
+    uint32_t bytes = 0;
+    uint32_t q_cyc = 0;
+    uint8_t vc = 0;
+    int16_t src = -1;
+    int16_t dst = -1;
+  };
+  void ensure_gpu_fab() {
+    if (gpu_fab_.size() < (size_t)std::max(1, c_.sim_gpus()))
+      gpu_fab_.resize((size_t)std::max(1, c_.sim_gpus()));
+  }
+  void record_gpu_fab(int src, int dst, uint64_t submit_t, uint64_t finish_t, uint64_t bytes, uint8_t vc,
+                      uint64_t dq, uint64_t dvc0, uint64_t dvc1, uint64_t dcred, uint64_t decn, uint64_t dpfc) {
+    ensure_gpu_fab();
+    const uint32_t st32 = (uint32_t)std::min<uint64_t>(submit_t, (uint64_t)INF32 - 1u);
+    const uint32_t ft32 = (uint32_t)std::min<uint64_t>(finish_t, (uint64_t)INF32 - 1u);
+    if (src >= 0 && (size_t)src < gpu_fab_.size()) {
+      GpuFabricCounters& gf = gpu_fab_[(size_t)src];
+      ++gf.remote_reqs;
+      gf.tx_bytes += bytes;
+      gf.queue_cycles += dq;
+      gf.vc0_queue_cycles += dvc0;
+      gf.vc1_queue_cycles += dvc1;
+      gf.credit_stall_cycles += dcred;
+      gf.ecn_marks += decn;
+      gf.pfc_pause_cycles += dpfc;
+      if (st32 < gf.first_io_cycle) gf.first_io_cycle = st32;
+      if (ft32 > gf.last_io_cycle) gf.last_io_cycle = ft32;
+      if (st32 > gf.last_io_cycle) gf.last_io_cycle = st32;
+    }
+    if (dst >= 0 && (size_t)dst < gpu_fab_.size()) {
+      gpu_fab_[(size_t)dst].rx_bytes += bytes;
+    }
+    ++fab_sample_seen_;
+    if (fab_samples_.size() < kMaxFabSamples) {
+      fab_samples_.push_back(FabricSample{
+          st32, ft32,
+          (uint32_t)std::min<uint64_t>(bytes, 0xFFFFFFFFull),
+          (uint32_t)std::min<uint64_t>(dq, 0xFFFFFFFFull),
+          vc, (int16_t)src, (int16_t)dst});
+    }
+  }
   struct AtomicMeta {
     uint8_t op = 0, dtype = 0, scope = 0;
     bool if_unit = false;
@@ -579,10 +686,14 @@ class FabricFeedbackBackend : public IMemBackend {
   static constexpr size_t kPruneThreshold = 8192;
   static constexpr uint64_t kPruneWindow = 4096;
   static constexpr size_t kMaxRemoteLatSamples = 65536;
+  static constexpr size_t kMaxFabSamples = 65536;
   uint64_t fabric_requests_ = 0, fabric_stalled_ = 0, scoreboard_stall_cycles_ = 0;
   uint64_t nuna_cross_iod_reqs_ = 0, nuna_local_iod_reqs_ = 0, nuna_hop_cycles_ = 0;
   std::vector<uint64_t> remote_lats_;
   uint64_t nuna_min_lat_ = UINT64_MAX, nuna_max_lat_ = 0;
+  std::vector<GpuFabricCounters> gpu_fab_;
+  std::vector<FabricSample> fab_samples_;
+  uint64_t fab_sample_seen_ = 0;
 };
 
 std::unique_ptr<IMemBackend> make_cpu_backend(const Config& c);

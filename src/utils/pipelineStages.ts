@@ -48,6 +48,9 @@ export const FULL_CYCLE_DEFAULTS: Partial<SimulationRequest> = {
   all_loops: true,
   with_microscope: true,
   strict_layer_trace: true,
+  lockstep_layer: true,
+  lockstep_scope: 'both',
+  lockstep_layers: 'representative',
 };
 
 export const PRESET_CONFIG_PATCHES: Record<
@@ -62,6 +65,7 @@ export const PRESET_CONFIG_PATCHES: Record<
     with_microscope?: boolean;
     strict_layer_trace?: boolean;
     lockstep_layer?: boolean;
+    lockstep_scope?: SimulationRequest['lockstep_scope'];
   }
 > = {
   'full-cycle': {
@@ -73,6 +77,18 @@ export const PRESET_CONFIG_PATCHES: Record<
     all_loops: true,
     with_microscope: true,
     strict_layer_trace: true,
+    lockstep_layer: true,
+    lockstep_scope: 'both',
+  },
+  'deep-cycle': {
+    modes: { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
+    io_mode: 'microarch',
+    io_algo: 'autotune',
+    enable_cosim: true,
+    fabric_topology: true,
+    all_loops: true,
+    with_microscope: false,
+    strict_layer_trace: false,
     lockstep_layer: false,
   },
   'lockstep-layer': {
@@ -85,6 +101,7 @@ export const PRESET_CONFIG_PATCHES: Record<
     with_microscope: true,
     strict_layer_trace: true,
     lockstep_layer: true,
+    lockstep_scope: 'both',
   },
   'hybrid-co': {
     modes: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'cycle' },
@@ -156,6 +173,7 @@ export function applyFidelityPresetToConfig(
     ...(patch.with_microscope !== undefined ? { with_microscope: patch.with_microscope } : {}),
     ...(patch.strict_layer_trace !== undefined ? { strict_layer_trace: patch.strict_layer_trace } : {}),
     ...(patch.lockstep_layer !== undefined ? { lockstep_layer: patch.lockstep_layer } : {}),
+    ...(patch.lockstep_scope !== undefined ? { lockstep_scope: patch.lockstep_scope } : {}),
   };
 }
 
@@ -176,21 +194,40 @@ export function classifyFidelityProfile(config: SimulationRequest): FidelityProf
   }`;
 
   if (isAllCycle) {
-    if (config.lockstep_layer) {
+    if (config.lockstep_layer && config.strict_layer_trace) {
       return {
-        id: 'lockstep-layer',
-        labelEn: 'Lockstep Real .co (Ultra)',
-        labelZh: '跨层锁步真实 .co (超精度)',
+        id: 'full-cycle',
+        labelEn: 'Full Cycle (Strict L4→L1 + 4e Lockstep)',
+        labelZh: '全周期精确 (Strict L4→L1 + 4e 锁步)',
         isFullCycle: true,
         isCycleHeavy: true,
         stackSummary,
       };
     }
-    const strict = Boolean(config.strict_layer_trace);
+    if (config.lockstep_layer) {
+      return {
+        id: 'lockstep-layer',
+        labelEn: 'Lockstep Real .co',
+        labelZh: '跨层锁步真实 .co',
+        isFullCycle: true,
+        isCycleHeavy: true,
+        stackSummary,
+      };
+    }
+    if (config.strict_layer_trace) {
+      return {
+        id: 'full-cycle',
+        labelEn: 'Full Cycle (Strict L4→L1)',
+        labelZh: '全周期精确 (Strict L4→L1)',
+        isFullCycle: true,
+        isCycleHeavy: true,
+        stackSummary,
+      };
+    }
     return {
-      id: 'full-cycle',
-      labelEn: strict ? 'Full Cycle (Strict L4→L1)' : 'Full Cycle',
-      labelZh: strict ? '全周期精确 (Strict L4→L1)' : '全周期精确 (Full Cycle)',
+      id: 'deep-cycle',
+      labelEn: 'Deep Cycle',
+      labelZh: '深度周期 (Deep Cycle)',
       isFullCycle: true,
       isCycleHeavy: true,
       stackSummary,

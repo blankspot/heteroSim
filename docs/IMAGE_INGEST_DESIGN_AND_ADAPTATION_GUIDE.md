@@ -1,6 +1,6 @@
 # HeteroSim 推理镜像提取架构设计文档与跨框架/跨 GPU 适配指南
 
-> **文档版本**：v1.2（对应 `tools/hsim_image_ingest.py` `v1.11.0`）  
+> **文档版本**：v1.3（对应 `tools/hsim_image_ingest.py` `v1.12.0`）  
 > **适用对象**：后续适配新推理框架（vLLM / TensorRT-LLM / 新版 SGLang）、新 GPU 架构（AMD `gfx950` / NVIDIA Hopper & Blackwell / 自研 NPU）的工程师与 AI Coding Agent  
 > **核心理念**：**契约稳定，提取器可替换（Contract-First, Extractor-Pluggable）** —— 下游仿真器只依赖标准目录契约（`image_catalog.json` + `kernel_store.json` + `co/*`），并不要求所有镜像都由当前 `hsim_image_ingest.py` 自动提取。
 
@@ -37,9 +37,10 @@
   - `uses_tp_allreduce = tp_size > 1 || moe_tp_size > 1` 时，匹配 `N{hidden_dim}` 的 AllReduce 核（如 `allreduce_rmsnorm_N8192.co` / `N7168`）自动提权并保证 Pass-0 打包。
   - 对 `required_glue_roles`（含 `--from-bundle` 中的 `glue_*` 角色）中仍缺失的角色自动执行 CPU-only Triton AOT 编译；并在 `ingest_diagnostics.bundle_role_coverage` 输出覆盖核对结果。
   - `model-bind` 仅保留为可选的事后增量补全入口。
-- **与 `dryrun_pack.py` / `modules.framework_graph.cli` 的职责分工**：
-  - `dryrun_pack.py`（L3/L4）：产出框架策略（`framework_profile.json`、`runtime_probe.json`）、SGLang+DeepSeek AST 探针的 `sim_overrides`（`deepseek_exec_info.json`：HIP Graph buckets、`torch.compile`、MTP/NEXTN、forward 引用算子）、HBM/KV 预算、`execution_graph.json`（`co_role`）以及无 GPU 缺口清单 `gaps`（`report.md`）。
-  - `hsim_image_ingest.py`（L1/L2/IO）：专注提取 `.co`/`.so` fatbin、MORI/FlyDSL/Triton 离线编译核及真实 grid/block/warp 调优表，通过 `--from-bundle` 直接消费前者产物。
+- **与 `dryrun_pack.py` / `modules.framework_graph.cli` 的职责分工（`v1.12.0` 一体化离线打包）**：
+  - `hsim_image_ingest.py`（`v1.12.0`）已内置零依赖 `_DRYRUN_L3_HELPER_PY`，在单次 `image-ingest` 中同时输出 L1/L2/IO `.co` 资产与内嵌 `dryrun/{runtime_probe,framework_profile,deepseek_exec_info,dryrun_pack}.json`（含安全的白名单环境变量、`ServerArgs`、HIP Graph buckets 与 `sim_overrides`），适合镜像机与仿真机分离的跨主机单包离线搬运。
+  - 上传网关已扩容至 **流式直传 2 GB**（`MAX_FILES=20000`、单文件 `<= 1 GB`、解压总计 `<= 8 GB`），且同时支持上传独立打包的 `dryrun_pack.tar.gz`（`tools/dryrun_pack.py --pack-tar ...`）。
+  - L3 仿真器设置 `HSIM_IMAGE_CATALOG_DIR` 后会自动检测并消费 `<catalog_dir>/dryrun/`（前提：框架一致且未显式传 `--dryrun-pack-dir` / `--from-docker` / `--from-rootfs`；显式 `--launch-cmd` 始终优先级最高）。
   - 注意：`dryrun_tracer.py --enable-pytorch-dryrun` 只是 `torch.device("meta")` 下的手工合成 `mm`/`bmm`/`rms_norm` 探针（不执行框架真实 `forward()`，输出标为 `rule_spec_dag` + `trace_metadata_only=True`），并非真实执行轨迹捕获。
 
 ---
@@ -85,7 +86,7 @@ flowchart TD
 所有上传到 `server.ts` 的 `.tar.gz` / `.tgz` / `.zip` / `.json` 均通过 [tools/safe_catalog_unpack.py](../tools/safe_catalog_unpack.py) 强制校验，手工打包时**必须遵守**：
 - **允许的文件扩展名**：`.json`、`.co`、`.hsaco`、`.htr`、`.txt`、`.md`（**禁止**放入 `.py`、`.so`、`.bc` 等）。
 - **路径安全**：禁止绝对路径、`..` 越界、软链接、硬链接、FIFO 与设备节点。
-- **数量与体积上限**：最多 `5000` 个文件、单文件 `<= 256 MB`、解压总计 `<= 1024 MB`。
+- **数量与体积上限**：最多 `20000` 个文件、单文件 `<= 1024 MB`、解压总计 `<= 8192 MB`（流式 HTTP 上传上限 `2 GB`）。
 - **目录 ID 规范**：`^[a-zA-Z0-9._-]{1,96}$`。
 
 ### 2.2 全部下游消费者映射表

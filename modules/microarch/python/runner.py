@@ -381,7 +381,9 @@ class MicroarchRunner:
     def run(self, job: TraceJob, include_raw_stdout: bool = False) -> MicroarchMetrics:
         cmd = self.build_command(job)
         t0 = time.perf_counter()
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+        sub_env = os.environ.copy()
+        sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False, env=sub_env)
         elapsed = time.perf_counter() - t0
         if proc.returncode != 0:
             raise RuntimeError(

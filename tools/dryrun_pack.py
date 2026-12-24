@@ -937,6 +937,7 @@ def main(argv=None):
     ap.add_argument("--arch", default="", help="gfx arch override (default from --gpu)")
     ap.add_argument("--manifest", default="", help="kernel_manifest.json path (default: modules/kernel_isa/assets/kernel_manifest.json)")
     ap.add_argument("--out-dir", default="runs/dryrun_pack")
+    ap.add_argument("--pack-tar", default="", help="Optional output .tar.gz archive path for offline cross-host upload")
     ap.add_argument("--no-probe", action="store_true", help="Skip CPU-only container probe (runtime_probe.json)")
     ap.add_argument("--no-container-dryrun", action="store_true", help="Skip running dryrun tracer inside container")
     ap.add_argument("--no-emit-htr", action="store_true", help="Do not emit compact .htr traces into traces/")
@@ -990,6 +991,22 @@ def main(argv=None):
               f"ATen {s.get('aten_ops_with_htr')}/{s.get('aten_ops_unique')} .htr | {s.get('total_htr')} traces | "
               f"decode mean {s.get('mean_decode_pct')}%")
     print(f"  outputs             : {os.path.join(os.path.abspath(args.out_dir), 'dryrun_pack.json')}")
+    if args.pack_tar:
+        import tarfile as _tarfile
+        tar_abs = os.path.abspath(args.pack_tar)
+        os.makedirs(os.path.dirname(tar_abs) or ".", exist_ok=True)
+        src_root = os.path.abspath(args.out_dir)
+        with _tarfile.open(tar_abs, "w:gz", compresslevel=6) as _tf:
+            for _dp, _, _fns in os.walk(src_root):
+                for _fn in sorted(_fns):
+                    _full = os.path.join(_dp, _fn)
+                    _ext = os.path.splitext(_fn)[1].lower()
+                    if _ext not in (".json", ".co", ".hsaco", ".htr", ".txt", ".md"):
+                        continue
+                    _arc = os.path.relpath(_full, src_root).replace(os.sep, "/")
+                    _tf.add(_full, arcname=_arc, recursive=False)
+        _mb = os.path.getsize(tar_abs) / (1024.0 * 1024.0)
+        print(f"  packed archive      : {tar_abs} ({_mb:.2f} MB)")
     return 0
 
 

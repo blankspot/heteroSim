@@ -822,96 +822,107 @@ def export_lockstep_perfetto(
                 })
 
             if krole == "comm":
-                # Decompose comm kernel into Pack -> Barrier Wait -> Fabric Queue -> IO Flight -> Reduce
-                ev_us = min(dur_us * 0.72, max(0.0, float(ev_stall + fence_stall) * cyc_to_us))
+                # Use real C++ hardware timers directly (zero hardcoded 0.20/0.28/0.68 splits)
+                tx_b = int(rec.get("tx_bytes", 0) or 0) or (rem_lines * 64)
+                q_cyc = int(rec.get("queue_cycles", 0) or 0)
+                ev_us = min(dur_us, max(0.0, float(ev_stall) * cyc_to_us))
+                fence_us = min(max(0.0, dur_us - ev_us), max(0.0, float(fence_stall) * cyc_to_us))
+                sync_us = ev_us + fence_us
                 skew_us = max(0.0, straggler_start - start_us)
-                sync_us = min(dur_us * 0.78, max(ev_us, skew_us * 0.85))
-                rem_us = max(0.02, dur_us - sync_us)
-                q_us = rem_us * (0.28 if multi_node else 0.20)
-                io_us = (rem_us - q_us) * 0.68
-                comp_us = max(0.01, rem_us - q_us - io_us)
-                c1 = comp_us * 0.5
-                c2 = comp_us * 0.5
-                t_c = start_us
-
-                events.append({
-                    "name": f"{kname} · Local Load/Pack",
-                    "cat": "compute_phase",
-                    "ph": "X",
-                    "pid": g,
-                    "tid": 1,
-                    "ts": round(t_c, 4),
-                    "dur": round(max(0.01, c1), 4),
-                    "args": {"role": krole, "co_source": kmeta.get("co_source", ""), "l2_mall_hit_pct": hit_pct},
-                })
-                t_c += c1
-                if sync_us > 0.01:
+                raw_fio = float(rec.get("first_io_us", 0.0) or 0.0)
+                raw_lio = float(rec.get("last_io_us", 0.0) or 0.0)
+                if raw_lio > raw_fio and start_us <= raw_fio <= end_us:
+                    io_s = max(start_us, min(end_us, raw_fio))
+                    io_e = max(io_s, min(end_us, raw_lio))
+                    if io_s > start_us + 0.005:
+                        events.append({
+                            "name": f"{kname} · Pre-IO Local Exec",
+                            "cat": "compute_phase",
+                            "ph": "X",
+                            "pid": g,
+                            "tid": 1,
+                            "ts": round(start_us, 4),
+                            "dur": round(io_s - start_us, 4),
+                            "args": {"role": krole, "co_source": kmeta.get("co_source", ""), "l2_mall_hit_pct": hit_pct},
+                        })
                     events.append({
-                        "name": f"{kname} · Barrier Wait (stall_event)",
-                        "cat": "sync_blocking",
+                        "name": f"{kname} · {'xGMI/RDMA Flight' if multi_node else 'xGMI Peer Flight'}",
+                        "cat": "fabric_io",
                         "ph": "X",
                         "pid": g,
-                        "tid": 3,
-                        "ts": round(t_c, 4),
-                        "dur": round(sync_us, 4),
-                        "args": {"stall_event_cycles": ev_stall, "arrival_skew_us": round(skew_us, 3)},
+                        "tid": 2,
+                        "ts": round(io_s, 4),
+                        "dur": round(max(0.001, io_e - io_s), 4),
+                        "args": {"tx_bytes": tx_b, "queue_cycles": q_cyc, "remote_lines": rem_lines, "l2_hit": l2_h, "ic_hit": ic_h, "hbm": hbm_h},
                     })
-                    if g != straggler_g and skew_us > 0.02:
-                        flow_seq += 1
+                    if sync_us > 0.005:
+                        s_ts = round(max(start_us, min(end_us - sync_us, io_s)), 4)
                         events.append({
-                            "name": f"Straggler GPU {straggler_g} -> GPU {g} ({kname})",
-                            "cat": "cross_gpu_flow",
-                            "ph": "s",
-                            "id": flow_seq,
-                            "pid": straggler_g,
-                            "tid": 2,
-                            "ts": round(straggler_start, 4),
-                            "args": {"kernel": kname, "straggler_gpu": straggler_g},
-                        })
-                        events.append({
-                            "name": f"Straggler GPU {straggler_g} -> GPU {g} ({kname})",
-                            "cat": "cross_gpu_flow",
-                            "ph": "f",
-                            "bp": "e",
-                            "id": flow_seq,
+                            "name": f"{kname} · Event Wait & Fence (C++)",
+                            "cat": "sync_blocking",
+                            "ph": "X",
                             "pid": g,
                             "tid": 3,
-                            "ts": round(t_c + sync_us, 4),
-                            "args": {"kernel": kname, "woken_gpu": g},
+                            "ts": s_ts,
+                            "dur": round(max(0.001, min(end_us, s_ts + sync_us) - s_ts), 4),
+                            "args": {"stall_event_cycles": ev_stall, "stall_fence_cycles": fence_stall, "arrival_skew_us": round(skew_us, 3)},
                         })
-                    t_c += sync_us
-                events.append({
-                    "name": f"{kname} · Fabric VC Queue",
-                    "cat": "fabric_queue",
-                    "ph": "X",
-                    "pid": g,
-                    "tid": 2,
-                    "ts": round(t_c, 4),
-                    "dur": round(max(0.01, q_us), 4),
-                    "args": {"remote_lines": rem_lines, "multi_node": multi_node},
-                })
-                t_c += q_us
-                events.append({
-                    "name": f"{kname} · {'xGMI/RDMA Flight' if multi_node else 'xGMI Peer Flight'}",
-                    "cat": "fabric_io",
-                    "ph": "X",
-                    "pid": g,
-                    "tid": 2,
-                    "ts": round(t_c, 4),
-                    "dur": round(max(0.01, io_us), 4),
-                    "args": {"remote_lines": rem_lines, "l2_hit": l2_h, "ic_hit": ic_h, "hbm": hbm_h},
-                })
-                t_c += io_us
-                events.append({
-                    "name": f"{kname} · Reduce/Store",
-                    "cat": "compute_phase",
-                    "ph": "X",
-                    "pid": g,
-                    "tid": 1,
-                    "ts": round(t_c, 4),
-                    "dur": round(max(0.01, max(c2, end_us - t_c)), 4),
-                    "args": {"insts": int(rec.get("insts", 0)), "ctas": int(rec.get("ctas_completed", 0))},
-                })
+                    if io_e < end_us - 0.005:
+                        events.append({
+                            "name": f"{kname} · Post-IO Reduce/Store",
+                            "cat": "compute_phase",
+                            "ph": "X",
+                            "pid": g,
+                            "tid": 1,
+                            "ts": round(io_e, 4),
+                            "dur": round(end_us - io_e, 4),
+                            "args": {"insts": int(rec.get("insts", 0)), "ctas": int(rec.get("ctas_completed", 0))},
+                        })
+                else:
+                    events.append({
+                        "name": f"{kname} · Exec",
+                        "cat": "compute_phase",
+                        "ph": "X",
+                        "pid": g,
+                        "tid": 1,
+                        "ts": round(start_us, 4),
+                        "dur": round(dur_us, 4),
+                        "args": {"role": krole, "tx_bytes": tx_b, "queue_cycles": q_cyc, "insts": int(rec.get("insts", 0)), "ctas": int(rec.get("ctas_completed", 0))},
+                    })
+                    if sync_us > 0.005:
+                        events.append({
+                            "name": f"{kname} · Event Wait & Fence (C++)",
+                            "cat": "sync_blocking",
+                            "ph": "X",
+                            "pid": g,
+                            "tid": 3,
+                            "ts": round(start_us, 4),
+                            "dur": round(sync_us, 4),
+                            "args": {"stall_event_cycles": ev_stall, "stall_fence_cycles": fence_stall, "arrival_skew_us": round(skew_us, 3)},
+                        })
+                if g != straggler_g and skew_us > 0.02 and end_us >= straggler_start:
+                    flow_seq += 1
+                    events.append({
+                        "name": f"Straggler GPU {straggler_g} -> GPU {g} ({kname})",
+                        "cat": "cross_gpu_flow",
+                        "ph": "s",
+                        "id": flow_seq,
+                        "pid": straggler_g,
+                        "tid": 2,
+                        "ts": round(straggler_start, 4),
+                        "args": {"kernel": kname, "straggler_gpu": straggler_g},
+                    })
+                    events.append({
+                        "name": f"Straggler GPU {straggler_g} -> GPU {g} ({kname})",
+                        "cat": "cross_gpu_flow",
+                        "ph": "f",
+                        "bp": "e",
+                        "id": flow_seq,
+                        "pid": g,
+                        "tid": 3,
+                        "ts": round(end_us, 4),
+                        "args": {"kernel": kname, "woken_gpu": g},
+                    })
             else:
                 # Decompose compute kernel into VMEM Input Load -> MFMA/VALU Core -> L2/HBM Store
                 vm_us = min(dur_us * 0.45, max(dur_us * 0.14, float(vmcnt_stall) * cyc_to_us * 0.35))
@@ -1412,6 +1423,8 @@ def summarize_lockstep_engine_output(
         "perfetto_path": perfetto_path,
         "kernels": kernel_summaries,
         "records": records,
+        "wake_flows": list(engine_out.get("wake_flows") or []),
+        "counter_buckets": list(engine_out.get("counter_buckets") or []),
     }
 
 
@@ -1436,11 +1449,13 @@ def run_lockstep_layer_simulation(
     xcds_override: int = 0,
     cus_override: int = 0,
     max_ctas_per_rank: int = 0,
-    timeout_sec: int = 600,
+    timeout_sec: int = 3600,
     layers_spec: str = "representative",
     num_layers: int = 61,
     dense_layers: Optional[int] = None,
     moe_layers: Optional[int] = None,
+    cal_file: str = "",
+    no_cal: bool = False,
 ) -> Dict[str, Any]:
     """Compile and execute an arbitrary N-GPU cross-layer real `.co` lockstep simulation."""
     R = max(2, int(num_gpus))
@@ -1543,14 +1558,21 @@ def run_lockstep_layer_simulation(
         cmd += ["--cus", str(int(cus_override))]
     if int(threads or 0) > 0:
         cmd += ["--threads", str(int(threads))]
+    if no_cal:
+        cmd.append("--no-cal")
+    elif cal_file and os.path.isfile(cal_file):
+        cmd += ["--cal-file", cal_file]
 
+    sub_env = os.environ.copy()
+    sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
     proc = subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout_sec,
+        timeout=(timeout_sec if int(timeout_sec or 0) > 0 else None),
         check=False,
+        env=sub_env,
     )
     if proc.returncode != 0 or not os.path.isfile(engine_out_path):
         raise RuntimeError(

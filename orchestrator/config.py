@@ -53,12 +53,13 @@ MODE_PRESETS: Dict[str, Dict[str, str]] = {
 }
 
 # Preset-specific pipeline defaults. Explicit CLI flags / overrides always take precedence.
-# - `deep-cycle`: previous unified E2E cycle-mode preset (microarch IO + all-loops + cosim + fabric).
-#                 Supports opt-in `--with-microscope` sidecar (4b/4c/4d).
-# - `full-cycle`: strict top-down L4 -> L3 -> L2 -> L1 finest-granularity preset combining `deep-cycle`
-#                 with mandatory extracted 4b/4c/4d trace+ablation+Perfetto execution and accounting guards.
-# - `lockstep-layer`: ultra-precision preset adding single-process arbitrary N-GPU cross-layer continuous
-#                     real `.co` lockstep execution on top of `full-cycle`.
+# - `deep-cycle`: previous unified E2E cycle-mode preset (microarch IO + all-loops + cosim + fabric),
+#                 without Stage 3.5 microscope or Stage 4e continuous lockstep.
+# - `full-cycle`: default strict top-down L4 -> L3 -> L2 -> L1 finest-granularity preset combining
+#                 `deep-cycle` with extracted 4b/4c/4d trace+ablation+Perfetto execution, accounting
+#                 guards, and closed-loop Stage 4e N-GPU cross-layer real `.co` lockstep execution
+#                 (`lockstep_scope="both"`). Opt out via `--no-lockstep-layer` or `--preset deep-cycle`.
+# - `lockstep-layer`: backwards-compatible alias for `full-cycle` with Stage 4e lockstep enabled.
 PRESET_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "deep-cycle": {
         "io_mode": "microarch",
@@ -78,7 +79,8 @@ PRESET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "all_loops": True,
         "with_microscope": True,
         "strict_layer_trace": True,
-        "lockstep_layer": False,
+        "lockstep_layer": True,
+        "lockstep_scope": "both",
     },
     "lockstep-layer": {
         "io_mode": "microarch",
@@ -89,6 +91,7 @@ PRESET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "with_microscope": True,
         "strict_layer_trace": True,
         "lockstep_layer": True,
+        "lockstep_scope": "both",
     },
 }
 

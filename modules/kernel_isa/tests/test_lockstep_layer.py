@@ -21,12 +21,24 @@ from orchestrator.config import resolve_pipeline_config
 class TestLockstepLayer(unittest.TestCase):
     def test_preset_isolation_full_cycle_vs_lockstep_layer(self) -> None:
         fc = resolve_pipeline_config(preset="full-cycle")
-        self.assertFalse(fc.lockstep_layer)
+        self.assertTrue(fc.lockstep_layer)
+        self.assertEqual(fc.lockstep_scope, "both")
+        self.assertFalse(fc.no_cal)
+        self.assertFalse(fc.enable_pytorch_dryrun)
         self.assertEqual(fc.modes.microarch, "cycle")
         self.assertTrue(fc.strict_layer_trace)
+        self.assertTrue(fc.with_microscope)
+
+        fc_no_ls = resolve_pipeline_config(preset="full-cycle", overrides={"lockstep_layer": False})
+        self.assertFalse(fc_no_ls.lockstep_layer)
+
+        dc = resolve_pipeline_config(preset="deep-cycle")
+        self.assertFalse(dc.lockstep_layer)
+        self.assertEqual(dc.modes.microarch, "cycle")
 
         ls = resolve_pipeline_config(preset="lockstep-layer")
         self.assertTrue(ls.lockstep_layer)
+        self.assertEqual(ls.lockstep_scope, "both")
         self.assertEqual(ls.modes.microarch, "cycle")
         self.assertTrue(ls.strict_layer_trace)
         self.assertTrue(ls.with_microscope)

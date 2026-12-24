@@ -166,6 +166,15 @@ test('cliCodec round-trips full-cycle mainline flags and --preset full-cycle', (
   assert.equal(presetParsed.config.all_loops, true);
   assert.equal(presetParsed.config.with_microscope, true);
   assert.equal(presetParsed.config.strict_layer_trace, true);
+  assert.equal(presetParsed.config.lockstep_layer, true);
+  assert.equal(presetParsed.config.lockstep_scope, 'both');
   assert.equal(presetParsed.config.parallel, 'tp8');
+
+  const noLsParsed = parseOrchestratorCli(
+    'python3 -m orchestrator run --preset full-cycle --no-lockstep-layer',
+    base,
+    [base.profile]
+  );
+  assert.equal(noLsParsed.config.lockstep_layer, false);
 });
 

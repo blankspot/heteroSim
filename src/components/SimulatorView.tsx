@@ -146,8 +146,15 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
       config.modes.microarch === 'cycle' &&
       config.modes.serving === 'cycle';
     if (isAllCycle) {
-      if (config.lockstep_layer && catalog.presets.some((p) => p.id === 'lockstep-layer')) {
-        return 'lockstep-layer';
+      if (config.lockstep_layer && catalog.presets.some((p) => p.id === 'full-cycle')) {
+        return 'full-cycle';
+      }
+      if (
+        !config.lockstep_layer &&
+        !config.strict_layer_trace &&
+        catalog.presets.some((p) => p.id === 'deep-cycle')
+      ) {
+        return 'deep-cycle';
       }
       if (catalog.presets.some((p) => p.id === 'full-cycle')) {
         return 'full-cycle';
@@ -156,13 +163,14 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
     const match = catalog.presets.find(
       (p) =>
         p.id !== 'lockstep-layer' &&
+        p.id !== 'deep-cycle' &&
         p.modes.framework_graph === config.modes.framework_graph &&
         p.modes.kernel_isa === config.modes.kernel_isa &&
         p.modes.microarch === config.modes.microarch &&
         p.modes.serving === config.modes.serving
     );
     return match?.id ?? 'custom';
-  }, [catalog.presets, config.modes, config.lockstep_layer]);
+  }, [catalog.presets, config.modes, config.lockstep_layer, config.strict_layer_trace]);
 
   const applyPreset = (presetId: string) => {
     const found = catalog.presets.find((p) => p.id === presetId);
@@ -205,7 +213,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
 
   const { fullCyclePreset, secondaryPresets } = useMemo(() => {
     const secondaryOrder = [
-      'lockstep-layer',
+      'deep-cycle',
       'hybrid-co',
       'hybrid-co-fast-serving',
       'fast-des',

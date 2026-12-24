@@ -2173,6 +2173,17 @@ export interface ImageCatalogSummary {
     skipped_comm_candidates?: Array<Record<string, unknown>>;
     verdict?: string[];
   } | null;
+  dryrun_pack?: {
+    embedded?: boolean;
+    rel_dir?: string;
+    files?: string[];
+    sim_overrides_keys?: string[];
+    has_framework_profile?: boolean;
+    has_exec_probe?: boolean;
+    has_execution_graph?: boolean;
+    has_isa_path?: boolean;
+    has_runtime_probe?: boolean;
+  } | null;
   last_merge?: {
     merged_at?: string;
     pack_kind?: string;

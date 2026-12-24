@@ -9,6 +9,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "hsim_core.h"
 
@@ -113,10 +114,6 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
     else if (fx.field == 3) ins.claim_lbl2 = tgt;
     else ins.aux = branch_aux(tgt, fx.mode);
   };
-  struct WaveTemplate {
-    std::vector<Inst> insts;
-    std::vector<uint8_t> addr_grps;  // 0..3 for VMEM ops, 255 otherwise
-  };
   bool in_wg = false, in_wave = false, in_template = false;
   std::string cur_template_name;
   Workgroup cur_wg;
@@ -125,7 +122,7 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
   std::vector<uint64_t> cur_wave_addrs;
   std::unordered_map<std::string, size_t> labels;
   std::vector<PendingFixup> fixups;
-  std::unordered_map<std::string, WaveTemplate> templates;
+  std::unordered_map<std::string, std::shared_ptr<WaveTemplate>> templates;
 
   auto emit = [&](const Inst& inst, uint8_t grp = 255) {
     cur_wave.push_back(inst);
@@ -169,9 +166,9 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
           }
           patch_fixup(cur_wave[fx.inst_idx], fx, (uint32_t)it->second);
         }
-        WaveTemplate wt;
-        wt.insts = std::move(cur_wave);
-        wt.addr_grps = std::move(cur_wave_grps);
+        auto wt = std::make_shared<WaveTemplate>();
+        wt->insts = std::move(cur_wave);
+        wt->addr_grps = std::move(cur_wave_grps);
         templates[cur_template_name] = std::move(wt);
       }
       in_template = false;
@@ -200,29 +197,25 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         else if (kv.rfind("peer=", 0) == 0) wave_peer = parse_i32(kv.substr(5));
       }
       if (in_wg) {
-        const WaveTemplate& wt = it->second;
-        std::vector<Inst> insts = wt.insts;
-        const size_t n = insts.size();
-        for (size_t i = 0; i < n; ++i) {
-          uint8_t g = wt.addr_grps[i];
-          const bool is_ev_wait = (insts[i].op == OP_CBRANCH && branch_mode(insts[i].aux) == BR_EVENT);
-          const bool is_sig_op = (insts[i].has_explicit_signal != 0);
-          if (flag_off != 0 && (is_ev_wait || is_sig_op)) {
-            insts[i].addr = fold_remote_addr(insts[i].addr, flag_off, gpu_shift);
-            if (insts[i].sdma_signal_addr != 0)
-              insts[i].sdma_signal_addr = fold_remote_addr(insts[i].sdma_signal_addr, flag_off, gpu_shift);
-          } else if (g < 4) {
-            insts[i].addr = fold_remote_addr(insts[i].addr, offs[g], gpu_shift);
-          }
-          if (wave_peer >= 0) apply_peer_inst(insts[i], wave_peer, gpu_shift);
+        WaveBinding wb;
+        for (int j = 0; j < 4; ++j) wb.offs[j] = offs[j];
+        wb.flag_off = flag_off;
+        wb.peer = (int16_t)wave_peer;
+        wb.active = (offs[0] || offs[1] || offs[2] || offs[3] || flag_off != 0 || wave_peer >= 0);
+        // Keep waves / wave_tmpls indices aligned if a WG mixes WAVE and WAVE_FROM
+        while (cur_wg.wave_tmpls.size() < cur_wg.waves.size()) {
+          cur_wg.wave_tmpls.push_back(nullptr);
+          cur_wg.wave_bindings.push_back(WaveBinding{});
         }
-        cur_wg.waves.push_back(std::move(insts));
+        cur_wg.wave_tmpls.push_back(it->second);
+        cur_wg.wave_bindings.push_back(wb);
+        cur_wg.waves.emplace_back();
         cur_wg.wave_addrs.emplace_back();
       }
     } else if (tok == "WG") {
       if (in_wg) {
         std::fprintf(stderr, "WARN: %s:%d: nested/unclosed WG before new WG\n", path.c_str(), lineno);
-        if (!cur_wg.waves.empty()) grid.push_back(std::move(cur_wg));
+        if (!cur_wg.empty_waves()) grid.push_back(std::move(cur_wg));
       }
       in_wg = true; cur_wg = Workgroup();
       std::string kv;
@@ -235,7 +228,7 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
         else if (kv.rfind("granularity=", 0) == 0) cur_wg.granularity_coarse = (kv.substr(12) == "coarse") ? 1 : 0;
       }
     } else if (tok == "ENDWG") {
-      if (in_wg && !cur_wg.waves.empty()) grid.push_back(std::move(cur_wg));
+      if (in_wg && !cur_wg.empty_waves()) grid.push_back(std::move(cur_wg));
       in_wg = false;
     } else if (tok == "WAVE") {
       in_wave = true; cur_wave.clear(); cur_wave_addrs.clear();
@@ -255,6 +248,10 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
           patch_fixup(cur_wave[fx.inst_idx], fx, (uint32_t)it->second);
         }
         if (in_wg) {
+          if (!cur_wg.wave_tmpls.empty()) {
+            cur_wg.wave_tmpls.push_back(nullptr);
+            cur_wg.wave_bindings.push_back(WaveBinding{});
+          }
           cur_wg.waves.push_back(std::move(cur_wave));
           cur_wg.wave_addrs.push_back(std::move(cur_wave_addrs));
         }
@@ -670,6 +667,14 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
           if (!got_arg) { ins.aux = (uint32_t)std::max(1, parse_i32(extra)); got_arg = true; }
         }
         emit(ins);
+      } else if (tok == "PHASE") {
+        std::string pname;
+        if (iss >> pname) {
+          ins.op = OP_PHASE;
+          ins.aux = intern_phase(pname);
+          ins.inst_bytes = 0;
+          emit(ins);
+        }
       } else if (tok == "EXIT") {
         ins.op = OP_EXIT;
         std::string extra;
@@ -688,7 +693,7 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
   }
   if (in_wg) {
     std::fprintf(stderr, "WARN: %s: unclosed WG at EOF\n", path.c_str());
-    if (!cur_wg.waves.empty()) grid.push_back(std::move(cur_wg));
+    if (!cur_wg.empty_waves()) grid.push_back(std::move(cur_wg));
   }
   return !grid.empty();
 }
@@ -705,7 +710,7 @@ inline bool load_dynamic_addr_trace(const std::string& path, std::vector<Workgro
   }
   if (grid.empty()) return false;
   for (auto& wg : grid) {
-    if (wg.wave_addrs.size() < wg.waves.size()) wg.wave_addrs.resize(wg.waves.size());
+    if (wg.wave_addrs.size() < wg.num_waves()) wg.wave_addrs.resize(wg.num_waves());
   }
 
   auto split_csv = [](const std::string& s) {
@@ -782,22 +787,34 @@ inline bool load_dynamic_addr_trace(const std::string& path, std::vector<Workgro
     if (allocs.empty()) return false;
     const uint64_t va_mask = (1ull << gpu_shift) - 1ull;
     size_t rebased = 0, wrapped_collisions = 0;
+    std::unordered_set<const WaveTemplate*> rebased_tmpls;
+    auto rebase_vec = [&](std::vector<Inst>& vec) {
+      for (auto& ins : vec) {
+        if (ins.op == OP_LD || ins.op == OP_ST || ins.op == OP_CP_ASYNC || ins.op == OP_ATOMIC) {
+          uint64_t local_va = ins.addr & va_mask;
+          size_t srd_idx = (size_t)((local_va >> 26) & 0xFu) % allocs.size();
+          const AllocRegion& reg = allocs[srd_idx];
+          uint64_t raw_off = (local_va & 0x03FFFFFFull);
+          uint64_t bound = std::max<uint64_t>(reg.size, 128ull);
+          if (raw_off >= bound) ++wrapped_collisions;
+          uint64_t off = raw_off % bound;
+          uint64_t gpu_bits = (ins.addr >> gpu_shift) ? (ins.addr & ~va_mask)
+                                                      : (((uint64_t)(reg.gpu & 7)) << gpu_shift);
+          ins.addr = gpu_bits | ((reg.base + off) & va_mask);
+          ++rebased;
+        }
+      }
+    };
     for (size_t c = 0; c < grid.size(); ++c) {
-      for (size_t w = 0; w < grid[c].waves.size(); ++w) {
-        for (auto& ins : grid[c].waves[w]) {
-          if (ins.op == OP_LD || ins.op == OP_ST || ins.op == OP_CP_ASYNC || ins.op == OP_ATOMIC) {
-            uint64_t local_va = ins.addr & va_mask;
-            size_t srd_idx = (size_t)((local_va >> 26) & 0xFu) % allocs.size();
-            const AllocRegion& reg = allocs[srd_idx];
-            uint64_t raw_off = (local_va & 0x03FFFFFFull);
-            uint64_t bound = std::max<uint64_t>(reg.size, 128ull);
-            if (raw_off >= bound) ++wrapped_collisions;
-            uint64_t off = raw_off % bound;
-            uint64_t gpu_bits = (ins.addr >> gpu_shift) ? (ins.addr & ~va_mask)
-                                                        : (((uint64_t)(reg.gpu & 7)) << gpu_shift);
-            ins.addr = gpu_bits | ((reg.base + off) & va_mask);
-            ++rebased;
+      const size_t nw_c = grid[c].num_waves();
+      for (size_t w = 0; w < nw_c; ++w) {
+        if (w < grid[c].wave_tmpls.size() && grid[c].wave_tmpls[w]) {
+          const WaveTemplate* tp = grid[c].wave_tmpls[w].get();
+          if (rebased_tmpls.insert(tp).second) {
+            rebase_vec(const_cast<WaveTemplate*>(tp)->insts);
           }
+        } else if (w < grid[c].waves.size()) {
+          rebase_vec(grid[c].waves[w]);
         }
       }
     }
@@ -829,7 +846,7 @@ inline bool load_dynamic_addr_trace(const std::string& path, std::vector<Workgro
     size_t cta = (col_cta >= 0 && col_cta < (int)cols.size())
                      ? ((size_t)std::max(0, parse_i32(trim(cols[col_cta]))) % grid.size())
                      : (total_loaded % grid.size());
-    size_t nw = std::max<size_t>(1, grid[cta].waves.size());
+    size_t nw = std::max<size_t>(1, grid[cta].num_waves());
     size_t wave = (col_wave >= 0 && col_wave < (int)cols.size())
                       ? ((size_t)std::max(0, parse_i32(trim(cols[col_wave]))) % nw)
                       : ((total_loaded / grid.size()) % nw);

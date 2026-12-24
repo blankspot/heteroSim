@@ -86,6 +86,8 @@ test('applyFidelityPresetToConfig switches cleanly between full-cycle and fast-d
   assert.equal(fullCycle.all_loops, true);
   assert.equal(fullCycle.with_microscope, true);
   assert.equal(fullCycle.strict_layer_trace, true);
+  assert.equal(fullCycle.lockstep_layer, true);
+  assert.equal(fullCycle.lockstep_scope, 'both');
   assert.equal(fullCycle.parallel, 'ep8');
   assert.equal(fullCycle.model, 'deepseek-r1-671b');
 
@@ -93,6 +95,7 @@ test('applyFidelityPresetToConfig switches cleanly between full-cycle and fast-d
   assert.equal(profile.id, 'full-cycle');
   assert.equal(profile.isFullCycle, true);
   assert.match(profile.stackSummary, /IO=microarch/);
+  assert.match(profile.stackSummary, /4e Lockstep/);
 
   const fastDes = applyFidelityPresetToConfig(fullCycle, 'fast-des');
   assert.equal(fastDes.modes.kernel_isa, 'fast');
@@ -100,6 +103,7 @@ test('applyFidelityPresetToConfig switches cleanly between full-cycle and fast-d
   assert.equal(fastDes.io_mode, 'scalar');
   assert.equal(fastDes.with_microscope, false);
   assert.equal(fastDes.strict_layer_trace, false);
+  assert.equal(fastDes.lockstep_layer, false);
   assert.equal(classifyFidelityProfile(fastDes).id, 'fast-des');
 });
 
@@ -130,7 +134,7 @@ test('derivePipelineStages tracks running progress and microscope skipped vs ena
   assert.equal(runningStages[0].status, 'done');
   assert.equal(runningStages[3].status, 'done');
   assert.equal(runningStages[4].status, 'active');
-  assert.equal(runningStages[4].modeBadge, 'strict');
+  assert.equal(runningStages[4].modeBadge, '4e lockstep');
   assert.equal(runningStages[5].status, 'pending');
 
   // In fast-des idle mode: microscope stage is marked skipped

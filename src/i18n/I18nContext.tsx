@@ -85,6 +85,8 @@ export function translatePresetLabel(presetId: string, fallback: string, lang: L
   switch (presetId) {
     case 'full-cycle':
       return '全周期精确 (Full Cycle)';
+    case 'deep-cycle':
+      return '深度周期 (Deep Cycle)';
     case 'lockstep-layer':
       return '跨层锁步真实 .co';
     case 'hybrid-co':

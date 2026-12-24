@@ -37,6 +37,7 @@ HARDWARE_PROFILES: Dict[str, Dict[str, Any]] = {
         "id": "cdna4_mi355x_xgmi",
         "label": "AMD Instinct MI355X (CDNA4 · 8 XCD · 2 IOD · 8-GPU xGMI Mesh)",
         "arch": "gfx950",
+        "clock_ghz": 2.4,
         "num_gpus": 8,
         "xcds_per_gpu": 8,
         "cus_per_gpu": 256,
@@ -69,6 +70,7 @@ HARDWARE_PROFILES: Dict[str, Dict[str, Any]] = {
         "id": "cdna3_mi300x_xgmi",
         "label": "AMD Instinct MI300X (CDNA3 · 8 XCD · 4 IOD · 8-GPU xGMI3 Mesh)",
         "arch": "gfx942",
+        "clock_ghz": 2.1,
         "num_gpus": 8,
         "xcds_per_gpu": 8,
         "cus_per_gpu": 304,
@@ -101,6 +103,7 @@ HARDWARE_PROFILES: Dict[str, Dict[str, Any]] = {
         "id": "scaleup_nvlink_switch",
         "label": "8-GPU Single-Hop Scale-Up Switch (NVLink5-Class Unified Graph)",
         "arch": "nvlink5_switch",
+        "clock_ghz": 2.1,
         "num_gpus": 8,
         "xcds_per_gpu": 1,
         "cus_per_gpu": 148,
@@ -1159,6 +1162,7 @@ def build_perfetto_trace(
             )
         cfg = IoStudyConfig.from_dict(raw_config or study.get("config"))
         res = study["result"]
+        hw_tl = res.get("hw_timeline") if isinstance(res.get("hw_timeline"), dict) else None
         stalls = res.get("stalls") or {}
         ft = res.get("fabric_telemetry") or {}
         fence = ft.get("fence") or {}
@@ -1167,11 +1171,20 @@ def build_perfetto_trace(
         qos = ft.get("qos") or {}
         topo = ft.get("topology") or {}
         active_ranks = list((res.get("bundle_meta") or {}).get("active_ranks") or list(range(min(cfg.num_ranks, 4))))
-        total_us = max(0.1, float(res.get("wall_us", 0.1)))
         hw = HARDWARE_PROFILES[cfg.hardware_id]
-        freq_ghz = float(hw.get("clock_ghz", 2.4))
+        freq_ghz = float(
+            (hw_tl or {}).get("effective_freq_ghz")
+            or (hw_tl or {}).get("freq_ghz")
+            or hw.get("clock_ghz", 2.1 if "mi300" in cfg.hardware_id else 2.4)
+        )
         cyc_to_us = 1.0 / max(1e-6, freq_ghz * 1000.0)
-        wall_cyc = max(1, int(res.get("cycles", 1)))
+        total_us = max(0.1, float((hw_tl or {}).get("total_us") or res.get("wall_us", 0.1)))
+        wall_cyc = max(1, int((hw_tl or {}).get("total_cycles") or res.get("cycles", 1)))
+        per_gpu_tl: Dict[int, Dict[str, Any]] = {}
+        if hw_tl and isinstance(hw_tl.get("per_gpu"), list):
+            for pg in hw_tl["per_gpu"]:
+                if isinstance(pg, dict) and "gpu_id" in pg:
+                    per_gpu_tl[int(pg["gpu_id"])] = pg
 
         def _frac_us(cyc_val: Any) -> float:
             raw_us = max(0.0, float(cyc_val or 0.0) * cyc_to_us)
@@ -1186,6 +1199,7 @@ def build_perfetto_trace(
         events: List[Dict[str, Any]] = []
         for r in active_ranks:
             pid = int(r) + 1
+            pg_tl = per_gpu_tl.get(int(r))
             events.append({"name": "process_name", "ph": "M", "pid": pid, "args": {"name": f"GPU Rank {r} ({cfg.hardware_id}, microarch)"}})
             for tid, tname in (
                 (1, "Compute / Pack / Reduce (Phased)"),
@@ -1195,26 +1209,57 @@ def build_perfetto_trace(
             ):
                 events.append({"name": "thread_name", "ph": "M", "pid": pid, "tid": tid, "args": {"name": tname}})
 
-            # Keep VMEM waitcnt & stall breakdown on tid=4 aligned cleanly without monolithic overlap
-            wait_us = _frac_us(stalls.get("waitcnt", 0) or stalls.get("stall_waitcnt", 0))
-            if wait_us > 0.0:
-                events.append({
-                    "name": "waitcnt_memory_stall",
-                    "cat": "mem",
-                    "ph": "X",
-                    "pid": pid,
-                    "tid": 4,
-                    "ts": round(total_us * 0.12, 3),
-                    "dur": round(min(total_us * 0.85, wait_us), 3),
-                    "args": {
-                        "stalls": stalls,
-                        "l1_hit": res.get("l1_hit", 0),
-                        "l2_hit": res.get("l2_hit", 0),
-                        "hbm": res.get("hbm", 0),
-                        "fence_wb_lines": fence.get("wb_lines", 0),
-                        "tickets_claimed": pers.get("tickets", 0),
-                    },
-                })
+            # Populate tid=4 from real per-GPU C++ stall_vmcnt cycles (zero guessed key names)
+            if pg_tl is not None:
+                vm_cyc = float(pg_tl.get("stall_vmcnt", 0) or 0)
+                pg_fin_us = min(total_us, max(0.01, float(pg_tl.get("finish_us", total_us) or total_us)))
+                wait_us = min(pg_fin_us, max(0.0, vm_cyc * cyc_to_us))
+                if wait_us > 0.0:
+                    ts_m = round(max(0.0, min(pg_fin_us - wait_us, float(pg_tl.get("first_io_us", 0.0) or 0.0))), 3)
+                    events.append({
+                        "name": "vmcnt_memory_stall",
+                        "cat": "mem",
+                        "ph": "X",
+                        "pid": pid,
+                        "tid": 4,
+                        "ts": ts_m,
+                        "dur": round(max(0.001, wait_us), 3),
+                        "args": {
+                            "stall_vmcnt_cycles": int(vm_cyc),
+                            "l1_hit": int(pg_tl.get("l1_hit", 0)),
+                            "l1_miss": int(pg_tl.get("l1_miss", 0)),
+                            "l2_hit": int(pg_tl.get("l2_hit", 0)),
+                            "ic_hit": int(pg_tl.get("ic_hit", 0)),
+                            "hbm": int(pg_tl.get("hbm", 0)),
+                            "remote": int(pg_tl.get("remote", 0)),
+                            "source": "cpp_hw_timers",
+                        },
+                    })
+            else:
+                raw_vm = float(stalls.get("waitcnt", 0) or stalls.get("stall_waitcnt", 0) or 0)
+                if raw_vm <= 0.0:
+                    vm_pct_or_cyc = float(stalls.get("vmcnt", 0) or 0)
+                    raw_vm = (vm_pct_or_cyc / 100.0 * wall_cyc) if (0.0 < vm_pct_or_cyc <= 100.0) else vm_pct_or_cyc
+                wait_us = _frac_us(raw_vm)
+                if wait_us > 0.0:
+                    ts_m = round(min(total_us * 0.12, max(0.0, total_us - wait_us)), 3)
+                    events.append({
+                        "name": "waitcnt_memory_stall",
+                        "cat": "mem",
+                        "ph": "X",
+                        "pid": pid,
+                        "tid": 4,
+                        "ts": ts_m,
+                        "dur": round(min(total_us - ts_m, wait_us), 3),
+                        "args": {
+                            "stalls": stalls,
+                            "l1_hit": res.get("l1_hit", 0),
+                            "l2_hit": res.get("l2_hit", 0),
+                            "hbm": res.get("hbm", 0),
+                            "fence_wb_lines": fence.get("wb_lines", 0),
+                            "tickets_claimed": pers.get("tickets", 0),
+                        },
+                    })
 
         # Emit decomposed phased sub-events, cross-GPU causal flow arrows (ph='s'/'f'), and counter tracks (ph='C')
         append_comm_timeline_to_perfetto_events(
@@ -1230,6 +1275,8 @@ def build_perfetto_trace(
             "metadata": {
                 "generator": "HeteroSim-GPU IO Modeling Studio (Phased Perfetto v2)",
                 "engine": "microarch",
+                "timer_source": comm_tl.get("timer_source", "fallback"),
+                "clock_ghz": round(freq_ghz, 4),
                 "sim_scale": sim_scale,
                 "hardware": cfg.hardware_id,
                 "kernel_path": cfg.kernel_path,
@@ -1428,6 +1475,8 @@ def _run_one_microarch_case(
             ]
         if bundle.get("signal_events_path"):
             args += ["--signal-events", bundle["signal_events_path"]]
+        tl_out_path = os.path.join(td, "hw_timeline.json")
+        args += ["--timeline-out", tl_out_path]
         if extra_cli_args:
             args += list(extra_cli_args)
 
@@ -1437,6 +1486,13 @@ def _run_one_microarch_case(
             htr_path=bundle["htr_path"],
             extra_args=args,
         ))
+        hw_timeline = None
+        if os.path.isfile(tl_out_path):
+            try:
+                with open(tl_out_path, "r", encoding="utf-8") as tf:
+                    hw_timeline = json.load(tf)
+            except Exception:
+                hw_timeline = None
         return {
             "cycles": int(m.cycles),
             "wall_us": round(float(m.wall_us), 3),
@@ -1452,6 +1508,7 @@ def _run_one_microarch_case(
             "hbm": int(m.hbm),
             "stalls": dict(m.stalls or {}),
             "fabric_telemetry": dict(m.fabric_telemetry or {}),
+            "hw_timeline": hw_timeline,
             "bundle_meta": {
                 "cpu_arch": bundle["cpu_arch"],
                 "num_ranks_simulated": bundle["num_ranks_simulated"],

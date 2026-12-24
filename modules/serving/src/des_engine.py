@@ -14,6 +14,7 @@ from __future__ import annotations
 import heapq
 import math
 import random
+from array import array
 
 from contracts import (
     compute_model_hbm_budget,
@@ -140,7 +141,9 @@ class SingleNodeServingDES:
         pool = kv_cluster.pool(req.dp_rank)
         kept_prefix = req.prefix_hit_tokens if (req.prefix_hit_tokens > 0 and pool.has_cached_prefix(req.prefix_group)) else 0
         req.prefilled_tokens = min(kept_prefix, req.recompute_target_tokens)
-        if req in running:
+        if isinstance(running, dict):
+            running.pop(req.req_id, None)
+        elif req in running:
             running.remove(req)
         waiting.insert(0, req)
 
@@ -241,7 +244,8 @@ class SingleNodeServingDES:
             )
 
         waiting = []
-        running = []
+        running_map = {}
+        waiting_dirty = False
         completed = []
 
         if mode == "closed-loop":
@@ -295,14 +299,15 @@ class SingleNodeServingDES:
             # 1. Admit newly arrived requests up to t_now and assign DP rank via dp_lb_policy
             while future_arrivals and future_arrivals[0][0] <= t_now:
                 _, _, req = heapq.heappop(future_arrivals)
-                req.dp_rank = self._select_dp_rank(req, dp_ranks, running, waiting, rr_counter)
+                req.dp_rank = self._select_dp_rank(req, dp_ranks, running_map.values(), waiting, rr_counter)
                 rr_counter += 1
                 if prefix_cache_enabled and req.prefix_hit_tokens > 0:
                     if kv_cluster.pool(req.dp_rank).consume_eviction_miss(req.prefix_group):
                         req.prefilled_tokens = 0
                 waiting.append(req)
+                waiting_dirty = True
 
-            if not waiting and not running:
+            if not waiting and not running_map:
                 if future_arrivals:
                     t_now = future_arrivals[0][0]
                     continue
@@ -314,14 +319,15 @@ class SingleNodeServingDES:
                 win_start_ms = t_now
 
             # Order waiting queue (LPM vs FCFS; preempted requests keep priority at front)
-            if queue_policy == "lpm" and len(waiting) > 1:
+            if waiting_dirty and queue_policy == "lpm" and len(waiting) > 1:
                 waiting.sort(key=lambda r: (0 if r.preempt_count > 0 else 1, -r.prefix_hit_tokens, r.arrival_ms))
+                waiting_dirty = False
 
             # 2. Per-DP-Rank Scheduling (authentic independent per-rank schedulers!)
             rank_running_cnt = [0] * dp_ranks
             rank_decode_reqs = [[] for _ in range(dp_ranks)]
             rank_prefill_reqs = [[] for _ in range(dp_ranks)]
-            for r in running:
+            for r in running_map.values():
                 rank_running_cnt[r.dp_rank] += 1
                 if r.is_prefill_done:
                     rank_decode_reqs[r.dp_rank].append(r)
@@ -343,7 +349,8 @@ class SingleNodeServingDES:
                             rank_active_decodes[d].append(req)
                             per_rank_budget[d] = max(0, per_rank_budget[d] - 1)
                         else:
-                            self._preempt_request(req, kv_cluster, running, waiting)
+                            self._preempt_request(req, kv_cluster, running_map, waiting)
+                            waiting_dirty = True
                             rank_running_cnt[d] = max(0, rank_running_cnt[d] - 1)
                             any_retract_this_step = True
 
@@ -358,7 +365,8 @@ class SingleNodeServingDES:
                             rank_scheduled_prefills[d].append((req, chunk))
                             per_rank_budget[d] -= chunk
                         else:
-                            self._preempt_request(req, kv_cluster, running, waiting)
+                            self._preempt_request(req, kv_cluster, running_map, waiting)
+                            waiting_dirty = True
                             rank_running_cnt[d] = max(0, rank_running_cnt[d] - 1)
                             any_retract_this_step = True
 
@@ -375,7 +383,7 @@ class SingleNodeServingDES:
                             kv_cluster.can_admit(d, req, target_kv, conservativeness, cur_new_tok_ratio)
                             and kv_cluster.ensure_request_blocks(req, target_kv)
                         ):
-                            running.append(req)
+                            running_map[req.req_id] = req
                             rank_running_cnt[d] += 1
                             rank_scheduled_prefills[d].append((req, first_chunk))
                             per_rank_budget[d] -= first_chunk
@@ -396,7 +404,7 @@ class SingleNodeServingDES:
                             kv_cluster.can_admit(d, req, target_kv, conservativeness, cur_new_tok_ratio)
                             and kv_cluster.ensure_request_blocks(req, target_kv)
                         ):
-                            running.append(req)
+                            running_map[req.req_id] = req
                             rank_running_cnt[d] += 1
                             rank_scheduled_prefills[d].append((req, first_chunk))
                             per_rank_budget[d] -= first_chunk
@@ -439,16 +447,18 @@ class SingleNodeServingDES:
                         else:
                             any_retract_this_step = True
                             if preemption_mode == "retract_batch":
-                                rank_decs = [r for r in rank_decode_reqs[d] if r in running]
+                                rank_decs = [r for r in rank_decode_reqs[d] if r.req_id in running_map]
                                 n_retract = max(1, int(math.ceil(len(rank_decs) * retract_fraction)))
                                 victims = rank_decs[-n_retract:]
                                 for v in victims:
                                     if v in rank_active_decodes[d]:
                                         rank_active_decodes[d].remove(v)
-                                    self._preempt_request(v, kv_cluster, running, waiting)
+                                    self._preempt_request(v, kv_cluster, running_map, waiting)
+                                    waiting_dirty = True
                                 retracted_rank = True
                             else:
-                                self._preempt_request(req, kv_cluster, running, waiting)
+                                self._preempt_request(req, kv_cluster, running_map, waiting)
+                                waiting_dirty = True
 
             # SGLang dynamic `new_token_ratio` control: decay when healthy, snap up on retraction.
             # vLLM V1 unified chunked does not use this heuristic (Review M-07).
@@ -473,14 +483,15 @@ class SingleNodeServingDES:
                 # if possible; otherwise either jump to the next arrival or fail loudly instead
                 # of spinning forever with a frozen event clock.
                 no_progress_steps += 1
-                if running:
-                    victim = running.pop()
-                    self._preempt_request(victim, kv_cluster, running, waiting)
+                if running_map:
+                    _, victim = running_map.popitem()
+                    self._preempt_request(victim, kv_cluster, running_map, waiting)
+                    waiting_dirty = True
                     if no_progress_steps <= max_no_progress_steps:
                         continue
                     raise RuntimeError(
                         f"DES made no progress for {max_no_progress_steps} consecutive iterations after "
-                        f"preempting running requests (waiting={len(waiting)}, running={len(running)}, "
+                        f"preempting running requests (waiting={len(waiting)}, running={len(running_map)}, "
                         f"isl={isl}, osl={osl}, max_tokens_per_gpu={max_tokens_per_gpu}, "
                         f"high_watermark={high_watermark})."
                     )
@@ -534,7 +545,7 @@ class SingleNodeServingDES:
             no_progress_steps = 0
             in_steady_window = (win_start_ms is not None and win_end_ms is None)
             if in_steady_window:
-                steady_conc_time_sum += len(running) * dt_ms
+                steady_conc_time_sum += len(running_map) * dt_ms
                 steady_time_sum += dt_ms
             steps += 1
             total_step_gpu_ms += step_info["gpu_ms"]
@@ -603,19 +614,21 @@ class SingleNodeServingDES:
             for req in finished_this_step:
                 req.finish_ms = t_now
                 kv_cluster.release_request(req)
-                if req in running:
-                    running.remove(req)
+                running_map.pop(req.req_id, None)
                 completed.append(req)
                 if in_steady_window:
                     win_completed.append(req)
+                elif req.req_id < warmup_reqs:
+                    del req.itl_samples_ms[:]
                 if mode == "closed-loop" and next_req_id < total_to_spawn:
                     new_req = make_req(t_now)
-                    new_req.dp_rank = self._select_dp_rank(new_req, dp_ranks, running, waiting, rr_counter)
+                    new_req.dp_rank = self._select_dp_rank(new_req, dp_ranks, running_map.values(), waiting, rr_counter)
                     rr_counter += 1
                     if prefix_cache_enabled and new_req.prefix_hit_tokens > 0:
                         if kv_cluster.pool(new_req.dp_rank).consume_eviction_miss(new_req.prefix_group):
                             new_req.prefilled_tokens = 0
                     waiting.append(new_req)
+                    waiting_dirty = True
                 # Close steady-state window before drain tail begins (when warmup > 0)
                 if (
                     win_start_ms is not None
@@ -639,10 +652,34 @@ class SingleNodeServingDES:
             meas = completed
 
         ttfts = [r.first_token_ms - r.arrival_ms for r in meas if r.first_token_ms >= 0]
-        all_itls = [x for r in meas for x in r.itl_samples_ms]
+        _max_itl_samples = 2_000_000
+        itl_sum = 0.0
+        itl_count = 0
+        for r in meas:
+            buf = r.itl_samples_ms
+            if buf:
+                itl_sum += sum(buf)
+                itl_count += len(buf)
+        stride = max(1, (itl_count + _max_itl_samples - 1) // _max_itl_samples)
+        all_itls = array("f")
+        if stride == 1:
+            for r in meas:
+                if r.itl_samples_ms:
+                    all_itls.extend(r.itl_samples_ms)
+        else:
+            pos = 0
+            for r in meas:
+                buf = r.itl_samples_ms
+                n = len(buf)
+                if not n:
+                    continue
+                start_off = (-pos) % stride
+                if start_off < n:
+                    all_itls.extend(buf[start_off::stride])
+                pos += n
         e2es = [r.finish_ms - r.arrival_ms for r in meas if r.finish_ms >= 0]
 
-        mean_itl = (sum(all_itls) / len(all_itls)) if all_itls else 0.0
+        mean_itl = (itl_sum / itl_count) if itl_count else 0.0
         interactivity = (1000.0 / mean_itl) if mean_itl > 0 else 0.0
 
         wall_s = max(1e-6, (win_end_ms - win_start_ms) / 1000.0)

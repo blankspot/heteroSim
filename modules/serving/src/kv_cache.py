@@ -5,11 +5,12 @@ with authentic RadixCache / Paged APC shared-prefix refcounting, LRU eviction, a
 from __future__ import annotations
 
 import math
+from array import array
 from dataclasses import dataclass, field
 from typing import Dict
 
 
-@dataclass
+@dataclass(eq=False)
 class Request:
     req_id: int
     arrival_ms: float
@@ -30,7 +31,7 @@ class Request:
     recomputed_tokens: int = 0
     dp_rank: int = 0
     prefix_group: int = 0
-    itl_samples_ms: list = field(default_factory=list)
+    itl_samples_ms: array = field(default_factory=lambda: array('f'))
 
     def __post_init__(self):
         if self.recompute_target_tokens <= 0:

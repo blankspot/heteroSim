@@ -52,7 +52,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
-SCRIPT_VERSION = "1.11.0"
+SCRIPT_VERSION = "1.12.0"
 CATALOG_SCHEMA = "hsim.image_catalog.v1"
 STORE_SCHEMA = "hsim.kernel_store.v1"
 
@@ -2539,6 +2539,494 @@ def extract_host_launch_specs(
 
 
 # ---------------------------------------------------------------------------
+# Embedded zero-dependency L3/L4 dry-run framework probe helper (stdlib only)
+# Produces dryrun/{runtime_probe,framework_profile,deepseek_exec_info,dryrun_pack}.json
+# matching HeteroSim's `modules/framework_graph/src/pipeline.py` loader schema.
+# ---------------------------------------------------------------------------
+_DRYRUN_L3_HELPER_PY = r'''
+import ast
+import os
+
+_DRYRUN_ENV_PREFIXES = (
+    "SGLANG_", "VLLM_", "AITER_", "MORI_", "ROCM_", "HIP_",
+    "RCCL_", "NCCL_", "TORCH_", "TRITON_", "HSA_",
+)
+_DRYRUN_GPU_MEM_GB = {"mi300x": 192, "mi325x": 256, "mi350x": 288, "mi355x": 288}
+
+
+def _dr_filter_env(env_dict):
+    out = {}
+    for k, v in (env_dict or {}).items():
+        ks = str(k)
+        if any(ks.startswith(p) for p in _DRYRUN_ENV_PREFIXES):
+            out[ks] = str(v)
+    return out
+
+
+def _dr_read_text(path):
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _dr_parse_launch_cmd(launch_cmd):
+    import shlex as _shlex
+    flags = {}
+    inline_env = {}
+    if not launch_cmd or not str(launch_cmd).strip():
+        return flags, inline_env
+    try:
+        tokens = _shlex.split(str(launch_cmd))
+    except Exception:
+        tokens = str(launch_cmd).split()
+    bool_flags = {
+        "--enable-dp-attention": ("enable_dp_attention", True),
+        "--enable-two-batch-overlap": ("tbo_enabled", True),
+        "--disable-cuda-graph": ("disable_cuda_graph", True),
+        "--disable-cuda-graph-padding": ("disable_cuda_graph_padding", True),
+        "--disable-prefill-cuda-graph": ("disable_prefill_cuda_graph", True),
+        "--enable-torch-compile": ("enable_torch_compile", True),
+        "--enable-eplb": ("eplb_enabled", True),
+        "--disable-radix-cache": ("prefix_cache_enabled", False),
+        "--disable-prefix-caching": ("prefix_cache_enabled", False),
+        "--enable-mixed-chunk": ("enable_mixed_chunk", True),
+        "--enable-chunked-prefill": ("enable_mixed_chunk", True),
+        "--disable-overlap-schedule": ("overlap_scheduler", False),
+    }
+    int_flags = {
+        "--tp-size": "tp_size",
+        "--tensor-parallel-size": "tp_size",
+        "--dp-size": "dp_size",
+        "--data-parallel-size": "dp_size",
+        "--ep-size": "ep_size",
+        "--pp-size": "pp_size",
+        "--pipeline-parallel-size": "pp_size",
+        "--page-size": "page_size",
+        "--block-size": "kv_block_size",
+        "--chunked-prefill-size": "chunked_prefill_size",
+        "--max-num-batched-tokens": "chunked_prefill_size",
+        "--max-prefill-tokens": "max_prefill_tokens",
+        "--max-running-requests": "max_running_requests",
+        "--max-num-seqs": "max_running_requests",
+        "--cuda-graph-max-bs": "cuda_graph_max_bs",
+        "--cuda-graph-max-bs-decode": "cuda_graph_max_bs_decode",
+        "--eplb-num-redundant-experts": "eplb_num_redundant_experts",
+        "--speculative-num-steps": "spec_num_steps",
+        "--speculative-eagle-topk": "spec_eagle_topk",
+        "--speculative-num-draft-tokens": "spec_num_draft_tokens",
+    }
+    float_flags = {
+        "--mem-fraction-static": "gpu_mem_utilization",
+        "--gpu-memory-utilization": "gpu_mem_utilization",
+    }
+    str_flags = {
+        "--moe-a2a-backend": "moe_a2a_backend",
+        "--kv-cache-dtype": "kv_cache_dtype",
+        "--quantization": "quantization",
+        "--speculative-algorithm": "spec_algorithm",
+        "--dp-lb-policy": "dp_lb_policy",
+        "--load-balance-method": "dp_lb_policy",
+    }
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if "=" in tok and not tok.startswith("-"):
+            ek, ev = tok.split("=", 1)
+            if ek and all(ch.isupper() or ch.isdigit() or ch == "_" for ch in ek):
+                if any(ek.startswith(p) for p in _DRYRUN_ENV_PREFIXES):
+                    inline_env[ek] = ev
+            i += 1
+            continue
+        if "=" in tok and tok.startswith("--"):
+            k, v = tok.split("=", 1)
+        else:
+            k, v = tok, None
+        if k in bool_flags:
+            fk, fv = bool_flags[k]
+            flags[fk] = fv
+            i += 1
+            continue
+        if k in int_flags:
+            val = v if v is not None else (tokens[i + 1] if i + 1 < len(tokens) else None)
+            if val is not None:
+                try:
+                    flags[int_flags[k]] = int(val)
+                except ValueError:
+                    pass
+                i += 1 if v is not None else 2
+                continue
+        if k in float_flags:
+            val = v if v is not None else (tokens[i + 1] if i + 1 < len(tokens) else None)
+            if val is not None:
+                try:
+                    flags[float_flags[k]] = float(val)
+                except ValueError:
+                    pass
+                i += 1 if v is not None else 2
+                continue
+        if k in str_flags:
+            val = v if v is not None else (tokens[i + 1] if i + 1 < len(tokens) else None)
+            if val is not None:
+                flags[str_flags[k]] = str(val).strip().lower()
+                i += 1 if v is not None else 2
+                continue
+        i += 1
+    return flags, inline_env
+
+
+def _dr_gen_decode_buckets(max_bs, speculative=False, disable_padding=False):
+    max_bs = max(1, int(max_bs))
+    if disable_padding:
+        return [1]
+    bs = [1, 2, 4]
+    if max_bs >= 8:
+        bs.append(8)
+    for b in range(16, min(max_bs, 160) + 1, 8):
+        bs.append(b)
+    for b in range(176, max_bs + 1, 16):
+        bs.append(b)
+    if speculative:
+        for extra in (12, 20, 28):
+            if extra <= max_bs and extra not in bs:
+                bs.append(extra)
+    return sorted({b for b in bs if b <= max_bs})
+
+
+def _dr_infer_gpu_mem_gb(target_arch, model_spec):
+    a = str(target_arch or "").lower()
+    if "950" in a or "355" in a or "350" in a:
+        return 288
+    if "325" in a:
+        return 256
+    return _DRYRUN_GPU_MEM_GB.get(str((model_spec or {}).get("gpu") or "mi300x").lower(), 192)
+
+
+def _dr_extract_sglang_srt_probe(srt_dir, sa, profile, env_vars, cmd_flags, target_arch, model_spec):
+    if not srt_dir or not os.path.isdir(srt_dir):
+        return None
+    ds_v2 = os.path.join(srt_dir, "models", "deepseek_v2.py")
+    ds_nextn = os.path.join(srt_dir, "models", "deepseek_nextn.py")
+    cgc_p = os.path.join(srt_dir, "model_executor", "cuda_graph_config.py")
+    hook_p = os.path.join(srt_dir, "arg_groups", "cuda_graph_hook.py")
+    mem_p = os.path.join(srt_dir, "arg_groups", "memory_hook.py")
+    draft_p = os.path.join(srt_dir, "speculative", "eagle_draft_cuda_graph_runner.py")
+
+    ds_v2_txt = _dr_read_text(ds_v2)
+    ds_nextn_txt = _dr_read_text(ds_nextn)
+    cgc_txt = _dr_read_text(cgc_p)
+    hook_txt = _dr_read_text(hook_p)
+    mem_txt = _dr_read_text(mem_p)
+    draft_txt = _dr_read_text(draft_p)
+
+    # 1. Model structure classes (AST-safe)
+    classes_found = {}
+    if ds_v2_txt:
+        try:
+            tree = ast.parse(ds_v2_txt)
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    methods = [n.name for n in node.body if isinstance(n, ast.FunctionDef)][:20]
+                    classes_found[node.name] = methods
+        except SyntaxError:
+            pass
+
+    # 2. torch.compile effective state
+    tc_eff = bool(cmd_flags.get("enable_torch_compile", profile.get("enable_torch_compile", sa.get("enable_torch_compile", False))))
+
+    # 3. CUDA/HIP graph config (mirrors sglang_exec_probe.py)
+    dp_attn = bool(cmd_flags.get("enable_dp_attention", profile.get("enable_dp_attention", sa.get("enable_dp_attention", False))))
+    a2a = str(cmd_flags.get("moe_a2a_backend", profile.get("moe_a2a_backend", sa.get("moe_a2a_backend", "none"))) or "none").lower()
+    eplb = bool(cmd_flags.get("eplb_enabled", profile.get("eplb_enabled", sa.get("enable_eplb", False))))
+    pp_size = int(cmd_flags.get("pp_size", (model_spec or {}).get("pp_size") or sa.get("pp_size") or 1) or 1)
+    tp_size = int(cmd_flags.get("tp_size", (model_spec or {}).get("tp_size") or sa.get("tp_size") or 1) or 1)
+    dp_size = int(cmd_flags.get("dp_size", (model_spec or {}).get("dp_size") or sa.get("dp_size") or 1) or 1)
+    disable_dec = bool(cmd_flags.get("disable_cuda_graph", sa.get("disable_cuda_graph", False)))
+    disable_pf = bool(cmd_flags.get("disable_prefill_cuda_graph", sa.get("disable_prefill_cuda_graph", False)))
+    disable_pad = bool(cmd_flags.get("disable_cuda_graph_padding", sa.get("disable_cuda_graph_padding", False)))
+
+    pf_rules = [
+        ("DP attention", dp_attn),
+        ("full torch.compile mode", tc_eff),
+        ("pipeline parallelism (pp_size > 1)", pp_size > 1),
+        ("non-CUDA hardware (HIP/ROCm)", True),
+        ("MoE A2A backend", a2a not in ("none", "")),
+        ("expert distribution recorder", eplb),
+    ]
+    first_pf_rule = next((name for name, hit in pf_rules if hit), None)
+    dec_backend = "disabled" if disable_dec else "full"
+    pf_backend = "disabled" if (disable_pf or first_pf_rule) else "tc_piecewise"
+    if dec_backend == "disabled" and pf_backend == "disabled":
+        sim_gmode = "none"
+    elif dec_backend != "disabled" and pf_backend == "disabled":
+        sim_gmode = "full_decode_only"
+    elif dec_backend == "disabled":
+        sim_gmode = "piecewise"
+    else:
+        sim_gmode = "full_and_piecewise"
+
+    gpu_mem_gb = _dr_infer_gpu_mem_gb(target_arch, model_spec)
+    dec_max_bs = cmd_flags.get("cuda_graph_max_bs_decode", cmd_flags.get("cuda_graph_max_bs", sa.get("cuda_graph_max_bs_decode")))
+    if dec_max_bs is None:
+        dec_max_bs = 512 if gpu_mem_gb >= 160 else (256 if gpu_mem_gb >= 90 else 160)
+        dec_max_bs_src = f"memory_hook_rule(gpu_mem={gpu_mem_gb}GiB)"
+    else:
+        dec_max_bs = int(dec_max_bs)
+        dec_max_bs_src = "launch_cmd_or_server_args"
+    spec_algo = str(cmd_flags.get("spec_algorithm", profile.get("spec_algorithm", sa.get("speculative_algorithm", "none"))) or "none").lower()
+    speculative = spec_algo not in ("none", "")
+    raw_buckets = _dr_gen_decode_buckets(dec_max_bs, speculative=speculative, disable_padding=disable_pad)
+
+    attn_tp = max(1, tp_size // max(1, dp_size)) if dp_attn else max(1, tp_size)
+    tbo = bool(cmd_flags.get("tbo_enabled", profile.get("tbo_enabled", sa.get("enable_two_batch_overlap", False))))
+    gathered = bool(dp_attn or a2a not in ("none", ""))
+    alignment = (2 if tbo else 1) * (attn_tp if gathered else 1)
+    est_bs = [b for b in raw_buckets if b % max(1, alignment) == 0] or list(raw_buckets)
+    draft_graph_ok = bool(speculative and "EAGLEDraftCudaGraphRunner" in draft_txt and dec_backend != "disabled")
+
+    sim_overrides = {
+        "hip_graph_mode": sim_gmode,
+        "hip_graph_buckets": est_bs,
+        "disable_cuda_graph_padding": disable_pad,
+        "spec_draft_graph_enabled": draft_graph_ok,
+        "moe_a2a_backend": a2a,
+    }
+    if "enable_dp_attention" in cmd_flags or "enable_dp_attention" in sa:
+        sim_overrides["enable_dp_attention"] = dp_attn
+    if "tbo_enabled" in cmd_flags or "enable_two_batch_overlap" in sa:
+        sim_overrides["tbo_enabled"] = tbo
+    if "quantization" in profile and profile["quantization"]:
+        sim_overrides["quantization"] = profile["quantization"]
+    if "kv_cache_dtype" in profile and profile["kv_cache_dtype"]:
+        sim_overrides["kv_cache_dtype"] = profile["kv_cache_dtype"]
+    if "page_size" in profile and profile["page_size"]:
+        sim_overrides["page_size"] = int(profile["page_size"])
+    sim_overrides["cuda_graph_max_bs"] = int(dec_max_bs)
+
+    return {
+        "schema": "hsim.deepseek_exec_info.v1",
+        "model": str((model_spec or {}).get("model_id") or "deepseek-r1-671b"),
+        "gfx_arch": str(target_arch or "gfx942"),
+        "source": {"srt_root": "embedded_image_scan", "embedded_in_image_catalog": True},
+        "model_structure": {
+            "model_class": "DeepseekV3ForCausalLM" if "DeepseekV3ForCausalLM" in classes_found else ("DeepseekV2ForCausalLM" if "DeepseekV2ForCausalLM" in classes_found else ""),
+            "classes": classes_found,
+            "has_nextn": "DeepseekV3ForCausalLMNextN" in ds_nextn_txt,
+        },
+        "torch_compile": {"effective": {"enabled": tc_eff}},
+        "cuda_graph": {
+            "source_found": {"cuda_graph_config.py": bool(cgc_txt), "cuda_graph_hook.py": bool(hook_txt), "memory_hook.py": bool(mem_txt)},
+            "effective": {
+                "platform": "hip",
+                "decode": {"backend": dec_backend},
+                "prefill": {"backend": pf_backend, "first_matched_disable_rule": first_pf_rule},
+            },
+            "buckets": {
+                "decode": {"max_bs": int(dec_max_bs), "max_bs_source": dec_max_bs_src, "count": len(raw_buckets), "bs": raw_buckets},
+            },
+            "runtime_filter": {"alignment": alignment, "estimated_capture_bs": est_bs},
+        },
+        "speculative": {
+            "algorithm": spec_algo,
+            "draft_graph_runner": "EAGLEDraftCudaGraphRunner" if "EAGLEDraftCudaGraphRunner" in draft_txt else "",
+            "draft_graph_enabled": draft_graph_ok,
+        },
+        "sim_overrides": sim_overrides,
+        "gaps": [
+            {"item": "runtime clamp of decode capture list by req_to_token_pool.size", "why": "requires GPU memory profiling at startup"},
+            {"item": "per-kernel durations and ATT hit counts", "why": "requires GPU execution"},
+        ],
+    }
+
+
+def extract_embedded_dryrun_pack(
+    *,
+    framework="sglang",
+    sgl_dir="",
+    vllm_dir="",
+    versions=None,
+    server_args_defaults=None,
+    model_spec=None,
+    target_arch="gfx942",
+    image_ref="",
+    image_digest="",
+    launch_cmd="",
+    env_dict=None,
+):
+    sa = dict(server_args_defaults or {})
+    cmd_flags, inline_env = _dr_parse_launch_cmd(launch_cmd)
+    env_vars = _dr_filter_env(env_dict or {})
+    env_vars.update(inline_env)
+
+    profile = {}
+    prov = {}
+
+    def _put(key, val, src):
+        if val is None or val == "":
+            return
+        profile[key] = val
+        prov[key] = src
+
+    _put("framework", str(framework or "sglang").lower(), "image_detect")
+    fw_ver = (versions or {}).get(str(framework or "sglang").lower())
+    if fw_ver:
+        _put("framework_version", str(fw_ver), "image_versions")
+    if launch_cmd:
+        _put("launch_cmd", str(launch_cmd), "cli_launch_cmd")
+
+    # Map ServerArgs defaults -> normalized L3/L4 profile fields (never invent bogus zeros)
+    _sa_map = (
+        ("page_size", "page_size", int),
+        ("page_size", "kv_block_size", int),
+        ("block_size", "kv_block_size", int),
+        ("kv_cache_dtype", "kv_cache_dtype", str),
+        ("quantization", "quantization", str),
+        ("mem_fraction_static", "gpu_mem_utilization", float),
+        ("gpu_memory_utilization", "gpu_mem_utilization", float),
+        ("chunked_prefill_size", "chunked_prefill_size", int),
+        ("max_num_batched_tokens", "chunked_prefill_size", int),
+        ("max_prefill_tokens", "max_prefill_tokens", int),
+        ("max_running_requests", "max_running_requests", int),
+        ("max_num_seqs", "max_running_requests", int),
+        ("load_balance_method", "dp_lb_policy", str),
+        ("enable_eplb", "eplb_enabled", bool),
+        ("eplb_num_redundant_experts", "eplb_num_redundant_experts", int),
+        ("moe_a2a_backend", "moe_a2a_backend", str),
+        ("enable_dp_attention", "enable_dp_attention", bool),
+        ("enable_two_batch_overlap", "tbo_enabled", bool),
+        ("enable_mixed_chunk", "enable_mixed_chunk", bool),
+        ("speculative_algorithm", "spec_algorithm", str),
+        ("speculative_num_steps", "spec_num_steps", int),
+        ("speculative_eagle_topk", "spec_eagle_topk", int),
+        ("speculative_num_draft_tokens", "spec_num_draft_tokens", int),
+        ("cuda_graph_max_bs", "cuda_graph_max_bs", int),
+        ("cuda_graph_max_bs_decode", "cuda_graph_max_bs", int),
+        ("disable_cuda_graph_padding", "disable_cuda_graph_padding", bool),
+    )
+    for sa_k, prof_k, cast in _sa_map:
+        if sa_k in sa and sa[sa_k] is not None and sa[sa_k] != "":
+            try:
+                val = cast(sa[sa_k])
+                if cast is str:
+                    val = val.strip().lower()
+                if val in ("auto", "none") and prof_k in ("quantization", "kv_cache_dtype"):
+                    continue
+                if cast in (int, float) and val <= 0 and prof_k in ("page_size", "kv_block_size", "chunked_prefill_size", "max_prefill_tokens", "max_running_requests", "cuda_graph_max_bs"):
+                    continue
+                _put(prof_k, val, f"server_args:{sa_k}")
+            except (TypeError, ValueError):
+                pass
+
+    if "disable_radix_cache" in sa and sa["disable_radix_cache"] is not None:
+        _put("prefix_cache_enabled", not bool(sa["disable_radix_cache"]), "server_args:disable_radix_cache")
+    if "disable_overlap_schedule" in sa and sa["disable_overlap_schedule"] is not None:
+        _put("overlap_scheduler", not bool(sa["disable_overlap_schedule"]), "server_args:disable_overlap_schedule")
+
+    # Apply safe env overrides
+    if "SGLANG_ROCM_FUSED_DECODE_MLA" in env_vars:
+        _put("fused_decode_mla", env_vars["SGLANG_ROCM_FUSED_DECODE_MLA"] not in ("0", "false", "False"), "env:SGLANG_ROCM_FUSED_DECODE_MLA")
+    if "SGLANG_USE_AITER" in env_vars:
+        _put("use_aiter", env_vars["SGLANG_USE_AITER"] not in ("0", "false", "False"), "env:SGLANG_USE_AITER")
+    if "VLLM_ROCM_USE_AITER" in env_vars:
+        _put("use_aiter", env_vars["VLLM_ROCM_USE_AITER"] not in ("0", "false", "False"), "env:VLLM_ROCM_USE_AITER")
+
+    # Launch command flags override ServerArgs & env
+    for k, v in cmd_flags.items():
+        if k in ("tp_size", "dp_size", "ep_size", "pp_size", "disable_cuda_graph", "disable_prefill_cuda_graph", "cuda_graph_max_bs_decode", "enable_torch_compile"):
+            continue
+        _put(k, v, "cli_launch_cmd")
+    if "cuda_graph_max_bs_decode" in cmd_flags:
+        _put("cuda_graph_max_bs", int(cmd_flags["cuda_graph_max_bs_decode"]), "cli_launch_cmd")
+    if "page_size" in cmd_flags and "kv_block_size" not in cmd_flags:
+        _put("kv_block_size", int(cmd_flags["page_size"]), "cli_launch_cmd")
+
+    srt_dir = os.path.join(sgl_dir, "srt") if (sgl_dir and os.path.isdir(os.path.join(sgl_dir, "srt"))) else (sgl_dir if (sgl_dir and os.path.isdir(os.path.join(sgl_dir, "models"))) else "")
+    exec_info = _dr_extract_sglang_srt_probe(srt_dir, sa, profile, env_vars, cmd_flags, target_arch, model_spec) if srt_dir else None
+
+    if exec_info is None:
+        fallback_ov = {}
+        for ok in (
+            "moe_a2a_backend", "enable_dp_attention", "tbo_enabled", "quantization",
+            "kv_cache_dtype", "page_size", "cuda_graph_max_bs", "disable_cuda_graph_padding",
+        ):
+            if ok in profile and profile[ok] is not None:
+                fallback_ov[ok] = profile[ok]
+        if cmd_flags.get("disable_cuda_graph"):
+            fallback_ov["hip_graph_mode"] = "none"
+        if fallback_ov:
+            exec_info = {
+                "schema": "hsim.deepseek_exec_info.v1",
+                "model": str((model_spec or {}).get("model_id") or "deepseek-r1-671b"),
+                "gfx_arch": str(target_arch or "gfx942"),
+                "source": {"srt_root": "", "embedded_in_image_catalog": True, "mode": "server_args_and_launch_cmd"},
+                "sim_overrides": fallback_ov,
+                "gaps": [{"item": "sglang/srt AST probe skipped (directory absent)", "why": "not an SGLang image or minimal rootfs"}],
+            }
+
+    if exec_info and isinstance(exec_info.get("sim_overrides"), dict):
+        for ok, ov in exec_info["sim_overrides"].items():
+            if ok not in profile and ov is not None:
+                _put(ok, ov, "embedded_exec_probe")
+
+    profile["feature_provenance"] = prov
+
+    runtime_probe = {
+        "schema": "hsim.runtime_probe.v1",
+        "framework": str(framework or "sglang").lower(),
+        "versions": dict(versions or {}),
+        "image_ref": str(image_ref or ""),
+        "image_digest": str(image_digest or ""),
+        "gfx_arch": str(target_arch or "gfx942"),
+        "pkg_roots": {k: v for k, v in (("sglang", sgl_dir), ("vllm", vllm_dir)) if v},
+        "env_vars": env_vars,
+        "server_args": sa,
+    }
+    sim_ov_keys = sorted(list(((exec_info or {}).get("sim_overrides") or {}).keys()))
+    files_map = {
+        "runtime_probe.json": runtime_probe,
+        "framework_profile.json": profile,
+    }
+    if exec_info is not None:
+        files_map["deepseek_exec_info.json"] = exec_info
+    dryrun_pack_idx = {
+        "schema": "hsim.dryrun_pack.v1",
+        "embedded_in_image_catalog": True,
+        "target": {
+            "framework": str(framework or "sglang").lower(),
+            "model": str((model_spec or {}).get("model_id") or "deepseek-r1-671b"),
+            "gfx_arch": str(target_arch or "gfx942"),
+            "image_ref": str(image_ref or ""),
+        },
+        "files": sorted(list(files_map.keys()) + ["dryrun_pack.json"]),
+        "sim_overrides_keys": sim_ov_keys,
+        "gaps": list((exec_info or {}).get("gaps") or []),
+    }
+    files_map["dryrun_pack.json"] = dryrun_pack_idx
+
+    summary = {
+        "embedded": True,
+        "rel_dir": "dryrun",
+        "files": sorted(list(files_map.keys())),
+        "sim_overrides_keys": sim_ov_keys,
+        "has_framework_profile": True,
+        "has_exec_probe": exec_info is not None,
+        "has_runtime_probe": True,
+    }
+    return files_map, summary
+'''
+
+_DRYRUN_L3_NS: Dict[str, Any] = {}
+exec(compile(_DRYRUN_L3_HELPER_PY, "<hsim_dryrun_l3_helper>", "exec"), _DRYRUN_L3_NS)
+
+
+def extract_embedded_dryrun_pack(**kwargs: Any):
+    return _DRYRUN_L3_NS["extract_embedded_dryrun_pack"](**kwargs)
+
+
+# ---------------------------------------------------------------------------
 # Embedded container-side probe script (runs inside `docker run --rm ...`)
 # Uses ONLY Python stdlib + optional container packages (sglang/aiter/triton).
 # NEVER initializes GPU / HIP / ROCR runtime — 100% CPU-safe!
@@ -2574,6 +3062,7 @@ HOST_UID = int(sys.argv[10])
 HOST_GID = int(sys.argv[11])
 MODEL_SPEC = json.loads(sys.argv[12]) if len(sys.argv) > 12 and sys.argv[12].strip() else {}
 ENABLE_TRITON_AOT = (sys.argv[13] != "0") if len(sys.argv) > 13 else True
+LAUNCH_CMD = sys.argv[14] if len(sys.argv) > 14 else ""
 
 MODEL_ID = str(MODEL_SPEC.get("model_id") or "deepseek-r1-671b")
 MODEL_HIDDEN_DIM = int(MODEL_SPEC.get("hidden_dim") or 7168)
@@ -2864,6 +3353,8 @@ def scan_so_symbols_fast(filepath, max_hits=24):
 __HSIM_FATBIN_HELPER__
 
 __HSIM_HOST_SPEC_HELPER__
+
+__HSIM_DRYRUN_L3_HELPER__
 
 
 def find_pkg_dir(pkg_name):
@@ -4692,7 +5183,7 @@ ingest_diagnostics = {
 
 catalog_meta = {
     "schema": "hsim.image_catalog.v1",
-    "extractor_version": "1.11.0",
+    "extractor_version": "1.12.0",
     "pack_kind": "image_ingest",
     "catalog_id": CATALOG_ID,
     "image_ref": IMAGE_REF,
@@ -4722,6 +5213,27 @@ catalog_meta = {
     },
 }
 
+# 5b. Embedded L3/L4 dry-run framework probe (zero-dependency, stdlib-only)
+dryrun_pack_files = {}
+try:
+    dryrun_pack_files, dryrun_summary = extract_embedded_dryrun_pack(
+        framework=framework,
+        sgl_dir=sgl_dir or "",
+        vllm_dir=find_pkg_dir("vllm") or "",
+        versions=versions,
+        server_args_defaults=server_args_defaults,
+        model_spec=MODEL_SPEC,
+        target_arch=TARGET_ARCH,
+        image_ref=IMAGE_REF,
+        image_digest=IMAGE_DIGEST,
+        launch_cmd=LAUNCH_CMD,
+        env_dict=dict(os.environ),
+    )
+    catalog_meta["dryrun_pack"] = dryrun_summary
+    log(f"  Embedded L3 dry-run pack: files={dryrun_summary['files']}, sim_overrides={dryrun_summary['sim_overrides_keys']}")
+except Exception as _dr_exc:
+    log(f"  [WARN] Embedded L3 dry-run pack skipped: {_dr_exc}")
+
 # 6. Write single output bundle directly into /hsim_out and chown to host user
 log(f"Step 5/5: Writing output bundle {OUT_BASENAME} ({packed_co_count} .co files, {catalog_meta['stats']['packed_co_mb']} MB raw)...")
 final_out = os.path.join(OUT_DIR, OUT_BASENAME)
@@ -4734,6 +5246,7 @@ if OUT_BASENAME.lower().endswith(".json"):
         "image_catalog": catalog_meta,
         "kernel_store": ks_payload,
         "sglang_kernels_registry": reg_payload,
+        **({"dryrun_pack_files": dryrun_pack_files} if dryrun_pack_files else {}),
     }
     with open(final_out, "w", encoding="utf-8") as f:
         json.dump(bundle, f, indent=2, ensure_ascii=False)
@@ -4750,6 +5263,8 @@ else:
         _add_json_bytes(tar, "image_catalog.json", catalog_meta)
         _add_json_bytes(tar, "kernel_store.json", ks_payload)
         _add_json_bytes(tar, "sglang_kernels_registry.json", reg_payload)
+        for _df_name, _df_obj in dryrun_pack_files.items():
+            _add_json_bytes(tar, f"dryrun/{_df_name}", _df_obj)
         for src_fp, safe_fn, inline_bytes in selected_co_files:
             try:
                 if inline_bytes is not None:
@@ -5387,6 +5902,7 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
             _CONTAINER_INGEST_PY
             .replace("__HSIM_FATBIN_HELPER__", _FATBIN_HELPER_PY)
             .replace("__HSIM_HOST_SPEC_HELPER__", _HOST_SPEC_HELPER_PY)
+            .replace("__HSIM_DRYRUN_L3_HELPER__", _DRYRUN_L3_HELPER_PY)
         )
         with open(runner_host_path, "w", encoding="utf-8") as rf:
             rf.write(expanded_script)
@@ -5417,6 +5933,7 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
             str(host_gid),
             json.dumps(model_spec),
             "1" if enable_triton_aot else "0",
+            str(getattr(args, "launch_cmd", "") or ""),
         ]
         try:
             rc, stdout_summary = _run_docker_streaming(cmd)
@@ -5445,15 +5962,26 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
                 max_co_mb=args.max_co_mb,
                 catalog_id=catalog_id,
                 model_spec=model_spec,
+                launch_cmd=str(getattr(args, "launch_cmd", "") or ""),
             )
             if out_abs.lower().endswith(".json"):
-                cat = json.load(open(os.path.join(staging, "image_catalog.json"), "r", encoding="utf-8"))
-                ks = json.load(open(os.path.join(staging, "kernel_store.json"), "r", encoding="utf-8"))
+                with open(os.path.join(staging, "image_catalog.json"), "r", encoding="utf-8") as _cf:
+                    cat = json.load(_cf)
+                with open(os.path.join(staging, "kernel_store.json"), "r", encoding="utf-8") as _kf:
+                    ks = json.load(_kf)
+                dryrun_files_json: Dict[str, Any] = {}
+                dr_dir = os.path.join(staging, "dryrun")
+                if os.path.isdir(dr_dir):
+                    for fn in sorted(os.listdir(dr_dir)):
+                        if fn.endswith(".json"):
+                            with open(os.path.join(dr_dir, fn), "r", encoding="utf-8") as _df:
+                                dryrun_files_json[fn] = json.load(_df)
                 bundle = {
                     "schema": CATALOG_SCHEMA,
                     "image_catalog": cat,
                     "kernel_store": ks,
                     "sglang_kernels_registry": {},
+                    **({"dryrun_pack_files": dryrun_files_json} if dryrun_files_json else {}),
                 }
                 with open(out_abs, "w", encoding="utf-8") as f:
                     json.dump(bundle, f, indent=2, ensure_ascii=False)
@@ -5503,6 +6031,7 @@ def _scan_local_rootfs(
     max_co_mb: int,
     catalog_id: str,
     model_spec: Optional[Dict[str, Any]] = None,
+    launch_cmd: str = "",
 ) -> None:
     gfx_re = re.compile(r"gfx[0-9][0-9a-f]{2,3}")
     co_out = os.path.join(out_dir, "co")
@@ -5618,7 +6147,8 @@ def _scan_local_rootfs(
             rel_origin = os.path.relpath(fp, rootfs)
             if is_co:
                 try:
-                    raw = open(fp, "rb").read()
+                    with open(fp, "rb") as _rf:
+                        raw = _rf.read()
                 except OSError:
                     continue
                 _emit_packed_co(raw, fn, "aiter_co", rel_origin, tu_idx=-1)
@@ -5719,8 +6249,42 @@ def _scan_local_rootfs(
             "fmoe_tuned_rules": len(host_launch_specs["compute"]["aiter_fmoe"]["rules"]),
         },
     }
+    # Embedded L3/L4 dry-run pack from local rootfs (detect sglang/srt or vllm)
+    sgl_dir_rf = ""
+    vllm_dir_rf = ""
+    for dp, dns, fns in os.walk(rootfs):
+        base_dp = os.path.basename(dp)
+        if not sgl_dir_rf and base_dp == "sglang" and os.path.isdir(os.path.join(dp, "srt")):
+            sgl_dir_rf = dp
+        elif not sgl_dir_rf and base_dp == "srt" and os.path.isdir(os.path.join(dp, "models")):
+            sgl_dir_rf = os.path.dirname(dp)
+        if not vllm_dir_rf and base_dp == "vllm" and "engine" in dns:
+            vllm_dir_rf = dp
+        if sgl_dir_rf and vllm_dir_rf:
+            break
+    fw_rf = "sglang" if sgl_dir_rf else ("vllm" if vllm_dir_rf else "sglang")
+    cat["framework"] = fw_rf
+    dr_files, dr_summary = extract_embedded_dryrun_pack(
+        framework=fw_rf,
+        sgl_dir=sgl_dir_rf,
+        vllm_dir=vllm_dir_rf,
+        versions={},
+        server_args_defaults={},
+        model_spec=model_spec,
+        target_arch=arch,
+        image_ref=f"rootfs://{os.path.basename(rootfs)}",
+        image_digest="",
+        launch_cmd=launch_cmd,
+        env_dict={},
+    )
+    dr_out = os.path.join(out_dir, "dryrun")
+    os.makedirs(dr_out, exist_ok=True)
+    for fn, obj in dr_files.items():
+        with open(os.path.join(dr_out, fn), "w", encoding="utf-8") as _df:
+            json.dump(obj, _df, indent=2, ensure_ascii=False)
+    cat["dryrun_pack"] = dr_summary
     with open(os.path.join(out_dir, "image_catalog.json"), "w", encoding="utf-8") as f:
-        json.dump(cat, f, indent=2)
+        json.dump(cat, f, indent=2, ensure_ascii=False)
     with open(os.path.join(out_dir, "kernel_store.json"), "w", encoding="utf-8") as f:
         json.dump({"schema": STORE_SCHEMA, "catalog_id": catalog_id, "entries": entries}, f, indent=2)
 
@@ -5828,7 +6392,7 @@ def build_parser() -> argparse.ArgumentParser:
     p1.add_argument("--no-triton-aot", action="store_true", help="Disable Pass-1 CPU-only Triton AOT compilation for missing glue_* kernels")
     p1.add_argument("--pack-mode", choices=["index", "curated", "full"], default="curated", help="index (~200KB JSON) | curated (diverse .co) | full (all .co up to budget)")
     p1.add_argument("--max-co-files", type=int, default=800, help="Maximum .co binaries to bundle in curated/full mode (default: 800)")
-    p1.add_argument("--max-co-mb", type=int, default=256, help="Maximum total MB of .co binaries to bundle (default: 256)")
+    p1.add_argument("--max-co-mb", type=int, default=512, help="Maximum total MB of .co binaries to bundle (default: 512)")
     p1.add_argument("--catalog-id", default="", help="Optional custom catalog ID slug")
     p1.add_argument("--out", default="", help="Output path (.tar.gz or .json)")
     p1.set_defaults(func=cmd_image_ingest)
@@ -5845,7 +6409,7 @@ def build_parser() -> argparse.ArgumentParser:
     p2.add_argument("--launch-cmd", default="", help="Server launch command (SGLang/vLLM) to auto-parse TP/DP/EP/PP flags")
     p2.add_argument("--from-bundle", default="", help="Upstream 01_framework_bundle.json, standardized profile.json, or dryrun_pack dir")
     p2.add_argument("--arch", default="", help="Target AMDGPU gfx arch (auto-detected from --from-bundle if omitted, else gfx942)")
-    p2.add_argument("--max-co-mb", type=int, default=256, help="Maximum total MB of backfilled .co binaries (default: 256)")
+    p2.add_argument("--max-co-mb", type=int, default=512, help="Maximum total MB of backfilled .co binaries (default: 512)")
     p2.add_argument("--out", default="", help="Output .tar.gz path")
     p2.set_defaults(func=cmd_model_bind)
 

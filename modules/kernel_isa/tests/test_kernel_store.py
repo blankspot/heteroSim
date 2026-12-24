@@ -240,6 +240,104 @@ class TestSafeCatalogUnpackAndIngest(unittest.TestCase):
             with self.assertRaises(UnsafeArchiveError):
                 safe_extract_archive(bad_zip, os.path.join(tmp, "out3"))
 
+    def test_embedded_dryrun_ingest_unpack_and_l3_autoconume(self) -> None:
+        import subprocess
+        import tarfile
+        from unittest import mock
+        from modules.framework_graph.src.pipeline import build_framework_bundle
+        from tools.safe_catalog_unpack import install_or_merge_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rootfs = os.path.join(tmp, "fake_sglang_rootfs")
+            srt_models = os.path.join(rootfs, "sglang", "srt", "models")
+            os.makedirs(srt_models, exist_ok=True)
+            with open(os.path.join(srt_models, "deepseek_v2.py"), "w", encoding="utf-8") as f:
+                f.write("class DeepseekV3ForCausalLM:\n    def forward(self):\n        pass\n")
+            with open(os.path.join(rootfs, "gfx942_fp8gemm_128x128_BpreShuffle.co"), "wb") as f:
+                f.write(b"\x7fELF" + b"\x01" * 128)
+
+            tar_out = os.path.join(tmp, "sglang_embedded.tar.gz")
+            proc = subprocess.run(
+                [
+                    "python3",
+                    "tools/hsim_image_ingest.py",
+                    "image-ingest",
+                    "--rootfs",
+                    rootfs,
+                    "--arch",
+                    "gfx942",
+                    "--launch-cmd",
+                    "--tp-size 8 --dp-size 8 --ep-size 8 --enable-dp-attention --moe-a2a-backend mori",
+                    "--catalog-id",
+                    "sglang_dr_test",
+                    "--out",
+                    tar_out,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            with tarfile.open(tar_out, "r:gz") as tf:
+                names = set(tf.getnames())
+            for req in (
+                "dryrun/dryrun_pack.json",
+                "dryrun/framework_profile.json",
+                "dryrun/deepseek_exec_info.json",
+                "dryrun/runtime_probe.json",
+            ):
+                self.assertIn(req, names, f"Missing embedded file {req}")
+
+            catalogs_root = os.path.join(tmp, "catalogs")
+            installed = install_or_merge_catalog(tar_out, "sglang_embedded.tar.gz", catalogs_root)
+            self.assertTrue((installed.get("dryrun_pack") or {}).get("embedded"))
+            self.assertIn("hip_graph_mode", (installed.get("dryrun_pack") or {}).get("sim_overrides_keys") or [])
+
+            cat_dir = os.path.join(catalogs_root, "sglang_dr_test")
+            for req in (
+                "dryrun_pack.json",
+                "framework_profile.json",
+                "deepseek_exec_info.json",
+                "runtime_probe.json",
+            ):
+                self.assertTrue(os.path.isfile(os.path.join(cat_dir, "dryrun", req)))
+
+            # Tier-2 merge preserves embedded dryrun/
+            tier2_json = os.path.join(tmp, "tier2.json")
+            with open(tier2_json, "w", encoding="utf-8") as f:
+                json.dump({"image_catalog": {"pack_kind": "model_bind", "gfx_arch": "gfx942"}, "kernel_store": {"entries": []}}, f)
+            merged = install_or_merge_catalog(tier2_json, "tier2.json", catalogs_root, merge_catalog_id="sglang_dr_test")
+            self.assertTrue((merged.get("dryrun_pack") or {}).get("embedded"))
+
+            # Standalone dryrun_pack.tar.gz upload (zero .co files)
+            standalone_tar = os.path.join(tmp, "standalone_dryrun.tar.gz")
+            with tarfile.open(standalone_tar, "w:gz") as tf:
+                for fn in ("dryrun_pack.json", "framework_profile.json", "deepseek_exec_info.json"):
+                    tf.add(os.path.join(cat_dir, "dryrun", fn), arcname=fn)
+            standalone = install_or_merge_catalog(standalone_tar, "standalone_dryrun.tar.gz", catalogs_root)
+            self.assertTrue((standalone.get("dryrun_pack") or {}).get("embedded"))
+
+            # L3 auto-consumes embedded dryrun/ for matching framework (sglang), ignores for mismatched (vllm)
+            with mock.patch.dict(os.environ, {"HSIM_IMAGE_CATALOG_DIR": cat_dir}):
+                b_sgl = build_framework_bundle(
+                    mode="cycle", profile="sglang", model="deepseek-r1-671b", gpu="mi300x", parallel="ep8"
+                )
+                self.assertEqual(b_sgl.provenance.get("dryrun_pack_source"), "image_catalog_embedded")
+                self.assertEqual(b_sgl.framework_profile.get("moe_a2a_backend"), "mori")
+                self.assertEqual(b_sgl.framework_profile.get("hip_graph_mode"), "full_decode_only")
+
+                # Explicit launch_cmd always wins over embedded dry-run
+                b_ov = build_framework_bundle(
+                    mode="cycle", profile="sglang", model="deepseek-r1-671b", gpu="mi300x", parallel="ep8",
+                    launch_cmd="--moe-a2a-backend deepep_normal",
+                )
+                self.assertEqual(b_ov.framework_profile.get("moe_a2a_backend"), "deepep_normal")
+
+                # Mismatched framework must NOT apply sglang overrides
+                b_vllm = build_framework_bundle(
+                    mode="cycle", profile="vllm", model="deepseek-r1-671b", gpu="mi300x", parallel="ep8"
+                )
+                self.assertNotEqual(b_vllm.provenance.get("dryrun_pack_source"), "image_catalog_embedded")
+
 
 if __name__ == "__main__":
     unittest.main()

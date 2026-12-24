@@ -31,6 +31,7 @@ from typing import Any, Dict, Optional, Tuple
 # Measured peak RSS per heavy single-GPU / 8-GPU `heterosim_cpu` process (sim_ctas=256..304 or 8g xGMI):
 # ~0.55 - 0.95 GB; budget 1.15 GB per heavy worker to leave generous headroom for Python/Node/OS.
 HEAVY_WORKER_MEM_GB = 1.15
+MULTI_GPU_WORKER_MEM_GB = 1.50
 SMALL_GRID_CTA_THRESHOLD = 64
 SINGLE_GPU_XCD_CAP = 8
 MULTI_GPU_XCD_THREAD_CAP = 16
@@ -281,6 +282,7 @@ class ResourcePlan:
     sweep_workers: int
     parallel_small_l1_l2: bool
     parallel_large_l1_l2: bool
+    comm_worker_concurrency: int = 1
     fidelity: str = "fast"
     mode: str = "auto"
     mem_known: bool = True
@@ -408,6 +410,17 @@ def plan_simulation_resources(
 
     op_workers = worker_concurrency
     sweep_workers = max(1, min(8, worker_concurrency))
+    if req_workers > 0:
+        comm_worker_concurrency = max(1, min(MAX_AUTO_WORKERS, req_workers))
+    elif available_mem_gb < 10.0:
+        comm_worker_concurrency = 1
+    elif available_mem_gb < 20.0:
+        comm_worker_concurrency = max(1, min(2, worker_concurrency))
+    else:
+        comm_worker_concurrency = max(
+            1,
+            min(worker_concurrency, int(math.floor(mem_budget_gb / MULTI_GPU_WORKER_MEM_GB))),
+        )
     parallel_small_l1_l2 = (effective_cpus >= 4 and mem_budget_gb >= 1.4)
     parallel_large_l1_l2 = (worker_concurrency >= 2 and mem_budget_gb >= (2.0 * HEAVY_WORKER_MEM_GB))
 
@@ -424,6 +437,7 @@ def plan_simulation_resources(
         sweep_workers=sweep_workers,
         parallel_small_l1_l2=parallel_small_l1_l2,
         parallel_large_l1_l2=parallel_large_l1_l2,
+        comm_worker_concurrency=comm_worker_concurrency,
         fidelity=str(fidelity or "fast"),
         mode="override" if override_active else "auto",
         mem_known=bool(mem_known),

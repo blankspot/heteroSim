@@ -90,7 +90,9 @@ def _load_dryrun_pack_artifacts(pack_dir: str) -> Dict[str, Any]:
         out["files_loaded"].append(prof_rel)
 
     eg, eg_rel = _read_json(("execution_graph.json", "exec_graph.json"))
-    if isinstance(eg, dict) and (eg.get("ops") or eg.get("layers")):
+    if isinstance(eg, dict) and (
+        eg.get("ops") or eg.get("layers") or eg.get("dense_layer_ops") or eg.get("moe_layer_ops")
+    ):
         out["execution_graph"] = eg
         out["files_loaded"].append(eg_rel)
 
@@ -115,6 +117,38 @@ def _load_dryrun_pack_artifacts(pack_dir: str) -> Dict[str, Any]:
         out["files_loaded"].append(isa_rel)
 
     return out
+
+
+def _find_embedded_catalog_dryrun_dir() -> str:
+    """Return `<cat_dir>/dryrun` (or `<cat_dir>`) if HSIM_IMAGE_CATALOG_DIR contains dry-run artifacts."""
+    cat_dir = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip()
+    if not cat_dir or not os.path.isdir(cat_dir):
+        return ""
+    markers = (
+        "deepseek_exec_info.json",
+        "framework_profile.json",
+        "dryrun_pack.json",
+        "execution_graph.json",
+        os.path.join("isa_path", "isa_path.json"),
+    )
+    for cand in (os.path.join(cat_dir, "dryrun"), cat_dir):
+        if os.path.isdir(cand) and any(os.path.isfile(os.path.join(cand, m)) for m in markers):
+            return cand
+    return ""
+
+
+def _read_catalog_framework(cat_dir: str) -> str:
+    if not cat_dir:
+        return ""
+    for cand in (cat_dir, os.path.dirname(os.path.abspath(cat_dir))):
+        cp = os.path.join(cand, "image_catalog.json")
+        if os.path.isfile(cp):
+            try:
+                with open(cp, "r", encoding="utf-8") as f:
+                    return str((json.load(f) or {}).get("framework") or "").lower().strip()
+            except Exception:
+                return ""
+    return ""
 
 
 def _bind_isa_paths_to_graph(exec_graph: Dict[str, Any], isa_manifest: Dict[str, Any]) -> int:
@@ -261,12 +295,59 @@ def build_framework_bundle(
         else:
             prov["extraction_method"] = "standardized_profile"
 
+    # Auto-consume embedded dry-run artifacts from HSIM_IMAGE_CATALOG_DIR when no explicit
+    # dryrun_pack_dir / docker / rootfs was provided and the framework matches.
+    embedded_dir = ""
+    if not dryrun_pack_dir and not precomputed_profile and not from_docker and not from_rootfs:
+        embedded_dir = _find_embedded_catalog_dryrun_dir()
+    emb_data = _load_dryrun_pack_artifacts(embedded_dir) if embedded_dir else {}
+    emb_applied = False
+    if emb_data:
+        emb_fw = str(
+            (emb_data.get("framework_profile") or {}).get("framework")
+            or _read_catalog_framework(embedded_dir)
+            or ""
+        ).lower().strip()
+        cur_fw = str(fw_profile.get("framework") or "").lower().strip()
+        if not emb_fw or not cur_fw or emb_fw == cur_fw:
+            emb_applied = True
+            merged_fields = []
+            emb_prof = emb_data.get("framework_profile")
+            if isinstance(emb_prof, dict):
+                for k, v in emb_prof.items():
+                    if k in ("framework", "provenance", "feature_provenance") or v is None:
+                        continue
+                    fw_profile[k] = v
+                    merged_fields.append(k)
+                if isinstance(emb_prof.get("feature_provenance"), dict):
+                    fp_prov = dict(fw_profile.get("feature_provenance") or {})
+                    fp_prov.update(emb_prof["feature_provenance"])
+                    fw_profile["feature_provenance"] = fp_prov
+            if emb_data.get("sim_overrides"):
+                sim_overrides.update(emb_data["sim_overrides"])
+            if emb_data.get("isa_path_manifest") and not isa_path_manifest:
+                isa_path_manifest = dict(emb_data["isa_path_manifest"])
+            if merged_fields:
+                prov["embedded_dryrun_profile_fields"] = sorted(merged_fields)
+            prov["embedded_dryrun_pack_dir"] = os.path.abspath(embedded_dir)
+            prov["embedded_dryrun_files"] = list(emb_data.get("files_loaded") or [])
+            prov["dryrun_pack_source"] = "image_catalog_embedded"
+
     # Apply sim_overrides extracted by sglang_exec_probe / dryrun_pack (R-02)
     if sim_overrides:
         for k, v in sim_overrides.items():
             if v is not None and k != "framework":
                 fw_profile[k] = v
         prov["sim_overrides_applied"] = list(sim_overrides.keys())
+
+    # Explicit user launch_cmd always wins over embedded image catalog dry-run overrides
+    if emb_applied and launch_cmd:
+        overrides_cli, _, env_map_cli = parse_launch_command(launch_cmd)
+        for k, v in overrides_cli.items():
+            if k != "framework":
+                fw_profile[k] = v
+        prov["parsed_launch_overrides"] = overrides_cli
+        prov["parsed_env_count"] = len(env_map_cli)
     
     # Sync extracted KV cache dtype & weight quantization into model_spec unless explicitly overridden
     if kv_dtype is None:

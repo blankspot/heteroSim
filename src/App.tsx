@@ -248,9 +248,9 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
   all_loops: true,
   with_microscope: true,
   strict_layer_trace: true,
-  lockstep_layer: false,
+  lockstep_layer: FULL_CYCLE_DEFAULTS.lockstep_layer ?? true,
   lockstep_gpus: 0,
-  lockstep_scope: 'decode',
+  lockstep_scope: FULL_CYCLE_DEFAULTS.lockstep_scope ?? 'both',
   lockstep_layers: 'representative',
   lockstep_addr_trace: '',
   l2_warm_residency: true,
@@ -1142,7 +1142,8 @@ export function App() {
                       all_loops: true,
                       with_microscope: true,
                       strict_layer_trace: true,
-                      lockstep_layer: false,
+                      lockstep_layer: true,
+                      lockstep_scope: 'both',
                     }));
                     setActiveTab('simulator');
                   }}

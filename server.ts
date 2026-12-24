@@ -1288,14 +1288,14 @@ print(json.dumps({"models": models, "gpus": gpus, "host_resources": host_resourc
         label: 'Full Cycle',
         modes: { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
         description:
-          'Primary maximum-fidelity pipeline: L4 DES + L3 strict DAG + L2 real .co (all loops) + L1 C++ cycle engine + 8-rank microarch IO & Co-Sim + Stage 3.5 Microscope (4b/4c/4d).',
+          'Default maximum-fidelity pipeline: L4 DES + L3 strict DAG + L2 real .co (all loops) + L1 C++ cycle engine + 8-rank microarch IO & Co-Sim + Stage 3.5 Microscope (4b/4c/4d) + Stage 4e Lockstep (decode+prefill).',
       },
       {
-        id: 'lockstep-layer',
-        label: 'Lockstep Real .co',
+        id: 'deep-cycle',
+        label: 'Deep Cycle (No 4e)',
         modes: { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
         description:
-          'Ultra-precision mode: extends Full Cycle with single-process arbitrary N-GPU (2/4/8/16+) cross-layer continuous real .co lockstep execution, preserving L2/MALL residency and GPU arrival skew.',
+          'Cycle-mode pipeline with microarch IO, Co-Sim, fabric topology, and all-loops enabled, without Stage 3.5 Microscope (4b/4c/4d) or Stage 4e cross-layer continuous lockstep.',
       },
       {
         id: 'hybrid-co',
@@ -4322,7 +4322,7 @@ async function createServer() {
     }
     const { stdout } = await execFileAsync('python3', args, {
       cwd: REPO_ROOT,
-      timeout: 180_000,
+      timeout: 600_000,
       maxBuffer: 16 * 1024 * 1024,
     });
     const installed = JSON.parse(stdout.trim());
@@ -4346,8 +4346,10 @@ async function createServer() {
     return { status: rec?.code === 2 ? 400 : 500, error: errMsg };
   };
 
-  // Streaming raw binary upload (supports large archives up to 512 MB with zero base64 inflation)
+  // Streaming raw binary upload (supports large archives up to 2 GB with zero base64 inflation)
   app.post('/api/image-catalogs/upload-raw', async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
     const rawName = String(req.query.filename ?? req.headers['x-catalog-filename'] ?? '');
     const origFilename = path.basename(sanitizeSafeText(rawName, 180));
     const mergeIntoRaw = String(req.query.merge_into_catalog_id ?? req.headers['x-merge-catalog-id'] ?? '').trim();
@@ -4361,7 +4363,7 @@ async function createServer() {
       return;
     }
 
-    const MAX_RAW_BYTES = 512 * 1024 * 1024;
+    const MAX_RAW_BYTES = 2 * 1024 * 1024 * 1024;
     await fs.mkdir(IMAGE_CATALOGS_ROOT, { recursive: true });
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hsim-cat-raw-'));
     const tmpInput = path.join(tmpDir, 'upload_blob');
@@ -4379,7 +4381,7 @@ async function createServer() {
         req.on('data', (chunk: Buffer) => {
           received += chunk.length;
           if (received > MAX_RAW_BYTES) {
-            fail(new Error('Upload payload exceeds 512 MB limit.'));
+            fail(new Error('Upload payload exceeds 2 GB limit.'));
             req.resume();
             return;
           }
@@ -4436,7 +4438,7 @@ async function createServer() {
 
       const buf = Buffer.from(base64Raw, 'base64');
       if (buf.length === 0 || buf.length > 220 * 1024 * 1024) {
-        res.status(400).json({ error: 'Upload payload must be between 1 byte and 220 MB (use /upload-raw for up to 512 MB).' });
+        res.status(400).json({ error: 'Upload payload must be between 1 byte and 220 MB (use /upload-raw for up to 2 GB).' });
         return;
       }
 

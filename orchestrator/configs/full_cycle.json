@@ -17,6 +17,9 @@
   "all_loops": true,
   "with_microscope": true,
   "strict_layer_trace": true,
+  "lockstep_layer": true,
+  "lockstep_scope": "both",
+  "lockstep_layers": "representative",
   "threads": 0,
   "workers": 0,
   "workload": {

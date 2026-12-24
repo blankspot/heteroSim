@@ -526,7 +526,8 @@ static bool load_routing_plan(const std::string& path, std::string& err) {
 }
 
 static Stats run_one(const Config& c, IMemBackend* be, SchedPolicy p,
-                     const std::vector<std::vector<Inst>>& tr, double* ms) {
+                     const std::vector<std::vector<Inst>>& tr, double* ms,
+                     TimelineSnapshot* out_tl = nullptr) {
   Sim sim(c, be, p);
   sim.set_shared_clock(g_shared_clock);
   if (!g_routing_plan.empty()) sim.set_routing_plan(g_routing_plan);
@@ -535,11 +536,13 @@ static Stats run_one(const Config& c, IMemBackend* be, SchedPolicy p,
   auto t0 = std::chrono::steady_clock::now();
   Stats s = sim.run();
   *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  if (out_tl) *out_tl = sim.timeline_snapshot();
   return s;
 }
 
 static Stats run_grid(const Config& c, IMemBackend* be, SchedPolicy p,
-                      const std::vector<Workgroup>& grid, double* ms) {
+                      const std::vector<Workgroup>& grid, double* ms,
+                      TimelineSnapshot* out_tl = nullptr) {
   Sim sim(c, be, p);
   sim.set_shared_clock(g_shared_clock);
   if (!g_routing_plan.empty()) sim.set_routing_plan(g_routing_plan);
@@ -548,6 +551,7 @@ static Stats run_grid(const Config& c, IMemBackend* be, SchedPolicy p,
   auto t0 = std::chrono::steady_clock::now();
   Stats s = sim.run();
   *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  if (out_tl) *out_tl = sim.timeline_snapshot();
   return s;
 }
 
@@ -646,11 +650,152 @@ static LockstepResult run_lockstep_grid(const Config& c, IMemBackend* be, SchedP
   return res;
 }
 
+static void write_wake_and_buckets_json(std::ofstream& ofs,
+                                        const std::vector<WakeFlow>& wake_flows,
+                                        const FabricFeedbackBackend* fb,
+                                        uint64_t total_cycles,
+                                        double cyc_to_us,
+                                        bool trailing_comma) {
+  ofs << "  \"wake_flows\": [\n";
+  for (size_t i = 0; i < wake_flows.size(); ++i) {
+    const auto& wf = wake_flows[i];
+    const uint32_t sig_c = std::min(wf.signal_cycle, wf.wake_cycle);
+    ofs << "    {\"src_gpu\": " << wf.src_gpu
+        << ", \"dst_gpu\": " << wf.dst_gpu
+        << ", \"phase\": \"" << json_escape(wf.phase_id >= 0 ? phase_name(wf.phase_id) : "") << "\""
+        << ", \"kernel_idx\": " << wf.kernel_idx
+        << ", \"wait_start_cycle\": " << wf.wait_start_cycle
+        << ", \"signal_cycle\": " << sig_c
+        << ", \"wake_cycle\": " << wf.wake_cycle
+        << ", \"wait_start_us\": " << ((double)wf.wait_start_cycle * cyc_to_us)
+        << ", \"signal_us\": " << ((double)sig_c * cyc_to_us)
+        << ", \"wake_us\": " << ((double)wf.wake_cycle * cyc_to_us)
+        << ", \"addr\": " << wf.addr << "}";
+    if (i + 1 < wake_flows.size()) ofs << ",";
+    ofs << "\n";
+  }
+  ofs << "  ],\n";
+  std::vector<FabricTimeBucket> buckets;
+  if (fb) buckets = fb->build_time_buckets((uint32_t)std::min<uint64_t>(total_cycles, (uint64_t)INF32 - 1u), 24);
+  ofs << "  \"counter_buckets\": [\n";
+  for (size_t i = 0; i < buckets.size(); ++i) {
+    const auto& b = buckets[i];
+    const double dt_s = (double)(b.end_cycle > b.start_cycle ? (b.end_cycle - b.start_cycle) : 1u) * cyc_to_us * 1e-6;
+    const double bw_gbps = (dt_s > 0.0) ? ((double)b.tx_bytes / 1e9 / dt_s) : 0.0;
+    const double mid_us = 0.5 * ((double)b.start_cycle + (double)b.end_cycle) * cyc_to_us;
+    ofs << "    {\"ts_us\": " << mid_us
+        << ", \"start_cycle\": " << b.start_cycle
+        << ", \"end_cycle\": " << b.end_cycle
+        << ", \"tx_bytes\": " << b.tx_bytes
+        << ", \"bw_gbps\": " << bw_gbps
+        << ", \"queue_cycles\": " << b.queue_cycles
+        << ", \"vc0_queue_cycles\": " << b.vc0_queue_cycles
+        << ", \"vc1_queue_cycles\": " << b.vc1_queue_cycles
+        << ", \"remote_reqs\": " << b.remote_reqs << "}";
+    if (i + 1 < buckets.size()) ofs << ",";
+    ofs << "\n";
+  }
+  ofs << "  ]" << (trailing_comma ? "," : "") << "\n";
+}
+
+static bool write_timeline_json(const std::string& out_path,
+                                const Config& c,
+                                const Stats& s,
+                                const TimelineSnapshot& tl,
+                                const FabricFeedbackBackend* fb) {
+  std::ofstream ofs(out_path);
+  if (!ofs.is_open()) {
+    std::fprintf(stderr, "ERROR: cannot write --timeline-out %s\n", out_path.c_str());
+    return false;
+  }
+  const double f_eff = effective_freq_ghz(c, s);
+  const double cyc_to_us = (f_eff > 0.0) ? (1e-3 / f_eff) : (1e-3 / std::max(0.1, c.freq_ghz));
+  const std::vector<GpuFabricCounters>* gfc = fb ? fb->gpu_fabric_counters() : nullptr;
+  ofs << "{\n";
+  ofs << "  \"schema\": \"hsim.hw_timeline.v1\",\n";
+  ofs << "  \"num_gpus\": " << c.sim_gpus() << ",\n";
+  ofs << "  \"fidelity\": \"" << (c.cycle_mode ? "cycle" : "fast") << "\",\n";
+  ofs << "  \"freq_ghz\": " << c.freq_ghz << ",\n";
+  ofs << "  \"effective_freq_ghz\": " << f_eff << ",\n";
+  ofs << "  \"total_cycles\": " << s.cycles << ",\n";
+  ofs << "  \"total_us\": " << ((double)s.cycles * cyc_to_us) << ",\n";
+  ofs << "  \"stall_event_cycles\": " << s.stall_event << ",\n";
+  ofs << "  \"ev_waits\": " << s.ev_waits << ",\n";
+  ofs << "  \"ev_wakes\": " << s.ev_wakes << ",\n";
+  ofs << "  \"stall_fence_cycles\": " << s.stall_fence << ",\n";
+  ofs << "  \"per_gpu\": [\n";
+  for (size_t g = 0; g < tl.per_gpu.size(); ++g) {
+    const auto& pg = tl.per_gpu[g];
+    GpuFabricCounters fc{};
+    if (gfc && g < gfc->size()) fc = (*gfc)[g];
+    const uint32_t f_io = (fc.first_io_cycle == INF32) ? 0u : fc.first_io_cycle;
+    ofs << "    {\"gpu_id\": " << pg.gpu_id
+        << ", \"finish_cycle\": " << pg.finish_cycle
+        << ", \"finish_us\": " << ((double)pg.finish_cycle * cyc_to_us)
+        << ", \"insts\": " << pg.insts
+        << ", \"mfma_busy_cycles\": " << pg.mfma_busy_cycles
+        << ", \"stall_vmcnt\": " << pg.stall_vmcnt
+        << ", \"stall_vscnt\": " << pg.stall_vscnt
+        << ", \"stall_lgkm\": " << pg.stall_lgkm
+        << ", \"stall_barrier\": " << pg.stall_barrier
+        << ", \"stall_pipe\": " << pg.stall_pipe
+        << ", \"stall_event\": " << pg.stall_event
+        << ", \"stall_fence\": " << pg.stall_fence
+        << ", \"ev_waits\": " << pg.ev_waits
+        << ", \"l1_hit\": " << pg.l1_hit
+        << ", \"l1_miss\": " << pg.l1_miss
+        << ", \"l2_hit\": " << pg.l2_hit
+        << ", \"ic_hit\": " << pg.ic_hit
+        << ", \"hbm\": " << pg.hbm
+        << ", \"remote\": " << pg.remote
+        << ", \"ctas_completed\": " << pg.ctas_completed
+        << ", \"remote_reqs\": " << fc.remote_reqs
+        << ", \"tx_bytes\": " << fc.tx_bytes
+        << ", \"rx_bytes\": " << fc.rx_bytes
+        << ", \"queue_cycles\": " << fc.queue_cycles
+        << ", \"vc0_queue_cycles\": " << fc.vc0_queue_cycles
+        << ", \"vc1_queue_cycles\": " << fc.vc1_queue_cycles
+        << ", \"credit_stall_cycles\": " << fc.credit_stall_cycles
+        << ", \"ecn_marks\": " << fc.ecn_marks
+        << ", \"pfc_pause_cycles\": " << fc.pfc_pause_cycles
+        << ", \"first_io_cycle\": " << f_io
+        << ", \"last_io_cycle\": " << fc.last_io_cycle
+        << ", \"first_io_us\": " << ((double)f_io * cyc_to_us)
+        << ", \"last_io_us\": " << ((double)fc.last_io_cycle * cyc_to_us)
+        << ", \"phases\": [";
+    bool first_p = true;
+    for (const auto& ph : tl.phases) {
+      if (ph.gpu != pg.gpu_id) continue;
+      if (!first_p) ofs << ", ";
+      first_p = false;
+      const uint32_t end_c = std::max(ph.start_cycle, ph.end_cycle);
+      ofs << "{\"name\": \"" << json_escape(phase_name(ph.phase_id)) << "\""
+          << ", \"start_cycle\": " << ph.start_cycle
+          << ", \"end_cycle\": " << end_c
+          << ", \"start_us\": " << ((double)ph.start_cycle * cyc_to_us)
+          << ", \"end_us\": " << ((double)end_c * cyc_to_us)
+          << ", \"insts\": " << ph.insts
+          << ", \"mfma_cyc\": " << ph.mfma_cyc
+          << ", \"ev_wait_cyc\": " << ph.ev_wait_cyc
+          << ", \"fence_cyc\": " << ph.fence_cyc
+          << ", \"vmcnt_cyc\": " << ph.vmcnt_cyc << "}";
+    }
+    ofs << "]}";
+    if (g + 1 < tl.per_gpu.size()) ofs << ",";
+    ofs << "\n";
+  }
+  ofs << "  ],\n";
+  write_wake_and_buckets_json(ofs, tl.wake_flows, fb, s.cycles, cyc_to_us, false);
+  ofs << "}\n";
+  return true;
+}
+
 static bool write_lockstep_json(const std::string& out_path,
                                 const Config& c,
                                 const LockstepResult& res,
                                 double host_ms,
-                                const TopologyFabric* topo) {
+                                const TopologyFabric* topo,
+                                const FabricFeedbackBackend* fb = nullptr) {
   std::ofstream ofs(out_path);
   if (!ofs.is_open()) {
     std::fprintf(stderr, "ERROR: cannot write --lockstep-out %s\n", out_path.c_str());
@@ -728,11 +873,18 @@ static bool write_lockstep_json(const std::string& out_path,
         << ", \"ic_hit\": " << r.ic_hit
         << ", \"hbm\": " << r.hbm
         << ", \"remote\": " << r.remote
+        << ", \"tx_bytes\": " << r.tx_bytes
+        << ", \"queue_cycles\": " << r.queue_cycles
+        << ", \"first_io_cycle\": " << r.first_io_cycle
+        << ", \"last_io_cycle\": " << r.last_io_cycle
+        << ", \"first_io_us\": " << ((double)r.first_io_cycle * cyc_to_us)
+        << ", \"last_io_us\": " << ((double)r.last_io_cycle * cyc_to_us)
         << ", \"ctas_completed\": " << r.ctas_completed << "}";
     if (i + 1 < res.records.size()) ofs << ",";
     ofs << "\n";
   }
-  ofs << "  ]\n";
+  ofs << "  ],\n";
+  write_wake_and_buckets_json(ofs, res.wake_flows, fb, res.total.cycles, cyc_to_us, false);
   ofs << "}\n";
   return true;
 }
@@ -1360,7 +1512,7 @@ int main(int argc, char** argv) {
   std::string io_stream_path, io_out_path, io_fidelity = "flow";
   long long io_max_packets = -1;
   std::string cosim_stream_path, cosim_out_path, fabric_spec, fabric_topology_path, signal_events_path, routing_plan_path;
-  std::string lockstep_manifest_path, lockstep_out_path;
+  std::string lockstep_manifest_path, lockstep_out_path, timeline_out_path;
   int fabric_dcqcn = -1, fabric_pfc = -1, fabric_qos = -1;
   bool xgmi_explicit = false, gpus_explicit = false;
   bool est_4060 = false, no_cal = false;
@@ -1394,6 +1546,7 @@ int main(int argc, char** argv) {
       "  --cosim-out <json>        Output path for co-simulation result JSON\n"
       "  --lockstep-manifest <j>   Run arbitrary N-GPU cross-layer continuous lockstep manifest\n"
       "  --lockstep-out <json>     Output path for lockstep multi-kernel per-GPU JSON report\n"
+      "  --timeline-out <json>     Output path for real hardware-timer timeline JSON (hsim.hw_timeline.v1)\n"
       "  --fabric-feedback <bw_gbps>,<lat_us>,<credit_bytes>,<mtu>  Feed cycle-exact packet/credit\n"
       "                            fabric completion cycles into the kernel memory scoreboard\n"
       "  --fabric-topology <json>  Route remote LD/ST/ATOMIC through a SystemTopology-derived route table\n"
@@ -1606,6 +1759,7 @@ int main(int argc, char** argv) {
     else if (k == "--cosim-out") cosim_out_path = vs;
     else if (k == "--lockstep-manifest") lockstep_manifest_path = vs;
     else if (k == "--lockstep-out") lockstep_out_path = vs;
+    else if (k == "--timeline-out") timeline_out_path = vs;
     else if (k == "--fabric-feedback") fabric_spec = vs;
     else if (k == "--fabric-topology") fabric_topology_path = vs;
     else if (k == "--fabric-dcqcn") fabric_dcqcn = v;
@@ -1736,6 +1890,7 @@ int main(int argc, char** argv) {
   }
 
   LockstepResult last_lockstep;
+  TimelineSnapshot last_timeline;
   double last_lockstep_ms = 0.0;
   auto run_backend = [&](IMemBackend* be) -> Stats {
     Stats last_s;
@@ -1781,8 +1936,8 @@ int main(int argc, char** argv) {
                   multi_grids.size(), (unsigned long long)tot_cyc, tot_us, eff_f, (unsigned long long)tot_l2_hit, (unsigned long long)tot_ic_hit, (unsigned long long)tot_hbm, tot_ms);
     } else {
       double kms = 0.0;
-      last_s = use_grid ? run_grid(c, be, pol, grid_tr, &kms)
-                        : run_one(c, be, pol, static_tr, &kms);
+      last_s = use_grid ? run_grid(c, be, pol, grid_tr, &kms, &last_timeline)
+                        : run_one(c, be, pol, static_tr, &kms, &last_timeline);
       print(be->name(), c, last_s, kms);
       print_p2a(last_s);
     }
@@ -1934,9 +2089,14 @@ int main(int argc, char** argv) {
       }
     }
     if (!lockstep_out_path.empty() && !lockstep_kernels.empty()) {
-      if (!write_lockstep_json(lockstep_out_path, c, last_lockstep, last_lockstep_ms, topo_fabric.get()))
+      if (!write_lockstep_json(lockstep_out_path, c, last_lockstep, last_lockstep_ms, topo_fabric.get(), g_fabric_backend))
         return 1;
       std::printf("Wrote lockstep report JSON to %s\n", lockstep_out_path.c_str());
+    }
+    if (!timeline_out_path.empty() && lockstep_kernels.empty()) {
+      if (!write_timeline_json(timeline_out_path, c, cpu_s, last_timeline, g_fabric_backend))
+        return 1;
+      std::printf("Wrote hardware timeline JSON to %s\n", timeline_out_path.c_str());
     }
     have_cpu = true;
   }

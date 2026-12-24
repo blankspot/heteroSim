@@ -21,6 +21,12 @@ import { sortRows, toggleSort, type SortState } from '../utils/tableSort';
 import { SortableTh } from './SortableTh';
 import { KernelCfgModal } from './KernelCfgPanel';
 import { useI18n } from '../i18n/I18nContext';
+import {
+  MAX_OFFLINE_UPLOAD_BYTES,
+  formatUploadMb,
+  uploadCatalogArchiveRaw,
+  type UploadProgress,
+} from '../utils/uploadArchive';
 
 const DEFAULT_TARGET_IMAGE = 'lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915';
 
@@ -51,6 +57,7 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
   // Direct browser upload state
   const [mergeTargetId, setMergeTargetId] = useState<string>('');
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [uploadStatus, setUploadStatus] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -206,33 +213,28 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
   };
 
   const handleUploadFile = async (file: File) => {
-    if (file.size > 512 * 1024 * 1024) {
+    if (file.size > MAX_OFFLINE_UPLOAD_BYTES) {
       setUploadStatus({
         kind: 'err',
-        msg: `File "${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MB (limit: 512 MB).`,
+        msg: `File "${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MB (limit: 2048 MB).`,
       });
       return;
     }
     setUploading(true);
+    setUploadProgress({ loaded: 0, total: file.size, pct: 0, phase: 'uploading' });
     setUploadStatus(null);
     try {
-      const qs = new URLSearchParams({ filename: file.name });
-      if (mergeTargetId) qs.set('merge_into_catalog_id', mergeTargetId);
-      const resp = await fetch(`/api/image-catalogs/upload-raw?${qs.toString()}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: file,
+      const { catalog: cat } = await uploadCatalogArchiveRaw(file, {
+        mergeIntoCatalogId: mergeTargetId || undefined,
+        onProgress: setUploadProgress,
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || `Upload failed (HTTP ${resp.status})`);
-      }
-      const cat = data.catalog as ImageCatalogSummary;
+      const drCount = cat.dryrun_pack?.embedded ? (cat.dryrun_pack.files?.length ?? 0) : 0;
+      const drNote = drCount > 0 ? `, +${drCount} L3 dry-run JSON` : '';
       setUploadStatus({
         kind: 'ok',
         msg: mergeTargetId
-          ? `Merged into "${cat.catalog_id}": ${cat.stats.total_indexed_kernels} indexed kernels (${cat.stats.packed_co_binaries} local .co binaries) — active in Simulator.`
-          : `Imported catalog "${cat.catalog_id}": ${cat.stats.total_indexed_kernels} indexed kernels, ${cat.stats.packed_co_binaries} local .co binaries — active in Simulator.`,
+          ? `Merged into "${cat.catalog_id}": ${cat.stats.total_indexed_kernels} indexed kernels (${cat.stats.packed_co_binaries} local .co binaries${drNote}) — active in Simulator.`
+          : `Imported catalog "${cat.catalog_id}": ${cat.stats.total_indexed_kernels} indexed kernels, ${cat.stats.packed_co_binaries} local .co binaries${drNote} — active in Simulator.`,
       });
       onUseCatalogInSim(cat.catalog_id);
       await fetchCatalogs();
@@ -244,6 +246,7 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
       });
     } finally {
       setUploading(false);
+      setUploadProgress(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
@@ -559,8 +562,8 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
                 {t(
-                  'Max 512 MB · streaming upload · safe archive validation (.json, .co, .hsaco)',
-                  '最大 512 MB · 支持大文件流式直传 · 安全解包校验 (.json, .co, .hsaco)'
+                  'Max 2 GB · streaming upload · supports image catalog & dryrun_pack (.json, .co, .hsaco, .htr)',
+                  '最大 2 GB · 流式直传 · 支持镜像资产包与 dryrun_pack (.json, .co, .hsaco, .htr)'
                 )}
               </div>
               <input
@@ -575,6 +578,25 @@ export const ImageCatalogManager: React.FC<ImageCatalogManagerProps> = ({
                 }}
               />
             </div>
+
+            {uploading && uploadProgress && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-mono text-slate-600">
+                  <span>
+                    {uploadProgress.phase === 'unpacking'
+                      ? t('Validating & unpacking offline bundle...', '正在安全校验并解包离线资产...')
+                      : `${formatUploadMb(uploadProgress.loaded)} / ${formatUploadMb(uploadProgress.total)} (${uploadProgress.pct}%)`}
+                  </span>
+                  <span>{uploadProgress.pct}%</span>
+                </div>
+                <div className="h-1.5 w-full bg-slate-200 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-rose-700 transition-all duration-150"
+                    style={{ width: `${uploadProgress.pct}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {uploadStatus && (
               <div

@@ -940,7 +940,8 @@ def _read_elf_text_and_funcs(co_path):
     """Read raw .text bytes and STT_FUNC symbol ranges from an AMDGPU ELF64 (unwrapping offload bundles)."""
     elf_p, tmp_p = _unwrap_elf_path(co_path)
     try:
-        data = open(elf_p, "rb").read()
+        with open(elf_p, "rb") as _ef:
+            data = _ef.read()
     finally:
         if tmp_p and os.path.exists(tmp_p):
             os.unlink(tmp_p)

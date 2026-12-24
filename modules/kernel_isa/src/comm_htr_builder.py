@@ -164,35 +164,42 @@ def build_comm_htr_bundle(
                     flag_self_va = (r << GPU_SHIFT) | flag_self
                     flag_peer = FLAG_BASE_OFF + (next_r * 64 + u) * LINE_BYTES
                     lines.append("  WAVE")
+                    lines.append("    PHASE ar_pack")
                     if not use_wt:
                         for d in range(dirty_lines_per_wg):
                             lines.append(f"    ST 0x{LOCAL_ACT_OFF + (r * 16 + u * 4 + d) * LINE_BYTES:x} 1")
                     if use_mesh:
                         # All-to-all mesh: wave 0 publishes payload to every peer, fences once, then atomically signals every peer
                         if w == 0:
+                            lines.append("    PHASE ar_sync")
                             for p_idx, peer in enumerate(other_ranks):
                                 lines.append(f"    ST 0x{SYMM_HEAP_OFF + (u * 16 + p_idx * 2) * LINE_BYTES:x} {peer_lines_ar} {store_mod} peer={peer} vc=lat".strip())
                             lines.append(f"    {sync_fence}")
                             for peer in other_ranks:
                                 fp_p = FLAG_BASE_OFF + (peer * 64 + u) * LINE_BYTES
                                 lines.append(f"    ATOMIC 0x{fp_p:x} 1 {sig_store_mod} op=add dtype=i32 scope=system peer={peer} signal=1 vc=lat")
+                        lines.append("    PHASE ar_sync")
                         lines.append(f"    LABEL spin_ar_{r}_{u}_{w}")
                         lines.append(f"    CBR spin_ar_{r}_{u}_{w} wait=0x{flag_self_va:x} until={len(other_ranks)} op=ge")
                     else:
                         # Signal peer on wave 0, peer waves wait causally for sender wave 0
                         if w == 0:
+                            lines.append("    PHASE ar_sync")
                             lines.append(f"    ST 0x{SYMM_HEAP_OFF + (u * 8) * LINE_BYTES:x} {payload_lines} {store_mod} peer={next_r} vc=lat".strip())
                             lines.append(f"    {sync_fence}")
                             lines.append(f"    ST 0x{flag_peer:x} 1 {sig_store_mod} peer={next_r} signal=1 vc=lat")
                             if next_r not in active_ranks:
                                 ext_events.append({"cycle": 600, "addr": hex(flag_self_va), "value": 1, "op": "set"})
+                        lines.append("    PHASE ar_sync")
                         lines.append(f"    LABEL spin_ar_{r}_{u}_{w}")
                         lines.append(f"    CBR spin_ar_{r}_{u}_{w} wait=0x{flag_self_va:x} until=1 op=ge")
                     # Peer gather + reduction compute
+                    lines.append("    PHASE ar_gather")
                     for p in range(1, R):
                         peer = (r + p) % R
                         lines.append(f"    LD 0x{SYMM_HEAP_OFF + (u * 8 + w) * LINE_BYTES:x} {peer_lines_ar if use_mesh else payload_lines} sc0 peer={peer} vc=lat")
                     lines.append("    WAITCNT 0 -1")
+                    lines.append("    PHASE ar_reduce_store")
                     if kpath == "custom_allreduce_2stage":
                         lines.append("    ALU 4 0 1")
                         if use_mesh:
@@ -239,9 +246,11 @@ def build_comm_htr_bundle(
                 for w in range(min(4, waves_per_wg)):
                     lines.append("  WAVE")
                     # Phase 1: Dispatch (LSA or SDMA)
+                    lines.append("    PHASE dispatch_pack")
                     for d in range(dirty_lines_per_wg):
                         lines.append(f"    ST 0x{LOCAL_ACT_OFF + (r * 64 + u * 8 + d) * LINE_BYTES:x} 1")
                     if w == 0:
+                        lines.append("    PHASE dispatch_io")
                         if use_mesh:
                             if transport == "sdma":
                                 per_peer_sdma_base = max(16384, sdma_bytes // max(1, len(other_ranks)))
@@ -280,15 +289,18 @@ def build_comm_htr_bundle(
                                 lines.append("    WAITCNT 0 -1")
                             if next_r not in active_ranks:
                                 ext_events.append({"cycle": 800, "addr": hex(flag_self_va), "value": 1, "op": "set"})
+                    lines.append("    PHASE dispatch_wait")
                     lines.append(f"    LABEL spin_mori_{r}_{u}_{w}")
                     wait_cnt = len(other_ranks) if use_mesh else 1
                     lines.append(f"    CBR spin_mori_{r}_{u}_{w} wait=0x{flag_self_va:x} until={wait_cnt} op=ge")
                     lines.append("    BARRIER")
                     # Inter-kernel launch boundary gap (dispatch -> GEMM1/2 kernel launch)
-                    freq_ghz = 2.1 if cfg.hardware_id == "cdna3_mi300x_xgmi" else 2.4
+                    freq_ghz = float(hw.get("clock_ghz", 2.1 if cfg.hardware_id == "cdna3_mi300x_xgmi" else 2.4))
                     launch_gap_cyc = int(round(float(hw.get("kernel_launch_us", 7.0)) * freq_ghz * 1000.0))
+                    lines.append("    PHASE launch_gap_1")
                     lines.append(f"    NOP {launch_gap_cyc}")
                     # Phase 2: Staged GEMM1 + GEMM2 (starts only AFTER dispatch fence + barrier + kernel launch)
+                    lines.append("    PHASE moe_gemm")
                     lines.append(f"    LOOP {r_gemm_iters} 512")
                     lines.append(f"      LD 0x{WEIGHT_OFF + u * 4096 + w * 512:x} 4 nt")
                     lines.append("      WAITCNT 0 -1")
@@ -300,8 +312,10 @@ def build_comm_htr_bundle(
                     lines.append("    FENCE scope=agent sem=rel")
                     lines.append("    BARRIER")
                     # Inter-kernel launch boundary gap (GEMM1/2 -> combine kernel launch)
+                    lines.append("    PHASE launch_gap_2")
                     lines.append(f"    NOP {launch_gap_cyc}")
                     # Phase 3: Combine (P2P read or SDMA)
+                    lines.append("    PHASE combine_io")
                     if use_mesh:
                         if transport == "sdma" and w == 0:
                             per_peer_sdma_base = max(16384, sdma_bytes // max(1, len(other_ranks)))
@@ -344,6 +358,7 @@ def build_comm_htr_bundle(
                     lines.append("  WAVE")
                     if w % 2 == 0:
                         # Producer wave: put payload, advance peer head
+                        lines.append("    PHASE ring_put")
                         lines.append(f"    ST 0x{RING_BASE_OFF + (u * 16 + w) * LINE_BYTES:x} {payload_lines} sc0 peer={next_r} vc=lat")
                         lines.append(f"    {sync_fence}")
                         lines.append(f"    ATOMIC 0x{peer_head:x} 1 sc1 op=add dtype=i32 scope=system peer={next_r} signal=1 vc=lat")
@@ -352,8 +367,10 @@ def build_comm_htr_bundle(
                             ext_events.append({"cycle": 700, "addr": hex(head_addr_va), "value": 1, "op": "set"})
                     else:
                         # Consumer wave: wait on local head >= 1, consume, release tail
+                        lines.append("    PHASE ring_wait")
                         lines.append(f"    LABEL ring_wait_{r}_{u}_{w}")
                         lines.append(f"    CBR ring_wait_{r}_{u}_{w} wait=0x{head_addr_va:x} until=1 op=ge")
+                        lines.append("    PHASE ring_consume")
                         lines.append(f"    LD 0x{RING_BASE_OFF + (u * 16 + w) * LINE_BYTES:x} {payload_lines} sc0")
                         lines.append("    WAITCNT 0 -1")
                         lines.append("    MFMA 5 6 0 2")
@@ -395,24 +412,29 @@ def build_comm_htr_bundle(
                         for d in range(dirty_lines_per_wg):
                             lines.append(f"    ST 0x{LOCAL_ACT_OFF + (r * 64 + u * 8 + d) * LINE_BYTES:x} 1")
                     # Thread/wave 0 claims role ticket dynamically
+                    lines.append("    PHASE ticket_claim")
                     lines.append(
                         f"    CLAIM_TICKET 0x{ticket_addr:x} owner=role_owner_{r}_{u}_{w} "
                         f"producer=role_prod_{r}_{u}_{w} consumer=role_cons_{r}_{u}_{w} producers=2"
                     )
                     lines.append(f"    LABEL role_owner_{r}_{u}_{w}")
+                    lines.append("    PHASE dispatch_put")
                     lines.append(f"    ATOMIC 0x{ready_flag_peer:x} 1 sc1 op=add dtype=i32 scope=system peer={next_r} signal=1 vc=lat")
                     if next_r not in active_ranks:
                         ext_events.append({"cycle": 500, "addr": hex(ready_flag_self_va), "value": 1, "op": "set"})
                     lines.append(f"    BR claim_loop_{r}_{u}_{w}")
                     lines.append(f"    LABEL role_prod_{r}_{u}_{w}")
+                    lines.append("    PHASE dispatch_put")
                     lines.append(f"    ST 0x{SYMM_HEAP_OFF + u * 4 * LINE_BYTES:x} {max(2, payload_lines // 2)} {store_mod} peer={next_r} vc=lat".strip())
                     lines.append(f"    {sync_fence}")
                     lines.append(f"    ATOMIC 0x{ready_flag_peer:x} 1 sc1 op=add dtype=i32 scope=system peer={next_r} signal=1 vc=lat")
                     lines.append(f"    BR claim_loop_{r}_{u}_{w}")
                     lines.append(f"    LABEL role_cons_{r}_{u}_{w}")
+                    lines.append("    PHASE dispatch_wait")
                     lines.append(f"    LABEL spin_mm_{r}_{u}_{w}")
                     lines.append(f"    CBR spin_mm_{r}_{u}_{w} wait=0x{ready_flag_self_va:x} until=1 op=ge")
                     lines.append(f"    LABEL claim_loop_{r}_{u}_{w}")
+                    lines.append("    PHASE tile_gemm")
                     lines.append(
                         f"    CLAIM_TILE 0x{tile_cnt_addr:x} done=tile_done_{r}_{u}_{w} "
                         f"tiles={rank_tiles} stride=8192 xcd_stripe={1 if cfg.cu_placement == 'xcd_striped' else 0}"
@@ -426,6 +448,7 @@ def build_comm_htr_bundle(
                         lines.append("    MFMA 5 7 0 2")
                     lines.append(f"    BR claim_loop_{r}_{u}_{w}")
                     lines.append(f"    LABEL tile_done_{r}_{u}_{w}")
+                    lines.append("    PHASE epilogue_fence")
                     lines.append(f"    {sync_fence}")
                     lines.append("    WAITCNT 0 -1")
                     lines.append("    EXIT")
@@ -511,6 +534,7 @@ def build_comm_htr_bundle(
                     lines.append(f"WG gpu={r} xcd={xcd} vgprs=96 lds=32768 granularity=fine")
                     for w in range(min(4, waves_per_wg)):
                         lines.append("  WAVE")
+                        lines.append("    PHASE compute_gemm")
                         lines.append(f"    LOOP {gemm_iters} 256")
                         lines.append(f"      LD 0x{WEIGHT_OFF + (u * 4 + w) * 1024:x} 4 nt")
                         lines.append("      WAITCNT 0 -1")
@@ -520,6 +544,7 @@ def build_comm_htr_bundle(
                         lines.append("    BARRIER")
                         if u == 0 and w == 0:
                             lines.append(f"    NOP {max(500, int(float(hw.get('kernel_launch_us', 3.0)) * float(hw.get('clock_ghz', 2.4)) * 1000))}")
+                            lines.append("    PHASE ep_comm")
                             lines.append(f"    SDMA 0x{SYMM_HEAP_OFF:x} 0x{SYMM_HEAP_OFF:x} {comm_bytes} peer={next_r} vc=bulk")
                             lines.append("    SDMA_QUIET")
                         lines.append("    EXIT")
@@ -533,7 +558,9 @@ def build_comm_htr_bundle(
                     for w in range(min(4, waves_per_wg)):
                         lines.append("  WAVE")
                         if u == 0 and w == 0:
+                            lines.append("    PHASE ep_comm")
                             lines.append(f"    SDMA 0x{SYMM_HEAP_OFF:x} 0x{SYMM_HEAP_OFF:x} {comm_bytes} peer={next_r} vc=bulk")
+                        lines.append("    PHASE compute_gemm")
                         lines.append(f"    LOOP {gemm_iters} 256")
                         lines.append(f"      LD 0x{WEIGHT_OFF + (u * 4 + w) * 1024:x} 4 nt")
                         lines.append("      WAITCNT 0 -1")
@@ -559,6 +586,7 @@ def build_comm_htr_bundle(
                 for w in range(min(4, waves_per_wg)):
                     lines.append("  WAVE")
                     if u == 0 and w == 0 and kv_bytes > 0:
+                        lines.append("    PHASE kv_bg_io")
                         # Background bulk KV transfer saturating VC_BULK
                         for b in range(4):
                             lines.append(
@@ -566,6 +594,7 @@ def build_comm_htr_bundle(
                                 f"{kv_bytes} peer={next_r} vc=bulk"
                             )
                     # Latency-sensitive decode EP peer load/store (VC_LATENCY)
+                    lines.append("    PHASE ep_comm")
                     lines.append("    LOOP 4 128")
                     lines.append(f"      ST 0x{SYMM_HEAP_OFF + (u * 8 + w) * LINE_BYTES:x} 2 sc0 peer={next_r} vc=lat")
                     lines.append(f"      LD 0x{SYMM_HEAP_OFF + (u * 8 + w) * LINE_BYTES:x} 2 sc0 peer={next_r} vc=lat")
