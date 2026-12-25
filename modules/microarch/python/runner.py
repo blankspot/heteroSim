@@ -184,11 +184,12 @@ def parse_microarch_output(stdout: str, arch: str, mode: str, elapsed_host_s: fl
         r"\[FabricTopology\]\s+routes=(\d+)\s+remote reqs=(\d+)\s+\(stalled (\d+)\)\s+\|\s+"
         r"packets=(\d+)\s+tx_bytes=(\d+)\s+\|\s+credit_stall_cycles=(\d+)\s+queue_cycles=(\d+)\s+\|\s+"
         r"ecn_marks=(\d+)\s+cnp=(\d+)\s+pfc_frames=(\d+)\s+pfc_pause_cycles=(\d+)\s+\|\s+"
-        r"unrouted=(\d+)\s+\|\s+scoreboard_stall_cycles=(\d+)\s+\|\s+"
+        r"unrouted=(\d+)\s+\|\s+(?:fabric_extra_lat_cycles|scoreboard_stall_cycles)=(\d+)\s+\|\s+"
         r"fabric_makespan_cycle=(\d+)\s+\(shared clock cycle=(\d+)\)",
         stdout,
     )
     if m_ft:
+        _extra_lat = int(m_ft.group(13))
         fabric_telemetry["topology"] = {
             "routes": int(m_ft.group(1)),
             "remote_reqs": int(m_ft.group(2)),
@@ -202,7 +203,8 @@ def parse_microarch_output(stdout: str, arch: str, mode: str, elapsed_host_s: fl
             "pfc_frames": int(m_ft.group(10)),
             "pfc_pause_cycles": int(m_ft.group(11)),
             "unrouted": int(m_ft.group(12)),
-            "scoreboard_stall_cycles": int(m_ft.group(13)),
+            "fabric_extra_lat_cycles": _extra_lat,
+            "scoreboard_stall_cycles": _extra_lat,
             "fabric_makespan_cycle": int(m_ft.group(14)),
             "shared_clock_cycle": int(m_ft.group(15)),
         }
@@ -210,10 +212,11 @@ def parse_microarch_output(stdout: str, arch: str, mode: str, elapsed_host_s: fl
         m_fb = re.search(
             r"\[FabricFeedback\]\s+remote reqs=(\d+)\s+\(stalled (\d+)\)\s+\|\s+"
             r"packets=(\d+)\s+tx_bytes=(\d+)\s+\|\s+credit_stall_cycles=(\d+)\s+queue_cycles=(\d+)\s+\|\s+"
-            r"scoreboard_stall_cycles=(\d+)\s+\|\s+fabric_makespan_cycle=(\d+)\s+\(shared clock cycle=(\d+)\)",
+            r"(?:fabric_extra_lat_cycles|scoreboard_stall_cycles)=(\d+)\s+\|\s+fabric_makespan_cycle=(\d+)\s+\(shared clock cycle=(\d+)\)",
             stdout,
         )
         if m_fb:
+            _extra_lat = int(m_fb.group(7))
             fabric_telemetry["feedback"] = {
                 "remote_reqs": int(m_fb.group(1)),
                 "stalled_reqs": int(m_fb.group(2)),
@@ -221,7 +224,8 @@ def parse_microarch_output(stdout: str, arch: str, mode: str, elapsed_host_s: fl
                 "tx_bytes": int(m_fb.group(4)),
                 "credit_stall_cycles": int(m_fb.group(5)),
                 "queue_cycles": int(m_fb.group(6)),
-                "scoreboard_stall_cycles": int(m_fb.group(7)),
+                "fabric_extra_lat_cycles": _extra_lat,
+                "scoreboard_stall_cycles": _extra_lat,
                 "fabric_makespan_cycle": int(m_fb.group(8)),
                 "shared_clock_cycle": int(m_fb.group(9)),
             }

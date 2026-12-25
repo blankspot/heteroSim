@@ -17,7 +17,6 @@ import {
 } from '../utils/lockstepTimeline';
 import { formatFixed } from '../utils/simFormat';
 import { downloadArtifactViaFetch } from '../utils/download';
-import { useI18n } from '../i18n/I18nContext';
 import { CommBlockingSwimlane } from './CommBlockingSwimlane';
 import { CommWindowV3Panel } from './CommWindowV3Panel';
 
@@ -59,7 +58,6 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
   artifacts,
   onInspectArtifact,
 }) => {
-  const { lang, t } = useI18n();
 
   // Optional standalone run result when user launches a quick N-GPU lockstep run directly here
   const [standaloneReport, setStandaloneReport] = useState<LockstepLayerReport | null>(null);
@@ -196,7 +194,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-700" />
           <div>
             <div className="font-semibold">
-              {t('Cross-layer lockstep execution failed', '跨层连续锁步仿真执行失败')}
+              {'跨层连续锁步仿真执行失败'}
             </div>
             <div className="font-mono mt-0.5">{standaloneError}</div>
           </div>
@@ -210,16 +208,10 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
             <Layers className="w-5 h-5 text-rose-700 shrink-0 mt-0.5" />
             <div className="space-y-1">
               <h3 className="text-sm font-semibold text-slate-900">
-                {t(
-                  'Stage 4e · Arbitrary N-GPU Cross-Layer Continuous Real .co Lockstep',
-                  'Stage 4e · 任意 N 卡跨整层连续锁步真实 .co 仿真'
-                )}
+                {'Stage 4e · 任意 N 卡跨整层连续锁步真实 .co 仿真'}
               </h3>
               <p className="text-xs text-slate-600 leading-relaxed max-w-2xl">
-                {t(
-                  'Executes a full Transformer/MoE layer (MLA QKV → MLA Attn → AllReduce → Skewed FMoE → EP Combine) continuously in one C++ heterosim_cpu process across any N GPUs (2/4/8/16+). Preserves cross-kernel L2/MALL cache residency and propagates real straggler arrival skew into causal hardware barrier wait (stall_event).',
-                  '在单个 C++ heterosim_cpu 进程内连续执行完整 Transformer/MoE 层（MLA QKV → MLA Attn → AllReduce → 偏斜 FMoE → EP Combine），支持任意 N 卡（2/4/8/16+ 卡）。跨 kernel 保留 L2/MALL 缓存驻留，并将真实的慢卡到达偏斜连续传播至通信核的硬件因果等待 (stall_event)。'
-                )}
+                {'在单个 C++ heterosim_cpu 进程内连续执行完整 Transformer/MoE 层（MLA QKV → MLA Attn → AllReduce → 偏斜 FMoE → EP Combine），支持任意 N 卡（2/4/8/16+ 卡）。跨 kernel 保留 L2/MALL 缓存驻留，并将真实的慢卡到达偏斜连续传播至通信核的硬件因果等待 (stall_event)。'}
               </p>
             </div>
           </div>
@@ -227,35 +219,26 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-slate-100 text-xs">
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-1">
               <div className="font-mono text-[11px] font-semibold text-slate-900">
-                {t('Arbitrary N-GPU Topology', '任意 N 卡互联拓扑')}
+                {'任意 N 卡互联拓扑'}
               </div>
               <p className="text-slate-600">
-                {t(
-                  '2–8 GPUs run on intra-node xGMI mesh; 16+ GPUs auto-route over PCIe → NIC → Leaf → Spine with DCQCN & PFC.',
-                  '2–8 卡运行在机内 xGMI 全互联；16+ 卡自动构建跨机 PCIe → NIC → Leaf → Spine 路由与 DCQCN/PFC 流控。'
-                )}
+                {'2–8 卡运行在机内 xGMI 全互联；16+ 卡自动构建跨机 PCIe → NIC → Leaf → Spine 路由与 DCQCN/PFC 流控。'}
               </p>
             </div>
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-1">
               <div className="font-mono text-[11px] font-semibold text-slate-900">
-                {t('Real .co Static Peer + rocprofv3', '真实 .co 静态语义绑定 + rocprofv3')}
+                {'真实 .co 静态语义绑定 + rocprofv3'}
               </div>
               <p className="text-slate-600">
-                {t(
-                  'Disassembles bundled HSACO .co binaries with full registers/CFG and lifts symmetric-heap peer LD/ST, ATOMIC signals, and CBR wait.',
-                  '反汇编真实 HSACO .co 保留完整寄存器与控制流，并绑定跨卡对称堆访存、系统级原子信号与事件驱动等待。'
-                )}
+                {'反汇编真实 HSACO .co 保留完整寄存器与控制流，并绑定跨卡对称堆访存、系统级原子信号与事件驱动等待。'}
               </p>
             </div>
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-1">
               <div className="font-mono text-[11px] font-semibold text-slate-900">
-                {t('Warm L2/MALL & Clock Continuity', '跨算子热缓存与全局时钟连续')}
+                {'跨算子热缓存与全局时钟连续'}
               </div>
               <p className="text-slate-600">
-                {t(
-                  'Each GPU advances asynchronously via per-GPU Command Processor launch latency without zeroing clocks or flushing L2/MALL.',
-                  '每张 GPU 按独立的 CP/ACE 启动延迟异步推进到下一算子，仅失效 vL1，全程不重置时钟、不清空 L2/MALL。'
-                )}
+                {'每张 GPU 按独立的 CP/ACE 启动延迟异步推进到下一算子，仅失效 vL1，全程不重置时钟、不清空 L2/MALL。'}
               </p>
             </div>
           </div>
@@ -267,7 +250,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                 htmlFor="lockstep-standalone-gpus"
                 className="block text-[11px] font-medium text-slate-600 mb-1"
               >
-                {t('GPU Count (N)', '仿真卡数 (N)')}
+                {'仿真卡数 (N)'}
               </label>
               <div className="flex items-center gap-1">
                 {GPU_QUICK_COUNTS.map((n) => (
@@ -303,7 +286,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                 htmlFor="lockstep-standalone-layers"
                 className="block text-[11px] font-medium text-slate-600 mb-1"
               >
-                {t('Model Layers', '精仿层选择')}
+                {'精仿层选择'}
               </label>
               <select
                 id="lockstep-standalone-layers"
@@ -311,11 +294,11 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                 onChange={(e) => setLaunchLayersSpec(e.target.value)}
                 className="h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
               >
-                <option value="representative">{t('Representative (Dense+MoE)', '代表性异构层 (Dense+MoE)')}</option>
-                <option value="0">{t('Layer 0 (Dense)', '仅第 0 层 (Dense)')}</option>
-                <option value="3">{t('Layer 3 (MoE)', '仅第 3 层 (MoE)')}</option>
-                <option value="dense">{t('All Dense Layers', '全部 Dense 层')}</option>
-                <option value="all">{t('All Model Layers', '模型全部层')}</option>
+                <option value="representative">{'代表性异构层 (Dense+MoE)'}</option>
+                <option value="0">{'仅第 0 层 (Dense)'}</option>
+                <option value="3">{'仅第 3 层 (MoE)'}</option>
+                <option value="dense">{'全部 Dense 层'}</option>
+                <option value="all">{'模型全部层'}</option>
               </select>
             </div>
 
@@ -324,7 +307,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                 htmlFor="lockstep-standalone-phase"
                 className="block text-[11px] font-medium text-slate-600 mb-1"
               >
-                {t('Layer Phase', '执行阶段')}
+                {'执行阶段'}
               </label>
               <select
                 id="lockstep-standalone-phase"
@@ -342,7 +325,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                 htmlFor="lockstep-standalone-tokens"
                 className="block text-[11px] font-medium text-slate-600 mb-1"
               >
-                {t('Tokens / Rank', '单卡 Tokens')}
+                {'单卡 Tokens'}
               </label>
               <input
                 id="lockstep-standalone-tokens"
@@ -370,8 +353,8 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                   <Play className="w-3.5 h-3.5" />
                 )}
                 {runningStandalone
-                  ? t(`Running ${launchGpus}-GPU C++ Lockstep...`, `正在运行 ${launchGpus} 卡 C++ 锁步仿真...`)
-                  : t(`Run ${launchGpus}-GPU Lockstep Now`, `立即运行 ${launchGpus} 卡跨层锁步`)}
+                  ? `正在运行 ${launchGpus} 卡 C++ 锁步仿真...`
+                  : `立即运行 ${launchGpus} 卡跨层锁步`}
               </button>
             </div>
           </div>
@@ -390,13 +373,10 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
-                  {t(
-                    'Stage 4e · Multi-GPU Cross-Layer Continuous Lockstep Timeline',
-                    'Stage 4e · 多卡跨整层连续锁步真实 .co 时间轴'
-                  )}
+                  {'Stage 4e · 多卡跨整层连续锁步真实 .co 时间轴'}
                 </h3>
                 <div className="text-xs font-mono text-slate-500 mt-0.5 tabular-nums">
-                  {activeReport.gpu_arch.toUpperCase()} · {lang === 'zh' ? kpi.scaleLabelZh : kpi.scaleLabelEn} ·{' '}
+                  {activeReport.gpu_arch.toUpperCase()} · {kpi.scaleLabelZh} ·{' '}
                   {activeReport.phase}
                   {activeReport.selected_layers && activeReport.selected_layers.length > 0
                     ? ` · ${activeReport.selected_layers.length}L (${activeReport.selected_layers
@@ -459,7 +439,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
             <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 pt-3 border-t border-slate-100">
               <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md min-w-0">
                 <div className="text-[11px] text-slate-500 truncate">
-                  {t('Layer Total Latency', '整层连续耗时')}
+                  {'整层连续耗时'}
                 </div>
                 <div className="text-base font-bold font-mono text-rose-700 tabular-nums whitespace-nowrap mt-0.5">
                   {formatFixed(kpi.totalUs, 2)} µs
@@ -471,19 +451,19 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
 
               <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md min-w-0">
                 <div className="text-[11px] text-slate-500 truncate">
-                  {t('Max Arrival Skew', '最大跨卡到达偏斜')}
+                  {'最大跨卡到达偏斜'}
                 </div>
                 <div className="text-base font-bold font-mono text-amber-700 tabular-nums whitespace-nowrap mt-0.5">
                   {formatFixed(kpi.maxArrivalSkewUs, 2)} µs
                 </div>
                 <div className="text-[11px] font-mono text-slate-500 tabular-nums truncate">
-                  {t('Avg wait', '平均等待')} {formatFixed(kpi.totalEventWaitUs, 2)} µs
+                  {'平均等待'} {formatFixed(kpi.totalEventWaitUs, 2)} µs
                 </div>
               </div>
 
               <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md min-w-0">
                 <div className="text-[11px] text-slate-500 truncate">
-                  {t('Cross-Kernel L2/MALL', '跨算子 L2/MALL 命中')}
+                  {'跨算子 L2/MALL 命中'}
                 </div>
                 <div className="text-base font-bold font-mono text-emerald-700 tabular-nums whitespace-nowrap mt-0.5">
                   {formatFixed(kpi.crossKernelCacheHitPct, 1)}%
@@ -496,7 +476,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
 
               <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md min-w-0">
                 <div className="text-[11px] text-slate-500 truncate">
-                  {t('Real .co Provenance', '真实 .co 溯源覆盖')}
+                  {'真实 .co 溯源覆盖'}
                 </div>
                 <div className="text-base font-bold font-mono text-slate-900 tabular-nums whitespace-nowrap mt-0.5">
                   {kpi.realCoKernels} / {kpi.kernelCount}
@@ -504,21 +484,21 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                 <div className="text-[11px] font-mono text-slate-500 tabular-nums truncate">
                   {kpi.rocprofKernels > 0
                     ? `${kpi.rocprofKernels} rocprofv3`
-                    : t('Static peer + CFG', '静态语义 + CFG')}
+                    : '静态语义绑定'}
                 </div>
               </div>
 
               <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md min-w-0">
                 <div className="text-[11px] text-slate-500 truncate">
-                  {t('Cluster Scale', '仿真集群规模')}
+                  {'仿真集群规模'}
                 </div>
                 <div className="text-base font-bold font-mono text-slate-900 tabular-nums whitespace-nowrap mt-0.5">
                   {activeReport.num_gpus}G · {activeReport.num_nodes}N
                 </div>
                 <div className="text-[11px] font-mono text-slate-500 tabular-nums truncate">
                   {activeReport.multi_node
-                    ? t('Scale-Out Fabric', '跨机 Scale-Out')
-                    : t('Intra-Node xGMI', '机内 xGMI')}{' '}
+                    ? '跨机 Scale-Out'
+                    : '机内 xGMI'}{' '}
                   · {formatFixed(activeReport.host_ms, 0)} ms
                 </div>
               </div>
@@ -541,18 +521,15 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                 >
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <span className="font-semibold text-emerald-900">
-                      {t('Closed-Loop L4 Feedback Active', '已闭环接入 L4 Serving · 影响最终结果')}
+                      {'已闭环接入 L4 Serving · 影响最终结果'}
                     </span>
                     <span className="text-emerald-800/80 text-[11px]">
-                      {t(
-                        'Heuristic L2 discount stripped (zero double-counting); continuous barrier skew & L2/MALL hit rate applied to L4 steps.',
-                        '已剥离启发式 L2 折扣（零重复计费），并将连续跨卡到达偏斜与 L2/MALL 驻留直接计入 L4 步长。'
-                      )}
+                      {'已剥离启发式 L2 折扣（零重复计费），并将连续跨卡到达偏斜与 L2/MALL 驻留直接计入 L4 步长。'}
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums text-emerald-950 shrink-0">
                     <span>
-                      {t('Step Δ:', '单步变化:')}{' '}
+                      {'单步变化:'}{' '}
                       <strong>
                         {deltaPct >= 0 ? '+' : ''}
                         {formatFixed(deltaPct, 2)}% ({deltaUs >= 0 ? '+' : ''}
@@ -560,15 +537,15 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                       </strong>
                     </span>
                     <span>
-                      {t('Skew +:', '偏斜增量:')}{' '}
+                      {'偏斜增量:'}{' '}
                       <strong>+{formatFixed(skewUs, 1)} µs</strong>
                     </span>
                     <span>
-                      {t('L2/MALL -:', '缓存节省:')}{' '}
+                      {'缓存节省:'}{' '}
                       <strong>-{formatFixed(l2SavedUs, 1)} µs</strong>
                     </span>
                     <span className="text-emerald-800">
-                      {steps} {t('steps', '步')} · {calls} {t('runs', '次仿真')} / {hits} {t('hits', '命中')}
+                      {steps} {'步'} · {calls} {'次仿真'} / {hits} {'命中'}
                     </span>
                   </div>
                 </div>
@@ -579,7 +556,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
             <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-[11px] text-slate-500">
-                  {t('Quick re-simulate scale:', '快速切换规模重跑：')}
+                  {'快速切换规模重跑：'}
                 </span>
                 {GPU_QUICK_COUNTS.map((n) => (
                   <button
@@ -597,7 +574,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                 ))}
                 <input
                   type="number"
-                  aria-label={t('Custom GPU count', '自定义卡数')}
+                  aria-label={'自定义卡数'}
                   min={2}
                   max={64}
                   value={launchGpus}
@@ -618,12 +595,12 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                     <Play className="w-3 h-3" />
                   )}
                   {runningStandalone
-                    ? t('Running...', '运行中...')
-                    : t(`Run ${launchGpus}G`, `运行 ${launchGpus} 卡`)}
+                    ? '运行中...'
+                    : `运行 ${launchGpus} 卡`}
                 </button>
               </div>
               <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                {t('Remote fabric lines:', '跨卡远程访存行：')}{' '}
+                {'跨卡远程访存行：'}{' '}
                 {activeReport.total_remote_lines.toLocaleString()}
               </span>
             </div>
@@ -634,13 +611,10 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
             <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5">
               <div>
                 <h4 className="text-sm font-semibold text-slate-900">
-                  {t('Multi-GPU Continuous Execution Gantt', '多卡连续执行甘特图')}
+                  {'多卡连续执行甘特图'}
                 </h4>
                 <div className="text-[11px] text-slate-500">
-                  {t(
-                    'Click any kernel bar to inspect exact cycles, L2/MALL cache continuity, and stall_event sync wait.',
-                    '点击任意算子执行条可查看精确周期、跨算子 L2/MALL 命中与硬件因果同步等待 (stall_event)。'
-                  )}
+                  {'点击任意算子执行条可查看精确周期、跨算子 L2/MALL 命中与硬件因果同步等待 (stall_event)。'}
                 </div>
               </div>
 
@@ -648,7 +622,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 {layout.nodes.length > 1 && (
                   <select
-                    aria-label={t('Filter by node', '按节点筛选')}
+                    aria-label={'按节点筛选'}
                     value={nodeFilter === 'all' ? 'all' : String(nodeFilter)}
                     onChange={(e) =>
                       setNodeFilter(e.target.value === 'all' ? 'all' : Number(e.target.value))
@@ -656,11 +630,11 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                     className="h-8 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-800"
                   >
                     <option value="all">
-                      {t(`All Nodes (${layout.nodes.length})`, `全部节点 (${layout.nodes.length})`)}
+                      {`全部节点 (${layout.nodes.length})`}
                     </option>
                     {layout.nodes.map((n) => (
                       <option key={n} value={String(n)}>
-                        {t(`Node ${n}`, `节点 ${n}`)}
+                        {`节点 ${n}`}
                       </option>
                     ))}
                   </select>
@@ -670,16 +644,16 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
-                    aria-label={t('Filter GPU range', '筛选 GPU 范围')}
+                    aria-label={'筛选 GPU 范围'}
                     value={gpuQuery}
                     onChange={(e) => setGpuQuery(e.target.value)}
-                    placeholder={t('GPU e.g. 0-7, 15', '筛选如 0-7, 15')}
+                    placeholder={'筛选如 0-7, 15'}
                     className="h-8 w-36 pl-7 pr-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-800 placeholder:text-slate-400"
                   />
                 </div>
 
                 <select
-                  aria-label={t('Timeline zoom', '时间轴缩放')}
+                  aria-label={'时间轴缩放'}
                   value={String(zoom)}
                   onChange={(e) => setZoom(Number(e.target.value) || 1)}
                   className="h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-800"
@@ -697,11 +671,11 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
               <div className="flex flex-wrap items-center gap-4">
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-3 h-2.5 rounded-xs bg-slate-800 inline-block" />
-                  {t('Compute Kernel (.co)', '计算算子 (.co)')}
+                  {'计算算子 (.co)'}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-3 h-2.5 rounded-xs bg-rose-700 inline-block" />
-                  {t('Comm Kernel Active (.co)', '通信算子执行 (.co)')}
+                  {'通信算子执行 (.co)'}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span
@@ -711,18 +685,15 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                         'repeating-linear-gradient(135deg, #f59e0b 0, #f59e0b 3px, #fef3c7 3px, #fef3c7 6px)',
                     }}
                   />
-                  {t('Sync Spin-Wait (stall_event)', '硬件同步等待 (stall_event)')}
+                  {'硬件同步等待 (stall_event)'}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-3 h-2.5 rounded-xs bg-slate-300 inline-block" />
-                  {t('CP/ACE Launch', 'CP/ACE 启动延迟')}
+                  {'CP/ACE 启动延迟'}
                 </span>
               </div>
               <span className="font-mono text-slate-500 tabular-nums">
-                {t(
-                  `Showing ${layout.visibleGpuCount} / ${layout.totalGpuCount} GPUs`,
-                  `显示 ${layout.visibleGpuCount} / ${layout.totalGpuCount} 卡`
-                )}
+                {`显示 ${layout.visibleGpuCount} / ${layout.totalGpuCount} 卡`}
               </span>
             </div>
 
@@ -735,7 +706,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                 {/* Time Axis Ticks */}
                 <div className="flex items-center text-[10px] font-mono text-slate-500 tabular-nums pb-1 border-b border-slate-200">
                   <div className="w-24 shrink-0 pr-2 text-slate-600 font-semibold">
-                    {t('GPU / Node', 'GPU / 节点')}
+                    {'GPU / 节点'}
                   </div>
                   <div className="flex-1 flex items-center justify-between">
                     {layout.ticksUs.map((tick, idx) => (
@@ -743,14 +714,14 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                     ))}
                   </div>
                   <div className="w-16 shrink-0 pl-2 text-right text-slate-500">
-                    {t('Wait µs', '等待 µs')}
+                    {'等待 µs'}
                   </div>
                 </div>
 
                 {/* GPU Rows */}
                 {layout.rows.length === 0 ? (
                   <div className="py-8 text-center text-xs text-slate-500">
-                    {t('No GPUs match the current filter.', '当前筛选条件未匹配到任何 GPU。')}
+                    {'当前筛选条件未匹配到任何 GPU。'}
                   </div>
                 ) : (
                   <div className="divide-y divide-slate-100 max-h-[420px] overflow-y-auto">
@@ -859,14 +830,14 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                     onClick={() => setSelectedSegKey(null)}
                     className="text-xs text-slate-500 hover:text-slate-900"
                   >
-                    {t('Close', '关闭')}
+                    {'关闭'}
                   </button>
                 </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 text-xs font-mono tabular-nums">
                   <div className="p-2 bg-white border border-slate-200 rounded">
                     <div className="font-sans text-[10px] text-slate-500">
-                      {t('Start → End (µs)', '起止时间 (µs)')}
+                      {'起止时间 (µs)'}
                     </div>
                     <div className="font-semibold text-slate-900 mt-0.5">
                       {selectedSegment.startUs.toFixed(2)} → {selectedSegment.endUs.toFixed(2)}
@@ -874,7 +845,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                   </div>
                   <div className="p-2 bg-white border border-slate-200 rounded">
                     <div className="font-sans text-[10px] text-slate-500">
-                      {t('Duration / Launch', '耗时 / 启动')}
+                      {'耗时 / 启动'}
                     </div>
                     <div className="font-semibold text-slate-900 mt-0.5">
                       {selectedSegment.durUs.toFixed(2)} µs / {selectedSegment.record.launch_overhead_cycles} cyc
@@ -882,7 +853,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                   </div>
                   <div className="p-2 bg-white border border-slate-200 rounded">
                     <div className="font-sans text-[10px] text-slate-500">
-                      {t('Sync Wait (stall_event)', '同步等待 (stall_event)')}
+                      {'同步等待 (stall_event)'}
                     </div>
                     <div className="font-semibold text-amber-700 mt-0.5">
                       {selectedSegment.waitUs.toFixed(2)} µs ({(selectedSegment.record.stall_event ?? 0).toLocaleString()} cyc)
@@ -890,7 +861,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                   </div>
                   <div className="p-2 bg-white border border-slate-200 rounded">
                     <div className="font-sans text-[10px] text-slate-500">
-                      {t('L2 / MALL / HBM', 'L2 / MALL / HBM')}
+                      {'L2 / MALL / HBM'}
                     </div>
                     <div className="font-semibold text-emerald-700 mt-0.5">
                       {(selectedSegment.record.l2_hit ?? 0).toLocaleString()} / {(selectedSegment.record.ic_hit ?? 0).toLocaleString()} /{' '}
@@ -899,7 +870,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                   </div>
                   <div className="p-2 bg-white border border-slate-200 rounded">
                     <div className="font-sans text-[10px] text-slate-500">
-                      {t('Remote Lines / CTAs', '远程行 / 完成 WG')}
+                      {'远程行 / 完成 WG'}
                     </div>
                     <div className="font-semibold text-slate-900 mt-0.5">
                       {(selectedSegment.record.remote ?? 0).toLocaleString()} / {selectedSegment.record.ctas_completed ?? 0}
@@ -907,7 +878,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                   </div>
                   <div className="p-2 bg-white border border-slate-200 rounded">
                     <div className="font-sans text-[10px] text-slate-500">
-                      {t('VMCNT / Fence / MFMA', 'VMCNT / Fence / MFMA')}
+                      {'VMCNT / Fence / MFMA'}
                     </div>
                     <div className="font-semibold text-slate-900 mt-0.5">
                       {(selectedSegment.record.stall_vmcnt ?? selectedSegment.record.stall_vmem ?? 0).toLocaleString()} /{' '}
@@ -926,14 +897,14 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
             fallbackLockstep={activeReport}
           />
 
-          {/* Hybrid Comm-Window v3: XCD-IOD Affinity, Warp Specialization & Layer Fitting */}
-          <CommWindowV3Panel report={activeCommWindow} />
+          {/* Unified Stage 4e XCD-IOD Affinity & Warp Specialization (or Legacy Comm-Window v3) */}
+          <CommWindowV3Panel report={activeCommWindow} lockstepReport={activeReport} />
 
           {/* Per-Kernel Cross-Layer Summary Table */}
           <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
               <h4 className="text-sm font-semibold text-slate-900">
-                {t('Per-Kernel Cross-Layer Provenance & Skew Summary', '跨层算子溯源、偏斜与缓存汇总表')}
+                {'跨层算子溯源、偏斜与缓存汇总表'}
               </h4>
               <span className="text-xs font-mono text-slate-500 tabular-nums">
                 {activeReport.kernels.length} kernel(s)
@@ -946,19 +917,19 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                     <th className="py-2 px-3 font-medium">Kernel</th>
                     <th className="py-2 px-2 font-medium">.co Binary / Binding</th>
                     <th className="py-2 px-2 font-medium text-right">
-                      {t('Arrival Skew (µs)', '到达偏斜 (µs)')}
+                      {'到达偏斜 (µs)'}
                     </th>
                     <th className="py-2 px-2 font-medium text-right">
-                      {t('Med / Max (µs)', '中位 / 最大 (µs)')}
+                      {'中位 / 最大 (µs)'}
                     </th>
                     <th className="py-2 px-2 font-medium text-right">
-                      {t('L2/MALL Hit', 'L2/MALL 命中')}
+                      {'L2/MALL 命中'}
                     </th>
                     <th className="py-2 px-2 font-medium text-right">
-                      {t('Avg Sync Wait', '平均同步等待')}
+                      {'平均同步等待'}
                     </th>
                     <th className="py-2 px-3 font-medium text-right">
-                      {t('Payload / Rank', '单卡载荷')}
+                      {'单卡载荷'}
                     </th>
                   </tr>
                 </thead>

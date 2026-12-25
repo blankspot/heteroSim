@@ -121,19 +121,19 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
       {/* Header */}
       <div className="pb-2 border-b border-slate-100">
         <div className="text-xs font-semibold text-slate-900">
-          L1 Microarchitecture: Compute Silicon &amp; IO Fabric
+          L1 微架构：计算芯片与互联网络（IO / Fabric）
         </div>
         <div className="text-[11px] text-slate-500">
-          Configure predefined or custom GPU architecture and scale-up/scale-out links.
+          配置预置或自定义 GPU 微架构参数，以及节点内/跨节点互联拓扑与链路特性。
         </div>
       </div>
 
       {/* 3-Tab Submenu inside L1 */}
       <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg">
         {[
-          { id: 'compute' as const, label: 'Compute GPU', icon: Cpu },
-          { id: 'io' as const, label: 'IO / Fabric', icon: Network },
-          { id: 'flags' as const, label: 'Sim Flags', icon: Settings2 },
+          { id: 'compute' as const, label: '计算微架构', icon: Cpu },
+          { id: 'io' as const, label: 'IO / 互联网络', icon: Network },
+          { id: 'flags' as const, label: '引擎参数', icon: Settings2 },
         ].map((t) => {
           const Icon = t.icon;
           const active = subTab === t.id;
@@ -169,7 +169,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Predefined GPU Model
+              预置硬件型号
             </button>
             <button
               type="button"
@@ -1066,62 +1066,42 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
       {/* ==================== SUB-TAB 3: SIMULATOR ENGINE FLAGS ==================== */}
       {subTab === 'flags' && (
         <div className="space-y-3.5">
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label htmlFor="l1-backend" className="block text-xs font-medium text-slate-700 mb-1">
-                Execution Backend
-              </label>
-              <select
-                id="l1-backend"
-                value={config.backend}
-                onChange={(e) =>
-                  onConfigChange({
-                    ...config,
-                    backend: 'cpu',
-                  })
-                }
-                className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              硬件机理校准（Empirical Calibration）
+            </label>
+            <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 rounded-md h-9 max-w-xs">
+              <button
+                type="button"
+                onClick={() => onConfigChange({ ...config, no_cal: false })}
+                className={`text-xs font-medium rounded ${
+                  !config.no_cal ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500'
+                }`}
               >
-                <option value="cpu">cpu (heterosim_cpu OpenMP)</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Empirical Calibration
-              </label>
-              <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 rounded-md h-9">
-                <button
-                  type="button"
-                  onClick={() => onConfigChange({ ...config, no_cal: false })}
-                  className={`text-xs font-medium rounded ${
-                    !config.no_cal ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500'
-                  }`}
-                >
-                  with-cal
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onConfigChange({ ...config, no_cal: true })}
-                  className={`text-xs font-medium rounded ${
-                    config.no_cal ? 'bg-slate-900 text-white' : 'text-slate-500'
-                  }`}
-                >
-                  no-cal
-                </button>
-              </div>
+                启用校准 (with-cal)
+              </button>
+              <button
+                type="button"
+                onClick={() => onConfigChange({ ...config, no_cal: true })}
+                className={`text-xs font-medium rounded ${
+                  config.no_cal ? 'bg-slate-900 text-white' : 'text-slate-500'
+                }`}
+              >
+                关闭校准 (no-cal)
+              </button>
             </div>
           </div>
 
           <div>
             <label htmlFor="l1-calfile" className="block text-xs font-medium text-slate-700 mb-1">
-              Calibration JSON Path (<code className="font-mono text-[11px]">--cal-file</code>)
+              校准 JSON 路径 (<code className="font-mono text-[11px]">--cal-file</code>)
             </label>
             <input
               id="l1-calfile"
               type="text"
               value={config.cal_file}
               onChange={(e) => onConfigChange({ ...config, cal_file: e.target.value })}
-              placeholder="Default: modules/microarch/config/calibration.json"
+              placeholder="默认: modules/microarch/config/calibration.json"
               className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
             />
           </div>
@@ -1129,7 +1109,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label htmlFor="l1-threads" className="block text-xs font-medium text-slate-700 mb-1">
-                OpenMP Threads / Worker (0 = auto)
+                单 Worker OpenMP 线程数（0 = 自动）
               </label>
               <input
                 id="l1-threads"
@@ -1145,7 +1125,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
             </div>
             <div>
               <label htmlFor="l1-workers" className="block text-xs font-medium text-slate-700 mb-1">
-                Concurrent Workers (0 = auto)
+                并发 Worker 数（0 = 自动）
               </label>
               <input
                 id="l1-workers"
@@ -1163,8 +1143,8 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
 
           {catalog.host_resources && (
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-md text-[11px] font-mono text-slate-600">
-              Auto-tuned host baseline: {catalog.host_resources.summary} · binary{' '}
-              {catalog.has_heterosim_cpu ? 'ready' : 'auto-builds on first cycle run'}
+              宿主机自动调优基线: {catalog.host_resources.summary} · 引擎二进制{' '}
+              {catalog.has_heterosim_cpu ? '已就绪 (heterosim_cpu)' : '首次 Cycle 运行时自动编译'}
             </div>
           )}
         </div>

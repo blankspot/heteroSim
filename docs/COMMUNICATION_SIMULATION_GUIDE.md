@@ -114,11 +114,11 @@ flowchart TD
 | 维度 | 本项目当前实现 | 真实 ROCm / MI300X 运行 | 影响 |
 | :--- | :--- | :--- | :--- |
 | **Inline 量化/解量化微架构** | QuickReduce codec 简化为 `_glue_stream(codec_bytes, valu_per_line)` 带宽流估算 | 真实 TwoShot QuickReduce 在寄存器内与 peer read/write、LDS 归约高度融合，并涉及 bit-pack/unpack 与 scale 计算 | 高精度下 codec 与通信的真实重叠可能被高估或低估（串行相加偏保守） |
-| **真实 `.co` 指令流 vs 合成 `.htr`** | `full-cycle` 闭环已接入真实 `allreduce_rmsnorm` `.co` 提取本卡底盘 `T_local_4b4c`；`deep-cycle` / `scalar` 端到端默认走合成 `comm_allreduce_*.htr` | 实际执行 AITER/ROCm 编译器生成的真实寄存器分配、unroll、barrier 与 `buffer_load/global_store` 序列 | 非闭环模式下忽略真实 SGPR/VGPR occupancy 与指令发射气泡 |
+| **真实 `.co` 指令流 vs 合成 `.htr`** | `full-cycle` 统一 Stage 4e 跨层锁步直接反汇编真实 `.co`（含 XCD→IOD 排队、Warp Specialization 与 QuickReduce 线速压缩）；关闭锁步（`--no-lockstep-layer`）时回退至 4b/4c/4d 闭环；`full-fast` 走解析/标量估算 | 实际执行 AITER/ROCm 编译器生成的真实寄存器分配、unroll、barrier 与 `buffer_load/global_store` 序列 | 解析模式下忽略真实 SGPR/VGPR occupancy 与指令发射气泡 |
 | **CU / Wave 调度阈值** | `cycle_oracle.py` 在 `<=256KB/512KB` 和 `<=1MB` 处用阈值切换 `cus_per_gpu` / `cus_per_peer`（4→8）；`io_oracle_mixin.py` 与 `microscope.py` 在 `512 KB` 切换 `1stage`/`2stage` | 真实 SGLang/AITER 按 tuning table 与 GPU 型号动态选取 block/warp/vector 宽度 | 在 `512 KB` / `1 MB` 阈值附近可能出现小幅阶跃 |
-| **通信拓扑模式** | `sim_scale="full"` 已升级为对全部 `N-1` 个 peer 的全互连 mesh 信号握手与拉取（`mesh_all_to_all=True`）；仅 `sim_scale="fast"` 保留轻量化环握手 | 真实 OneShot/TwoShot AllReduce 对全部 `N-1` 个 peer 并发做信号同步与拉取 | `full-cycle` 下已真实建模多对多并发同步尾延迟与 scoreboard 争用；`fast` 仍偏轻量 |
-| **载荷缩放** | `comm_htr_builder.py` 的 `payload_lines` 上限在 `sim_scale="full"` 下为 `32`（`fast` 为 `16`，用于提炼同步/围栏与全互连争用开销，线速大载荷由 `L2IoEngine` 报文级仿真承担） | 真机按实际激活字节数全程跑完 | `microarch` 单独看 4d `wall_us` 时不能等价为大包端到端耗时，需以 `io_oracle_mixin` 的 `T_fabric`（及 `full-cycle` 闭环公式）为准 |
-| **跨节点与 RoCEv2** | `n_total > gpn` 时退化为解析 RDMA 模型叠加单节点 xGMI | 真实多机含 NIC queue pair、PFC/DCQCN 实时闭环反馈、交换机微突发拥塞 | 多机尾延迟（P99）和拥塞退化不如单机贴近真机 |
+| **通信拓扑模式** | `full-cycle` 统一 Stage 4e 与 `sim_scale="full"` 均对全部 `N-1` 个 peer 建模全互连 mesh 信号握手、精确每 IOD 物理链路带宽（`2/2/2/1` 或 `4/3`）与跨机 PCIe→NIC→Leaf→Spine 路由 | 真实 OneShot/TwoShot AllReduce 对全部 `N-1` 个 peer 并发做信号同步与拉取 | `full-cycle` 下已真实建模多对多并发同步尾延迟与 IOD 端口争用；`fast` 仍偏轻量 |
+| **载荷缩放** | Stage 4e 默认采用每 XCD 代表 CTA + 全量 `io_scale` 注入（可加 `--lockstep-full-grid` 关闭代表缩放跑全网格）；`comm_htr_builder.py` 的 `payload_lines` 上限在 `sim_scale="full"` 下为 `32`（`fast` 为 `16`） | 真机按实际激活字节数全程跑完 | 需要最高微架构忠实度且算力充足时，可显式开启 `--lockstep-full-grid` |
+| **跨节点与 RoCEv2** | Stage 4e 在 `num_gpus > gpus_per_node` 时自动生成跨机 fabric 路由并保持连续多机锁步；`full-fast` / 回退路径采用解析 RDMA 模型叠加单节点 xGMI | 真实多机含 NIC queue pair、PFC/DCQCN 实时闭环反馈、交换机微突发拥塞 | 多机尾延迟（P99）和拥塞退化在 `full-cycle` 锁步下较解析模型更贴近真机 |
 
 ---
 
@@ -156,10 +156,10 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **二进制保真度（MegaMoE/FlyDSL）** | 镜像无预编译 fatbin，MegaMoE 完全使用手写/合成的 `.htr` 抽象模板 | 运行时经 FlyDSL MLIR→LLVM→AMDGPU 编译出真实融合核，含真实指令排布与寄存器压力 | MegaMoE 只能用于**定性/机制对比**（持久化 vs 分阶段、WT vs Release Fence、倾斜鲁棒性），不能替代真机绝对周期 |
 | **MORI `.co` 来源与编译差异** | 由 `hsim_image_ingest.py` 在 CPU 容器内调用 `hipcc --genco -g` 编出（`-g` 带 DWARF 便于提取 Comm-IR） | 真机运行时不带 `-g` 或使用特定 ROCm/架构优化标志及动态模板特化 | `-g` 会改变寄存器分配与指令调度；且 `cfg_inspector` 对 579 BB 的 Combine 核将嵌套辅助回边封顶 `×1` |
-| **载荷采样与 8 卡保真度** | `full-cycle` 下 8 卡 multi-GPU 运行在 **`fidelity="cycle"` + 真全互连 all-to-all mesh**（`payload_lines <= 32`，`ev_timeouts == 0`），`sync_overhead_us` 已改为 `0.5/0.5` 对称分摊以消除小包 `fp8` dispatch 固定屏障低估；`deep-cycle` 为提速仍使用 `fidelity="fast"` + `payload_lines <= 16` | 真机在 8 卡上完整传输 `0.1–470 MB` 激活，伴随真实的 HBM FR-FCFS、L2/MALL 争用和完整指令级流水停顿 | 大载荷下的端到端线速耗时仍由 `L2IoEngine` 报文级仿真补足；若宿主机内存受限（如 4 GB），可通过 `HETEROSIM_MEM_BUDGET_GB` 串行调度避免 OOM |
+| **载荷采样与多卡保真度** | `full-cycle` 默认由统一 Stage 4e 连续多卡锁步覆盖（含跨 kernel 持久化 IOD 队列、独立 IO 窗口与 MORI Warp Specialization），并跳过重复逐 op strict 通信；`--no-lockstep-layer` 下回退至 4b/4c/4d 闭环 | 真机在多卡上完整传输 `0.1–470 MB` 激活，伴随真实的 HBM FR-FCFS、L2/MALL 争用和完整指令级流水停顿 | 若宿主机内存受限（如 4 GB），可通过 `HETEROSIM_MEM_BUDGET_GB` 串行调度避免 OOM |
 | **TBO / Co-Sim 默认关闭** | `inferencex_dsr1_mi300x_sglang_v0519.json` 为 `mori_overlap_mode="serial"` 且未开 `tbo_enabled`，因此默认 `cosim_calls=0` | 若生产部署开启 TBO/DBO 或多流 overlap，通信与计算会显著重叠 | 对比开启了 TBO 的实测数据时，必须在 profile 中显式开启 `tbo_enabled` 与 `mori_overlap_mode="tbo-sdma"` |
 | **路由倾斜与 EPLB 时序** | 使用 Zipf / Hot-Experts（4@75%）合成路由表；`rank_recv_tokens` 决定 `r_gemm_iters` 的 `skew_mult` | 真实模型按层、按输入文本动态产生 token→expert 分布，且 EPLB 按周期重排副本 | 无法逐 token 复现某个特定 prompt 的真实专家热点，仅反映统计分布下的负载不均 |
-| **单卡 4b/4c 与 8 卡 4d 的边界** | 4b/4c 为单卡视角（`mi300x-hf`），没有真实 8 卡对等拥塞；4d 为 8 卡统一时钟但采用合成阶段模板 | 真机单次 kernel 执行同时承受本卡 CU/HBM 争用和 8 卡 xGMI fabric 拥塞 | `deep-cycle` 旁路下声明 `sidecar_observation_only`；`full-cycle` 闭环仅取 4b/4c 的 `--zero-io-limit 1` 本卡底盘与 4d+packet 的 `T_fabric` 通过 `max + beta_serial * min` 组合，严禁简单相加 |
+| **单卡 4b/4c 与多卡 4d/4e 的边界** | 4b/4c 为单卡视角（`mi300x-hf`），无多卡对等拥塞；Stage 4e 为统一时钟多卡连续整层锁步真值 | 真机单次 kernel 执行同时承受本卡 CU/HBM 争用和多卡 xGMI/NIC fabric 拥塞 | `full-cycle` 统一 Stage 4e 覆盖阶段下不再重复叠加 4b/4c/4d 通信耗时；MegaMoE 融合层整块替换 FFN+Comm 零双计 |
 | **Launch 参数与 `waves_per_cu`** | `cfg_inspector`（4b）与 `orchestrator/microscope.py`（4c）在 `fidelity="cycle"` 或 `waves_per_cta > 8` 时均已自动映射至 `mi300x-hf` / `mi355x-hf`（32 waves/CU），完整保留 `warps=10/16`；仅 `fast` 模式（8 waves/CU）下对自动解析值封顶 | 真实 MI300X 支持按 VGPR/LDS 占用动态驻留更多 waves | 高 wave 通信核（`warps=10/16`）请始终使用 `fidelity="cycle"`（`full-cycle` 默认） |
 
 ---

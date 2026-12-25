@@ -21,7 +21,7 @@ struct IMemBackend {
   virtual void advance(const std::vector<MemReq>& new_reqs, uint32_t boundary,
                        std::vector<Done>& done) = 0;
   virtual size_t pending() const = 0;
-  virtual void reset_clocks_preserve_tags() = 0;
+  virtual void reset_clocks_preserve_tags(uint64_t prev_end_cycle = 0ull) = 0;
   // P2: attach atomic metadata (op / dtype / scope / Infinity-Fabric atomic-unit eligibility) to a
   // remote atomic request so the fabric can model IF atomic RMW serialization.
   virtual void annotate_atomic(uint64_t gseq, uint8_t op, uint8_t dtype, uint8_t scope, bool if_unit) {
@@ -41,6 +41,8 @@ struct IMemBackend {
   }
   // Optional per-GPU fabric counter snapshot (implemented by FabricFeedbackBackend).
   virtual const std::vector<GpuFabricCounters>* gpu_fabric_counters() const { return nullptr; }
+  // Reset per-kernel IO time window for `gpu` without clearing cumulative tx_bytes/queue_cycles.
+  virtual void reset_gpu_io_window(int /*gpu*/) {}
 };
 
 struct StateSizes {
@@ -95,7 +97,7 @@ class CpuBackend : public IMemBackend {
   }
   size_t pending() const override { return pool_.size(); }
   const char* name() const override { return "cpu-reference"; }
-  void reset_clocks_preserve_tags() override {
+  void reset_clocks_preserve_tags(uint64_t /*prev_end_cycle*/ = 0ull) override {
     for (auto& ln : l2_) { ln.ready = 0u; ln.last_use &= DIRTY_BIT; }
     for (auto& ln : ic_) { ln.ready = 0u; ln.last_use &= DIRTY_BIT; }
     for (auto& bk : banks_) { bk.free_at = 0u; bk.last = 0u; bk.last_wr = 0u; bk.act_t = 0u; bk.hit_streak = 0u; }
@@ -412,23 +414,38 @@ class FabricFeedbackBackend : public IMemBackend {
   TopologyFabric* topology_fabric() const { return topo_; }
   const char* name() const override { return topo_ ? "cpu-reference+fabric-topology" : "cpu-reference+fabric-feedback"; }
   size_t pending() const override { return inner_ ? inner_->pending() : 0; }
-  void reset_clocks_preserve_tags() override {
+  void reset_clocks_preserve_tags(uint64_t prev_end_cycle = 0ull) override {
     std::lock_guard<std::mutex> lk(mu_);
-    if (inner_) inner_->reset_clocks_preserve_tags();
+    if (inner_) inner_->reset_clocks_preserve_tags(prev_end_cycle);
     fabric_.reset();
     if (topo_) topo_->reset();
     req_info_.clear();
     atomic_meta_.clear();
-    fabric_requests_ = fabric_stalled_ = scoreboard_stall_cycles_ = 0;
+    fabric_requests_ = fabric_stalled_ = fabric_extra_lat_cycles_ = 0;
     nuna_cross_iod_reqs_ = nuna_local_iod_reqs_ = nuna_hop_cycles_ = nuna_iod_queue_cycles_ = 0;
     remote_lats_.clear();
     nuna_min_lat_ = UINT64_MAX;
     nuna_max_lat_ = 0;
     gpu_fab_.assign((size_t)std::max(1, c_.sim_gpus()), GpuFabricCounters{});
-    std::fill(iod_egress_free_.begin(), iod_egress_free_.end(), 0ull);
-    std::fill(iod_ingress_free_.begin(), iod_ingress_free_.end(), 0ull);
+    if (prev_end_cycle > 0ull) {
+      // Shift IOD port busy horizons relative to the new kernel clock (t=0) so back-to-back
+      // persistent multi-grid kernels preserve real IOD port queueing continuity.
+      for (uint64_t& t : iod_egress_free_) t = (t > prev_end_cycle) ? (t - prev_end_cycle) : 0ull;
+      for (uint64_t& t : iod_ingress_free_) t = (t > prev_end_cycle) ? (t - prev_end_cycle) : 0ull;
+    } else {
+      std::fill(iod_egress_free_.begin(), iod_egress_free_.end(), 0ull);
+      std::fill(iod_ingress_free_.begin(), iod_ingress_free_.end(), 0ull);
+    }
     xcd_io_.clear();
     fab_samples_.clear();
+  }
+  void reset_gpu_io_window(int gpu) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    ensure_gpu_fab();
+    if (gpu >= 0 && (size_t)gpu < gpu_fab_.size()) {
+      gpu_fab_[(size_t)gpu].win_first_io_cycle = INF32;
+      gpu_fab_[(size_t)gpu].win_last_io_cycle = 0u;
+    }
   }
   void annotate_atomic(uint64_t gseq, uint8_t op, uint8_t dtype, uint8_t scope, bool if_unit) override {
     // Called from parallel per-XCD windows: the metadata map and the fabric are shared state.
@@ -588,26 +605,34 @@ class FabricFeedbackBackend : public IMemBackend {
         uint64_t iod_q = 0ull;
         if (c_.nuna_iod_queue_en) {
           ensure_iod_state();
-          const double links_per_iod = std::max(1.0, (double)std::max(1, c_.sim_gpus() - 1) / (double)c_.nuna_iods);
-          const double iod_bw_bpc = std::max(16.0, (c_.xgmi_raw_gbs * links_per_iod) / std::max(0.5, c_.freq_ghz));
-          const uint64_t svc = std::max<uint64_t>(1ull, (uint64_t)std::ceil((double)info.bytes / iod_bw_bpc));
+          // Use exact per-IOD physical link counts from xgmi_port_iod_n (e.g. MI300X 2/2/2/1)
+          // instead of uniform average `(sim_gpus - 1) / nuna_iods`.
+          const uint32_t ng_u = (uint32_t)std::max(2, c_.sim_gpus());
+          const uint32_t eg_links = iod_physical_links_n(
+              (uint32_t)c_.nuna_iods, ng_u, (uint32_t)std::max(0, info.src), (uint32_t)std::max(0, egress_iod));
+          const double eg_bw_bpc = std::max(16.0, (c_.xgmi_raw_gbs * (double)eg_links) / std::max(0.5, c_.freq_ghz));
+          const uint64_t eg_svc = std::max<uint64_t>(1ull, (uint64_t)std::ceil((double)info.bytes / eg_bw_bpc));
           // Source egress IOD port queueing (concurrent multi-CU TX)
-          uint64_t eg_end = submit_t + nuna_pen + svc;
+          uint64_t eg_end = submit_t + nuna_pen + eg_svc;
           const size_t eg_slot = (size_t)std::max(0, info.src) * (size_t)c_.nuna_iods + (size_t)egress_iod;
           if (eg_slot < iod_egress_free_.size()) {
             const uint64_t t_arr = submit_t + nuna_pen;
             const uint64_t t_start = std::max(t_arr, iod_egress_free_[eg_slot]);
-            eg_end = t_start + svc;
+            eg_end = t_start + eg_svc;
             iod_egress_free_[eg_slot] = eg_end;
             iod_q += (t_start - t_arr);
           }
           // Destination ingress IOD port queueing (concurrent multi-CU RX / incast)
           const int ingress_iod = (int)xgmi_port_iod_n((uint32_t)c_.nuna_iods, (uint32_t)info.dst, (uint32_t)info.src);
+          const uint32_t in_links = iod_physical_links_n(
+              (uint32_t)c_.nuna_iods, ng_u, (uint32_t)std::max(0, info.dst), (uint32_t)std::max(0, ingress_iod));
+          const double in_bw_bpc = std::max(16.0, (c_.xgmi_raw_gbs * (double)in_links) / std::max(0.5, c_.freq_ghz));
+          const uint64_t in_svc = std::max<uint64_t>(1ull, (uint64_t)std::ceil((double)info.bytes / in_bw_bpc));
           const size_t in_slot = (size_t)std::max(0, info.dst) * (size_t)c_.nuna_iods + (size_t)ingress_iod;
           if (in_slot < iod_ingress_free_.size()) {
             const uint64_t t_in_arr = eg_end + (uint64_t)std::max(0, c_.xgmi_prop_lat);
             const uint64_t t_in_start = std::max(t_in_arr, iod_ingress_free_[in_slot]);
-            iod_ingress_free_[in_slot] = t_in_start + svc;
+            iod_ingress_free_[in_slot] = t_in_start + in_svc;
             iod_q += (t_in_start - t_in_arr);
           }
           const size_t xslot = (size_t)std::max(0, info.src) * (size_t)xpg + (size_t)src_xcd;
@@ -634,13 +659,14 @@ class FabricFeedbackBackend : public IMemBackend {
         if (lat > nuna_max_lat_) nuna_max_lat_ = lat;
       }
       fabric_requests_++;
-      // Propagate one-way fabric + IOD queueing into d.arrive_t (so remote signals feel congestion
-      // without waiting for the return ACK), while keeping d.t >= d.arrive_t.
-      if (d.arrive_t > 0u && fd > (uint64_t)d.arrive_t) {
+      // `TopologyFabric::submit` returns one-way delivery cycle (start + tx + prop).
+      // Propagate one-way fabric + IOD queueing into d.arrive_t even when initial d.arrive_t == 0,
+      // while keeping d.t >= d.arrive_t.
+      if (fd > 0ull && (d.arrive_t == 0u || fd > (uint64_t)d.arrive_t)) {
         d.arrive_t = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
       }
       if (fd > d.t) {
-        scoreboard_stall_cycles_ += (fd - (uint64_t)d.t);
+        fabric_extra_lat_cycles_ += (fd - (uint64_t)d.t);
         d.t = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
         fabric_stalled_++;
       }
@@ -648,7 +674,8 @@ class FabricFeedbackBackend : public IMemBackend {
   }
   uint64_t fabric_requests() const { return fabric_requests_; }
   uint64_t fabric_stalled() const { return fabric_stalled_; }
-  uint64_t scoreboard_stall_cycles() const { return scoreboard_stall_cycles_; }
+  uint64_t fabric_extra_lat_cycles() const { return fabric_extra_lat_cycles_; }
+  uint64_t scoreboard_stall_cycles() const { return fabric_extra_lat_cycles_; }
   uint64_t nuna_cross_iod_reqs() const { return nuna_cross_iod_reqs_; }
   uint64_t nuna_local_iod_reqs() const { return nuna_local_iod_reqs_; }
   uint64_t nuna_hop_cycles() const { return nuna_hop_cycles_; }
@@ -748,6 +775,9 @@ class FabricFeedbackBackend : public IMemBackend {
       if (st32 < gf.first_io_cycle) gf.first_io_cycle = st32;
       if (ft32 > gf.last_io_cycle) gf.last_io_cycle = ft32;
       if (st32 > gf.last_io_cycle) gf.last_io_cycle = st32;
+      if (st32 < gf.win_first_io_cycle) gf.win_first_io_cycle = st32;
+      if (ft32 > gf.win_last_io_cycle) gf.win_last_io_cycle = ft32;
+      if (st32 > gf.win_last_io_cycle) gf.win_last_io_cycle = st32;
     }
     if (dst >= 0 && (size_t)dst < gpu_fab_.size()) {
       gpu_fab_[(size_t)dst].rx_bytes += bytes;
@@ -792,7 +822,7 @@ class FabricFeedbackBackend : public IMemBackend {
   static constexpr uint64_t kPruneWindow = 4096;
   static constexpr size_t kMaxRemoteLatSamples = 65536;
   static constexpr size_t kMaxFabSamples = 65536;
-  uint64_t fabric_requests_ = 0, fabric_stalled_ = 0, scoreboard_stall_cycles_ = 0;
+  uint64_t fabric_requests_ = 0, fabric_stalled_ = 0, fabric_extra_lat_cycles_ = 0;
   uint64_t nuna_cross_iod_reqs_ = 0, nuna_local_iod_reqs_ = 0, nuna_hop_cycles_ = 0, nuna_iod_queue_cycles_ = 0;
   std::vector<uint64_t> remote_lats_;
   uint64_t nuna_min_lat_ = UINT64_MAX, nuna_max_lat_ = 0;

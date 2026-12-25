@@ -1,4 +1,4 @@
-// main.cpp — HeteroSim-GPU CLI driver, synthetic workload generators, and microbenchmark suite.
+// main.cpp — HeteroSim CLI driver, synthetic workload generators, and microbenchmark suite.
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -1611,7 +1611,7 @@ int main(int argc, char** argv) {
   };
   auto print_help = [&]() {
     std::printf(
-      "HeteroSim-GPU v%s — CDNA3/CDNA4 Hetero GPU Architectural Simulator\n"
+      "HeteroSim v%s — CDNA3/CDNA4 Hetero GPU Architectural Simulator\n"
       "Usage: %s [options]\n"
       "Core options:\n"
       "  -h, --help                Show this help and exit\n"
@@ -1901,7 +1901,7 @@ int main(int argc, char** argv) {
   const bool is_moe_llm = (workload == "moe-decode" || workload == "moe-prefill");
   if (mfma < 0) mfma = is_moe_llm ? 5 : 0;  // default FP8 16x16x32 for MoE LLM, FP16 32x32x8 for others
 
-  std::printf("HeteroSim-GPU v" HSIM_VERSION " (%s) | isa %s | cal=%s | workload %s | target %d GPU | simulated %d GPU x %d XCD x %d CU x %d waves"
+  std::printf("HeteroSim v" HSIM_VERSION " (%s) | isa %s | cal=%s | workload %s | target %d GPU | simulated %d GPU x %d XCD x %d CU x %d waves"
               " | lookahead %d | window %d | sym=%d | hf(tlb=%d fsm=%d wb=%d co=%d vq=%d nps=%d xgmi=%d)\n",
               c.cycle_mode ? "cycle" : "fast", c.isa ? "cdna" : "legacy", c.cal.enabled ? "on" : "off",
               trace_path.empty() ? workload.c_str() : trace_path.c_str(),
@@ -2038,7 +2038,7 @@ int main(int argc, char** argv) {
       uint64_t tot_cyc = 0, tot_l2_hit = 0, tot_l2_miss = 0, tot_ic_hit = 0, tot_hbm = 0;
       double tot_ms = 0.0, tot_ns = 0.0;
       for (size_t ki = 0; ki < multi_grids.size(); ++ki) {
-        if (ki > 0) be->reset_clocks_preserve_tags();
+        if (ki > 0) be->reset_clocks_preserve_tags((uint64_t)last_s.cycles);
         double kms = 0.0;
         // Persistent backend preserves L2, MALL (IC), and HBM row-buffer tags across kernels while resetting clocks
         Stats ks = run_grid(c, be, pol, multi_grids[ki], &kms);
@@ -2143,7 +2143,7 @@ int main(int argc, char** argv) {
       if (topo_fabric) {
         std::printf("  [FabricTopology] routes=%zu remote reqs=%llu (stalled %llu) | packets=%llu tx_bytes=%llu | "
                     "credit_stall_cycles=%llu queue_cycles=%llu | ecn_marks=%llu cnp=%llu pfc_frames=%llu pfc_pause_cycles=%llu | "
-                    "unrouted=%llu | scoreboard_stall_cycles=%llu | fabric_makespan_cycle=%llu (shared clock cycle=%llu)\n",
+                    "unrouted=%llu | fabric_extra_lat_cycles=%llu | fabric_makespan_cycle=%llu (shared clock cycle=%llu)\n",
                     topo_fabric->route_count(),
                     (unsigned long long)g_fabric_backend->fabric_requests(),
                     (unsigned long long)g_fabric_backend->fabric_stalled(),
@@ -2154,7 +2154,7 @@ int main(int argc, char** argv) {
                     (unsigned long long)topo_fabric->pfc_frames(),
                     (unsigned long long)topo_fabric->pfc_pause_cycles(),
                     (unsigned long long)topo_fabric->unrouted(),
-                    (unsigned long long)g_fabric_backend->scoreboard_stall_cycles(),
+                    (unsigned long long)g_fabric_backend->fabric_extra_lat_cycles(),
                     (unsigned long long)topo_fabric->last_completion_cycle(),
                     (unsigned long long)(g_shared_clock ? g_shared_clock->now() : 0));
         if (topo_fabric->atomic_reqs() > 0)
@@ -2203,13 +2203,13 @@ int main(int argc, char** argv) {
       } else {
         const CycleFabric& f = g_fabric_backend->fabric();
         std::printf("  [FabricFeedback] remote reqs=%llu (stalled %llu) | packets=%llu tx_bytes=%llu | "
-                    "credit_stall_cycles=%llu queue_cycles=%llu | scoreboard_stall_cycles=%llu | "
+                    "credit_stall_cycles=%llu queue_cycles=%llu | fabric_extra_lat_cycles=%llu | "
                     "fabric_makespan_cycle=%llu (shared clock cycle=%llu)\n",
                     (unsigned long long)g_fabric_backend->fabric_requests(),
                     (unsigned long long)g_fabric_backend->fabric_stalled(),
                     (unsigned long long)f.packets(), (unsigned long long)f.tx_bytes(),
                     (unsigned long long)f.credit_stall_cycles(), (unsigned long long)f.queue_cycles(),
-                    (unsigned long long)g_fabric_backend->scoreboard_stall_cycles(),
+                    (unsigned long long)g_fabric_backend->fabric_extra_lat_cycles(),
                     (unsigned long long)f.last_completion_cycle(),
                     (unsigned long long)(g_shared_clock ? g_shared_clock->now() : 0));
       }

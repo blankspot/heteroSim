@@ -41,7 +41,7 @@ flowchart TD
     subgraph Opt["可选额外功能（§3）"]
         direction TB
         O1["Dry-Run 探测包 (增强 Stage 1)<br/>tools/dryrun_pack.py -> deepseek_exec_info.json"]
-        O2["Fast / 混合预设 & A/B 对比<br/>orchestrator {--preset hybrid-co, compare}"]
+        O2["Fast / 混合模式覆写 & A/B 对比<br/>orchestrator {--preset full-fast --modes ..., compare}"]
         O3["专项工具<br/>model-bind / --from-docker / isa_extractor / io_cli / PD 分离 / Open-loop"]
         O4["硬件标定与 8 轴回归<br/>calibrate_io.py / orchestrator benchmark / regress.sh"]
     end
@@ -73,7 +73,7 @@ flowchart TD
 | **主线** | 4c · L1 C++ 微架构引擎 | `./modules/microarch/heterosim_cpu --fidelity cycle --trace ...` | `cfg_trace.htr` → 周期/stall/缓存/IO 指标 | `modules/microarch/src/hsim_core.h` |
 | **主线** | 4d · Scale-Up IO 微架构协同 | `python3 -m modules.kernel_isa.src.io_modeling_studio --engine microarch --from-bundle` | catalog + bundle + `batch_tokens` → `io_microarch.json` | `modules/kernel_isa/src/io_modeling_studio.py` |
 | **主线** | 4e · L4 服务级 DES 闭环验证 | `python3 -m modules.serving.cli --bundle ... --mode cycle --oracle-mode cycle --microarch-mode cycle` | `01_framework_bundle.json` + 负载 → `03_serving_cycle.json` | `modules/serving/cli.py` |
-| 额外 | Fast / 混合预设与 A/B 对比 | `orchestrator run --preset {full-fast,fast-des,hybrid-co}` / `compare` | 见 §3.1 | `orchestrator/comparator.py` |
+| 额外 | Fast / 混合模式与 A/B 对比 | `orchestrator run --preset {full-fast,full-cycle}` + `--modes` / `compare` | 见 §3.1 | `orchestrator/comparator.py` |
 | 额外 | 直接传参镜像提取 / `model-bind` / `--from-docker` / `isa_extractor` / `io_cli` / `io_suite.py` / PD 分离 / Open-loop | 见 §3.2 | 见 §3.2 | 见 §6 |
 | 额外 | 硬件标定与 8 轴对齐回归 | `tools/calibrate_io.py` / `orchestrator benchmark` / `regress.sh` | 见 §3.3 | `modules/serving/src/alignment_suite.py` |
 
@@ -205,9 +205,8 @@ PY
 - **4 层全 `cycle`**：`framework_graph=cycle` + `kernel_isa=cycle` + `microarch=cycle`（计算核严格 `heterosim_cpu --fidelity cycle`）+ `serving=cycle`（DES）；
 - **`--all-loops`**：展开全部循环（不仅主循环）；
 - **`--io-mode microarch --io-algo autotune`**：节点内集合通信联合调用 packet 级 `L2IoEngine` 与缓存化的 C++ `io_modeling_studio` 多卡微架构（NUNA 4-IOD/2-IOD、热点路由倾斜、EPLB、SDMA 4 阶段、Shadow Sync，扣除 `--zero-io-limit` 避免重复计费 GEMM）；
-- **`--preset deep-cycle`（原 `full-cycle` 端到端预设）**：默认 `io_mode=microarch`, `all_loops`, `enable_cosim`, `fabric_topology`，支持可选 `--with-microscope` 启动 Stage 3.5 旁路观察窗（`feedback_mode=sidecar_observation_only`，4b/4c/4d **不**反写 L4 指标）；
-- **`--preset full-cycle`（默认严格闭环 L4→L1 预设，与 `orchestrator/configs/full_cycle.json` 完全对齐）**：在 `deep-cycle` 基础上默认开启 `--with-microscope --strict-layer-trace --lockstep-layer --lockstep-scope both`（Stage 4e `4e_lockstep_layer` 已纳入默认配置；如需跳过可传 `--no-lockstep-layer` 或改用 `--preset deep-cycle`）：① 计算缓存键隔离（`_cal_sig` 附加 `strict_l1_v1_exact32_fd48`，绝不误命中 `deep-cycle` 缓存），L2→L1 打开 `--nuna-iods / --nuna-port-hash 1 / --nuna-nps 1 / --remote-lat-stats 1`，将精确循环上限放宽至 `32`（大网格 `>64 CTA` 为 `16` 以控峰值内存）并启用稳态 `(4, 8)` 有限差分与更细的 token/KV/skew 量化网格；② L4 通信路径内**闭环执行** 4b/4c（真实通信 `.co`、`mi300x-hf`/`mi355x-hf` cycle、NUNA+SDMA + `--zero-io-limit 1` 分离本卡执行底盘 `T_local_4b4c`）与 4d（8 卡 `sim_scale=full` + **`fidelity=cycle` 真全互连 all-to-all mesh**，`ev_timeouts=0`；EP8 走路由加权 `mori_ep_staged`，TP8 按 512 KB 阈值自动切换 `custom_allreduce_1stage`/`2stage`），按 `max(T_local_4b4c, T_fabric) + beta_serial * min(T_local_4b4c, T_fabric)` 直接驱动 L4 性能（`feedback_mode=closed_loop_l4_driven`）；③ Stage 4e 跨层连续真实 `.co` 锁步默认覆盖 `decode+prefill`（`lockstep_layers=representative`），并透传 `cal_file` / `no_cal`；Stage 3.5 Microscope 在单点 `run` 与批量 `run_matrix` 下均执行，且按 `dp_size` 推导每卡 token 数（TP8 `dp_size=1` 保留完整 batch），Perfetto 时间线直接复用 Stage 4d 的 `cycle` 仿真结果；④ 内置 single-flight 去重与信号量限流，避免高并发计算核与 8 卡 IO 核同时运行导致低内存宿主机 OOM；⑤ **默认校准与 dry-run 策略**：`no_cal=false`（开启 `calibration.json` 硬件机理级延迟与 SMU TDP DVFS 校准，不默认开启 `--no-cal`）；`enable_pytorch_dryrun=false`（仅合成 meta-tensor 探针、不提升精度；若已有离线镜像探测包请显式传 `--dryrun-pack-dir`）；
-- **口径与防双计**：`deep-cycle --with-microscope` 下单卡 4b/4c 仅作旁路观察（不计入端到端通信总量）；`full-cycle` 闭环模式下仅取 4b/4c 的 `--zero-io-limit 1` 本卡执行时间 `T_local_4b4c`（不含远端线速），与 4d+packet 的 `T_fabric`（`alltoall` 固定同步开销按 `0.5/0.5` 对称分摊）经 `max + beta_serial * min` 组合，避免重复计费远端线速；消融实验仍隔离在 `ablations` 下；缺失 `.co` 算子记录至 `missing_operators.json` 并生成回退 `.htr` trace（同一 fatbin 内多 symbol 通信核按 `(co_path, symbol, op_tag)` 去重）；
+- **`--preset full-cycle`（唯一高保真严格闭环主线，与 `orchestrator/configs/full_cycle.json` 完全对齐）**：默认开启 `--with-microscope --strict-layer-trace --lockstep-layer --lockstep-scope both`（统一 Stage 4e 锁步单一口径；如需跳过可传 `--no-lockstep-layer`）：① 计算缓存键隔离（`_cal_sig` 附加 `strict_l1_v1_exact32_fd48`），L2→L1 打开 `--nuna-iods`（MI300X=4 / MI350X=2）`--nuna-port-hash 2 --nuna-iod-queue 1 --remote-lat-stats 1`，将精确循环上限放宽至 `32` 并启用稳态 `(4, 8)` 有限差分与细粒度 token/KV/skew 量化网格；② **统一 Stage 4e 连续多卡锁步单一口径**：当 Stage 4e 覆盖当前阶段时，L4 跳过重复的逐算子 strict 通信重算，由 Stage 4e 在单个 C++ `heterosim_cpu` 进程内以跨 kernel 连续时钟与热 L2/MALL 实测整层计算+通信、XCD→IOD 亲和排队（按实际 IOD 物理链路数 `2/2/2/1` 或 `4/3`）、MORI Warp Specialization 与 QuickReduce 线速压缩，同时保留 QuickReduce `codec_us + barrier_us` 未覆盖开销；支持原生多机路由（`num_gpus > gpus_per_node`）与 `--lockstep-full-grid` 全网格模式；若 Stage 4e 执行失败则自动按需回退 strict 通信并在结果中显式记录 `lockstep_fallback_reason`；③ Stage 3.5 Microscope 在单点 `run` 与批量 `run_matrix` 下均执行，Perfetto 时间线可直接导出；④ 内置 LRU 有界缓存、single-flight 失败负缓存与按 hash 隔离的并发工作目录，防止重试风暴与多卡并发覆盖；⑤ **默认校准与 dry-run 策略**：`no_cal=false`（开启 `calibration.json` 硬件机理级延迟与 SMU TDP DVFS 校准）；`enable_pytorch_dryrun=false`（若已有离线镜像探测包请显式传 `--dryrun-pack-dir`）；
+- **口径与防双计**：Stage 4e 覆盖阶段下不再叠加旧版 Comm-Window v3 响应面或重复 strict 通信；FlyDSL MegaMoE v2 融合层直接整块替换 FFN+Comm 且零双计；关闭 Stage 4e（`--no-lockstep-layer`）时回退至 `L2IoEngine` + strict 4b/4c/4d 闭环口径（`max(T_local_4b4c, T_fabric) + beta_serial * min(...)`）；缺失 `.co` 算子记录至 `missing_operators.json` 并生成回退 `.htr` trace；
 - **`--enable-cosim` + `--fabric-topology`**：计算/通信重叠（`flow_launch="concurrent"`，按重叠比例作用到闭环通信耗时）与多跳拓扑路由；注意 `cosim` 仅在 MoE 层 TBO（two-batch overlap）激活时才被调用（`step_oracle._eval_tbo_overlap_us`），小并发下 `tbo_active_pct=0`、`cosim_calls=0` 属正常；
 - **统计提示**：`--num-requests` 过小（如 16 请求/并发 8）时 TTFT P50 会落在"补位请求"上而与 C=1 相同，建议 `--num-requests ≥ 并发×4` 并同时查看 P90/P99；
 - **`cfg_comm_audit`**：自动对镜像 Catalog 中的关键通信核（`mori_ep_dispatch`/`combine`/`allreduce_rmsnorm`）执行快速 CFG/Comm-IR/DWARF/launch 溯源审计并写入 `e2e_report.json`。
@@ -368,19 +367,16 @@ python3 -m modules.serving.cli \
 
 ## 3. 额外功能与专项模式（Fast 模式 / 单层独立仿真 / 对比 / 标定 / 回归）
 
-### 3.1 Fast 模式、混合预设与 A/B 对比
-- **内置 Preset**：
-  - `full-fast`：4 层全分析/稳态（最快，1–2s，看趋势）
-  - `fast-des`：L3/L2 `fast` + L4 `cycle`（DES 连续批处理，平衡速度与调度精度）
-  - `hybrid-co`：L2 `cycle`（真实 `.co`）+ L1 `fast` + L4 `cycle`（推荐日常高精度折中）
-  - `hybrid-co-fast-serving`：L2 `cycle` + L4 `fast`（稳态吞吐扫参）
-  - `deep-cycle`：L3/L2/L1/L4 全 `cycle` + `io_mode=microarch`（8 卡 `fast`）+ `all_loops` + `enable_cosim` + `fabric_topology`（可选 `--with-microscope` 旁路观察）
-  - `full-cycle`：最高机理精度主线，在 `deep-cycle` 基础上强制开启 `strict_layer_trace`（4b/4c/4d 闭环反写 L4、8 卡 `cycle` 真全互连 mesh、更细量化网格与精确循环上限）与 Stage 3.5 Microscope
+### 3.1 Fast 模式、混合模式覆写与 A/B 对比
+- **内置 Preset（仅两档）**：
+  - `full-fast`：4 层全分析/稳态（最快，1–2s，看趋势；可叠加 `--serving-mode cycle` 跑快速 DES，或 `--modes kernel_isa=cycle,serving=cycle` 跑混合真实 `.co` + DES）
+  - `full-cycle`：最高机理精度主线，开启 `strict_layer_trace`、Stage 3.5 Microscope 与统一 Stage 4e 跨层连续真实 `.co` 锁步（含 XCD→IOD 排队、Warp Specialization 与多机路由；可加 `--lockstep-full-grid` 关闭代表 CTA 缩放，或加 `--no-lockstep-layer` 关闭 Stage 4e）
 
 ```bash
-# 1. 混合预设（hybrid-co，DeepSeek-R1, 8x MI300X, EP8）
+# 1. 混合模式（真实 .co + DES，DeepSeek-R1, 8x MI300X, EP8）
 python3 -m orchestrator run \
-  --preset hybrid-co \
+  --preset full-fast \
+  --modes kernel_isa=cycle,microarch=fast,serving=cycle \
   --profile modules/framework_graph/assets/profiles/inferencex_dsr1_mi300x_sglang_v0519.json \
   --gpu mi300x --parallel ep8 \
   --concurrencies 1 8 32 64 --isl 1024 --osl 512 --num-requests 64 \
@@ -477,7 +473,7 @@ python3 -m modules.microarch.python.cli \
 
 # L4: PD 分离模式（Prefill 池 + Decode 池）
 python3 -m orchestrator run \
-  --preset fast-des --model deepseek-r1 --gpu mi355x \
+  --preset full-fast --serving-mode cycle --model deepseek-r1 --gpu mi355x \
   --deployment-mode pd_disaggregated \
   --prefill-instances 4 --decode-instances 5 \
   --prefill-parallel ep8 --decode-parallel ep8 \

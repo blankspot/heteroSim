@@ -24,7 +24,6 @@ import { validateSimulationConfig } from '../utils/simValidation';
 import { formatOrchestratorCli, parseOrchestratorCli } from '../utils/cliCodec';
 import { SimulatorConfigPanel } from './SimulatorConfigPanel';
 import { LiveProgressMonitor } from './LiveProgressMonitor';
-import { useI18n } from '../i18n/I18nContext';
 
 interface SimulatorViewProps {
   catalog: CatalogResponse;
@@ -75,7 +74,6 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   onCancel,
   onOpenResultsHistory,
 }) => {
-  const { t } = useI18n();
   const [cliText, setCliText] = useState(() => formatOrchestratorCli(config));
   const [cliEditing, setCliEditing] = useState(false);
   const [cliDrawerOpen, setCliDrawerOpen] = useState(false);
@@ -120,14 +118,14 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
         setCacheEntries(0);
         setCacheNotice(
           n > 0
-            ? t(`Cleared ${n} cached op results`, `已清空 ${n} 条算子缓存`)
-            : t('Op cache is empty', '算子缓存已为空')
+            ? `已清空 ${n} 条算子缓存`
+            : '算子缓存已为空'
         );
       } else {
-        setCacheNotice(t('Failed to clear cache', '清空缓存失败'));
+        setCacheNotice('清空缓存失败');
       }
     } catch {
-      setCacheNotice(t('Failed to clear cache', '清空缓存失败'));
+      setCacheNotice('清空缓存失败');
     } finally {
       setClearingCache(false);
       window.setTimeout(() => setCacheNotice(null), 3500);
@@ -161,20 +159,14 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
     onConfigChange(parsed.config);
     setCliEditing(false);
     if (parsed.appliedFlags.length === 0) {
-      setCliFeedback(t('No recognized orchestrator flags found in command.', '命令中未识别到有效的编排器参数。'));
+      setCliFeedback('命令中未识别到有效的编排器参数。');
     } else if (parsed.unknownTokens.length > 0) {
       setCliFeedback(
-        t(
-          `Applied ${parsed.appliedFlags.length} flags (ignored: ${parsed.unknownTokens.slice(0, 3).join(', ')})`,
-          `已应用 ${parsed.appliedFlags.length} 项参数（已忽略：${parsed.unknownTokens.slice(0, 3).join(', ')}）`
-        )
+        `已应用 ${parsed.appliedFlags.length} 项参数（已忽略：${parsed.unknownTokens.slice(0, 3).join(', ')}）`
       );
     } else {
       setCliFeedback(
-        t(
-          `Applied ${parsed.appliedFlags.length} CLI parameters.`,
-          `已将 ${parsed.appliedFlags.length} 项 CLI 参数同步至配置表单。`
-        )
+        `已将 ${parsed.appliedFlags.length} 项 CLI 参数同步至配置表单。`
       );
     }
     window.setTimeout(() => setCliFeedback(null), 4000);
@@ -187,11 +179,11 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs font-semibold text-slate-700 whitespace-nowrap">
-              {t('Simulation Mode', '仿真模式')}
+              {'仿真模式'}
             </span>
             <div
               role="radiogroup"
-              aria-label={t('Simulation mode selector', '仿真模式切换')}
+              aria-label={'仿真模式切换'}
               className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
             >
               <button
@@ -208,7 +200,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 }`}
               >
                 <Cpu className="w-3.5 h-3.5 shrink-0" />
-                <span>{t('Cycle · Image .co Precision', 'Cycle · 镜像 .co 高精度仿真')}</span>
+                <span>{'Cycle · 镜像 .co 高精度仿真'}</span>
               </button>
               <button
                 type="button"
@@ -224,26 +216,20 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 }`}
               >
                 <Zap className="w-3.5 h-3.5 shrink-0" />
-                <span>{t('Fast · Heuristic Estimation', 'Fast · 启发式数值估算')}</span>
+                <span>{'Fast · 启发式数值估算'}</span>
               </button>
             </div>
             <span className="text-xs text-slate-500 hidden xl:inline">
               {binaryMode === 'cycle'
-                ? t(
-                    'Extracts & executes real .co binaries with XCD-IOD & Warp Specialization lockstep',
-                    '基于离线镜像提取真实 .co 执行周期级微架构与 XCD-IOD 跨层锁步仿真'
-                  )
-                : t(
-                    'Analytical roofline & steady-state numerical estimation without Docker image',
-                    '轻量级 Roofline 与稳态数值解析估算，无需导入离线镜像'
-                  )}
+                ? '基于离线镜像提取真实 .co 执行周期级微架构与 XCD-IOD 跨层锁步仿真'
+                : '轻量级 Roofline 与稳态数值解析估算，无需导入离线镜像'}
             </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex items-center gap-1 border-r border-slate-200 pr-2">
               <span className="text-[11px] font-medium text-slate-500 mr-0.5">
-                {t('Parallel:', '并行:')}
+                {'并行:'}
               </span>
               {(['ep8', 'tp8', 'dp8ep8'] as const).map((par) => {
                 const active = config.parallel === par;
@@ -270,10 +256,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 type="button"
                 onClick={handleClearOracleCache}
                 disabled={clearingCache || loading}
-                title={t(
-                  'Clear cached .co cycle simulation results',
-                  '清空持久化的 .co 算子周期仿真缓存'
-                )}
+                title={'清空持久化的 .co 算子周期仿真缓存'}
                 className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 disabled:cursor-not-allowed rounded-md inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -281,8 +264,8 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                   {cacheNotice
                     ? cacheNotice
                     : cacheEntries > 0
-                      ? t(`Clear Cache (${cacheEntries})`, `清空缓存 (${cacheEntries})`)
-                      : t('Clear Cache', '清空缓存')}
+                      ? `清空缓存 (${cacheEntries})`
+                      : '清空缓存'}
                 </span>
               </button>
             )}
@@ -298,7 +281,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
               }`}
             >
               <Terminal className="w-3.5 h-3.5" />
-              <span>{t('CLI', 'CLI 命令')}</span>
+              <span>{'CLI 命令'}</span>
               {cliDrawerOpen ? (
                 <ChevronDown className="w-3.5 h-3.5" />
               ) : (
@@ -317,10 +300,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             <div className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
               <span className="font-medium">
-                {t(
-                  'Simulation in progress — all configuration parameters are locked until completion or cancellation.',
-                  '仿真正在运行 — 已锁定全部配置参数以保证本次运行一致性，完成后将自动解锁（可切换至顶部「仿真结果」查看历史记录）。'
-                )}
+                {'仿真正在运行 — 已锁定全部配置参数以保证本次运行一致性，完成后将自动解锁（可切换至顶部「仿真结果」查看历史记录）。'}
               </span>
             </div>
           </div>
@@ -335,7 +315,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                 <input
                   type="text"
                   disabled={loading}
-                  aria-label={t('Orchestrator CLI command input', '编排器 CLI 命令输入框')}
+                  aria-label={'编排器 CLI 命令输入框'}
                   value={cliText}
                   onFocus={() => setCliEditing(true)}
                   onChange={(e) => {
@@ -358,7 +338,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                   onClick={handleApplyCli}
                   className="h-9 px-3 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-md whitespace-nowrap"
                 >
-                  {t('Apply CLI', '应用命令')}
+                  {'应用命令'}
                 </button>
                 <button
                   type="button"
@@ -366,7 +346,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                   className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap"
                 >
                   {copiedCli ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copiedCli ? t('Copied', '已复制') : t('Copy CLI', '复制命令')}
+                  {copiedCli ? '已复制' : '复制命令'}
                 </button>
               </div>
             </div>
@@ -384,7 +364,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
           <div className="flex items-start gap-2 font-semibold">
             <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
             <span>
-              {t('Simulation execution failed:', '仿真执行失败：')} {error.message}
+              {'仿真执行失败：'} {error.message}
             </span>
           </div>
           {error.details && (

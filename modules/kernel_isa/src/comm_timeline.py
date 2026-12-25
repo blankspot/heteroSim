@@ -451,7 +451,7 @@ def build_stage4d_comm_timeline(
     topo_q = float(topo.get("queue_cycles") or 0.0)
     eff_q_cyc = max(topo_q, vc0_q + vc1_q)
     cred_q = float(topo.get("credit_stall_cycles") or 0.0)
-    sb_stall = float(topo.get("scoreboard_stall_cycles") or 0.0)
+    sb_stall = float(topo.get("fabric_extra_lat_cycles") or topo.get("scoreboard_stall_cycles") or 0.0)
     fence_cyc = float(fence.get("stall_cycles") or 0.0)
     fence_wb = int(fence.get("wb_lines") or 0)
     ev_waits = int(ev.get("waits") or 0)

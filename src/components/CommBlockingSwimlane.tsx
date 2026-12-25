@@ -9,7 +9,6 @@ import type {
   LockstepLayerReport,
   MicroscopeStage4dItem,
 } from '../types';
-import { useI18n } from '../i18n/I18nContext';
 
 interface CommBlockingSwimlaneProps {
   timeline?: CommBlockingTimelinePayload | null;
@@ -403,7 +402,6 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
   title,
   subtitle,
 }) => {
-  const { t } = useI18n();
   const [selectedOpIdx, setSelectedOpIdx] = useState(0);
   const [selectedSeg, setSelectedSeg] = useState<{ rank: number; seg: CommTimelineSegment } | null>(
     null
@@ -506,17 +504,11 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
           <div className="min-w-0">
             <h4 className="text-sm font-semibold text-slate-900">
               {title ||
-                t(
-                  'Communication IO / Compute Blocking & Queueing Swimlane (MORI EP / All-Reduce)',
-                  '通信算子 IO / 计算阻塞与排队过程泳道图（MORI EP / All-Reduce）'
-                )}
+                '通信算子 IO / 计算阻塞与排队过程泳道图（MORI EP / All-Reduce）'}
             </h4>
             <p className="text-[11px] text-slate-500 mt-0.5">
               {subtitle ||
-                t(
-                  'Decomposes collective kernels beyond HTR graphs into Compute/Pack, VC Queueing, Fabric Flight, and Straggler Sync Blocking.',
-                  '补全 HTR 指令图盲区，按卡逐泳道拆解计算打包、链路 VC 排队、Fabric 传输飞行与慢卡同步屏障阻塞 (stall_event)。'
-                )}
+                '补全 HTR 指令图盲区，按卡逐泳道拆解计算打包、链路 VC 排队、Fabric 传输飞行与慢卡同步屏障阻塞 (stall_event)。'}
             </p>
           </div>
         </div>
@@ -531,7 +523,7 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
       {resolvedTimeline.operators.length > 1 && (
         <div className="px-4 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center gap-1.5">
           <span className="text-[11px] font-medium text-slate-500 mr-1">
-            {t('Collective Kernel:', '通信算子：')}
+            {'通信算子：'}
           </span>
           {resolvedTimeline.operators.map((op, idx) => {
             const active =
@@ -562,13 +554,13 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-semibold text-slate-800">
-              {t('Stage-by-Stage Blocking & Queueing Breakdown', '通信阶段耗时与阻塞归因拆解')}
+              {'通信阶段耗时与阻塞归因拆解'}
             </span>
             <span className="font-mono text-[11px] text-emerald-700 tabular-nums">
-              {t('Compute-IO Overlap Hidden:', '计算-通信重叠掩盖窗口：')}{' '}
+              {'计算-通信重叠掩盖窗口：'}{' '}
               <strong>{fmtUs(activeOp.overlap_hidden_us)} µs</strong>
               {' · '}
-              {t('Max Skew:', '最大偏斜：')} <strong>{fmtUs(activeOp.max_arrival_skew_us)} µs</strong>
+              {'最大偏斜：'} <strong>{fmtUs(activeOp.max_arrival_skew_us)} µs</strong>
             </span>
           </div>
 
@@ -597,7 +589,7 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
                       className={`w-2.5 h-2.5 rounded-xs shrink-0 ${PHASE_META[item.key].swatchClass}`}
                     />
                     <span className="truncate">
-                      {t(PHASE_META[item.key].labelEn, PHASE_META[item.key].labelZh)}
+                      {PHASE_META[item.key].labelZh}
                     </span>
                   </div>
                   <div
@@ -616,25 +608,25 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
           {/* Enriched Perfetto Counter Summary Strip */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1 text-[11px] font-mono tabular-nums text-slate-600">
             <div className="px-2.5 py-1.5 border border-slate-200 rounded bg-white flex items-center justify-between gap-2">
-              <span className="font-sans text-slate-500">{t('Peak Fabric BW', '峰值互联带宽')}</span>
+              <span className="font-sans text-slate-500">{'峰值互联带宽'}</span>
               <span className="font-semibold text-slate-900">
                 {peakFabricBw !== null ? `${peakFabricBw.toFixed(1)} GB/s` : '—'}
               </span>
             </div>
             <div className="px-2.5 py-1.5 border border-slate-200 rounded bg-white flex items-center justify-between gap-2">
-              <span className="font-sans text-slate-500">{t('Peak VC Queue', '峰值 VC 队列深度')}</span>
+              <span className="font-sans text-slate-500">{'峰值 VC 队列深度'}</span>
               <span className="font-semibold text-violet-700">
                 {peakQueueDepth !== null ? `${peakQueueDepth.toFixed(1)} flits` : '—'}
               </span>
             </div>
             <div className="px-2.5 py-1.5 border border-slate-200 rounded bg-white flex items-center justify-between gap-2">
-              <span className="font-sans text-slate-500">{t('Avg L2/MALL Hit', '平均 L2/MALL 命中')}</span>
+              <span className="font-sans text-slate-500">{'平均 L2/MALL 命中'}</span>
               <span className="font-semibold text-emerald-700">
                 {avgL2Hit !== null ? `${avgL2Hit.toFixed(1)}%` : '—'}
               </span>
             </div>
             <div className="px-2.5 py-1.5 border border-slate-200 rounded bg-white flex items-center justify-between gap-2">
-              <span className="font-sans text-slate-500">{t('Remote / Rank', '单卡跨卡流量')}</span>
+              <span className="font-sans text-slate-500">{'单卡跨卡流量'}</span>
               <span className="font-semibold text-slate-900">
                 {fmtBytes(activeOp.remote_bytes_per_rank)}
               </span>
@@ -648,11 +640,11 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
             <div className="flex flex-wrap items-center gap-3">
               <span className="font-semibold text-slate-800 inline-flex items-center gap-1">
                 <Layers className="w-3.5 h-3.5 text-slate-600" />
-                {t('Per-Rank 3-Lane Execution & Blocking Swimlanes', '逐卡三泳道（计算 / IO排队传输 / 同步阻塞）')}
+                {'逐卡三泳道（计算 / IO排队传输 / 同步阻塞）'}
               </span>
               <span className="text-slate-400">·</span>
               <span>
-                {t('Click any segment to inspect queue/stall cycles', '点击任意分段查看排队周期与阻塞详情')}
+                {'点击任意分段查看排队周期与阻塞详情'}
               </span>
             </div>
             {activeOp.ranks.length > 8 && (
@@ -662,8 +654,8 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
                 className="text-xs font-medium text-rose-700 hover:underline whitespace-nowrap"
               >
                 {showAllRanks
-                  ? t('Show first 8 ranks', '仅显示前 8 卡')
-                  : t(`Show all ${activeOp.ranks.length} ranks`, `展开全部 ${activeOp.ranks.length} 卡`)}
+                  ? '仅显示前 8 卡'
+                  : `展开全部 ${activeOp.ranks.length} 卡`}
               </button>
             )}
           </div>
@@ -673,7 +665,7 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
               {/* Time Ticks */}
               <div className="flex items-center text-[10px] font-mono text-slate-500 tabular-nums pb-1 border-b border-slate-200">
                 <div className="w-28 shrink-0 pr-2 font-semibold text-slate-600">
-                  {t('Rank / Lane', '卡号 / 泳道')}
+                  {'卡号 / 泳道'}
                 </div>
                 <div className="flex-1 flex items-center justify-between">
                   {ticks.map((tk, idx) => (
@@ -681,7 +673,7 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
                   ))}
                 </div>
                 <div className="w-24 shrink-0 pl-2 text-right font-semibold text-slate-600">
-                  {t('Queue / Sync', '排队 / 阻塞')}
+                  {'排队 / 阻塞'}
                 </div>
               </div>
 
@@ -765,7 +757,7 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
                             <span>Rank {rt.rank}</span>
                             {rt.rank === stragglerRank && (
                               <span className="text-[10px] font-sans font-semibold text-rose-700">
-                                · {t('Slowest', '慢卡')}
+                                · {'慢卡'}
                               </span>
                             )}
                           </div>
@@ -775,21 +767,21 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
                         </div>
 
                         <div className="flex-1 space-y-1">
-                          {renderLaneBar(t('Compute', '计算'), computeSegs, 'h-5')}
-                          {renderLaneBar(t('IO/Queue', 'IO排队'), ioSegs, 'h-5')}
-                          {renderLaneBar(t('Sync', '阻塞'), syncSegs, 'h-5')}
+                          {renderLaneBar('计算', computeSegs, 'h-5')}
+                          {renderLaneBar('IO排队', ioSegs, 'h-5')}
+                          {renderLaneBar('阻塞', syncSegs, 'h-5')}
                         </div>
 
                       <div className="w-24 shrink-0 pl-2 text-right font-mono text-[11px] tabular-nums space-y-0.5">
                         <div
                           className="text-violet-700"
-                          title={t('VC Queueing time', '链路/VC 排队耗时')}
+                          title={'链路/VC 排队耗时'}
                         >
                           Q {fmtUs(rt.queue_wait_us)}
                         </div>
                         <div
                           className="text-amber-700 font-semibold"
-                          title={t('Sync barrier wait', '同步屏障阻塞耗时')}
+                          title={'同步屏障阻塞耗时'}
                         >
                           S {fmtUs(rt.sync_block_us)}
                         </div>
@@ -804,7 +796,7 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
                 <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600">
                   <span className="font-medium text-slate-700 inline-flex items-center gap-1">
                     <Activity className="w-3.5 h-3.5 text-rose-700" />
-                    {t('Cross-GPU Causal Barrier Flows:', '跨卡因果唤醒流（Perfetto 已同步导出箭头）：')}
+                    {'跨卡因果唤醒流（Perfetto 已同步导出箭头）：'}
                   </span>
                   {activeOp.flows.slice(0, 6).map((fe) => (
                     <span
@@ -835,17 +827,14 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
                   </span>
                   <span className="text-slate-500">
                     (
-                    {t(
-                      PHASE_META[selectedSeg.seg.category].labelEn,
-                      PHASE_META[selectedSeg.seg.category].labelZh
-                    )}
+                    {PHASE_META[selectedSeg.seg.category].labelZh}
                     )
                   </span>
                 </div>
                 <button
                   type="button"
                   onClick={() => setSelectedSeg(null)}
-                  aria-label={t('Close segment inspector', '关闭分段详情')}
+                  aria-label={'关闭分段详情'}
                   className="p-1 text-slate-500 hover:text-slate-900 rounded"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -854,7 +843,7 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono tabular-nums">
                 <div className="p-2 bg-white border border-slate-200 rounded">
                   <div className="font-sans text-[10px] text-slate-500">
-                    {t('Window (µs)', '时间窗口 (µs)')}
+                    {'时间窗口 (µs)'}
                   </div>
                   <div className="font-semibold text-slate-900 mt-0.5">
                     {fmtUs(selectedSeg.seg.start_us)} → {fmtUs(selectedSeg.seg.end_us)}
@@ -862,7 +851,7 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
                 </div>
                 <div className="p-2 bg-white border border-slate-200 rounded">
                   <div className="font-sans text-[10px] text-slate-500">
-                    {t('Duration / Cycles', '耗时 / 周期')}
+                    {'耗时 / 周期'}
                   </div>
                   <div className="font-semibold text-slate-900 mt-0.5">
                     {fmtUs(selectedSeg.seg.dur_us)} µs · {(selectedSeg.seg.cycles ?? 0).toLocaleString()} cyc
@@ -870,7 +859,7 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
                 </div>
                 <div className="p-2 bg-white border border-slate-200 rounded">
                   <div className="font-sans text-[10px] text-slate-500">
-                    {t('VC Queue / Sync Stall', 'VC 排队 / 同步停顿')}
+                    {'VC 排队 / 同步停顿'}
                   </div>
                   <div className="font-semibold text-amber-700 mt-0.5">
                     {(selectedSeg.seg.queue_cycles ?? 0).toLocaleString()} /{' '}
@@ -879,7 +868,7 @@ export const CommBlockingSwimlane: React.FC<CommBlockingSwimlaneProps> = ({
                 </div>
                 <div className="p-2 bg-white border border-slate-200 rounded">
                   <div className="font-sans text-[10px] text-slate-500">
-                    {t('Remote Payload / Fence WB', '跨卡载荷 / Fence 写回')}
+                    {'跨卡载荷 / Fence 写回'}
                   </div>
                   <div className="font-semibold text-slate-900 mt-0.5">
                     {fmtBytes(selectedSeg.seg.remote_bytes)}

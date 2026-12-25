@@ -103,7 +103,7 @@ export const ArtifactInspectorModal: React.FC<ArtifactInspectorModalProps> = ({
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
       role="dialog"
       aria-modal="true"
-      aria-label={`Inspect artifact ${artifact.name}`}
+      aria-label={`预览产物 ${artifact.name}`}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -131,7 +131,7 @@ export const ArtifactInspectorModal: React.FC<ArtifactInspectorModalProps> = ({
               className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap"
             >
               {copiedPath ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-              {copiedPath ? 'Path Copied' : 'Copy Path'}
+              {copiedPath ? '已复制路径' : '复制路径'}
             </button>
             <button
               type="button"
@@ -140,7 +140,7 @@ export const ArtifactInspectorModal: React.FC<ArtifactInspectorModalProps> = ({
               className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md whitespace-nowrap"
             >
               {copiedContent ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-              {copiedContent ? 'Copied' : 'Copy Text'}
+              {copiedContent ? '已复制内容' : '复制文本'}
             </button>
             <button
               type="button"
@@ -148,12 +148,12 @@ export const ArtifactInspectorModal: React.FC<ArtifactInspectorModalProps> = ({
               className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
-              Download
+              下载
             </button>
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close artifact inspector"
+              aria-label="关闭产物预览"
               className="p-1.5 rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900"
             >
               <X className="w-4 h-4" />
@@ -164,7 +164,7 @@ export const ArtifactInspectorModal: React.FC<ArtifactInspectorModalProps> = ({
         <div className="flex-1 overflow-auto bg-slate-50 p-4">
           {loading ? (
             <div className="py-12 text-center text-xs text-slate-500">
-              Loading artifact preview...
+              正在加载产物预览...
             </div>
           ) : error ? (
             <div className="p-3 bg-rose-50 border border-rose-200 rounded-md text-xs text-rose-800">
@@ -178,8 +178,8 @@ export const ArtifactInspectorModal: React.FC<ArtifactInspectorModalProps> = ({
               {truncated && (
                 <div className="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between gap-3 text-xs text-slate-600">
                   <span>
-                    Showing first {formatBytes(content.length)} of {formatBytes(sizeBytes)}. Use
-                    Download or inspect locally at <code className="font-mono">{artifact.rel_path}</code>.
+                    当前仅展示前 {formatBytes(content.length)}（总计 {formatBytes(sizeBytes)}）。可点击下载或在本地查看{' '}
+                    <code className="font-mono">{artifact.rel_path}</code>。
                   </span>
                   {limit < 512 * 1024 && (
                     <button
@@ -187,7 +187,7 @@ export const ArtifactInspectorModal: React.FC<ArtifactInspectorModalProps> = ({
                       onClick={() => setLimit((prev) => Math.min(512 * 1024, prev * 2))}
                       className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-100 rounded-md text-xs font-medium text-slate-800 whitespace-nowrap"
                     >
-                      Load More
+                      加载更多
                     </button>
                   )}
                 </div>

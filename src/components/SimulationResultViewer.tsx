@@ -37,8 +37,8 @@ import { ArtifactInspectorModal } from './ArtifactInspectorModal';
 import { CommBlockingSwimlane } from './CommBlockingSwimlane';
 import { KernelStoreAuditCard } from './KernelStoreAuditCard';
 import { LockstepTimelinePanel } from './LockstepTimelinePanel';
+import { ModelOperatorGraphPanel } from './ModelOperatorGraphPanel';
 import { SortableTh } from './SortableTh';
-import { useI18n } from '../i18n/I18nContext';
 
 export type ResultSubmenuTab = 'overview' | 'analysis' | 'artifacts';
 
@@ -67,7 +67,6 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
   onTabChange,
   onSwitchToCycleMode,
 }) => {
-  const { t } = useI18n();
   const [internalTab, setInternalTab] = useState<ResultSubmenuTab>(initialTab);
   const resultTab = activeTab ?? internalTab;
   const setResultTab = (next: ResultSubmenuTab) => {
@@ -238,11 +237,11 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
   );
 
   const resultTabs: Array<{ id: ResultSubmenuTab; label: string }> = [
-    { id: 'overview', label: t('Performance Overview', '性能总览') },
-    { id: 'analysis', label: t('Kernels, Comm & XCD Lockstep', '算子与通信泳道 / XCD 锁步') },
+    { id: 'overview', label: '性能总览' },
+    { id: 'analysis', label: '算子调用图与通信锁步' },
     {
       id: 'artifacts',
-      label: t(`Artifacts & Export (${artifacts.length})`, `产物导出 (${artifacts.length})`),
+      label: `产物导出 (${artifacts.length})`,
     },
   ];
 
@@ -287,7 +286,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
 
         <div
           role="tablist"
-          aria-label={t('Simulation result views', '仿真结果视图')}
+          aria-label={'仿真结果视图'}
           className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-md"
         >
           {resultTabs.map((tab) => {
@@ -318,7 +317,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
           {/* 4-Metric KPI Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <div className="text-xs text-slate-500 truncate">{t('Peak Tot / GPU', '峰值单卡吞吐')}</div>
+              <div className="text-xs text-slate-500 truncate">{'峰值单卡吞吐'}</div>
               <div className="text-2xl font-bold text-slate-900 font-mono tabular-nums mt-1">
                 {formatFixed(sweepSummary.peakTotPerGpu, 1)}
               </div>
@@ -326,11 +325,11 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                 tok/s ·{' '}
                 {sweepSummary.peakTotConcurrency != null
                   ? `C=${sweepSummary.peakTotConcurrency}`
-                  : t('open-loop', '开环')}
+                  : '开环'}
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <div className="text-xs text-slate-500">{t('Peak Interactivity', '峰值单用户交互速率')}</div>
+              <div className="text-xs text-slate-500">{'峰值单用户交互速率'}</div>
               <div className="text-2xl font-bold text-slate-900 font-mono tabular-nums mt-1">
                 {formatFixed(sweepSummary.peakInteractivity, 1)}
               </div>
@@ -338,12 +337,12 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                 tok/s/user ·{' '}
                 {sweepSummary.peakInteractivityConcurrency != null
                   ? `C=${sweepSummary.peakInteractivityConcurrency}`
-                  : t('open-loop', '开环')}
+                  : '开环'}
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg p-4">
               <div className="text-xs text-slate-500">
-                {sloEnabled ? t('SLO-Compliant Goodput', 'SLO 达标有效吞吐') : t('Min TTFT (P50)', '最低首字延迟 TTFT (P50)')}
+                {sloEnabled ? 'SLO 达标有效吞吐' : '最低首字延迟 TTFT (P50)'}
               </div>
               <div className="text-2xl font-bold text-slate-900 font-mono tabular-nums mt-1">
                 {sloEnabled
@@ -354,19 +353,19 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
               </div>
               <div className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
                 {sloEnabled
-                  ? t(`${sloPassedRows.length}/${allResults.length} pts pass SLO`, `${sloPassedRows.length}/${allResults.length} 个点达标`)
-                  : t(`ms · Preempts ${sweepSummary.totalPreemptions}`, `ms · 抢占 ${sweepSummary.totalPreemptions}`)}
+                  ? `${sloPassedRows.length}/${allResults.length} 个点达标`
+                  : `ms · 抢占 ${sweepSummary.totalPreemptions}`}
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <div className="text-xs text-slate-500">{t('Wall Time & Engine', '仿真耗时与模式')}</div>
+              <div className="text-xs text-slate-500">{'仿真耗时与模式'}</div>
               <div className="text-2xl font-bold text-slate-900 font-mono tabular-nums mt-1">
                 {formatFixed(report.total_elapsed_s, 2)}s
               </div>
               <div className="text-xs text-slate-500 mt-1 font-mono truncate">
                 {isCycleRun
                   ? `${ks.oracle_sim_calls ?? 0} .co sims · ${ks.oracle_cache_hits ?? 0} hits`
-                  : t('Fast heuristic estimation', 'Fast 启发式估算')}
+                  : 'Fast 启发式估算'}
               </div>
             </div>
           </div>
@@ -377,34 +376,28 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
                   {hasRefPoints
-                    ? t('Concurrency Scaling: Interactivity vs Throughput per GPU', '并发扩展曲线：单用户交互速率 vs 单卡总吞吐')
+                    ? '并发扩展曲线：单用户交互速率 vs 单卡总吞吐'
                     : uniqueBuckets.length > 1
-                      ? t('Multi-Dimensional Workload Scaling Trend', '多维负载桶性能扩展趋势')
-                      : t('Sweep Performance Trend', '并发扫描性能趋势')}
+                      ? '多维负载桶性能扩展趋势'
+                      : '并发扫描性能趋势'}
                 </h3>
                 <div className="text-xs text-slate-500 mt-0.5 font-mono">
                   {hasRefPoints && refComp
-                    ? t(
-                        `Ref ${refComp.reference} (Inter MAPE ${refComp.inter_mape_pct}% · Tot MAPE ${refComp.tot_mape_pct}%)`,
-                        `基线 ${refComp.reference}（交互误差 ${refComp.inter_mape_pct}% · 吞吐误差 ${refComp.tot_mape_pct}%）`
-                      )
+                    ? `基线 ${refComp.reference}（交互误差 ${refComp.inter_mape_pct}% · 吞吐误差 ${refComp.tot_mape_pct}%）`
                     : uniqueBuckets.length > 1
-                      ? t(
-                          `${uniqueBuckets.length} (ISL/OSL) buckets × ${filteredResults.length} displayed points`,
-                          `${uniqueBuckets.length} 个 (ISL/OSL) 负载桶 × 当前展示 ${filteredResults.length} 个数据点`
-                        )
-                      : t('Simulated throughput, interactivity, and latency sweep', '端到端吞吐、交互速率与延迟扫描曲线')}
+                      ? `${uniqueBuckets.length} 个 (ISL/OSL) 负载桶 × 当前展示 ${filteredResults.length} 个数据点`
+                      : '端到端吞吐、交互速率与延迟扫描曲线'}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 {uniqueBuckets.length > 1 && (
                   <select
-                    aria-label={t('Filter workload bucket', '筛选负载桶')}
+                    aria-label={'筛选负载桶'}
                     value={selectedBucketFilter}
                     onChange={(e) => setSelectedBucketFilter(e.target.value)}
                     className="h-8 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-800"
                   >
-                    <option value="all">{t(`All Buckets (${uniqueBuckets.length})`, `全部负载桶 (${uniqueBuckets.length})`)}</option>
+                    <option value="all">{`全部负载桶 (${uniqueBuckets.length})`}</option>
                     {uniqueBuckets.map((b) => (
                       <option key={b.id} value={b.id}>
                         {b.label}
@@ -420,7 +413,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                       trendMode === 'perf' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                     }`}
                   >
-                    {t('Throughput & Interactivity', '吞吐与交互速率')}
+                    {'吞吐与交互速率'}
                   </button>
                   <button
                     type="button"
@@ -431,7 +424,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                         : 'text-slate-600'
                     }`}
                   >
-                    {t('Latency & KV/Comm', '延迟与 KV/通信占比')}
+                    {'延迟与 KV/通信占比'}
                   </button>
                 </div>
               </div>
@@ -513,17 +506,14 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
             >
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
-                  {t('Detailed Sweep Metrics Table', '并发扫描详细指标表')}
+                  {'并发扫描详细指标表'}
                 </h3>
                 <div className="text-xs font-mono text-slate-500 tabular-nums mt-0.5">
-                  {t(
-                    `${sortedSweepResults.length} point(s) · TTFT / ITL / Interactivity / Tot/GPU / Comm%`,
-                    `${sortedSweepResults.length} 个扫描点 · TTFT / ITL / 交互速率 / 单卡吞吐 / 通信占比`
-                  )}
+                  {`${sortedSweepResults.length} 个扫描点 · TTFT / ITL / 交互速率 / 单卡吞吐 / 通信占比`}
                 </div>
               </div>
               <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 shrink-0">
-                <span>{showSweepTable ? t('Hide', '收起') : t('Show', '展开')}</span>
+                <span>{showSweepTable ? '收起' : '展开'}</span>
                 {showSweepTable ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
               </span>
             </button>
@@ -597,13 +587,10 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
             <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <h3 className="text-sm font-semibold text-slate-900">
-                  {t('HBM & KV Cache Budget', 'HBM 显存与 KV Cache 预算')}
+                  {'HBM 显存与 KV Cache 预算'}
                 </h3>
                 <span className="font-mono text-slate-600 tabular-nums">
-                  {t(
-                    `${formatFixed(report.serving_report.hbm_budget.hbm_usable_gb, 1)} GB usable / GPU · Cluster KV ${formatCompactTokens(report.serving_report.hbm_budget.total_cluster_kv_tokens)} tokens`,
-                    `单卡可用 ${formatFixed(report.serving_report.hbm_budget.hbm_usable_gb, 1)} GB · 集群 KV 容量 ${formatCompactTokens(report.serving_report.hbm_budget.total_cluster_kv_tokens)} tokens`
-                  )}
+                  {`单卡可用 ${formatFixed(report.serving_report.hbm_budget.hbm_usable_gb, 1)} GB · 集群 KV 容量 ${formatCompactTokens(report.serving_report.hbm_budget.total_cluster_kv_tokens)} tokens`}
                 </span>
               </div>
               <div className="h-2.5 w-full rounded-full overflow-hidden flex bg-slate-100">
@@ -646,17 +633,14 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
               >
                 <div>
                   <h3 className="text-sm font-semibold text-slate-900">
-                    {t(`Measured Reference Alignment (${refComp.reference})`, `公开实测基线对齐 (${refComp.reference})`)}
+                    {`公开实测基线对齐 (${refComp.reference})`}
                   </h3>
                   <div className="text-xs font-mono text-slate-500 mt-0.5 tabular-nums">
-                    {t(
-                      `Interactivity MAPE ${refComp.inter_mape_pct}% · Throughput MAPE ${refComp.tot_mape_pct}% · ${sortedRefPoints.length} point(s)`,
-                      `交互速率 MAPE ${refComp.inter_mape_pct}% · 单卡吞吐 MAPE ${refComp.tot_mape_pct}% · ${sortedRefPoints.length} 个对比点`
-                    )}
+                    {`交互速率 MAPE ${refComp.inter_mape_pct}% · 单卡吞吐 MAPE ${refComp.tot_mape_pct}% · ${sortedRefPoints.length} 个对比点`}
                   </div>
                 </div>
                 <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 shrink-0">
-                  <span>{showRefTable ? t('Hide', '收起') : t('Show', '展开')}</span>
+                  <span>{showRefTable ? '收起' : '展开'}</span>
                   {showRefTable ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
                 </span>
               </button>
@@ -703,17 +687,14 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
             >
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
-                  {t('L4 Serving Scheduler & Tail Latency', 'L4 调度器与尾延迟分位数')}
+                  {'L4 调度器与尾延迟分位数'}
                 </h3>
                 <div className="text-xs font-mono text-slate-500 mt-0.5 tabular-nums">
-                  {t(
-                    `TTFT P50/P90/P99 · HIP-Graph hit % · Mixed steps · KV peak %`,
-                    `TTFT P50/P90/P99 · HIP-Graph 命中率 · 混合步占比 · 峰值 KV 占用`
-                  )}
+                  {`TTFT P50/P90/P99 · HIP-Graph 命中率 · 混合步占比 · 峰值 KV 占用`}
                 </div>
               </div>
               <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 shrink-0">
-                <span>{showServingDetails ? t('Hide', '收起') : t('Show', '展开')}</span>
+                <span>{showServingDetails ? '收起' : '展开'}</span>
                 {showServingDetails ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
               </span>
             </button>
@@ -721,7 +702,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
               <div className="p-4 border-t border-slate-200 grid grid-cols-1 lg:grid-cols-2 gap-4">
                 <div className="border border-slate-200 rounded-md p-3.5">
                   <div className="text-xs font-medium text-slate-800 mb-2">
-                    {t('TTFT Percentile Distribution (ms)', '首字延迟 TTFT 分位数分布 (ms)')}
+                    {'首字延迟 TTFT 分位数分布 (ms)'}
                   </div>
                   <div className="h-44">
                     <ResponsiveContainer width="100%" height="100%">
@@ -741,7 +722,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
 
                 <div className="border border-slate-200 rounded-md p-3.5 overflow-x-auto">
                   <div className="text-xs font-medium text-slate-800 mb-2">
-                    {t('Scheduler & Kernel Capture Telemetry', '调度与算子图捕获统计')}
+                    {'调度与算子图捕获统计'}
                   </div>
                   <table className="w-full text-left border-collapse text-xs">
                     <thead className="border-b border-slate-200 text-slate-500">
@@ -784,16 +765,10 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
             <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-3">
               <div className="space-y-0.5 text-xs">
                 <div className="font-semibold text-slate-900">
-                  {t(
-                    'This run used Fast heuristic estimation (no .co binary execution)',
-                    '当前结果来自 Fast 启发式估算（未执行真实 .co 精仿）'
-                  )}
+                  {'当前结果来自 Fast 启发式估算（未执行真实 .co 精仿）'}
                 </div>
                 <p className="text-slate-600">
-                  {t(
-                    'Switch to Cycle mode with an imported offline ROCm image to collect real .co binary coverage, XCD→IOD affinity queueing, Warp Specialization, and Multi-GPU Lockstep timelines.',
-                    '切换到 Cycle 模式并导入离线 ROCm 镜像包后，即可获得真实 .co 算子覆盖、XCD→IOD 亲和排队、Warp 专业化与多卡跨层锁步时间轴。'
-                  )}
+                  {'切换到 Cycle 模式并导入离线 ROCm 镜像包后，即可获得真实 .co 算子覆盖、XCD→IOD 亲和排队、Warp 专业化与多卡跨层锁步时间轴。'}
                 </p>
               </div>
               {onSwitchToCycleMode && (
@@ -803,11 +778,22 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                   className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded-md whitespace-nowrap"
                 >
                   <Cpu className="w-3.5 h-3.5" />
-                  {t('Switch to Cycle Mode', '切换至 Cycle 模式')}
+                  {'切换至 Cycle 模式'}
                 </button>
               )}
             </div>
           )}
+
+          {/* Model Operator Call Graph with Per-Operator L2 & L1 Execution Details */}
+          <ModelOperatorGraphPanel
+            frameworkBundle={runPayload.framework_bundle}
+            layerComputeProbe={runPayload.layer_compute_probe}
+            layerIoProbe={runPayload.layer_io_probe}
+            microscopeReport={runPayload.microscope_report}
+            lockstepReport={lockstepReport}
+            perRoleSource={assetCoverage?.per_role_source}
+            isCycleRun={isCycleRun}
+          />
 
           {/* Real .co Coverage & Tier-2 Backfill Audit */}
           {kernelStoreAudit && (
@@ -817,23 +803,20 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
             />
           )}
 
-          {/* Compact L2 .co Asset Binding Summary (Zero HTR Graph / CFG Modal) */}
+          {/* Compact L2 .co Asset Binding Summary */}
           {assetCoverage && (
             <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-semibold text-slate-900">
-                    {t('Operator .co Binary Binding Summary', '算子 .co 二进制绑定汇总')}
+                    {'算子 .co 二进制绑定汇总'}
                   </h3>
                   <div className="text-xs font-mono text-slate-500 mt-0.5 tabular-nums">
-                    {t(
-                      `Real .co ${assetCoverage.real_co_ops}/${assetCoverage.total_ops} (${formatFixed(assetCoverage.real_co_pct, 1)}%) · Triton ${assetCoverage.triton_ops} · Fallback ${assetCoverage.synthetic_ops}`,
-                      `真实 .co ${assetCoverage.real_co_ops}/${assetCoverage.total_ops} (${formatFixed(assetCoverage.real_co_pct, 1)}%) · Triton ${assetCoverage.triton_ops} · 回退 ${assetCoverage.synthetic_ops}`
-                    )}
+                    {`真实 .co ${assetCoverage.real_co_ops}/${assetCoverage.total_ops} (${formatFixed(assetCoverage.real_co_pct, 1)}%) · Triton ${assetCoverage.triton_ops} · 回退 ${assetCoverage.synthetic_ops}`}
                   </div>
                 </div>
                 <span className="text-xs font-mono text-slate-500 tabular-nums">
-                  {ks.oracle_sim_calls ?? 0} {t('sims', '次仿真')} · {ks.oracle_cache_hits ?? 0} {t('hits', '命中')}
+                  {ks.oracle_sim_calls ?? 0} {'次仿真'} · {ks.oracle_cache_hits ?? 0} {'命中'}
                 </span>
               </div>
 
@@ -842,9 +825,9 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                   <table className="w-full text-left border-collapse text-xs">
                     <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500">
                       <tr>
-                        <th className="py-2 px-3 font-medium">{t('Operator Role', '算子角色')}</th>
-                        <th className="py-2 px-2 font-medium">{t('Source', '来源')}</th>
-                        <th className="py-2 px-3 font-medium">{t('Bound .co Binary', '绑定的 .co 二进制')}</th>
+                        <th className="py-2 px-3 font-medium">{'算子角色'}</th>
+                        <th className="py-2 px-2 font-medium">{'来源'}</th>
+                        <th className="py-2 px-3 font-medium">{'绑定的 .co 二进制'}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
@@ -879,7 +862,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                 <div className="flex items-center gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-600" />
                   <h4 className="text-sm font-semibold text-slate-900">
-                    {t('Missing / Unbound Operators', '缺失 .co / 回退算子清单')}
+                    {'缺失 .co / 回退算子清单'}
                   </h4>
                 </div>
                 <span className="text-xs font-mono text-amber-700 font-semibold tabular-nums">
@@ -932,11 +915,11 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
           <section className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
-                {t('Simulation Artifacts & Trace Export', '仿真产物与时间轴导出')}
+                {'仿真产物与时间轴导出'}
               </h3>
               <p className="text-xs text-slate-500 mt-0.5 font-mono">
                 {runPayload.artifact_dir || runPayload.run_id} · {artifacts.length}{' '}
-                {t('file(s)', '个文件')}
+                {'个文件'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -959,7 +942,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                   className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap"
                 >
                   <FileText className="w-3.5 h-3.5" />
-                  {t('Download Markdown Report', '下载 Markdown 报告')}
+                  {'下载 Markdown 报告'}
                 </button>
               )}
             </div>
@@ -969,17 +952,17 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
           <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
             {artifacts.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500">
-                {t('No artifacts were recorded for this simulation run.', '本次仿真未生成可下载产物文件。')}
+                {'本次仿真未生成可下载产物文件。'}
               </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
-                      <th className="py-2 px-4 font-medium">{t('File Name', '文件名')}</th>
-                      <th className="py-2 px-3 font-medium">{t('Path', '相对路径')}</th>
-                      <th className="py-2 px-3 font-medium text-right">{t('Size', '大小')}</th>
-                      <th className="py-2 px-4 font-medium text-right">{t('Actions', '操作')}</th>
+                      <th className="py-2 px-4 font-medium">{'文件名'}</th>
+                      <th className="py-2 px-3 font-medium">{'相对路径'}</th>
+                      <th className="py-2 px-3 font-medium text-right">{'大小'}</th>
+                      <th className="py-2 px-4 font-medium text-right">{'操作'}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
@@ -1002,7 +985,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                               className="h-7 px-2 inline-flex items-center gap-1 text-[11px] font-sans font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded"
                             >
                               <FileSearch className="w-3 h-3" />
-                              {t('Inspect', '预览')}
+                              {'预览'}
                             </button>
                             <button
                               type="button"
@@ -1010,7 +993,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                               className="h-7 px-2 inline-flex items-center gap-1 text-[11px] font-sans font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded"
                             >
                               <Download className="w-3 h-3" />
-                              {t('Download', '下载')}
+                              {'下载'}
                             </button>
                           </div>
                         </td>
@@ -1032,10 +1015,10 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                 className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors"
               >
                 <span className="text-sm font-semibold text-slate-900">
-                  {t('Markdown Summary Report Preview', 'Markdown 总结报告预览')}
+                  {'Markdown 总结报告预览'}
                 </span>
                 <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600">
-                  <span>{showMarkdownPreview ? t('Hide', '收起') : t('Show', '展开')}</span>
+                  <span>{showMarkdownPreview ? '收起' : '展开'}</span>
                   {showMarkdownPreview ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
                 </span>
               </button>

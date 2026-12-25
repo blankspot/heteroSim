@@ -962,18 +962,30 @@ class Sim {
       uint32_t last_end_t = 0;
       GpuStreamSnap snap;
     };
+    for (int k = 0; k < K; ++k) {
+      const auto& v = kernels[k].arrival_offset_cyc_by_gpu;
+      if (!v.empty() && (int)v.size() < ng) {
+        std::fprintf(stderr, "WARN: lockstep kernel[%d] arrival_offset_cyc_by_gpu len=%zu < gpus=%d; missing ranks default to 0\n",
+                     k, v.size(), ng);
+      }
+    }
     auto goff = [&](int k, int g) -> uint32_t {
       if (k < 0 || k >= K) return 0u;
       const auto& v = kernels[k].arrival_offset_cyc_by_gpu;
       return (g >= 0 && (size_t)g < v.size()) ? v[(size_t)g] : 0u;
     };
+    auto add_cyc_sat = [](uint64_t a, uint64_t b, uint64_t c = 0ull) -> uint32_t {
+      const uint64_t s = a + b + c;
+      return (uint32_t)std::min<uint64_t>(s, (uint64_t)INF32 - 1u);
+    };
     std::vector<GpuStream> streams(ng);
     lockstep_pending_launches_.assign(ng, 0u);
+    const uint32_t k0_lcyc = (kernels[0].launch_cyc > 0) ? (uint32_t)kernels[0].launch_cyc : 0u;
     for (int g = 0; g < ng; ++g) {
       streams[g].cur_k = 0;
       streams[g].waiting_launch = true;
-      streams[g].launch_at = kernels[0].start_delay_cyc + goff(0, g);
-      streams[g].k_launch_ovh = kernels[0].start_delay_cyc;
+      streams[g].launch_at = add_cyc_sat(kernels[0].start_delay_cyc, k0_lcyc, goff(0, g));
+      streams[g].k_launch_ovh = k0_lcyc;
       lockstep_pending_launches_[g] = 1u;
     }
 
@@ -1027,6 +1039,7 @@ class Sim {
         const int w0 = cu * c_.waves_per_cu, w1 = w0 + c_.waves_per_cu;
         for (int w = w0; w < w1; ++w) waves_[w].done = true;
       }
+      if (mem_) mem_->reset_gpu_io_window(g);
       streams[g].snap = take_snap(g);
       streams[g].k_start_t = t;
       streams[g].waiting_launch = false;
@@ -1073,9 +1086,11 @@ class Sim {
       if (mem_) {
         if (const auto* gfc = mem_->gpu_fabric_counters(); gfc && (size_t)g < gfc->size()) {
           const auto& gf = (*gfc)[(size_t)g];
-          if (rec.tx_bytes > 0 && gf.first_io_cycle != INF32) {
-            rec.first_io_cycle = std::max(rec.start_cycle, gf.first_io_cycle);
-            rec.last_io_cycle = std::min(rec.end_cycle, std::max(rec.first_io_cycle, gf.last_io_cycle));
+          const uint32_t w_first = gf.win_first_io_cycle;
+          const uint32_t w_last = gf.win_last_io_cycle;
+          if (rec.tx_bytes > 0 && w_first != INF32) {
+            rec.first_io_cycle = std::max(rec.start_cycle, w_first);
+            rec.last_io_cycle = std::min(rec.end_cycle, std::max(rec.first_io_cycle, w_last));
           }
         }
       }
@@ -1114,7 +1129,7 @@ class Sim {
                                                    ? kernels[st.cur_k].launch_cyc
                                                    : c_.launch_cyc);
               st.waiting_launch = true;
-              st.launch_at = end_t + lcyc + goff(st.cur_k, g);
+              st.launch_at = add_cyc_sat(end_t, lcyc, goff(st.cur_k, g));
               st.k_launch_ovh = lcyc;
               lockstep_pending_launches_[g] = 1u;
             }
@@ -1132,7 +1147,7 @@ class Sim {
                                                    ? kernels[st.cur_k].launch_cyc
                                                    : c_.launch_cyc);
               st.waiting_launch = true;
-              st.launch_at = lt + lcyc + goff(st.cur_k, g);
+              st.launch_at = add_cyc_sat(lt, lcyc, goff(st.cur_k, g));
               st.k_launch_ovh = lcyc;
               lockstep_pending_launches_[g] = 1u;
             }
@@ -1459,10 +1474,21 @@ class Sim {
       uint32_t last_end_t = 0;
       GpuStreamSnap snap;
     };
+    for (int k = 0; k < K; ++k) {
+      const auto& v = kernels[k].arrival_offset_cyc_by_gpu;
+      if (!v.empty() && (int)v.size() < ng) {
+        std::fprintf(stderr, "WARN: lockstep dual-stream kernel[%d] arrival_offset_cyc_by_gpu len=%zu < gpus=%d; missing ranks default to 0\n",
+                     k, v.size(), ng);
+      }
+    }
     auto goff = [&](int k, int g) -> uint32_t {
       if (k < 0 || k >= K) return 0u;
       const auto& v = kernels[k].arrival_offset_cyc_by_gpu;
       return (g >= 0 && (size_t)g < v.size()) ? v[(size_t)g] : 0u;
+    };
+    auto add_cyc_sat = [](uint64_t a, uint64_t b, uint64_t c = 0ull) -> uint32_t {
+      const uint64_t s = a + b + c;
+      return (uint32_t)std::min<uint64_t>(s, (uint64_t)INF32 - 1u);
     };
 
     std::vector<std::vector<StreamState>> gs((size_t)ng, std::vector<StreamState>((size_t)S));
@@ -1527,13 +1553,15 @@ class Sim {
         st.waiting_event = true;
         return;
       }
-      const uint32_t lcyc = (st.pos == 0 && kernels[k].wait_events.empty())
-                                ? kernels[k].start_delay_cyc
+      const bool is_first_unblocked = (st.pos == 0 && kernels[k].wait_events.empty());
+      const uint32_t sdelay = is_first_unblocked ? kernels[k].start_delay_cyc : 0u;
+      const uint32_t lcyc = is_first_unblocked
+                                ? ((kernels[k].launch_cyc > 0) ? (uint32_t)kernels[k].launch_cyc : 0u)
                                 : (uint32_t)((kernels[k].launch_cyc >= 0) ? kernels[k].launch_cyc : c_.launch_cyc);
       st.waiting_event = false;
       st.waiting_launch = true;
       st.k_launch_ovh = lcyc;
-      st.launch_at = dep_t + lcyc + goff(k, g);
+      st.launch_at = add_cyc_sat(dep_t, (uint64_t)sdelay + (uint64_t)lcyc, goff(k, g));
     };
 
     for (int g = 0; g < ng; ++g) {
@@ -1572,9 +1600,11 @@ class Sim {
       if (mem_) {
         if (const auto* gfc = mem_->gpu_fabric_counters(); gfc && (size_t)g < gfc->size()) {
           const auto& gf = (*gfc)[(size_t)g];
-          if (rec.tx_bytes > 0 && gf.first_io_cycle != INF32) {
-            rec.first_io_cycle = std::max(rec.start_cycle, gf.first_io_cycle);
-            rec.last_io_cycle = std::min(rec.end_cycle, std::max(rec.first_io_cycle, gf.last_io_cycle));
+          const uint32_t w_first = gf.win_first_io_cycle;
+          const uint32_t w_last = gf.win_last_io_cycle;
+          if (rec.tx_bytes > 0 && w_first != INF32) {
+            rec.first_io_cycle = std::max(rec.start_cycle, w_first);
+            rec.last_io_cycle = std::min(rec.end_cycle, std::max(rec.first_io_cycle, w_last));
           }
         }
       }
@@ -1588,10 +1618,13 @@ class Sim {
 
     auto launch_gpu_stream_k = [&](int g, int s, int k, uint32_t t) -> size_t {
       StreamState& st = gs[(size_t)g][(size_t)s];
-      // Only invalidate L1 when no other stream currently holds live waves on this GPU.
-      if (active_streams_on_gpu(g) == 0 && kernels[k].flush_l1) {
-        const int cu0 = g * c_.cus_per_gpu(), cu1 = cu0 + c_.cus_per_gpu();
-        for (int cu = cu0; cu < cu1; ++cu) l1_invalidate_cu(cu);
+      // Only invalidate L1 / reset GPU IO window when no other stream currently holds live waves on this GPU.
+      if (active_streams_on_gpu(g) == 0) {
+        if (kernels[k].flush_l1) {
+          const int cu0 = g * c_.cus_per_gpu(), cu1 = cu0 + c_.cus_per_gpu();
+          for (int cu = cu0; cu < cu1; ++cu) l1_invalidate_cu(cu);
+        }
+        if (mem_) mem_->reset_gpu_io_window(g);
       }
       gpu_cur_k_[g] = k;
       st.snap = take_snap(g);

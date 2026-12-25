@@ -1048,6 +1048,9 @@ export interface LockstepLayerSummary {
   mean_step_delta_us?: number;
   mean_skew_overhead_us?: number;
   mean_l2_saved_us?: number;
+  unified_stage4e_comm?: boolean;
+  xcd_io?: CommWindowV3XcdIo | null;
+  warp_phases?: CommWindowV3WarpPhase[];
   comm_window_v3_active?: boolean;
   comm_window_v3?: CommWindowV3Report | null;
 }
@@ -1273,10 +1276,13 @@ export interface LockstepLayerReport {
     mean_l2_saved_us?: number;
     mean_heuristic_l2_stripped_us?: number;
     mean_cross_kernel_hit_pct?: number;
+    unified_stage4e_comm?: boolean;
     comm_window_v3_active?: boolean;
     comm_window_surface_builds?: number;
     comm_window_surface_hits?: number;
   };
+  xcd_io?: CommWindowV3XcdIo | null;
+  warp_phases?: CommWindowV3WarpPhase[];
   comm_window_v3?: CommWindowV3Report | null;
 }
 

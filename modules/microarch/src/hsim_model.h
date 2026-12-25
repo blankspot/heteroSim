@@ -392,6 +392,8 @@ struct GpuFabricCounters {
   uint64_t pfc_pause_cycles = 0;
   uint32_t first_io_cycle = INF32;
   uint32_t last_io_cycle = 0;
+  uint32_t win_first_io_cycle = INF32;
+  uint32_t win_last_io_cycle = 0;
 };
 
 struct XcdIoCounters {
@@ -784,6 +786,19 @@ HSIM_HD inline uint32_t xgmi_port_iod_n(uint32_t niod, uint32_t local_gpu, uint3
 
 HSIM_HD inline uint32_t xgmi_port_iod(const Config& c, uint32_t local_gpu, uint32_t peer_gpu) {
   return xgmi_port_iod_n((uint32_t)c.n_iod(), local_gpu, peer_gpu);
+}
+
+// Exact physical xGMI link count owned by `iod_id` on `local_gpu` (matches xgmi_port_iod_n:
+// e.g. 8-GPU MI300X 4-IOD -> (2, 2, 2, 1), 8-GPU MI350X 2-IOD -> (4, 3)).
+HSIM_HD inline uint32_t iod_physical_links_n(uint32_t niod, uint32_t sim_gpus, uint32_t local_gpu, uint32_t iod_id) {
+  if (niod <= 1u) return (sim_gpus > 1u) ? (sim_gpus - 1u) : 1u;
+  uint32_t cnt = 0u;
+  const uint32_t n = (sim_gpus > 1u) ? sim_gpus : 2u;
+  for (uint32_t peer = 0u; peer < n; ++peer) {
+    if (peer == local_gpu) continue;
+    if (xgmi_port_iod_n(niod, local_gpu, peer) == iod_id) ++cnt;
+  }
+  return cnt > 0u ? cnt : 1u;
 }
 
 // Scale data-plane occupancy/wire bytes by representative-CTA multiplier io_scale_x16 (16 = 1.0x).

@@ -12,10 +12,13 @@ Implements:
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import json
 import math
 import os
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .gpu_registry import get_gpu_config as _registry_get_gpu_config
@@ -175,8 +178,11 @@ class L2IoCoSimMixin:
         self._microarch_io_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._comm_co_4b4c_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._zero_io_cache: Dict[Tuple[Any, ...], float] = {}
-        self._lockstep_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
-        self._lockstep_reports: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._lockstep_cache: "OrderedDict[Tuple[Any, ...], Dict[str, Any]]" = OrderedDict()
+        self._lockstep_reports: "OrderedDict[Tuple[Any, ...], Dict[str, Any]]" = OrderedDict()
+        self._lockstep_neg_cache: Dict[Tuple[Any, ...], Tuple[float, str]] = {}
+        self._lockstep_cache_max: int = 128
+        self._lockstep_neg_ttl_s: float = 30.0
         self._primary_lockstep_report: Optional[Dict[str, Any]] = None
         self._last_lockstep_error: str = ""
         self._comm_window_surface_cache: Dict[Tuple[Any, ...], Any] = {}
@@ -1027,14 +1033,15 @@ class L2IoCoSimMixin:
     def _bucket_lockstep_tokens(raw_tokens: int, phase: str) -> int:
         tok = max(1, int(raw_tokens or 1))
         if str(phase).lower() == "prefill":
-            if tok <= 512:
-                return 256
-            return 512
-        # Decode regime: coarse physical buckets to keep closed-loop L4 sweeps fast
-        # while differentiating small-batch vs large-batch saturation
-        if tok <= 64:
-            return 32
-        return 128
+            for b in (64, 128, 256, 512, 1024, 2048, 4096):
+                if tok <= b:
+                    return b
+            return ((tok + 1023) // 1024) * 1024
+        # Fine decode buckets avoid 32x launch-geometry distortion on small batches (e.g., decode=1..16)
+        for b in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512):
+            if tok <= b:
+                return b
+        return ((tok + 255) // 256) * 256
 
     def eval_lockstep_layer_closed_loop(
         self,
@@ -1051,13 +1058,13 @@ class L2IoCoSimMixin:
         num_layers: int = 61,
         dense_layers: Optional[int] = None,
         moe_layers: Optional[int] = None,
+        quick_reduce_quant: str = "none",
+        quick_reduce_threshold_bytes: int = 1048576,
     ) -> Optional[Dict[str, Any]]:
-        """Run (or fetch cached) Stage 4e real `.co` cross-layer lockstep simulation inside L4.
+        """Run (or fetch cached) unified Stage 4e real `.co` cross-layer lockstep simulation inside L4.
 
-        Thread-safe and deduplicated across parallel L4 workers; caches by coarse physical
-        regime `(arch, R, phase, tok_bucket, H, top_k, dtype, layers_spec, skew_bucket, fidelity)`
-        so DES sweeps only invoke C++ `heterosim_cpu --lockstep-manifest` once per distinct regime
-        and Stage 3.5 can reuse the exact primary report without running Stage 4e a second time.
+        Thread-safe with single-flight deduplication, bounded LRU capacity, and short-TTL negative
+        caching so a failed build broadcasts immediately instead of causing an N-thread retry storm.
         """
         if not bool(getattr(self, "lockstep_layer", False)):
             return None
@@ -1068,6 +1075,7 @@ class L2IoCoSimMixin:
 
         eff_gpus = int(getattr(self, "lockstep_gpus", 0) or 0) or int(num_gpus or 8)
         eff_gpus = max(2, eff_gpus)
+        eff_gpn = min(max(1, int(gpus_per_node or 8)), eff_gpus)
         arch_key = _normalize_topo_arch(gpu_arch)
         tok_bucket = self._bucket_lockstep_tokens(batch_tokens, ph)
         skew_b = round(max(1.0, float(skew_factor or 1.25)), 2)
@@ -1081,19 +1089,32 @@ class L2IoCoSimMixin:
         eff_moe = mspec.get("moe_layers") if mspec.get("moe_layers") is not None else moe_layers
         dt_norm = "fp8" if "fp8" in str(dtype or "fp8").lower() else "bf16"
         addr_tr = str(getattr(self, "lockstep_addr_trace", "") or "")
+        cal_file = str(getattr(self, "cal_file", "") or "")
+        no_cal = bool(getattr(self, "no_cal", False))
+        qr_q = str(quick_reduce_quant or "none").lower().strip()
+        qr_thresh = max(1, int(quick_reduce_threshold_bytes or 1048576))
 
         cache_key = (
-            "lockstep_4e_v2", arch_key, eff_gpus, ph, tok_bucket,
+            "lockstep_4e_v3", arch_key, eff_gpus, eff_gpn, ph, tok_bucket,
             int(hidden_dim or 7168), int(top_k or 8), dt_norm,
             layers_spec, eff_num_layers, eff_dense, eff_moe, skew_b, fid, addr_tr,
-            full_grid, megamoe_fused,
+            full_grid, megamoe_fused, cal_file, no_cal, qr_q, qr_thresh,
         )
 
+        now_mono = time.monotonic()
         with self._io_lock:
             cached = self._lockstep_cache.get(cache_key)
             if cached is not None:
+                self._lockstep_cache.move_to_end(cache_key)
                 self.lockstep_hits += 1
                 return dict(cached)
+            neg = self._lockstep_neg_cache.get(cache_key)
+            if neg is not None:
+                neg_ts, neg_err = neg
+                if (now_mono - neg_ts) < float(getattr(self, "_lockstep_neg_ttl_s", 30.0)):
+                    self._last_lockstep_error = neg_err
+                    return None
+                self._lockstep_neg_cache.pop(cache_key, None)
             inflight = self._io_inflight.get(cache_key)
             if inflight is None:
                 ev = threading.Event()
@@ -1108,6 +1129,7 @@ class L2IoCoSimMixin:
             with self._io_lock:
                 cached = self._lockstep_cache.get(cache_key)
                 if cached is not None:
+                    self._lockstep_cache.move_to_end(cache_key)
                     self.lockstep_hits += 1
                     return dict(cached)
             return None
@@ -1125,7 +1147,7 @@ class L2IoCoSimMixin:
                         "__HSIM_PROGRESS__ "
                         + _json.dumps({
                             "stage": (
-                                f"L4 Serving · Stage 4e Lockstep Real .co "
+                                f"L4 Serving · Unified Stage 4e Lockstep Real .co "
                                 f"({eff_gpus} GPUs, {ph}, tok={tok_bucket}, layers={layers_spec})"
                             )
                         })
@@ -1136,10 +1158,11 @@ class L2IoCoSimMixin:
                     pass
 
             base_out = str(getattr(self, "lockstep_out_dir", "") or "").strip()
+            key_sig = hashlib.sha1(repr(cache_key).encode("utf-8")).hexdigest()[:8]
             if base_out:
-                run_sub = os.path.join(base_out, f"l4_{ph}_tok{tok_bucket}")
+                run_sub = os.path.join(base_out, f"l4_{ph}_g{eff_gpus}_n{eff_gpn}_tok{tok_bucket}_{key_sig}")
             else:
-                run_sub = _tempfile.mkdtemp(prefix=f"hsim_l4_lockstep_{ph}_")
+                run_sub = _tempfile.mkdtemp(prefix=f"hsim_l4_lockstep_{ph}_{key_sig}_")
             os.makedirs(run_sub, exist_ok=True)
 
             eff_threads = int(getattr(self, "threads", 0) or 0)
@@ -1154,7 +1177,7 @@ class L2IoCoSimMixin:
                 rep = run_lockstep_layer_simulation(
                     out_dir=run_sub,
                     num_gpus=eff_gpus,
-                    gpus_per_node=min(int(gpus_per_node or 8), eff_gpus),
+                    gpus_per_node=eff_gpn,
                     gpu_arch=arch_key,
                     batch_tokens=tok_bucket,
                     hidden_dim=int(hidden_dim or 7168),
@@ -1170,22 +1193,31 @@ class L2IoCoSimMixin:
                     num_layers=eff_num_layers,
                     dense_layers=int(eff_dense) if eff_dense is not None else None,
                     moe_layers=int(eff_moe) if eff_moe is not None else None,
-                    cal_file=str(getattr(self, "cal_file", "") or ""),
-                    no_cal=bool(getattr(self, "no_cal", False)),
+                    cal_file=cal_file,
+                    no_cal=no_cal,
                     comm_backend=_comm_backend,
                     comm_policy=_comm_policy or None,
                     comm_hints=_comm_hints or None,
                     comm_plan=_comm_plan if isinstance(_comm_plan, dict) else None,
                     full_grid=full_grid,
                     megamoe_fused=megamoe_fused,
+                    quick_reduce_quant=qr_q,
+                    quick_reduce_threshold_bytes=qr_thresh,
                 )
             rep["scope"] = scope
             rep["closed_loop"] = True
             fb = extract_lockstep_layer_feedback(rep)
+            max_cap = max(8, int(getattr(self, "_lockstep_cache_max", 128)))
             with self._io_lock:
                 self.lockstep_calls += 1
+                self._lockstep_neg_cache.pop(cache_key, None)
                 self._lockstep_cache[cache_key] = fb
+                self._lockstep_cache.move_to_end(cache_key)
                 self._lockstep_reports[cache_key] = rep
+                self._lockstep_reports.move_to_end(cache_key)
+                while len(self._lockstep_cache) > max_cap:
+                    evicted_k, _ = self._lockstep_cache.popitem(last=False)
+                    self._lockstep_reports.pop(evicted_k, None)
                 # Prefer decode (or largest-batch decode) as primary report for Stage 3.5 timeline
                 cur_primary = self._primary_lockstep_report
                 if (
@@ -1196,8 +1228,10 @@ class L2IoCoSimMixin:
                     self._primary_lockstep_report = rep
             return dict(fb)
         except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
             with self._io_lock:
-                self._last_lockstep_error = f"{type(exc).__name__}: {exc}"
+                self._last_lockstep_error = err_msg
+                self._lockstep_neg_cache[cache_key] = (time.monotonic(), err_msg)
             return None
         finally:
             with self._io_lock:
@@ -1405,9 +1439,6 @@ class L2IoCoSimMixin:
     def get_primary_lockstep_report(self) -> Optional[Dict[str, Any]]:
         with self._io_lock:
             rep = dict(self._primary_lockstep_report) if isinstance(self._primary_lockstep_report, dict) else None
-        cw_rep = self.get_comm_window_report()
-        if rep is not None and cw_rep is not None:
-            rep["comm_window_v3"] = cw_rep
         return rep
 
     def lockstep_telemetry_summary(self) -> Dict[str, Any]:
@@ -1416,14 +1447,13 @@ class L2IoCoSimMixin:
             denom = float(max(1, steps))
             calls = int(getattr(self, "lockstep_calls", 0))
             hits = int(getattr(self, "lockstep_hits", 0))
-            cw_builds = int(getattr(self, "comm_window_surface_builds", 0))
-            cw_hits = int(getattr(self, "comm_window_surface_hits", 0))
             return {
                 "enabled": bool(getattr(self, "lockstep_layer", False)),
-                "closed_loop": bool(getattr(self, "lockstep_layer", False) and (calls > 0 or cw_builds > 0) and steps > 0),
-                "comm_window_v3_active": bool(cw_builds > 0),
-                "comm_window_surface_builds": cw_builds,
-                "comm_window_surface_hits": cw_hits,
+                "closed_loop": bool(getattr(self, "lockstep_layer", False) and calls > 0 and steps > 0),
+                "unified_stage4e_comm": bool(getattr(self, "lockstep_layer", False)),
+                "comm_window_v3_active": False,
+                "comm_window_surface_builds": 0,
+                "comm_window_surface_hits": 0,
                 "scope": str(getattr(self, "lockstep_scope", "decode")),
                 "layers_spec": str(getattr(self, "lockstep_layers", "representative")),
                 "full_grid": bool(getattr(self, "lockstep_full_grid", False)),
@@ -1437,7 +1467,7 @@ class L2IoCoSimMixin:
                 "mean_l2_saved_us": round(self._lockstep_l2_saved_us_sum / denom, 2) if steps > 0 else 0.0,
                 "mean_heuristic_l2_stripped_us": round(self._lockstep_heur_l2_stripped_us_sum / denom, 2) if steps > 0 else 0.0,
                 "mean_cross_kernel_hit_pct": round(self._lockstep_ck_hit_pct_sum / denom, 2) if steps > 0 else 0.0,
-                "last_error": str(getattr(self, "_last_lockstep_error", "") or getattr(self, "_last_comm_window_error", "") or ""),
+                "last_error": str(getattr(self, "_last_lockstep_error", "") or ""),
             }
 
     def io_telemetry_summary(self) -> Dict[str, Any]:

@@ -564,6 +564,99 @@ class TestCppIoEnhancements(unittest.TestCase):
             self.assertEqual(m_bin.fabric_telemetry.get("pattern"), m_txt.fabric_telemetry.get("pattern"))
             self.assertEqual(m_bin.fabric_telemetry.get("header"), m_txt.fabric_telemetry.get("header"))
 
+    def test_direction_b_cpp_iod_links_window_and_queue_continuity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Multi-kernel lockstep: per-kernel first_io_cycle / last_io_cycle must reset per kernel
+            #    and short arrival_offset_cyc vector must emit a stderr warning without crashing.
+            def _comm_htr(base_addr: str) -> str:
+                return (
+                    "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                    f"  ST {base_addr} 8 sc0 peer=1\n"
+                    "  FENCE scope=agent sem=rel\n"
+                    "  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
+                    "WG gpu=1 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                    f"  ST {base_addr} 8 sc0 peer=0\n"
+                    "  FENCE scope=agent sem=rel\n"
+                    "  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
+                )
+
+            k0_p = os.path.join(td, "k0.htr")
+            k1_p = os.path.join(td, "k1.htr")
+            with open(k0_p, "w", encoding="utf-8") as f:
+                f.write(_comm_htr("0x10000000"))
+            with open(k1_p, "w", encoding="utf-8") as f:
+                f.write(_comm_htr("0x20000000"))
+            man_p = os.path.join(td, "man_io.json")
+            out_p = os.path.join(td, "out_io.json")
+            with open(man_p, "w", encoding="utf-8") as f:
+                json.dump({
+                    "gpus": 2,
+                    "kernels": [
+                        {"name": "comm0", "role": "comm", "trace": k0_p, "arrival_offset_cyc_by_gpu": [0]},
+                        {"name": "comm1", "role": "comm", "trace": k1_p},
+                    ],
+                }, f)
+            proc = subprocess.run([
+                BIN, "--arch", "mi300x-hf", "--fidelity", "cycle",
+                "--gpus", "2", "--xcds", "2", "--cus", "4",
+                "--fabric-feedback", "64,0.1,16384,4096",
+                "--nuna-iods", "4", "--nuna-port-hash", "2", "--nuna-iod-queue", "1",
+                "--remote-lat-stats", "1",
+                "--lockstep-manifest", man_p, "--lockstep-out", out_p,
+            ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"lockstep failed:\n{proc.stdout}\n{proc.stderr}")
+            self.assertIn("arrival_offset_cyc_by_gpu", proc.stderr)
+            with open(out_p, "r", encoding="utf-8") as f:
+                rep = json.load(f)
+            k0_g0 = next(r for r in rep["records"] if r["kernel_idx"] == 0 and r["gpu_id"] == 0)
+            k1_g0 = next(r for r in rep["records"] if r["kernel_idx"] == 1 and r["gpu_id"] == 0)
+            self.assertGreater(k0_g0["last_io_cycle"], 0)
+            self.assertGreaterEqual(k1_g0["first_io_cycle"], k1_g0["start_cycle"])
+            self.assertGreater(k1_g0["first_io_cycle"], k0_g0["first_io_cycle"])
+
+            # 2) Single-run stdout prints renamed fabric_extra_lat_cycles (not legacy scoreboard_stall_cycles)
+            proc_single = subprocess.run([
+                BIN, "--arch", "mi300x-hf", "--fidelity", "cycle",
+                "--gpus", "2", "--xcds", "2", "--cus", "4",
+                "--fabric-feedback", "64,0.1,16384,4096",
+                "--nuna-iods", "4", "--nuna-port-hash", "2", "--nuna-iod-queue", "1",
+                "--remote-lat-stats", "1", "--trace", k0_p,
+            ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            self.assertEqual(proc_single.returncode, 0, proc_single.stderr)
+            self.assertIn("fabric_extra_lat_cycles", proc_single.stdout)
+
+            # 3) 8-GPU 4-IOD MI300X physical link asymmetry (IOD0..2=2 links, IOD3=1 link):
+            #    burst traffic to peer 7 (mapped to IOD 3, 1 link) queues longer than to peer 1 (IOD 0, 2 links).
+            def _run_iod_burst(tag: str, peer_id: int) -> float:
+                htr_p = os.path.join(td, f"{tag}.htr")
+                lines = [
+                    "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n",
+                    *[f"  ST {hex(0x30000000 + i * 0x2000)} 16 sc0 peer={peer_id}\n" for i in range(16)],
+                    "  FENCE scope=agent sem=rel\n  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n",
+                ]
+                with open(htr_p, "w", encoding="utf-8") as f:
+                    f.write("".join(lines))
+                mp = os.path.join(td, f"{tag}_man.json")
+                op = os.path.join(td, f"{tag}_out.json")
+                with open(mp, "w", encoding="utf-8") as f:
+                    json.dump({"gpus": 8, "kernels": [{"name": tag, "role": "comm", "trace": htr_p}]}, f)
+                pr = subprocess.run([
+                    BIN, "--arch", "mi300x-hf", "--fidelity", "cycle",
+                    "--gpus", "8", "--xcds", "2", "--cus", "4",
+                    "--fabric-feedback", "64,0.1,16384,4096",
+                    "--nuna-iods", "4", "--nuna-port-hash", "2", "--nuna-iod-queue", "1",
+                    "--remote-lat-stats", "1",
+                    "--lockstep-manifest", mp, "--lockstep-out", op,
+                ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+                self.assertEqual(pr.returncode, 0, f"{tag} failed:\n{pr.stdout}\n{pr.stderr}")
+                with open(op, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return float(sum(int(r.get("iod_queue_cycles", 0)) for r in (data.get("xcd_io_stats") or [])))
+
+            q_iod0 = _run_iod_burst("iod0_peer1", 1)
+            q_iod3 = _run_iod_burst("iod3_peer7", 7)
+            self.assertGreater(q_iod3, q_iod0, f"Expected 1-link IOD3 queue ({q_iod3}) > 2-link IOD0 queue ({q_iod0})")
+
 
 if __name__ == "__main__":
     unittest.main()

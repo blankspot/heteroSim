@@ -29,7 +29,6 @@ import {
 } from './utils/hwPresets';
 import { validateSimulationConfig } from './utils/simValidation';
 import { applyFidelityPresetToConfig, FULL_CYCLE_DEFAULTS } from './utils/pipelineStages';
-import { LanguageToggle, useI18n } from './i18n/I18nContext';
 
 type WorkspaceTab = 'simulator' | 'results';
 export type BinarySimMode = 'cycle' | 'fast';
@@ -164,7 +163,6 @@ export function applyBinarySimMode(cfg: SimulationRequest, mode: BinarySimMode):
 }
 
 export function App() {
-  const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('simulator');
 
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
@@ -487,12 +485,12 @@ export function App() {
             }}
             className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
-            HeteroSim-GPU
+            HeteroSim
           </a>
 
           {/* Zone 2: Primary 2-Tab Navigation */}
           <nav
-            aria-label={t('Primary workspace navigation', '主工作区导航')}
+            aria-label={'主工作区导航'}
             className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
           >
             <button
@@ -506,7 +504,7 @@ export function App() {
               }`}
             >
               <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
-              <span>{t('Simulation Config', '仿真配置')}</span>
+              <span>{'仿真配置'}</span>
               {simLoading && <Lock className="w-3 h-3 text-amber-600 shrink-0" />}
             </button>
             <button
@@ -520,13 +518,12 @@ export function App() {
               }`}
             >
               <History className="w-3.5 h-3.5 shrink-0" />
-              <span>{t('Simulation Results', '仿真结果')}</span>
+              <span>{'仿真结果'}</span>
             </button>
           </nav>
 
           {/* Zone 3: Language Toggle + Primary Run / Stop Action */}
           <div className="flex items-center gap-2.5 shrink-0">
-            <LanguageToggle />
             {simLoading ? (
               <button
                 type="button"
@@ -535,7 +532,7 @@ export function App() {
                 className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-rose-800 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md whitespace-nowrap shrink-0 tabular-nums"
               >
                 <Square className="w-3 h-3 fill-current" />
-                {t(`Stop (${simElapsedS}s)`, `中止 (${simElapsedS}s)`)}
+                {`中止 (${simElapsedS}s)`}
               </button>
             ) : (
               <button
@@ -544,16 +541,10 @@ export function App() {
                 disabled={simBlockingErrors > 0}
                 title={
                   simBlockingErrors > 0
-                    ? t(
-                        `${simBlockingErrors} blocking error(s) must be resolved before running`,
-                        `存在 ${simBlockingErrors} 项阻塞性错误，请先修复再运行`
-                      )
+                    ? `存在 ${simBlockingErrors} 项阻塞性错误，请先修复再运行`
                     : cycleNeedsImage
-                      ? t(
-                          'Import an offline Docker image catalog first, or switch to Fast mode',
-                          'Cycle 模式需先导入离线镜像资产包，或切换至 Fast 模式'
-                        )
-                      : t('Run simulation with current parameters', '按当前参数立即运行仿真')
+                      ? 'Cycle 模式需先导入离线镜像资产包，或切换至 Fast 模式'
+                      : '按当前参数立即运行仿真'
                 }
                 onClick={() => requestRunSimulation(simConfig)}
                 className={`h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium text-white disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0 ${
@@ -564,10 +555,10 @@ export function App() {
               >
                 <Play className="w-3.5 h-3.5" />
                 {simBlockingErrors > 0
-                  ? t(`Config Blocked (${simBlockingErrors})`, `配置受阻 (${simBlockingErrors})`)
+                  ? `配置受阻 (${simBlockingErrors})`
                   : binaryMode === 'cycle'
-                    ? t('Run Cycle Simulation', '运行 Cycle 仿真')
-                    : t('Run Fast Estimation', '运行 Fast 估算')}
+                    ? '运行 Cycle 仿真'
+                    : '运行 Fast 估算'}
               </button>
             )}
           </div>
@@ -581,11 +572,11 @@ export function App() {
             role="alert"
             className="p-4 bg-rose-50 border border-rose-200 rounded-lg text-sm text-rose-900"
           >
-            {t('Failed to load HeteroSim-GPU catalog:', '加载 HeteroSim-GPU 目录失败：')} {catalogError}
+            {'加载 HeteroSim 目录失败：'} {catalogError}
           </div>
         ) : !catalog ? (
           <div className="py-16 text-center text-sm text-slate-500">
-            {t('Loading HeteroSim-GPU catalog and profiles...', '正在加载 HeteroSim-GPU 配置目录与算子资产...')}
+            {'正在加载 HeteroSim 配置目录与算子资产...'}
           </div>
         ) : (
           <>
@@ -655,19 +646,16 @@ export function App() {
                 <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                 <div>
                   <h2 className="text-sm font-semibold text-slate-900">
-                    {t('Offline Image Catalog Required for Cycle Mode', 'Cycle 模式需先导入离线镜像资产包')}
+                    {'Cycle 模式需先导入离线镜像资产包'}
                   </h2>
                   <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                    {t(
-                      'Cycle mode performs high-precision simulation using real .co binaries extracted from an imported ROCm Docker image. Please import an image catalog in L4 first, or switch to Fast numerical estimation mode.',
-                      'Cycle 模式主线为基于镜像提取真实 .co 的高精度仿真，未导入镜像时禁止直接启动。请先前往 L4 导入离线镜像资产包，或切换至 Fast 启发式数值估算模式。'
-                    )}
+                    {'Cycle 模式主线为基于镜像提取真实 .co 的高精度仿真，未导入镜像时禁止直接启动。请先前往 L4 导入离线镜像资产包，或切换至 Fast 启发式数值估算模式。'}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                aria-label={t('Close', '关闭')}
+                aria-label={'关闭'}
                 onClick={() => setNoImageGuardOpen(false)}
                 className="p-1 text-slate-400 hover:text-slate-700 rounded"
               >
@@ -689,13 +677,10 @@ export function App() {
                 <Upload className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
                 <div>
                   <div className="text-xs font-semibold text-rose-950">
-                    {t('Go to L4 & Import Offline ROCm Image', '前往 L4 导入离线 ROCm 镜像包')}
+                    {'前往 L4 导入离线 ROCm 镜像包'}
                   </div>
                   <div className="text-[11px] text-rose-800/90 mt-0.5">
-                    {t(
-                      'Upload a curated .co image archive (.tar.gz / .zip) for real Cycle simulation.',
-                      '上传提取好的离线镜像资产包（.tar.gz / .zip），解锁高精度真实 .co Cycle 仿真。'
-                    )}
+                    {'上传提取好的离线镜像资产包（.tar.gz / .zip），解锁高精度真实 .co Cycle 仿真。'}
                   </div>
                 </div>
               </button>
@@ -716,13 +701,10 @@ export function App() {
                 <Zap className="w-4 h-4 text-slate-700 shrink-0 mt-0.5" />
                 <div>
                   <div className="text-xs font-semibold text-slate-900">
-                    {t('Switch to Fast Mode & Run Estimation', '切换至 Fast 启发式估算模式并运行')}
+                    {'切换至 Fast 启发式估算模式并运行'}
                   </div>
                   <div className="text-[11px] text-slate-500 mt-0.5">
-                    {t(
-                      'Estimate throughput and latency trends numerically in seconds without any image or .co files.',
-                      '以秒级启发式/数值模型估算端到端吞吐与延迟趋势，不依赖任何镜像或 .co 文件。'
-                    )}
+                    {'以秒级启发式/数值模型估算端到端吞吐与延迟趋势，不依赖任何镜像或 .co 文件。'}
                   </div>
                 </div>
               </button>
@@ -745,22 +727,16 @@ export function App() {
                 <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                 <div>
                   <h2 className="text-sm font-semibold text-slate-900">
-                    {t(
-                      `${preflightReport.missing_ops.length} Missing .co Operator(s) Detected in Image`,
-                      `当前镜像存在 ${preflightReport.missing_ops.length} 个缺失 .co 算子`
-                    )}
+                    {`当前镜像存在 ${preflightReport.missing_ops.length} 个缺失 .co 算子`}
                   </h2>
                   <p className="text-xs text-slate-600 mt-1">
-                    {t(
-                      'Confirm whether to allow analytic fallback for these missing operators, or use Tier-2 secondary extraction in L4 to patch them first.',
-                      '请确认是否允许缺失算子使用回退估算继续仿真，或先在 L4 页内使用二次提取功能补齐缺失的 .co 二进制。'
-                    )}
+                    {'请确认是否允许缺失算子使用回退估算继续仿真，或先在 L4 页内使用二次提取功能补齐缺失的 .co 二进制。'}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                aria-label={t('Close', '关闭')}
+                aria-label={'关闭'}
                 onClick={() => setMissingOpsGuardOpen(false)}
                 className="p-1 text-slate-400 hover:text-slate-700 rounded"
               >
@@ -777,7 +753,7 @@ export function App() {
                   <span className="font-mono font-medium text-slate-900">{op.op_name}</span>
                   <span className="text-[11px] text-slate-500 font-mono">
                     {op.role} · {op.dtype} ·{' '}
-                    {op.reason === 'index_only_no_packed_co' ? t('Index-only', '仅索引无 .co') : t('Missing', '缺失')}
+                    {op.reason === 'index_only_no_packed_co' ? '仅索引无 .co' : '缺失'}
                   </span>
                 </div>
               ))}
@@ -794,7 +770,7 @@ export function App() {
                 }}
                 className="px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
               >
-                {t('Use Tier-2 Secondary Extraction in L4', '前往 L4 二次提取补齐')}
+                {'前往 L4 二次提取补齐'}
               </button>
               <button
                 type="button"
@@ -808,7 +784,7 @@ export function App() {
                 }}
                 className="px-3.5 py-2 text-xs font-medium text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-md whitespace-nowrap"
               >
-                {t('Allow Missing & Run Simulation', '确认允许缺失并继续仿真')}
+                {'确认允许缺失并继续仿真'}
               </button>
             </div>
           </div>

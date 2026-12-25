@@ -1293,6 +1293,184 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
         self.assertTrue(bool(moe_fb.get("megamoe_fused_active")), f"Expected megamoe_fused_active in {moe_fb}")
         self.assertGreater(float(moe_fb.get("mean_megamoe_fused_ffn_comm_us") or 0.0), 0.0)
 
+    def test_direction_b_unified_stage4e_xcd_io_warp_phases_and_accounting(self) -> None:
+        from modules.kernel_isa.src.lockstep_layer import (
+            apply_lockstep_closed_loop_to_step,
+            build_default_layer_kernels,
+        )
+
+        # 1) QuickReduce wire compression scales down dense AllReduce payload when >= threshold
+        specs_raw = build_default_layer_kernels(
+            num_gpus=4, batch_tokens=128, hidden_dim=7168, phase="decode",
+            gpu_arch="mi300x", layer_plan=[{"index": 0, "kind": "dense"}],
+            quick_reduce_quant="none",
+        )
+        specs_qr = build_default_layer_kernels(
+            num_gpus=4, batch_tokens=128, hidden_dim=7168, phase="decode",
+            gpu_arch="mi300x", layer_plan=[{"index": 0, "kind": "dense"}],
+            quick_reduce_quant="int4", quick_reduce_threshold_bytes=1048576,
+        )
+        raw_ar = next(s for s in specs_raw if s.get("role") == "comm")
+        qr_ar = next(s for s in specs_qr if s.get("role") == "comm")
+        self.assertLess(int(qr_ar["payload_bytes_per_rank"]), int(raw_ar["payload_bytes_per_rank"]))
+
+        # 2) Live 4-GPU unified Stage 4e emits xcd_io and warp_phases directly
+        with tempfile.TemporaryDirectory() as td:
+            rep = run_lockstep_layer_simulation(
+                out_dir=td,
+                num_gpus=4,
+                gpu_arch="mi300x",
+                batch_tokens=32,
+                hidden_dim=7168,
+                top_k=8,
+                dtype="fp8",
+                phase="decode",
+                fidelity="cycle",
+                layers_spec="representative",
+                xcds_override=2,
+                cus_override=4,
+                max_ctas_per_rank=4,
+            )
+        self.assertIsInstance(rep.get("xcd_io"), dict)
+        self.assertTrue(rep["xcd_io"].get("enabled"))
+        self.assertEqual(rep["xcd_io"].get("n_iods"), 4)
+        self.assertIsInstance(rep.get("warp_phases"), list)
+        self.assertGreater(len(rep["warp_phases"]), 0)
+
+        # 3) apply_lockstep_closed_loop_to_step: hit_pct=0.0 must NOT fall back to global_ck_hit,
+        #    and comm_skipped_for_lockstep uses direct Stage 4e comm + preserves uncovered_comm_us.
+        d_layer = {
+            "proj": 10.0, "attn": 20.0, "ffn": 30.0, "glue": 10.0, "comm": 3.5,
+            "uncovered_comm_us": 3.5, "comm_skipped_for_lockstep": True,
+            "has_collective_comm": True, "l2_warm_saved_us": 2.0,
+        }
+        m_layer = {
+            "proj": 10.0, "attn": 20.0, "ffn": 60.0, "glue": 10.0, "comm": 0.0,
+            "uncovered_comm_us": 0.0, "comm_skipped_for_lockstep": True,
+            "has_collective_comm": True, "l2_warm_saved_us": 2.0,
+        }
+        fb = {
+            "valid": True,
+            "cross_kernel_cache_hit_rate_pct": 80.0,
+            "by_kind": {
+                "dense": {
+                    "simulated_layers": 1,
+                    "mean_l2_mall_hit_rate_pct": 0.0,
+                    "mean_comm_arrival_skew_us": 1.0,
+                    "mean_comm_finish_tail_us": 0.0,
+                    "total_comm_arrival_skew_us": 1.0,
+                    "total_comm_finish_tail_us": 0.0,
+                    "mean_comm_max_dur_us": 25.0,
+                    "total_comm_max_dur_us": 25.0,
+                },
+                "moe": {
+                    "simulated_layers": 1,
+                    "mean_l2_mall_hit_rate_pct": 50.0,
+                    "mean_comm_arrival_skew_us": 4.0,
+                    "mean_comm_finish_tail_us": 2.0,
+                    "total_comm_arrival_skew_us": 4.0,
+                    "total_comm_finish_tail_us": 2.0,
+                    "mean_comm_max_dur_us": 40.0,
+                    "total_comm_max_dur_us": 40.0,
+                },
+            },
+        }
+        adj = apply_lockstep_closed_loop_to_step(d_layer=d_layer, m_layer=m_layer, n_d=2, n_m=3, feedback=fb)
+        self.assertTrue(adj["applied"])
+        self.assertEqual(adj["comm_source"], "stage4e_direct_measured")
+        # Dense has genuine 0.0% L2 hit -> 0 L2 savings (glue_unwarmed = 12.0 * 2 = 24.0)
+        # MoE has 50% hit -> default coeff 0.18 * 0.5 = 0.09 savings per layer on 12.0 = 1.08 us -> 10.92 * 3 = 32.76
+        self.assertAlmostEqual(adj["tot_glue"], 24.0 + 32.76, places=3)
+        # Direct comm = 2*25 + 3*40 = 170.0 plus uncovered QuickReduce 2*3.5 = 7.0 -> 177.0
+        self.assertAlmostEqual(adj["tot_comm"], 177.0, places=3)
+        self.assertAlmostEqual(adj["uncovered_comm_preserved_us"], 7.0, places=3)
+
+    def test_direction_b_token_buckets_cache_key_lru_and_negative_cache(self) -> None:
+        from unittest.mock import patch
+        from modules.kernel_isa.src.io_oracle_mixin import L2IoCoSimMixin
+
+        _bucket_lockstep_tokens = L2IoCoSimMixin._bucket_lockstep_tokens
+
+        # Fine decode & prefill buckets (preserve small batches 1/2/4/8/16 without 32x distortion)
+        self.assertEqual(_bucket_lockstep_tokens(1, "decode"), 1)
+        self.assertEqual(_bucket_lockstep_tokens(2, "decode"), 2)
+        self.assertEqual(_bucket_lockstep_tokens(4, "decode"), 4)
+        self.assertEqual(_bucket_lockstep_tokens(7, "decode"), 8)
+        self.assertEqual(_bucket_lockstep_tokens(16, "decode"), 16)
+        self.assertEqual(_bucket_lockstep_tokens(256, "prefill"), 256)
+        self.assertEqual(_bucket_lockstep_tokens(512, "prefill"), 512)
+        self.assertNotEqual(_bucket_lockstep_tokens(512, "prefill"), _bucket_lockstep_tokens(1024, "prefill"))
+
+        class _DummyOracle(L2IoCoSimMixin):
+            def __init__(self) -> None:
+                self._init_io_cosim(
+                    lockstep_layer=True,
+                    lockstep_scope="both",
+                    lockstep_full_grid=False,
+                )
+                self.cal_file = "cal_a.json"
+                self.no_cal = False
+
+        o = _DummyOracle()
+        o._lockstep_cache_max = 8
+        calls = {"n": 0}
+
+        def _fake_fail(**kwargs):
+            calls["n"] += 1
+            raise RuntimeError("simulated_lockstep_failure")
+
+        with patch("modules.kernel_isa.src.lockstep_layer.run_lockstep_layer_simulation", side_effect=_fake_fail):
+            r1 = o.eval_lockstep_layer_closed_loop(gpu_arch="mi300x", num_gpus=8, phase="decode", batch_tokens=16)
+            r2 = o.eval_lockstep_layer_closed_loop(gpu_arch="mi300x", num_gpus=8, phase="decode", batch_tokens=16)
+        self.assertIsNone(r1)
+        self.assertIsNone(r2)
+        self.assertEqual(calls["n"], 1, "Negative cache must prevent retry storm on identical failing key")
+
+        # Verify different gpus_per_node / quick_reduce_quant / batch_tokens produce distinct cache keys & LRU evicts oldest
+        o._lockstep_neg_cache.clear()
+        calls["n"] = 0
+
+        def _fake_ok(**kwargs):
+            calls["n"] += 1
+            return {
+                "phase": kwargs.get("phase", "decode"),
+                "batch_tokens": kwargs.get("batch_tokens", 16),
+                "total_cycles": 1000, "total_us": 10.0, "max_arrival_skew_us": 1.0,
+                "cross_kernel_cache_hit_rate_pct": 50.0,
+                "records": [],
+                "effective_freq_ghz": 1.7, "xcd_io": {"enabled": True, "n_iods": 4}, "warp_phases": [],
+                "kernels": [
+                    {
+                        "name": "L0_comm_ar", "kind": "comm", "layer_idx": 0, "layer_kind": "dense",
+                        "arrival_skew_us": 0.5, "finish_tail_us": 0.2, "max_dur_us": 15.0,
+                        "l2_hits": 100, "ic_hits": 20, "hbm_cnt": 80,
+                    },
+                    {
+                        "name": "L1_comm_a2a", "kind": "comm", "layer_idx": 1, "layer_kind": "moe",
+                        "arrival_skew_us": 1.0, "finish_tail_us": 0.5, "max_dur_us": 25.0,
+                        "l2_hits": 90, "ic_hits": 10, "hbm_cnt": 100,
+                    },
+                ],
+            }
+
+        test_cases = [
+            (8, "none", 1), (4, "none", 1), (8, "int4", 1), (4, "int4", 1),
+            (8, "none", 2), (4, "none", 2), (8, "int4", 2), (4, "int4", 2),
+            (8, "none", 4), (4, "none", 4),
+        ]
+        with patch("modules.kernel_isa.src.lockstep_layer.run_lockstep_layer_simulation", side_effect=_fake_ok):
+            for idx, (gpn, qr, btok) in enumerate(test_cases):
+                res = o.eval_lockstep_layer_closed_loop(
+                    gpu_arch="mi300x", num_gpus=8, gpus_per_node=gpn,
+                    phase="decode", batch_tokens=btok, quick_reduce_quant=qr,
+                )
+                self.assertTrue(res.get("valid"), f"iter {idx} should succeed")
+        self.assertEqual(calls["n"], len(test_cases))
+        self.assertLessEqual(len(o._lockstep_cache), 8)
+        summ = o.lockstep_telemetry_summary()
+        self.assertTrue(summ.get("unified_stage4e_comm"))
+        self.assertFalse(summ.get("comm_window_v3_active"))
+
 
 if __name__ == "__main__":
     unittest.main()

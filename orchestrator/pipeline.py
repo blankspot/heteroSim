@@ -1042,16 +1042,13 @@ class HeteroSimOrchestrator:
                     else ("closed_loop_4e_lockstep" if ls_closed_loop else "sidecar_lockstep_only")
                 )
                 cw_v3 = ls_rep.get("comm_window_v3")
-                if cw_v3 is None:
-                    io_sim_sum = kernel_summary.get("io_simulation")
-                    if isinstance(io_sim_sum, dict):
-                        cw_v3 = io_sim_sum.get("comm_window_v3")
                 kernel_summary["lockstep_layer"] = {
                     "disclosures": ls_rep.get("disclosures") or {},
                     "template_payload_summary": ls_rep.get("template_payload_summary") or {},
                     "token_clamps": list(ls_rep.get("token_clamps") or []),
                     "closed_loop": bool(ls_closed_loop),
-                    "comm_window_v3_active": bool(ls_tel.get("comm_window_v3_active", False) or bool(cw_v3)),
+                    "unified_stage4e_comm": True,
+                    "comm_window_v3_active": bool(cw_v3),
                     "feedback_mode": fb_mode,
                     "num_gpus": int(ls_rep.get("num_gpus", 0)),
                     "num_nodes": int(ls_rep.get("num_nodes", 1)),
@@ -1074,6 +1071,8 @@ class HeteroSimOrchestrator:
                     "mean_step_delta_us": float(ls_tel.get("mean_step_delta_us", 0.0) or 0.0),
                     "mean_skew_overhead_us": float(ls_tel.get("mean_skew_overhead_us", 0.0) or 0.0),
                     "mean_l2_saved_us": float(ls_tel.get("mean_l2_saved_us", 0.0) or 0.0),
+                    **({"xcd_io": ls_rep["xcd_io"]} if isinstance(ls_rep.get("xcd_io"), dict) else {}),
+                    **({"warp_phases": ls_rep["warp_phases"]} if isinstance(ls_rep.get("warp_phases"), list) else {}),
                     **({"comm_window_v3": cw_v3} if isinstance(cw_v3, dict) else {}),
                 }
         except Exception as exc:

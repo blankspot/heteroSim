@@ -13,15 +13,10 @@
 
 | 预设名 (`--preset`) | `framework_graph` | `kernel_isa` | `microarch` | `serving` | 典型耗时与适用场景 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| `full-fast` | `fast` | `fast` | `fast` | `fast` | **< 10 ms**；大规模并发/模型/硬件超参扫描 |
-| `fast-des` | `fast` | `fast` | `fast` | `cycle` | **~0.2–2 s**；验证调度策略、KV 抢占、P99 尾延迟与 8 轴趋势回归 |
-| `hybrid-co-fast-serving` | `fast` | `cycle` | `fast` | `fast` | **数秒~十余秒**；用真实 `.co` 指令级仿真单步延迟 + 稳态快速外推 |
-| `hybrid-co` | `fast` | `cycle` | `fast` | `cycle` | **分钟级**；真实 `.co` + 标定微架构 + 完整 DES，高精度对齐常用组合 |
-| `deep-cycle` | `cycle` | `cycle` | `cycle` | `cycle` | 全栈 `cycle` + `io_mode=microarch`（8 卡 `fast`）+ `all_loops` + `enable_cosim` + `fabric_topology`；**不开启** Stage 3.5 Microscope 与 Stage 4e 跨层锁步（可按需加 `--with-microscope` 旁路观察） |
-| `full-cycle` | `cycle` | `cycle` | `cycle` | `cycle` | **默认最高机理保真度主线**；在 `deep-cycle` 基础上默认开启 `strict_layer_trace`（4b/4c/4d 闭环、8 卡 `cycle` 全互连 mesh、NUNA/SDMA、精确循环与细网格）、Stage 3.5 Microscope 与 **Stage 4e 跨层连续真实 `.co` 锁步**（`lockstep_layer=true`, `lockstep_scope="both"`, `lockstep_layers="representative"`）；保持 `no_cal=false`（开启硬件机理级校准）与 `enable_pytorch_dryrun=false`（仅在提供真实镜像探测包 `--dryrun-pack-dir` 时生效）。如需关闭 Stage 4e 可传 `--no-lockstep-layer` 或改用 `--preset deep-cycle`（与 `orchestrator/configs/full_cycle.json` 对齐） |
-| `lockstep-layer` | `cycle` | `cycle` | `cycle` | `cycle` | `full-cycle` 的向后兼容别名（同样开启 Stage 4e `decode+prefill` 跨层锁步） |
+| `full-fast` | `fast` | `fast` | `fast` | `fast` | **< 10 ms**；大规模并发/模型/硬件超参扫描（可叠加 `--serving-mode cycle` 切至快速 DES） |
+| `full-cycle` | `cycle` | `cycle` | `cycle` | `cycle` | **默认最高机理保真度主线**（与 `orchestrator/configs/full_cycle.json` 对齐）；默认开启 `strict_layer_trace`、Stage 3.5 Microscope 与 **统一 Stage 4e 跨层连续真实 `.co` 锁步**（`lockstep_layer=true`, `lockstep_scope="both"`, `lockstep_layers="representative"`，内置 XCD→IOD 亲和与精确链路排队、MORI Warp Specialization、QuickReduce 线速压缩与原生多机拓扑；并跳过冗余的逐 op strict 通信重算，Stage 4e 失败时按需回退 strict 并显式披露 `lockstep_fallback_reason`）。如需全网格锁步可传 `--lockstep-full-grid`；如需关闭 Stage 4e 可传 `--no-lockstep-layer`。 |
 
-> 除预设外，可通过 `--framework-mode`、`--kernel-mode`、`--microarch-mode`、`--serving-mode` 或 `--modes k=v,...` 任意覆盖单个模块的模式。注意：当 `kernel_isa=fast` 时，Layer 1 (`microarch`) 会被自动旁路（`bypassed`）。在低内存宿主机（如 4 GB RAM）运行 `full-cycle` 时建议传 `--workers 1 --threads 2` 或设置 `HETEROSIM_MEM_BUDGET_GB=1.5` 以避免峰值内存溢出。
+> 除预设外，可通过 `--framework-mode`、`--kernel-mode`、`--microarch-mode`、`--serving-mode` 或 `--modes k=v,...` 任意覆盖单个模块的模式（例如 `--preset full-fast --serving-mode cycle` 对应轻量 DES，`--preset full-fast --modes kernel_isa=cycle,serving=cycle` 对应混合真实 `.co` + DES）。注意：当 `kernel_isa=fast` 时，Layer 1 (`microarch`) 会被自动旁路（`bypassed`）。在低内存宿主机（如 4 GB RAM）运行 `full-cycle` 时建议传 `--workers 1 --threads 2` 或设置 `HETEROSIM_MEM_BUDGET_GB=1.5` 以避免峰值内存溢出。
 
 ---
 
@@ -46,7 +41,7 @@ python3 -m orchestrator run \
 
 # 方式 B：逗号覆写字符串
 python3 -m orchestrator run \
-  --preset fast-des \
+  --preset full-fast \
   --modes kernel_isa=cycle,microarch=fast,serving=fast \
   --concurrencies 9 \
   --out-dir runs/mi300x_co_fast_serving

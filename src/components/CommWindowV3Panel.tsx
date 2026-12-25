@@ -9,11 +9,15 @@ import {
   Network,
   Sparkles,
 } from 'lucide-react';
-import type { CommWindowV3Report, CommWindowV3Surface } from '../types';
-import { useI18n } from '../i18n/I18nContext';
+import type {
+  CommWindowV3Report,
+  CommWindowV3Surface,
+  LockstepLayerReport,
+} from '../types';
 
 interface CommWindowV3PanelProps {
   report?: CommWindowV3Report | null;
+  lockstepReport?: LockstepLayerReport | null;
 }
 
 const ROLE_META: Record<
@@ -70,16 +74,18 @@ function fmtBytes(bytes: number | undefined | null): string {
   return `${Math.round(bytes)} B`;
 }
 
-function opDisplayName(surface: CommWindowV3Surface, t: (en: string, zh: string) => string): string {
+function opDisplayName(surface: CommWindowV3Surface): string {
   const k = (surface.op_kind || surface.op_q || '').toLowerCase();
-  if (k.includes('dispatch')) return t('MORI EP Dispatch (All-to-All)', 'MORI EP Dispatch (全对全分发)');
-  if (k.includes('combine')) return t('MORI EP Combine (All-to-All)', 'MORI EP Combine (全对全聚合)');
-  if (k.includes('allreduce')) return t('TP All-Reduce (Custom)', 'TP All-Reduce (自定义归约)');
-  return surface.op_q || surface.op_kind || 'Comm Window';
+  if (k.includes('dispatch')) return 'MORI EP Dispatch (全对全分发)';
+  if (k.includes('combine')) return 'MORI EP Combine (全对全聚合)';
+  if (k.includes('allreduce')) return 'TP All-Reduce (自定义归约)';
+  return surface.op_q || surface.op_kind || '通信窗口';
 }
 
-export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) => {
-  const { t } = useI18n();
+export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({
+  report,
+  lockstepReport,
+}) => {
   const surfaces = report?.surfaces ?? [];
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [showXcdTable, setShowXcdTable] = useState(false);
@@ -89,16 +95,27 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
     return surfaces[Math.min(selectedIdx, surfaces.length - 1)];
   }, [surfaces, selectedIdx]);
 
-  if (!report || !report.enabled || !activeSurface) {
+  const hasLegacyCommWindow = Boolean(report && report.enabled && activeSurface);
+  const unifiedXcdIo = lockstepReport?.xcd_io ?? null;
+  const unifiedWarpPhases = lockstepReport?.warp_phases ?? [];
+  const hasUnifiedStage4e = Boolean(
+    !hasLegacyCommWindow &&
+      lockstepReport &&
+      ((unifiedXcdIo && unifiedXcdIo.enabled) || unifiedWarpPhases.length > 0)
+  );
+
+  if (!hasLegacyCommWindow && !hasUnifiedStage4e) {
     return null;
   }
 
-  const prov = activeSurface.catalog_provenance ?? null;
-  const xcdIo = activeSurface.xcd_io ?? null;
-  const ctaRed = activeSurface.cta_reduction ?? null;
-  const warpSpec = activeSurface.warp_specialization ?? null;
-  const warpPhases = activeSurface.warp_phases ?? [];
-  const anchors = activeSurface.anchors ?? [];
+  const prov = hasLegacyCommWindow ? activeSurface?.catalog_provenance ?? null : null;
+  const xcdIo = hasLegacyCommWindow ? activeSurface?.xcd_io ?? null : unifiedXcdIo;
+  const ctaRed = hasLegacyCommWindow ? activeSurface?.cta_reduction ?? null : null;
+  const warpSpec = hasLegacyCommWindow ? activeSurface?.warp_specialization ?? null : null;
+  const warpPhases = hasLegacyCommWindow
+    ? activeSurface?.warp_phases ?? []
+    : unifiedWarpPhases;
+  const anchors = hasLegacyCommWindow ? activeSurface?.anchors ?? [] : [];
 
   const maxPhaseEndUs = Math.max(
     1e-3,
@@ -119,34 +136,44 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
           <Network className="w-4 h-4 text-rose-700 shrink-0" />
           <div className="min-w-0">
             <h4 className="text-sm font-semibold text-slate-900 truncate">
-              {t(
-                'Hybrid Comm-Window v3 · XCD-IOD Affinity, Warp Specialization & Layer Fitting',
-                '混合通信窗口 v3 · XCD→IOD 亲和排队、Warp 分工与代表层拟合'
-              )}
+              {hasUnifiedStage4e
+                ? 'Stage 4e 统一锁步 · XCD→IOD 亲和排队与 Warp Specialization 流水线'
+                : '混合通信窗口 v3 · XCD→IOD 亲和排队、Warp 分工与代表层拟合'}
             </h4>
             <p className="text-[11px] text-slate-500 truncate">
-              {t(
-                'Image-catalog .co & tuning driven · 1 rep CTA/XCD with full-CTA IO scaling · L4 per-rank clock ledger',
-                '基于上传镜像 .co 与调优参数 · 每 XCD 单代表 CTA 计算 + 全 CTA IO 注入 · L4 逐卡时钟账本'
-              )}
+              {hasUnifiedStage4e
+                ? '来自连续多卡 C++ 锁步仿真的直接微架构遥测 · 无独立响应面代理'
+                : '基于上传镜像 .co 与调优参数 · 每 XCD 单代表 CTA 计算 + 全 CTA IO 注入 · L4 逐卡时钟账本'}
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2 text-[11px] font-mono text-slate-600 tabular-nums shrink-0">
-          <span>
-            {report.total_anchor_runs} {t('anchors', '锚点')} → {report.total_fitted_layers}{' '}
-            {t('layers fitted', '层拟合')}
-          </span>
-          <span className="text-slate-300">|</span>
-          <span>
-            {report.surface_builds} {t('built', '构建')} / {report.surface_hits}{' '}
-            {t('cache hits', '命中')}
-          </span>
-        </div>
+        {hasLegacyCommWindow && report ? (
+          <div className="flex items-center gap-2 text-[11px] font-mono text-slate-600 tabular-nums shrink-0">
+            <span>
+              {report.total_anchor_runs} {'锚点'} → {report.total_fitted_layers}{' '}
+              {'层拟合'}
+            </span>
+            <span className="text-slate-300">|</span>
+            <span>
+              {report.surface_builds} {'构建'} / {report.surface_hits}{' '}
+              {'命中'}
+            </span>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2 text-[11px] font-mono text-slate-600 tabular-nums shrink-0">
+            <span>
+              {xcdIo?.n_iods ?? 4} IODs · {lockstepReport?.num_gpus ?? 8}G
+            </span>
+            <span className="text-slate-300">|</span>
+            <span>
+              {warpPhases.length} {'个 Warp 角色'}
+            </span>
+          </div>
+        )}
       </div>
 
-      {/* Surface Selector Tabs */}
-      {surfaces.length > 1 && (
+      {/* Surface Selector Tabs (Legacy Comm-Window v3) */}
+      {hasLegacyCommWindow && surfaces.length > 1 && (
         <div className="px-4 py-2 border-b border-slate-100 bg-white flex flex-wrap gap-1.5">
           {surfaces.map((s, idx) => {
             const active = idx === Math.min(selectedIdx, surfaces.length - 1);
@@ -161,7 +188,7 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
                     : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                 }`}
               >
-                <span>{opDisplayName(s, t)}</span>
+                <span>{opDisplayName(s)}</span>
                 <span className="font-mono text-[10px] opacity-80 tabular-nums">
                   {fmtBytes(s.payload_bytes_per_rank)} · {s.fitted_layer_count}L
                 </span>
@@ -172,13 +199,14 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
       )}
 
       <div className="p-4 space-y-4">
-        {/* Top Provenance & Summary Strip */}
+        {/* Top Provenance & Summary Strip (Legacy Comm-Window v3) */}
+        {hasLegacyCommWindow && activeSurface && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
           {/* Catalog Provenance */}
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-1">
             <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
               <Database className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-              <span>{t('Image Catalog .co & Tuning', '镜像 .co 与调优溯源')}</span>
+              <span>{'镜像 .co 与调优溯源'}</span>
             </div>
             <div
               className="font-mono text-xs font-semibold text-slate-900 truncate"
@@ -196,7 +224,7 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-1">
             <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
               <Cpu className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-              <span>{t('Per-XCD CTA Scaling', '每 XCD 代表 CTA 缩放')}</span>
+              <span>{'每 XCD 代表 CTA 缩放'}</span>
             </div>
             <div className="font-mono text-sm font-bold text-slate-900 tabular-nums">
               {ctaRed?.total_ctas_per_rank ?? '—'} → {ctaRed?.sim_ctas_per_rank ?? '—'}{' '}
@@ -205,7 +233,7 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
               </span>
             </div>
             <div className="text-[11px] text-slate-600">
-              {t('1 rep CTA/XCD compute + full-CTA IO', '每 XCD 1 代表 CTA 计算 + 全量 IO 注入')}
+              {'每 XCD 1 代表 CTA 计算 + 全量 IO 注入'}
             </div>
           </div>
 
@@ -213,15 +241,15 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-1">
             <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
               <Layers className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-              <span>{t('Representative Layer Fit', '代表层响应面拟合')}</span>
+              <span>{'代表层响应面拟合'}</span>
             </div>
             <div className="font-mono text-sm font-bold text-slate-900 tabular-nums">
-              {activeSurface.anchor_count} {t('anchors', '锚点')} → {activeSurface.fitted_layer_count}{' '}
-              {t('layers', '层')}
+              {activeSurface.anchor_count} {'锚点'} → {activeSurface.fitted_layer_count}{' '}
+              {'层'}
             </div>
             <div className="text-[11px] text-slate-600 font-mono tabular-nums">
               {fmtBytes(activeSurface.payload_bytes_per_rank)} / rank · {activeSurface.num_gpus}G ·{' '}
-              {activeSurface.eval_count} {t('evals', '次插值')}
+              {activeSurface.eval_count} {'次插值'}
             </div>
           </div>
 
@@ -229,12 +257,12 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-1">
             <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
               <Sparkles className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-              <span>{t('Catalog Anchor Reference', '镜像实测基准对照')}</span>
+              <span>{'镜像实测基准对照'}</span>
             </div>
             <div className="font-mono text-sm font-bold text-slate-900 tabular-nums">
               {prov?.measured_latency_us && prov.measured_latency_us > 0
                 ? `${fmtUs(prov.measured_latency_us)} µs`
-                : t('No anchor', '无实测锚点')}
+                : '无实测锚点'}
               {prov?.measured_bandwidth_gbps && prov.measured_bandwidth_gbps > 0 ? (
                 <span className="text-xs font-normal text-slate-500 ml-1.5">
                   ({prov.measured_bandwidth_gbps.toFixed(1)} GB/s)
@@ -243,11 +271,12 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
             </div>
             <div className="text-[11px] text-slate-600 font-mono truncate">
               {prov?.recommended_transport
-                ? `${t('Transport', '传输')}: ${prov.recommended_transport}`
+                ? `${'传输'}: ${prov.recommended_transport}`
                 : prov?.catalog_id || activeSurface.comm_pattern}
             </div>
           </div>
         </div>
+        )}
 
         {/* Section 1: XCD -> IOD Locality & Per-IOD Egress Port Queueing */}
         {xcdIo && xcdIo.enabled && (
@@ -255,27 +284,21 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h5 className="text-xs font-semibold text-slate-900">
-                  {t(
-                    'XCD → IOD Affinity & Egress Port Queueing',
-                    'XCD 作为 IO 起点 · 跨 IOD 亲和映射与出端口排队'
-                  )}
+                  {'XCD 作为 IO 起点 · 跨 IOD 亲和映射与出端口排队'}
                 </h5>
                 <p className="text-[11px] text-slate-500">
-                  {t(
-                    'Peer traffic routed from originating XCD die to target peer-affine IOD egress port',
-                    '通信请求从源 XCD 发起，按目标卡亲和哈希路由至本地或跨 IOD 出端口并计入排队延迟'
-                  )}
+                  {'通信请求从源 XCD 发起，按目标卡亲和哈希路由至本地或跨 IOD 出端口并计入排队延迟'}
                 </p>
               </div>
               <div className="flex items-center gap-3 font-mono text-[11px] tabular-nums">
                 <span className="text-emerald-700 font-semibold">
-                  {t('Local IOD', '本地 IOD')}: {localPct.toFixed(1)}%
+                  {'本地 IOD'}: {localPct.toFixed(1)}%
                 </span>
                 <span className="text-rose-700 font-semibold">
-                  {t('Cross-IOD', '跨 IOD')}: {crossPct.toFixed(1)}%
+                  {'跨 IOD'}: {crossPct.toFixed(1)}%
                 </span>
                 <span className="text-slate-700">
-                  {t('TX', '总流量')}: {fmtBytes(xcdIo.total_tx_bytes)}
+                  {'总流量'}: {fmtBytes(xcdIo.total_tx_bytes)}
                 </span>
               </div>
             </div>
@@ -285,12 +308,12 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
               <div
                 className="bg-emerald-600 h-full transition-all"
                 style={{ width: `${localPct}%` }}
-                title={`${t('Local IOD', '本地 IOD')}: ${localPct.toFixed(1)}% (${xcdIo.local_iod_reqs.toLocaleString()} reqs)`}
+                title={`${'本地 IOD'}: ${localPct.toFixed(1)}% (${xcdIo.local_iod_reqs.toLocaleString()} reqs)`}
               />
               <div
                 className="bg-rose-600 h-full transition-all"
                 style={{ width: `${crossPct}%` }}
-                title={`${t('Cross-IOD', '跨 IOD')}: ${crossPct.toFixed(1)}% (${xcdIo.cross_iod_reqs.toLocaleString()} reqs)`}
+                title={`${'跨 IOD'}: ${crossPct.toFixed(1)}% (${xcdIo.cross_iod_reqs.toLocaleString()} reqs)`}
               />
             </div>
 
@@ -310,16 +333,16 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
                       </div>
                       <div className="flex items-center justify-between text-[10px] text-slate-600 font-mono tabular-nums">
                         <span>
-                          {t('Local', '本地')}: {b.local_iod_pct.toFixed(1)}%
+                          {'本地'}: {b.local_iod_pct.toFixed(1)}%
                         </span>
                         <span>
-                          {t('Hop', '跨跳')}: {fmtUs(b.avg_hop_us)} µs
+                          {'跨跳'}: {fmtUs(b.avg_hop_us)} µs
                         </span>
                       </div>
                       <div>
                         <div className="flex items-center justify-between text-[10px] font-mono tabular-nums mb-0.5">
                           <span className="text-violet-700 font-medium">
-                            {t('Port Queue', '端口排队')}
+                            {'端口排队'}
                           </span>
                           <span className="font-semibold text-violet-900">
                             {fmtUs(b.avg_iod_queue_us)} µs/req
@@ -353,11 +376,8 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
                   )}
                   <span>
                     {showXcdTable
-                      ? t('Hide per-XCD die origin breakdown', '收起逐 XCD 发起明细')
-                      : t(
-                          `Show per-XCD die origin breakdown (${xcdIo.by_xcd.length} XCDs)`,
-                          `展开逐 XCD 发起明细（${xcdIo.by_xcd.length} 个 XCD）`
-                        )}
+                      ? '收起逐 XCD 发起明细'
+                      : `展开逐 XCD 发起明细（${xcdIo.by_xcd.length} 个 XCD）`}
                   </span>
                 </button>
                 {showXcdTable && (
@@ -366,13 +386,13 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
                       <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-sans">
                         <tr>
                           <th className="py-1.5 px-2.5 font-medium">XCD</th>
-                          <th className="py-1.5 px-2 font-medium">{t('Home IOD', '归属 IOD')}</th>
-                          <th className="py-1.5 px-2 font-medium text-right">{t('Requests', '请求数')}</th>
-                          <th className="py-1.5 px-2 font-medium text-right">{t('Local %', '本地占比')}</th>
-                          <th className="py-1.5 px-2 font-medium text-right">{t('TX (MiB)', '流量 (MiB)')}</th>
-                          <th className="py-1.5 px-2 font-medium text-right">{t('Avg Hop (µs)', '平均跨跳')}</th>
+                          <th className="py-1.5 px-2 font-medium">{'归属 IOD'}</th>
+                          <th className="py-1.5 px-2 font-medium text-right">{'请求数'}</th>
+                          <th className="py-1.5 px-2 font-medium text-right">{'本地占比'}</th>
+                          <th className="py-1.5 px-2 font-medium text-right">{'流量 (MiB)'}</th>
+                          <th className="py-1.5 px-2 font-medium text-right">{'平均跨跳'}</th>
                           <th className="py-1.5 px-2.5 font-medium text-right">
-                            {t('Avg Queue (µs)', '平均排队')}
+                            {'平均排队'}
                           </th>
                         </tr>
                       </thead>
@@ -407,19 +427,19 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
           </div>
         )}
 
-        {/* Section 2: Warp Specialization Multi-Role Pipeline + Response-Surface Anchors */}
+        {/* Section 2: Warp Specialization Multi-Role Pipeline + Optional Legacy Anchors */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
           {/* Warp Specialization Roles */}
-          <div className="lg:col-span-7 border border-slate-200 rounded-md p-3.5 space-y-3">
+          <div className={`${anchors.length > 0 ? 'lg:col-span-7' : 'lg:col-span-12'} border border-slate-200 rounded-md p-3.5 space-y-3`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <GitBranch className="w-3.5 h-3.5 text-slate-700 shrink-0" />
                 <h5 className="text-xs font-semibold text-slate-900">
-                  {t('Warp Specialization Multi-Role Pipeline', 'Warp Specialization 多角色流水线')}
+                  {'Warp Specialization 多角色流水线'}
                 </h5>
               </div>
               <span className="font-mono text-[11px] text-slate-500 tabular-nums">
-                {warpSpec?.sim_waves_per_cta ?? warpPhases.length} {t('waves/CTA', '波前/CTA')}
+                {warpSpec?.sim_waves_per_cta ?? warpPhases.length} {'波前/CTA'}
                 {warpSpec?.mode ? ` · ${warpSpec.mode}` : ''}
               </span>
             </div>
@@ -449,7 +469,7 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                         <div className="flex items-center gap-2">
                           <span className={`font-semibold ${meta.accentText}`}>
-                            {t(meta.labelEn, meta.labelZh)}
+                            {meta.labelZh}
                           </span>
                           {roleWaves !== undefined && (
                             <span className="font-mono text-[10px] text-slate-500">
@@ -459,11 +479,11 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
                         </div>
                         <div className="font-mono text-[11px] text-slate-600 tabular-nums">
                           <span>
-                            {t('Exec', '执行')} <strong className="text-slate-900">{fmtUs(p.active_exec_us)}</strong> µs
+                            {'执行'} <strong className="text-slate-900">{fmtUs(p.active_exec_us)}</strong> µs
                           </span>
                           <span className="mx-1.5 text-slate-300">/</span>
                           <span>
-                            {t('Wait', '等待')}{' '}
+                            {'等待'}{' '}
                             <strong className={p.avg_ev_wait_us > 0.1 ? 'text-amber-700' : 'text-slate-700'}>
                               {fmtUs(p.avg_ev_wait_us)}
                             </strong>{' '}
@@ -496,11 +516,11 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
                   <div className="flex items-center gap-3">
                     <span className="inline-flex items-center gap-1">
                       <span className="w-2.5 h-2.5 rounded-sm bg-slate-800 inline-block" />
-                      {t('Active Execute / IO', '有效执行 / IO')}
+                      {'有效执行 / IO'}
                     </span>
                     <span className="inline-flex items-center gap-1">
                       <span className="w-2.5 h-2.5 rounded-sm bg-amber-400 inline-block" />
-                      {t('Event / Signal Wait', '事件 / 信号等待')}
+                      {'事件 / 信号等待'}
                     </span>
                   </div>
                   <span className="tabular-nums">0 → {fmtUs(maxPhaseEndUs)} µs</span>
@@ -508,35 +528,33 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
               </div>
             ) : (
               <div className="text-xs text-slate-500 py-4 text-center">
-                {t('No specialized warp phase telemetry recorded.', '未记录到专用 Warp 分阶段数据。')}
+                {'未记录到专用 Warp 分阶段数据。'}
               </div>
             )}
           </div>
 
-          {/* Response-Surface Arrival-Offset Anchors */}
+          {/* Response-Surface Arrival-Offset Anchors (Legacy Comm-Window v3 only) */}
+          {anchors.length > 0 && (
           <div className="lg:col-span-5 border border-slate-200 rounded-md p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <h5 className="text-xs font-semibold text-slate-900">
-                {t('Arrival-Offset Response Surface', '到达偏斜响应面锚点')}
+                {'到达偏斜响应面锚点'}
               </h5>
               <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                {anchors.length} {t('anchors', '锚点')}
+                {anchors.length} {'锚点'}
               </span>
             </div>
             <p className="text-[11px] text-slate-500">
-              {t(
-                'Simulated on 1 representative layer; remaining identical layers interpolate per-rank completion clocks.',
-                '仅对 1 个代表层跑少量偏移锚点，其余同构层直接按逐卡到达向量插值拟合完成时钟。'
-              )}
+              {'仅对 1 个代表层跑少量偏移锚点，其余同构层直接按逐卡到达向量插值拟合完成时钟。'}
             </p>
             <div className="overflow-x-auto border border-slate-200 rounded">
               <table className="w-full text-left border-collapse text-[11px] font-mono tabular-nums">
                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-sans">
                   <tr>
-                    <th className="py-1.5 px-2.5 font-medium">{t('Anchor', '锚点')}</th>
-                    <th className="py-1.5 px-2 font-medium text-right">{t('Skew (µs)', '偏斜')}</th>
-                    <th className="py-1.5 px-2 font-medium text-right">{t('Window (µs)', '窗口耗时')}</th>
-                    <th className="py-1.5 px-2.5 font-medium text-right">{t('Tail (µs)', '尾差')}</th>
+                    <th className="py-1.5 px-2.5 font-medium">{'锚点'}</th>
+                    <th className="py-1.5 px-2 font-medium text-right">{'偏斜'}</th>
+                    <th className="py-1.5 px-2 font-medium text-right">{'窗口耗时'}</th>
+                    <th className="py-1.5 px-2.5 font-medium text-right">{'尾差'}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -558,6 +576,7 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({ report }) 
               </table>
             </div>
           </div>
+          )}
         </div>
       </div>
     </section>

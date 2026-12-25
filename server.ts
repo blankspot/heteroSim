@@ -404,7 +404,7 @@ async function writeCustomIoCalJson(
     enabled: 1,
     provenance: {
       ...(baseCal.provenance && typeof baseCal.provenance === 'object' ? baseCal.provenance : {}),
-      source: 'HeteroSim-GPU UI Custom IO Fabric',
+      source: 'HeteroSim UI Custom IO Fabric',
       scale_up_tech: ioFabric.scale_up_tech,
       scale_up_transport: ioFabric.scale_up_transport_format,
       scale_out_tech: ioFabric.scale_out_tech,
@@ -1322,7 +1322,7 @@ async function createServer() {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'heterosim-gpu-workbench' });
+    res.json({ status: 'ok', service: 'heterosim-workbench' });
   });
 
   app.get('/api/catalog', async (_req, res) => {
@@ -4701,7 +4701,7 @@ print(json.dumps({"entries": entries}))
   }
 
   const httpServer = app.listen(PORT, HOST, () => {
-    console.log(`HeteroSim-GPU Workbench listening on http://${HOST}:${PORT}`);
+    console.log(`HeteroSim Workbench listening on http://${HOST}:${PORT}`);
   });
   // Align keep-alive timeout above Cloud Run / nginx upstream defaults to prevent
   // mid-request socket resets (502 / "Failed to fetch") on reused connections.

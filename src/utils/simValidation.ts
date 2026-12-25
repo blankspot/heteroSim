@@ -121,7 +121,7 @@ export function validateHardwareAndIoFeasibility(
   if (wantsCycleCo && !resolved.supportsCycleCo) {
     const reason = resolved.isCustom
       ? `Custom GPU "${gpu.name || 'Custom'}" alters microarchitecture parameters (CUs/caches/HBM/ISA) that cannot be faithfully executed by fixed precompiled CDNA3/CDNA4 .co binaries in heterosim_cpu.`
-      : `${gpu.name} (${gpu.isa_family.toUpperCase()}) is an analytic hardware template; HeteroSim-GPU's cycle-level L2/L1 .co engine only executes native AMD CDNA3 (gfx942) and CDNA4 (gfx950) binaries.`;
+      : `${gpu.name} (${gpu.isa_family.toUpperCase()}) is an analytic hardware template; HeteroSim's cycle-level L2/L1 .co engine only executes native AMD CDNA3 (gfx942) and CDNA4 (gfx950) binaries.`;
     issues.push({
       id: 'sim-limit-non-cdna-cycle',
       severity: 'error',
@@ -535,7 +535,7 @@ export function validateHardwareAndIoFeasibility(
 
 /**
  * Perform comprehensive cross-layer consistency, physical realizability,
- * and simulator capability validation prior to launching a HeteroSim-GPU simulation.
+ * and simulator capability validation prior to launching a HeteroSim simulation.
  */
 export function validateSimulationConfig(
   cfg: SimulationRequest,

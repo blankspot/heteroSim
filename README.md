@@ -1,4 +1,4 @@
-# HeteroSim-GPU
+# HeteroSim
 
 面向 AMD Instinct（CDNA3 MI300X/MI325X，CDNA4 MI350X/MI355X）及单跳 NVLink-class Scale-Up Switch 的**四层解耦 LLM 推理仿真框架**（代码版本 `VERSION = 2.9`，跨层 JSON 契约 `contracts.SCHEMA_VERSION = 3.0`）。
 
@@ -9,7 +9,7 @@
 | 层级 | 目录 | 核心职责 | 文档 |
 | :--- | :--- | :--- | :--- |
 | **契约层** | `contracts/` | `DieSpec` / `LinkSpec` / `SystemTopology`、`OperatorOracle`、`FrameworkBundle`、`IoPerfReport` 及 `build_scaleup_switch_topology` | [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| **Layer 1** | `modules/microarch/` | C++17/OpenMP（可选 CUDA）微架构仿真引擎 `heterosim_cpu`、因果同步/Fence/Persistent 领取/4 阶段 SDMA/QoS VC/NUNA 多 IOD 路由、L1-compute / L1-memio / L1-cosim | [DESIGN](modules/microarch/docs/DESIGN.md) · [USAGE](modules/microarch/docs/USAGE.md) |
+| **Layer 1** | `modules/microarch/` | C++17/OpenMP 微架构仿真引擎 `heterosim_cpu`、因果同步/Fence/Persistent 领取/4 阶段 SDMA/QoS VC/NUNA 多 IOD 路由、L1-compute / L1-memio / L1-cosim | [DESIGN](modules/microarch/docs/DESIGN.md) · [USAGE](modules/microarch/docs/USAGE.md) |
 | **Layer 2** | `modules/kernel_isa/` | AMDGPU `.co` / HSACO 元数据与 DWARF 锚点抽取、算子成本 Oracle（fast/cycle）、L2-io 集合通信、MORI/FlyDSL MegaMoE 抽取与 S4–S7 IO Modeling Studio | [DESIGN](modules/kernel_isa/docs/DESIGN.md) · [USAGE](modules/kernel_isa/docs/USAGE.md) |
 | **Layer 3** | `modules/framework_graph/` | 无 GPU 推理框架（SGLang/vLLM/AITER/MoRI）AST/CLI/Dry-Run 提取、HBM/KV 预算建模与算子 DAG 构建 | [DESIGN](modules/framework_graph/docs/DESIGN.md) · [USAGE](modules/framework_graph/docs/USAGE.md) |
 | **Layer 4** | `modules/serving/` | 单节点/多节点 PD 分离服务调度、KV 块池、DES (`cycle`) 与稳态平均场 (`fast`) 仿真及 8 轴对齐基准 | [DESIGN](modules/serving/docs/DESIGN.md) · [USAGE](modules/serving/docs/USAGE.md) |
@@ -26,8 +26,8 @@ make heterosim_cpu
 # 2) 运行全栈回归测试（Golden 7/7 + 窗口不变性 + 4 层单测 + IO 增强/标定/提取测试 + 分层护栏）
 make test-all
 
-# 3) 端到端推理仿真（orchestrator）
-python3 -m orchestrator run --preset fast-des --model deepseek-r1-671b --gpu mi300x --parallel ep8 --concurrencies 9 17 28 --out-dir runs/demo
+# 3) 端到端推理仿真（orchestrator：内置预设为 full-fast / full-cycle）
+python3 -m orchestrator run --preset full-fast --serving-mode cycle --model deepseek-r1-671b --gpu mi300x --parallel ep8 --concurrencies 9 17 28 --out-dir runs/demo
 
 # 4) Scale-Up 指令级 IO Co-Sim Studio（支持 --engine analytic|microarch 与 --action run|verify|perfetto|astrasim3|inventory）
 python3 -m modules.kernel_isa.src.io_modeling_studio --action verify --engine microarch
@@ -48,7 +48,6 @@ npm run dev
 | 目标 | 说明 |
 | :--- | :--- |
 | `make heterosim_cpu` / `cpu` | 构建 `modules/microarch/heterosim_cpu` 并同步复制到根目录 `./heterosim_cpu` |
-| `make heterosim_gpu` / `gpu` | 构建可选 CUDA 后端二进制 |
 | `make check-golden` / `check-invariance` | 7 组黄金基线精确校验 / 8 组窗口与线程不变性校验 |
 | `make check-order` / `asan` / `ubsan` | 因果序检查构建 / ASan / UBSan 内存安全检查 |
 | `make test-microarch` | 运行 `test_microarch.py` 与 `test_io_enhancements.py` |
@@ -72,11 +71,7 @@ npm run dev
 | `tools/hsim_image_ingest.py` | 零依赖离线 Docker 镜像 Tier-1 核能力库提取（`image-ingest`）与 Tier-2 缺失算子回填（`model-bind`） |
 | `tools/safe_catalog_unpack.py` | Web 工作台上传离线 Catalog 包的安全解包与校验工具 |
 
-### 向后兼容转发层（18 个 Shim）
-
-`aiter_eval.py`、`aiter_isa_extractor.py`、`aiter_trace_gen.py`、`alignment_benchmark_suite.py`、`cal_sensitivity.py`、`cfg_rocprofv3_eval.py`、`check_golden.py`、`cycle_calibration_eval.py`、`deepseek_r1_e2e_sim.py`、`framework_adapter.py`、`framework_dryrun_tracer.py`、`framework_image_extractor.py`、`offline_co_collector.py`、`p2_profile_validation.py`、`serving_des.py`、`test_framework_image_extractor.py`、`v41_mixed_eval.py`、`xgmi_aiter_eval.py`（均轻量转发到 `modules/*/src` 或 `modules/*/tests` 对应模块）。
-
-> 根目录另保留 `run_inferencex_mi300x_steady.sh`（单节点 MI300X InferenceX 稳态复现入口）与符号链接 `regress.sh -> modules/microarch/tests/regress.sh`。
+> 根目录保留符号链接 `regress.sh -> modules/microarch/tests/regress.sh`；旧版 `tools/` 转发 shim 与 `run_inferencex_mi300x_steady.sh` 已归档清理，请直接通过 `python3 -m orchestrator` 与 `python3 -m modules.*` 调用。
 
 ---
 

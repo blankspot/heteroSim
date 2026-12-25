@@ -8,12 +8,18 @@ import type {
 
 export interface FineGrainedRef {
   l2OpName?: string;
+  l2Role?: string;
+  l2CoSource?: string;
+  l2CoSymbol?: string;
   l2LatencyUs?: number;
   l2Bottleneck?: 'compute' | 'hbm' | 'comm' | 'launch';
   l2ComputeUtilPct?: number;
   l2HbmUtilPct?: number;
   l2Tflops?: number;
   l2HbmGbs?: number;
+  l2FlopsGflop?: number;
+  l2HbmBytesMb?: number;
+  l2ArithmeticIntensity?: number;
   cfgCoFile?: string;
   ioCollective?: string;
   ioMakespanUs?: number;
@@ -21,6 +27,8 @@ export interface FineGrainedRef {
   hasL1Telemetry?: boolean;
   l1Cycles?: number;
   l1WavesPerCu?: number;
+  l1L2HitPct?: number;
+  l1MallHitPct?: number;
 }
 
 export interface ModelArchSubBlock {
@@ -148,18 +156,24 @@ export function matchFineGrainedRefs(
   op: FrameworkBundleOpPreview,
   l2Ops: readonly LayerOperatorTelemetry[],
   ioProbe?: LayerIoProbeResult | null,
-  hasL1?: boolean
+  hasL1?: boolean,
+  phase: 'decode' | 'prefill' = 'decode'
 ): FineGrainedRef {
-  const decodeOps = l2Ops.filter((o) => o.phase === 'decode');
-  const pool = decodeOps.length > 0 ? decodeOps : l2Ops;
+  const phaseOps = l2Ops.filter((o) => o.phase === phase);
+  const pool = phaseOps.length > 0 ? phaseOps : l2Ops;
   const otype = (op.op_type || '').toLowerCase();
   const oname = (op.name || '').toLowerCase();
+  const orole = (op.co_role || '').toLowerCase();
 
   let matched: LayerOperatorTelemetry | undefined;
 
   // 1. Direct l3_op_id match
   if (op.op_id) {
     matched = pool.find((o) => o.l3_op_id && o.l3_op_id === op.op_id);
+  }
+  // 1.5 Direct co_role match
+  if (!matched && orole) {
+    matched = pool.find((o) => (o.role || '').toLowerCase() === orole);
   }
   // 2. Semantic operator mapping
   if (!matched) {
@@ -182,11 +196,14 @@ export function matchFineGrainedRefs(
     }
   }
 
-  const coCandidate = isRealCoFile(op.co_kernel)
-    ? op.co_kernel
-    : matched && isRealCoFile(matched.co_kernel)
-      ? matched.co_kernel
-      : undefined;
+  const coCandidate =
+    phase === 'prefill' && isRealCoFile(op.bound_prefill_co)
+      ? op.bound_prefill_co
+      : isRealCoFile(op.co_kernel)
+        ? op.co_kernel
+        : matched && isRealCoFile(matched.co_kernel)
+          ? matched.co_kernel
+          : undefined;
 
   const ref: FineGrainedRef = {
     cfgCoFile: coCandidate,
@@ -195,14 +212,22 @@ export function matchFineGrainedRefs(
 
   if (matched) {
     ref.l2OpName = matched.name;
+    ref.l2Role = matched.role;
+    ref.l2CoSource = matched.co_source;
+    ref.l2CoSymbol = matched.co_symbol;
     ref.l2LatencyUs = matched.latency_us;
     ref.l2Bottleneck = matched.bottleneck;
     ref.l2ComputeUtilPct = matched.compute_util_pct;
     ref.l2HbmUtilPct = matched.hbm_util_pct;
     ref.l2Tflops = matched.achieved_tflops;
     ref.l2HbmGbs = matched.achieved_hbm_gbs;
+    ref.l2FlopsGflop = matched.flops_gflop;
+    ref.l2HbmBytesMb = matched.hbm_bytes_mb;
+    ref.l2ArithmeticIntensity = matched.arithmetic_intensity;
     ref.l1Cycles = matched.cycles;
     ref.l1WavesPerCu = matched.active_waves_per_cu;
+    ref.l1L2HitPct = matched.l2_hit_pct;
+    ref.l1MallHitPct = matched.mall_hit_pct;
   }
 
   if (otype.startsWith('comm_') && ioProbe && !ioProbe.error) {
@@ -240,7 +265,8 @@ export function computePyTorchDagLayout(
   ops: readonly FrameworkBundleOpPreview[],
   l2Ops: readonly LayerOperatorTelemetry[] = [],
   ioProbe?: LayerIoProbeResult | null,
-  hasL1?: boolean
+  hasL1?: boolean,
+  phase: 'decode' | 'prefill' = 'decode'
 ): PyTorchDagLayout {
   if (!ops.length) {
     return {
@@ -338,9 +364,9 @@ export function computePyTorchDagLayout(
       graphCapture: op.graph_capture || 'full_decode',
       overlapGroup: op.overlap_group || '',
       shapeSummary: summarizeParams(op),
-      launchGeometry: op.launch_geometry,
+      launchGeometry: phase === 'prefill' ? (op.prefill_launch_geometry ?? op.launch_geometry) : op.launch_geometry,
       deps: effDeps,
-      refs: matchFineGrainedRefs(op, l2Ops, ioProbe, hasL1),
+      refs: matchFineGrainedRefs(op, l2Ops, ioProbe, hasL1, phase),
       layer,
       lane,
       x,

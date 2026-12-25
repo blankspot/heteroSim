@@ -82,12 +82,12 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
         <div>
           <h3 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
             <Database className="w-3.5 h-3.5 text-rose-700" />
-            KernelStore Coverage &amp; Tier-2 Backfill Audit (Non-Blocking)
+            算子库 (.co) 覆盖率与二次提取补齐审计
           </h3>
           <p className="text-[11px] font-mono text-slate-500 mt-0.5">
-            Catalog: <strong className="text-slate-800">{audit.catalog_id}</strong> ({audit.arch}) ·{' '}
-            {audit.store_binary_entries} local .co / {audit.store_total_entries} indexed ·{' '}
-            {audit.unique_dag_ops} unique L3 DAG ops · Real Binary Coverage{' '}
+            资产目录: <strong className="text-slate-800">{audit.catalog_id}</strong> ({audit.arch}) ·{' '}
+            本地 .co {audit.store_binary_entries} / 索引 {audit.store_total_entries} ·{' '}
+            {audit.unique_dag_ops} 类 L3 DAG 算子 · 真实二进制覆盖率{' '}
             <strong className="text-slate-900">{audit.real_binary_coverage_pct}%</strong>
           </p>
         </div>
@@ -99,7 +99,7 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
             className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded transition-colors whitespace-nowrap"
           >
             <Download className="w-3.5 h-3.5" />
-            Download missing_kernels.json ({audit.missing_requests.length})
+            下载 missing_kernels.json ({audit.missing_requests.length})
           </button>
         )}
       </div>
@@ -107,32 +107,32 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
       {/* 4-tier Coverage KPI Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 font-mono tabular-nums">
         <div className="p-2.5 bg-emerald-50/60 border border-emerald-200 rounded">
-          <div className="text-[10px] font-sans text-emerald-800">Exact .co Match</div>
+          <div className="text-[10px] font-sans text-emerald-800">精确 .co 命中</div>
           <div className="text-base font-bold text-emerald-900 mt-0.5">
             {audit.counts.exact_co}
           </div>
-          <div className="text-[10px] text-emerald-700">{audit.exact_coverage_pct}% of DAG ops</div>
+          <div className="text-[10px] text-emerald-700">占 DAG 算子 {audit.exact_coverage_pct}%</div>
         </div>
         <div className="p-2.5 bg-slate-50 border border-slate-200 rounded">
-          <div className="text-[10px] font-sans text-slate-600">Approx Tile .co</div>
+          <div className="text-[10px] font-sans text-slate-600">近似 Tile .co</div>
           <div className="text-base font-bold text-slate-900 mt-0.5">
             {audit.counts.approx_tile_co}
           </div>
-          <div className="text-[10px] text-slate-500">shape-extrapolated .co</div>
+          <div className="text-[10px] text-slate-500">按形状外推匹配 .co</div>
         </div>
         <div className="p-2.5 bg-amber-50/70 border border-amber-200 rounded">
-          <div className="text-[10px] font-sans text-amber-800">Index-Only (No .co)</div>
+          <div className="text-[10px] font-sans text-amber-800">仅索引（无本地 .co）</div>
           <div className="text-base font-bold text-amber-900 mt-0.5">
             {audit.counts.index_only}
           </div>
-          <div className="text-[10px] text-amber-700">found in image, not packed</div>
+          <div className="text-[10px] text-amber-700">镜像存在但未打包</div>
         </div>
         <div className="p-2.5 bg-rose-50/70 border border-rose-200 rounded">
-          <div className="text-[10px] font-sans text-rose-800">Missing .co (Synthetic)</div>
+          <div className="text-[10px] font-sans text-rose-800">缺失 .co（回退估算）</div>
           <div className="text-base font-bold text-rose-900 mt-0.5">
             {audit.counts.missing_co}
           </div>
-          <div className="text-[10px] text-rose-700">analytic / synthetic fallback</div>
+          <div className="text-[10px] text-rose-700">使用解析/合成回退</div>
         </div>
       </div>
 
@@ -143,12 +143,12 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
             <table className="w-full text-left border-collapse text-[11px]">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 sticky top-0">
                 <tr>
-                  <SortableTh label="DAG Op" sortKey="op_name" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2.5" />
-                  <SortableTh label="Role" sortKey="role" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2" />
-                  <SortableTh label="Prec" sortKey="precision" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2" />
-                  <SortableTh label="Tier" sortKey="match_tier" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2" />
-                  <th className="py-1.5 px-2 font-medium">Shape</th>
-                  <SortableTh label="Backfill" sortKey="suggested_source" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2.5" />
+                  <SortableTh label="DAG 算子" sortKey="op_name" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2.5" />
+                  <SortableTh label="角色" sortKey="role" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2" />
+                  <SortableTh label="精度" sortKey="precision" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2" />
+                  <SortableTh label="匹配级别" sortKey="match_tier" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2" />
+                  <th className="py-1.5 px-2 font-medium">典型形状</th>
+                  <SortableTh label="建议补齐来源" sortKey="suggested_source" sort={sort} onSort={(k, d) => setSort((p) => toggleSort(p, k, d))} defaultDir="asc" className="py-1.5 px-2.5" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
@@ -186,7 +186,7 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
 
           <div className="space-y-1.5">
             <div className="text-[11px] font-medium text-slate-700">
-              Tier-2 Backfill Command (Run locally on Docker host, then import &amp; merge in L4 Image Import):
+              Tier-2 二次提取补齐命令（在本地 Docker 宿主机运行后，前往 L4 导入并合并）：
             </div>
             <div className="relative bg-slate-900 text-slate-100 rounded-md p-2.5 pr-20 font-mono text-[11px] overflow-x-auto">
               <code>{tier2CliCommand}</code>
@@ -196,7 +196,7 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
                 className="absolute top-1.5 right-2 h-6 px-2 inline-flex items-center gap-1 text-[10px] font-sans font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 rounded border border-slate-700"
               >
                 {copiedCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                {copiedCmd ? 'Copied' : 'Copy'}
+                {copiedCmd ? '已复制' : '复制'}
               </button>
             </div>
           </div>
