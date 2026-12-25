@@ -1632,6 +1632,7 @@ static int run_cli(int argc, char** argv) {
 
   auto is_bool_flag = [](const char* a) {
     return !std::strcmp(a, "--estimate-4060") || !std::strcmp(a, "--no-cal") ||
+           !std::strcmp(a, "--backend-serial") ||
            !std::strcmp(a, "--help") || !std::strcmp(a, "-h");
   };
   auto print_help = [&]() {
@@ -1642,6 +1643,7 @@ static int run_cli(int argc, char** argv) {
       "  -h, --help                Show this help and exit\n"
       "  --arch <preset>           toy|mi300x[-hf|-8g]|mi325x[-hf|-8g]|mi350x[-hf|-8g]|mi355x[-hf|-8g]\n"
       "  --backend <cpu>           Execution backend (default: cpu)\n"
+      "  --backend-serial          Disable OpenMP domain-parallel backend (A/B bit-exact reference)\n"
       "  --fidelity <fast|cycle>   Execution fidelity mode (default: fast)\n"
       "  --policy <gto|lrr>        Wavefront scheduling policy (default: gto)\n"
       "  --workload <name>         attn|fmha|mla|gemm|moe|moe-decode|moe-prefill (default: attn)\n"
@@ -1767,6 +1769,7 @@ static int run_cli(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     std::string k = argv[i];
     if (k == "--estimate-4060" || k == "--no-cal" || k == "--help" || k == "-h") continue;
+    if (k == "--backend-serial") { c.backend_serial = true; continue; }
     if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", k.c_str()); return 1; }
     std::string vs = argv[++i];
     int v = std::atoi(vs.c_str());

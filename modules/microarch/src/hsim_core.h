@@ -584,31 +584,22 @@ class Sim {
       if (force_wake_deadlock(cycle)) {
         std::fprintf(stderr, "WARN: all alive waves blocked on event waits with no pending signal; forced wake\n");
       }
-      // Idle-spin fast-forward: if every alive wave is parked in a pure blocking event wait
-      // (no poll interval) and no memory requests are in flight, jump straight to next event.
-      if (inflight_cnt_ == 0 && !events_.empty()) {
+      // Idle-spin fast-forward: if every alive wave is parked in an event wait (blocking, polled,
+      // or timed) and no memory requests are in flight, jump straight to the exact next event/poll/deadline.
+      if (inflight_cnt_ == 0 && has_pending_events()) {
         const int ev_w = count_event_waiters();
         if (ev_w > 0 && ev_w == alive) {
-          bool all_pure_block = true;
-          for (int w : waiters_) {
-            const Wave& Ww = waves_[w];
-            if (!Ww.done && Ww.ev_wait && Ww.ev_wake_t != INF32) { all_pure_block = false; break; }
-          }
-          if (all_pure_block) {
-            const uint32_t nh = next_event_horizon(cycle);
-            if (nh != INF32 && nh > cycle) {
-              cycle = nh;
-              if (clock_) clock_->advance_to(cycle);
-              process_events(cycle);
-            }
+          const uint32_t nh = next_event_horizon(cycle);
+          if (nh != INF32 && nh > cycle) {
+            cycle = nh;
+            if (clock_) clock_->advance_to(cycle);
+            process_events(cycle);
           }
         }
       }
       uint32_t step = W;
       if (has_pending_events()) {
-        const uint32_t nh = next_event_horizon(cycle);
-        step = (nh != INF32 && nh > cycle && (nh - cycle) < step) ? std::max<uint32_t>(1u, nh - cycle)
-                                                                   : std::min<uint32_t>(step, 64u);
+        step = exact_event_step(cycle, step);
       }
       const uint32_t end = cycle + step;
       ProfClk::time_point tp0;
@@ -1247,11 +1238,7 @@ class Sim {
       uint32_t step = W;
       if (nl != INF32 && nl > cycle && (nl - cycle) < step) step = std::max<uint32_t>(1u, nl - cycle);
       if (has_pending_events()) {
-        const uint32_t nh = next_event_horizon(cycle);
-        uint32_t ev_step = (nh != INF32 && nh > cycle && (nh - cycle) < step)
-                               ? std::max<uint32_t>(1u, nh - cycle)
-                               : std::min<uint32_t>(step, 64u);
-        if (ev_step < step) step = ev_step;
+        step = exact_event_step(cycle, step, nl);
       }
       const uint32_t end = cycle + step;
 
@@ -1795,11 +1782,7 @@ class Sim {
       uint32_t step = W;
       if (nl != INF32 && nl > cycle && (nl - cycle) < step) step = std::max<uint32_t>(1u, nl - cycle);
       if (has_pending_events()) {
-        const uint32_t nh = next_event_horizon(cycle);
-        uint32_t ev_step = (nh != INF32 && nh > cycle && (nh - cycle) < step)
-                               ? std::max<uint32_t>(1u, nh - cycle)
-                               : std::min<uint32_t>(step, 64u);
-        if (ev_step < step) step = ev_step;
+        step = exact_event_step(cycle, step, nl);
       }
       const uint32_t end = cycle + step;
 
@@ -2531,21 +2514,21 @@ default: return STALL_NONE;
     }
   }
 
-  void record_stall(XCtx& X, StallReason sr) {
+  void record_stall(XCtx& X, StallReason sr, uint64_t cnt = 1) {
     switch (sr) {
-      case STALL_VMCNT:   ++X.S.stall_vmcnt; break;
-      case STALL_LGKM:    ++X.S.stall_lgkm; break;
-      case STALL_BARRIER: ++X.S.stall_barrier; break;
-      case STALL_DEP:     ++X.S.stall_dep; break;
-      case STALL_PIPE:    ++X.S.stall_pipe; break;
-      case STALL_MSHR:    ++X.S.stall_mshr; break;
-      case STALL_VMEMQ:   ++X.S.stall_vmemq; break;
-      case STALL_WAW:     ++X.S.stall_waw; break;
-      case STALL_VSCNT:   ++X.S.stall_vscnt; break;
-      case STALL_RF_BANK: ++X.S.stall_rf_bank; break;
-      case STALL_OC_FULL: ++X.S.stall_oc_full; break;
-      case STALL_IFETCH:  ++X.S.stall_ifetch; break;
-      case STALL_EVENT:   ++X.S.stall_event; break;
+      case STALL_VMCNT:   X.S.stall_vmcnt += cnt; break;
+      case STALL_LGKM:    X.S.stall_lgkm += cnt; break;
+      case STALL_BARRIER: X.S.stall_barrier += cnt; break;
+      case STALL_DEP:     X.S.stall_dep += cnt; break;
+      case STALL_PIPE:    X.S.stall_pipe += cnt; break;
+      case STALL_MSHR:    X.S.stall_mshr += cnt; break;
+      case STALL_VMEMQ:   X.S.stall_vmemq += cnt; break;
+      case STALL_WAW:     X.S.stall_waw += cnt; break;
+      case STALL_VSCNT:   X.S.stall_vscnt += cnt; break;
+      case STALL_RF_BANK: X.S.stall_rf_bank += cnt; break;
+      case STALL_OC_FULL: X.S.stall_oc_full += cnt; break;
+      case STALL_IFETCH:  X.S.stall_ifetch += cnt; break;
+      case STALL_EVENT:   X.S.stall_event += cnt; break;
       default: break;
     }
   }
@@ -3615,10 +3598,12 @@ default: return STALL_NONE;
     for (uint32_t t = s0; t < s1; ++t) {
       if (X.alive == 0) break;
       const int active_simd = (int)(t % (uint32_t)S);
+      bool xcd_all_idle = true;
 
       for (int cu = cu0; cu < cu1; ++cu) {
         if (cu_alive_[cu] == 0) continue;
         CuPipeState& cp = cu_pipe_[cu];
+        bool cu_did_wb = false;
         // CDNA3/4 1R1W RF banks with independent VGPR (0..255) & AGPR (256..511) bank arrays
         bool vgpr_wr_used[4][16] = {{false}};
         bool agpr_wr_used[4][16] = {{false}};
@@ -3635,6 +3620,7 @@ default: return STALL_NONE;
               cp.wb_q[keep++] = wb;
               continue;
             }
+            cu_did_wb = true;
             bool retired = true;
             if (wb.dst >= 0 && wb.dst < 512) {
               // Track banks claimed by THIS instruction in the current cycle so multi-beat
@@ -3878,6 +3864,7 @@ default: return STALL_NONE;
           }
         }
         if (!issued_vec && !issued_nonvec && first_stall != STALL_DONE) record_stall(X, first_stall);
+        bool cu_did_fetch = false;
 
         // ---------------- Stage 1-2: Fetch & Decode into per-Wave IBuffer (1 wave/clk/CU + SQC I-Cache)
         // Unique per-(cu, t) sub-sequence for SQC demand + prefetch requests prevents gseq collisions
@@ -4002,7 +3989,141 @@ default: return STALL_NONE;
           }
           W.fetch_ready_t = t + 1u;
           cp.fetch_rr = (lw + 1) % n;
+          cu_did_fetch = true;
           break;
+        }
+        if (cu_did_wb || cp.oc_active > 0 || issued_vec || issued_nonvec || cu_did_fetch) {
+          xcd_all_idle = false;
+        }
+      }
+
+      // Exact zero-loss CU idle fast-skip across all alive CUs on this XCD when no WB, OC,
+      // issue, or fetch progressed on cycle t. Computes the exact minimum timestamp at which
+      // any wake/flip condition can change and preserves bit-exact per-SIMD stall histograms.
+      if (xcd_all_idle && t + 2u < s1) {
+        uint32_t min_wake = s1;
+        auto bump_wake = [&](uint32_t ft) {
+          if (ft > t && ft < min_wake) min_wake = ft;
+        };
+        for (int cu = cu0; cu < cu1 && min_wake > t + 2u; ++cu) {
+          if (cu_alive_[cu] == 0) continue;
+          const CuPipeState& cp = cu_pipe_[cu];
+          for (const InflightWb& wb : cp.wb_q) bump_wake(wb.ready_t);
+          if (c_.vmem_q_cap > 0) {
+            for (uint32_t r : vmem_q_rel_[cu]) bump_wake(r);
+          }
+          if (c_.l1_mshr > 0) {
+            for (uint32_t r : mshr_rel_[cu]) bump_wake(r);
+          }
+          for (int lw = 0; lw < n && min_wake > t + 2u; ++lw) {
+            const int w = cu * n + lw;
+            const Wave& W = waves_[w];
+            if (W.done) continue;
+            // Fetch wake condition
+            if (!W.at_fence && !W.fetch_done && W.fetch_ready_t != INF32 && W.ibuf_cnt < ibuf_cap) {
+              bump_wake(W.fetch_ready_t);
+            }
+            if (W.ibuf_cnt == 0) continue;
+            if (W.barrier_ready > t) bump_wake(W.barrier_ready);
+            if (W.nop_until > t) bump_wake(W.nop_until);
+            if (W.ev_wait && W.ev_wake_t != INF32) bump_wake(W.ev_wake_t);
+            const Wave::IBufSlot& slot = W.ibuf[W.ibuf_head];
+            const Inst in_resolved = W.binding.active ? resolved_inst(W, slot.pc) : (*W.tr)[slot.pc];
+            const Inst& in = in_resolved;
+            // Register RAW wake times
+            auto bump_raw = [&](int16_t base, uint8_t width, int src_idx) {
+              if (base < 0 || width == 0) return;
+              const int end_r = std::min((int)kRegs, (int)base + (int)width);
+              for (int r = base; r < end_r; ++r) {
+                uint32_t rt = W.reg_ready[r];
+                if (rt == INF32) continue;
+                int ex = wait_state_extra(W, (int16_t)r, in.op, src_idx);
+                if (ex > 0) rt += (uint32_t)ex;
+                bump_wake(rt);
+              }
+            };
+            bump_raw(in.src0, eff_src_width(in, 0), 0);
+            bump_raw(in.src1, eff_src_width(in, 1), 1);
+            bump_raw(in.src2, eff_src_width(in, 2), 2);
+            bump_raw(in.src3, eff_src_width(in, 3), 3);
+            // Waitcnt / Exit / Fence / Claim group & lgkm completion times
+            if (in.op == OP_WAITCNT || in.op == OP_EXIT || in.op == OP_FENCE ||
+                in.op == OP_CLAIM_TICKET || in.op == OP_CLAIM_TILE) {
+              for (size_t i = W.grp_head; i < W.groups.size(); ++i) {
+                if (W.groups[i].remaining == 0 && W.groups[i].done != INF32) bump_wake(W.groups[i].done);
+              }
+              for (size_t i = W.lgkm_head; i < W.lgkm.size(); ++i) {
+                if (W.lgkm[i] != INF32) bump_wake(W.lgkm[i]);
+              }
+            }
+            // Functional-unit / issue-port free times
+            const uint32_t lead = (uint32_t)oc_min_lead(W, in);
+            const int simd = simd_of(cu, w);
+            const size_t sl = (size_t)cu * (size_t)S + (size_t)simd;
+            if (is_vector_issue_op(in.op)) {
+              // On cycle t, vector ops on simd != active_simd are not eligible yet; if one is already
+              // ready (STALL_NONE), wake at its next active_simd turn rather than skipping past it.
+              if (simd != active_simd && check_ready_cycle(cu, w, in, t) == STALL_NONE) {
+                const uint32_t dist = (uint32_t)((simd + S - active_simd) % S);
+                bump_wake(t + dist);
+              }
+              bump_wake(cp.simd_issue_free[simd]);
+              if (in.op == OP_MMA && mma_free_[sl] > lead) bump_wake(mma_free_[sl] - lead);
+              if (in.op == OP_SFU && sfu_free_[sl] > lead) bump_wake(sfu_free_[sl] - lead);
+              if (c_.mfma_coexec && valu_port_free_[sl] > lead) bump_wake(valu_port_free_[sl] - lead);
+            } else if (in.op == OP_LDS || in.op == OP_LDS_ATOMIC) {
+              if (smem_free_[cu] > lead) bump_wake(smem_free_[cu] - lead);
+            } else if (is_vmem_op(in.op)) {
+              if (vmem_free_[cu] > lead) bump_wake(vmem_free_[cu] - lead);
+            }
+          }
+        }
+        if (min_wake > t + 2u) {
+          const uint32_t skip_span = (min_wake - 1u) - t;  // cycles [t+1, min_wake)
+          const uint32_t q = skip_span / (uint32_t)S;
+          const uint32_t rem = skip_span % (uint32_t)S;
+          for (int cu = cu0; cu < cu1; ++cu) {
+            if (cu_alive_[cu] == 0) continue;
+            for (int s_idx = 0; s_idx < S; ++s_idx) {
+              const uint32_t off = ((uint32_t)s_idx + (uint32_t)S - (uint32_t)((t + 1u) % (uint32_t)S)) % (uint32_t)S;
+              const uint32_t cnt = q + (off < rem ? 1u : 0u);
+              if (cnt == 0u) continue;
+              const int last_s = last_[(size_t)cu * S + s_idx];
+              int nc_s = 0;
+              if (pol_ == SchedPolicy::GTO) {
+                if (last_s % S == s_idx) cand[nc_s++] = last_s;
+                for (int k = s_idx; k < n; k += S) if (k != last_s) cand[nc_s++] = k;
+              } else {
+                int m = 0; for (int k = s_idx; k < n; k += S) ++m;
+                int start = (last_s % S == s_idx) ? (last_s - s_idx) / S + 1 : 0;
+                for (int i = 0; i < m; ++i) cand[nc_s++] = s_idx + ((start + i) % m) * S;
+              }
+              bool any_p = false;
+              for (int i = 0; i < nc_s; ++i) if (waves_[cu * n + cand[i]].prio > 0) any_p = true;
+              if (any_p && nc_s > 1) {
+                for (int i = 1; i < nc_s; ++i) {
+                  int key = cand[i]; uint8_t kp = waves_[cu * n + key].prio; int j = i - 1;
+                  while (j >= 0 && waves_[cu * n + cand[j]].prio < kp) { cand[j + 1] = cand[j]; --j; }
+                  cand[j + 1] = key;
+                }
+              }
+              StallReason fs = STALL_DONE;
+              for (int i = 0; i < nc_s; ++i) {
+                const Wave& W = waves_[cu * n + cand[i]];
+                if (W.done) continue;
+                if (W.ibuf_cnt == 0) {
+                  if (!W.fetch_done) { fs = STALL_IFETCH; break; }
+                  continue;
+                }
+                const Wave::IBufSlot& slot = W.ibuf[W.ibuf_head];
+                const Inst in_resolved = W.binding.active ? resolved_inst(W, slot.pc) : (*W.tr)[slot.pc];
+                const StallReason sr = check_ready_cycle(cu, cu * n + cand[i], in_resolved, t);
+                if (sr != STALL_DONE) { fs = sr; break; }
+              }
+              if (fs != STALL_DONE) record_stall(X, fs, (uint64_t)cnt);
+            }
+          }
+          t = min_wake - 1u;  // loop ++t lands exactly on min_wake
         }
       }
     }
@@ -4908,18 +5029,31 @@ default: return STALL_NONE;
     }
     return h;
   }
+  uint32_t exact_event_step(uint32_t cycle, uint32_t step, uint32_t next_launch_h = INF32) const {
+    const uint32_t nh = std::min(next_event_horizon(cycle), next_launch_h);
+    if (nh != INF32 && nh > cycle && (nh - cycle) < step) {
+      return std::max<uint32_t>(1u, nh - cycle);
+    }
+    if (inflight_cnt_ == 0 && nh != INF32 && nh > cycle) {
+      return step;
+    }
+    return std::min<uint32_t>(step, 64u);
+  }
   // Fire due events and resume blocked waves whose watched signal now satisfies the condition.
   void process_events(uint32_t now) {
     if (!events_.empty()) {
-      std::sort(events_.begin(), events_.end(), [](const SimEvent& a, const SimEvent& b) {
+      auto ev_cmp = [](const SimEvent& a, const SimEvent& b) {
         return a.t != b.t ? a.t < b.t : a.addr < b.addr;
-      });
+      };
+      if (events_.size() > 1 && !std::is_sorted(events_.begin(), events_.end(), ev_cmp)) {
+        std::sort(events_.begin(), events_.end(), ev_cmp);
+      }
       size_t i = 0;
       for (; i < events_.size() && events_[i].t <= now; ++i) {
         signal_write(events_[i].addr, events_[i].mode, events_[i].val, events_[i].src_gpu, events_[i].t);
         ++ev_stats_.signal_writes;
       }
-      events_.erase(events_.begin(), events_.begin() + (long)i);
+      if (i > 0) events_.erase(events_.begin(), events_.begin() + (long)i);
     }
     if (waiters_.empty()) return;
     size_t keep = 0;

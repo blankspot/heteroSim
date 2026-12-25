@@ -167,66 +167,208 @@ class CpuBackend : public IMemBackend {
     const bool combined_xgmi = (c_.xgmi_en && c_.xgmi_prop_lat >= c_.eff_window());
     for (int s = 0; s < kNumStages; ++s) {
       if (combined_xgmi && s == ST_XGMI_REQ) continue;
-      kv_.clear();
-      if (combined_xgmi && s == ST_LINK) {
-        kv_.reserve(buckets_[ST_XGMI_REQ].size() + buckets_[ST_LINK].size());
-        for (uint32_t id : buckets_[ST_XGMI_REQ])
-          kv_.push_back({((uint64_t)stage_unit(c_, ST_XGMI_REQ, pool_[id]) << 32) | pool_[id].t, id});
-        for (uint32_t id : buckets_[ST_LINK])
-          kv_.push_back({((uint64_t)stage_unit(c_, ST_LINK, pool_[id]) << 32) | pool_[id].t, id});
-      } else {
-        const auto& bkt = buckets_[s];
-        kv_.reserve(bkt.size());
-        for (uint32_t id : bkt)
-          kv_.push_back({((uint64_t)stage_unit(c_, s, pool_[id]) << 32) | pool_[id].t, id});
-      }
-      if (!kv_.empty()) {
-        std::sort(kv_.begin(), kv_.end(),
-                  [](const std::pair<uint64_t, uint32_t>& a, const std::pair<uint64_t, uint32_t>& b) {
-                    return a.first != b.first ? (a.first < b.first) : (a.second < b.second);
-                  });
-        idx_.resize(kv_.size());
-        for (size_t i = 0; i < kv_.size(); ++i) idx_[i] = kv_[i].second;
-        const uint32_t H = (combined_xgmi && s == ST_LINK) ? stage_horizon(c_, ST_XGMI_REQ, B) : stage_horizon(c_, s, B);
-        const int m = (int)kv_.size();
+      const uint32_t H = (combined_xgmi && s == ST_LINK) ? stage_horizon(c_, ST_XGMI_REQ, B) : stage_horizon(c_, s, B);
+      const size_t n_in = (combined_xgmi && s == ST_LINK)
+                              ? (buckets_[ST_XGMI_REQ].size() + buckets_[ST_LINK].size())
+                              : buckets_[s].size();
+      if (n_in > 0) {
+        // ---- Level 1: bucket by stage_unit() (O(N + U) prefix-sum; std::sort fallback for wide sparse unit IDs)
+        kv_.clear();
+        kv_.reserve(n_in);
+        uint32_t min_unit = INF32, max_unit = 0;
+        if (combined_xgmi && s == ST_LINK) {
+          for (uint32_t id : buckets_[ST_XGMI_REQ]) {
+            const uint32_t u = stage_unit(c_, ST_XGMI_REQ, pool_[id]);
+            if (u < min_unit) min_unit = u;
+            if (u > max_unit) max_unit = u;
+            kv_.push_back({((uint64_t)u << 32) | pool_[id].t, id});
+          }
+          for (uint32_t id : buckets_[ST_LINK]) {
+            const uint32_t u = stage_unit(c_, ST_LINK, pool_[id]);
+            if (u < min_unit) min_unit = u;
+            if (u > max_unit) max_unit = u;
+            kv_.push_back({((uint64_t)u << 32) | pool_[id].t, id});
+          }
+        } else {
+          for (uint32_t id : buckets_[s]) {
+            const uint32_t u = stage_unit(c_, s, pool_[id]);
+            if (u < min_unit) min_unit = u;
+            if (u > max_unit) max_unit = u;
+            kv_.push_back({((uint64_t)u << 32) | pool_[id].t, id});
+          }
+        }
+
+        const uint64_t u_span = (min_unit <= max_unit) ? ((uint64_t)max_unit - (uint64_t)min_unit + 1ull) : 0ull;
+        const bool use_l1_bucket = (n_in >= 32 && u_span > 0ull && u_span <= 65536ull);
+        if (use_l1_bucket) {
+          unit_cnt_.assign((size_t)u_span + 1u, 0u);
+          for (size_t i = 0; i < n_in; ++i) {
+            const uint32_t u = (uint32_t)(kv_[i].first >> 32) - min_unit;
+            ++unit_cnt_[u + 1u];
+          }
+          for (size_t u = 1; u <= (size_t)u_span; ++u) unit_cnt_[u] += unit_cnt_[u - 1];
+          kv_tmp_.resize(n_in);
+          unit_pos_.assign(unit_cnt_.begin(), unit_cnt_.end());
+          for (size_t i = 0; i < n_in; ++i) {
+            const uint32_t u = (uint32_t)(kv_[i].first >> 32) - min_unit;
+            kv_tmp_[unit_pos_[u]++] = kv_[i];
+          }
+          kv_.swap(kv_tmp_);
+        } else {
+          std::sort(kv_.begin(), kv_.end(),
+                    [](const std::pair<uint64_t, uint32_t>& a, const std::pair<uint64_t, uint32_t>& b) {
+                      return a.first != b.first ? (a.first < b.first) : (a.second < b.second);
+                    });
+        }
+
+        // ---- Level 2: sort within each unit bucket by (t, pool_idx) + build unit/group descriptors
+        idx_.resize(n_in);
+        unit_ranges_.clear();
+        group_ranges_.clear();
+        const int m = (int)n_in;
+        uint32_t total_stage_reqs = 0;
+        const uint32_t l2_per_xcd = (uint32_t)(c_.l2_channels ? c_.l2_channels : std::max(1, c_.l2_sets));
+        const uint32_t ic_per_slice = (uint32_t)(c_.ic_ch_cycles ? 1 : std::max(1, c_.ic_sets));
+        const bool l2_group_by_ch = (s == ST_L2 && c_.l2_channels > 0 && c_.n_xcd() == 1);
+
+        auto owner_group = [&](uint32_t unit) -> uint32_t {
+          if (s == ST_L2) return l2_group_by_ch ? unit : (unit / l2_per_xcd);
+          if (s == ST_IC) return unit / ic_per_slice;
+          return unit;  // ST_HBM=(gpu,ch), ST_NOC/ST_NOC_RSP=gpu, ST_XGMI_REQ/ST_LINK=directed link
+        };
+
         for (int b = 0; b < m;) {
-          const uint64_t unit = kv_[b].first >> 32;
+          const uint32_t unit = (uint32_t)(kv_[b].first >> 32);
           int e = b + 1;
-          while (e < m && (kv_[e].first >> 32) == unit) ++e;
-          int ke = b;
-          while (ke < e && (uint32_t)(kv_[ke].first & 0xFFFFFFFFull) < H) ++ke;
-#ifdef HSIM_CHECK_ORDER
-          if (ke > b) {
-            if (last_t_[s].size() <= unit) last_t_[s].resize(unit + 1, 0);
-            uint32_t first_t = (uint32_t)(kv_[b].first & 0xFFFFFFFFull);
-            if (first_t < last_t_[s][unit]) {
-              std::fprintf(stderr, "ORDER VIOLATION stage=%d unit=%llu: %u < %u (H=%u)\n",
-                           s, (unsigned long long)unit, first_t, last_t_[s][unit], H);
-              std::exit(4);
+          while (e < m && (uint32_t)(kv_[e].first >> 32) == unit) ++e;
+
+          if (use_l1_bucket && (e - b) > 1) {
+            uint32_t tmin = INF32, tmax = 0;
+            bool sorted_ti = true;
+            uint32_t prev_t = (uint32_t)(kv_[b].first & 0xFFFFFFFFull);
+            uint32_t prev_id = kv_[b].second;
+            tmin = tmax = prev_t;
+            for (int k = b + 1; k < e; ++k) {
+              const uint32_t kt = (uint32_t)(kv_[k].first & 0xFFFFFFFFull);
+              const uint32_t kid = kv_[k].second;
+              if (kt < tmin) tmin = kt;
+              if (kt > tmax) tmax = kt;
+              if (kt < prev_t || (kt == prev_t && kid < prev_id)) sorted_ti = false;
+              prev_t = kt;
+              prev_id = kid;
+            }
+            if (!sorted_ti) {
+              const int ulen = e - b;
+              const uint64_t t_span = (uint64_t)tmax - (uint64_t)tmin + 1ull;
+              if (ulen >= 32 && t_span <= 8192ull) {
+                t_cnt_.assign((size_t)t_span + 1u, 0u);
+                for (int k = b; k < e; ++k) {
+                  const uint32_t dt = (uint32_t)(kv_[k].first & 0xFFFFFFFFull) - tmin;
+                  ++t_cnt_[dt + 1u];
+                }
+                for (size_t ti = 1; ti <= (size_t)t_span; ++ti) t_cnt_[ti] += t_cnt_[ti - 1];
+                kv_tmp_.resize((size_t)ulen);
+                t_pos_.assign(t_cnt_.begin(), t_cnt_.end());
+                for (int k = b; k < e; ++k) {
+                  const uint32_t dt = (uint32_t)(kv_[k].first & 0xFFFFFFFFull) - tmin;
+                  kv_tmp_[t_pos_[dt]++] = kv_[k];
+                }
+                // Preserve exact ascending pool_idx order within equal-timestamp ties
+                for (size_t ti = 0; ti < (size_t)t_span; ++ti) {
+                  const uint32_t sb = t_cnt_[ti];
+                  const uint32_t se = t_cnt_[ti + 1];
+                  if (se - sb > 1u) {
+                    bool id_sorted = true;
+                    for (uint32_t j = sb + 1u; j < se; ++j) {
+                      if (kv_tmp_[j].second < kv_tmp_[j - 1u].second) { id_sorted = false; break; }
+                    }
+                    if (!id_sorted) {
+                      std::sort(kv_tmp_.begin() + (long)sb, kv_tmp_.begin() + (long)se,
+                                [](const std::pair<uint64_t, uint32_t>& a, const std::pair<uint64_t, uint32_t>& b) {
+                                  return a.second < b.second;
+                                });
+                    }
+                  }
+                }
+                for (int j = 0; j < ulen; ++j) kv_[b + j] = kv_tmp_[(size_t)j];
+              } else {
+                std::sort(kv_.begin() + b, kv_.begin() + e,
+                          [](const std::pair<uint64_t, uint32_t>& a, const std::pair<uint64_t, uint32_t>& b) {
+                            return a.first != b.first ? (a.first < b.first) : (a.second < b.second);
+                          });
+              }
             }
           }
+
+          int ke = b;
+          while (ke < e && (uint32_t)(kv_[ke].first & 0xFFFFFFFFull) < H) {
+            idx_[ke] = kv_[ke].second;
+            ++ke;
+          }
+          if (ke > b) {
+            const uint32_t grp = owner_group(unit);
+            const int ui = (int)unit_ranges_.size();
+            unit_ranges_.push_back(UnitRange{unit, b, ke, (uint32_t)(kv_[b].first & 0xFFFFFFFFull)});
+            total_stage_reqs += (uint32_t)(ke - b);
+            if (group_ranges_.empty() || group_ranges_.back().group != grp) {
+              group_ranges_.push_back(GroupRange{grp, ui, ui + 1});
+            } else {
+              group_ranges_.back().u_end = ui + 1;
+            }
+          }
+          b = e;
+        }
+
+#ifdef HSIM_CHECK_ORDER
+        for (const UnitRange& ur : unit_ranges_) {
+          if (last_t_[s].size() <= ur.unit) last_t_[s].resize(ur.unit + 1u, 0u);
+          if (ur.first_t < last_t_[s][ur.unit]) {
+            std::fprintf(stderr, "ORDER VIOLATION stage=%d unit=%u: %u < %u (H=%u)\n",
+                         s, ur.unit, ur.first_t, last_t_[s][ur.unit], H);
+            std::exit(4);
+          }
+        }
 #endif
-          stage_segment(c_, s, d, pool_.data(), idx_.data(), b, ke, H);
-          for (int k = b; k < ke; ++k) {
+
+        // ---- Lock-free OpenMP parallel execution over strictly disjoint hardware ownership groups
+        const int num_active_groups = (int)group_ranges_.size();
+        const bool run_par = (num_active_groups >= 2 && total_stage_reqs >= 64u && !c_.backend_serial);
+        if (run_par) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+          for (int g = 0; g < num_active_groups; ++g) {
+            const GroupRange& gr = group_ranges_[g];
+            for (int ui = gr.u_beg; ui < gr.u_end; ++ui) {
+              const UnitRange& ur = unit_ranges_[ui];
+              stage_segment(c_, s, d, pool_.data(), idx_.data(), ur.b, ur.ke, H);
+            }
+          }
+        } else {
+          for (const UnitRange& ur : unit_ranges_) {
+            stage_segment(c_, s, d, pool_.data(), idx_.data(), ur.b, ur.ke, H);
+          }
+        }
+
+        // ---- Deterministic post-barrier transitions in exact ascending original bucket order
+        for (const UnitRange& ur : unit_ranges_) {
+          for (int k = ur.b; k < ur.ke; ++k) {
             const uint32_t id = idx_[k];
             const uint8_t ns = pool_[id].stage;
             if (ns > (uint8_t)s && ns < kNumStages) buckets_[ns].push_back(id);
           }
 #ifdef HSIM_CHECK_ORDER
-          if (ke > b) {
-            uint32_t adv = last_t_[s][unit];
-            for (int k = b; k < ke; ++k) {
-              if (pool_[idx_[k]].stage != s) {
-                uint32_t kt = (uint32_t)(kv_[k].first & 0xFFFFFFFFull);
-                if (kt > adv) adv = kt;
-              } else {
-                break;  // stop at first deferred FR-FCFS item
-              }
+          uint32_t adv = last_t_[s][ur.unit];
+          for (int k = ur.b; k < ur.ke; ++k) {
+            if (pool_[idx_[k]].stage != s) {
+              const uint32_t kt = (uint32_t)(kv_[k].first & 0xFFFFFFFFull);
+              if (kt > adv) adv = kt;
+            } else {
+              break;  // stop at first deferred FR-FCFS item
             }
-            last_t_[s][unit] = adv;
           }
+          last_t_[s][ur.unit] = adv;
 #endif
-          b = e;
         }
       }
       // After ST_L2, spawn real non-blocking REQ_WB requests for dirty L2 evictions
@@ -287,8 +429,12 @@ class CpuBackend : public IMemBackend {
   std::vector<uint32_t> wb_time_;
   std::vector<MemReq> pool_, keep_;
   std::vector<uint32_t> buckets_[kNumStages];
-  std::vector<std::pair<uint64_t, uint32_t>> kv_, prim_;
-  std::vector<uint32_t> idx_;
+  struct UnitRange { uint32_t unit; int b; int ke; uint32_t first_t; };
+  struct GroupRange { uint32_t group; int u_beg; int u_end; };
+  std::vector<std::pair<uint64_t, uint32_t>> kv_, kv_tmp_, prim_;
+  std::vector<uint32_t> idx_, unit_cnt_, unit_pos_, t_cnt_, t_pos_;
+  std::vector<UnitRange> unit_ranges_;
+  std::vector<GroupRange> group_ranges_;
 #ifdef HSIM_CHECK_ORDER
   std::vector<uint32_t> last_t_[kNumStages];
 #endif
@@ -407,7 +553,10 @@ class FabricFeedbackBackend : public IMemBackend {
  public:
   FabricFeedbackBackend(const Config& c, std::unique_ptr<IMemBackend> inner, SharedCycleClock* clock,
                         const CycleFabricConfig& fcfg)
-      : c_(c), inner_(std::move(inner)), clock_(clock), fabric_(fcfg, c.freq_ghz) {}
+      : c_(c), inner_(std::move(inner)), clock_(clock), fabric_(fcfg, c.freq_ghz) {
+    req_info_.reserve(1024);
+    atomic_meta_.reserve(64);
+  }
   // Route remote requests through a SystemTopology-derived route table instead of the scalar
   // `CycleFabric` approximation (per (src_gpu, dst_gpu) xGMI / PCIe-NIC-Leaf-Spine path).
   void set_topology_fabric(TopologyFabric* topo) { topo_ = topo; }
@@ -512,15 +661,18 @@ class FabricFeedbackBackend : public IMemBackend {
       info.vc = r.vc_class;
       info.domain = r.domain;
       info.io_scale_x16 = r.io_scale_x16;
-      auto am = atomic_meta_.find(r.gseq);
-      if (am != atomic_meta_.end()) {
-        info.if_unit = am->second.if_unit;
-        atomic_meta_.erase(am);
+      if (is_at && !atomic_meta_.empty()) {
+        auto am = atomic_meta_.find(r.gseq);
+        if (am != atomic_meta_.end()) {
+          info.if_unit = am->second.if_unit;
+          atomic_meta_.erase(am);
+        }
       }
       req_info_[r.gseq] = info;
     }
     inner_->advance(nr, B, done);
-    if (c_.zero_io_limit) return;
+    if (c_.zero_io_limit || req_info_.empty()) return;
+    ensure_gpu_fab();
     for (Done& d : done) {
       if (!d.remote) continue;
       auto it = req_info_.find(d.gseq);
@@ -532,7 +684,6 @@ class FabricFeedbackBackend : public IMemBackend {
       if (info.domain == DOM_HOST || info.domain == DOM_SHARP || info.src == info.dst) continue;
       uint64_t fd = 0ull;
       const uint64_t submit_t = info.issue_t > 0 ? info.issue_t : (clock_ ? clock_->now() : (uint64_t)B);
-      ensure_gpu_fab();
       const uint64_t prev_tx = topo_ ? topo_->tx_bytes() : fabric_.tx_bytes();
       const uint64_t prev_q = topo_ ? topo_->queue_cycles() : fabric_.queue_cycles();
       const uint64_t prev_vc0 = topo_ ? topo_->vc0_queue_cycles() : 0ull;

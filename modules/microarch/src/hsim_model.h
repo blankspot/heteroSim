@@ -196,6 +196,7 @@ struct Config {
   int sharp_line_cyc = 3;       // serialized line occupancy per 128B SHARP reduction
   double freq_ghz = 2.1;
   // ---- v2.0 HeteroSim-Cycle (gem5 / GPGPU-Sim parity) knobs (0 = off = exact v1.8 fast mode)
+  bool backend_serial = false;  // true = force serial CpuBackend::advance (for A/B bit-exact checks)
   int cycle_mode = 0;           // 1 = 6-stage cycle-accurate CU pipeline + Operand Collector + RAW/WAW scoreboard
   int rf_banks = 4;             // per-SIMD VGPR/AGPR register file banks (CDNA3/4 = 4 banks)
   int oc_units = 16;            // per-CU Operand Collector units (GPGPU-Sim opndcoll_rfu_t)
