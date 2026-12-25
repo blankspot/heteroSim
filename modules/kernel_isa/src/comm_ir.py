@@ -74,9 +74,78 @@ class CommIrAnnotation:
     provenance: str = "isa_pattern"  # source_api | dwarf_inline | mlir_rocdl | isa_pattern
     confidence: str = "medium"  # high | medium | low
     bytes_per_wave: int = 0
+    vc: str = "lat"  # lat | bulk (QoS virtual channel)
+    sdma_src: str = ""  # symbolic source buffer/addr for SDMA/SDMA_BCST reads
+    atomic_op: str = ""  # optional atomic op hint for atomic_if_supported checks
+    atomic_dtype: str = ""  # optional atomic dtype hint for atomic_if_supported checks
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+def classify_comm_vc(
+    *,
+    domain: str = "",
+    transport: str = "lsa",
+    primitive: str = "",
+    opcode: str = "",
+    is_signal: bool = False,
+) -> str:
+    """Classify QoS virtual channel (`"lat"` | `"bulk"`) for a communication IR op."""
+    op_u = str(opcode or "").strip().upper()
+    prim_l = str(primitive or "").strip().lower()
+    dom_l = str(domain or "").strip().lower()
+    tr_l = str(transport or "lsa").strip().lower()
+    if is_signal or op_u in ("SDMA_ATOMIC", "ATOMIC", "WAIT_UNTIL", "WAITCNT", "FENCE", "BARRIER"):
+        return "lat"
+    if prim_l in ("put_signal", "atomic_ret", "wait_until", "fence", "quiet"):
+        return "lat"
+    if dom_l == "rdma":
+        return "bulk"
+    if tr_l == "sdma" and prim_l in ("put", "get"):
+        return "bulk"
+    return "lat"
+
+
+def check_comm_ir_atomics(annotations_or_ir: Any, *, arch: str = "gfx942") -> Dict[str, Any]:
+    """Validate atomic ops in a `comm_ir` dict or annotation list via `atomic_if_supported()`."""
+    from .execution_binding import atomic_if_supported
+
+    if isinstance(annotations_or_ir, dict):
+        anns = annotations_or_ir.get("annotations") or []
+    elif isinstance(annotations_or_ir, (list, tuple)):
+        anns = annotations_or_ir
+    else:
+        anns = []
+
+    checked = 0
+    supported = 0
+    unsupported: List[Dict[str, Any]] = []
+    for item in anns:
+        d = item.to_dict() if hasattr(item, "to_dict") else (item if isinstance(item, dict) else None)
+        if not isinstance(d, dict):
+            continue
+        a_op = str(d.get("atomic_op") or "").strip()
+        a_dt = str(d.get("atomic_dtype") or d.get("dtype") or "").strip()
+        if not a_op and not a_dt:
+            continue
+        res = atomic_if_supported(a_op or "add", a_dt or "i32", arch=arch)
+        checked += 1
+        if res["supported"]:
+            supported += 1
+        else:
+            unsupported.append({
+                "block_id": d.get("block_id", ""),
+                "op_index": d.get("op_index", -1),
+                **res,
+            })
+    return {
+        "arch": str(arch or "gfx942"),
+        "checked": checked,
+        "supported": supported,
+        "unsupported": unsupported,
+        "ok": len(unsupported) == 0,
+    }
 
 
 def _infer_comm_family(co_filename: str, kernel_role: str = "") -> str:
@@ -329,6 +398,8 @@ def annotate_cfg_with_comm_ir(
                         provenance=provenance,
                         confidence=base_confidence,
                         bytes_per_wave=4,
+                        vc="lat",
+                        sdma_src="",
                     )
                 )
             primitive_counts["wait_until"] = primitive_counts.get("wait_until", 0) + 1
@@ -411,6 +482,10 @@ def annotate_cfg_with_comm_ir(
                             provenance=provenance,
                             confidence=base_confidence,
                             bytes_per_wave=nbytes,
+                            vc=classify_comm_vc(transport=norm_transport, primitive=prim, opcode=op, is_signal=True),
+                            sdma_src="",
+                            atomic_op=sig_op.lower() if sig_op else "add",
+                            atomic_dtype="i32",
                         )
                     )
 
@@ -497,6 +572,17 @@ def annotate_cfg_with_comm_ir(
                                 provenance=provenance,
                                 confidence=base_confidence,
                                 bytes_per_wave=nbytes,
+                                vc=classify_comm_vc(
+                                    transport=norm_transport,
+                                    primitive=prim,
+                                    opcode=op,
+                                    is_signal=is_sig_store,
+                                ),
+                                sdma_src=(
+                                    ""
+                                    if (norm_transport != "sdma" or is_sig_store)
+                                    else ("local.activations_src" if op == "ST" else f"peer.{buf_id}_src")
+                                ),
                             )
                         )
                 else:
@@ -540,6 +626,8 @@ def annotate_cfg_with_comm_ir(
                                 provenance=provenance,
                                 confidence=base_confidence,
                                 bytes_per_wave=0,
+                                vc="lat",
+                                sdma_src="",
                             )
                         )
             elif op == "BARRIER":
@@ -558,6 +646,8 @@ def annotate_cfg_with_comm_ir(
     co_residency_warning = ""
     if lds_kib >= 120.0:
         co_residency_warning = f"High LDS footprint ({lds_kib:.1f} KiB / 160 KiB CDNA4 LDS): blocks concurrent co-residency of other workgroups on the same CU."
+
+    atomic_check = check_comm_ir_atomics(annotations)
 
     return {
         "schema": "hsim.comm_ir.v1",
@@ -585,5 +675,6 @@ def annotate_cfg_with_comm_ir(
             "lds_kib": lds_kib,
             "co_residency_warning": co_residency_warning,
             "write_through_saves_device_release": write_through_stores > 0 and family == "aiter_megamoe",
+            "atomic_check": atomic_check,
         },
     }

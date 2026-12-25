@@ -15,13 +15,193 @@ Parses AMD ROCm HSACO `.co` ELF64 binaries directly in pure Python (no `llvm-rea
 """
 from __future__ import annotations
 
+import math
 import os
+import re
 import struct
 from typing import Any, Dict, List, Optional, Tuple
 
 
 NT_AMDGPU_METADATA = 32
 SHT_NOTE = 7
+
+# Hardware occupancy limits per CU/SIMD matching modules/microarch/src/hsim_model.h
+_ARCH_OCCUPANCY_LIMITS: Dict[str, Dict[str, Any]] = {
+    "gfx942": {
+        "lds_per_cu": 65536,       # 64 KiB on CDNA3 (MI300X/MI325X)
+        "vgpr_per_simd": 512,      # unified VGPR+AGPR file per SIMD
+        "sgpr_per_simd": 800,      # SGPR file per SIMD
+        "barriers_per_cu": 16,     # hardware WG barrier slots per CU
+        "simds_per_cu": 4,
+        "max_waves_per_cu": 32,
+        "max_waves_per_simd": 8,
+        "vgpr_granule": 8,
+        "sgpr_granule": 16,
+        "lds_granule": 512,
+    },
+    "gfx950": {
+        "lds_per_cu": 163840,      # 160 KiB on CDNA4 (MI350X/MI355X)
+        "vgpr_per_simd": 512,      # unified VGPR+AGPR file per SIMD
+        "sgpr_per_simd": 800,      # SGPR file per SIMD
+        "barriers_per_cu": 16,     # hardware WG barrier slots per CU
+        "simds_per_cu": 4,
+        "max_waves_per_cu": 32,
+        "max_waves_per_simd": 8,
+        "vgpr_granule": 8,
+        "sgpr_granule": 16,
+        "lds_granule": 512,
+    },
+}
+
+
+def _align_up(value: int, granule: int) -> int:
+    if value <= 0 or granule <= 1:
+        return max(0, int(value))
+    return ((int(value) + granule - 1) // granule) * granule
+
+
+def theoretical_waves_per_cu(
+    arch: str,
+    vgpr_count: int = 0,
+    sgpr_count: int = 0,
+    agpr_count: int = 0,
+    lds_bytes: int = 0,
+    wavefront_size: int = 64,
+    max_flat_workgroup_size: int = 256,
+) -> Dict[str, Any]:
+    """Compute theoretical max active waves per CU from ELF register/LDS usage and arch limits."""
+    arch_key = str(arch or "gfx942").lower().strip()
+    hw = _ARCH_OCCUPANCY_LIMITS.get(arch_key) or _ARCH_OCCUPANCY_LIMITS["gfx942"]
+
+    wf_size = max(1, int(wavefront_size or 64))
+    wg_size = max(1, int(max_flat_workgroup_size or 256))
+    waves_per_wg = max(1, math.ceil(wg_size / float(wf_size)))
+
+    simds = int(hw["simds_per_cu"])
+    max_waves_cu = int(hw["max_waves_per_cu"])
+    max_waves_simd = int(hw["max_waves_per_simd"])
+    barriers = int(hw["barriers_per_cu"])
+    lds_cap = int(hw["lds_per_cu"])
+    vgpr_cap = int(hw["vgpr_per_simd"])
+    sgpr_cap = int(hw["sgpr_per_simd"])
+
+    # Workgroup / barrier slot limit
+    max_wg_by_barrier = barriers
+    max_waves_by_wg_limit = min(max_waves_cu, max_wg_by_barrier * waves_per_wg)
+
+    # LDS limit (granule-aligned per workgroup)
+    lds_b = max(0, int(lds_bytes or 0))
+    if lds_b > 0:
+        lds_alloc = _align_up(lds_b, int(hw["lds_granule"]))
+        max_wg_by_lds = lds_cap // lds_alloc if lds_alloc > 0 else max_waves_cu
+        max_waves_by_lds = min(max_waves_cu, max_wg_by_lds * waves_per_wg)
+    else:
+        max_wg_by_lds = max_waves_cu
+        max_waves_by_lds = max_waves_cu
+
+    # Unified VGPR + AGPR register file limit per SIMD (CDNA3/CDNA4)
+    eff_vgpr = max(0, int(vgpr_count or 0)) + max(0, int(agpr_count or 0))
+    if eff_vgpr > 0:
+        vgpr_alloc = _align_up(eff_vgpr, int(hw["vgpr_granule"]))
+        waves_simd_vgpr = min(max_waves_simd, vgpr_cap // vgpr_alloc) if vgpr_alloc > 0 else max_waves_simd
+        max_waves_by_vgpr = waves_simd_vgpr * simds
+    else:
+        max_waves_by_vgpr = max_waves_cu
+
+    # SGPR register file limit per SIMD
+    sgpr_n = max(0, int(sgpr_count or 0))
+    if sgpr_n > 0:
+        sgpr_alloc = _align_up(sgpr_n, int(hw["sgpr_granule"]))
+        waves_simd_sgpr = min(max_waves_simd, sgpr_cap // sgpr_alloc) if sgpr_alloc > 0 else max_waves_simd
+        max_waves_by_sgpr = waves_simd_sgpr * simds
+    else:
+        max_waves_by_sgpr = max_waves_cu
+
+    raw_limits = {
+        "lds": max_waves_by_lds,
+        "vgpr": max_waves_by_vgpr,
+        "sgpr": max_waves_by_sgpr,
+        "wg_limit": max_waves_by_wg_limit,
+    }
+    raw_min = min(raw_limits.values())
+    max_wgs = raw_min // waves_per_wg
+    active_waves = max_wgs * waves_per_wg
+
+    # Identify primary limiting factor (deterministic tie-break order: lds -> vgpr -> sgpr -> wg_limit)
+    limiting_factor = "wg_limit"
+    for key in ("lds", "vgpr", "sgpr", "wg_limit"):
+        if raw_limits[key] == raw_min:
+            limiting_factor = key
+            break
+
+    return {
+        "arch": arch_key if arch_key in _ARCH_OCCUPANCY_LIMITS else f"{arch_key}(default:gfx942)",
+        "theoretical_waves_per_cu": int(active_waves),
+        "max_workgroups_per_cu": int(max_wgs),
+        "waves_per_wg": int(waves_per_wg),
+        "limiting_factor": limiting_factor,
+        "limits": raw_limits,
+        "hw": {
+            "lds_per_cu": lds_cap,
+            "vgpr_per_simd": vgpr_cap,
+            "sgpr_per_simd": sgpr_cap,
+            "barriers_per_cu": barriers,
+            "simds_per_cu": simds,
+            "max_waves_per_cu": max_waves_cu,
+        },
+    }
+
+
+def suggest_wave_binding_groups(args: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Map kernarg buffer names to fixed WaveBinding group slots 0..7 (kMaxGrps=8).
+
+    Slot convention (design §2.1):
+      0 = weights       1 = activations   2 = symm_heap     3 = kv_pool
+      4 = scales        5 = ring_buffer   6 = host_or_rdma  7 = sync_flags
+    """
+    mapping: Dict[str, int] = {}
+    for arg in args or []:
+        if not isinstance(arg, dict):
+            continue
+        name = str(arg.get("name") or "").strip()
+        if not name:
+            continue
+        vk = str(arg.get("value_kind") or "").lower()
+        aspace = str(arg.get("address_space") or "").lower()
+        role = str(arg.get("inferred_role") or "").lower()
+        if not role:
+            role = _classify_kernarg_role(name, vk, aspace)
+        if role == "hidden_runtime":
+            continue
+        low = name.lower()
+        is_ptr_like = (
+            role in ("flag_region", "ring_buffer", "peer_ptr_table", "symmetric_heap", "local_buffer")
+            or vk == "global_buffer"
+            or aspace == "global"
+            or any(tok in low for tok in ("ptr", "addr", "buf", "cache", "heap", "ring", "flag", "sig", "weight", "scale", "table", "mr"))
+        )
+        if role == "scalar" and not is_ptr_like:
+            continue
+
+        # Classify in specificity order into slots 0..7
+        if role == "flag_region" or any(tok in low for tok in ("sig", "flag", "barrier", "sync", "cnt", "counter", "semaphore", "ticket", "done")):
+            slot = 7
+        elif role == "ring_buffer" or any(tok in low for tok in ("ring", "fifo", "queue", "head", "tail", "mailbox", "proxy")):
+            slot = 5
+        elif any(tok in low for tok in ("host", "pinned", "rdma", "nic", "roce", "staging", "offload", "pcie", "sharp")) or re.search(r"(?:^|_)mr(?:_|$)", low):
+            slot = 6
+        elif any(tok in low for tok in ("scale", "zp", "zero_point", "smooth_scale", "a_scale", "b_scale", "w_scale", "q_scale")):
+            slot = 4
+        elif any(tok in low for tok in ("kv_cache", "k_cache", "v_cache", "kv_pool", "block_table", "page_table", "slot_mapping", "paged", "mla_kv")) or low in ("kv", "kcache", "vcache"):
+            slot = 3
+        elif role in ("peer_ptr_table", "symmetric_heap") or any(tok in low for tok in ("win", "shmem", "symm", "heap", "gpu_data", "comm_buf", "peer_ptr", "ipc", "allreduce", "scratch")):
+            slot = 2
+        elif any(tok in low for tok in ("weight", "w_ptr", "w1", "w2", "gate_up", "down_proj", "b_ptr", "preshuffle", "wq", "wk", "wv", "wo")) or low in ("w", "b"):
+            slot = 0
+        else:
+            slot = 1
+        mapping[name] = slot
+    return mapping
 
 
 def _unpack_msgpack(buf: bytes, pos: int = 0) -> Tuple[Any, int]:
@@ -317,8 +497,10 @@ def summarize_hsaco_meta(meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             "ptr_form": "srd_buffer_desc",
             "role_counts": {},
             "lds_bytes": 0,
+            "private_bytes": 0,
             "vgpr_count": 0,
             "sgpr_count": 0,
+            "agpr_count": 0,
             "args": [],
         }
     k0 = meta["kernels"][0]
@@ -330,8 +512,10 @@ def summarize_hsaco_meta(meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "ptr_form": k0["ptr_form"],
         "role_counts": k0["role_counts"],
         "lds_bytes": k0["lds_bytes"],
+        "private_bytes": k0.get("private_bytes", 0),
         "vgpr_count": k0["vgpr_count"],
         "sgpr_count": k0["sgpr_count"],
+        "agpr_count": k0.get("agpr_count", 0),
         "wavefront_size": k0["wavefront_size"],
         "max_flat_workgroup_size": k0["max_flat_workgroup_size"],
         "kernarg_segment_size": k0["kernarg_segment_size"],

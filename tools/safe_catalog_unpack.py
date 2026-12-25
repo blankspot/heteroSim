@@ -5,7 +5,7 @@ tools/safe_catalog_unpack.py — Secure Archive & JSON Unpacker for Uploaded Ima
 Enforces strict security invariants on user-uploaded `.tar.gz`, `.tgz`, `.zip`, or `.json` bundles:
   - Rejects absolute paths, `..` traversal, symlinks, hardlinks, FIFOs, and device nodes.
   - Confines every extracted file via `os.path.realpath(dest).startswith(os.path.realpath(dest_dir) + os.sep)`.
-  - Enforces extension allowlist (`.json`, `.co`, `.hsaco`, `.htr`, `.txt`, `.md`).
+  - Enforces extension allowlist (`.json`, `.co`, `.hsaco`, `.htr`, `.htrb`, `.txt`, `.md`, plus `dryrun/sglang_srt_src.tar.gz`).
   - Enforces file count cap (20000), single-file size cap (1024 MB), and total uncompressed cap (8192 MB).
   - Supports Tier-1 fresh catalog creation, Tier-2 `model_bind` incremental merge, and embedded/standalone `dryrun/` packs.
 """
@@ -29,11 +29,26 @@ if REPO_ROOT not in sys.path:
 
 from modules.kernel_isa.src.kernel_store import (
     CATALOG_SCHEMA,
+    CATALOG_SCHEMA_V2,
     STORE_SCHEMA,
     infer_kernel_metadata,
 )
 
-ALLOWED_EXTS = {".json", ".co", ".hsaco", ".htr", ".txt", ".md"}
+ALLOWED_EXTS = {".json", ".co", ".hsaco", ".htr", ".htrb", ".txt", ".md"}
+_SUPPORTED_CATALOG_SCHEMAS = (CATALOG_SCHEMA, CATALOG_SCHEMA_V2)
+_ALLOWED_DRYRUN_ARCHIVES = {"sglang_srt_src.tar.gz"}
+_V2_CATALOG_SECTIONS = (
+    "compat_schemas",
+    "memory_topology",
+    "comm_micro_mechanisms",
+    "stream_event_graph",
+    "kernel_geometry_v2",
+    "memory_patterns",
+    "graph_capture_and_jit",
+    "extraction_disclosures",
+    "parallel_binding",
+    "model_spec",
+)
 MAX_FILES = 20000
 MAX_SINGLE_FILE_BYTES = 1024 * 1024 * 1024
 MAX_TOTAL_UNCOMPRESSED_BYTES = 8 * 1024 * 1024 * 1024
@@ -55,6 +70,14 @@ class UnsafeArchiveError(ValueError):
     """Raised when an uploaded archive violates path, link, extension, or size invariants."""
 
 
+def _is_allowed_dryrun_archive(parts: List[str]) -> bool:
+    return (
+        len(parts) == 2
+        and parts[0] == "dryrun"
+        and parts[1].lower() in _ALLOWED_DRYRUN_ARCHIVES
+    )
+
+
 def _validate_member_path(raw_name: str, dest_root: str) -> str:
     if not raw_name or "\x00" in raw_name:
         raise UnsafeArchiveError("Archive contains empty or NUL-byte filename.")
@@ -65,7 +88,7 @@ def _validate_member_path(raw_name: str, dest_root: str) -> str:
     if not parts or any(p == ".." for p in parts):
         raise UnsafeArchiveError(f"Path traversal rejected: {raw_name}")
     ext = os.path.splitext(parts[-1])[1].lower()
-    if ext not in ALLOWED_EXTS:
+    if ext not in ALLOWED_EXTS and not _is_allowed_dryrun_archive(parts):
         raise UnsafeArchiveError(f"Disallowed file extension '{ext}' in archive: {raw_name}")
 
     base_real = os.path.realpath(dest_root)
@@ -91,6 +114,11 @@ def safe_extract_archive(src_file: str, dest_dir: str, orig_filename: str = "") 
             raise UnsafeArchiveError("Uploaded JSON must be a JSON object.")
 
         if isinstance(data.get("image_catalog"), dict) and isinstance(data.get("kernel_store"), dict):
+            ic_schema = data["image_catalog"].get("schema")
+            if ic_schema and ic_schema not in _SUPPORTED_CATALOG_SCHEMAS:
+                raise UnsafeArchiveError(
+                    f"Unsupported image_catalog schema '{ic_schema}'; expected {CATALOG_SCHEMA} or {CATALOG_SCHEMA_V2}."
+                )
             with open(os.path.join(dest_dir, "image_catalog.json"), "w", encoding="utf-8") as f:
                 json.dump(data["image_catalog"], f, indent=2, ensure_ascii=False)
             with open(os.path.join(dest_dir, "kernel_store.json"), "w", encoding="utf-8") as f:
@@ -109,11 +137,13 @@ def safe_extract_archive(src_file: str, dest_dir: str, orig_filename: str = "") 
         elif isinstance(data.get("entries"), list):
             with open(os.path.join(dest_dir, "kernel_store.json"), "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
-        elif data.get("schema") == CATALOG_SCHEMA or data.get("image_ref"):
+        elif data.get("schema") in _SUPPORTED_CATALOG_SCHEMAS or data.get("image_ref"):
             with open(os.path.join(dest_dir, "image_catalog.json"), "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
         else:
-            raise UnsafeArchiveError("Unrecognized JSON schema; expected hsim.image_catalog.v1 or hsim.kernel_store.v1.")
+            raise UnsafeArchiveError(
+                f"Unrecognized JSON schema; expected {CATALOG_SCHEMA}, {CATALOG_SCHEMA_V2}, or {STORE_SCHEMA}."
+            )
         return ["image_catalog.json", "kernel_store.json"]
 
     extracted: List[str] = []
@@ -319,10 +349,15 @@ def _sync_embedded_dryrun_artifacts(work_dir: str, target_dir: str) -> Dict[str,
         for dp, _, fns in os.walk(src_base):
             for fn in sorted(fns):
                 ext = os.path.splitext(fn)[1].lower()
-                if ext not in ALLOWED_EXTS:
+                rel = os.path.relpath(os.path.join(dp, fn), src_base).replace(os.sep, "/")
+                allow_dryrun_arc = (
+                    not rel_prefix
+                    and rel.count("/") == 0
+                    and fn.lower() in _ALLOWED_DRYRUN_ARCHIVES
+                )
+                if ext not in ALLOWED_EXTS and not allow_dryrun_arc:
                     continue
                 src_fp = os.path.join(dp, fn)
-                rel = os.path.relpath(src_fp, src_base).replace(os.sep, "/")
                 dst_fp = os.path.join(dst_base, *rel.split("/"))
                 os.makedirs(os.path.dirname(dst_fp), exist_ok=True)
                 shutil.copy2(src_fp, dst_fp)
@@ -492,6 +527,11 @@ def install_or_merge_catalog(
                 existing_cat["host_launch_specs"] = cat_meta["host_launch_specs"]
             if isinstance(cat_meta.get("ingest_diagnostics"), dict):
                 existing_cat["ingest_diagnostics"] = cat_meta["ingest_diagnostics"]
+            if cat_meta.get("schema") == CATALOG_SCHEMA_V2:
+                existing_cat["schema"] = CATALOG_SCHEMA_V2
+            for v2_key in _V2_CATALOG_SECTIONS:
+                if v2_key in cat_meta and cat_meta[v2_key] is not None:
+                    existing_cat[v2_key] = cat_meta[v2_key]
             merged_dryrun = _sync_embedded_dryrun_artifacts(work_dir, target_dir)
             if merged_dryrun:
                 existing_cat["dryrun_pack"] = merged_dryrun
@@ -577,8 +617,13 @@ def install_or_merge_catalog(
                         pass
             default_arch = str(cat_meta.get("gfx_arch") or default_arch)
 
+        cat_schema_out = (
+            CATALOG_SCHEMA_V2
+            if cat_meta.get("schema") == CATALOG_SCHEMA_V2
+            else CATALOG_SCHEMA
+        )
         final_cat: Dict[str, Any] = {
-            "schema": CATALOG_SCHEMA,
+            "schema": cat_schema_out,
             "pack_kind": str(cat_meta.get("pack_kind") or "image_ingest"),
             "catalog_id": catalog_id,
             "image_ref": str(cat_meta.get("image_ref") or orig_filename or catalog_id),
@@ -609,6 +654,9 @@ def install_or_merge_catalog(
             final_cat["host_launch_specs"] = cat_meta["host_launch_specs"]
         if isinstance(cat_meta.get("ingest_diagnostics"), dict):
             final_cat["ingest_diagnostics"] = cat_meta["ingest_diagnostics"]
+        for v2_key in _V2_CATALOG_SECTIONS:
+            if v2_key in cat_meta and cat_meta[v2_key] is not None:
+                final_cat[v2_key] = cat_meta[v2_key]
         if fresh_dryrun:
             final_cat["dryrun_pack"] = fresh_dryrun
         if isinstance(cat_meta.get("extractor_version"), str) and cat_meta["extractor_version"]:

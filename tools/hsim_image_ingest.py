@@ -60,8 +60,9 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
-SCRIPT_VERSION = "1.15.0"
-CATALOG_SCHEMA = "hsim.image_catalog.v1"
+SCRIPT_VERSION = "2.0.0"
+CATALOG_SCHEMA = "hsim.image_catalog.v2"
+CATALOG_COMPAT_SCHEMAS = ["hsim.image_catalog.v1"]
 STORE_SCHEMA = "hsim.kernel_store.v1"
 
 # Standalone model shape presets mirroring modules/framework_graph/src/adapter.py
@@ -3173,6 +3174,611 @@ def derive_parallel_binding(*args: Any, **kwargs: Any) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Embedded zero-dependency image_catalog v2 P0 extractor (stdlib only)
+# Extracts memory_topology, comm_micro_mechanisms, and extraction_disclosures
+# using static AST/regex scans with zero GPU dependency and zero eval().
+# ---------------------------------------------------------------------------
+_CATALOG_V2_HELPER_PY = r'''
+import ast as _v2_ast
+import os as _v2_os
+import re as _v2_re
+
+_V2_SCAN_EXTS = (".py", ".h", ".hpp", ".cuh", ".hip", ".cu", ".cc", ".cpp")
+_V2_SKIP_DIRS = ("__pycache__", ".git", "node_modules", "tests", "test", "docs", "benchmarks")
+_V2_MAX_SCAN_FILES = 600
+_V2_MAX_FILE_BYTES = 512 * 1024
+
+_V2_ENV_PREFIXES = ("NCCL_", "RCCL_", "MORI_", "MSCCLPP_", "AITER_", "SGLANG_", "VLLM_")
+_V2_ENV_EXACT = ("HSA_ENABLE_SDMA",)
+_V2_ENV_DENY_TOKENS = (
+    "TOKEN", "KEY", "SECRET", "PASS", "AUTH", "CRED", "COOKIE",
+    "PROXY", "URL", "HOME", "PATH", "CACHE_DIR", "TMP", "USER", "HOST",
+)
+
+
+def _v2_rel_source(fp, root):
+    try:
+        rel = _v2_os.path.relpath(fp, root).replace(_v2_os.sep, "/")
+    except Exception:
+        rel = _v2_os.path.basename(fp)
+    parts = [p for p in rel.split("/") if p and p != "." and p != ".."]
+    if len(parts) > 4:
+        parts = parts[-4:]
+    return "/".join(parts) or _v2_os.path.basename(fp)
+
+
+def _v2_iter_source_files(search_roots, max_files=_V2_MAX_SCAN_FILES):
+    seen = set()
+    count = 0
+    for root in (search_roots or []):
+        if not root or not _v2_os.path.isdir(root):
+            continue
+        root_real = _v2_os.path.realpath(root)
+        for dp, dns, fns in _v2_os.walk(root_real):
+            dns[:] = sorted(d for d in dns if d not in _V2_SKIP_DIRS and not d.startswith("."))
+            for fn in sorted(fns):
+                low = fn.lower()
+                if not low.endswith(_V2_SCAN_EXTS):
+                    continue
+                fp = _v2_os.path.join(dp, fn)
+                if fp in seen:
+                    continue
+                seen.add(fp)
+                try:
+                    sz = _v2_os.path.getsize(fp)
+                except OSError:
+                    continue
+                if sz <= 0 or sz > _V2_MAX_FILE_BYTES:
+                    continue
+                yield fp, root_real
+                count += 1
+                if count >= max_files:
+                    return
+
+
+def _v2_safe_int_literal(expr_str):
+    """Safely evaluate simple integer/multiply/shift AST expressions (no eval())."""
+    s = str(expr_str or "").strip()
+    if not s:
+        return None
+    s = _v2_re.sub(r"[uUlL]+$", "", s)
+    try:
+        node = _v2_ast.parse(s, mode="eval").body
+    except SyntaxError:
+        return None
+
+    def _eval(n):
+        if isinstance(n, _v2_ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+            return int(n.value)
+        if isinstance(n, _v2_ast.UnaryOp) and isinstance(n.op, _v2_ast.UAdd):
+            v = _eval(n.operand)
+            return v
+        if isinstance(n, _v2_ast.BinOp):
+            lv = _eval(n.left)
+            rv = _eval(n.right)
+            if lv is None or rv is None:
+                return None
+            if isinstance(n.op, _v2_ast.Mult):
+                return lv * rv
+            if isinstance(n.op, _v2_ast.LShift) and 0 <= rv <= 40:
+                return lv << rv
+            if isinstance(n.op, _v2_ast.Add):
+                return lv + rv
+        return None
+
+    val = _eval(node)
+    if val is not None and val > 0:
+        return int(val)
+    return None
+
+
+def _v2_is_safe_env_value(val):
+    if val is None:
+        return False
+    s = str(val).strip()
+    if not s or len(s) > 128:
+        return False
+    if s.startswith(("/", "~", "file://")):
+        return False
+    if any(tok in s for tok in ("/home/", "/root/", "/Users/", "/tmp/", ":\\")):
+        return False
+    return True
+
+
+def _v2_filter_env_snapshot(env_dict):
+    out = {}
+    if not isinstance(env_dict, dict):
+        return out
+    for k in sorted(env_dict.keys()):
+        ks = str(k).strip()
+        if not ks:
+            continue
+        ku = ks.upper()
+        if ku not in _V2_ENV_EXACT and not any(ku.startswith(p) for p in _V2_ENV_PREFIXES):
+            continue
+        if any(tok in ku for tok in _V2_ENV_DENY_TOKENS):
+            continue
+        v = env_dict.get(k)
+        if _v2_is_safe_env_value(v):
+            out[ks] = str(v).strip()
+    return out
+
+
+def _v2_scan_text_signals(search_roots):
+    signals = {
+        "kv_source": "",
+        "kv_page_size": 0,
+        "mori_source": "",
+        "mori_shmem_gb": 0.0,
+        "rdma_source": "",
+        "host_source": "",
+        "sharp_source": "",
+        "sharp_detected": False,
+        "sdma_source": "",
+        "sdma_enabled_default": None,
+        "sdma_min_bytes": 0,
+        "sdma_engines_per_gpu": 0,
+        "sdma_queue_depth": 0,
+        "sdma_uses_bcst": False,
+        "sdma_uses_atomic": False,
+        "ar_two_stage_threshold": 0,
+        "ar_quick_reduce_threshold": 0,
+        "ar_quick_reduce_modes": [],
+        "ar_fused_rmsnorm": None,
+        "ar_max_blocks": 0,
+        "ar_threads_per_block": 0,
+        "rccl_mscclpp_present": False,
+        "ll_max_bytes": 0,
+        "ll128_max_bytes": 0,
+    }
+    qr_modes = set()
+
+    for fp, root_real in _v2_iter_source_files(search_roots):
+        fn_low = _v2_os.path.basename(fp).lower()
+        rel_src = _v2_rel_source(fp, root_real)
+        try:
+            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+        except OSError:
+            continue
+        if not text:
+            continue
+        low = text.lower()
+
+        # Memory regions
+        if not signals["kv_source"] and ("memory_pool" in fn_low or "kv_cache" in low or "paged_kv" in low):
+            if any(k in low for k in ("kv_pool", "token_to_kv_pool", "kv_cache", "block_size", "page_size")):
+                signals["kv_source"] = rel_src
+        if not signals["kv_page_size"] and ("memory_pool" in fn_low or "kv" in fn_low or "attention" in fn_low):
+            m_ps = _v2_re.search(r"(?:page_size|block_size)\s*[:=]\s*(\d+)", text)
+            if m_ps:
+                pv = int(m_ps.group(1))
+                if pv in (1, 8, 16, 32, 64, 128, 256):
+                    signals["kv_page_size"] = pv
+
+        if not signals["mori_source"] and ("mori" in fn_low or "shmem" in fn_low):
+            if any(k in low for k in ("shmem_heap", "symm_heap", "epdispatchconfig", "mori_shmem")):
+                signals["mori_source"] = rel_src
+        if not signals["mori_shmem_gb"]:
+            m_sh = _v2_re.search(r"shmem_heap_gb\s*[:=]\s*(\d+(?:\.\d+)?)", text, _v2_re.I)
+            if m_sh:
+                try:
+                    gv = float(m_sh.group(1))
+                    if 0.25 <= gv <= 256.0:
+                        signals["mori_shmem_gb"] = gv
+                except ValueError:
+                    pass
+
+        if not signals["rdma_source"] and any(k in low for k in ("ibv_reg_mr", "rdma_mr", "mooncake", "nixl", "internode_mr", "roce")):
+            signals["rdma_source"] = rel_src
+
+        if not signals["host_source"] and any(k in low for k in ("hiphostmalloc", "cudahostalloc", "cpu_offload", "host_pinned", "pinned_memory")):
+            signals["host_source"] = rel_src
+
+        if not signals["sharp_detected"] and any(k in low for k in ("nccl_sharp", "sharp_en", "collnet", "nvls")):
+            if not _v2_re.search(r"nccl_sharp_disable\s*=\s*['\"]?1", low):
+                signals["sharp_detected"] = True
+                signals["sharp_source"] = rel_src
+
+        # SDMA micro-mechanisms
+        if any(k in low for k in ("enable_sdma", "hsa_enable_sdma", "sdma_put", "sdma_bcst", "sdma_atomic", "hipmemcpypeerasync")):
+            if not signals["sdma_source"]:
+                signals["sdma_source"] = rel_src
+            if signals["sdma_enabled_default"] is None:
+                m_en = _v2_re.search(r"enable_sdma\s*[:=]\s*(true|false|True|False|1|0)", text)
+                if m_en:
+                    signals["sdma_enabled_default"] = m_en.group(1).lower() in ("true", "1")
+            if not signals["sdma_min_bytes"]:
+                m_thr = _v2_re.search(r"sdma_(?:min_bytes|threshold(?:_bytes)?)\s*[:=]\s*([0-9xXa-fA-F_ *+<]+)", text)
+                if m_thr:
+                    tv = _v2_safe_int_literal(m_thr.group(1))
+                    if tv and 64 <= tv <= 64 * 1024 * 1024:
+                        signals["sdma_min_bytes"] = tv
+            if not signals["sdma_engines_per_gpu"]:
+                m_eng = _v2_re.search(r"(?:sdma_engines|engines_per_gpu|num_sdma_engines)\s*[:=]\s*(\d+)", text)
+                if m_eng:
+                    ev = int(m_eng.group(1))
+                    if 1 <= ev <= 64:
+                        signals["sdma_engines_per_gpu"] = ev
+            if not signals["sdma_queue_depth"]:
+                m_qd = _v2_re.search(r"(?:sdma_queue_depth|queue_depth)\s*[:=]\s*(\d+)", text)
+                if m_qd:
+                    qv = int(m_qd.group(1))
+                    if 4 <= qv <= 4096:
+                        signals["sdma_queue_depth"] = qv
+            if "sdma_bcst" in low or "broadcast_sdma" in low:
+                signals["sdma_uses_bcst"] = True
+            if "sdma_atomic" in low or "put_signal" in low:
+                signals["sdma_uses_atomic"] = True
+
+        # Custom All-Reduce & QuickReduce
+        is_ar_file = any(k in fn_low for k in ("all_reduce", "allreduce", "quick_reduce", "quickreduce")) or (
+            "custom_all_reduce" in low or "quick_reduce" in low
+        )
+        if is_ar_file:
+            if not signals["ar_two_stage_threshold"]:
+                m_2s = _v2_re.search(
+                    r"(?:one_to_two_stage_threshold_bytes|two_stage_threshold_bytes|two_stage_threshold)\s*[:=]\s*([0-9xXa-fA-F_ *+<]+)",
+                    text,
+                )
+                if m_2s:
+                    tv = _v2_safe_int_literal(m_2s.group(1))
+                    if tv and 1024 <= tv <= 256 * 1024 * 1024:
+                        signals["ar_two_stage_threshold"] = tv
+            if not signals["ar_quick_reduce_threshold"]:
+                m_qr = _v2_re.search(
+                    r"(?:quick_reduce_threshold_bytes|quick_reduce_threshold|qr_threshold_bytes)\s*[:=]\s*([0-9xXa-fA-F_ *+<]+)",
+                    text,
+                )
+                if m_qr:
+                    tv = _v2_safe_int_literal(m_qr.group(1))
+                    if tv and 1024 <= tv <= 256 * 1024 * 1024:
+                        signals["ar_quick_reduce_threshold"] = tv
+            if "quick_reduce" in low or "quickreduce" in low or "qr_" in fn_low:
+                for qmode in ("int4", "fp4", "int3", "int6", "int8"):
+                    if _v2_re.search(rf"\b{qmode}\b", low):
+                        qr_modes.add(qmode)
+            if signals["ar_fused_rmsnorm"] is None:
+                if "fused_allreduce_rmsnorm" in low or ("allreduce" in low and "rmsnorm" in low and "fused" in low):
+                    signals["ar_fused_rmsnorm"] = True
+            if not signals["ar_max_blocks"]:
+                m_mb = _v2_re.search(r"(?:max_blocks|kMaxBlocks)\s*[:=]\s*(\d+)", text)
+                if m_mb:
+                    mv = int(m_mb.group(1))
+                    if 1 <= mv <= 1024:
+                        signals["ar_max_blocks"] = mv
+            if not signals["ar_threads_per_block"]:
+                m_tpb = _v2_re.search(r"(?:threads_per_block|kThreadsPerBlock)\s*[:=]\s*(\d+)", text)
+                if m_tpb:
+                    tv = int(m_tpb.group(1))
+                    if 64 <= tv <= 1024:
+                        signals["ar_threads_per_block"] = tv
+
+        # Collectives (RCCL / MSCCL++)
+        if any(k in low for k in ("rccl_mscclpp", "mscclpp", "librccl", "nccldevkernel")):
+            signals["rccl_mscclpp_present"] = True
+        if not signals["ll_max_bytes"]:
+            m_ll = _v2_re.search(r"(?:ll_max_bytes|NCCL_PROTO_LL_MAX)\s*[:=]\s*([0-9xXa-fA-F_ *+<]+)", text)
+            if m_ll:
+                lv = _v2_safe_int_literal(m_ll.group(1))
+                if lv and 1024 <= lv <= 16 * 1024 * 1024:
+                    signals["ll_max_bytes"] = lv
+        if not signals["ll128_max_bytes"]:
+            m_ll128 = _v2_re.search(r"(?:ll128_max_bytes|NCCL_PROTO_LL128_MAX)\s*[:=]\s*([0-9xXa-fA-F_ *+<]+)", text)
+            if m_ll128:
+                lv = _v2_safe_int_literal(m_ll128.group(1))
+                if lv and 1024 <= lv <= 64 * 1024 * 1024:
+                    signals["ll128_max_bytes"] = lv
+
+    signals["ar_quick_reduce_modes"] = sorted(qr_modes)
+    return signals
+
+
+def extract_memory_topology(search_roots, model_spec=None, host_launch_specs=None, comm_inventory=None, env_dict=None):
+    """Extract canonical + image-scanned multi-domain memory_topology for image_catalog.v2."""
+    sig = _v2_scan_text_signals(search_roots)
+    mori_io = ((host_launch_specs or {}).get("io") or {}).get("mori_ep") or {}
+    shmem_gb = float(mori_io.get("shmem_heap_gb") or sig.get("mori_shmem_gb") or 0.0)
+    if shmem_gb <= 0.0:
+        ip = (comm_inventory or {}).get("init_params") or {}
+        shmem_gb = float(ip.get("mori_shmem_static_heap_gb") or 0.0)
+    if shmem_gb > 0.0:
+        symm_size_bytes = int(max(1.0, min(64.0, shmem_gb)) * (1024 ** 3))
+    else:
+        symm_size_bytes = 0x0400000000
+
+    env_sharp_disabled = str((env_dict or {}).get("NCCL_SHARP_DISABLE") or "").strip() == "1"
+    sharp_supported = bool(sig.get("sharp_detected")) and not env_sharp_disabled
+
+    kv_region = {
+        "region_id": "kv_pool_paged",
+        "base": "0x0400000000",
+        "size": "0x0200000000",
+        "domain": "local",
+        "gpu": -1,
+        "align_bytes": 2097152,
+        "aligned_across_ranks": False,
+        "page_size_tokens": int(sig["kv_page_size"] or 64),
+        "layout": "paged_5d_or_mla",
+        "grp_slot": 3,
+        "vc_default": "lat",
+        "source": sig["kv_source"] or "canonical_layout",
+    }
+
+    regions = [
+        {
+            "region_id": "weights_local",
+            "base": "0x0100000000",
+            "size": "0x0100000000",
+            "domain": "local",
+            "gpu": -1,
+            "align_bytes": 2097152,
+            "aligned_across_ranks": False,
+            "grp_slot": 0,
+            "vc_default": "lat",
+            "source": "canonical_layout",
+        },
+        {
+            "region_id": "activations_local",
+            "base": "0x0200000000",
+            "size": "0x0200000000",
+            "domain": "local",
+            "gpu": -1,
+            "align_bytes": 2097152,
+            "aligned_across_ranks": False,
+            "grp_slot": 1,
+            "vc_default": "lat",
+            "source": "canonical_layout",
+        },
+        kv_region,
+        {
+            "region_id": "mori_symm_heap",
+            "base": "0x0800000000",
+            "size": f"0x{symm_size_bytes:010x}",
+            "domain": "xgmi",
+            "gpu": -1,
+            "align_bytes": 2097152,
+            "aligned_across_ranks": True,
+            "grp_slot": 2,
+            "vc_default": "lat",
+            "source": sig["mori_source"] or "canonical_layout",
+        },
+        {
+            "region_id": "rdma_mr_pool",
+            "base": "0x0C00000000",
+            "size": "0x0200000000",
+            "domain": "rdma",
+            "gpu": -1,
+            "align_bytes": 4096,
+            "aligned_across_ranks": False,
+            "grp_slot": 6,
+            "vc_default": "bulk",
+            "source": sig["rdma_source"] or "canonical_layout",
+        },
+        {
+            "region_id": "host_pinned_pool",
+            "base": "0x0E00000000",
+            "size": "0x0100000000",
+            "domain": "host",
+            "gpu": -1,
+            "align_bytes": 4096,
+            "aligned_across_ranks": False,
+            "grp_slot": 6,
+            "vc_default": "bulk",
+            "source": sig["host_source"] or "canonical_layout",
+        },
+        {
+            "region_id": "sync_flags",
+            "base": "0x0FC0000000",
+            "size": "0x0010000000",
+            "domain": "xgmi",
+            "gpu": -1,
+            "align_bytes": 4096,
+            "aligned_across_ranks": True,
+            "grp_slot": 7,
+            "vc_default": "lat",
+            "source": "canonical_layout",
+        },
+    ]
+    if sharp_supported:
+        regions.append({
+            "region_id": "sharp_collective_pool",
+            "base": "0x0FD0000000",
+            "size": "0x0010000000",
+            "domain": "sharp",
+            "gpu": -1,
+            "align_bytes": 4096,
+            "aligned_across_ranks": True,
+            "grp_slot": 6,
+            "vc_default": "lat",
+            "source": sig["sharp_source"] or "image_sharp_scan",
+        })
+
+    return {
+        "gpu_shift": 40,
+        "page_shift_default": 12,
+        "channel_interleave_bytes": 256,
+        "regions": regions,
+    }
+
+
+def extract_comm_micro_mechanisms(search_roots, host_launch_specs=None, comm_inventory=None, env_dict=None):
+    """Extract SDMA, custom_all_reduce, and collective micro-mechanisms for image_catalog.v2."""
+    sig = _v2_scan_text_signals(search_roots)
+    env_in = env_dict if isinstance(env_dict, dict) else {}
+    env_snap = _v2_filter_env_snapshot(env_in)
+
+    ar_io = ((host_launch_specs or {}).get("io") or {}).get("custom_all_reduce") or {}
+    comps = (comm_inventory or {}).get("components") or []
+    comp_rccl = any(
+        isinstance(c, dict)
+        and any(k in str(c.get("component") or "").lower() for k in ("rccl", "msccl"))
+        and str(c.get("form") or "absent") != "absent"
+        for c in comps
+    )
+
+    hsa_sdma_env = str(env_in.get("HSA_ENABLE_SDMA") or "").strip().lower()
+    if hsa_sdma_env in ("1", "true", "yes"):
+        sdma_enabled = True
+    elif hsa_sdma_env in ("0", "false", "no"):
+        sdma_enabled = False
+    elif sig["sdma_enabled_default"] is not None:
+        sdma_enabled = bool(sig["sdma_enabled_default"])
+    else:
+        sdma_enabled = False
+
+    env_sharp_disabled = str(env_in.get("NCCL_SHARP_DISABLE") or "").strip() == "1"
+    sharp_supported = bool(sig.get("sharp_detected")) and not env_sharp_disabled
+
+    one_to_two_thresh = int(ar_io.get("two_stage_threshold_bytes") or sig["ar_two_stage_threshold"] or 524288)
+    qr_thresh = int(sig["ar_quick_reduce_threshold"] or 1048576)
+    qr_modes = list(sig["ar_quick_reduce_modes"])
+    fused_rmsnorm = bool(sig["ar_fused_rmsnorm"]) if sig["ar_fused_rmsnorm"] is not None else False
+    max_blocks = int(ar_io.get("max_blocks") or sig["ar_max_blocks"] or 36)
+    threads_per_block = int(ar_io.get("threads_per_block") or sig["ar_threads_per_block"] or 512)
+
+    return {
+        "sdma": {
+            "enabled_default": sdma_enabled,
+            "env_gate": "HSA_ENABLE_SDMA",
+            "min_bytes_threshold": int(sig["sdma_min_bytes"] or 16384),
+            "engines_per_gpu": int(sig["sdma_engines_per_gpu"] or 16),
+            "queue_depth": int(sig["sdma_queue_depth"] or 64),
+            "uses_bcst": bool(sig["sdma_uses_bcst"]),
+            "uses_atomic_signal": bool(sig["sdma_uses_atomic"] or True),
+            "signal_vc": "lat",
+            "data_vc": "bulk",
+        },
+        "custom_all_reduce": {
+            "one_to_two_stage_threshold_bytes": one_to_two_thresh,
+            "quick_reduce_threshold_bytes": qr_thresh,
+            "quick_reduce_modes": qr_modes,
+            "fused_rmsnorm": fused_rmsnorm,
+            "max_blocks": max_blocks,
+            "threads_per_block": threads_per_block,
+        },
+        "collectives": {
+            "rccl_mscclpp_present": bool(comp_rccl or sig["rccl_mscclpp_present"]),
+            "sharp_supported": sharp_supported,
+            "protocol_thresholds": {
+                "ll_max_bytes": int(sig["ll_max_bytes"] or 65536),
+                "ll128_max_bytes": int(sig["ll128_max_bytes"] or 524288),
+            },
+            "env_snapshot": env_snap,
+        },
+    }
+
+
+def build_extraction_disclosures(source="image_ingest", extra_entries=None):
+    """Build hsim.execution_disclosure.v1 static boundary disclosure record (design §2.7)."""
+    schema = "hsim.execution_disclosure.v1"
+    entries = [
+        {
+            "schema": schema,
+            "stage": "L4",
+            "code": "l4.static_routing_distribution",
+            "kind": "approximation",
+            "severity": "major",
+            "direction": "uncertain",
+            "detail": "Dynamic MoE token routing skew and EPLB rebalancing depend on live traffic; static image extraction cannot capture runtime routing.",
+            "affects": ["moe_dispatch", "moe_combine", "moe_fmoe"],
+            "quantification": {},
+            "source": str(source),
+        },
+        {
+            "schema": schema,
+            "stage": "L1",
+            "code": "l1.steady_clock_no_thermal_throttle",
+            "kind": "scope_limit",
+            "severity": "info",
+            "direction": "optimistic",
+            "detail": "Simulation assumes steady nominal clock without transient SMU DVFS/TDP thermal throttling or power noise.",
+            "affects": ["all_kernels", "latency", "throughput"],
+            "quantification": {},
+            "source": str(source),
+        },
+        {
+            "schema": schema,
+            "stage": "L1",
+            "code": "l1.isolated_fabric_no_bg_traffic",
+            "kind": "scope_limit",
+            "severity": "info",
+            "direction": "optimistic",
+            "detail": "Simulation models an isolated interconnect fabric without multi-tenant background congestion, ECMP hash collisions, or transient PFC/ECN.",
+            "affects": ["xgmi", "rdma", "p99_latency"],
+            "quantification": {},
+            "source": str(source),
+        },
+        {
+            "schema": schema,
+            "stage": "L1",
+            "code": "l1.nic_switch_firmware_opaque",
+            "kind": "approximation",
+            "severity": "major",
+            "direction": "uncertain",
+            "detail": "Closed NIC/switch firmware behaviors (ACK coalescing, adaptive routing, buffer thresholds) are not recoverable from container images.",
+            "affects": ["rdma", "sharp", "collective_tail_latency"],
+            "quantification": {},
+            "source": str(source),
+        },
+        {
+            "schema": schema,
+            "stage": "L2",
+            "code": "l2.jit_specialization_runtime_determined",
+            "kind": "fallback",
+            "severity": "critical",
+            "direction": "uncertain",
+            "detail": "Runtime-triggered JIT kernel specializations depend on live input shapes and driver state; untriggered kernels require Tier-2 backfill.",
+            "affects": ["jit_kernels", "kernel_binding"],
+            "quantification": {},
+            "source": str(source),
+        },
+        {
+            "schema": schema,
+            "stage": "L4",
+            "code": "l4.kv_block_fragmentation_sampled",
+            "kind": "sampling",
+            "severity": "major",
+            "direction": "uncertain",
+            "detail": "Dynamic KV cache block fragmentation and prefix-cache hit rates depend on live request lifetimes and eviction order.",
+            "affects": ["paged_attention", "mla_decode", "kv_xfer"],
+            "quantification": {},
+            "source": str(source),
+        },
+    ]
+    if extra_entries:
+        seen = {(e["stage"], e["code"]) for e in entries}
+        for ee in extra_entries:
+            if not isinstance(ee, dict):
+                continue
+            key = (str(ee.get("stage") or ""), str(ee.get("code") or ""))
+            if key not in seen:
+                seen.add(key)
+                entries.append(ee)
+    return {
+        "schema": schema,
+        "count": len(entries),
+        "entries": entries,
+    }
+'''
+
+_CATALOG_V2_NS: Dict[str, Any] = {}
+exec(compile(_CATALOG_V2_HELPER_PY, "<hsim_catalog_v2_helper>", "exec"), _CATALOG_V2_NS)
+
+
+def extract_memory_topology(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    return _CATALOG_V2_NS["extract_memory_topology"](*args, **kwargs)
+
+
+def extract_comm_micro_mechanisms(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    return _CATALOG_V2_NS["extract_comm_micro_mechanisms"](*args, **kwargs)
+
+
+def build_extraction_disclosures(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    return _CATALOG_V2_NS["build_extraction_disclosures"](*args, **kwargs)
+
+
+# ---------------------------------------------------------------------------
 # Embedded zero-dependency L3/L4 dry-run framework probe helper (stdlib only)
 # Produces dryrun/{runtime_probe,framework_profile,deepseek_exec_info,dryrun_pack}.json
 # matching HeteroSim's `modules/framework_graph/src/pipeline.py` loader schema.
@@ -3826,6 +4432,7 @@ FATBIN_MAX_COS = int(sys.argv[15]) if len(sys.argv) > 15 and str(sys.argv[15]).s
 
 __HSIM_INGEST_CONSTANTS__
 __HSIM_PARALLEL_BINDING_HELPER__
+__HSIM_CATALOG_V2_HELPER__
 
 MODEL_ID = str(MODEL_SPEC.get("model_id") or "deepseek-r1-671b")
 MODEL_HIDDEN_DIM = int(MODEL_SPEC.get("hidden_dim") or 7168)
@@ -5976,8 +6583,24 @@ ingest_diagnostics = {
     "verdict": diag_verdict,
 }
 
+memory_topology = extract_memory_topology(
+    host_spec_roots,
+    model_spec=MODEL_SPEC,
+    host_launch_specs=host_launch_specs,
+    comm_inventory=comm_inventory,
+    env_dict=dict(os.environ),
+)
+comm_micro_mechanisms = extract_comm_micro_mechanisms(
+    host_spec_roots,
+    host_launch_specs=host_launch_specs,
+    comm_inventory=comm_inventory,
+    env_dict=dict(os.environ),
+)
+extraction_disclosures = build_extraction_disclosures(source="image_ingest")
+
 catalog_meta = {
-    "schema": "hsim.image_catalog.v1",
+    "schema": CATALOG_SCHEMA,
+    "compat_schemas": ["hsim.image_catalog.v1"],
     "extractor_version": SCRIPT_VERSION,
     "pack_kind": "image_ingest",
     "catalog_id": CATALOG_ID,
@@ -5992,6 +6615,15 @@ catalog_meta = {
     "elapsed_s": round(time.time() - t0, 2),
     "server_args_count": len(server_args_defaults),
     "server_args_defaults": server_args_defaults,
+    "memory_topology": memory_topology,
+    "comm_micro_mechanisms": comm_micro_mechanisms,
+    "stream_event_graph": {},
+    "kernel_geometry_v2": {
+        "source_precedence": ["exact_arch_co", "exact_arch_tuning", "grid_lambda_ast", "extrapolated_arch_tuning", "model_default"],
+        "entries": [],
+    },
+    "memory_patterns": {"entries": []},
+    "graph_capture_and_jit": {"capture_buckets": []},
     "comm_inventory": comm_inventory,
     "host_launch_specs": host_launch_specs,
     "parallel_binding": derive_parallel_binding(
@@ -5999,6 +6631,7 @@ catalog_meta = {
         MODEL_SPEC, registry_ops, ingest_diagnostics=ingest_diagnostics,
     ),
     "ingest_diagnostics": ingest_diagnostics,
+    "extraction_disclosures": extraction_disclosures,
     "stats": {
         "total_indexed_kernels": len(entries),
         "packed_co_binaries": packed_co_count,
@@ -6041,7 +6674,8 @@ reg_payload = {"framework": framework, "versions": versions, "ops": registry_ops
 
 if OUT_BASENAME.lower().endswith(".json"):
     bundle = {
-        "schema": "hsim.image_catalog.v1",
+        "schema": CATALOG_SCHEMA,
+        "compat_schemas": ["hsim.image_catalog.v1"],
         "image_catalog": catalog_meta,
         "kernel_store": ks_payload,
         "sglang_kernels_registry": reg_payload,
@@ -6746,6 +7380,7 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
             .replace("__HSIM_HOST_SPEC_HELPER__", _HOST_SPEC_HELPER_PY)
             .replace("__HSIM_DRYRUN_L3_HELPER__", _DRYRUN_L3_HELPER_PY)
             .replace("__HSIM_PARALLEL_BINDING_HELPER__", _PARALLEL_BINDING_HELPER_PY)
+            .replace("__HSIM_CATALOG_V2_HELPER__", _CATALOG_V2_HELPER_PY)
             .replace("__HSIM_INGEST_CONSTANTS__", "\n".join([
                 f"SCRIPT_VERSION = {SCRIPT_VERSION!r}",
                 f"CATALOG_SCHEMA = {CATALOG_SCHEMA!r}",
@@ -7107,8 +7742,23 @@ def _scan_local_rootfs(
         },
         "triton_aot_proxy_roles": [],
     }
+    memory_topology = extract_memory_topology(
+        [rootfs],
+        model_spec=model_spec,
+        host_launch_specs=host_launch_specs,
+        comm_inventory=comm_inventory,
+        env_dict={},
+    )
+    comm_micro_mechanisms = extract_comm_micro_mechanisms(
+        [rootfs],
+        host_launch_specs=host_launch_specs,
+        comm_inventory=comm_inventory,
+        env_dict={},
+    )
+    extraction_disclosures = build_extraction_disclosures(source="image_ingest_rootfs")
     cat = {
         "schema": CATALOG_SCHEMA,
+        "compat_schemas": list(CATALOG_COMPAT_SCHEMAS),
         "extractor_version": SCRIPT_VERSION,
         "pack_kind": "image_ingest",
         "catalog_id": catalog_id,
@@ -7120,6 +7770,15 @@ def _scan_local_rootfs(
         **({"model_spec": model_spec} if model_spec else {}),
         "versions": {},
         "created_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "memory_topology": memory_topology,
+        "comm_micro_mechanisms": comm_micro_mechanisms,
+        "stream_event_graph": {},
+        "kernel_geometry_v2": {
+            "source_precedence": ["exact_arch_co", "exact_arch_tuning", "grid_lambda_ast", "extrapolated_arch_tuning", "model_default"],
+            "entries": [],
+        },
+        "memory_patterns": {"entries": []},
+        "graph_capture_and_jit": {"capture_buckets": []},
         "comm_inventory": comm_inventory,
         "host_launch_specs": host_launch_specs,
         "parallel_binding": derive_parallel_binding(
@@ -7127,6 +7786,7 @@ def _scan_local_rootfs(
             model_spec, [], ingest_diagnostics=ingest_diagnostics,
         ),
         "ingest_diagnostics": ingest_diagnostics,
+        "extraction_disclosures": extraction_disclosures,
         "stats": {
             "total_indexed_kernels": len(entries),
             "packed_co_binaries": packed_files,

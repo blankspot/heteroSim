@@ -39,6 +39,9 @@ _MAJOR_CODE_TOKENS = (
     "flydsl_persistent_split",
     "tbo_heuristic",
     "no_dynamic_va_trace",
+    "static_routing_distribution",
+    "nic_switch_firmware_opaque",
+    "kv_block_fragmentation_sampled",
 )
 _OPTIMISTIC_CODE_TOKENS = (
     "signal_pre_body_hoisted",
@@ -46,11 +49,32 @@ _OPTIMISTIC_CODE_TOKENS = (
     "compute_srd_va_anchor",
     "peer_binding_uniform",
     "no_dynamic_va_trace",
+    "steady_clock_no_thermal_throttle",
+    "isolated_fabric_no_bg_traffic",
 )
 _PESSIMISTIC_CODE_TOKENS = (
     "flydsl_persistent_split",
     "signal_not_deduped",
     "dropped_branch_ops",
+)
+
+# P0 static offline image-extraction boundary disclosure codes (design §2.7)
+CODE_STATIC_ROUTING_DISTRIBUTION = "l4.static_routing_distribution"
+CODE_STEADY_CLOCK_NO_THERMAL_THROTTLE = "l1.steady_clock_no_thermal_throttle"
+CODE_ISOLATED_FABRIC_NO_BG_TRAFFIC = "l1.isolated_fabric_no_bg_traffic"
+CODE_NIC_SWITCH_FIRMWARE_OPAQUE = "l1.nic_switch_firmware_opaque"
+CODE_JIT_SPECIALIZATION_RUNTIME = "l2.jit_specialization_runtime_determined"
+CODE_KV_BLOCK_FRAGMENTATION_SAMPLED = "l4.kv_block_fragmentation_sampled"
+CODE_TBO_HEURISTIC_OVERLAP_065 = "l4.tbo_heuristic_overlap_065"
+CODE_CATALOG_V1_COMPAT_UPGRADE = "l2.catalog_v1_compat_upgrade"
+
+STATIC_BOUNDARY_CODES = (
+    CODE_STATIC_ROUTING_DISTRIBUTION,
+    CODE_STEADY_CLOCK_NO_THERMAL_THROTTLE,
+    CODE_ISOLATED_FABRIC_NO_BG_TRAFFIC,
+    CODE_NIC_SWITCH_FIRMWARE_OPAQUE,
+    CODE_JIT_SPECIALIZATION_RUNTIME,
+    CODE_KV_BLOCK_FRAGMENTATION_SAMPLED,
 )
 
 
@@ -176,3 +200,88 @@ def summarize_disclosures(entries: Optional[Iterable[Dict[str, Any]]]) -> Dict[s
         "by_direction": by_direction,
         "entries": merged,
     }
+
+
+def build_static_boundary_disclosures(
+    source: str = "image_ingest",
+    *,
+    include_tbo_065: bool = False,
+) -> List[Dict[str, Any]]:
+    """Build the standard P0 static offline image-extraction boundary disclosures (design §2.7)."""
+    entries = [
+        disclosure(
+            "L4",
+            CODE_STATIC_ROUTING_DISTRIBUTION,
+            "approximation",
+            "Dynamic MoE token routing skew and EPLB rebalancing depend on live traffic; static image extraction cannot capture runtime routing.",
+            affects=["moe_dispatch", "moe_combine", "moe_fmoe"],
+            source=source,
+            severity="major",
+            direction="uncertain",
+        ),
+        disclosure(
+            "L1",
+            CODE_STEADY_CLOCK_NO_THERMAL_THROTTLE,
+            "scope_limit",
+            "Simulation assumes steady nominal clock without transient SMU DVFS/TDP thermal throttling or power noise.",
+            affects=["all_kernels", "latency", "throughput"],
+            source=source,
+            severity="info",
+            direction="optimistic",
+        ),
+        disclosure(
+            "L1",
+            CODE_ISOLATED_FABRIC_NO_BG_TRAFFIC,
+            "scope_limit",
+            "Simulation models an isolated interconnect fabric without multi-tenant background congestion, ECMP hash collisions, or transient PFC/ECN.",
+            affects=["xgmi", "rdma", "p99_latency"],
+            source=source,
+            severity="info",
+            direction="optimistic",
+        ),
+        disclosure(
+            "L1",
+            CODE_NIC_SWITCH_FIRMWARE_OPAQUE,
+            "approximation",
+            "Closed NIC/switch firmware behaviors (ACK coalescing, adaptive routing, buffer thresholds) are not recoverable from container images.",
+            affects=["rdma", "sharp", "collective_tail_latency"],
+            source=source,
+            severity="major",
+            direction="uncertain",
+        ),
+        disclosure(
+            "L2",
+            CODE_JIT_SPECIALIZATION_RUNTIME,
+            "fallback",
+            "Runtime-triggered JIT kernel specializations depend on live input shapes and driver state; untriggered kernels require Tier-2 backfill.",
+            affects=["jit_kernels", "kernel_binding"],
+            source=source,
+            severity="critical",
+            direction="uncertain",
+        ),
+        disclosure(
+            "L4",
+            CODE_KV_BLOCK_FRAGMENTATION_SAMPLED,
+            "sampling",
+            "Dynamic KV cache block fragmentation and prefix-cache hit rates depend on live request lifetimes and eviction order.",
+            affects=["paged_attention", "mla_decode", "kv_xfer"],
+            source=source,
+            severity="major",
+            direction="uncertain",
+        ),
+    ]
+    if include_tbo_065:
+        entries.append(
+            disclosure(
+                "L4",
+                CODE_TBO_HEURISTIC_OVERLAP_065,
+                "heuristic",
+                "Stream/event overlap graph unavailable; falling back to heuristic 0.65 micro-overlap factor.",
+                affects=["shared_expert_overlap", "tbo_sbo"],
+                quantification={"fallback_overlap_factor": 0.65},
+                source=source,
+                severity="major",
+                direction="uncertain",
+            )
+        )
+    return entries

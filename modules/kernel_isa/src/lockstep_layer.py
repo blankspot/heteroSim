@@ -37,6 +37,7 @@ from modules.microarch.python.fabric_topology import write_fabric_topology
 from .execution_binding import (
     BindingContractError,
     DEFAULT_MAX_NESTED_LOOP_ITERS,
+    VALID_MEM_DOMAINS,
     audit_comm_htr_contract,
     build_g3_sensitivity_envelope,
     classify_sync_structure,
@@ -61,6 +62,167 @@ ACT_CHAIN_BASE = 0x0200000000  # Chained activation buffer across consecutive ke
 WEIGHT_BASE    = 0x0100000000  # Local model weights
 SYMM_HEAP_BASE = 0x0800000000  # Symmetric heap for cross-GPU peer LD/ST
 FLAG_BASE      = 0x0FC0000000  # Causal cross-GPU sync flags (ATOMIC signal=1 / CBR wait=)
+
+
+def _parse_region_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    s = str(val).strip().replace("_", "")
+    if not s:
+        return None
+    try:
+        return int(s, 0)
+    except ValueError:
+        return None
+
+
+def build_region_headers(
+    regions: Optional[List[Dict[str, Any]]] = None,
+    *,
+    kernel_store: Any = None,
+    va_bind: Optional[Dict[str, Any]] = None,
+    disclosures: Optional[List[Dict[str, Any]]] = None,
+) -> List[str]:
+    """Produce HTR `REGION <base> <size> domain=<...> [gpu=<g>]` header lines.
+
+    Resolution priority:
+      1. Explicit `regions` argument;
+      2. `kernel_store.lookup_memory_regions()` (guarded via `hasattr`);
+      3. Canonical defaults (`WEIGHT_BASE`/`ACT_CHAIN_BASE` local,
+         `SYMM_HEAP_BASE`/`FLAG_BASE` xgmi), recording a disclosure if
+         `disclosures` list is provided.
+    """
+    src_regions: Optional[List[Dict[str, Any]]] = None
+    if regions:
+        src_regions = list(regions)
+    elif kernel_store is not None and hasattr(kernel_store, "lookup_memory_regions"):
+        try:
+            ks_regs = kernel_store.lookup_memory_regions()
+            if ks_regs:
+                src_regions = list(ks_regs)
+        except Exception:
+            src_regions = None
+
+    used_fallback = False
+    if not src_regions:
+        used_fallback = True
+        vb = va_bind or {}
+        w_base = int(vb.get("weight_base", WEIGHT_BASE) or WEIGHT_BASE)
+        a_base = int(vb.get("activation_base", ACT_CHAIN_BASE) or ACT_CHAIN_BASE)
+        s_base = int(vb.get("symmetric_heap_base", SYMM_HEAP_BASE) or SYMM_HEAP_BASE)
+        f_base = int(vb.get("flag_base", FLAG_BASE) or FLAG_BASE)
+        src_regions = [
+            {"region_id": "weights_local", "base": w_base, "size": 0x0100000000, "domain": "local"},
+            {"region_id": "act_chain_local", "base": a_base, "size": 0x0200000000, "domain": "local"},
+            {"region_id": "symm_heap_xgmi", "base": s_base, "size": 0x0400000000, "domain": "xgmi"},
+            {"region_id": "sync_flags_xgmi", "base": f_base, "size": 0x0010000000, "domain": "xgmi"},
+        ]
+
+    lines: List[str] = []
+    for reg in src_regions:
+        if not isinstance(reg, dict):
+            continue
+        base = _parse_region_int(reg.get("base") if "base" in reg else reg.get("base_va"))
+        size = _parse_region_int(reg.get("size") if "size" in reg else reg.get("size_bytes"))
+        dom = str(reg.get("domain") or "").strip().lower()
+        if base is None or size is None or size <= 0 or dom not in VALID_MEM_DOMAINS:
+            continue
+        line = f"REGION 0x{base:x} 0x{size:x} domain={dom}"
+        gpu = reg.get("gpu")
+        if gpu is not None and not isinstance(gpu, bool):
+            try:
+                g_int = int(gpu)
+            except (TypeError, ValueError):
+                g_int = -1
+            if g_int >= 0:
+                line += f" gpu={g_int}"
+        lines.append(line)
+
+    if used_fallback and disclosures is not None:
+        disclosures.append(execution_disclosure(
+            "L2",
+            "l2.region_headers_canonical_default",
+            "fallback",
+            "image_catalog 未提供 memory_topology.regions[]，回退到 canonical flat-VA REGION 默认域映射 (WEIGHT/ACT=local, SYMM/FLAG=xgmi)",
+            severity="info",
+            direction="uncertain",
+            affects=["memory_domain_attribution", "rdma_host_sharp_routing"],
+            quantification={"region_count": len(lines)},
+            source="lockstep_layer.build_region_headers",
+        ))
+    return lines
+
+
+def _format_sdma_line(
+    op: str,
+    *,
+    src_addr: Optional[int] = None,
+    dst_addr: int,
+    dst_addr2: Optional[int] = None,
+    nbytes: int = 0,
+    peer: Optional[int] = None,
+    peer2: Optional[int] = None,
+    grp: Optional[int] = None,
+    domain: str = "",
+    vc: str = "",
+    signal: str = "",
+    allow_omitted_src: bool = False,
+    disclosures: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Format `SDMA` / `SDMA_BCST` / `SDMA_ATOMIC` HTR lines with explicit `sdma_src` and `vc=lat|bulk`."""
+    op_u = str(op or "SDMA").strip().upper()
+    dom_l = str(domain or "").strip().lower()
+    if dom_l and dom_l not in VALID_MEM_DOMAINS:
+        dom_l = ""
+    vc_l = str(vc or "").strip().lower()
+    if vc_l not in ("lat", "bulk"):
+        if op_u == "SDMA_ATOMIC" or (signal and op_u != "SDMA_BCST" and dom_l != "rdma"):
+            vc_l = "lat"
+        elif dom_l == "rdma":
+            vc_l = "bulk"
+        else:
+            vc_l = "bulk"
+
+    if op_u in ("SDMA", "SDMA_BCST"):
+        src_i = int(src_addr) if src_addr is not None else 0
+        if src_i == 0:
+            if disclosures is not None:
+                disclosures.append(execution_disclosure(
+                    "L2",
+                    f"l2.{op_u.lower()}_omitted_src",
+                    "approximation",
+                    f"{op_u} 未提供显式非零 sdma_src，可能低估本地 HBM/L2 读端口争用",
+                    severity="minor",
+                    direction="optimistic",
+                    affects=["local_hbm_contention", "l2_bandwidth"],
+                    source="lockstep_layer._format_sdma_line",
+                ))
+            elif not allow_omitted_src:
+                raise ValueError(f"{op_u} requires explicit non-zero sdma_src")
+        parts = (
+            [op_u, f"0x{src_i:x}", f"0x{int(dst_addr):x}", f"0x{int(dst_addr2 or 0):x}", str(max(1, int(nbytes)))]
+            if op_u == "SDMA_BCST"
+            else [op_u, f"0x{src_i:x}", f"0x{int(dst_addr):x}", str(max(1, int(nbytes)))]
+        )
+    elif op_u == "SDMA_ATOMIC":
+        parts = [op_u, f"0x{int(dst_addr):x}"]
+    else:
+        raise ValueError(f"Unsupported SDMA op: {op_u}")
+
+    if peer is not None and int(peer) >= 0:
+        parts.append(f"peer={int(peer)}")
+    if op_u == "SDMA_BCST" and peer2 is not None and int(peer2) >= 0:
+        parts.append(f"peer2={int(peer2)}")
+    if grp is not None and 0 <= int(grp) < 8:
+        parts.append(f"grp={int(grp)}")
+    if dom_l:
+        parts.append(f"domain={dom_l}")
+    parts.append(f"vc={vc_l}")
+    if signal:
+        parts.append(f"signal={signal}")
+    return " ".join(parts)
 
 
 def _default_heterosim_bin(repo_root: str = "") -> str:
@@ -1061,6 +1223,8 @@ def lift_real_co_for_lockstep(
     gpus_per_node: int = 8,
     full_grid: bool = False,
     rep_ctas_per_xcd: int = 2,
+    memory_regions: Optional[List[Dict[str, Any]]] = None,
+    kernel_store: Any = None,
 ) -> Dict[str, Any]:
     """Lift a real AMDGPU `.co` binary into a compact template-instantiated N-GPU `.htr` trace.
 
@@ -1153,6 +1317,13 @@ def lift_real_co_for_lockstep(
         ranked_ld = [sid for sid, _ in sorted(ld_srds.items(), key=lambda kv: (-kv[1], kv[0]))]
         act_srd = ranked_ld[0] if ranked_ld else 0
 
+        _region_disclosures: List[Dict[str, Any]] = []
+        _comp_region_lines = build_region_headers(
+            memory_regions,
+            kernel_store=kernel_store,
+            va_bind={"weight_base": WEIGHT_BASE, "activation_base": input_va_base},
+            disclosures=_region_disclosures,
+        )
         with open(out_htr_path, "w", encoding="utf-8") as f:
             f.write(
                 f"# HeteroSim Lockstep Compute Trace: {kernel_name} (co={co_basename}, "
@@ -1162,6 +1333,8 @@ def lift_real_co_for_lockstep(
                 f"HEADER schema_ver=2 arch={gfx_arch or 'gfx942'} gpus={R} "
                 f"grid={sum(ctas_by_rank)} block={eff_waves * 64} name={kernel_name}\n"
             )
+            for _rl in _comp_region_lines:
+                f.write(_rl + "\n")
             f.write("TEMPLATE w_compute\n")
             for idx_op, ins in enumerate(ops):
                 op = ins.get("op", "")
@@ -1248,6 +1421,8 @@ def lift_real_co_for_lockstep(
             "normalized_loop_cbrs": normalized_loop_cbrs,
             "max_nested_loop_iters": DEFAULT_MAX_NESTED_LOOP_ITERS,
             "uniformized_barrier_cbrs": sorted(barrier_prob_cbrs),
+            "region_headers_fallback": bool(_region_disclosures),
+            "region_headers_count": len(_comp_region_lines),
         }
 
     # ------------------------------------------------------------------
@@ -1574,6 +1749,13 @@ def lift_real_co_for_lockstep(
             signal_emitted = True
         return p_ops, loc_ops
 
+    _comm_region_disclosures: List[Dict[str, Any]] = []
+    _comm_region_lines = build_region_headers(
+        memory_regions,
+        kernel_store=kernel_store,
+        va_bind=va_bind,
+        disclosures=_comm_region_disclosures,
+    )
     with open(out_htr_path, "w", encoding="utf-8") as f:
         f.write(
             f"# HeteroSim Lockstep Comm Trace (Real .co Lifted): {kernel_name} "
@@ -1584,6 +1766,8 @@ def lift_real_co_for_lockstep(
             f"HEADER schema_ver=2 arch={gfx_arch or 'gfx942'} gpus={R} "
             f"grid={sum(ctas_by_rank)} block={eff_waves * 64} name={kernel_name}\n"
         )
+        for _rl in _comm_region_lines:
+            f.write(_rl + "\n")
         # Emit two compact templates per rank r: wave 0 (leader: publish + fence + causal signal + barrier + gather/tail)
         # and worker waves (1..W-1: barrier + gather/tail).
         for r in range(R):
@@ -1868,6 +2052,8 @@ def lift_real_co_for_lockstep(
         "full_grid": bool(full_grid),
         "waves_per_cta": eff_waves,
         "payload_bytes_per_rank": int(payload_bytes_per_rank),
+        "region_headers_fallback": bool(_comm_region_disclosures),
+        "region_headers_count": len(_comm_region_lines),
         "lines_per_wg_peer": lines_per_wg_peer,
         "comm_pattern": comm_pattern,
         "comm_pattern_family": comm_pattern_family,
@@ -2134,6 +2320,8 @@ def lift_megamoe_v2_fused_stages(
     comm_stage_id: int = 0,
     gpus_per_node: int = 8,
     full_grid: bool = False,
+    memory_regions: Optional[List[Dict[str, Any]]] = None,
+    kernel_store: Any = None,
 ) -> Dict[str, Any]:
     """Lift one FlyDSL MegaMoE v2 persistent tile-pipelined fused kernel into `.htr`."""
     R = max(2, int(num_gpus))
@@ -2255,6 +2443,12 @@ def lift_megamoe_v2_fused_stages(
     sgprs = max(int(comm_meta.get("sgprs", 32)), int(gemm_meta.get("sgprs", 32)))
     lds_b = max(int(comm_meta.get("lds_bytes", 16384)), int(gemm_meta.get("lds_bytes", 16384)))
 
+    _mm_region_disclosures: List[Dict[str, Any]] = []
+    _mm_region_lines = build_region_headers(
+        memory_regions,
+        kernel_store=kernel_store,
+        disclosures=_mm_region_disclosures,
+    )
     with open(out_htr_path, "w", encoding="utf-8") as f:
         f.write(
             f"# HeteroSim FlyDSL MegaMoE v2 Persistent Fused ({st}): {kernel_name} "
@@ -2265,6 +2459,8 @@ def lift_megamoe_v2_fused_stages(
             f"HEADER schema_ver=2 arch={gpu_arch} gpus={R} "
             f"grid={R * (n_prod_wgs + n_cons_wgs)} block=256 k_tile_scale={k_info['k_tile_scale']} name={kernel_name}\n"
         )
+        for _rl in _mm_region_lines:
+            f.write(_rl + "\n")
         for r in range(R):
             peers = order_peers_by_xcd_affinity(r, R, src_iod=0, n_iods=4 if _xcds >= 4 else 1)
             row_w = (
@@ -2366,6 +2562,8 @@ def lift_megamoe_v2_fused_stages(
         "sim_loop_iters": int(k_info["sim_loop_iters"]),
         "comm_pattern": f"megamoe_v2_{st}",
         "comm_pattern_family": "megamoe_fused",
+        "region_headers_fallback": bool(_mm_region_disclosures),
+        "region_headers_count": len(_mm_region_lines),
         "binding_check": {
             "schema": "hsim.binding_check.v2",
             "frontend": "megamoe_v2_tile_pipelined_v1",
@@ -3924,6 +4122,21 @@ def _lockstep_execution_disclosures(
             quantification={"real_image_kernel_ops": real_src},
             source="lockstep_layer._resolve_active_catalog_dir",
         ))
+    if any(bool(lm.get("region_headers_fallback")) for lm in lifted_meta if isinstance(lm, dict)):
+        entries.append(execution_disclosure(
+            "L2", "l2.region_headers_canonical_default", "fallback",
+            "image_catalog 未提供 memory_topology.regions[]，回退到 canonical flat-VA REGION 默认域映射 (WEIGHT/ACT=local, SYMM/FLAG=xgmi)",
+            severity="info",
+            direction="uncertain",
+            affects=["memory_domain_attribution", "rdma_host_sharp_routing"],
+            quantification={
+                "kernels_with_default_regions": sum(
+                    1 for lm in lifted_meta
+                    if isinstance(lm, dict) and bool(lm.get("region_headers_fallback"))
+                ),
+            },
+            source="lockstep_layer.build_region_headers",
+        ))
     return summarize_disclosures(entries)
 
 
@@ -4156,6 +4369,8 @@ def run_lockstep_layer_simulation(
     emit_htrb: bool = True,
     quick_reduce_quant: str = "none",
     quick_reduce_threshold_bytes: int = 1048576,
+    memory_regions: Optional[List[Dict[str, Any]]] = None,
+    kernel_store: Any = None,
 ) -> Dict[str, Any]:
     """Compile and execute an arbitrary N-GPU cross-layer real `.co` lockstep simulation."""
     R = max(2, int(num_gpus))
@@ -4230,6 +4445,8 @@ def run_lockstep_layer_simulation(
                 comm_stage_id=int(sp.get("comm_stage_id", idx)),
                 gpus_per_node=min(int(gpus_per_node), R),
                 full_grid=bool(sp.get("full_grid", full_grid)),
+                memory_regions=sp.get("memory_regions") or memory_regions,
+                kernel_store=sp.get("kernel_store") or kernel_store,
             )
         else:
             meta = lift_real_co_for_lockstep(
@@ -4259,6 +4476,8 @@ def run_lockstep_layer_simulation(
                 template_policy=str(sp.get("template_policy") or "parametric_real_co"),
                 gpus_per_node=min(int(gpus_per_node), R),
                 full_grid=bool(sp.get("full_grid", full_grid)),
+                memory_regions=sp.get("memory_regions") or memory_regions,
+                kernel_store=sp.get("kernel_store") or kernel_store,
             )
         if sp.get("k_tile_scale") is not None and "k_tile_scale" not in meta:
             meta["k_tile_scale"] = float(sp.get("k_tile_scale") or 1.0)

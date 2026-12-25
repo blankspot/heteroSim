@@ -139,9 +139,110 @@ class BindingContract:
     violations: List[str] = field(default_factory=list)
     comm_ir_consumed: bool = False
     provenance: str = "hsim.binding_contract.v1"
+    warnings: List[str] = field(default_factory=list)
+    atomic_checks: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+# ---------------------------------------------------------------------------
+# 0. Infinity Fabric hardware atomic capability (mirrors hsim_model.h:473-482)
+# ---------------------------------------------------------------------------
+_ATOMIC_OP_ALIASES: Dict[str, str] = {
+    "add": "add", "fadd": "add", "atomic_add": "add", "fetch_add": "add",
+    "min": "min", "fmin": "min", "atomic_min": "min", "fetch_min": "min",
+    "max": "max", "fmax": "max", "atomic_max": "max", "fetch_max": "max",
+    "cas": "cas", "cmpswap": "cas", "atomic_cas": "cas", "compare_exchange": "cas",
+    "swap": "swap", "xchg": "swap", "atomic_swap": "swap", "exch": "swap",
+    "inc": "inc", "atomic_inc": "inc",
+    "dec": "dec", "atomic_dec": "dec",
+    "and": "and", "atomic_and": "and", "fetch_and": "and",
+    "or": "or", "atomic_or": "or", "fetch_or": "or",
+    "xor": "xor", "atomic_xor": "xor", "fetch_xor": "xor",
+}
+_ATOMIC_INT_OPS = frozenset({"add", "min", "max", "cas", "swap", "inc", "dec", "and", "or", "xor"})
+_ATOMIC_F64_OPS = frozenset({"add", "min", "max"})
+_ATOMIC_DTYPE_ALIASES: Dict[str, str] = {
+    "i32": "i32", "int32": "i32", "u32": "i32", "uint32": "i32", "b32": "i32",
+    "i64": "i64", "int64": "i64", "u64": "i64", "uint64": "i64", "b64": "i64",
+    "f32": "f32", "fp32": "f32", "float32": "f32", "float": "f32",
+    "f64": "f64", "fp64": "f64", "float64": "f64", "double": "f64",
+    "f16x2": "f16x2", "fp16x2": "f16x2", "half2": "f16x2", "pk_f16": "f16x2",
+    "bf16x2": "bf16x2", "bfloat16x2": "bf16x2", "pk_bf16": "bf16x2",
+}
+VALID_MEM_DOMAINS = frozenset({"local", "xgmi", "rdma", "host", "sharp"})
+
+
+def atomic_if_supported(op: str, dtype: str, arch: str = "gfx942") -> Dict[str, Any]:
+    """Mirror C++ `atomic_if_supported()` (`modules/microarch/src/hsim_model.h:473-482`).
+
+    MI300/MI350 Infinity Fabric hardware atomic rules:
+      - `i32` / `i64`: add, min, max, cas, swap, inc, dec, and, or, xor
+      - `f32`: add only
+      - `f16x2` / `bf16x2`: add only
+      - `f64`: add, min, max
+      - all other `(op, dtype)` pairs: unsupported in hardware IF atomics
+    """
+    raw_op = str(op or "").strip().lower()
+    raw_dt = str(dtype or "").strip().lower()
+    norm_arch = str(arch or "gfx942").strip().lower() or "gfx942"
+    op_norm = _ATOMIC_OP_ALIASES.get(raw_op, raw_op)
+    dt_norm = _ATOMIC_DTYPE_ALIASES.get(raw_dt, raw_dt)
+
+    if dt_norm in ("i32", "i64"):
+        if op_norm in _ATOMIC_INT_OPS:
+            return {
+                "supported": True, "op": op_norm, "dtype": dt_norm, "arch": norm_arch,
+                "reason": f"{norm_arch} IF hardware supports {dt_norm} atomic {op_norm}",
+                "fallback": "none",
+            }
+        return {
+            "supported": False, "op": op_norm, "dtype": dt_norm, "arch": norm_arch,
+            "reason": f"unknown or unsupported integer atomic op '{op_norm}' for {dt_norm}",
+            "fallback": "software_cas_loop",
+        }
+    if dt_norm == "f32":
+        if op_norm == "add":
+            return {
+                "supported": True, "op": op_norm, "dtype": dt_norm, "arch": norm_arch,
+                "reason": f"{norm_arch} IF hardware supports f32 atomic add",
+                "fallback": "none",
+            }
+        return {
+            "supported": False, "op": op_norm, "dtype": dt_norm, "arch": norm_arch,
+            "reason": f"{norm_arch} IF hardware only supports f32 atomic add (not {op_norm})",
+            "fallback": "software_cas_loop",
+        }
+    if dt_norm in ("f16x2", "bf16x2"):
+        if op_norm == "add":
+            return {
+                "supported": True, "op": op_norm, "dtype": dt_norm, "arch": norm_arch,
+                "reason": f"{norm_arch} IF hardware supports packed {dt_norm} atomic add",
+                "fallback": "none",
+            }
+        return {
+            "supported": False, "op": op_norm, "dtype": dt_norm, "arch": norm_arch,
+            "reason": f"{norm_arch} IF hardware only supports packed {dt_norm} atomic add (not {op_norm})",
+            "fallback": "software_cas_loop",
+        }
+    if dt_norm == "f64":
+        if op_norm in _ATOMIC_F64_OPS:
+            return {
+                "supported": True, "op": op_norm, "dtype": dt_norm, "arch": norm_arch,
+                "reason": f"{norm_arch} IF hardware supports f64 atomic {op_norm}",
+                "fallback": "none",
+            }
+        return {
+            "supported": False, "op": op_norm, "dtype": dt_norm, "arch": norm_arch,
+            "reason": f"{norm_arch} IF hardware only supports f64 atomic add/min/max (not {op_norm})",
+            "fallback": "software_cas_loop",
+        }
+    return {
+        "supported": False, "op": op_norm, "dtype": dt_norm, "arch": norm_arch,
+        "reason": f"{norm_arch} IF hardware does not support atomic dtype '{dt_norm}'",
+        "fallback": "local_reduce_then_f32_add" if dt_norm in ("f16", "fp16", "bf16", "bfloat16") else "software_cas_loop",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1220,6 +1321,16 @@ def _parse_va(s: str) -> Optional[int]:
         return None
 
 
+def _parse_int_or_hex(s: str) -> Optional[int]:
+    tok = str(s or "").strip().replace("_", "")
+    if not tok:
+        return None
+    try:
+        return int(tok, 0)
+    except ValueError:
+        return None
+
+
 def validate_binding_contract(
     emitted_lines: Sequence[str],
     *,
@@ -1231,15 +1342,23 @@ def validate_binding_contract(
     template_policy: Optional[Dict[str, Any]] = None,
     whole_binary: bool = False,
     signal_anchor: Optional[Dict[str, Any]] = None,
+    arch: str = "gfx942",
 ) -> BindingContract:
     """Validate reconstructed HTR against VA / optional `comm_ir` / conservation contracts.
 
     `comm_ir` is optional so legacy callers keep working; when supplied, its
     `annotations` (`addr_class`, `buffer_id`, `unresolved_mem_ops`) gate binding.
+    Also validates:
+      - Infinity Fabric hardware atomics via `atomic_if_supported()` for `ATOMIC`/`SDMA_ATOMIC`
+        lines specifying `op=`/`dtype=` (and optional `comm_ir` atomic annotations);
+      - explicit non-zero `sdma_src` operand on `SDMA` and `SDMA_BCST` lines;
+      - `REGION` domain validity, positive size, alignment, and non-conflicting overlaps.
     In strict mode any violation raises `BindingContractError` before HTR emission.
     """
     checks: Dict[str, bool] = {}
     violations: List[str] = []
+    warnings: List[str] = []
+    atomic_checks: List[Dict[str, Any]] = []
     vb = va_bind or {}
     flag_base = int(vb.get("flag_base", 0))
     symm_base = int(vb.get("symmetric_heap_base", 0))
@@ -1271,6 +1390,87 @@ def validate_binding_contract(
     if not checks["signal_wait_pairing"]:
         violations.append("CBR wait= present without any ATOMIC signal=1")
 
+    # P0: REGION domain validity, alignment, and non-conflicting overlap check.
+    parsed_regions: List[Tuple[int, int, str, int]] = []
+    region_errors: List[str] = []
+    for raw_ln in emitted_lines:
+        ln = raw_ln.split("#", 1)[0].strip()
+        if not ln.startswith("REGION "):
+            continue
+        toks = ln.split()
+        base = _parse_int_or_hex(toks[1]) if len(toks) >= 2 else None
+        size = _parse_int_or_hex(toks[2]) if len(toks) >= 3 else None
+        dom = ""
+        gpu = -1
+        for kv in toks[3:]:
+            if kv.startswith("domain="):
+                dom = kv[7:].strip().lower()
+            elif kv.startswith("gpu="):
+                gv = _parse_int_or_hex(kv[4:])
+                if gv is not None:
+                    gpu = gv
+        if base is None or size is None or size <= 0:
+            region_errors.append(f"REGION invalid base/size: {ln}")
+            continue
+        if dom not in VALID_MEM_DOMAINS:
+            region_errors.append(f"REGION invalid domain='{dom}': {ln}")
+            continue
+        if (base % 4096) != 0 or (size % 4096) != 0:
+            warnings.append(f"REGION unaligned (<4 KiB): {ln}")
+        end = base + size
+        for p_base, p_end, p_dom, p_gpu in parsed_regions:
+            same_gpu_scope = (gpu < 0 or p_gpu < 0 or gpu == p_gpu)
+            if same_gpu_scope and base < p_end and p_base < end and p_dom != dom:
+                region_errors.append(
+                    f"REGION overlap domain conflict: [0x{base:x},0x{end:x}) domain={dom} "
+                    f"vs [0x{p_base:x},0x{p_end:x}) domain={p_dom}"
+                )
+        parsed_regions.append((base, end, dom, gpu))
+    checks["region_domain_consistency"] = (len(region_errors) == 0)
+    violations.extend(region_errors)
+
+    # P0: SDMA / SDMA_BCST explicit sdma_src check + RDMA vc=lat override warning.
+    sdma_missing_src: List[str] = []
+    atomic_violations: List[str] = []
+    for raw_ln in emitted_lines:
+        ln = raw_ln.split("#", 1)[0].strip()
+        if not ln:
+            continue
+        toks = ln.split()
+        head = toks[0]
+        if head in ("SDMA", "SDMA_BCST"):
+            src_val = _parse_int_or_hex(toks[1]) if len(toks) >= 2 else None
+            if src_val is None or src_val == 0:
+                sdma_missing_src.append(ln)
+            # Check RDMA region vc alignment
+            dst_idx = 2
+            dst_val = _parse_int_or_hex(toks[dst_idx]) if len(toks) > dst_idx else None
+            has_vc_lat = "vc=lat" in toks[3:]
+            has_sig = any(t.startswith("signal=") for t in toks[3:])
+            if dst_val is not None and has_vc_lat and not has_sig and parsed_regions:
+                local_dst = dst_val & va_mask
+                for p_base, p_end, p_dom, _p_gpu in parsed_regions:
+                    if p_dom == "rdma" and p_base <= local_dst < p_end:
+                        warnings.append(f"RDMA {head} overrides default vc=bulk with vc=lat: {ln}")
+                        break
+        elif head in ("ATOMIC", "SDMA_ATOMIC"):
+            m_op = re.search(r"\bop=([a-zA-Z0-9_]+)", ln)
+            m_dt = re.search(r"\bdtype=([a-zA-Z0-9_]+)", ln)
+            if m_op or m_dt:
+                a_op = m_op.group(1) if m_op else "add"
+                a_dt = m_dt.group(1) if m_dt else "i32"
+                res = atomic_if_supported(a_op, a_dt, arch=arch)
+                atomic_checks.append(res)
+                if not res["supported"]:
+                    msg = f"unsupported IF atomic ({a_op}, {a_dt}) on {arch}: {res['reason']} (fallback={res['fallback']})"
+                    atomic_violations.append(msg)
+                    warnings.append(msg)
+    checks["sdma_src_explicit"] = (len(sdma_missing_src) == 0)
+    if sdma_missing_src:
+        msg = f"{len(sdma_missing_src)} SDMA/SDMA_BCST instruction(s) missing non-zero sdma_src"
+        violations.append(msg)
+        warnings.append(msg)
+
     comm_ir_consumed = False
     if isinstance(comm_ir, dict):
         unresolved = comm_ir.get("unresolved_mem_ops") or []
@@ -1283,23 +1483,34 @@ def validate_binding_contract(
             if not isinstance(ann, dict):
                 continue
             addr_class = str(ann.get("addr_class") or "")
-            if addr_class not in ("peer", "sync_var", "unresolved"):
-                continue
-            if addr_class == "unresolved":
-                bad_ann += 1
-                continue
-            buf = str(ann.get("buffer_id") or "")
-            if addr_class == "sync_var" and buf not in ("flag_region", "ring_buffer"):
-                # `quiet` (WAITCNT scoreboard drain) is tagged sync_var for the
-                # symmetric-heap write queue, not for a flag-region address.
-                if str(ann.get("primitive") or "").lower() != "quiet":
+            if addr_class in ("peer", "sync_var", "unresolved"):
+                if addr_class == "unresolved":
                     bad_ann += 1
-            if addr_class == "peer" and buf not in ("symmetric_heap", "ring_buffer", "flag_region"):
-                bad_ann += 1
+                else:
+                    buf = str(ann.get("buffer_id") or "")
+                    if addr_class == "sync_var" and buf not in ("flag_region", "ring_buffer"):
+                        # `quiet` (WAITCNT scoreboard drain) is tagged sync_var for the
+                        # symmetric-heap write queue, not for a flag-region address.
+                        if str(ann.get("primitive") or "").lower() != "quiet":
+                            bad_ann += 1
+                    if addr_class == "peer" and buf not in ("symmetric_heap", "ring_buffer", "flag_region"):
+                        bad_ann += 1
+            a_op = ann.get("atomic_op")
+            a_dt = ann.get("atomic_dtype") or ann.get("dtype")
+            if a_op and a_dt:
+                res = atomic_if_supported(str(a_op), str(a_dt), arch=arch)
+                atomic_checks.append(res)
+                if not res["supported"]:
+                    msg = f"comm_ir unsupported IF atomic ({a_op}, {a_dt}) on {arch}: {res['reason']}"
+                    atomic_violations.append(msg)
+                    warnings.append(msg)
         checks["comm_ir_addr_class"] = (bad_ann == 0)
         if bad_ann:
             violations.append(f"comm_ir addr_class/buffer_id mismatch={bad_ann}")
         comm_ir_consumed = True
+
+    checks["atomic_if_supported"] = (len(atomic_violations) == 0)
+    violations.extend(atomic_violations)
 
     if isinstance(template_policy, dict):
         tp_mode = str(template_policy.get("mode") or "")
@@ -1354,6 +1565,8 @@ def validate_binding_contract(
     contract = BindingContract(
         ok=ok, strict=strict, checks=checks, violations=violations,
         comm_ir_consumed=comm_ir_consumed,
+        warnings=warnings,
+        atomic_checks=atomic_checks,
     )
     if strict and not ok:
         raise BindingContractError("; ".join(violations))
@@ -1416,6 +1629,7 @@ def audit_comm_htr_contract(
     whole_binary: bool = False,
     signal_anchor: Optional[Dict[str, Any]] = None,
     strict: bool = False,
+    arch: str = "gfx942",
 ) -> BindingContract:
     """Standardized contract audit gate shared across all communication HTR frontends."""
     return validate_binding_contract(
@@ -1428,6 +1642,7 @@ def audit_comm_htr_contract(
         template_policy=template_policy,
         whole_binary=whole_binary,
         signal_anchor=signal_anchor,
+        arch=arch,
     )
 
 

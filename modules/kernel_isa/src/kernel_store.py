@@ -12,12 +12,20 @@ simulation so simulations never block waiting on Docker or JIT compilation:
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
 import re
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from contracts.execution_disclosure import (
+    CODE_CATALOG_V1_COMPAT_UPGRADE,
+    SCHEMA as DISCLOSURE_SCHEMA,
+    disclosure as _make_disclosure,
+    merge_disclosures as _merge_disclosures,
+)
 
 from .gpu_registry import (
     GPU_REGISTRY,
@@ -29,6 +37,7 @@ from .gpu_registry import (
 )
 
 CATALOG_SCHEMA = "hsim.image_catalog.v1"
+CATALOG_SCHEMA_V2 = "hsim.image_catalog.v2"
 STORE_SCHEMA = "hsim.kernel_store.v1"
 
 
@@ -296,17 +305,157 @@ def _op_to_canonical_role(op: Dict[str, Any], default_precision: str = "fp8") ->
     return "glue_other", prec
 
 
+def _ensure_v2_catalog_defaults(meta: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Ensure a loaded image_catalog (v1 or v2) has all v2 containers populated.
+
+    Returns (normalized_meta, compat_disclosures).
+    """
+    out = dict(meta or {})
+    loaded_schema = str(out.get("schema") or "")
+    compat_disclosures: List[Dict[str, Any]] = []
+
+    if loaded_schema != CATALOG_SCHEMA_V2:
+        out.setdefault("compat_schemas", [CATALOG_SCHEMA])
+        if loaded_schema == CATALOG_SCHEMA or (out and not loaded_schema):
+            compat_disclosures.append(
+                _make_disclosure(
+                    "L2",
+                    CODE_CATALOG_V1_COMPAT_UPGRADE,
+                    "fallback",
+                    f"Loaded {loaded_schema or 'legacy'} catalog; populated default empty v2 containers for backward compatibility.",
+                    affects=["memory_topology", "comm_micro_mechanisms", "stream_event_graph", "memory_patterns", "graph_capture_and_jit"],
+                    source="kernel_store.load",
+                    severity="info",
+                    direction="uncertain",
+                )
+            )
+
+    if not isinstance(out.get("memory_topology"), dict):
+        out["memory_topology"] = {
+            "gpu_shift": 40,
+            "page_shift_default": 12,
+            "channel_interleave_bytes": 256,
+            "regions": [],
+        }
+    else:
+        mt = dict(out["memory_topology"])
+        mt.setdefault("gpu_shift", 40)
+        mt.setdefault("page_shift_default", 12)
+        mt.setdefault("channel_interleave_bytes", 256)
+        if not isinstance(mt.get("regions"), list):
+            mt["regions"] = []
+        out["memory_topology"] = mt
+
+    if not isinstance(out.get("comm_micro_mechanisms"), dict):
+        out["comm_micro_mechanisms"] = {}
+    if not isinstance(out.get("stream_event_graph"), dict):
+        out["stream_event_graph"] = {}
+    if not isinstance(out.get("kernel_geometry_v2"), dict):
+        out["kernel_geometry_v2"] = {"source_precedence": [], "entries": []}
+    if not isinstance(out.get("memory_patterns"), dict):
+        out["memory_patterns"] = {"entries": []}
+    if not isinstance(out.get("graph_capture_and_jit"), dict):
+        out["graph_capture_and_jit"] = {"capture_buckets": []}
+
+    raw_disc = out.get("extraction_disclosures")
+    existing_entries = raw_disc.get("entries") if isinstance(raw_disc, dict) and isinstance(raw_disc.get("entries"), list) else []
+    merged_entries = _merge_disclosures(existing_entries, compat_disclosures)
+    out["extraction_disclosures"] = {
+        "schema": DISCLOSURE_SCHEMA,
+        "count": len(merged_entries),
+        "entries": merged_entries,
+    }
+    return out, compat_disclosures
+
+
 class KernelStore:
     """In-memory queryable store merging built-in .co assets and uploaded Image Catalog packs."""
 
-    def __init__(self, entries: Optional[List[KernelStoreEntry]] = None, catalog_meta: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        entries: Optional[List[KernelStoreEntry]] = None,
+        catalog_meta: Optional[Dict[str, Any]] = None,
+        compat_disclosures: Optional[List[Dict[str, Any]]] = None,
+    ):
         self.entries: List[KernelStoreEntry] = list(entries or [])
         self.catalog_meta: Dict[str, Any] = dict(catalog_meta or {})
+        self.compat_disclosures: List[Dict[str, Any]] = list(compat_disclosures or [])
+
+    @property
+    def catalog_schema(self) -> str:
+        return str(self.catalog_meta.get("schema") or "")
+
+    @property
+    def is_v2_catalog(self) -> bool:
+        return self.catalog_schema == CATALOG_SCHEMA_V2
+
+    def lookup_memory_regions(self) -> List[Dict[str, Any]]:
+        """Return memory_topology.regions[] from the loaded catalog (empty list if unavailable)."""
+        mt = self.catalog_meta.get("memory_topology")
+        if not isinstance(mt, dict):
+            return []
+        regions = mt.get("regions")
+        if not isinstance(regions, list):
+            return []
+        return [copy.deepcopy(r) for r in regions if isinstance(r, dict)]
+
+    def lookup_comm_micro_mechanisms(self) -> Dict[str, Any]:
+        """Return comm_micro_mechanisms dict from the loaded catalog (empty dict if unavailable)."""
+        cm = self.catalog_meta.get("comm_micro_mechanisms")
+        if not isinstance(cm, dict):
+            return {}
+        return copy.deepcopy(cm)
+
+    def lookup_stream_event_graph(self) -> Dict[str, Any]:
+        """Return stream_event_graph dict from the loaded catalog (empty dict if unavailable)."""
+        seg = self.catalog_meta.get("stream_event_graph")
+        if not isinstance(seg, dict):
+            return {}
+        return copy.deepcopy(seg)
+
+    def lookup_kernel_memory_pattern(self, kernel_id: str) -> Optional[Dict[str, Any]]:
+        """Look up memory_patterns.entries[] by kernel_id (exact match, then filename/id fallback)."""
+        target = str(kernel_id or "").strip()
+        if not target:
+            return None
+        mp = self.catalog_meta.get("memory_patterns")
+        if not isinstance(mp, dict):
+            return None
+        entries = mp.get("entries")
+        if not isinstance(entries, list):
+            return None
+        for item in entries:
+            if isinstance(item, dict) and str(item.get("kernel_id") or "") == target:
+                return copy.deepcopy(item)
+        low = target.lower()
+        for item in entries:
+            if isinstance(item, dict) and str(item.get("kernel_id") or "").lower() == low:
+                return copy.deepcopy(item)
+        return None
+
+    def lookup_capture_buckets(self) -> List[int]:
+        """Return graph_capture_and_jit.capture_buckets as sorted unique positive ints."""
+        gcj = self.catalog_meta.get("graph_capture_and_jit")
+        if not isinstance(gcj, dict):
+            return []
+        buckets = gcj.get("capture_buckets")
+        if not isinstance(buckets, list):
+            return []
+        out: List[int] = []
+        for val in buckets:
+            try:
+                iv = int(val)
+            except (TypeError, ValueError):
+                continue
+            if iv > 0 and iv not in out:
+                out.append(iv)
+        return sorted(out)
 
     @classmethod
     def load(cls, catalog_dir: str = "", include_builtin: bool = True) -> "KernelStore":
         entries: List[KernelStoreEntry] = []
         meta: Dict[str, Any] = {}
+        compat_disclosures: List[Dict[str, Any]] = []
         seen_ids: set[str] = set()
 
         # 1. Load uploaded Image Catalog first (takes precedence when binaries exist)
@@ -315,7 +464,9 @@ class KernelStore:
             if os.path.isfile(cat_json):
                 try:
                     with open(cat_json, "r", encoding="utf-8") as f:
-                        meta = json.load(f)
+                        loaded_meta = json.load(f)
+                    if isinstance(loaded_meta, dict):
+                        meta, compat_disclosures = _ensure_v2_catalog_defaults(loaded_meta)
                 except Exception:
                     meta = {}
             ks_json = os.path.join(catalog_dir, "kernel_store.json")
@@ -416,7 +567,7 @@ class KernelStore:
                         )
                     )
 
-        return cls(entries=entries, catalog_meta=meta)
+        return cls(entries=entries, catalog_meta=meta, compat_disclosures=compat_disclosures)
 
     def _role_compatible(self, entry_role: str, target_role: str) -> float:
         er = entry_role.lower()
