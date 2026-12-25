@@ -481,7 +481,7 @@ class TestUniversalBindingInterfaces(unittest.TestCase):
 
         self.assertEqual(
             geometry_precedence(),
-            ["exact_arch_co", "exact_arch_tuning", "extrapolated_arch_tuning", "model_default"],
+            ["exact_arch_co", "exact_arch_tuning", "grid_lambda_ast", "extrapolated_arch_tuning", "model_default"],
         )
         g1 = resolve_launch_geometry(
             co_meta={"arch": "gfx942", "waves_per_block": 8, "reqd_workgroup_size": [512, 1, 1]},

@@ -225,6 +225,189 @@ def _format_sdma_line(
     return " ".join(parts)
 
 
+def format_htr_header(
+    *,
+    schema_ver: int = 2,
+    arch: str = "gfx942",
+    gpus: int = 1,
+    name: str = "",
+    grid: Optional[int] = None,
+    block: Optional[int] = None,
+    waves_per_wg: Optional[int] = None,
+    k_tile_scale: Optional[float] = None,
+) -> str:
+    """Format an HTR `HEADER` line matching `hsim_trace.h:81-96`."""
+    parts = [
+        "HEADER",
+        f"schema_ver={max(1, int(schema_ver))}",
+        f"arch={arch or 'gfx942'}",
+        f"gpus={max(0, int(gpus))}",
+    ]
+    if grid is not None:
+        parts.append(f"grid={max(0, int(grid))}")
+    if block is not None:
+        parts.append(f"block={max(0, int(block))}")
+    if waves_per_wg is not None:
+        parts.append(f"waves_per_wg={max(0, int(waves_per_wg))}")
+    if k_tile_scale is not None:
+        parts.append(f"k_tile_scale={float(k_tile_scale):.4f}".rstrip("0").rstrip("."))
+    if name:
+        clean_name = "".join(ch if (ch.isalnum() or ch in "_-.:/") else "_" for ch in str(name))
+        parts.append(f"name={clean_name}")
+    return " ".join(parts)
+
+
+def format_claim_ticket_line(
+    flag_addr: int,
+    *,
+    owner: str = "",
+    producer: str = "",
+    consumer: str = "",
+    producers: Optional[int] = None,
+    peer: Optional[int] = None,
+) -> str:
+    """Format an HTR `CLAIM_TICKET` instruction matching `hsim_trace.h:1110-1129`."""
+    parts = ["CLAIM_TICKET", f"0x{int(flag_addr):x}"]
+    if owner:
+        parts.append(f"owner={owner}")
+    if producer:
+        parts.append(f"producer={producer}")
+    if consumer:
+        parts.append(f"consumer={consumer}")
+    if producers is not None:
+        parts.append(f"producers={max(0, int(producers))}")
+    if peer is not None and int(peer) >= 0:
+        parts.append(f"peer={int(peer)}")
+    return " ".join(parts)
+
+
+def format_claim_tile_line(
+    ctr_addr: int,
+    *,
+    done: str = "",
+    tiles: Optional[int] = None,
+    stride: Optional[int] = None,
+    xcd_stripe: Optional[int] = None,
+    peer: Optional[int] = None,
+) -> str:
+    """Format an HTR `CLAIM_TILE` instruction matching `hsim_trace.h:1130-1150`."""
+    parts = ["CLAIM_TILE", f"0x{int(ctr_addr):x}"]
+    if done:
+        parts.append(f"done={done}")
+    if tiles is not None:
+        parts.append(f"tiles={max(0, int(tiles))}")
+    if stride is not None:
+        parts.append(f"stride={max(0, int(stride))}")
+    if xcd_stripe is not None:
+        parts.append(f"xcd_stripe={1 if int(xcd_stripe) != 0 else 0}")
+    if peer is not None and int(peer) >= 0:
+        parts.append(f"peer={int(peer)}")
+    return " ".join(parts)
+
+
+def format_phase_line(phase_name: str) -> str:
+    """Format an HTR `PHASE` marker matching `hsim_trace.h:1211-1219`."""
+    clean = "".join(ch if (ch.isalnum() or ch in "_-.:/") else "_" for ch in str(phase_name or "").strip())
+    if not clean:
+        raise ValueError("PHASE name must be non-empty")
+    return f"PHASE {clean}"
+
+
+def build_multistream_htr_program(
+    stream_event_graph: Dict[str, Any],
+    kernel_traces: Dict[str, str],
+    *,
+    arch: str = "mi300x-hf",
+    gpus: int = 1,
+    launch_cyc: int = 0,
+    name: str = "multistream_prog",
+    regions: Optional[List[Dict[str, Any]]] = None,
+    grid: Optional[int] = None,
+    block: Optional[int] = None,
+    waves_per_wg: Optional[int] = None,
+    k_tile_scale: Optional[float] = None,
+    event_style: str = "directives",
+) -> str:
+    """Emit a multi-stream HTR program matching `load_htr_program()` (`hsim_trace.h:1282-1450`).
+
+    Each entry in `kernel_traces` maps `kernel_id` to either:
+      - an inline HTR trace body (contains newline or starts with `WG `/`TEMPLATE `),
+        emitted inside `KERNEL ...` / `ENDKERNEL`, or
+      - an external `.htr`/`.htrb` path, emitted with `trace=<path>`.
+    """
+    if event_style not in ("directives", "kv"):
+        raise ValueError(f"Unsupported event_style: {event_style!r} (expected 'directives' or 'kv')")
+    seg = stream_event_graph if isinstance(stream_event_graph, dict) else {}
+    raw_nodes = [n for n in (seg.get("nodes") or []) if isinstance(n, dict)]
+    emitted_nodes = [n for n in raw_nodes if str(n.get("kernel_id") or n.get("name") or "") in kernel_traces]
+
+    # Only keep wait edges whose recorder exists among emitted nodes so partial graphs cannot deadlock.
+    recorded_events = set()
+    for n in emitted_nodes:
+        for ev in (n.get("record_events") or []):
+            ev_s = str(ev or "").strip()
+            if ev_s:
+                recorded_events.add(ev_s)
+
+    lines: List[str] = [
+        format_htr_header(
+            schema_ver=2,
+            arch=arch,
+            gpus=gpus,
+            name=name,
+            grid=grid,
+            block=block,
+            waves_per_wg=waves_per_wg,
+            k_tile_scale=k_tile_scale,
+        )
+    ]
+    if regions:
+        lines.extend(build_region_headers(regions))
+
+    cur_stream = None
+    for idx, node in enumerate(emitted_nodes):
+        kid = str(node.get("kernel_id") or node.get("name") or f"kernel_{idx}").strip()
+        stream = str(node.get("stream") or "main").strip() or "main"
+        role = str(node.get("role") or "compute").strip() or "compute"
+        waits = [str(ev).strip() for ev in (node.get("wait_events") or []) if str(ev).strip() in recorded_events]
+        records = [str(ev).strip() for ev in (node.get("record_events") or []) if str(ev).strip()]
+
+        trace_val = str(kernel_traces[kid])
+        is_inline = ("\n" in trace_val) or trace_val.lstrip().startswith(("WG ", "TEMPLATE ", "WG\t"))
+
+        if stream != cur_stream:
+            lines.append(f"STREAM {stream}")
+            cur_stream = stream
+
+        if event_style == "directives":
+            for ev in waits:
+                lines.append(f"EVENT_WAIT {ev} stream={stream}")
+
+        k_parts = ["KERNEL", kid, f"stream={stream}", f"role={role}"]
+        if launch_cyc is not None:
+            k_parts.append(f"launch_cyc={max(0, int(launch_cyc))}")
+        if not is_inline:
+            k_parts.append(f"trace={trace_val}")
+        if event_style == "kv":
+            for ev in waits:
+                k_parts.append(f"wait={ev}")
+            for ev in records:
+                k_parts.append(f"record={ev}")
+        lines.append(" ".join(k_parts))
+
+        if is_inline:
+            for bline in trace_val.splitlines():
+                if bline.strip():
+                    lines.append(bline)
+            lines.append("ENDKERNEL")
+
+        if event_style == "directives":
+            for ev in records:
+                lines.append(f"EVENT_RECORD {ev} stream={stream}")
+
+    return "\n".join(lines) + "\n"
+
+
 def _default_heterosim_bin(repo_root: str = "") -> str:
     root = repo_root or REPO_ROOT
     for rel in (

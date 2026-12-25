@@ -41,6 +41,7 @@ DEFAULT_BACKEND_PRIORITY: Dict[str, int] = {
 GEOMETRY_PRECEDENCE = (
     "exact_arch_co",
     "exact_arch_tuning",
+    "grid_lambda_ast",
     "extrapolated_arch_tuning",
     "model_default",
 )
@@ -1576,6 +1577,179 @@ def validate_binding_contract(
 def geometry_precedence() -> List[str]:
     """Expose the geometry precedence order for catalog/report consumers."""
     return list(GEOMETRY_PRECEDENCE)
+
+
+# ---------------------------------------------------------------------------
+# 4a. Safe AST-based grid launch expression evaluator (NO eval/exec)
+# ---------------------------------------------------------------------------
+def _cdiv_int(a: int, b: int) -> int:
+    if b <= 0:
+        raise ValueError(f"cdiv divisor must be positive, got {b}")
+    if a <= 0:
+        return 0
+    return (a + b - 1) // b
+
+
+def _as_strict_int(val: Any, context: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Expected integer for {context}, got {val!r}")
+    return int(val)
+
+
+def _lookup_var(vars_map: Dict[str, int], *names: str) -> int:
+    for nm in names:
+        if nm in vars_map:
+            return _as_strict_int(vars_map[nm], f"var[{nm!r}]")
+    raise ValueError(f"Missing required grid variable (tried {names})")
+
+
+def _eval_scalar_ast(node: Any, vars_map: Dict[str, int]) -> int:
+    """Safely evaluate a scalar integer AST node using only allowlisted ops."""
+    if isinstance(node, bool):
+        raise ValueError(f"Boolean not allowed in grid AST: {node!r}")
+    if isinstance(node, int):
+        return int(node)
+    if isinstance(node, str):
+        if node not in vars_map:
+            raise ValueError(f"Unknown grid AST variable: {node!r}")
+        return _as_strict_int(vars_map[node], f"var[{node!r}]")
+    if not isinstance(node, dict):
+        raise ValueError(f"Unsupported grid AST node type: {type(node).__name__}")
+
+    op = str(node.get("op") or node.get("kind") or "").strip().lower()
+    if op == "const":
+        return _as_strict_int(node.get("value"), "const.value")
+    if op == "var":
+        name = str(node.get("name") or "").strip()
+        if not name or name not in vars_map:
+            raise ValueError(f"Unknown grid AST variable: {name!r}")
+        return _as_strict_int(vars_map[name], f"var[{name!r}]")
+
+    def _binary_or_args(min_args: int = 2) -> List[int]:
+        if isinstance(node.get("args"), (list, tuple)):
+            vals = [_eval_scalar_ast(a, vars_map) for a in node["args"]]
+        elif "left" in node and "right" in node:
+            vals = [_eval_scalar_ast(node["left"], vars_map), _eval_scalar_ast(node["right"], vars_map)]
+        elif "a" in node and "b" in node:
+            vals = [_eval_scalar_ast(node["a"], vars_map), _eval_scalar_ast(node["b"], vars_map)]
+        else:
+            raise ValueError(f"Grid AST op {op!r} missing operands ('args', 'left'/'right', or 'a'/'b')")
+        if len(vals) < min_args:
+            raise ValueError(f"Grid AST op {op!r} requires at least {min_args} operands, got {len(vals)}")
+        return vals
+
+    if op == "add":
+        return sum(_binary_or_args(2))
+    if op == "sub":
+        vals = _binary_or_args(2)
+        if len(vals) != 2:
+            raise ValueError("Grid AST op 'sub' requires exactly 2 operands")
+        return vals[0] - vals[1]
+    if op == "mul":
+        acc = 1
+        for v in _binary_or_args(2):
+            acc *= v
+        return acc
+    if op == "cdiv":
+        vals = _binary_or_args(2)
+        if len(vals) != 2:
+            raise ValueError("Grid AST op 'cdiv' requires exactly 2 operands")
+        return _cdiv_int(vals[0], vals[1])
+    if op == "min":
+        return min(_binary_or_args(1))
+    if op == "max":
+        return max(_binary_or_args(1))
+    raise ValueError(f"Unsupported grid AST op: {op!r}")
+
+
+def eval_grid_expr_ast(expr_ast: Dict[str, Any], vars_map: Dict[str, int]) -> Tuple[int, int, int]:
+    """Safely evaluate a grid launch AST dict into `(grid_x, grid_y, grid_z)`.
+
+    Strictly NO `eval()`/`exec()`. Supports:
+      - `cdiv_1d`, `cdiv_2d`, `cdiv_3d`
+      - `const` (scalar int or 1..3-element list/tuple)
+      - `tuple` / `grid_3d` (`dims` or `x`/`y`/`z`)
+      - Safe scalar arithmetic nodes: `add`, `sub`, `mul`, `cdiv`, `min`, `max`, `var`, `const`
+    """
+    if not isinstance(expr_ast, dict):
+        raise ValueError(f"grid_expr_ast must be a dict, got {type(expr_ast).__name__}")
+    if not isinstance(vars_map, dict):
+        raise ValueError(f"vars_map must be a dict, got {type(vars_map).__name__}")
+
+    kind = str(expr_ast.get("kind") or expr_ast.get("op") or "").strip().lower()
+
+    if kind == "const":
+        val = expr_ast.get("value")
+        if isinstance(val, (list, tuple)):
+            if not (1 <= len(val) <= 3):
+                raise ValueError(f"const grid tuple must have 1..3 dims, got {len(val)}")
+            dims = [_as_strict_int(v, "const.value[]") for v in val]
+            while len(dims) < 3:
+                dims.append(1)
+            return (max(1, dims[0]), max(1, dims[1]), max(1, dims[2]))
+        gx = _as_strict_int(val, "const.value")
+        return (max(1, gx), 1, 1)
+
+    if kind == "cdiv_1d":
+        n_val = (
+            _eval_scalar_ast(expr_ast["n"], vars_map) if "n" in expr_ast
+            else (_eval_scalar_ast(expr_ast["m"], vars_map) if "m" in expr_ast
+                  else _lookup_var(vars_map, "N", "n", "M", "m"))
+        )
+        tile_node = expr_ast.get("tile", expr_ast.get("tile_n", expr_ast.get("tile_m", expr_ast.get("block_size"))))
+        if tile_node is None:
+            raise ValueError("cdiv_1d requires 'tile' (or 'tile_n'/'tile_m'/'block_size')")
+        tile_val = _eval_scalar_ast(tile_node, vars_map)
+        return (max(1, _cdiv_int(n_val, tile_val)), 1, 1)
+
+    if kind == "cdiv_2d":
+        m_val = _eval_scalar_ast(expr_ast["m"], vars_map) if "m" in expr_ast else _lookup_var(vars_map, "M", "m")
+        n_val = _eval_scalar_ast(expr_ast["n"], vars_map) if "n" in expr_ast else _lookup_var(vars_map, "N", "n")
+        tm_node = expr_ast.get("tile_m", expr_ast.get("block_m"))
+        tn_node = expr_ast.get("tile_n", expr_ast.get("block_n"))
+        if tm_node is None or tn_node is None:
+            raise ValueError("cdiv_2d requires 'tile_m' and 'tile_n'")
+        tm_val = _eval_scalar_ast(tm_node, vars_map)
+        tn_val = _eval_scalar_ast(tn_node, vars_map)
+        gz = _eval_scalar_ast(expr_ast["split_k"], vars_map) if "split_k" in expr_ast else (
+            int(vars_map["split_k"]) if "split_k" in vars_map else 1
+        )
+        return (max(1, _cdiv_int(m_val, tm_val)), max(1, _cdiv_int(n_val, tn_val)), max(1, gz))
+
+    if kind == "cdiv_3d":
+        m_val = _eval_scalar_ast(expr_ast["m"], vars_map) if "m" in expr_ast else _lookup_var(vars_map, "M", "m")
+        n_val = _eval_scalar_ast(expr_ast["n"], vars_map) if "n" in expr_ast else _lookup_var(vars_map, "N", "n")
+        k_val = _eval_scalar_ast(expr_ast["k"], vars_map) if "k" in expr_ast else _lookup_var(vars_map, "K", "k", "B", "batch")
+        tm_node = expr_ast.get("tile_m", expr_ast.get("block_m"))
+        tn_node = expr_ast.get("tile_n", expr_ast.get("block_n"))
+        tk_node = expr_ast.get("tile_k", expr_ast.get("block_k"))
+        if tm_node is None or tn_node is None or tk_node is None:
+            raise ValueError("cdiv_3d requires 'tile_m', 'tile_n', and 'tile_k'")
+        tm_val = _eval_scalar_ast(tm_node, vars_map)
+        tn_val = _eval_scalar_ast(tn_node, vars_map)
+        tk_val = _eval_scalar_ast(tk_node, vars_map)
+        return (
+            max(1, _cdiv_int(m_val, tm_val)),
+            max(1, _cdiv_int(n_val, tn_val)),
+            max(1, _cdiv_int(k_val, tk_val)),
+        )
+
+    if kind in ("tuple", "grid_3d"):
+        if isinstance(expr_ast.get("dims"), (list, tuple)):
+            raw_dims = list(expr_ast["dims"])
+            if not (1 <= len(raw_dims) <= 3):
+                raise ValueError(f"{kind} dims must have 1..3 entries, got {len(raw_dims)}")
+            vals = [_eval_scalar_ast(d, vars_map) for d in raw_dims]
+            while len(vals) < 3:
+                vals.append(1)
+            return (max(1, vals[0]), max(1, vals[1]), max(1, vals[2]))
+        gx = _eval_scalar_ast(expr_ast["x"], vars_map) if "x" in expr_ast else 1
+        gy = _eval_scalar_ast(expr_ast["y"], vars_map) if "y" in expr_ast else 1
+        gz = _eval_scalar_ast(expr_ast["z"], vars_map) if "z" in expr_ast else 1
+        return (max(1, gx), max(1, gy), max(1, gz))
+
+    # Fallback: treat as safe scalar expression mapped to (val, 1, 1).
+    return (max(1, _eval_scalar_ast(expr_ast, vars_map)), 1, 1)
 
 
 # ---------------------------------------------------------------------------

@@ -11,9 +11,11 @@ import threading
 
 from contracts import (
     compute_moe_stage1_ctas,
+    execution_disclosure,
     pad_to_hip_graph_bucket,
     resolve_parallel_topology,
 )
+from contracts.execution_disclosure import CODE_TBO_HEURISTIC_OVERLAP_065
 from .moe_routing import compute_moe_routing_stats
 
 
@@ -48,6 +50,165 @@ def _quantize_bucket(val, step=8, lo=1):
     if step >= 1024:
         return _snap_grid(v, _KV_GRID)
     return _snap_grid(v, _TOKEN_GRID)
+
+
+def _is_valid_stream_event_graph(stream_event_graph) -> bool:
+    """Return True iff `stream_event_graph` carries non-empty `streams` and `nodes`."""
+    return (
+        isinstance(stream_event_graph, dict)
+        and isinstance(stream_event_graph.get("streams"), list)
+        and len(stream_event_graph["streams"]) > 0
+        and isinstance(stream_event_graph.get("nodes"), list)
+        and len(stream_event_graph["nodes"]) > 0
+    )
+
+
+def _classify_stream_graph_node(node: dict) -> str:
+    """Classify a `hsim.stream_event_graph.v1` node into `shared|comm|routed|other`."""
+    kid = str(node.get("kernel_id") or node.get("name") or "").lower()
+    stream = str(node.get("stream") or "").lower()
+    role = str(node.get("role") or "").lower()
+    if stream == "alt_shared" or "shared" in kid:
+        return "shared"
+    if (
+        role == "comm"
+        or stream in ("comm", "kv_xfer")
+        or any(tok in kid for tok in ("dispatch", "combine", "allreduce", "all_reduce", "alltoall", "all_to_all", "ep_", "kv_push", "kv_xfer", "sdma"))
+    ):
+        return "comm"
+    if any(tok in kid for tok in ("routed", "fmoe", "moe_s1", "moe_s2", "gemm1", "gemm2", "expert")):
+        return "routed"
+    return "other"
+
+
+def _compute_stream_graph_overlap_us(
+    stream_event_graph: dict,
+    shared_ffn_us: float,
+    routed_us: float,
+    comm_us: float = 0.0,
+) -> float:
+    """Compute real multi-stream overlap savings (us) from a `hsim.stream_event_graph.v1` DAG.
+
+    Uses Kahn's topological sort over both:
+      1) same-stream program-order edges, and
+      2) cross-stream `record_events` -> `wait_events` edges,
+    returning `max(0.0, serial_sum_us - critical_path_us)`.
+    Returns 0.0 if the graph is invalid, empty, or contains a cycle.
+    """
+    if not _is_valid_stream_event_graph(stream_event_graph):
+        return 0.0
+    nodes = [n for n in stream_event_graph["nodes"] if isinstance(n, dict)]
+    if not nodes:
+        return 0.0
+
+    # Assign durations per node (explicit node `duration_us`/`dur_us` wins when supplied).
+    shared_idxs = []
+    comm_idxs = []
+    routed_idxs = []
+    other_main_idxs = []
+    durs = [0.0] * len(nodes)
+    has_explicit = [False] * len(nodes)
+
+    for i, node in enumerate(nodes):
+        exp_val = node.get("duration_us", node.get("dur_us"))
+        if exp_val is not None and not isinstance(exp_val, bool):
+            try:
+                durs[i] = max(0.0, float(exp_val))
+                has_explicit[i] = True
+                continue
+            except (TypeError, ValueError):
+                pass
+        cls = _classify_stream_graph_node(node)
+        if cls == "shared":
+            shared_idxs.append(i)
+        elif cls == "comm":
+            comm_idxs.append(i)
+        elif cls == "routed":
+            routed_idxs.append(i)
+        elif str(node.get("stream") or "main").lower() == "main":
+            kid = str(node.get("kernel_id") or node.get("name") or "").lower()
+            if not any(tok in kid for tok in ("router", "topk", "norm", "residual", "attn", "mla", "qkv")):
+                other_main_idxs.append(i)
+
+    s_us = max(0.0, float(shared_ffn_us or 0.0))
+    r_us = max(0.0, float(routed_us or 0.0))
+    c_us = max(0.0, float(comm_us or 0.0))
+
+    if shared_idxs and s_us > 0.0:
+        per = s_us / float(len(shared_idxs))
+        for i in shared_idxs:
+            durs[i] = per
+    if comm_idxs and c_us > 0.0:
+        per = c_us / float(len(comm_idxs))
+        for i in comm_idxs:
+            durs[i] = per
+    if routed_idxs and r_us > 0.0:
+        per = r_us / float(len(routed_idxs))
+        for i in routed_idxs:
+            durs[i] = per
+    elif other_main_idxs and r_us > 0.0:
+        per = r_us / float(len(other_main_idxs))
+        for i in other_main_idxs:
+            durs[i] = per
+
+    serial_sum = sum(durs)
+    if serial_sum <= 0.0:
+        return 0.0
+
+    # Build DAG edges: same-stream FIFO order + cross-stream event dependencies.
+    adj = [set() for _ in range(len(nodes))]
+    indeg = [0] * len(nodes)
+    last_on_stream = {}
+    event_recorders = {}
+
+    def _add_edge(u: int, v: int) -> None:
+        if u == v or v in adj[u]:
+            return
+        adj[u].add(v)
+        indeg[v] += 1
+
+    for i, node in enumerate(nodes):
+        st = str(node.get("stream") or "main")
+        if st in last_on_stream:
+            _add_edge(last_on_stream[st], i)
+        last_on_stream[st] = i
+        for ev in (node.get("record_events") or []):
+            ev_s = str(ev or "").strip()
+            if ev_s:
+                event_recorders.setdefault(ev_s, []).append(i)
+
+    for i, node in enumerate(nodes):
+        for ev in (node.get("wait_events") or []):
+            ev_s = str(ev or "").strip()
+            if not ev_s:
+                continue
+            for prod in event_recorders.get(ev_s, ()):
+                _add_edge(prod, i)
+
+    # Kahn topological sort & longest-path makespan.
+    queue = [i for i in range(len(nodes)) if indeg[i] == 0]
+    start_t = [0.0] * len(nodes)
+    end_t = [0.0] * len(nodes)
+    visited = 0
+    head = 0
+    while head < len(queue):
+        u = queue[head]
+        head += 1
+        visited += 1
+        end_t[u] = start_t[u] + durs[u]
+        for v in adj[u]:
+            if end_t[u] > start_t[v]:
+                start_t[v] = end_t[u]
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                queue.append(v)
+
+    if visited != len(nodes):
+        # Cycle detected — refuse to fabricate overlap savings.
+        return 0.0
+
+    critical_path = max(end_t) if end_t else 0.0
+    return max(0.0, serial_sum - critical_path)
 
 
 class HeteroSimStepOracle:
@@ -96,6 +257,9 @@ class HeteroSimStepOracle:
         self.exec_graph = exec_graph
         self.l2_warm_residency = bool(l2_warm_residency)
         self.multi_stream_overlap = bool(multi_stream_overlap)
+        self._used_tbo_065_fallback = False
+        self.disclosures = []
+        self._disclosure_codes_seen = set()
         self.step_memo = {}
         self._memo_lock = threading.Lock()
         self._memo_inflight = {}
@@ -498,13 +662,80 @@ class HeteroSimStepOracle:
         except TypeError:
             return self.cache.run_xgmi_comm(multi_arch, nbytes, mode=mode)
 
-    def _apply_layer_micro_overlap(self, M_a, H, glue_us, ffn_us, shared_ffn_us, routed_us):
+    def _record_disclosure(self, code, kind, message, *, severity="major", direction="uncertain", affects=None, quantification=None, source="step_oracle"):
+        if code in self._disclosure_codes_seen:
+            return
+        self._disclosure_codes_seen.add(code)
+        self.disclosures.append(execution_disclosure(
+            "L4",
+            code,
+            kind,
+            message,
+            severity=severity,
+            direction=direction,
+            affects=list(affects or []),
+            quantification=dict(quantification or {}),
+            source=source,
+        ))
+
+    def get_execution_disclosures(self):
+        return list(self.disclosures)
+
+    def _get_stream_event_graph(self):
+        if isinstance(self.exec_graph, dict):
+            seg = self.exec_graph.get("stream_event_graph")
+            if isinstance(seg, dict):
+                return seg
+        if isinstance(self.profile, dict):
+            seg = self.profile.get("stream_event_graph")
+            if isinstance(seg, dict):
+                return seg
+        return None
+
+    def _resolve_capture_buckets(self):
+        for src in (self.exec_graph, self.profile):
+            if isinstance(src, dict):
+                gcj = src.get("graph_capture_and_jit")
+                if isinstance(gcj, dict):
+                    cb = gcj.get("capture_buckets")
+                    if isinstance(cb, (list, tuple)) and len(cb) > 0:
+                        return [int(x) for x in cb]
+        return list(self.profile.get("hip_graph_buckets", []) if isinstance(self.profile, dict) else [])
+
+    def _resolve_custom_ar_thresholds(self):
+        one_to_two = None
+        qr_thresh = None
+        for src in (self.exec_graph, self.profile):
+            if isinstance(src, dict):
+                cmm = src.get("comm_micro_mechanisms")
+                if isinstance(cmm, dict):
+                    car = cmm.get("custom_all_reduce")
+                    if isinstance(car, dict):
+                        if one_to_two is None and car.get("one_to_two_stage_threshold_bytes") is not None:
+                            one_to_two = int(car["one_to_two_stage_threshold_bytes"])
+                        if qr_thresh is None and car.get("quick_reduce_threshold_bytes") is not None:
+                            qr_thresh = int(car["quick_reduce_threshold_bytes"])
+        if isinstance(self.profile, dict):
+            if one_to_two is None and self.profile.get("one_to_two_stage_threshold_bytes") is not None:
+                one_to_two = int(self.profile["one_to_two_stage_threshold_bytes"])
+            if qr_thresh is None and self.profile.get("quick_reduce_threshold_bytes") is not None:
+                qr_thresh = int(self.profile["quick_reduce_threshold_bytes"])
+        return (
+            524288 if one_to_two is None else int(one_to_two),
+            1048576 if qr_thresh is None else int(qr_thresh),
+        )
+
+    def _apply_layer_micro_overlap(self, M_a, H, glue_us, ffn_us, shared_ffn_us, routed_us, comm_us=0.0, stream_event_graph=None):
         """
-        Cross-operator L2/MALL warm activation residency & multi-stream overlap (R-05):
+        Cross-operator L2/MALL warm activation residency & multi-stream overlap (R-05 / P1):
           1) Warm L2/MALL activation residency: sequential layer glue/norm/residual ops reuse
-             producer activations resident in L2 (32 MB) + MALL (256 MB) when working set fits.
-          2) Multi-stream overlap: shared expert FFN executes on an auxiliary HIP stream
-             concurrently with routed MoE stage1/stage2 (bounded by CU/HBM contention).
+             producer activations resident in L2 + MALL when working set fits.
+          2) Multi-stream overlap: when a valid `hsim.stream_event_graph.v1` DAG is present on
+             `exec_graph` / `profile` (or passed directly), computes real critical-path savings
+             via `_compute_stream_graph_overlap_us()` with zero hardcoded `0.65`.
+             Only when absent/empty does it fall back to `0.65`, flagging
+             `self._used_tbo_065_fallback = True` and recording disclosure
+             `l4.tbo_heuristic_overlap_065`.
         """
         l2_saved_us = 0.0
         ms_saved_us = 0.0
@@ -516,8 +747,25 @@ class HeteroSimStepOracle:
             l2_saved_us = glue_us * (0.10 * warm_hit)
             glue_us = max(0.0, glue_us - l2_saved_us)
         if self.multi_stream_overlap and shared_ffn_us > 0.0 and routed_us > 0.0:
-            # Concurrent HIP stream overlaps up to 65% of min(shared, routed) under CU/HBM sharing
-            ms_saved_us = min(shared_ffn_us, routed_us) * 0.65
+            seg = stream_event_graph if stream_event_graph is not None else self._get_stream_event_graph()
+            if _is_valid_stream_event_graph(seg):
+                dag_saved = _compute_stream_graph_overlap_us(seg, shared_ffn_us, routed_us, comm_us=comm_us)
+                ms_saved_us = min(dag_saved, max(0.0, ffn_us))
+                self._used_tbo_065_fallback = False
+            else:
+                # Fallback heuristic when stream_event_graph is absent/empty
+                ms_saved_us = min(shared_ffn_us, routed_us) * 0.65
+                self._used_tbo_065_fallback = True
+                self._record_disclosure(
+                    CODE_TBO_HEURISTIC_OVERLAP_065,
+                    "heuristic",
+                    "缺少有效 stream_event_graph (hsim.stream_event_graph.v1)，多流共享专家/路由重叠回退到硬编码 0.65 启发式系数",
+                    severity="major",
+                    direction="uncertain",
+                    affects=["moe_ffn_latency", "multi_stream_overlap"],
+                    quantification={"fallback_factor": 0.65, "ms_saved_us": round(ms_saved_us, 4)},
+                    source="step_oracle._apply_layer_micro_overlap",
+                )
             ffn_us = max(0.0, ffn_us - ms_saved_us)
         return glue_us, ffn_us, l2_saved_us, ms_saved_us
 
@@ -628,7 +876,7 @@ class HeteroSimStepOracle:
         passing exact `num_gpus=tp_gpus` directly to Layer 2's xGMI3 / multi-node RDMA model.
         """
         qr_quant = str(self.profile.get("quick_reduce_quant", "none") or "none").lower()
-        qr_thresh = int(self.profile.get("quick_reduce_threshold_bytes", 1048576))
+        one_to_two_thresh, qr_thresh = self._resolve_custom_ar_thresholds()
         tp_gpus = max(2, self.attn_tp if self.attn_tp > 1 else self.active_gpus)
         arch = self.gpu["single_arch"]
         cus = self.gpu["cus"]
@@ -637,6 +885,8 @@ class HeteroSimStepOracle:
             "hidden_dim": int(hidden_dim or self.model.get("H", 7168)),
             "tokens_per_rank": int(tokens_per_rank or 0),
             "dtype": "bf16",
+            "one_to_two_stage_threshold_bytes": int(one_to_two_thresh),
+            "quick_reduce_threshold_bytes": int(qr_thresh),
         }
 
         if qr_quant in ("int4", "fp4", "int3") and ar_bytes >= qr_thresh:
@@ -662,7 +912,7 @@ class HeteroSimStepOracle:
     def _sim_tp_allreduce_uncovered_only(self, multi_arch, ar_bytes):
         """Return ONLY QuickReduce auxiliary overhead (codec + 64B barrier) when wire AllReduce is owned by Stage 4e."""
         qr_quant = str(self.profile.get("quick_reduce_quant", "none") or "none").lower()
-        qr_thresh = int(self.profile.get("quick_reduce_threshold_bytes", 1048576))
+        _, qr_thresh = self._resolve_custom_ar_thresholds()
         if qr_quant not in ("int4", "fp4", "int3") or ar_bytes < qr_thresh:
             return 0.0
         tp_gpus = max(2, self.attn_tp if self.attn_tp > 1 else self.active_gpus)
@@ -1235,7 +1485,8 @@ class HeteroSimStepOracle:
                 comm_us += raw
 
         glue_us, ffn_us, l2_saved_us, ms_saved_us = self._apply_layer_micro_overlap(
-            M_a, int(m.get("H", 7168)), glue_us, ffn_us, shared_ffn_us, routed_us
+            M_a, int(m.get("H", 7168)), glue_us, ffn_us, shared_ffn_us, routed_us,
+            comm_us=(0.0 if tbo_active else comm_us),
         )
 
         return {
@@ -1549,7 +1800,8 @@ class HeteroSimStepOracle:
                     comm_us += raw_comm_us
 
         glue_us, ffn_us, l2_saved_us, ms_saved_us = self._apply_layer_micro_overlap(
-            M_a, H, glue_us, ffn_us, shared_ffn_us, fmoe_s1_us + fmoe_s2_us
+            M_a, H, glue_us, ffn_us, shared_ffn_us, fmoe_s1_us + fmoe_s2_us,
+            comm_us=(0.0 if tbo_active else comm_us),
         )
 
         return {
@@ -1616,7 +1868,7 @@ class HeteroSimStepOracle:
         padded_tokens_rank = raw_tokens_rank
         if cfg_gmode not in ("none", "eager", ""):
             if is_pure_decode:
-                buckets = p.get("hip_graph_buckets", [])
+                buckets = self._resolve_capture_buckets()
                 if no_graph_pad:
                     pb_rank = raw_tokens_rank if (not buckets or raw_tokens_rank in buckets) else None
                 else:
@@ -1817,7 +2069,7 @@ class HeteroSimStepOracle:
                 ls_dtype = str(m.get("moe_precision") or m.get("weight_precision") or "fp8")
                 ls_skew = float(m_layer.get("moe_straggler_skew", 1.45) or 1.45)
                 qr_quant = str(self.profile.get("quick_reduce_quant", "none") or "none").lower()
-                qr_thresh = int(self.profile.get("quick_reduce_threshold_bytes", 1048576))
+                _, qr_thresh = self._resolve_custom_ar_thresholds()
                 fb_4e = self.cache.eval_lockstep_layer_closed_loop(
                     gpu_arch=str(g.get("multi_arch") or g.get("name") or "mi300x"),
                     num_gpus=int(self.active_gpus),

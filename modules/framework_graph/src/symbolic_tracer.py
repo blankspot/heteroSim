@@ -15,6 +15,7 @@ import ast
 import builtins
 import csv
 import os
+import re
 import statistics
 import sys
 import tarfile
@@ -25,6 +26,227 @@ from dataclasses import dataclass
 from enum import Enum, IntEnum, auto
 from functools import partial
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
+
+
+# ---------------------------------------------------------------------------
+# Zero-dependency symbolic CUDA/HIP Stream & Event primitives (L3)
+# ---------------------------------------------------------------------------
+class SymEvent:
+    """Zero-dependency symbolic CUDA/HIP event for multi-stream DAG tracing."""
+
+    def __init__(
+        self,
+        name: str = "",
+        enable_timing: bool = False,
+        _runtime: Optional["_SymCudaRuntime"] = None,
+    ) -> None:
+        self._runtime = _runtime
+        if not name:
+            name = _runtime._next_event_name("ev") if _runtime is not None else "ev_0"
+        self.name = str(name)
+        self.enable_timing = bool(enable_timing)
+        self.recorded = False
+        self.recorded_stream = ""
+        self.recorded_seq = 0
+
+    def record(self, stream: Optional["SymStream"] = None) -> "SymEvent":
+        s = stream
+        if s is None and self._runtime is not None:
+            s = self._runtime.current_stream()
+        s_name = s.name if s is not None else "main"
+        self.recorded = True
+        self.recorded_stream = s_name
+        if s is not None and self.name not in s.record_events:
+            s.record_events.append(self.name)
+        if self._runtime is not None:
+            self.recorded_seq = self._runtime.on_event_record(self.name, s_name)
+        return self
+
+    def synchronize(self) -> None:
+        return None
+
+    def query(self) -> bool:
+        return self.recorded
+
+    def elapsed_time(self, end_event: "SymEvent") -> float:
+        return 0.0
+
+    def __repr__(self) -> str:
+        return f"SymEvent({self.name!r}, recorded={self.recorded}, stream={self.recorded_stream!r})"
+
+
+class SymStream:
+    """Zero-dependency symbolic CUDA/HIP stream with wait/record semantics."""
+
+    def __init__(
+        self,
+        name: str = "",
+        priority: int = 0,
+        _runtime: Optional["_SymCudaRuntime"] = None,
+    ) -> None:
+        self._runtime = _runtime
+        if not name:
+            name = _runtime._next_stream_name("stream") if _runtime is not None else "main"
+        self.name = str(name)
+        self.priority = int(priority)
+        self.wait_events: List[str] = []
+        self.record_events: List[str] = []
+        self.waited_streams: List[str] = []
+        if _runtime is not None:
+            _runtime.register_stream(self)
+
+    @property
+    def cuda_stream(self) -> int:
+        return abs(hash(self.name)) % (1 << 31)
+
+    def wait_event(self, event: Any) -> None:
+        ev_name = event.name if isinstance(event, SymEvent) else str(event)
+        if ev_name not in self.wait_events:
+            self.wait_events.append(ev_name)
+        if self._runtime is not None:
+            self._runtime.on_stream_wait_event(self.name, ev_name)
+
+    def wait_stream(self, other: "SymStream") -> None:
+        if other is None or other is self:
+            return
+        if other.name not in self.waited_streams:
+            self.waited_streams.append(other.name)
+        if self._runtime is not None:
+            ev_name = self._runtime._next_event_name(f"ev_sync_{other.name}_to_{self.name}")
+            ev = SymEvent(ev_name, _runtime=self._runtime)
+            ev.record(other)
+            self.wait_event(ev)
+        else:
+            ev_name = f"ev_sync_{other.name}_to_{self.name}"
+            if ev_name not in other.record_events:
+                other.record_events.append(ev_name)
+            if ev_name not in self.wait_events:
+                self.wait_events.append(ev_name)
+
+    def record_event(self, event: Optional[SymEvent] = None) -> SymEvent:
+        ev = event if isinstance(event, SymEvent) else SymEvent(_runtime=self._runtime)
+        return ev.record(self)
+
+    def synchronize(self) -> None:
+        return None
+
+    def __enter__(self) -> "SymStream":
+        if self._runtime is not None:
+            self._runtime.push_stream(self)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._runtime is not None:
+            self._runtime.pop_stream()
+
+    def __repr__(self) -> str:
+        return f"SymStream({self.name!r}, priority={self.priority})"
+
+
+class _SymCudaRuntime:
+    """Tracks symbolic streams, events, and launch contexts for `torch.cuda.*` stubs."""
+
+    def __init__(self, rows_ref: Optional[List[Dict[str, Any]]] = None) -> None:
+        self._rows_ref = rows_ref
+        self._stream_seq = 0
+        self._event_seq = 0
+        self.streams: Dict[str, SymStream] = {}
+        self._pending_waits: Dict[str, List[str]] = {}
+        self._pending_records: Dict[str, List[str]] = {}
+        self._last_row_idx: Dict[str, int] = {}
+        self.event_log: List[Dict[str, Any]] = []
+        self._launch_ctx_stack: List[str] = []
+        self.main_stream = SymStream("main", priority=0, _runtime=self)
+        self._stack: List[SymStream] = [self.main_stream]
+
+    def _next_stream_name(self, prefix: str = "stream") -> str:
+        self._stream_seq += 1
+        return f"{prefix}_{self._stream_seq}"
+
+    def _next_event_name(self, prefix: str = "ev") -> str:
+        self._event_seq += 1
+        return f"{prefix}_{self._event_seq}"
+
+    def register_stream(self, s: SymStream) -> None:
+        self.streams[s.name] = s
+
+    def Stream(self, name: str = "", priority: int = 0, **kw: Any) -> SymStream:
+        if name and name in self.streams:
+            return self.streams[name]
+        return SymStream(name=name, priority=priority, _runtime=self)
+
+    def Event(self, name: str = "", enable_timing: bool = False, **kw: Any) -> SymEvent:
+        return SymEvent(name=name, enable_timing=enable_timing, _runtime=self)
+
+    def current_stream(self, device: Any = None) -> SymStream:
+        return self._stack[-1]
+
+    def default_stream(self, device: Any = None) -> SymStream:
+        return self.main_stream
+
+    def push_stream(self, s: SymStream) -> None:
+        if s.name not in self.streams:
+            self.register_stream(s)
+        self._stack.append(s)
+
+    def pop_stream(self) -> None:
+        if len(self._stack) > 1:
+            self._stack.pop()
+
+    @contextmanager
+    def stream(self, s: Optional[SymStream]):
+        if s is None:
+            yield self.current_stream()
+            return
+        self.push_stream(s)
+        try:
+            yield s
+        finally:
+            self.pop_stream()
+
+    @contextmanager
+    def launch_context(self, name: str):
+        self._launch_ctx_stack.append(str(name or ""))
+        try:
+            yield
+        finally:
+            self._launch_ctx_stack.pop()
+
+    def current_launch_context(self) -> str:
+        return self._launch_ctx_stack[-1] if self._launch_ctx_stack else ""
+
+    def synchronize(self, device: Any = None) -> None:
+        return None
+
+    def on_event_record(self, ev_name: str, stream_name: str) -> int:
+        seq = len(self.event_log) + 1
+        self.event_log.append({"seq": seq, "kind": "record", "event": ev_name, "stream": stream_name})
+        idx = self._last_row_idx.get(stream_name)
+        if self._rows_ref is not None and idx is not None and 0 <= idx < len(self._rows_ref):
+            recs = self._rows_ref[idx].setdefault("record_events", [])
+            if ev_name not in recs:
+                recs.append(ev_name)
+        else:
+            lst = self._pending_records.setdefault(stream_name, [])
+            if ev_name not in lst:
+                lst.append(ev_name)
+        return seq
+
+    def on_stream_wait_event(self, stream_name: str, ev_name: str) -> None:
+        seq = len(self.event_log) + 1
+        self.event_log.append({"seq": seq, "kind": "wait", "event": ev_name, "stream": stream_name})
+        lst = self._pending_waits.setdefault(stream_name, [])
+        if ev_name not in lst:
+            lst.append(ev_name)
+
+    def consume_op_sync_state(self) -> Tuple[str, int, List[str], List[str], str]:
+        cur = self.current_stream()
+        waits = self._pending_waits.pop(cur.name, [])
+        recs = self._pending_records.pop(cur.name, [])
+        return cur.name, int(cur.priority), list(waits), list(recs), self.current_launch_context()
+
+    def on_op_logged(self, stream_name: str, row_idx: int) -> None:
+        self._last_row_idx[stream_name] = int(row_idx)
 
 _DTYPE_BYTES: Dict[str, float] = {
     "bf16": 2.0,
@@ -367,6 +589,13 @@ def resolve_l4_symbolic_params(
     )
     aiter_fmoe_2stage = _as_bool(prof.get("aiter_fmoe_2stage", True), True)
     tbo_enabled = _as_bool(l4.get("tbo_enabled", prof.get("tbo_enabled", False)), False)
+    sbo_enabled = _as_bool(l4.get("sbo_enabled", prof.get("sbo_enabled", False)), False)
+    shared_expert_alt_stream = _as_bool(
+        l4.get("shared_expert_alt_stream", prof.get("shared_expert_alt_stream", False)), False
+    )
+    pd_kv_layer_push = _as_bool(
+        l4.get("pd_kv_layer_push", prof.get("pd_kv_layer_push", False)), False
+    )
     eplb_enabled = _as_bool(l4.get("eplb_enabled", prof.get("eplb_enabled", False)), False)
     kv_cache_dtype = str(prof.get("kv_cache_dtype") or "").lower().strip()
     weight_prec = str(ms.get("weight_precision") or "fp8").lower().strip()
@@ -418,6 +647,9 @@ def resolve_l4_symbolic_params(
         "use_aiter": bool(use_aiter),
         "aiter_fmoe_2stage": bool(aiter_fmoe_2stage),
         "tbo_enabled": bool(tbo_enabled),
+        "sbo_enabled": bool(sbo_enabled),
+        "shared_expert_alt_stream": bool(shared_expert_alt_stream),
+        "pd_kv_layer_push": bool(pd_kv_layer_push),
         "eplb_enabled": bool(eplb_enabled),
         "kv_cache_dtype": kv_cache_dtype,
         "weight_precision": weight_prec,
@@ -446,6 +678,8 @@ def run_sglang_deepseek_symbolic_trace(
     use_aiter = bool(params.get("use_aiter", True))
     fused_decode_mla = bool(params.get("fused_decode_mla", False))
     tbo_enabled = bool(params.get("tbo_enabled", False))
+    sbo_enabled = bool(params.get("sbo_enabled", False))
+    shared_expert_alt_stream = bool(params.get("shared_expert_alt_stream", False))
     eplb_enabled = bool(params.get("eplb_enabled", False))
     a2a_name = str(params.get("moe_a2a_backend") or "none").lower()
 
@@ -461,6 +695,7 @@ def run_sglang_deepseek_symbolic_trace(
     nope, rope, vdim = cfg["qk_nope_head_dim"], cfg["qk_rope_head_dim"], cfg["v_head_dim"]
 
     rows: List[Dict[str, Any]] = []
+    cuda_rt = _SymCudaRuntime(rows_ref=rows)
     scope: List[str] = []
     cur_layer_ctx: Dict[str, Any] = {"layer_id": 0, "layer_kind": "dense"}
     loaded_files: set = set()
@@ -494,8 +729,10 @@ def run_sglang_deepseek_symbolic_trace(
                 break
             f = f.f_back
         where = f"{where_file.split('/')[-1]}:{where_line}" if where_file else ""
+        s_name, s_prio, w_evs, r_evs, l_ctx = cuda_rt.consume_op_sync_state()
+        row_idx = len(rows)
         rows.append({
-            "seq": len(rows) + 1,
+            "seq": row_idx + 1,
             "layer_id": int(cur_layer_ctx["layer_id"]),
             "layer_kind": str(cur_layer_ctx["layer_kind"]),
             "module": "/".join(scope),
@@ -508,7 +745,13 @@ def run_sglang_deepseek_symbolic_trace(
             "source": where,
             "source_file": where_file,
             "source_line": where_line,
+            "stream": s_name,
+            "stream_priority": s_prio,
+            "wait_events": w_evs,
+            "record_events": r_evs,
+            "launch_context": l_ctx,
         })
+        cuda_rt.on_op_logged(s_name, row_idx)
 
     class T:
         device = "cuda"
@@ -589,6 +832,15 @@ def run_sglang_deepseek_symbolic_trace(
         def is_contiguous(self) -> bool:
             return True
 
+        def record_stream(self, stream: Any) -> None:
+            s_name = stream.name if isinstance(stream, SymStream) else str(stream or "main")
+            lst = getattr(self, "_recorded_streams", None)
+            if lst is None:
+                lst = []
+                self._recorded_streams = lst
+            if s_name not in lst:
+                lst.append(s_name)
+
         def to(self, dtype: Any = None, **kw: Any) -> "T":
             dtype = kw.get("dtype", dtype)
             if dtype == self.dtype or not isinstance(dtype, str):
@@ -641,6 +893,7 @@ def run_sglang_deepseek_symbolic_trace(
         empty_like=lambda t, **kw: T(*t.shape, dtype=kw.get("dtype") or t.dtype),
         cat=_cat,
         bmm=_bmm,
+        cuda=cuda_rt,
         compiler=NS(is_compiling=lambda: False),
         bfloat16=BF16,
         float32=FP32,
@@ -1120,7 +1373,11 @@ def run_sglang_deepseek_symbolic_trace(
                             "mlp",
                             layer_id=layer_id,
                             is_nextn=False,
-                            alt_stream=None,
+                            alt_stream=(
+                                cuda_rt.Stream("alt_shared", priority=0)
+                                if shared_expert_alt_stream
+                                else None
+                            ),
                             is_hash=False,
                             tp_size=max(1, attn_tp if not enable_dp_attn else tp_size),
                             num_fused_shared_experts=shared,
@@ -1164,8 +1421,15 @@ def run_sglang_deepseek_symbolic_trace(
 
                         G.update(
                             SboFlags=NS(
-                                enable_dispatch_shared_one_stream_overlap=no,
-                                enable_combine_shared_two_stream_overlap=no,
+                                enable_dispatch_shared_one_stream_overlap=(
+                                    (lambda: True) if sbo_enabled else no
+                                ),
+                                enable_combine_shared_two_stream_overlap=(
+                                    (lambda: True) if (sbo_enabled and shared_expert_alt_stream) else no
+                                ),
+                                fuse_shared_experts_inside_sbo=(
+                                    (lambda: True) if (sbo_enabled and shared_expert_alt_stream) else no
+                                ),
                             ),
                             ExpertLocationDispatchInfo=NS(init_new=lambda **kw: None),
                             envs=NS(
@@ -1231,9 +1495,14 @@ def run_sglang_deepseek_symbolic_trace(
                             dispatch_dtype=G["DispatchDtype"].fp8,
                             combine_dtype=G["CombineDtype"].bf16,
                             hidden_size=H,
-                            async_finish=False,
+                            async_finish=bool(shared_expert_alt_stream or tbo_enabled),
+                            enable_dual_stream=bool(shared_expert_alt_stream or tbo_enabled),
                             enable_sdma=False,
-                            _comm_stream=None,
+                            _comm_stream=(
+                                cuda_rt.Stream("comm", priority=-1)
+                                if (shared_expert_alt_stream or tbo_enabled)
+                                else None
+                            ),
                             mori_op=mori_op,
                             fp8_quant_func=_kernel(
                                 "aiter_per1x128_quant",
@@ -1246,6 +1515,7 @@ def run_sglang_deepseek_symbolic_trace(
                         for fn_name in (
                             "dispatch_a", "dispatch_b", "_dispatch_core",
                             "combine_a", "combine_b", "_combine_core",
+                            "_capture_event_if_async",
                         ):
                             impl.bind(fn_name, src.get(mori_f, "_MoriEPDispatcherImplNormal." + fn_name))
                         impl.bind("_combine_kwargs", src.get(mori_f, "_MoriEPDispatcherImplBase._combine_kwargs"))
@@ -1314,7 +1584,11 @@ def run_sglang_deepseek_symbolic_trace(
                             "mlp",
                             layer_id=layer_id,
                             is_nextn=False,
-                            alt_stream=None,
+                            alt_stream=(
+                                cuda_rt.Stream("alt_shared", priority=0)
+                                if shared_expert_alt_stream
+                                else None
+                            ),
                             is_hash=False,
                             tp_size=tp_size,
                             num_fused_shared_experts=0,
@@ -1652,6 +1926,851 @@ def translate_symbolic_rows_to_ops(
     return dense_ops, moe_ops
 
 
+def _validate_stream_event_dag(nodes: Sequence[Dict[str, Any]]) -> bool:
+    """Return True iff the stream + event dependency graph is acyclic (no deadlock)."""
+    if not nodes:
+        return True
+    ids = [str(n.get("kernel_id") or f"n{i}") for i, n in enumerate(nodes)]
+    id_set = set(ids)
+    # Build adjacency and indegree from (a) same-stream program order and (b) record->wait events
+    adj: Dict[str, List[str]] = {nid: [] for nid in ids}
+    indeg: Dict[str, int] = {nid: 0 for nid in ids}
+
+    def _add_edge(u: str, v: str) -> None:
+        if u == v or u not in id_set or v not in id_set:
+            return
+        if v not in adj[u]:
+            adj[u].append(v)
+            indeg[v] += 1
+
+    last_on_stream: Dict[str, str] = {}
+    recorder: Dict[str, str] = {}
+    for i, n in enumerate(nodes):
+        nid = ids[i]
+        sname = str(n.get("stream") or "main")
+        if sname in last_on_stream:
+            _add_edge(last_on_stream[sname], nid)
+        last_on_stream[sname] = nid
+        for ev in (n.get("record_events") or []):
+            recorder[str(ev)] = nid
+
+    for i, n in enumerate(nodes):
+        nid = ids[i]
+        for ev in (n.get("wait_events") or []):
+            rec_id = recorder.get(str(ev))
+            if rec_id is None:
+                return False
+            _add_edge(rec_id, nid)
+
+    queue = [nid for nid in ids if indeg[nid] == 0]
+    visited = 0
+    while queue:
+        u = queue.pop(0)
+        visited += 1
+        for v in adj[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                queue.append(v)
+    return visited == len(ids)
+
+
+def _classify_row_stream_role(row: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Return `(canonical_group, role, vc)` for a symbolic trace row."""
+    op = str(row.get("op") or "").lower()
+    mod = str(row.get("module") or "").lower()
+    kind = str(row.get("kind") or "").lower()
+    if "shared_experts" in mod:
+        return "shared_expert_mlp", "compute", "lat"
+    if "ep_dispatch" in op or "mori.ep_dispatch" in op:
+        return "moe_dispatch", "comm", "lat"
+    if "ep_combine" in op or "mori.ep_combine" in op:
+        return "moe_combine", "comm", "lat"
+    if "fused_moe" in op or "fmoe" in op:
+        return "moe_fmoe", "compute", "lat"
+    if "router_gemm" in op or "biased_grouped_topk" in op or "topk" in op or "/gate" in mod:
+        return "router_topk", "compute", "lat"
+    if "mla_decode" in op or "decode_attention_fwd" in op or "set_kv_buffer" in op:
+        return "qkv_mla_attn", "compute", "lat"
+    if "kv_push" in op or "kv_xfer" in op:
+        return "kv_push_sdma", "comm", "bulk"
+    if kind == "comm" or op.startswith("nccl."):
+        return "collective_comm", "comm", "lat"
+    return "layer_compute", "compute", "lat"
+
+
+def _add_unique(lst: List[str], item: str) -> None:
+    if item and item not in lst:
+        lst.append(item)
+
+
+def build_stream_event_graph(
+    raw_rows: Sequence[Dict[str, Any]],
+    *,
+    shared_expert_alt_stream: bool = False,
+    tbo_enabled: bool = False,
+    sbo_enabled: bool = False,
+    pd_kv_layer_push: bool = False,
+) -> Dict[str, Any]:
+    """Build an `hsim.stream_event_graph.v1` DAG from symbolic trace rows and overlap flags."""
+    rows = list(raw_rows or [])
+    has_moe_comm = any(
+        "ep_dispatch" in str(r.get("op") or "").lower()
+        or "ep_combine" in str(r.get("op") or "").lower()
+        or str(r.get("kind") or "").lower() == "comm"
+        for r in rows
+    )
+    has_shared = any("shared_experts" in str(r.get("module") or "").lower() for r in rows)
+    has_explicit_streams = any(str(r.get("stream") or "main") not in ("", "main") for r in rows)
+
+    stream_priorities: Dict[str, int] = {"main": 0}
+    if has_moe_comm or shared_expert_alt_stream or tbo_enabled or sbo_enabled:
+        stream_priorities["comm"] = -1
+    if shared_expert_alt_stream:
+        stream_priorities["alt_shared"] = 0
+    if pd_kv_layer_push:
+        stream_priorities["kv_xfer"] = 1
+    for r in rows:
+        sn = str(r.get("stream") or "").strip()
+        if sn and sn not in stream_priorities:
+            stream_priorities[sn] = int(r.get("stream_priority") or 0)
+
+    nodes: List[Dict[str, Any]] = []
+    concurrent_pairs: List[Dict[str, Any]] = []
+
+    if tbo_enabled:
+        # Two-batch overlap (microbatch 0 & microbatch 1) interleaving main compute & comm streams
+        tbo_nodes: List[Dict[str, Any]] = [
+            {
+                "kernel_id": "tbo_mb0_qkv_attn",
+                "stream": "main",
+                "role": "compute",
+                "wait_events": [],
+                "record_events": ["ev_tbo_mb0_attn_done"],
+                "vc": "lat",
+                "launch_context": "tbo_microbatch_0",
+            },
+            {
+                "kernel_id": "tbo_mb0_dispatch",
+                "stream": "comm",
+                "role": "comm",
+                "wait_events": ["ev_tbo_mb0_attn_done"],
+                "record_events": ["ev_tbo_mb0_disp_done"],
+                "vc": "lat",
+                "launch_context": "tbo_microbatch_0",
+            },
+            {
+                "kernel_id": "tbo_mb1_qkv_attn",
+                "stream": "main",
+                "role": "compute",
+                "wait_events": [],
+                "record_events": ["ev_tbo_mb1_attn_done"],
+                "vc": "lat",
+                "launch_context": "tbo_microbatch_1",
+            },
+            {
+                "kernel_id": "tbo_mb0_fmoe",
+                "stream": "main",
+                "role": "compute",
+                "wait_events": ["ev_tbo_mb0_disp_done"],
+                "record_events": ["ev_tbo_mb0_moe_done"],
+                "vc": "lat",
+                "launch_context": "tbo_microbatch_0",
+            },
+            {
+                "kernel_id": "tbo_mb1_dispatch",
+                "stream": "comm",
+                "role": "comm",
+                "wait_events": ["ev_tbo_mb1_attn_done"],
+                "record_events": ["ev_tbo_mb1_disp_done"],
+                "vc": "lat",
+                "launch_context": "tbo_microbatch_1",
+            },
+            {
+                "kernel_id": "tbo_mb0_combine",
+                "stream": "comm",
+                "role": "comm",
+                "wait_events": ["ev_tbo_mb0_moe_done"],
+                "record_events": ["ev_tbo_mb0_comb_done"],
+                "vc": "lat",
+                "launch_context": "tbo_microbatch_0",
+            },
+            {
+                "kernel_id": "tbo_mb1_fmoe",
+                "stream": "main",
+                "role": "compute",
+                "wait_events": ["ev_tbo_mb1_disp_done"],
+                "record_events": ["ev_tbo_mb1_moe_done"],
+                "vc": "lat",
+                "launch_context": "tbo_microbatch_1",
+            },
+            {
+                "kernel_id": "tbo_mb1_combine",
+                "stream": "comm",
+                "role": "comm",
+                "wait_events": ["ev_tbo_mb1_moe_done"],
+                "record_events": ["ev_tbo_mb1_comb_done"],
+                "vc": "lat",
+                "launch_context": "tbo_microbatch_1",
+            },
+        ]
+        if shared_expert_alt_stream:
+            _add_unique(tbo_nodes[0]["record_events"], "ev_shared_start")
+            tbo_nodes.append({
+                "kernel_id": "shared_expert_mlp",
+                "stream": "alt_shared",
+                "role": "compute",
+                "wait_events": ["ev_shared_start"],
+                "record_events": ["ev_shared_done"],
+                "vc": "lat",
+                "launch_context": "alt_shared",
+            })
+            concurrent_pairs.append({
+                "a": "shared_expert_mlp",
+                "stream_a": "alt_shared",
+                "b": "tbo_mb0_dispatch",
+                "stream_b": "comm",
+                "reason": "shared_expert_alt_stream",
+            })
+        if pd_kv_layer_push:
+            _add_unique(tbo_nodes[0]["record_events"], "ev_kv_ready_L")
+            tbo_nodes.append({
+                "kernel_id": "kv_push_sdma",
+                "stream": "kv_xfer",
+                "role": "comm",
+                "wait_events": ["ev_kv_ready_L"],
+                "record_events": ["ev_kv_done_L"],
+                "vc": "bulk",
+                "launch_context": "pd_kv_xfer",
+            })
+            concurrent_pairs.append({
+                "a": "kv_push_sdma",
+                "stream_a": "kv_xfer",
+                "b": "tbo_mb0_fmoe",
+                "stream_b": "main",
+                "reason": "pd_kv_layer_push",
+            })
+        end_waits = ["ev_tbo_mb0_comb_done", "ev_tbo_mb1_comb_done"]
+        if shared_expert_alt_stream:
+            end_waits.append("ev_shared_done")
+        tbo_nodes.append({
+            "kernel_id": "residual_add_norm",
+            "stream": "main",
+            "role": "compute",
+            "wait_events": end_waits,
+            "record_events": [],
+            "vc": "lat",
+            "launch_context": "",
+        })
+        nodes = tbo_nodes
+        concurrent_pairs.extend([
+            {
+                "a": "tbo_mb1_qkv_attn",
+                "stream_a": "main",
+                "b": "tbo_mb0_dispatch",
+                "stream_b": "comm",
+                "reason": "tbo_two_batch_overlap",
+            },
+            {
+                "a": "tbo_mb0_fmoe",
+                "stream_a": "main",
+                "b": "tbo_mb1_dispatch",
+                "stream_b": "comm",
+                "reason": "tbo_two_batch_overlap",
+            },
+            {
+                "a": "tbo_mb1_fmoe",
+                "stream_a": "main",
+                "b": "tbo_mb0_combine",
+                "stream_b": "comm",
+                "reason": "tbo_two_batch_overlap",
+            },
+        ])
+    elif shared_expert_alt_stream or pd_kv_layer_push or sbo_enabled or has_moe_comm:
+        # Canonical MoE multi-stream event graph grounded in observed trace rows
+        attn_node: Dict[str, Any] = {
+            "kernel_id": "qkv_mla_attn",
+            "stream": "main",
+            "role": "compute",
+            "wait_events": [],
+            "record_events": [],
+            "vc": "lat",
+        }
+        router_node: Dict[str, Any] = {
+            "kernel_id": "router_topk",
+            "stream": "main",
+            "role": "compute",
+            "wait_events": [],
+            "record_events": [],
+            "vc": "lat",
+        }
+        nodes.append(attn_node)
+        if pd_kv_layer_push:
+            _add_unique(attn_node["record_events"], "ev_kv_ready_L")
+            nodes.append({
+                "kernel_id": "kv_push_sdma",
+                "stream": "kv_xfer",
+                "role": "comm",
+                "wait_events": ["ev_kv_ready_L"],
+                "record_events": ["ev_kv_done_L"],
+                "vc": "bulk",
+                "launch_context": "pd_kv_xfer",
+            })
+        nodes.append(router_node)
+
+        use_comm_stream = has_moe_comm or shared_expert_alt_stream or sbo_enabled
+        if use_comm_stream:
+            _add_unique(router_node["record_events"], "ev_route_done")
+        if shared_expert_alt_stream:
+            _add_unique(router_node["record_events"], "ev_shared_start")
+
+        if use_comm_stream:
+            nodes.append({
+                "kernel_id": "moe_dispatch",
+                "stream": "comm",
+                "role": "comm",
+                "wait_events": ["ev_route_done"],
+                "record_events": ["ev_disp_done"],
+                "vc": "lat",
+            })
+        if shared_expert_alt_stream:
+            nodes.append({
+                "kernel_id": "shared_expert_mlp",
+                "stream": "alt_shared",
+                "role": "compute",
+                "wait_events": ["ev_shared_start"],
+                "record_events": ["ev_shared_done"],
+                "vc": "lat",
+            })
+        elif has_shared:
+            nodes.append({
+                "kernel_id": "shared_expert_mlp",
+                "stream": "main",
+                "role": "compute",
+                "wait_events": [],
+                "record_events": [],
+                "vc": "lat",
+            })
+
+        fmoe_node: Dict[str, Any] = {
+            "kernel_id": "moe_fmoe",
+            "stream": "main",
+            "role": "compute",
+            "wait_events": ["ev_disp_done"] if use_comm_stream else [],
+            "record_events": ["ev_moe_done"] if use_comm_stream else [],
+            "vc": "lat",
+        }
+        nodes.append(fmoe_node)
+
+        res_waits: List[str] = []
+        if use_comm_stream:
+            nodes.append({
+                "kernel_id": "moe_combine",
+                "stream": "comm",
+                "role": "comm",
+                "wait_events": ["ev_moe_done"],
+                "record_events": ["ev_comb_done"],
+                "vc": "lat",
+            })
+            _add_unique(res_waits, "ev_comb_done")
+        if shared_expert_alt_stream:
+            _add_unique(res_waits, "ev_shared_done")
+        nodes.append({
+            "kernel_id": "residual_add_norm",
+            "stream": "main",
+            "role": "compute",
+            "wait_events": res_waits,
+            "record_events": [],
+            "vc": "lat",
+        })
+
+        if shared_expert_alt_stream:
+            if use_comm_stream:
+                concurrent_pairs.append({
+                    "a": "shared_expert_mlp",
+                    "stream_a": "alt_shared",
+                    "b": "moe_dispatch",
+                    "stream_b": "comm",
+                    "reason": "shared_expert_alt_stream",
+                })
+            concurrent_pairs.append({
+                "a": "shared_expert_mlp",
+                "stream_a": "alt_shared",
+                "b": "moe_fmoe",
+                "stream_b": "main",
+                "reason": "shared_expert_alt_stream",
+            })
+            if use_comm_stream:
+                concurrent_pairs.append({
+                    "a": "shared_expert_mlp",
+                    "stream_a": "alt_shared",
+                    "b": "moe_combine",
+                    "stream_b": "comm",
+                    "reason": "shared_expert_alt_stream",
+                })
+        if pd_kv_layer_push:
+            concurrent_pairs.append({
+                "a": "kv_push_sdma",
+                "stream_a": "kv_xfer",
+                "b": "router_topk",
+                "stream_b": "main",
+                "reason": "pd_kv_layer_push",
+            })
+            concurrent_pairs.append({
+                "a": "kv_push_sdma",
+                "stream_a": "kv_xfer",
+                "b": "moe_fmoe",
+                "stream_b": "main",
+                "reason": "pd_kv_layer_push",
+            })
+    elif has_explicit_streams:
+        # Preserve custom stream/event annotations logged via SymStream / SymEvent
+        used_ids: Dict[str, int] = {}
+        for idx, r in enumerate(rows):
+            grp, role, vc = _classify_row_stream_role(r)
+            base_id = grp if grp != "layer_compute" else str(r.get("op") or f"op_{idx + 1}").replace(".", "_")
+            cnt = used_ids.get(base_id, 0) + 1
+            used_ids[base_id] = cnt
+            kid = base_id if cnt == 1 else f"{base_id}_{cnt}"
+            nodes.append({
+                "kernel_id": kid,
+                "stream": str(r.get("stream") or "main"),
+                "role": role,
+                "wait_events": [str(e) for e in (r.get("wait_events") or [])],
+                "record_events": [str(e) for e in (r.get("record_events") or [])],
+                "vc": vc,
+                "launch_context": str(r.get("launch_context") or ""),
+            })
+    else:
+        # Single-stream sequential trace summary (compact, grouped by canonical op role)
+        prev_grp = ""
+        used_ids = {}
+        for r in rows:
+            grp, role, vc = _classify_row_stream_role(r)
+            if grp == prev_grp and nodes:
+                continue
+            prev_grp = grp
+            cnt = used_ids.get(grp, 0) + 1
+            used_ids[grp] = cnt
+            kid = grp if cnt == 1 else f"{grp}_{cnt}"
+            nodes.append({
+                "kernel_id": kid,
+                "stream": str(r.get("stream") or "main"),
+                "role": role,
+                "wait_events": [str(e) for e in (r.get("wait_events") or [])],
+                "record_events": [str(e) for e in (r.get("record_events") or [])],
+                "vc": vc,
+            })
+
+    # Attach launch_context="pd_kv_xfer" metadata check & validate DAG acyclicity
+    is_acyclic = _validate_stream_event_dag(nodes)
+    streams = [
+        {"name": s_name, "priority": int(prio)}
+        for s_name, prio in stream_priorities.items()
+    ]
+    return {
+        "schema": "hsim.stream_event_graph.v1",
+        "source": "symbolic_tracer_stream_intercept",
+        "streams": streams,
+        "nodes": nodes,
+        "overlap_summary": {
+            "shared_expert_alt_stream": bool(shared_expert_alt_stream),
+            "tbo_enabled": bool(tbo_enabled),
+            "sbo_enabled": bool(sbo_enabled),
+            "pd_kv_layer_push": bool(pd_kv_layer_push),
+        },
+        "concurrent_pairs": concurrent_pairs,
+        "dag_acyclic": bool(is_acyclic),
+    }
+
+
+def _safe_eval_int_or_list_ast(
+    node: ast.AST,
+    env: Dict[str, Any],
+    *,
+    max_len: int = 4096,
+) -> Any:
+    """Safely evaluate integer / list-of-int AST literals and expressions without `eval()`."""
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return None
+        if isinstance(node.value, int):
+            return int(node.value)
+        return None
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.UnaryOp):
+        v = _safe_eval_int_or_list_ast(node.operand, env, max_len=max_len)
+        if isinstance(v, int):
+            if isinstance(node.op, ast.USub):
+                return -v
+            if isinstance(node.op, ast.UAdd):
+                return +v
+        return None
+    if isinstance(node, (ast.List, ast.Tuple)):
+        out: List[int] = []
+        for el in node.elts:
+            v = _safe_eval_int_or_list_ast(el, env, max_len=max_len)
+            if isinstance(v, int):
+                out.append(v)
+            elif isinstance(v, list):
+                out.extend(v)
+            else:
+                return None
+            if len(out) > max_len:
+                return None
+        return out
+    if isinstance(node, ast.BinOp):
+        left = _safe_eval_int_or_list_ast(node.left, env, max_len=max_len)
+        right = _safe_eval_int_or_list_ast(node.right, env, max_len=max_len)
+        if isinstance(left, list) and isinstance(right, list) and isinstance(node.op, ast.Add):
+            if len(left) + len(right) <= max_len:
+                return left + right
+            return None
+        if isinstance(left, int) and isinstance(right, int):
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+        return None
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        fn = node.func.id
+        if fn == "range":
+            args = [_safe_eval_int_or_list_ast(a, env, max_len=max_len) for a in node.args]
+            if not args or not all(isinstance(a, int) for a in args):
+                return None
+            try:
+                r = range(*args)
+            except ValueError:
+                return None
+            if len(r) > max_len:
+                return None
+            return list(r)
+        if fn in ("list", "sorted", "set") and len(node.args) == 1:
+            inner = _safe_eval_int_or_list_ast(node.args[0], env, max_len=max_len)
+            if isinstance(inner, list):
+                if fn == "sorted":
+                    return sorted(inner)
+                if fn == "set":
+                    return sorted(set(inner))
+                return list(inner)
+    return None
+
+
+def _read_source_files_safe(sglang_src: str, rel_candidates: Sequence[str]) -> Dict[str, str]:
+    """Read matching `.py` source files from an SGLang tarball or directory (read-only, no exec)."""
+    out: Dict[str, str] = {}
+    src = str(sglang_src or "").strip()
+    if not src or not os.path.exists(src):
+        return out
+    cand_set = {c.replace("\\", "/").lstrip("/") for c in rel_candidates}
+
+    def _matches(rel: str) -> bool:
+        rn = rel.replace("\\", "/").lstrip("./")
+        if rn in cand_set:
+            return True
+        for pfx in _SRT_TAR_PREFIXES:
+            if pfx and rn.startswith(pfx) and rn[len(pfx):] in cand_set:
+                return True
+        base = os.path.basename(rn)
+        return base in ("cuda_graph_runner.py", "decode_cuda_graph_runner.py", "base_cuda_graph_runner.py", "server_args.py")
+
+    def _canon(rel: str) -> str:
+        rn = rel.replace("\\", "/").lstrip("./")
+        for pfx in _SRT_TAR_PREFIXES:
+            if pfx and rn.startswith(pfx):
+                return rn[len(pfx):]
+        return rn
+
+    if os.path.isdir(src):
+        for root, _, files in os.walk(src):
+            for fn in files:
+                if not fn.endswith(".py"):
+                    continue
+                full = os.path.join(root, fn)
+                rel = os.path.relpath(full, src).replace(os.sep, "/")
+                if _matches(rel):
+                    try:
+                        with open(full, "r", encoding="utf-8", errors="replace") as f:
+                            out[_canon(rel)] = f.read()
+                    except OSError:
+                        pass
+        return out
+
+    if _is_srt_tar(src):
+        try:
+            with tarfile.open(src, "r:*") as tf:
+                for m in tf.getmembers():
+                    if not m.isfile() or not m.name.endswith(".py"):
+                        continue
+                    if _matches(m.name):
+                        fobj = tf.extractfile(m)
+                        if fobj is not None:
+                            out[_canon(m.name)] = fobj.read().decode("utf-8", errors="replace")
+        except (tarfile.TarError, OSError):
+            pass
+    return out
+
+
+def extract_graph_capture_and_jit(sglang_src: str) -> Dict[str, Any]:
+    """Extract HIP/CUDA graph capture buckets, fusion passes, and JIT inventory via stdlib AST.
+
+    Strictly static analysis (zero `eval()` / `exec()`). Returns a clean default dict with
+    disclosure metadata if `sglang_src` is absent or lacks matching source files.
+    """
+    default_fusions = {
+        "fused_qkv_a_proj_with_mqa": False,
+        "fused_decode_mla": False,
+        "fused_mla_rope": False,
+        "aiter_allreduce_fusion": False,
+    }
+    target_files = (
+        "cuda_graph_runner.py",
+        "model_executor/cuda_graph_runner.py",
+        "model_executor/runner/base_cuda_graph_runner.py",
+        "model_executor/runner/decode_cuda_graph_runner.py",
+        "arg_groups/cuda_graph_hook.py",
+        "arg_groups/fields/exec_.py",
+        "server_args.py",
+        "models/deepseek_v2.py",
+        "models/deepseek_common/attention_forward_methods/forward_mla_fused_rope_rocm.py",
+    )
+    texts = _read_source_files_safe(sglang_src, target_files)
+    if not texts:
+        return {
+            "capture_mode": "unknown",
+            "capture_buckets": [],
+            "pad_strategy": "none",
+            "replay_launch_overhead_cyc": None,
+            "eager_fallback_launch_overhead_cyc": None,
+            "fusion_passes": dict(default_fusions),
+            "jit_inventory": [],
+            "source_available": False,
+            "source_files": [],
+            "disclosure": {
+                "layer": "L3",
+                "code": "l3.graph_capture_source_unavailable",
+                "kind": "fallback",
+                "severity": "info",
+                "direction": "uncertain",
+                "message": "SGLang cuda_graph_runner.py / server_args.py unavailable for static AST extraction.",
+            },
+        }
+
+    bucket_var_tokens = (
+        "capture_bs",
+        "cuda_graph_bs",
+        "batch_sizes_to_capture",
+        "cudagraph_capture_sizes",
+        "capture_sizes",
+        "default_bs",
+    )
+    capture_buckets: List[int] = []
+    capture_mode = ""
+    pad_strategy = ""
+    fusions = dict(default_fusions)
+    jit_inventory: List[Dict[str, Any]] = []
+    seen_jit: set = set()
+
+    for rel, code in sorted(texts.items()):
+        # Regex-assisted detection of fusion pass identifiers / env defaults
+        if "fused_qkv_a_proj_with_mqa" in code:
+            fusions["fused_qkv_a_proj_with_mqa"] = True
+        if "SGLANG_ROCM_FUSED_DECODE_MLA" in code or "fused_decode_mla" in code:
+            fusions["fused_decode_mla"] = True
+        if "SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION" in code or "forward_absorb_fused_mla_rope" in code:
+            fusions["fused_mla_rope"] = True
+        if re.search(r"enable_aiter_allreduce_fusion\s*(?::\s*[^=]+)?=\s*True", code):
+            fusions["aiter_allreduce_fusion"] = True
+
+        low = code.lower()
+        if not pad_strategy:
+            if "pad_to_next_bucket" in low or "bisect_left" in low or "cuda_graph_bs" in low or "capture_bs" in low:
+                pad_strategy = "pad_to_next_bucket"
+            elif "pad_to_multiple" in low:
+                pad_strategy = "pad_to_multiple"
+
+        try:
+            tree = ast.parse(code, filename=rel)
+        except SyntaxError:
+            continue
+
+        env: Dict[str, Any] = {}
+        # Track AST-assigned capture mode separately from fallback text match
+        ast_capture_mode = ""
+        # Collect function body statement IDs so outer loop skips local AugAssigns
+        fn_body_ids: set = set()
+        for n_fn in ast.walk(tree):
+            if isinstance(n_fn, ast.FunctionDef):
+                for ch in ast.walk(n_fn):
+                    if ch is not n_fn:
+                        fn_body_ids.add(id(ch))
+
+        for node in ast.walk(tree):
+            # Capture simple module/local int or list assignments for safe AST resolution
+            target_name = ""
+            value_node: Optional[ast.AST] = None
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                tgt = node.targets[0]
+                if isinstance(tgt, ast.Name):
+                    target_name = tgt.id
+                    value_node = node.value
+                elif isinstance(tgt, ast.Attribute):
+                    target_name = tgt.attr
+                    value_node = node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                tgt = node.target
+                if isinstance(tgt, ast.Name):
+                    target_name = tgt.id
+                    value_node = node.value
+                elif isinstance(tgt, ast.Attribute):
+                    target_name = tgt.attr
+                    value_node = node.value
+            elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add) and id(node) not in fn_body_ids:
+                tgt = node.target
+                nm = tgt.id if isinstance(tgt, ast.Name) else (tgt.attr if isinstance(tgt, ast.Attribute) else "")
+                if nm and nm in env:
+                    rhs = _safe_eval_int_or_list_ast(node.value, env)
+                    if isinstance(env[nm], list) and isinstance(rhs, list):
+                        merged = env[nm] + rhs
+                        if len(merged) <= 4096:
+                            env[nm] = merged
+                            if any(tok in nm.lower() for tok in bucket_var_tokens):
+                                capture_buckets.extend(x for x in merged if x > 0)
+
+            if target_name and value_node is not None and id(node) not in fn_body_ids:
+                val = _safe_eval_int_or_list_ast(value_node, env)
+                if val is not None:
+                    env[target_name] = val
+                    if isinstance(val, list) and any(tok in target_name.lower() for tok in bucket_var_tokens):
+                        is_dense = len(val) > 32 and val == list(range(val[0], val[0] + len(val)))
+                        if not is_dense:
+                            capture_buckets.extend(x for x in val if x > 0)
+                if not ast_capture_mode and "capture_mode" in target_name.lower():
+                    if isinstance(value_node, ast.Constant) and isinstance(value_node.value, str):
+                        cand = value_node.value.strip().lower()
+                        if cand in ("full_decode_only", "piecewise", "breakable", "none", "full"):
+                            ast_capture_mode = cand
+            elif target_name and value_node is not None and "capture_mode" in target_name.lower() and not ast_capture_mode:
+                if isinstance(value_node, ast.Constant) and isinstance(value_node.value, str):
+                    cand = value_node.value.strip().lower()
+                    if cand in ("full_decode_only", "piecewise", "breakable", "none", "full"):
+                        ast_capture_mode = cand
+
+            # Capture explicit return of bucket literals inside _get_capture_bs / generate_decode_cuda_graph_batch_sizes
+            if isinstance(node, ast.FunctionDef):
+                fn_low = node.name.lower()
+                if any(tok in fn_low for tok in ("capture_bs", "batch_sizes_to_capture", "decode_cuda_graph_batch_sizes")):
+                    fn_env = dict(env)
+                    for default_arg, arg_node in zip(
+                        node.args.defaults,
+                        node.args.args[-len(node.args.defaults):] if node.args.defaults else [],
+                    ):
+                        dv = _safe_eval_int_or_list_ast(default_arg, fn_env)
+                        if dv is not None:
+                            fn_env[arg_node.arg] = dv
+                    fn_env.setdefault("max_bs", 512)
+                    for stmt in ast.walk(node):
+                        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                            nm = stmt.targets[0].id
+                            is_unpadded_range = (
+                                isinstance(stmt.value, ast.Call)
+                                and isinstance(stmt.value.func, ast.Name)
+                                and stmt.value.func.id == "list"
+                                and len(stmt.value.args) == 1
+                                and isinstance(stmt.value.args[0], ast.Call)
+                                and isinstance(stmt.value.args[0].func, ast.Name)
+                                and stmt.value.args[0].func.id == "range"
+                                and len(stmt.value.args[0].args) == 2
+                            )
+                            sv = None if is_unpadded_range else _safe_eval_int_or_list_ast(stmt.value, fn_env)
+                            if sv is not None:
+                                fn_env[nm] = sv
+                                if isinstance(sv, list) and any(tok in nm.lower() for tok in bucket_var_tokens):
+                                    is_dense = len(sv) > 32 and sv == list(range(sv[0], sv[0] + len(sv)))
+                                    if not is_dense and "spec" not in ast.dump(stmt.value).lower():
+                                        capture_buckets.extend(x for x in sv if x > 0)
+                        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
+                            rhs = _safe_eval_int_or_list_ast(stmt.value, fn_env)
+                            lhs = fn_env.get(stmt.target.id)
+                            if isinstance(lhs, list) and isinstance(rhs, list):
+                                fn_env[stmt.target.id] = lhs + rhs
+                        elif isinstance(stmt, ast.Return) and stmt.value is not None:
+                            rv = _safe_eval_int_or_list_ast(stmt.value, fn_env)
+                            if isinstance(rv, list) and rv:
+                                is_dense = len(rv) > 32 and rv == list(range(rv[0], rv[0] + len(rv)))
+                                if not is_dense:
+                                    capture_buckets.extend(x for x in rv if x > 0)
+
+                # JIT / compile decorators
+                for dec in node.decorator_list:
+                    dec_txt = ""
+                    if isinstance(dec, ast.Attribute):
+                        dec_txt = f"{getattr(dec.value, 'id', '')}.{dec.attr}"
+                    elif isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute):
+                        dec_txt = f"{getattr(dec.func.value, 'id', '')}.{dec.func.attr}"
+                    elif isinstance(dec, ast.Name):
+                        dec_txt = dec.id
+                    if dec_txt in ("triton.jit", "tl.jit", "torch.compile", "jit"):
+                        key = (rel, node.name, dec_txt)
+                        if key not in seen_jit:
+                            seen_jit.add(key)
+                            jit_inventory.append({
+                                "kind": dec_txt,
+                                "name": node.name,
+                                "file": rel,
+                                "line": int(getattr(node, "lineno", 0)),
+                            })
+
+            # Inline torch.compile / load_inline calls
+            if isinstance(node, ast.Call):
+                call_txt = ""
+                if isinstance(node.func, ast.Attribute):
+                    call_txt = f"{getattr(node.func.value, 'id', '')}.{node.func.attr}"
+                elif isinstance(node.func, ast.Name):
+                    call_txt = node.func.id
+                if call_txt in ("torch.compile", "load_inline"):
+                    key = (rel, call_txt, int(getattr(node, "lineno", 0)))
+                    if key not in seen_jit:
+                        seen_jit.add(key)
+                        jit_inventory.append({
+                            "kind": call_txt,
+                            "name": call_txt,
+                            "file": rel,
+                            "line": int(getattr(node, "lineno", 0)),
+                        })
+
+        if ast_capture_mode and not capture_mode:
+            capture_mode = ast_capture_mode
+        elif not capture_mode:
+            if "full_decode_only" in code:
+                capture_mode = "full_decode_only"
+            elif "piecewise" in code and "cuda_graph_hook" in rel:
+                capture_mode = "piecewise"
+            elif "breakable" in code and "cuda_graph" in rel and "not implemented" not in low:
+                capture_mode = "breakable"
+
+    buckets = sorted({int(b) for b in capture_buckets if isinstance(b, int) and b > 0})
+    if not capture_mode:
+        capture_mode = "full_decode_only" if buckets else "unknown"
+    if not pad_strategy:
+        pad_strategy = "pad_to_next_bucket" if buckets else "none"
+
+    return {
+        "capture_mode": capture_mode,
+        "capture_buckets": buckets,
+        "pad_strategy": pad_strategy,
+        "replay_launch_overhead_cyc": 800 if capture_mode != "none" else None,
+        "eager_fallback_launch_overhead_cyc": 6000,
+        "fusion_passes": fusions,
+        "jit_inventory": jit_inventory,
+        "source_available": True,
+        "source_files": sorted(texts.keys()),
+        "disclosure": None,
+    }
+
+
 def write_symbolic_trace_csv(raw_rows: Sequence[Dict[str, Any]], out_path: str) -> str:
     """Write symbolic trace rows in the exact `seq,module,kind,op,inputs,outputs,source` CSV format."""
     parent = os.path.dirname(os.path.abspath(out_path))
@@ -1703,6 +2822,14 @@ def build_symbolic_execution_graph(
     dense_ops, moe_ops = translate_symbolic_rows_to_ops(
         raw_rows, params=params, model_spec=model_spec, topology=topo
     )
+    stream_event_graph = build_stream_event_graph(
+        raw_rows,
+        shared_expert_alt_stream=bool(params.get("shared_expert_alt_stream", False)),
+        tbo_enabled=bool(params.get("tbo_enabled", False)),
+        sbo_enabled=bool(params.get("sbo_enabled", False)),
+        pd_kv_layer_push=bool(params.get("pd_kv_layer_push", False)),
+    )
+    graph_capture_and_jit = extract_graph_capture_and_jit(src_path)
 
     # Supplement prefill / tail / MTP ops via AST call plans from the same source package
     ast_facts: Dict[str, Any] = {"available": False, "call_plans": {}, "call_plan_files": {}, "files": []}
@@ -1762,6 +2889,8 @@ def build_symbolic_execution_graph(
         "moe_layer_ops": moe_ops,
         "tail_ops": tail_ops,
         "mtp_draft_ops": mtp_ops,
+        "stream_event_graph": stream_event_graph,
+        "graph_capture_and_jit": graph_capture_and_jit,
     }
     if pf_dense:
         graph["prefill_dense_layer_ops"] = pf_dense

@@ -762,6 +762,21 @@ def build_framework_bundle(
         if dryrun_pack_dir:
             graph_source = "dryrun_pack"
 
+    # Propagate optional P1 stream_event_graph and graph_capture_and_jit into execution_graph
+    _pack_probe = pack_data.get("deepseek_exec_info") if isinstance(pack_data.get("deepseek_exec_info"), dict) else {}
+    for _opt_key in ("stream_event_graph", "graph_capture_and_jit"):
+        if not isinstance(exec_graph.get(_opt_key), dict):
+            for _src in (_pack_eg, _pack_probe, fw_profile):
+                if isinstance(_src, dict) and isinstance(_src.get(_opt_key), dict):
+                    exec_graph[_opt_key] = dict(_src[_opt_key])
+                    break
+        if isinstance(exec_graph.get(_opt_key), dict) and _opt_key not in fw_profile:
+            fw_profile[_opt_key] = dict(exec_graph[_opt_key])
+
+    prov["has_stream_event_graph"] = isinstance(exec_graph.get("stream_event_graph"), dict)
+    if isinstance(exec_graph.get("graph_capture_and_jit"), dict):
+        prov["capture_buckets_count"] = len(exec_graph["graph_capture_and_jit"].get("capture_buckets") or [])
+
     prov["graph_source"] = graph_source
     prov["execution_disclosures"] = _graph_execution_disclosures(
         prov, exec_graph, graph_source=graph_source, fw_profile=fw_profile, hbm_budget=hbm_budget

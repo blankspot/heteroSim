@@ -1209,6 +1209,10 @@ def _build_sglang_deepseek_image_graph(
         "tail_ops": tail_ops,
         "mtp_draft_ops": mtp_ops,
     }
+    if isinstance(info.get("stream_event_graph"), dict):
+        graph["stream_event_graph"] = dict(info["stream_event_graph"])
+    if isinstance(info.get("graph_capture_and_jit"), dict):
+        graph["graph_capture_and_jit"] = dict(info["graph_capture_and_jit"])
     if pf_dense:
         graph["prefill_dense_layer_ops"] = pf_dense
     if pf_moe:
@@ -1258,6 +1262,8 @@ def build_image_execution_graph(
     adapter: str = "auto",
     sglang_src: str = "",
     l4_context: Optional[Dict[str, Any]] = None,
+    stream_event_graph: Optional[Dict[str, Any]] = None,
+    graph_capture_and_jit: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build `execution_graph.json`-compatible graph via symbolic execution or AST adapter.
 
@@ -1283,6 +1289,10 @@ def build_image_execution_graph(
                 l4_context=l4_context,
             )
             if isinstance(sg, dict):
+                if isinstance(stream_event_graph, dict):
+                    sg["stream_event_graph"] = dict(stream_event_graph)
+                if isinstance(graph_capture_and_jit, dict):
+                    sg["graph_capture_and_jit"] = dict(graph_capture_and_jit)
                 return sg
         except Exception as exc:
             sym_err = f"{type(exc).__name__}: {exc}"
@@ -1292,12 +1302,27 @@ def build_image_execution_graph(
         deepseek_exec_info=deepseek_exec_info, parallel=parallel,
         gfx_arch=gfx_arch, topology=topology,
     )
-    if req != "auto":
-        fn = _GRAPH_ADAPTERS.get(req)
-        res = fn(**kwargs) if fn is not None else None
-        if isinstance(res, dict) and sym_err:
+
+    def _attach_optional(res: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not isinstance(res, dict):
+            return res
+        eff_seg = stream_event_graph
+        if not isinstance(eff_seg, dict) and isinstance(profile, dict):
+            eff_seg = profile.get("stream_event_graph")
+        if isinstance(eff_seg, dict):
+            res["stream_event_graph"] = dict(eff_seg)
+        eff_gcj = graph_capture_and_jit
+        if not isinstance(eff_gcj, dict) and isinstance(profile, dict):
+            eff_gcj = profile.get("graph_capture_and_jit")
+        if isinstance(eff_gcj, dict):
+            res["graph_capture_and_jit"] = dict(eff_gcj)
+        if sym_err:
             res.setdefault("image_graph", {})["symbolic_trace_fallback_reason"] = sym_err
         return res
+
+    if req != "auto":
+        fn = _GRAPH_ADAPTERS.get(req)
+        return _attach_optional(fn(**kwargs) if fn is not None else None)
     ordered = ["sglang_deepseek"] + [k for k in sorted(_GRAPH_ADAPTERS) if k != "sglang_deepseek"]
     for key in ordered:
         fn = _GRAPH_ADAPTERS.get(key)
@@ -1305,9 +1330,7 @@ def build_image_execution_graph(
             continue
         res = fn(**kwargs)
         if isinstance(res, dict):
-            if sym_err:
-                res.setdefault("image_graph", {})["symbolic_trace_fallback_reason"] = sym_err
-            return res
+            return _attach_optional(res)
     return None
 
 
