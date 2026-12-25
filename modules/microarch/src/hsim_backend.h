@@ -1,4 +1,4 @@
-// hsim_backend.h — Data-plane backend interface and CPU reference implementation (bit-exact with GpuBackend).
+// hsim_backend.h — Data-plane backend interface and CPU reference implementation.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -493,6 +493,7 @@ class FabricFeedbackBackend : public IMemBackend {
       info.addr = r.addr;
       info.is_atomic = is_at;
       info.vc = r.vc_class;
+      info.domain = r.domain;
       info.io_scale_x16 = r.io_scale_x16;
       auto am = atomic_meta_.find(r.gseq);
       if (am != atomic_meta_.end()) {
@@ -509,6 +510,9 @@ class FabricFeedbackBackend : public IMemBackend {
       if (it == req_info_.end()) continue;
       const ReqInfo info = it->second;
       req_info_.erase(it);
+      // Host PCIe & Switch SHARP domains (and self-addressed domain overrides) are priced directly
+      // inside CpuBackend; skip GPU-to-GPU TopologyFabric submission to avoid double charging.
+      if (info.domain == DOM_HOST || info.domain == DOM_SHARP || info.src == info.dst) continue;
       uint64_t fd = 0ull;
       const uint64_t submit_t = info.issue_t > 0 ? info.issue_t : (clock_ ? clock_->now() : (uint64_t)B);
       ensure_gpu_fab();
@@ -772,6 +776,7 @@ class FabricFeedbackBackend : public IMemBackend {
     bool is_atomic = false;
     bool if_unit = false;
     uint8_t vc = 0;
+    uint8_t domain = DOM_AUTO;
     uint16_t io_scale_x16 = 16;
   };
   Config c_;

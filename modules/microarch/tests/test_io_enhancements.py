@@ -271,6 +271,103 @@ class TestCppIoEnhancements(unittest.TestCase):
             self.assertGreater(rl_b.get("count", 0), 0)
             self.assertGreaterEqual(rl_b.get("dispersion", 0.0), 1.0)
 
+    def test_p0_sdma_src_local_hbm_read_contention(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            htr_zero = (
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                "  SDMA 0x0 0x30000000 65536 peer=1 vc=bulk\n"
+                "  LD 0x20000000 16 nt\n"
+                "  SDMA_QUIET\n  WAITCNT 0 -1\n  EXIT\n"
+                "ENDWAVE\nENDWG\n"
+            )
+            htr_src = (
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                "  SDMA 0x10000000 0x30000000 65536 peer=1 vc=bulk\n"
+                "  LD 0x20000000 16 nt\n"
+                "  SDMA_QUIET\n  WAITCNT 0 -1\n  EXIT\n"
+                "ENDWAVE\nENDWG\n"
+            )
+            m0 = self._run_htr(td, "sdma_zero.htr", htr_zero, ["--gpus", "2"])
+            m1 = self._run_htr(td, "sdma_src.htr", htr_src, ["--gpus", "2"])
+            self.assertEqual((m0.fabric_telemetry.get("sdma") or {}).get("src_read_lines", 0), 0)
+            self.assertEqual((m1.fabric_telemetry.get("sdma") or {}).get("src_read_lines", 0), 512)
+            self.assertGreater(m1.hbm, m0.hbm)
+            self.assertGreaterEqual(m1.cycles, m0.cycles)
+
+    def test_p0_wave_from_multi_peer_and_scale(self) -> None:
+        from modules.microarch.python.htr_memio_bridge import htr_to_streams
+
+        with tempfile.TemporaryDirectory() as td:
+            tpl_lines = "\n".join(
+                f"  ST 0x{0x10000000 + g * 0x10000:x} 2 sc0 grp={g}" for g in range(7)
+            )
+            htr = (
+                "TEMPLATE a2a_tpl\n"
+                f"{tpl_lines}\n"
+                "  WAITCNT 0 -1\n  EXIT\n"
+                "ENDTEMPLATE\n"
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\n"
+                "  WAVE_FROM a2a_tpl peers=1,2,3,4,5,6,7 scales=4.0,1.0,1.0,1.0,1.0,1.0,1.0\n"
+                "ENDWG\n"
+            )
+            p = os.path.join(td, "mp.htr")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(htr)
+            m = self._run_htr(td, "mp.htr", htr, ["--gpus", "8"])
+            # 1 group scaled 4x (8 lines) + 6 groups (2 lines each) = 20 remote lines
+            self.assertEqual(m.remote, 20)
+            ms, fs, summ = htr_to_streams(p, num_gpus=8)
+            self.assertEqual(summ["remote_ops"], 7)
+            self.assertEqual({msg.dst_gpu for msg in fs.messages}, {1, 2, 3, 4, 5, 6, 7})
+            self.assertEqual(fs.messages[0].size_bytes, 8 * 128)
+            self.assertEqual(fs.messages[1].size_bytes, 2 * 128)
+
+    def test_p0_explicit_regions_and_transport_domains(self) -> None:
+        from modules.microarch.python.htr_memio_bridge import htr_to_streams
+
+        with tempfile.TemporaryDirectory() as td:
+            htr_xgmi = (
+                "REGION 0x10000000 0x1000000 domain=xgmi gpu=1\n"
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                "  LD 0x10000000 2 sc0\n  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
+            )
+            htr_host = (
+                "REGION 0x10000000 0x1000000 domain=host gpu=0\n"
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                "  LD 0x10000000 2 sc0\n  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
+            )
+            htr_rdma = (
+                "REGION 0x10000000 0x1000000 domain=rdma gpu=1\n"
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                "  LD 0x10000000 2 sc0\n  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
+            )
+            htr_all = (
+                "REGION 0x10000000 0x100000 domain=xgmi gpu=1\n"
+                "REGION 0x20000000 0x100000 domain=host gpu=0\n"
+                "REGION 0x30000000 0x100000 domain=rdma gpu=1\n"
+                "REGION 0x40000000 0x100000 domain=sharp gpu=1\n"
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                "  LD 0x10000000 1 sc0\n"
+                "  LD 0x20000000 1 sc0\n"
+                "  LD 0x30000000 1 sc0\n"
+                "  LD 0x40000000 1 sc0\n"
+                "  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
+            )
+            mx = self._run_htr(td, "d_xgmi.htr", htr_xgmi, ["--gpus", "2"])
+            mh = self._run_htr(td, "d_host.htr", htr_host, ["--gpus", "2"])
+            mr = self._run_htr(td, "d_rdma.htr", htr_rdma, ["--gpus", "2"])
+            ma = self._run_htr(td, "d_all.htr", htr_all, ["--gpus", "2"])
+            self.assertLess(mx.cycles, mh.cycles)
+            self.assertLess(mh.cycles, mr.cycles)
+            dm = ma.fabric_telemetry.get("domains") or {}
+            self.assertEqual(dm.get("xgmi"), 1)
+            self.assertEqual(dm.get("host"), 1)
+            self.assertEqual(dm.get("rdma"), 1)
+            self.assertEqual(dm.get("sharp"), 1)
+            _, fs, summ = htr_to_streams(os.path.join(td, "d_all.htr"), num_gpus=2)
+            self.assertEqual([m.protocol for m in fs.messages], ["xgmi", "pcie", "rdma", "sharp"])
+            self.assertEqual(summ["domains"], {"xgmi": 1, "host": 1, "rdma": 1, "sharp": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

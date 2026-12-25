@@ -845,7 +845,7 @@ def main():
     default_cal = os.path.join(REPO_ROOT, "modules", "microarch", "config", "calibration.json")
     ap.add_argument("--bin", default=default_bin,
                     help="Path to compiled heterosim binary (used in --mode heterosim)")
-    ap.add_argument("--backend", choices=["cpu", "gpu"], default="cpu")
+    ap.add_argument("--backend", choices=["cpu"], default="cpu")
     ap.add_argument("--fidelity", choices=["fast", "cycle"], default="fast")
     ap.add_argument("--threads", type=int, default=0,
                     help="Microarch threads per sim (0=auto resource planner)")

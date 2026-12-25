@@ -1077,13 +1077,12 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                 onChange={(e) =>
                   onConfigChange({
                     ...config,
-                    backend: e.target.value === 'gpu' ? 'gpu' : 'cpu',
+                    backend: 'cpu',
                   })
                 }
                 className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
               >
                 <option value="cpu">cpu (heterosim_cpu OpenMP)</option>
-                <option value="gpu">gpu (heterosim_gpu)</option>
               </select>
             </div>
             <div>

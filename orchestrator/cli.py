@@ -60,7 +60,7 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     cal_grp = p.add_mutually_exclusive_group()
     cal_grp.add_argument("--no-cal", dest="no_cal", action="store_true", default=None, help="Force disable microarch calibration")
     cal_grp.add_argument("--with-cal", dest="no_cal", action="store_false", help="Enable microarch calibration (overrides config JSON)")
-    p.add_argument("--backend", default=None, choices=["cpu", "gpu"])
+    p.add_argument("--backend", default=None, choices=["cpu"])
     p.add_argument("--threads", type=int, default=None, help="OpenMP threads per microarch worker (0=auto)")
     p.add_argument("--workers", type=int, default=None, help="Concurrent microarch workers (0=auto)")
     p.add_argument("--cache-json", default=None)

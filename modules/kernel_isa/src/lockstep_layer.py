@@ -1295,6 +1295,7 @@ def lift_real_co_for_lockstep(
                             f.write(f"LOOP {emit_rep} {emit_lines * LINE_BYTES}\n")
                         peer_is_remote_node = is_multinode and ((peer // gpn) != (rank_r // gpn))
                         vc_tag = "bulk" if peer_is_remote_node else "lat"
+                        dom_tag = "rdma" if peer_is_remote_node else "xgmi"
                         if is_lead:
                             if peer_is_remote_node:
                                 internode_peer_ops += 1
@@ -1303,13 +1304,13 @@ def lift_real_co_for_lockstep(
                         if op == "ST":
                             f.write(
                                 f"ST 0x{base:x} {emit_lines} {int(ins.get('s0', -1))} {int(ins.get('s1', -1))} "
-                                f"{mods} peer={peer} vc={vc_tag} grp=2{pb}\n"
+                                f"{mods} peer={peer} vc={vc_tag} domain={dom_tag} grp=2{pb}\n"
                             )
                         else:
                             f.write(
                                 f"LD 0x{base:x} {emit_lines} {int(ins.get('dst', -1))} "
                                 f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))} "
-                                f"{mods} peer={peer} vc={vc_tag} grp=2{pb}\n"
+                                f"{mods} peer={peer} vc={vc_tag} domain={dom_tag} grp=2{pb}\n"
                             )
                         if emit_rep > 1:
                             f.write("ENDLOOP\n")
@@ -1397,12 +1398,13 @@ def lift_real_co_for_lockstep(
                         sym_off = va_bind["symm_stage_off"] + (p_idx * 32 * LINE_BYTES)
                         peer_is_remote_node = is_multinode and ((peer // gpn) != (r // gpn))
                         vc_tag = "bulk" if peer_is_remote_node else "lat"
+                        dom_tag = "rdma" if peer_is_remote_node else "xgmi"
                         if peer_is_remote_node:
                             internode_peer_ops += 1
                         else:
                             intranode_peer_ops += 1
                         f.write(
-                            f"ST 0x{sym_off:x} {p_lines} {store_mod} peer={peer} vc={vc_tag} grp=2\n".replace("  ", " ")
+                            f"ST 0x{sym_off:x} {p_lines} {store_mod} peer={peer} vc={vc_tag} domain={dom_tag} grp=2\n".replace("  ", " ")
                         )
                         lifted_peer_ops += 1
                     if pub_rep > 1:
@@ -1412,9 +1414,10 @@ def lift_real_co_for_lockstep(
                 f.write(f"{sync_fence}\n")
                 for peer in peers:
                     flag_peer_base = va_bind["flag_stage_off"] + (peer * 0x10000)
+                    sig_dom = "rdma" if (is_multinode and ((peer // gpn) != (r // gpn))) else "xgmi"
                     f.write(
                         f"ATOMIC 0x{flag_peer_base:x} 1 sc1 op=add dtype=i32 scope=system "
-                        f"peer={peer} signal=1 vc=lat\n"
+                        f"peer={peer} signal=1 vc=lat domain={sig_dom}\n"
                     )
                     lifted_signal_ops += 1
 
@@ -1473,9 +1476,10 @@ def lift_real_co_for_lockstep(
                             sym_off = va_bind["symm_stage_off"] + (p_idx * 32 * LINE_BYTES)
                             peer_is_remote_node = is_multinode and ((peer // gpn) != (r // gpn))
                             vc_tag = "bulk" if peer_is_remote_node else "lat"
+                            dom_tag = "rdma" if peer_is_remote_node else "xgmi"
                             if gat_rep > 1:
                                 f.write(f"LOOP {gat_rep} {recv_lines * LINE_BYTES}\n")
-                            f.write(f"LD 0x{sym_off:x} {recv_lines} sc0 peer={peer} vc={vc_tag} grp=2\n")
+                            f.write(f"LD 0x{sym_off:x} {recv_lines} sc0 peer={peer} vc={vc_tag} domain={dom_tag} grp=2\n")
                             if gat_rep > 1:
                                 f.write("ENDLOOP\n")
                             if is_lead:
@@ -1492,7 +1496,8 @@ def lift_real_co_for_lockstep(
                             sym_off = va_bind["symm_stage_off"] + (p_idx * 32 * LINE_BYTES)
                             peer_is_remote_node = is_multinode and ((peer // gpn) != (r // gpn))
                             vc_tag = "bulk" if peer_is_remote_node else "lat"
-                            f.write(f"LD 0x{sym_off:x} {gat_inst} sc0 peer={peer} vc={vc_tag} grp=2\n")
+                            dom_tag = "rdma" if peer_is_remote_node else "xgmi"
+                            f.write(f"LD 0x{sym_off:x} {gat_inst} sc0 peer={peer} vc={vc_tag} domain={dom_tag} grp=2\n")
                             if is_lead:
                                 lifted_peer_ops += 1
                                 if peer_is_remote_node:
@@ -1508,8 +1513,9 @@ def lift_real_co_for_lockstep(
                         sym_off = va_bind["symm_stage_off"] + ((len(peers) + p_idx) * 32 * LINE_BYTES)
                         peer_is_remote_node = is_multinode and ((peer // gpn) != (r // gpn))
                         vc_tag = "bulk" if peer_is_remote_node else "lat"
+                        dom_tag = "rdma" if peer_is_remote_node else "xgmi"
                         f.write(
-                            f"ST 0x{sym_off:x} {gat_inst} {store_mod} peer={peer} vc={vc_tag} grp=2\n".replace("  ", " ")
+                            f"ST 0x{sym_off:x} {gat_inst} {store_mod} peer={peer} vc={vc_tag} domain={dom_tag} grp=2\n".replace("  ", " ")
                         )
                     f.write(f"{sync_fence}\n")
                     f.write("WAITCNT 0 -1\n")
@@ -2059,8 +2065,10 @@ def lift_megamoe_v2_fused_stages(
                                 wm = max(0.5, min(2.0, float(row_w[peer]) / mean_w)) if peer < len(row_w) else 1.0
                                 pl = max(1, min(32, int(round(tile_inst_lines * wm))))
                                 sym_off = stage_sym_base + ((t_idx * R + p_idx) * 32 * LINE_BYTES)
-                                vc_tag = "bulk" if (is_multinode and ((peer // gpn) != (r // gpn))) else "lat"
-                                f.write(f"    ST 0x{sym_off:x} {pl} sc0 peer={peer} vc={vc_tag} grp=2\n")
+                                is_rn = is_multinode and ((peer // gpn) != (r // gpn))
+                                vc_tag = "bulk" if is_rn else "lat"
+                                dom_tag = "rdma" if is_rn else "xgmi"
+                                f.write(f"    ST 0x{sym_off:x} {pl} sc0 peer={peer} vc={vc_tag} domain={dom_tag} grp=2\n")
                                 lifted_peer_ops += 1
                             if tile_repeat > 1:
                                 f.write("    ENDLOOP\n")
@@ -2068,7 +2076,8 @@ def lift_megamoe_v2_fused_stages(
                             f.write("    FENCE scope=wg sem=rel\n")
                             for peer in peers:
                                 fo = _tile_flag_off(peer, t_idx)
-                                f.write(f"    ATOMIC 0x{fo:x} 1 sc1 op=add dtype=i32 scope=system peer={peer} signal=1 vc=lat\n")
+                                sig_dom = "rdma" if (is_multinode and ((peer // gpn) != (r // gpn))) else "xgmi"
+                                f.write(f"    ATOMIC 0x{fo:x} 1 sc1 op=add dtype=i32 scope=system peer={peer} signal=1 vc=lat domain={sig_dom}\n")
                                 lifted_signal_ops += 1
                     f.write("    WAITCNT 0 -1\n    EXIT\n  ENDWAVE\n")
                 f.write("ENDWG\n")

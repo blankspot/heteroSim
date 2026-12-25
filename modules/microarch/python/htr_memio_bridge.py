@@ -77,6 +77,8 @@ def _parse_inst_line(tok: List[str]) -> Optional[Dict[str, Any]]:
             "nlines": int(tok[2], 0) if len(tok) > 2 and "=" not in tok[2] else 1,
             "attrs": _attrs(tok[3:]),
         }
+    if head == "FENCE":
+        return {"op": "FENCE", "addr": 0, "nlines": 0, "attrs": _attrs(tok[1:])}
     if head == "ADDRSTREAM":
         # ADDRSTREAM [peer=P] addr0 addr1 ...
         attrs: Dict[str, str] = {}
@@ -96,14 +98,20 @@ def _expand_wave_ops(
     *,
     wave_peer: Optional[str] = None,
     offs: Optional[Dict[int, int]] = None,
+    grp_peers: Optional[Dict[int, str]] = None,
+    grp_scales: Optional[Dict[int, float]] = None,
+    regions: Optional[List[Dict[str, Any]]] = None,
     max_expand_iters: int = 64,
 ) -> List[Dict[str, Any]]:
-    """Expand LOOP/ENDLOOP and ADDRSTREAM into flat memory/SDMA operations."""
+    """Expand LOOP/ENDLOOP, ADDRSTREAM, REGION, and 8-group WAVE_FROM bindings into flat ops."""
     expanded: List[Dict[str, Any]] = []
     addr_stream: List[int] = []
     addr_stream_peer: Optional[str] = None
     addr_idx = 0
     off_map = offs or {}
+    gpeer_map = grp_peers or {}
+    gscale_map = grp_scales or {}
+    reg_list = regions or []
     va_mask = (1 << GPU_SHIFT) - 1
 
     def _emit_one(ins: Dict[str, Any], loop_off: int) -> None:
@@ -114,11 +122,19 @@ def _expand_wave_ops(
             addr_stream_peer = (ins.get("attrs") or {}).get("peer")
             addr_idx = 0
             return
+        if op == "FENCE":
+            expanded.append(dict(ins))
+            return
         attrs = dict(ins.get("attrs") or {})
         base_addr = int(ins.get("addr", 0))
-        # Apply optional template off0..off3 shift using local VA mask so offsets never bleed into GPU bits
-        region = (base_addr >> 32) & 0x3
-        t_off = off_map.get(region, 0)
+        grp_val: Optional[int] = None
+        if "grp" in attrs:
+            try:
+                grp_val = max(0, min(7, int(attrs["grp"], 0)))
+            except ValueError:
+                grp_val = None
+        region_idx = grp_val if grp_val is not None else ((base_addr >> 32) & 0x7)
+        t_off = off_map.get(region_idx, 0)
         if op in VMEM_OPS and addr_stream and addr_idx < len(addr_stream):
             eff_addr = addr_stream[addr_idx]
             addr_idx += 1
@@ -128,9 +144,22 @@ def _expand_wave_ops(
             hi = base_addr & ~va_mask
             lo = (base_addr + t_off + loop_off) & va_mask
             eff_addr = hi | lo
-        if "peer" not in attrs and wave_peer is not None:
+        if grp_val is not None and grp_val in gpeer_map:
+            attrs["peer"] = gpeer_map[grp_val]
+        elif "peer" not in attrs and wave_peer is not None:
             attrs["peer"] = wave_peer
+        local_va = eff_addr & va_mask
+        if "domain" not in attrs and reg_list:
+            for reg in reg_list:
+                if reg["base"] <= local_va < reg["base"] + reg["size"]:
+                    if reg.get("domain"):
+                        attrs["domain"] = reg["domain"]
+                    if "peer" not in attrs and reg.get("gpu") is not None:
+                        attrs["peer"] = str(reg["gpu"])
+                    break
         rec = dict(ins)
+        if grp_val is not None and grp_val in gscale_map and op in ("LD", "ST", "ASYNC"):
+            rec["nlines"] = max(1, int(round(max(1, int(ins.get("nlines", 1))) * gscale_map[grp_val])))
         rec["addr"] = eff_addr
         rec["attrs"] = attrs
         expanded.append(rec)
@@ -173,6 +202,7 @@ def parse_htr(path: str) -> List[Dict[str, Any]]:
     cur_template: Optional[List[Dict[str, Any]]] = None
     cur_wg: Optional[Dict[str, Any]] = None
     cur_wave: Optional[List[Dict[str, Any]]] = None
+    regions: List[Dict[str, Any]] = []
     with open(path, "r", encoding="utf-8") as f:
         for raw in f:
             line = raw.split("#", 1)[0].strip()
@@ -180,7 +210,15 @@ def parse_htr(path: str) -> List[Dict[str, Any]]:
                 continue
             tok = line.split()
             head = tok[0]
-            if head == "TEMPLATE" and len(tok) > 1:
+            if head == "REGION" and len(tok) >= 3:
+                ra = _attrs(tok[3:])
+                regions.append({
+                    "base": _u64(tok[1]),
+                    "size": _u64(tok[2]),
+                    "domain": ra.get("domain", ""),
+                    "gpu": int(ra["gpu"], 0) if "gpu" in ra else None,
+                })
+            elif head == "TEMPLATE" and len(tok) > 1:
                 cur_template = []
                 templates[tok[1]] = cur_template
             elif head == "ENDTEMPLATE":
@@ -191,6 +229,7 @@ def parse_htr(path: str) -> List[Dict[str, Any]]:
                     "gpu": int(a.get("gpu", 0)),
                     "xcd": int(a.get("xcd", 0)),
                     "granularity": a.get("granularity", "fine"),
+                    "io_scale": float(a.get("io_scale", 1.0)),
                     "waves": [],
                 }
                 workgroups.append(cur_wg)
@@ -200,19 +239,44 @@ def parse_htr(path: str) -> List[Dict[str, Any]]:
                 cur_wave = []
             elif head == "ENDWAVE":
                 if cur_wg is not None and cur_wave is not None:
-                    cur_wg["waves"].append(_expand_wave_ops(cur_wave))
+                    cur_wg["waves"].append(_expand_wave_ops(cur_wave, regions=regions))
                 cur_wave = None
             elif head == "WAVE_FROM" and len(tok) > 1:
                 if cur_wg is not None:
                     tname = tok[1]
                     a = _attrs(tok[2:])
                     offs: Dict[int, int] = {}
+                    grp_peers: Dict[int, str] = {}
+                    grp_scales: Dict[int, float] = {}
+                    if "offs" in a:
+                        for j, item in enumerate(x.strip() for x in a["offs"].split(",") if x.strip()):
+                            if j < 8:
+                                offs[j] = _u64(item)
+                    if "peers" in a:
+                        for j, item in enumerate(x.strip() for x in a["peers"].split(",") if x.strip()):
+                            if j < 8:
+                                grp_peers[j] = item
+                    if "scales" in a:
+                        for j, item in enumerate(x.strip() for x in a["scales"].split(",") if x.strip()):
+                            if j < 8:
+                                grp_scales[j] = max(0.0625, float(item))
                     for k, v in a.items():
                         if k.startswith("off") and k[3:].isdigit():
                             offs[int(k[3:])] = _u64(v)
+                        elif k.startswith("peer") and k[4:].isdigit():
+                            grp_peers[int(k[4:])] = v
+                        elif k.startswith("scale") and k[5:].isdigit():
+                            grp_scales[int(k[5:])] = max(0.0625, float(v))
                     tpl_ops = templates.get(tname, [])
                     cur_wg["waves"].append(
-                        _expand_wave_ops(tpl_ops, wave_peer=a.get("peer"), offs=offs)
+                        _expand_wave_ops(
+                            tpl_ops,
+                            wave_peer=a.get("peer"),
+                            offs=offs,
+                            grp_peers=grp_peers,
+                            grp_scales=grp_scales,
+                            regions=regions,
+                        )
                     )
             elif head == "LOOP":
                 target = cur_template if cur_template is not None else cur_wave
@@ -247,10 +311,12 @@ def htr_to_streams(path: str,
     messages: List[FabricMessage] = []
     summary: Dict[str, Any] = {
         "workgroups": len(wgs),
-        "vmem_ops": 0, "remote_ops": 0, "local_ops": 0, "sdma_ops": 0,
+        "vmem_ops": 0, "remote_ops": 0, "local_ops": 0, "sdma_ops": 0, "fences": 0,
         "atomics": 0, "system_scope_atomics": 0, "downgraded_atomics": 0,
         "unsupported_if_atomics": 0, "signal_writes": 0, "truncated": False,
+        "domains": {},
     }
+    _dom_proto = {"rdma": "rdma", "host": "pcie", "sharp": "sharp", "xgmi": "xgmi"}
     rid = 0
     mid = 0
     for wi, wg in enumerate(wgs):
@@ -258,18 +324,26 @@ def htr_to_streams(path: str,
         xcd = int(wg["xcd"])
         die = f"gpu{gpu}-xcd{xcd}"
         coarse = str(wg.get("granularity", "fine")) == "coarse"
+        io_scale = max(1.0, float(wg.get("io_scale", 1.0)))
         for wv, wave in enumerate(wg["waves"]):
             for ins in wave:
                 op = ins["op"]
                 a = ins["attrs"]
+                dom = str(a.get("domain") or "").lower().strip()
+                eff_proto = _dom_proto.get(dom, protocol)
+                if op == "FENCE":
+                    summary["fences"] += 1
+                    continue
                 if op == "SDMA":
                     dst = _u64(a["peer"]) if "peer" in a else ((ins["addr"] >> GPU_SHIFT) % max(1, num_gpus))
                     summary["sdma_ops"] += 1
-                    if dst != gpu:
+                    if dom:
+                        summary["domains"][dom] = summary["domains"].get(dom, 0) + 1
+                    if dst != gpu or dom in ("rdma", "host", "sharp"):
                         messages.append(FabricMessage(
                             msg_id=f"sdma{wi}_{wv}_{mid}", comm_id="htr", src_gpu=gpu, dst_gpu=dst,
-                            size_bytes=int(ins["bytes"]), protocol=protocol, kind="data",
-                            metadata={"transport": "sdma", "htr_op": "SDMA"},
+                            size_bytes=int(round(int(ins["bytes"]) * io_scale)), protocol=eff_proto, kind="data",
+                            metadata={"transport": "sdma", "htr_op": "SDMA", "domain": dom or "auto", "vc": a.get("vc", "bulk"), "io_scale": io_scale},
                         ))
                         mid += 1
                     if "signal" in a:
@@ -287,8 +361,10 @@ def htr_to_streams(path: str,
                     local_va = addr & ((1 << GPU_SHIFT) - 1)
                 nlines = max(1, int(ins["nlines"]))
                 stride = int(str(a.get("stride", 1)), 0)
-                nbytes = nlines * LINE_BYTES
-                remote = dst != gpu
+                nbytes = int(round(nlines * LINE_BYTES * io_scale))
+                remote = (dom in ("rdma", "host", "sharp")) or (dom != "local" and dst != gpu)
+                if dom:
+                    summary["domains"][dom] = summary["domains"].get(dom, 0) + 1
                 if remote:
                     summary["remote_ops"] += 1
                 else:
@@ -303,6 +379,7 @@ def htr_to_streams(path: str,
                 atomic_op = "add"
                 meta: Dict[str, Any] = {
                     "address": local_va, "htr_op": op, "wg": wi, "wave": wv, "stride_lines": stride,
+                    "domain": dom or "auto", "vc": a.get("vc", "lat"), "io_scale": io_scale,
                 }
                 if op == "ATOMIC":
                     summary["atomics"] += 1
@@ -344,8 +421,8 @@ def htr_to_streams(path: str,
                 if remote:
                     messages.append(FabricMessage(
                         msg_id=f"m{wi}_{wv}_{mid}", comm_id="htr", src_gpu=gpu, dst_gpu=dst,
-                        size_bytes=nbytes, protocol=protocol, kind="memory",
-                        metadata={"htr_op": op, "addr": local_va, "scope": a.get("scope", "device")},
+                        size_bytes=nbytes, protocol=eff_proto, kind="memory",
+                        metadata={"htr_op": op, "addr": local_va, "scope": a.get("scope", "device"), "domain": dom or "auto", "vc": a.get("vc", "lat")},
                     ))
                     mid += 1
             if summary["truncated"]:

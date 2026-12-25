@@ -308,8 +308,8 @@ def run_sim(bin_path, trace_path, backend="cpu", extra_args=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True, help="Path to heterosim_cpu or heterosim_gpu binary")
-    ap.add_argument("--backend", default="cpu", choices=["cpu", "gpu", "both"])
+    ap.add_argument("--bin", required=True, help="Path to heterosim_cpu binary")
+    ap.add_argument("--backend", default="cpu", choices=["cpu"])
     ap.add_argument("--label", default="HeteroSim")
     args = ap.parse_args()
 

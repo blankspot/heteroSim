@@ -2397,9 +2397,9 @@ def main():
     ap.add_argument("--htr-peer-attr", action="store_true",
                     help="Emit remote LD/ST/ATOMIC as local VA + `peer=<gpu>` instead of baking `gpu << 40` into the address")
     ap.add_argument("--grid-dim", default="", help="Optional Gx,Gy,Gz logical grid shape for --sharing-mode")
-    ap.add_argument("--run", default="", help="Optional path to heterosim_cpu/heterosim_gpu binary to execute the generated .htr trace")
+    ap.add_argument("--run", default="", help="Optional path to heterosim_cpu binary to execute the generated .htr trace")
     ap.add_argument("--arch", default="mi300x-hf")
-    ap.add_argument("--backend", default="cpu", choices=["cpu", "gpu"])
+    ap.add_argument("--backend", default="cpu", choices=["cpu"])
     ap.add_argument("--threads", type=int, default=4)
     args = ap.parse_args()
 

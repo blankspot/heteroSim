@@ -826,19 +826,6 @@ export function validateSimulationConfig(
     });
   }
 
-  if (cfg.backend === 'gpu') {
-    issues.push({
-      id: 'l1-gpu-backend-warn',
-      severity: 'warning',
-      category: 'simulator_limit',
-      layer: 'l1',
-      title: 'CUDA/ROCm GPU backend requested',
-      detail: 'This host environment typically runs heterosim_cpu. Switch backend to cpu unless heterosim_gpu is built on a GPU host.',
-      fixLabel: 'Switch to cpu',
-      fixPatch: { backend: 'cpu' },
-    });
-  }
-
   if (cfg.no_cal && cfg.modes.microarch === 'fast' && cfg.modes.kernel_isa === 'cycle') {
     issues.push({
       id: 'l1-nocal-fast',

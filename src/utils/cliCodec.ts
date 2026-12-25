@@ -668,7 +668,7 @@ export function parseOrchestratorCli(
         break;
       }
       case '--backend': {
-        if (val === 'cpu' || val === 'gpu') {
+        if (val === 'cpu') {
           next.backend = val;
           appliedFlags.push(flag);
         }

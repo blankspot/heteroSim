@@ -60,7 +60,7 @@ static std::vector<std::vector<Inst>> gen_attention_like(const Config& c, int kv
           t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, blk(Kr, j + 1), lines_per_wave));
           t.push_back(mk(OP_CP_ASYNC, -1, -1, -1, blk(Vr, j + 1), lines_per_wave));
         }
-        t.push_back(mk(OP_CP_WAIT, -1, -1, -1, 0, 1, more ? 2 : 0));
+        t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(more ? 2u : 0u, WAIT_NONE, WAIT_NONE)));
         t.push_back(mk(OP_LDS, 1, -1, -1, 0, 1, 1));
         t.push_back(mk(OP_LDS, 2, -1, -1, 0, 1, 32));
         if (c.isa) t.push_back(mk(OP_WAITCNT, -1, -1, -1, 0, 1, waitcnt_aux(WAIT_NONE, 0)));
@@ -458,9 +458,16 @@ static void print_p2a(const Stats& s) {
                 (unsigned long long)s.ev_timeouts, (unsigned long long)s.ev_polls,
                 (unsigned long long)s.signal_writes, (unsigned long long)s.stall_event);
   if (s.sdma_ops)
-    std::printf("  [SDMA] ops=%llu bytes=%llu stall_cycles=%llu\n",
+    std::printf("  [SDMA] ops=%llu bytes=%llu src_read_lines=%llu stall_cycles=%llu\n",
                 (unsigned long long)s.sdma_ops, (unsigned long long)s.sdma_bytes,
+                (unsigned long long)s.sdma_src_read_lines,
                 (unsigned long long)s.sdma_stall_cycles);
+  if (s.dom_xgmi_reqs || s.dom_rdma_reqs || s.dom_host_reqs || s.dom_sharp_reqs)
+    std::printf("  [Domains] xgmi=%llu rdma=%llu host=%llu sharp=%llu | rdma_bytes=%llu host_bytes=%llu sharp_bytes=%llu\n",
+                (unsigned long long)s.dom_xgmi_reqs, (unsigned long long)s.dom_rdma_reqs,
+                (unsigned long long)s.dom_host_reqs, (unsigned long long)s.dom_sharp_reqs,
+                (unsigned long long)s.dom_rdma_bytes, (unsigned long long)s.dom_host_bytes,
+                (unsigned long long)s.dom_sharp_bytes);
   if (s.sdma_ctrl_cycles || s.sdma_sched_cycles || s.sdma_copy_cycles || s.sdma_sync_cycles ||
       s.sdma_bcst_ops || s.sdma_atomic_ops)
     std::printf("  [SDMAStages] ctrl=%llu sched=%llu copy=%llu sync=%llu | bcst=%llu atomic=%llu\n",
@@ -1561,7 +1568,7 @@ static void print(const char* name, const Config& c, const Stats& s, double ms) 
 int main(int argc, char** argv) {
   Config c;
   int kv = 16, remote = 4, threads = 0, mfma = -1, ctas = 0;
-  std::string backend = "both", bench, workload = "attn", trace_path, addr_trace_path, cal_file, arch_override_json;
+  std::string backend = "cpu", bench, workload = "attn", trace_path, addr_trace_path, cal_file, arch_override_json;
   std::string io_stream_path, io_out_path, io_fidelity = "flow";
   long long io_max_packets = -1;
   std::string cosim_stream_path, cosim_out_path, fabric_spec, fabric_topology_path, signal_events_path, routing_plan_path;
@@ -1584,7 +1591,7 @@ int main(int argc, char** argv) {
       "Core options:\n"
       "  -h, --help                Show this help and exit\n"
       "  --arch <preset>           toy|mi300x[-hf|-8g]|mi325x[-hf|-8g]|mi350x[-hf|-8g]|mi355x[-hf|-8g]\n"
-      "  --backend <cpu|gpu|both>  Execution backend (default: both)\n"
+      "  --backend <cpu>           Execution backend (default: cpu)\n"
       "  --fidelity <fast|cycle>   Execution fidelity mode (default: fast)\n"
       "  --policy <gto|lrr>        Wavefront scheduling policy (default: gto)\n"
       "  --workload <name>         attn|fmha|mla|gemm|moe|moe-decode|moe-prefill (default: attn)\n"
@@ -1733,8 +1740,8 @@ int main(int argc, char** argv) {
       else { std::fprintf(stderr, "unknown policy '%s' (expected: gto|lrr)\n", vs.c_str()); return 1; }
     }
     else if (k == "--backend") {
-      if (vs != "cpu" && vs != "gpu" && vs != "both") {
-        std::fprintf(stderr, "unknown backend '%s' (expected: cpu|gpu|both)\n", vs.c_str()); return 1;
+      if (vs != "cpu") {
+        std::fprintf(stderr, "unknown backend '%s' (expected: cpu)\n", vs.c_str()); return 1;
       }
       backend = vs;
     }
@@ -1999,8 +2006,8 @@ int main(int argc, char** argv) {
     return last_s;
   };
 
-  Stats cpu_s, gpu_s;
-  bool have_cpu = false, have_gpu = false;
+  Stats cpu_s;
+  bool have_cpu = false;
   CycleFabricConfig fc;
   const bool fabric_on = !fabric_spec.empty() || !fabric_topology_path.empty();
   std::unique_ptr<TopologyFabric> topo_fabric;
@@ -2033,6 +2040,7 @@ int main(int argc, char** argv) {
     std::printf("Loaded %zu fabric routes from %s (dcqcn=%d pfc=%d)\n", topo_fabric->route_count(),
                 fabric_topology_path.c_str(), (int)topo_fabric->params().dcqcn,
                 (int)topo_fabric->params().pfc);
+    c.fabric_topo_en = 1;
     // The route table already evaluates the per-(src,dst) xGMI / PCIe-NIC-Leaf-Spine hops, so the
     // in-core aggregate xGMI link model would double count them.  Keep both only on explicit request.
     if (!xgmi_explicit && c.xgmi_en) {
@@ -2155,34 +2163,5 @@ int main(int argc, char** argv) {
     }
     have_cpu = true;
   }
-#ifdef HSIM_WITH_CUDA
-  if (backend == "gpu" || backend == "both") {
-    std::unique_ptr<IMemBackend> be;
-    if (fabric_on) {
-      static SharedCycleClock gpu_sclk;
-      gpu_sclk = SharedCycleClock{};
-      gpu_sclk.freq_ghz = c.freq_ghz;
-      g_shared_clock = &gpu_sclk;
-      auto fb = std::unique_ptr<FabricFeedbackBackend>(new FabricFeedbackBackend(
-          c, make_gpu_backend(c), g_shared_clock, fc));
-      if (topo_fabric) fb->set_topology_fabric(topo_fabric.get());
-      g_fabric_backend = fb.get();
-      be = std::move(fb);
-    } else {
-      be = make_gpu_backend(c);
-    }
-    gpu_s = run_backend(be.get());
-    have_gpu = true;
-  }
-#else
-  if (backend == "gpu") { std::fprintf(stderr, "ERROR: --backend gpu requires CUDA build (run `make gpu` with nvcc -arch=sm_89).\n"); return 2; }
-  if (backend != "cpu") std::printf("(CPU-only build: GPU backend skipped; run `make gpu` for RTX 4060 acceleration)\n");
-#endif
-  if (have_cpu && have_gpu) {
-    auto diffs = cpu_s.diff(gpu_s);
-    std::printf("\nCPU vs GPU bit-exact check: %s\n", diffs.empty() ? "PASS" : "FAIL");
-    for (const auto& d : diffs) std::fprintf(stderr, "  DIFF: %s\n", d.c_str());
-    return diffs.empty() ? 0 : 3;
-  }
-  return 0;
+  return have_cpu ? 0 : 1;
 }

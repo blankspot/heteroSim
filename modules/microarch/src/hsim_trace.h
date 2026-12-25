@@ -55,6 +55,33 @@ inline void apply_mem_modifier(const std::string& s, uint32_t& stride, uint8_t& 
   else if (s.rfind("stride=", 0) == 0) stride = (uint32_t)parse_i32(s.substr(7));
 }
 
+inline MemDomain parse_mem_domain(const std::string& s) {
+  if (s == "local") return DOM_LOCAL;
+  if (s == "xgmi") return DOM_XGMI;
+  if (s == "rdma") return DOM_RDMA;
+  if (s == "host") return DOM_HOST;
+  if (s == "sharp") return DOM_SHARP;
+  return DOM_AUTO;
+}
+
+inline void apply_region_and_domain(Inst& ins, int& peer, bool explicit_vc,
+                                    const std::vector<AddrRegion>& regions, int gpu_shift) {
+  const uint64_t va_mask = (gpu_shift >= 64) ? ~0ull : ((1ull << gpu_shift) - 1ull);
+  const uint64_t local_va = ins.addr & va_mask;
+  if (ins.domain() == DOM_AUTO && !regions.empty()) {
+    for (const auto& reg : regions) {
+      if (local_va >= reg.base && local_va < reg.base + reg.size) {
+        if (reg.domain != DOM_AUTO) ins.set_domain((MemDomain)reg.domain);
+        if (peer < 0 && reg.gpu >= 0) peer = (int)reg.gpu;
+        break;
+      }
+    }
+  }
+  if (ins.domain() == DOM_RDMA && !explicit_vc) {
+    ins.set_vc_class(1u);
+  }
+}
+
 // Add `off` to the intra-GPU VA of `a` without carrying into the `gpu << gpu_shift` home-GPU field,
 // so template / loop offsets never corrupt the peer GPU of a remote LD/ST/ATOMIC.
 inline uint64_t fold_remote_addr(uint64_t a, uint64_t off, int gpu_shift) {
@@ -111,24 +138,39 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
   grid.clear();
 
   struct PendingFixup { size_t inst_idx = 0; std::string label; BranchMode mode = BR_PROB; uint8_t field = 0; };
+  struct LoopFrame { size_t start_pc = 0; int count = 0; uint64_t stride = 0; bool skipping = false; };
   // field: 0 = aux (branch_aux), 1 = claim_lbl0, 2 = claim_lbl1, 3 = claim_lbl2
-  auto patch_fixup = [](Inst& ins, const PendingFixup& fx, uint32_t tgt) {
-    if (fx.field == 1) ins.claim_lbl0 = tgt;
-    else if (fx.field == 2) ins.claim_lbl1 = tgt;
-    else if (fx.field == 3) ins.claim_lbl2 = tgt;
-    else ins.aux = branch_aux(tgt, fx.mode);
+  auto patch_fixup = [](Inst& ins, std::vector<InstExt>& exts, const PendingFixup& fx, uint32_t tgt) {
+    if (fx.field >= 1 && fx.field <= 3) {
+      if (ins.ext_idx < 0) { ins.ext_idx = (int32_t)exts.size(); exts.emplace_back(); }
+      InstExt& ex = exts[(size_t)ins.ext_idx];
+      if (fx.field == 1) ex.claim_lbl0 = tgt;
+      else if (fx.field == 2) ex.claim_lbl1 = tgt;
+      else ex.claim_lbl2 = tgt;
+    } else {
+      ins.aux = branch_aux(tgt, fx.mode);
+    }
   };
   bool in_wg = false, in_wave = false, in_template = false;
   std::string cur_template_name;
   Workgroup cur_wg;
   std::vector<Inst> cur_wave;
+  std::vector<InstExt> cur_wave_exts;
   std::vector<uint8_t> cur_wave_grps;
   std::vector<uint64_t> cur_wave_addrs;
+  std::vector<AddrRegion> regions;
+  std::vector<LoopFrame> loop_stack;
   std::unordered_map<std::string, size_t> labels;
   std::vector<PendingFixup> fixups;
   std::unordered_map<std::string, std::shared_ptr<WaveTemplate>> templates;
 
+  auto is_skipping = [&]() { return !loop_stack.empty() && loop_stack.back().skipping; };
+  auto attach_ext = [&](Inst& ins, const InstExt& ext) {
+    ins.ext_idx = (int32_t)cur_wave_exts.size();
+    cur_wave_exts.push_back(ext);
+  };
   auto emit = [&](const Inst& inst, uint8_t grp = 255) {
+    if (is_skipping()) return;
     cur_wave.push_back(inst);
     if (in_template) cur_wave_grps.push_back(grp);
   };
@@ -146,6 +188,18 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
     if (tok == "HEADER") {
       // Optional trace-level metadata line (e.g. `HEADER waves_per_wg=8`)
       continue;
+    } else if (tok == "REGION") {
+      // REGION <base> <size> [domain=<local|xgmi|rdma|host|sharp>] [gpu=<g>]
+      AddrRegion reg;
+      std::string a1, a2, kv;
+      if (iss >> a1) reg.base = parse_u64(a1);
+      if (iss >> a2) reg.size = parse_u64(a2);
+      while (iss >> kv) {
+        if (kv.rfind("domain=", 0) == 0) reg.domain = (uint8_t)parse_mem_domain(kv.substr(7));
+        else if (kv.rfind("gpu=", 0) == 0) reg.gpu = (int16_t)parse_i32(kv.substr(4));
+      }
+      if (reg.size > 0) regions.push_back(reg);
+      continue;
     } else if (tok == "TEMPLATE") {
       if (!(iss >> cur_template_name)) {
         std::fprintf(stderr, "%s:%d: TEMPLATE missing name\n", path.c_str(), lineno);
@@ -153,8 +207,10 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
       }
       in_template = true;
       cur_wave.clear();
+      cur_wave_exts.clear();
       cur_wave_grps.clear();
       cur_wave_addrs.clear();
+      loop_stack.clear();
       labels.clear();
       fixups.clear();
     } else if (tok == "ENDTEMPLATE") {
@@ -168,10 +224,11 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
             std::fprintf(stderr, "%s:%d: undefined CFG label '%s'\n", path.c_str(), lineno, fx.label.c_str());
             return false;
           }
-          patch_fixup(cur_wave[fx.inst_idx], fx, (uint32_t)it->second);
+          patch_fixup(cur_wave[fx.inst_idx], cur_wave_exts, fx, (uint32_t)it->second);
         }
         auto wt = std::make_shared<WaveTemplate>();
         wt->insts = std::move(cur_wave);
+        wt->exts = std::move(cur_wave_exts);
         wt->addr_grps = std::move(cur_wave_grps);
         templates[cur_template_name] = std::move(wt);
       }
@@ -188,24 +245,66 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
         std::fprintf(stderr, "%s:%d: unknown TEMPLATE '%s'\n", path.c_str(), lineno, tname.c_str());
         return false;
       }
-      uint64_t offs[4] = {0, 0, 0, 0};
+      uint64_t offs[WaveBinding::kMaxGrps] = {0, 0, 0, 0, 0, 0, 0, 0};
+      int16_t grp_peers[WaveBinding::kMaxGrps] = {-1, -1, -1, -1, -1, -1, -1, -1};
+      uint16_t grp_scale_x16[WaveBinding::kMaxGrps] = {16, 16, 16, 16, 16, 16, 16, 16};
       uint64_t flag_off = 0;
       int wave_peer = -1;
+      auto split_csv = [](const std::string& raw) {
+        std::vector<std::string> out;
+        std::stringstream ss(raw);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+          if (!item.empty()) out.push_back(item);
+        }
+        return out;
+      };
+      auto to_scale_x16 = [](const std::string& raw) -> uint16_t {
+        double v = std::strtod(raw.c_str(), nullptr);
+        if (v <= 0.0) return 16u;
+        long long q = std::llround(v * 16.0);
+        if (q < 1) q = 1;
+        if (q > 65535) q = 65535;
+        return (uint16_t)q;
+      };
       std::string kv;
       while (iss >> kv) {
-        if (kv.rfind("off0=", 0) == 0) offs[0] = parse_u64(kv.substr(5));
-        else if (kv.rfind("off1=", 0) == 0) offs[1] = parse_u64(kv.substr(5));
-        else if (kv.rfind("off2=", 0) == 0) offs[2] = parse_u64(kv.substr(5));
-        else if (kv.rfind("off3=", 0) == 0) offs[3] = parse_u64(kv.substr(5));
-        else if (kv.rfind("flag_off=", 0) == 0) flag_off = parse_u64(kv.substr(9));
-        else if (kv.rfind("peer=", 0) == 0) wave_peer = parse_i32(kv.substr(5));
+        if (kv.rfind("offs=", 0) == 0) {
+          auto items = split_csv(kv.substr(5));
+          for (size_t j = 0; j < items.size() && j < (size_t)WaveBinding::kMaxGrps; ++j)
+            offs[j] = parse_u64(items[j]);
+        } else if (kv.rfind("peers=", 0) == 0) {
+          auto items = split_csv(kv.substr(6));
+          for (size_t j = 0; j < items.size() && j < (size_t)WaveBinding::kMaxGrps; ++j)
+            grp_peers[j] = (int16_t)parse_i32(items[j]);
+        } else if (kv.rfind("scales=", 0) == 0) {
+          auto items = split_csv(kv.substr(7));
+          for (size_t j = 0; j < items.size() && j < (size_t)WaveBinding::kMaxGrps; ++j)
+            grp_scale_x16[j] = to_scale_x16(items[j]);
+        } else if (kv.rfind("off", 0) == 0 && kv.size() > 4 && kv[3] >= '0' && kv[3] <= '7' && kv[4] == '=') {
+          offs[kv[3] - '0'] = parse_u64(kv.substr(5));
+        } else if (kv.rfind("peer", 0) == 0 && kv.size() > 5 && kv[4] >= '0' && kv[4] <= '7' && kv[5] == '=') {
+          grp_peers[kv[4] - '0'] = (int16_t)parse_i32(kv.substr(6));
+        } else if (kv.rfind("scale", 0) == 0 && kv.size() > 6 && kv[5] >= '0' && kv[5] <= '7' && kv[6] == '=') {
+          grp_scale_x16[kv[5] - '0'] = to_scale_x16(kv.substr(7));
+        } else if (kv.rfind("flag_off=", 0) == 0) {
+          flag_off = parse_u64(kv.substr(9));
+        } else if (kv.rfind("peer=", 0) == 0) {
+          wave_peer = parse_i32(kv.substr(5));
+        }
       }
       if (in_wg) {
         WaveBinding wb;
-        for (int j = 0; j < 4; ++j) wb.offs[j] = offs[j];
+        bool any_grp = false;
+        for (int j = 0; j < WaveBinding::kMaxGrps; ++j) {
+          wb.offs[j] = offs[j];
+          wb.grp_peers[j] = grp_peers[j];
+          wb.grp_scale_x16[j] = grp_scale_x16[j];
+          if (offs[j] != 0 || grp_peers[j] >= 0 || grp_scale_x16[j] != 16u) any_grp = true;
+        }
         wb.flag_off = flag_off;
         wb.peer = (int16_t)wave_peer;
-        wb.active = (offs[0] || offs[1] || offs[2] || offs[3] || flag_off != 0 || wave_peer >= 0);
+        wb.active = any_grp || (flag_off != 0) || (wave_peer >= 0);
         // Keep waves / wave_tmpls indices aligned if a WG mixes WAVE and WAVE_FROM
         while (cur_wg.wave_tmpls.size() < cur_wg.waves.size()) {
           cur_wg.wave_tmpls.push_back(nullptr);
@@ -214,6 +313,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
         cur_wg.wave_tmpls.push_back(it->second);
         cur_wg.wave_bindings.push_back(wb);
         cur_wg.waves.emplace_back();
+        cur_wg.wave_exts.emplace_back();
         cur_wg.wave_addrs.emplace_back();
       }
     } else if (tok == "WG") {
@@ -236,8 +336,8 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
       if (in_wg && !cur_wg.empty_waves()) grid.push_back(std::move(cur_wg));
       in_wg = false;
     } else if (tok == "WAVE") {
-      in_wave = true; cur_wave.clear(); cur_wave_addrs.clear();
-      labels.clear(); fixups.clear();
+      in_wave = true; cur_wave.clear(); cur_wave_exts.clear(); cur_wave_addrs.clear();
+      loop_stack.clear(); labels.clear(); fixups.clear();
     } else if (tok == "ENDWAVE") {
       if (in_wave) {
         if (cur_wave.empty() || cur_wave.back().op != OP_EXIT) {
@@ -250,7 +350,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
             std::fprintf(stderr, "%s:%d: undefined CFG label '%s'\n", path.c_str(), lineno, fx.label.c_str());
             return false;
           }
-          patch_fixup(cur_wave[fx.inst_idx], fx, (uint32_t)it->second);
+          patch_fixup(cur_wave[fx.inst_idx], cur_wave_exts, fx, (uint32_t)it->second);
         }
         if (in_wg) {
           if (!cur_wg.wave_tmpls.empty()) {
@@ -258,20 +358,34 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
             cur_wg.wave_bindings.push_back(WaveBinding{});
           }
           cur_wg.waves.push_back(std::move(cur_wave));
+          cur_wg.wave_exts.push_back(std::move(cur_wave_exts));
           cur_wg.wave_addrs.push_back(std::move(cur_wave_addrs));
         }
       }
       in_wave = false;
     } else if (tok == "LOOP") {
-      Inst lb; lb.op = OP_LOOP_BEGIN; lb.aux = 1; lb.addr = 0;
+      // Lower LOOP <count> [stride] ... ENDLOOP directly to OP_CBRANCH(BR_LOOP) at ENDLOOP.
+      int cnt = 1;
+      uint64_t stride = 0;
       std::string sc, ss;
-      if (iss >> sc) lb.aux = (uint32_t)std::max(0, parse_i32(sc));
-      if (iss >> ss) lb.addr = parse_u64(ss);
-      emit(lb);
+      if (iss >> sc) cnt = std::max(0, parse_i32(sc));
+      if (iss >> ss) stride = parse_u64(ss);
+      loop_stack.push_back(LoopFrame{cur_wave.size(), cnt, stride, is_skipping() || cnt <= 0});
     } else if (tok == "ENDLOOP") {
-      Inst le; le.op = OP_LOOP_END;
-      emit(le);
+      if (!loop_stack.empty()) {
+        LoopFrame lf = loop_stack.back();
+        loop_stack.pop_back();
+        if (!lf.skipping && lf.count > 1 && cur_wave.size() > lf.start_pc) {
+          Inst br;
+          br.op = OP_CBRANCH;
+          br.aux = branch_aux((uint32_t)lf.start_pc, BR_LOOP);
+          br.nlines = (uint16_t)std::min(65535, lf.count);
+          br.addr = lf.stride;
+          emit(br);
+        }
+      }
     } else if (in_wave || in_template) {
+      if (is_skipping()) continue;
       Inst ins;
       std::string a1, a2, a3, a4, a5;
       if (tok == "LABEL") {
@@ -295,6 +409,8 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
         BranchMode mode = BR_PROB;
         ins.nlines = 5000;  // default 50%
         ins.addr = 0;
+        InstExt ext;
+        bool need_ext = false;
         std::string extra;
         while (iss >> extra) {
           if (extra.rfind("prob=", 0) == 0) {
@@ -317,20 +433,22 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           } else if (extra.rfind("wait=", 0) == 0) {
             mode = BR_EVENT;
             ins.addr = parse_u64(extra.substr(5));
+            need_ext = true;
           } else if (extra.rfind("until=", 0) == 0) {
-            ins.wait_val = parse_u64(extra.substr(6));
+            ext.wait_val = parse_u64(extra.substr(6)); need_ext = true;
           } else if (extra.rfind("op=", 0) == 0) {
-            ins.wait_op = parse_wait_op(extra.substr(3));
+            ext.wait_op = parse_wait_op(extra.substr(3)); need_ext = true;
           } else if (extra.rfind("poll=", 0) == 0) {
-            ins.wait_poll = (uint16_t)std::max(0, parse_i32(extra.substr(5)));
+            ext.wait_poll = (uint16_t)std::max(0, parse_i32(extra.substr(5))); need_ext = true;
           } else if (extra.rfind("timeout=", 0) == 0) {
-            ins.wait_timeout = (uint32_t)std::max(0, parse_i32(extra.substr(8)));
+            ext.wait_timeout = (uint32_t)std::max(0, parse_i32(extra.substr(8))); need_ext = true;
           } else if (extra.rfind("src0=", 0) == 0) {
             ins.src0 = (int16_t)parse_i32(extra.substr(5));
           } else {
             apply_cycle_attr(ins, extra);
           }
         }
+        if (need_ext) attach_ext(ins, ext);
         ins.aux = branch_aux(0, mode);
         fixups.push_back(PendingFixup{cur_wave.size(), a1, mode});
         emit(ins);
@@ -385,69 +503,94 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
       } else if (tok == "LD" || tok == "ATOMIC") {
         ins.op = (tok == "LD") ? OP_LD : OP_ATOMIC;
         uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0; int peer = -1;
+        bool explicit_vc = false;
+        InstExt ext;
+        bool need_ext = (tok == "ATOMIC");
         if (iss >> a1) ins.addr = parse_u64(a1);
         if (iss >> a2) ins.nlines = (uint16_t)parse_i32(a2);
         int reg_idx = 0;
         std::string extra;
         while (iss >> extra) {
           if (apply_cycle_attr(ins, extra)) continue;
-          else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(3, parse_i32(extra.substr(4)))); continue; }
+          else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4)))); continue; }
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
-          else if (extra.rfind("op=", 0) == 0) { ins.atomic_op = parse_atomic_op(extra.substr(3)); continue; }
-          else if (extra.rfind("dtype=", 0) == 0) { ins.atomic_dtype = parse_atomic_dtype(extra.substr(6)); continue; }
+          else if (extra.rfind("domain=", 0) == 0) { ins.set_domain(parse_mem_domain(extra.substr(7))); continue; }
+          else if (extra.rfind("op=", 0) == 0) { ext.atomic_op = parse_atomic_op(extra.substr(3)); need_ext = true; continue; }
+          else if (extra.rfind("dtype=", 0) == 0) { ext.atomic_dtype = parse_atomic_dtype(extra.substr(6)); need_ext = true; continue; }
           else if (extra.rfind("scope=", 0) == 0) {
-            ins.atomic_scope = (extra.substr(6) == "system") ? ASCOPE_SYSTEM : ASCOPE_DEVICE;
+            ext.atomic_scope = (extra.substr(6) == "system") ? ASCOPE_SYSTEM : ASCOPE_DEVICE;
+            need_ext = true;
             continue;
           }
-          else if (extra.rfind("signal=", 0) == 0) { ins.has_explicit_signal = 1; ins.sdma_signal_val = parse_u64(extra.substr(7)); continue; }
-          else if (extra.rfind("vc=", 0) == 0) { ins.vc_class = (extra.substr(3) == "bulk") ? 1 : 0; continue; }
-          else if (extra == "glc") { ins.mem_glc = 1; continue; }
-          else if (extra == "slc") { ins.mem_slc = 1; continue; }
-          else if (extra == "dlc") { ins.mem_dlc = 1; continue; }
+          else if (extra.rfind("signal=", 0) == 0) { ext.has_explicit_signal = 1; ext.sdma_signal_val = parse_u64(extra.substr(7)); need_ext = true; continue; }
+          else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "bulk") ? 1u : 0u); explicit_vc = true; continue; }
+          else if (extra == "glc") { flags |= MEM_SC0; continue; }
+          else if (extra == "slc") { flags |= MEM_NT; continue; }
+          else if (extra == "dlc") { continue; }
           else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
           else if (reg_idx == 0) { ins.dst = (int16_t)parse_i32(extra); ++reg_idx; }
           else if (reg_idx == 1) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
           else if (reg_idx == 2) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
         }
-        if (ins.op == OP_ATOMIC && ins.atomic_scope == ASCOPE_SYSTEM) flags |= MEM_SC1;
+        if (ins.op == OP_ATOMIC && ext.atomic_scope == ASCOPE_SYSTEM) flags |= MEM_SC1;
+        if (need_ext) attach_ext(ins, ext);
         ins.aux = mem_aux(stride, flags);
+        apply_region_and_domain(ins, peer, explicit_vc, regions, gpu_shift);
         apply_peer_inst(ins, peer, gpu_shift);
         emit(ins, grp);
       } else if (tok == "ST") {
         ins.op = OP_ST;
         uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0; int peer = -1;
+        bool explicit_vc = false;
+        InstExt ext;
+        bool need_ext = false;
         if (iss >> a1) ins.addr = parse_u64(a1);
         if (iss >> a2) ins.nlines = (uint16_t)parse_i32(a2);
         int reg_idx = 0;
         std::string extra;
         while (iss >> extra) {
           if (apply_cycle_attr(ins, extra)) continue;
-          else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(3, parse_i32(extra.substr(4)))); continue; }
+          else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4)))); continue; }
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
-          else if (extra.rfind("signal=", 0) == 0) { ins.has_explicit_signal = 1; ins.sdma_signal_val = parse_u64(extra.substr(7)); continue; }
-          else if (extra.rfind("vc=", 0) == 0) { ins.vc_class = (extra.substr(3) == "bulk") ? 1 : 0; continue; }
+          else if (extra.rfind("domain=", 0) == 0) { ins.set_domain(parse_mem_domain(extra.substr(7))); continue; }
+          else if (extra.rfind("signal=", 0) == 0) { ext.has_explicit_signal = 1; ext.sdma_signal_val = parse_u64(extra.substr(7)); need_ext = true; continue; }
+          else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "bulk") ? 1u : 0u); explicit_vc = true; continue; }
+          else if (extra == "glc") { flags |= MEM_SC0; continue; }
+          else if (extra == "slc") { flags |= MEM_NT; continue; }
+          else if (extra == "dlc") { continue; }
           else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
           else if (reg_idx == 0) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
           else if (reg_idx == 1) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
         }
+        if (need_ext) attach_ext(ins, ext);
         ins.aux = mem_aux(stride, flags);
+        apply_region_and_domain(ins, peer, explicit_vc, regions, gpu_shift);
         apply_peer_inst(ins, peer, gpu_shift);
         emit(ins, grp);
       } else if (tok == "ASYNC") {
         ins.op = OP_CP_ASYNC;
         uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0; int peer = -1;
+        bool explicit_vc = false;
+        InstExt ext;
+        bool need_ext = false;
         if (iss >> a1) ins.addr = parse_u64(a1);
         if (iss >> a2) ins.nlines = (uint16_t)parse_i32(a2);
         std::string extra;
         while (iss >> extra) {
           if (apply_cycle_attr(ins, extra)) continue;
-          else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(3, parse_i32(extra.substr(4)))); continue; }
+          else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4)))); continue; }
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
-          else if (extra.rfind("signal=", 0) == 0) { ins.has_explicit_signal = 1; ins.sdma_signal_val = parse_u64(extra.substr(7)); continue; }
-          else if (extra.rfind("vc=", 0) == 0) { ins.vc_class = (extra.substr(3) == "bulk") ? 1 : 0; continue; }
+          else if (extra.rfind("domain=", 0) == 0) { ins.set_domain(parse_mem_domain(extra.substr(7))); continue; }
+          else if (extra.rfind("signal=", 0) == 0) { ext.has_explicit_signal = 1; ext.sdma_signal_val = parse_u64(extra.substr(7)); need_ext = true; continue; }
+          else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "bulk") ? 1u : 0u); explicit_vc = true; continue; }
+          else if (extra == "glc") { flags |= MEM_SC0; continue; }
+          else if (extra == "slc") { flags |= MEM_NT; continue; }
+          else if (extra == "dlc") { continue; }
           else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
         }
+        if (need_ext) attach_ext(ins, ext);
         ins.aux = mem_aux(stride, flags);
+        apply_region_and_domain(ins, peer, explicit_vc, regions, gpu_shift);
         apply_peer_inst(ins, peer, gpu_shift);
         emit(ins, grp);
       } else if (tok == "LDS" || tok == "LDS_ATOMIC") {
@@ -467,94 +610,120 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
         ins.aux = lds_aux(stride, lw);
         emit(ins);
       } else if (tok == "SDMA") {
-        // SDMA <src_addr> <dst_addr> <nbytes> [peer=<gpu>] [signal=<addr>[:<value>]]
-        // Offload copy engine put: does not occupy CU issue slots; completes at engine + fabric time.
+        // SDMA <src_addr> <dst_addr> <nbytes> [peer=<gpu>] [grp=0..7] [domain=<...>] [signal=<addr>[:<value>]]
+        // Offload copy engine put: models local HBM/L2 reads from <src_addr> + engine/fabric transfer to <dst_addr>.
         ins.op = OP_SDMA;
-        ins.vc_class = 1;  // SDMA defaults to VC_BULK
-        if (iss >> a1) ins.sdma_src = parse_u64(a1);
+        ins.set_vc_class(1u);  // SDMA defaults to VC_BULK
+        InstExt ext;
+        bool need_ext = false, explicit_vc = false;
+        uint8_t grp = 255;
+        if (iss >> a1) { ext.sdma_src = parse_u64(a1); if (ext.sdma_src != 0) need_ext = true; }
         if (iss >> a2) ins.addr = parse_u64(a2);
         if (iss >> a3) ins.aux = (uint32_t)parse_u64(a3);
         int peer = -1;
         std::string extra;
         while (iss >> extra) {
           if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
-          else if (extra.rfind("vc=", 0) == 0) ins.vc_class = (extra.substr(3) == "lat") ? 0 : 1;
+          else if (extra.rfind("grp=", 0) == 0) grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4))));
+          else if (extra.rfind("domain=", 0) == 0) ins.set_domain(parse_mem_domain(extra.substr(7)));
+          else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "lat") ? 0u : 1u); explicit_vc = true; }
           else if (extra.rfind("signal=", 0) == 0) {
             const std::string v = extra.substr(7);
             const size_t colon = v.find(':');
             if (colon == std::string::npos) {
-              ins.sdma_signal_addr = parse_u64(v);
-              ins.sdma_signal_val = 1;
+              ext.sdma_signal_addr = parse_u64(v);
+              ext.sdma_signal_val = 1;
             } else {
-              ins.sdma_signal_addr = parse_u64(v.substr(0, colon));
-              ins.sdma_signal_val = parse_u64(v.substr(colon + 1));
+              ext.sdma_signal_addr = parse_u64(v.substr(0, colon));
+              ext.sdma_signal_val = parse_u64(v.substr(colon + 1));
             }
+            need_ext = true;
           }
         }
+        if (need_ext) attach_ext(ins, ext);
+        apply_region_and_domain(ins, peer, explicit_vc, regions, gpu_shift);
         apply_peer_inst(ins, peer, gpu_shift);
-        emit(ins);
+        emit(ins, grp);
       } else if (tok == "SDMA_BCST") {
-        // SDMA_BCST <src> <dst1> <dst2> <bytes> [peer=<r1>] [peer2=<r2>] [vc=lat|bulk] [signal=<addr>[:<val>]]
+        // SDMA_BCST <src> <dst1> <dst2> <bytes> [peer=<r1>] [peer2=<r2>] [grp=0..7] [domain=<...>] [vc=lat|bulk] [signal=<addr>[:<val>]]
         ins.op = OP_SDMA_BCST;
-        ins.vc_class = 1;
-        if (iss >> a1) ins.sdma_src = parse_u64(a1);
+        ins.set_vc_class(1u);
+        InstExt ext;
+        bool explicit_vc = false;
+        uint8_t grp = 255;
+        if (iss >> a1) ext.sdma_src = parse_u64(a1);
         if (iss >> a2) ins.addr = parse_u64(a2);
-        if (iss >> a3) ins.dst_addr2 = parse_u64(a3);
+        if (iss >> a3) ext.dst_addr2 = parse_u64(a3);
         if (iss >> a4) ins.aux = (uint32_t)parse_u64(a4);
         int peer = -1, peer2 = -1;
         std::string extra;
         while (iss >> extra) {
           if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
           else if (extra.rfind("peer2=", 0) == 0) peer2 = parse_i32(extra.substr(6));
-          else if (extra.rfind("vc=", 0) == 0) ins.vc_class = (extra.substr(3) == "lat") ? 0 : 1;
+          else if (extra.rfind("grp=", 0) == 0) grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4))));
+          else if (extra.rfind("domain=", 0) == 0) ins.set_domain(parse_mem_domain(extra.substr(7)));
+          else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "lat") ? 0u : 1u); explicit_vc = true; }
           else if (extra.rfind("signal=", 0) == 0) {
             const std::string v = extra.substr(7);
             const size_t colon = v.find(':');
             if (colon == std::string::npos) {
-              ins.sdma_signal_addr = parse_u64(v);
-              ins.sdma_signal_val = 1;
+              ext.sdma_signal_addr = parse_u64(v);
+              ext.sdma_signal_val = 1;
             } else {
-              ins.sdma_signal_addr = parse_u64(v.substr(0, colon));
-              ins.sdma_signal_val = parse_u64(v.substr(colon + 1));
+              ext.sdma_signal_addr = parse_u64(v.substr(0, colon));
+              ext.sdma_signal_val = parse_u64(v.substr(colon + 1));
             }
-            ins.has_explicit_signal = 1;
+            ext.has_explicit_signal = 1;
           }
         }
+        apply_region_and_domain(ins, peer, explicit_vc, regions, gpu_shift);
         apply_peer_inst(ins, peer, gpu_shift);
         if (peer2 >= 0) {
-          ins.peer_gpu2 = (int16_t)peer2;
+          ext.peer_gpu2 = (int16_t)peer2;
           const uint64_t mask = (gpu_shift >= 64) ? ~0ull : ((1ull << gpu_shift) - 1ull);
-          ins.dst_addr2 = ((uint64_t)peer2 << gpu_shift) | (ins.dst_addr2 & mask);
+          ext.dst_addr2 = ((uint64_t)peer2 << gpu_shift) | (ext.dst_addr2 & mask);
         }
-        emit(ins);
+        attach_ext(ins, ext);
+        emit(ins, grp);
       } else if (tok == "SDMA_ATOMIC") {
-        // SDMA_ATOMIC <dst_addr> [peer=<r>] [signal=<val>] [vc=lat|bulk]
+        // SDMA_ATOMIC <dst_addr> [peer=<r>] [grp=0..7] [domain=<...>] [signal=<val>] [vc=lat|bulk]
         ins.op = OP_SDMA_ATOMIC;
-        ins.vc_class = 0;  // atomic signals default to latency-sensitive VC
-        ins.has_explicit_signal = 1;
-        ins.sdma_signal_val = 1;
+        ins.set_vc_class(0u);  // atomic signals default to latency-sensitive VC
+        InstExt ext;
+        ext.has_explicit_signal = 1;
+        ext.sdma_signal_val = 1;
+        bool explicit_vc = false;
+        uint8_t grp = 255;
         if (iss >> a1) ins.addr = parse_u64(a1);
         int peer = -1;
         std::string extra;
         while (iss >> extra) {
           if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
-          else if (extra.rfind("vc=", 0) == 0) ins.vc_class = (extra.substr(3) == "bulk") ? 1 : 0;
-          else if (extra.rfind("signal=", 0) == 0) ins.sdma_signal_val = parse_u64(extra.substr(7));
+          else if (extra.rfind("grp=", 0) == 0) grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4))));
+          else if (extra.rfind("domain=", 0) == 0) ins.set_domain(parse_mem_domain(extra.substr(7)));
+          else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "bulk") ? 1u : 0u); explicit_vc = true; }
+          else if (extra.rfind("signal=", 0) == 0) ext.sdma_signal_val = parse_u64(extra.substr(7));
         }
+        attach_ext(ins, ext);
+        apply_region_and_domain(ins, peer, explicit_vc, regions, gpu_shift);
         apply_peer_inst(ins, peer, gpu_shift);
-        emit(ins);
+        emit(ins, grp);
       } else if (tok == "SDMA_QUIET") {
         ins.op = OP_SDMA_QUIET;
         emit(ins);
       } else if (tok == "SDMA_POLL") {
-        ins.op = OP_SDMA_POLL;
+        // Lower SDMA_POLL directly to OP_CBRANCH(BR_EVENT) targeting self-PC (event-driven block until satisfied).
+        ins.op = OP_CBRANCH;
+        ins.aux = branch_aux((uint32_t)cur_wave.size(), BR_EVENT);
+        InstExt ext;
         if (iss >> a1) ins.addr = parse_u64(a1);
         std::string extra;
         while (iss >> extra) {
-          if (extra.rfind("until=", 0) == 0) ins.wait_val = parse_u64(extra.substr(6));
-          else if (extra.rfind("op=", 0) == 0) ins.wait_op = parse_wait_op(extra.substr(3));
-          else if (extra.rfind("timeout=", 0) == 0) ins.wait_timeout = (uint32_t)std::max(0, parse_i32(extra.substr(8)));
+          if (extra.rfind("until=", 0) == 0) ext.wait_val = parse_u64(extra.substr(6));
+          else if (extra.rfind("op=", 0) == 0) ext.wait_op = parse_wait_op(extra.substr(3));
+          else if (extra.rfind("timeout=", 0) == 0) ext.wait_timeout = (uint32_t)std::max(0, parse_i32(extra.substr(8)));
         }
+        attach_ext(ins, ext);
         emit(ins);
       } else if (tok == "FENCE") {
         ins.op = OP_FENCE;
@@ -580,9 +749,10 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
         emit(ins);
       } else if (tok == "CLAIM_TICKET") {
         ins.op = OP_CLAIM_TICKET;
-        ins.atomic_op = ATOMIC_INC;
-        ins.atomic_dtype = ADT_I32;
-        ins.atomic_scope = ASCOPE_SYSTEM;
+        InstExt ext;
+        ext.atomic_op = ATOMIC_INC;
+        ext.atomic_dtype = ADT_I32;
+        ext.atomic_scope = ASCOPE_SYSTEM;
         if (iss >> a1) ins.addr = parse_u64(a1);
         int peer = -1;
         std::string extra;
@@ -590,28 +760,31 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           if (extra.rfind("owner=", 0) == 0) fixups.push_back(PendingFixup{cur_wave.size(), extra.substr(6), BR_PROB, 1});
           else if (extra.rfind("producer=", 0) == 0) fixups.push_back(PendingFixup{cur_wave.size(), extra.substr(9), BR_PROB, 2});
           else if (extra.rfind("consumer=", 0) == 0) fixups.push_back(PendingFixup{cur_wave.size(), extra.substr(9), BR_PROB, 3});
-          else if (extra.rfind("producers=", 0) == 0) ins.claim_limit = (uint32_t)std::max(0, parse_i32(extra.substr(10)));
+          else if (extra.rfind("producers=", 0) == 0) ext.claim_limit = (uint32_t)std::max(0, parse_i32(extra.substr(10)));
           else if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
         }
+        attach_ext(ins, ext);
         ins.aux = mem_aux(1, MEM_SC1);
         apply_peer_inst(ins, peer, gpu_shift);
         emit(ins);
       } else if (tok == "CLAIM_TILE") {
         ins.op = OP_CLAIM_TILE;
-        ins.atomic_op = ATOMIC_INC;
-        ins.atomic_dtype = ADT_I32;
-        ins.atomic_scope = ASCOPE_SYSTEM;
+        InstExt ext;
+        ext.atomic_op = ATOMIC_INC;
+        ext.atomic_dtype = ADT_I32;
+        ext.atomic_scope = ASCOPE_SYSTEM;
         if (iss >> a1) ins.addr = parse_u64(a1);
         int peer = -1;
         uint32_t xcd_stripe = 0;
         std::string extra;
         while (iss >> extra) {
           if (extra.rfind("done=", 0) == 0) fixups.push_back(PendingFixup{cur_wave.size(), extra.substr(5), BR_PROB, 1});
-          else if (extra.rfind("tiles=", 0) == 0) ins.claim_limit = (uint32_t)std::max(0, parse_i32(extra.substr(6)));
-          else if (extra.rfind("stride=", 0) == 0) ins.claim_stride = (uint32_t)parse_u64(extra.substr(7));
+          else if (extra.rfind("tiles=", 0) == 0) ext.claim_limit = (uint32_t)std::max(0, parse_i32(extra.substr(6)));
+          else if (extra.rfind("stride=", 0) == 0) ext.claim_stride = (uint32_t)parse_u64(extra.substr(7));
           else if (extra.rfind("xcd_stripe=", 0) == 0) xcd_stripe = (uint32_t)(parse_i32(extra.substr(11)) != 0 ? 1 : 0);
           else if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
         }
+        attach_ext(ins, ext);
         ins.aux = mem_aux(1, MEM_SC1) | (xcd_stripe << 16);
         apply_peer_inst(ins, peer, gpu_shift);
         emit(ins);
@@ -641,13 +814,16 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
         ins.aux = waitcnt_aux(WAIT_NONE, WAIT_NONE, WAIT_NONE, dep < 0 ? WAIT_NONE : (uint32_t)dep);
         emit(ins);
       } else if (tok == "CPWAIT") {
-        ins.op = OP_CP_WAIT;
+        // Lower CPWAIT <n> directly to OP_WAITCNT(vm=<n>, lgkm=none, vs=none).
+        ins.op = OP_WAITCNT;
+        int vm = 0;
         bool got_arg = false;
         std::string extra;
         while (iss >> extra) {
           if (apply_cycle_attr(ins, extra)) continue;
-          if (!got_arg) { ins.aux = (uint32_t)parse_i32(extra); got_arg = true; }
+          if (!got_arg) { vm = std::max(0, parse_i32(extra)); got_arg = true; }
         }
+        ins.aux = waitcnt_aux((uint32_t)vm, WAIT_NONE, WAIT_NONE);
         emit(ins);
       } else if (tok == "SETPRIO") {
         ins.op = OP_SETPRIO;

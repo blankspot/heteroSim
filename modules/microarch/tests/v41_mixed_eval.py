@@ -516,7 +516,7 @@ def main():
     if not os.path.exists(default_bin):
         default_bin = os.path.join(REPO_ROOT, "heterosim_cpu")
     ap.add_argument("--bin", default=default_bin)
-    ap.add_argument("--backend", default="cpu", choices=["cpu", "gpu"])
+    ap.add_argument("--backend", default="cpu", choices=["cpu"])
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--suite", default="all", choices=["all", "comm", "mxfp4", "v41"])
     args = ap.parse_args()

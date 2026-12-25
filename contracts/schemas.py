@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 SCHEMA_VERSION = "3.0"
 VALID_MODES = ("cycle", "fast")
-VALID_BACKENDS = ("cpu", "gpu")
+VALID_BACKENDS = ("cpu",)
 VALID_WORKLOAD_MODES = ("closed-loop", "open-loop")
 VALID_WORKLOAD_DISTS = ("fixed", "inferencex", "gamma")
 VALID_IO_MODES = ("microarch", "scalar")

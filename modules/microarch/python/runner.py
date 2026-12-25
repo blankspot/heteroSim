@@ -89,7 +89,7 @@ def _ensure_executable(path: str) -> bool:
 def find_binary(backend: str = "cpu", explicit_bin: str = "") -> str:
     if explicit_bin and _ensure_executable(explicit_bin):
         return explicit_bin
-    name = "heterosim_gpu" if backend == "gpu" else "heterosim_cpu"
+    name = "heterosim_cpu"
     candidates = [
         os.path.join(MODULE_DIR, name),
         os.path.join(REPO_ROOT, name),
@@ -254,6 +254,12 @@ def parse_microarch_output(stdout: str, arch: str, mode: str, elapsed_host_s: fl
         sd_kv = {k: int(v) for k, v in re.findall(r"([a-zA-Z0-9_]+)=(\d+)", m_sd.group(1))}
         if sd_kv:
             fabric_telemetry["sdma"] = sd_kv
+
+    m_dm = re.search(r"\[Domains\]\s+(.+)", stdout)
+    if m_dm:
+        dm_kv = {k: int(v) for k, v in re.findall(r"([a-zA-Z0-9_]+)=(\d+)", m_dm.group(1))}
+        if dm_kv:
+            fabric_telemetry["domains"] = dm_kv
 
     m_fn = re.search(r"\[Fence\]\s+(.+)", stdout)
     if m_fn:

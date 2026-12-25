@@ -165,6 +165,14 @@ struct Config {
   int remote_lat_stats = 0;     // 1 = record remote request latency distribution P50/P99/Max
   int zero_io_limit = 0;        // 1 = extreme self-check: zero fabric/HBM/IC delay
   int force_peer_local = 0;     // 1 = ablation self-check: rewrite peer accesses to local GPU
+  // ---- P0-3 explicit transport domain timing (used when --fabric-topology is absent for rdma, or always for host/sharp)
+  int fabric_topo_en = 0;       // 1 when TopologyFabric route table handles inter-node RDMA
+  int rdma_lat = 4200;          // ~2.0 us one-way inter-node RDMA fabric latency @ 2.1 GHz
+  int rdma_line_cyc = 6;        // serialized line occupancy per 128B RDMA transfer
+  int host_pcie_lat = 1800;     // ~860 ns one-way PCIe Gen5 host pinned latency @ 2.1 GHz
+  int host_pcie_line_cyc = 5;   // serialized line occupancy per 128B PCIe Gen5 transfer
+  int sharp_lat = 1400;         // ~670 ns one-way switch in-network SHARP reduction latency
+  int sharp_line_cyc = 3;       // serialized line occupancy per 128B SHARP reduction
   double freq_ghz = 2.1;
   // ---- v2.0 HeteroSim-Cycle (gem5 / GPGPU-Sim parity) knobs (0 = off = exact v1.8 fast mode)
   int cycle_mode = 0;           // 1 = 6-stage cycle-accurate CU pipeline + Operand Collector + RAW/WAW scoreboard
@@ -268,7 +276,6 @@ enum Op : uint8_t {
   OP_LD,
   OP_ST,
   OP_CP_ASYNC,
-  OP_CP_WAIT,
   OP_MMA,
   OP_LDS,
   OP_EXIT,
@@ -279,21 +286,42 @@ enum Op : uint8_t {
   OP_SFU,
   OP_ATOMIC,
   OP_SETPRIO,
-  OP_LOOP_BEGIN,
-  OP_LOOP_END,
   OP_LDS_ATOMIC,
   OP_BRANCH,
   OP_CBRANCH,
   OP_NOP,
   OP_SDMA,        // SDMA engine put (offload copy, does not occupy CU issue slots)
   OP_SDMA_QUIET,  // wait until this GPU's SDMA engine drained all outstanding puts
-  OP_SDMA_POLL,   // block until watched signal satisfies condition before issuing next SDMA op
   OP_SDMA_BCST,   // SDMA broadcast copy (1 source read, 2 destinations)
   OP_SDMA_ATOMIC, // SDMA completion/signaling atomic op
   OP_FENCE,       // explicit memory fence (scope=wg|agent|system, sem=acq|rel|acq_rel)
   OP_CLAIM_TICKET,// persistent kernel atomic ticket role claim
   OP_CLAIM_TILE,  // persistent kernel atomic dynamic tile claim
   OP_PHASE        // zero-cycle instruction-stream phase marker for hardware-timer timelines
+};
+
+enum ExecFlags : uint8_t {
+  EXEC_DIV = 1u << 0,      // divergent branch
+  EXEC_RECONV = 1u << 1,   // reconverge point
+  EXEC_VC_BULK = 1u << 2,  // 0 = VC_LATENCY (decode/sync), 1 = VC_BULK (SDMA/KV)
+  EXEC_DOM_SHIFT = 3u,     // bits 3..5 encode explicit MemDomain (0..5)
+  EXEC_DOM_MASK = 0x7u << 3u,
+};
+
+enum MemDomain : uint8_t {
+  DOM_AUTO = 0,
+  DOM_LOCAL = 1,
+  DOM_XGMI = 2,
+  DOM_RDMA = 3,
+  DOM_HOST = 4,
+  DOM_SHARP = 5,
+};
+
+struct AddrRegion {
+  uint64_t base = 0;
+  uint64_t size = 0;
+  uint8_t domain = DOM_AUTO;
+  int16_t gpu = -1;
 };
 
 struct PhaseSpan {
@@ -472,39 +500,53 @@ inline uint8_t mfma_src_regs(int idx) {
   return kMfma[mfma_norm_idx(idx)].src_regs;
 }
 
+struct InstExt {
+  // BR_EVENT spin-wait (`CBR <label> wait=<addr> until=<v> op=ge|eq|le|ne poll=<cyc> timeout=<cyc>`)
+  uint64_t wait_val = 0;
+  // SDMA / explicit signal metadata
+  uint64_t sdma_src = 0;          // SDMA source VA for local HBM/L2 read contention
+  uint64_t sdma_signal_addr = 0;  // completion signal address (0 = none)
+  uint64_t sdma_signal_val = 0;
+  uint64_t dst_addr2 = 0;         // OP_SDMA_BCST second destination address
+  uint32_t wait_timeout = 0;
+  // Persistent kernel dynamic claiming metadata (OP_CLAIM_TICKET / OP_CLAIM_TILE)
+  uint32_t claim_lbl0 = 0, claim_lbl1 = 0, claim_lbl2 = 0;
+  uint32_t claim_limit = 0;
+  uint32_t claim_stride = 0;
+  uint16_t wait_poll = 0;
+  int16_t peer_gpu2 = -1;         // OP_SDMA_BCST second destination peer GPU
+  uint8_t wait_op = WAIT_GE;
+  uint8_t atomic_op = ATOMIC_ADD;
+  uint8_t atomic_dtype = ADT_I32;
+  uint8_t atomic_scope = ASCOPE_DEVICE;
+  uint8_t has_explicit_signal = 0;  // 1 = signal=<val> explicitly specified (causal delivery on apply_done)
+};
+
+// Compact hot instruction struct (48 bytes; cold BR_EVENT / ATOMIC / SDMA / CLAIM metadata lives in InstExt).
 struct Inst {
   uint8_t op = OP_ALU;
   uint8_t dst_w = 1, src0_w = 1, src1_w = 1, src2_w = 1, src3_w = 1;
   uint8_t inst_bytes = 4;   // 4, 8, or 16 bytes for SQC I-Cache fetch alignment
-  uint8_t exec_flags = 0;   // bit0 = divergent branch, bit1 = reconverge point
+  uint8_t exec_flags = 0;   // ExecFlags (EXEC_DIV | EXEC_RECONV | EXEC_VC_BULK)
   uint16_t nlines = 1;
   int16_t dst = -1, dst1 = -1;
   int16_t src0 = -1, src1 = -1, src2 = -1, src3 = -1;
   uint32_t aux = 0;
   uint32_t byte_pc = 0;     // byte offset in .co binary for SQC I-Cache
   uint64_t addr = 0;
-  // BR_EVENT spin-wait (`CBR <label> wait=<addr> until=<v> op=ge|eq|le|ne poll=<cyc> timeout=<cyc>`)
-  uint64_t wait_val = 0;
-  uint32_t wait_timeout = 0;
-  uint16_t wait_poll = 0;
-  uint8_t wait_op = WAIT_GE;
-  // ATOMIC / SDMA metadata
-  uint8_t atomic_op = ATOMIC_ADD;
-  uint8_t atomic_dtype = ADT_I32;
-  uint8_t atomic_scope = ASCOPE_DEVICE;
-  uint8_t mem_glc = 0, mem_slc = 0, mem_dlc = 0;  // AMDGPU cache-policy modifiers
-  uint8_t has_explicit_signal = 0;  // 1 = signal=<val> explicitly specified (causal delivery on apply_done)
-  uint8_t vc_class = 0;             // 0 = VC_LATENCY (decode/sync), 1 = VC_BULK (SDMA/KV)
-  uint64_t sdma_src = 0;     // SDMA put source address
-  uint64_t sdma_signal_addr = 0;  // completion signal address (0 = none)
-  uint64_t sdma_signal_val = 0;
-  uint64_t dst_addr2 = 0;    // OP_SDMA_BCST second destination address
-  int16_t peer_gpu2 = -1;    // OP_SDMA_BCST second destination peer GPU
-  // Persistent kernel dynamic claiming metadata (OP_CLAIM_TICKET / OP_CLAIM_TILE)
-  uint32_t claim_lbl0 = 0, claim_lbl1 = 0, claim_lbl2 = 0;
-  uint32_t claim_limit = 0;
-  uint32_t claim_stride = 0;
+  int32_t ext_idx = -1;     // index into WaveTemplate::exts / Workgroup::wave_exts (-1 = default InstExt)
+
+  uint8_t vc_class() const { return (exec_flags & EXEC_VC_BULK) ? 1u : 0u; }
+  void set_vc_class(uint8_t vc) {
+    if (vc) exec_flags |= EXEC_VC_BULK;
+    else exec_flags &= (uint8_t)~EXEC_VC_BULK;
+  }
+  MemDomain domain() const { return (MemDomain)((exec_flags & EXEC_DOM_MASK) >> EXEC_DOM_SHIFT); }
+  void set_domain(MemDomain d) {
+    exec_flags = (uint8_t)((exec_flags & ~EXEC_DOM_MASK) | (((uint8_t)d & 0x7u) << EXEC_DOM_SHIFT));
+  }
 };
+static_assert(sizeof(Inst) <= 48, "Inst must stay compact <= 48B");
 
 // ------------------------------------------------- control <-> data plane
 enum ReqKind : uint8_t { REQ_LD = 0, REQ_ST = 1, REQ_ASYNC = 2, REQ_ATOMIC = 3, REQ_WB = 4 };
@@ -523,6 +565,7 @@ struct MemReq {          // 40 bytes
   uint8_t flags;         // MemFlags (MEM_SC0 | MEM_SC1 | MEM_NT)
   uint8_t iod_rem;       // 1 if request traversed on-package cross-IOD fabric
   uint8_t vc_class = 0;  // 0 = VC_LATENCY, 1 = VC_BULK
+  uint8_t domain = DOM_AUTO;   // Explicit MemDomain override (DOM_AUTO = infer from home_gpu)
   uint16_t io_scale_x16 = 16;  // Fixed-point 1/16x IO multiplier (16 = 1.0x; >16 = per-XCD representative CTA)
   uint32_t arrive_t = 0;       // One-way destination commit cycle for remote requests (before return ST_LINK)
 };
@@ -608,7 +651,30 @@ HSIM_HD inline uint64_t mix64(uint64_t x) {
 HSIM_HD inline uint64_t line_of(const Config& c, uint64_t a) { return a / (uint64_t)c.line_bytes; }
 HSIM_HD inline uint32_t gpu_of_cu(const Config& c, uint32_t cu) { return cu / (uint32_t)c.cus_per_gpu(); }
 HSIM_HD inline uint32_t home_gpu(const Config& c, uint64_t a) { return (uint32_t)((a >> c.gpu_shift) % (uint64_t)c.num_gpu); }
-HSIM_HD inline bool is_remote(const Config& c, const MemReq& r) { return home_gpu(c, r.addr) != gpu_of_cu(c, r.cu); }
+HSIM_HD inline bool is_remote(const Config& c, const MemReq& r) {
+  if (r.domain == DOM_LOCAL) return false;
+  if (r.domain == DOM_RDMA || r.domain == DOM_HOST || r.domain == DOM_SHARP) return true;
+  return home_gpu(c, r.addr) != gpu_of_cu(c, r.cu);
+}
+
+HSIM_HD inline bool domain_link_override(const Config& c, uint8_t dom, uint32_t& prop_lat, uint32_t& burst) {
+  if (dom == DOM_HOST) {
+    prop_lat = (uint32_t)(c.host_pcie_lat > 0 ? c.host_pcie_lat : c.link_lat);
+    burst = (uint32_t)(c.host_pcie_line_cyc > 0 ? c.host_pcie_line_cyc : c.link_burst);
+    return true;
+  }
+  if (dom == DOM_SHARP) {
+    prop_lat = (uint32_t)(c.sharp_lat > 0 ? c.sharp_lat : c.link_lat);
+    burst = (uint32_t)(c.sharp_line_cyc > 0 ? c.sharp_line_cyc : c.link_burst);
+    return true;
+  }
+  if (dom == DOM_RDMA && !c.fabric_topo_en) {
+    prop_lat = (uint32_t)(c.rdma_lat > 0 ? c.rdma_lat : c.link_lat);
+    burst = (uint32_t)(c.rdma_line_cyc > 0 ? c.rdma_line_cyc : c.link_burst);
+    return true;
+  }
+  return false;
+}
 HSIM_HD inline uint32_t inst_of(const Config& c, uint32_t home) { return c.sym ? 0u : home; }
 HSIM_HD inline uint64_t fold_line(const Config& c, uint64_t a) { return line_of(c, a & ((1ull << c.gpu_shift) - 1ull)); }
 
@@ -1230,6 +1296,16 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
         break;
       }
       case ST_XGMI_REQ: {
+        // Explicit non-xGMI transport domain override (HOST/SHARP always; RDMA when TopologyFabric is absent).
+        uint32_t d_lat = 0u, d_burst = 0u;
+        if (domain_link_override(c, r.domain, d_lat, d_burst)) {
+          const bool scale_io = (r.kind != REQ_ATOMIC && r.io_scale_x16 > 16u);
+          uint32_t start = a > d.link[unit] ? a : d.link[unit];
+          d.link[unit] = start + scale_by_io(d_burst, r.io_scale_x16, scale_io);
+          r.t = start + d_lat;
+          r.stage = ST_IC;
+          break;
+        }
         // Directed xGMI3 Request VC (src -> home):
         //   REQ_ST / REQ_ATOMIC / REQ_WB carry 128B data (170B wire); REQ_LD / REQ_ASYNC carry 1-flit req (34B wire).
         const bool carries_data = (r.kind == REQ_ST || r.kind == REQ_ATOMIC || r.kind == REQ_WB);
@@ -1347,6 +1423,20 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
       }
       default: {  // ST_LINK / ST_XGMI_RSP (and combined ST_XGMI_REQ on shared physical wire)
         const bool scale_io = (r.kind != REQ_ATOMIC && r.io_scale_x16 > 16u);
+        uint32_t d_lat = 0u, d_burst = 0u;
+        if (domain_link_override(c, r.domain, d_lat, d_burst)) {
+          const uint32_t wunit = (r.stage == ST_XGMI_REQ) ? stage_unit(c, ST_XGMI_REQ, r) : unit;
+          uint32_t start = a > d.link[wunit] ? a : d.link[wunit];
+          d.link[wunit] = start + scale_by_io(d_burst, r.io_scale_x16, scale_io);
+          if (r.stage == ST_XGMI_REQ) {
+            r.t = start + d_lat;
+            r.stage = ST_IC;
+          } else {
+            r.t = start + d_lat + (uint32_t)c.fabric_lat + (uint32_t)c.noc_lat;
+            r.stage = ST_DONE;
+          }
+          break;
+        }
         if (c.xgmi_en && r.stage == ST_XGMI_REQ) {
           const uint32_t wunit = stage_unit(c, ST_XGMI_REQ, r);
           const bool carries_data = (r.kind == REQ_ST || r.kind == REQ_ATOMIC || r.kind == REQ_WB);

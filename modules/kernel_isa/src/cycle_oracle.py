@@ -49,7 +49,7 @@ def _ensure_executable(path: str) -> bool:
 
 
 def _default_microarch_bin(repo_root: str, backend: str = "cpu") -> str:
-    name = "heterosim_gpu" if backend == "gpu" else "heterosim_cpu"
+    name = "heterosim_cpu"
     cands = [
         os.path.join(repo_root, "modules", "microarch", name),
         os.path.join(repo_root, name),
@@ -356,7 +356,7 @@ class KernelSimCache(L2IoCoSimMixin):
         if _ensure_executable(resolved):
             self.bin_path = resolved
             return self.bin_path
-        target = "heterosim_gpu" if self.backend == "gpu" else "heterosim_cpu"
+        target = "heterosim_cpu"
         raise FileNotFoundError(
             f"Microarch binary not found at '{self.bin_path}'. "
             f"Build it first with `make {target}` or `make -C modules/microarch {target}`."

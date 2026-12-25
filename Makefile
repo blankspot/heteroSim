@@ -3,14 +3,13 @@
 
 MICROARCH_DIR = modules/microarch
 
-.PHONY: all cpu gpu heterosim_cpu heterosim_cpu_chk heterosim_gpu heterosim_gpu_chk \
-        check check-invariance check-golden check-order check-order-gpu \
+.PHONY: all cpu heterosim_cpu heterosim_cpu_chk \
+        check check-invariance check-golden check-order \
         asan ubsan sensitivity test-microarch test-kernel test-framework test-serving \
         test-orchestrator test-layers test-frontend test-all clean
 
 all: heterosim_cpu
 cpu: heterosim_cpu
-gpu: heterosim_gpu
 
 heterosim_cpu:
 	$(MAKE) -C $(MICROARCH_DIR) heterosim_cpu
@@ -24,18 +23,6 @@ heterosim_cpu_chk:
 	cp -f $(MICROARCH_DIR)/heterosim_cpu_chk ./heterosim_cpu_chk
 	chmod +x ./heterosim_cpu_chk
 
-heterosim_gpu:
-	$(MAKE) -C $(MICROARCH_DIR) heterosim_gpu
-	chmod +x $(MICROARCH_DIR)/heterosim_gpu
-	cp -f $(MICROARCH_DIR)/heterosim_gpu ./heterosim_gpu
-	chmod +x ./heterosim_gpu
-
-heterosim_gpu_chk:
-	$(MAKE) -C $(MICROARCH_DIR) heterosim_gpu_chk
-	chmod +x $(MICROARCH_DIR)/heterosim_gpu_chk
-	cp -f $(MICROARCH_DIR)/heterosim_gpu_chk ./heterosim_gpu_chk
-	chmod +x ./heterosim_gpu_chk
-
 check: check-invariance check-golden
 
 check-golden: heterosim_cpu
@@ -46,9 +33,6 @@ check-invariance: heterosim_cpu
 
 check-order: heterosim_cpu_chk
 	$(MAKE) -C $(MICROARCH_DIR) check-order
-
-check-order-gpu: heterosim_gpu_chk
-	$(MAKE) -C $(MICROARCH_DIR) check-order-gpu
 
 asan:
 	$(MAKE) -C $(MICROARCH_DIR) asan
@@ -91,4 +75,4 @@ test-all: check-invariance check-golden test-microarch test-kernel test-framewor
 
 clean:
 	$(MAKE) -C $(MICROARCH_DIR) clean
-	rm -f heterosim_cpu heterosim_cpu_chk heterosim_gpu heterosim_gpu_chk heterosim_cpu_asan heterosim_cpu_ubsan
+	rm -f heterosim_cpu heterosim_cpu_chk heterosim_cpu_asan heterosim_cpu_ubsan

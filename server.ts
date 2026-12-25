@@ -1663,7 +1663,7 @@ async function createServer() {
     const decodeParallel = sanitizeSafeText(body.decode_parallel, 64);
     const kvTransferMode: SimulationRequest['kv_transfer_mode'] =
       body.kv_transfer_mode === 'blocking' ? 'blocking' : 'layer_pipelined';
-    const backend = body.backend === 'gpu' ? 'gpu' : 'cpu';
+    const backend = 'cpu';
     const calFile = sanitizeSafeText(body.cal_file, 256);
     const noCal = Boolean(body.no_cal);
     const threads = sanitizeInt(body.threads, 0, 128, 0);
@@ -2743,7 +2743,7 @@ async function createServer() {
     const tracePreset = ['peer_remote', 'if_atomic', 'sdma_signal'].includes(String(body.trace_preset))
       ? String(body.trace_preset)
       : 'none';
-    const backend = body.backend === 'gpu' ? 'gpu' : 'cpu';
+    const backend = 'cpu';
     const threads = sanitizeInt(body.threads, 1, 128, Math.max(1, Math.min(8, os.cpus().length || 4)));
     const calFile = sanitizeSafeText(body.cal_file, 256);
     const noCal = Boolean(body.no_cal);
@@ -3008,7 +3008,7 @@ async function createServer() {
         ? String(body.operator_backend)
         : 'auto';
       const manifestPath = sanitizeSafeText(body.manifest_path, 256);
-      const backend = body.backend === 'gpu' ? 'gpu' : 'cpu';
+      const backend = 'cpu';
       const threads = sanitizeInt(body.threads, 0, 128, 0);
       const workers = sanitizeInt(body.workers, 0, 64, 0);
       const calFile = sanitizeSafeText(body.cal_file, 256);
