@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Tests for L4->L3->L2->L1 execution disclosures and template publish/gather gap reporting."""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from contracts import E2EPipelineReport, ModuleModes, PipelineConfig, WorkloadSpec
+from contracts.execution_disclosure import SCHEMA as DISCLOSURE_SCHEMA
+from modules.framework_graph.src.pipeline import build_framework_bundle
+from modules.kernel_isa.src.execution_binding import resolve_template_payload_policy
+from modules.kernel_isa.src.lockstep_layer import (
+    _binding_check_summary,
+    _lockstep_execution_disclosures,
+    _template_payload_summary,
+)
+from orchestrator import HeteroSimOrchestrator
+
+
+class TestExecutionDisclosures(unittest.TestCase):
+    def test_l3_disclosures_present_on_rule_spec_bundle(self) -> None:
+        bundle = build_framework_bundle(mode="fast")
+        ed = (bundle.provenance or {}).get("execution_disclosures") or {}
+        self.assertEqual(ed.get("schema"), DISCLOSURE_SCHEMA)
+        codes = {e["code"] for e in ed.get("entries") or []}
+        self.assertIn("l3.rule_spec_dag_fallback", codes)
+        self.assertIn("l3.analytic_hbm_budget_model", codes)
+        by_code = {e["code"]: e for e in ed["entries"]}
+        self.assertEqual(by_code["l3.rule_spec_dag_fallback"]["kind"], "fallback")
+
+    def test_template_policy_discloses_basis_mismatch(self) -> None:
+        tp = resolve_template_payload_policy(
+            comm_ir={"validation": {"peer_bytes_per_wave": 8064, "peer_mem_ops_per_wave": 42}},
+            payload_bytes_per_rank=65536,
+            num_peers=7,
+            grid_ctas_per_rank=2,
+            waves_per_cta=2,
+        )
+        self.assertEqual(tp["mode"], "supplement")
+        self.assertTrue(tp["basis_mismatch"])
+        self.assertIn("BASIS MISMATCH", tp["unit_note"])
+        self.assertEqual(tp["gap_bytes"], 65536 - 8064)
+
+    def test_lockstep_disclosures_and_template_summary_fields(self) -> None:
+        tp = resolve_template_payload_policy(
+            comm_ir={"validation": {"peer_bytes_per_wave": 8064, "peer_mem_ops_per_wave": 42},
+                     "primitive_counts": {"put_signal": 3}},
+            payload_bytes_per_rank=65536,
+            num_peers=7,
+            grid_ctas_per_rank=2,
+            waves_per_cta=2,
+            policy="comm_ir_gap",
+        )
+        comm_lm = {
+            "name": "L0_dispatch",
+            "role": "comm",
+            "binding_mode": "real_co_static_peer",
+            "co_source": "flydsl_dispatch.co",
+            "comm_pattern": "ep_dispatch",
+            "payload_bytes_per_rank": 65536,
+            "va_binding": {"source": "canonical_flat_va"},
+            "binding_check": {
+                "schema": "hsim.binding_check.v2",
+                "ok": True,
+                "plan_id": "whole_binary_cfg_v1",
+                "whole_binary": True,
+                "peer_binding": "uniform_round_robin",
+                "va_binding_source": "canonical_flat_va",
+                "replaced_spin_cbrs": 2,
+                "unmatched_spin_cbrs": [11],
+                "wait_binding_source": "comm_ir_folded_waits",
+                "spin_wait_bindings": [{"until_source": "peers_fallback"}],
+                "launch_geometry": {"provenance": "model_default", "ctas_per_gpu": 2, "waves_per_cta": 2},
+                "template_policy": tp,
+                "contract": {"ok": True, "violations": [], "checks": {}},
+            },
+        }
+        comp_lm = {
+            "name": "L0_fmoe",
+            "role": "compute",
+            "binding_mode": "synthetic_fallback",
+            "co_source": "synthetic_fallback",
+            "co_source_spec": "role_fallback:moe",
+            "op_type": "fmoe",
+        }
+        lifted_meta = [comp_lm, comm_lm]
+        kernel_summaries = [
+            {
+                "name": comp_lm["name"],
+                "role": "compute",
+                "co_source": comp_lm["co_source"],
+                "co_source_spec": comp_lm["co_source_spec"],
+                "binding_mode": comp_lm["binding_mode"],
+            },
+            {
+                "name": comm_lm["name"],
+                "role": "comm",
+                "co_source": comm_lm["co_source"],
+                "binding_mode": "real_co_static_peer",
+                "binding_check": _binding_check_summary(comm_lm["binding_check"]),
+            },
+        ]
+        disc = _lockstep_execution_disclosures(
+            kernel_summaries, lifted_meta, phase="decode", num_gpus=8, skew_factor=1.45
+        )
+        self.assertEqual(disc["schema"], DISCLOSURE_SCHEMA)
+        codes = {e["code"] for e in disc["entries"]}
+        self.assertIn("l1.template_scaffold.L0_dispatch", codes)
+        self.assertIn("l1.template_gap_basis_mismatch.L0_dispatch", codes)
+        self.assertIn("l1.unmatched_spin_cbrs.L0_dispatch", codes)
+        self.assertIn("l1.peer_binding_uniform.L0_dispatch", codes)
+        self.assertIn("l1.compute_srd_va_anchor_heuristic", codes)
+        self.assertIn("l2.kernel_source_fallback", codes)
+        self.assertGreater(disc["by_stage"]["L1"], 0)
+        self.assertGreater(disc["by_stage"]["L2"], 0)
+
+        tps = _template_payload_summary(kernel_summaries)
+        self.assertEqual(tps["by_mode"].get("supplement"), 1)
+        self.assertEqual(tps["total_gap_bytes"], tp["gap_bytes"])
+        self.assertEqual(tps["per_kernel"][0]["name"], "L0_dispatch")
+
+    def test_orchestrator_e2e_persists_and_renders_disclosures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = PipelineConfig(
+                modes=ModuleModes(
+                    framework_graph="fast", kernel_isa="fast", microarch="fast", serving="fast"
+                ),
+                profile="inferencex_dsr1_mi300x_sglang_v0519",
+                model="deepseek-r1-671b",
+                gpu="mi300x",
+                parallel="ep8",
+                workload=WorkloadSpec(concurrencies=[2], isl=512, osl=32, num_requests=4, warmup_reqs=0),
+                out_dir=td,
+            )
+            rep = HeteroSimOrchestrator(cfg).run()
+            ed = rep.execution_disclosures
+            self.assertEqual(ed.get("schema"), DISCLOSURE_SCHEMA)
+            self.assertGreater(ed.get("count", 0), 0)
+            self.assertGreater(ed["by_stage"]["L4"], 0)
+            self.assertGreater(ed["by_stage"]["L3"], 0)
+            self.assertGreater(ed["by_stage"]["L2"], 0)
+            self.assertEqual(
+                rep.kernel_summary["execution_disclosures_summary"]["count"], ed["count"]
+            )
+
+            reloaded = E2EPipelineReport.from_json(rep.artifacts["e2e_report"])
+            self.assertEqual(reloaded.execution_disclosures["count"], ed["count"])
+
+            # Exercise the template-gap markdown table path with a representative summary
+            reloaded.kernel_summary["lockstep_layer"] = {
+                "template_payload_summary": {
+                    "by_mode": {"supplement": 1},
+                    "total_payload_bytes_per_rank": 65536,
+                    "total_real_peer_bytes_static_basis": 8064,
+                    "total_gap_bytes": 57472,
+                    "total_template_data_bytes_estimate": 57344,
+                    "basis_warning": "unit test basis note",
+                    "per_kernel": [{
+                        "name": "L0_dispatch", "mode": "supplement",
+                        "payload_bytes_per_rank": 65536, "real_peer_bytes": 8064,
+                        "gap_bytes": 57472, "template_data_bytes_estimate": 57344,
+                        "publish_inst_lines": 1, "publish_repeat": 1,
+                        "gather_inst_lines": 1, "gather_repeat": 1,
+                        "signal_dedup": "not_applied_flag_va_unmapped",
+                    }],
+                }
+            }
+            from contracts import ServingMetricsReport
+            from modules.serving import analyze_serving_report
+            sv_analysis = analyze_serving_report(ServingMetricsReport.from_dict(reloaded.serving_report))
+            md = HeteroSimOrchestrator.format_e2e_markdown(reloaded, sv_analysis)
+            self.assertIn("Execution Disclosures", md)
+            self.assertIn("模板 publish/gather 差额落点", md)
+            self.assertIn("L0_dispatch", md)
+            self.assertIn("57472", md)
+            with open(rep.artifacts["e2e_report_md"], "r", encoding="utf-8") as f:
+                disk_md = f.read()
+            self.assertIn("Execution Disclosures", disk_md)
+
+
+if __name__ == "__main__":
+    unittest.main()
