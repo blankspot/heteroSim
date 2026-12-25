@@ -589,7 +589,7 @@ static_assert(std::is_trivially_copyable<InstExt>::value, "InstExt must be trivi
 // ------------------------------------------------- control <-> data plane
 enum ReqKind : uint8_t { REQ_LD = 0, REQ_ST = 1, REQ_ASYNC = 2, REQ_ATOMIC = 3, REQ_WB = 4 };
 
-struct MemReq {          // 40 bytes
+struct MemReq {          // 48 bytes
   uint64_t addr;
   uint64_t gseq;
   uint64_t dep;

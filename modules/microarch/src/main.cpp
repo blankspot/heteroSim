@@ -1,11 +1,14 @@
 // main.cpp — HeteroSim CLI driver, synthetic workload generators, and microbenchmark suite.
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -575,13 +578,21 @@ static Stats run_grid(const Config& c, IMemBackend* be, SchedPolicy p,
 static std::string json_escape(const std::string& s) {
   std::string out;
   out.reserve(s.size() + 8);
-  for (char ch : s) {
+  for (unsigned char ch : s) {
     if (ch == '\\') out += "\\\\";
     else if (ch == '"') out += "\\\"";
+    else if (ch == '\b') out += "\\b";
+    else if (ch == '\f') out += "\\f";
     else if (ch == '\n') out += "\\n";
     else if (ch == '\r') out += "\\r";
     else if (ch == '\t') out += "\\t";
-    else out.push_back(ch);
+    else if (ch < 0x20u) {
+      char buf[8];
+      std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)ch);
+      out += buf;
+    } else {
+      out.push_back((char)ch);
+    }
   }
   return out;
 }
@@ -1590,7 +1601,21 @@ static void print(const char* name, const Config& c, const Stats& s, double ms) 
   }
 }
 
-int main(int argc, char** argv) {
+static void reset_cli_globals() {
+  g_shared_clock = nullptr;
+  g_fabric_backend = nullptr;
+  g_signal_events.clear();
+  g_routing_plan.clear();
+  hsim::reset_sim_warning_flags();
+}
+
+struct CliGlobalGuard {
+  CliGlobalGuard() { reset_cli_globals(); }
+  ~CliGlobalGuard() { reset_cli_globals(); }
+};
+
+static int run_cli(int argc, char** argv) {
+  CliGlobalGuard cli_guard;
   Config c;
   int kv = 16, remote = 4, threads = 0, mfma = -1, ctas = 0;
   std::string backend = "cpu", bench, workload = "attn", trace_path, addr_trace_path, cal_file, arch_override_json;
@@ -2081,8 +2106,8 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  SharedCycleClock sclk;
   if (fabric_on) {
-    static SharedCycleClock sclk;
     sclk.freq_ghz = c.freq_ghz;
     g_shared_clock = &sclk;
   }
@@ -2227,4 +2252,415 @@ int main(int argc, char** argv) {
     have_cpu = true;
   }
   return have_cpu ? 0 : 1;
+}
+
+// ------------------------------------------------------------------ --server NDJSON daemon
+namespace {
+
+struct SrvJsonParser {
+  const std::string& s;
+  size_t i = 0;
+
+  void skip_ws() {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+  }
+
+  static bool hex4(const std::string& str, size_t pos, uint32_t& out) {
+    if (pos + 4 > str.size()) return false;
+    uint32_t v = 0;
+    for (size_t k = 0; k < 4; ++k) {
+      const char ch = str[pos + k];
+      uint32_t d = 0;
+      if (ch >= '0' && ch <= '9') d = (uint32_t)(ch - '0');
+      else if (ch >= 'a' && ch <= 'f') d = (uint32_t)(ch - 'a' + 10);
+      else if (ch >= 'A' && ch <= 'F') d = (uint32_t)(ch - 'A' + 10);
+      else return false;
+      v = (v << 4) | d;
+    }
+    out = v;
+    return true;
+  }
+
+  static void append_utf8(uint32_t cp, std::string& out) {
+    if (cp <= 0x7Fu) {
+      out.push_back((char)cp);
+    } else if (cp <= 0x7FFu) {
+      out.push_back((char)(0xC0u | (cp >> 6)));
+      out.push_back((char)(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+      out.push_back((char)(0xE0u | (cp >> 12)));
+      out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back((char)(0x80u | (cp & 0x3Fu)));
+    } else {
+      out.push_back((char)(0xF0u | (cp >> 18)));
+      out.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+      out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back((char)(0x80u | (cp & 0x3Fu)));
+    }
+  }
+
+  bool parse_string(std::string& out, bool& has_nul, std::string& err) {
+    skip_ws();
+    if (i >= s.size() || s[i] != '"') { err = "expected JSON string"; return false; }
+    ++i;
+    out.clear();
+    has_nul = false;
+    while (i < s.size()) {
+      const unsigned char ch = (unsigned char)s[i++];
+      if (ch == '"') return true;
+      if (ch < 0x20u) { err = "unescaped control character in JSON string"; return false; }
+      if (ch != '\\') {
+        out.push_back((char)ch);
+        continue;
+      }
+      if (i >= s.size()) { err = "unterminated escape in JSON string"; return false; }
+      const char esc = s[i++];
+      switch (esc) {
+        case '"':  out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/':  out.push_back('/'); break;
+        case 'b':  out.push_back('\b'); break;
+        case 'f':  out.push_back('\f'); break;
+        case 'n':  out.push_back('\n'); break;
+        case 'r':  out.push_back('\r'); break;
+        case 't':  out.push_back('\t'); break;
+        case 'u': {
+          uint32_t cp = 0;
+          if (!hex4(s, i, cp)) { err = "invalid \\uXXXX escape in JSON string"; return false; }
+          i += 4;
+          if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            if (i + 6 > s.size() || s[i] != '\\' || s[i + 1] != 'u') {
+              err = "missing low surrogate after high surrogate";
+              return false;
+            }
+            uint32_t low = 0;
+            if (!hex4(s, i + 2, low) || low < 0xDC00u || low > 0xDFFFu) {
+              err = "invalid low surrogate in JSON string";
+              return false;
+            }
+            i += 6;
+            cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+          } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            err = "unexpected lone low surrogate in JSON string";
+            return false;
+          }
+          if (cp == 0u) has_nul = true;
+          append_utf8(cp, out);
+          break;
+        }
+        default:
+          err = "invalid escape sequence in JSON string";
+          return false;
+      }
+    }
+    err = "unterminated JSON string";
+    return false;
+  }
+
+  bool parse_string_array(std::vector<std::string>& out, std::string& err) {
+    skip_ws();
+    if (i >= s.size() || s[i] != '[') { err = "expected JSON array for 'argv'"; return false; }
+    ++i;
+    out.clear();
+    skip_ws();
+    if (i < s.size() && s[i] == ']') { ++i; return true; }
+    while (i < s.size()) {
+      std::string elem;
+      bool has_nul = false;
+      if (!parse_string(elem, has_nul, err)) return false;
+      if (has_nul) { err = "NUL byte is not allowed in 'argv' element"; return false; }
+      out.push_back(std::move(elem));
+      skip_ws();
+      if (i >= s.size()) { err = "unterminated JSON array"; return false; }
+      if (s[i] == ']') { ++i; return true; }
+      if (s[i] != ',') { err = "expected ',' or ']' in 'argv' array"; return false; }
+      ++i;
+    }
+    err = "unterminated JSON array";
+    return false;
+  }
+
+  bool skip_value(std::string& err, int depth = 0) {
+    if (depth > 32) { err = "JSON nesting too deep"; return false; }
+    skip_ws();
+    if (i >= s.size()) { err = "unexpected end of JSON"; return false; }
+    const char ch = s[i];
+    if (ch == '"') {
+      std::string tmp;
+      bool has_nul = false;
+      return parse_string(tmp, has_nul, err);
+    }
+    if (ch == '[') {
+      ++i;
+      skip_ws();
+      if (i < s.size() && s[i] == ']') { ++i; return true; }
+      while (i < s.size()) {
+        if (!skip_value(err, depth + 1)) return false;
+        skip_ws();
+        if (i >= s.size()) { err = "unterminated JSON array"; return false; }
+        if (s[i] == ']') { ++i; return true; }
+        if (s[i] != ',') { err = "expected ',' or ']'"; return false; }
+        ++i;
+      }
+      err = "unterminated JSON array";
+      return false;
+    }
+    if (ch == '{') {
+      ++i;
+      skip_ws();
+      if (i < s.size() && s[i] == '}') { ++i; return true; }
+      while (i < s.size()) {
+        std::string k;
+        bool has_nul = false;
+        if (!parse_string(k, has_nul, err)) return false;
+        skip_ws();
+        if (i >= s.size() || s[i] != ':') { err = "expected ':'"; return false; }
+        ++i;
+        if (!skip_value(err, depth + 1)) return false;
+        skip_ws();
+        if (i >= s.size()) { err = "unterminated JSON object"; return false; }
+        if (s[i] == '}') { ++i; return true; }
+        if (s[i] != ',') { err = "expected ',' or '}'"; return false; }
+        ++i;
+      }
+      err = "unterminated JSON object";
+      return false;
+    }
+    if (s.compare(i, 4, "true") == 0) { i += 4; return true; }
+    if (s.compare(i, 5, "false") == 0) { i += 5; return true; }
+    if (s.compare(i, 4, "null") == 0) { i += 4; return true; }
+    if (ch == '-' || (ch >= '0' && ch <= '9')) {
+      const char* start = s.c_str() + i;
+      char* end = nullptr;
+      (void)std::strtod(start, &end);
+      if (end == start) { err = "invalid JSON number"; return false; }
+      i = (size_t)(end - s.c_str());
+      return true;
+    }
+    err = "unexpected token in JSON";
+    return false;
+  }
+};
+
+static bool parse_server_request(const std::string& line,
+                                 bool& is_quit,
+                                 bool& has_argv,
+                                 std::vector<std::string>& argv_out,
+                                 std::string& err) {
+  is_quit = false;
+  has_argv = false;
+  argv_out.clear();
+  SrvJsonParser p{line, 0};
+  p.skip_ws();
+  if (p.i >= line.size() || line[p.i] != '{') {
+    err = "request line must be a JSON object";
+    return false;
+  }
+  ++p.i;
+  p.skip_ws();
+  if (p.i < line.size() && line[p.i] == '}') {
+    err = "request object missing 'argv' or 'cmd'";
+    return false;
+  }
+  while (p.i < line.size()) {
+    std::string key;
+    bool has_nul = false;
+    if (!p.parse_string(key, has_nul, err)) return false;
+    p.skip_ws();
+    if (p.i >= line.size() || line[p.i] != ':') {
+      err = "expected ':' after JSON key";
+      return false;
+    }
+    ++p.i;
+    if (key == "argv") {
+      if (!p.parse_string_array(argv_out, err)) return false;
+      has_argv = true;
+    } else if (key == "cmd") {
+      std::string cmd;
+      bool cmd_nul = false;
+      if (!p.parse_string(cmd, cmd_nul, err)) return false;
+      if (cmd == "quit") is_quit = true;
+      else { err = "unknown cmd '" + cmd + "' (expected 'quit')"; return false; }
+    } else {
+      if (!p.skip_value(err)) return false;
+    }
+    p.skip_ws();
+    if (p.i >= line.size()) { err = "unterminated JSON object"; return false; }
+    if (line[p.i] == '}') {
+      ++p.i;
+      p.skip_ws();
+      if (p.i != line.size()) { err = "trailing characters after JSON object"; return false; }
+      if (!is_quit && !has_argv) {
+        err = "request object missing 'argv' or 'cmd'";
+        return false;
+      }
+      return true;
+    }
+    if (line[p.i] != ',') { err = "expected ',' or '}' in JSON object"; return false; }
+    ++p.i;
+  }
+  err = "unterminated JSON object";
+  return false;
+}
+
+static bool write_all_fd(int fd, const char* data, size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    const ssize_t n = ::write(fd, data + off, len - off);
+    if (n > 0) {
+      off += (size_t)n;
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void send_server_response(int orig_out_fd, int rc, const std::string& out_s, const std::string& err_s) {
+  std::string resp;
+  resp.reserve(out_s.size() + err_s.size() + 64);
+  resp += "{\"rc\":";
+  resp += std::to_string(rc);
+  resp += ",\"stdout\":\"";
+  resp += json_escape(out_s);
+  resp += "\",\"stderr\":\"";
+  resp += json_escape(err_s);
+  resp += "\"}\n";
+  (void)write_all_fd(orig_out_fd, resp.data(), resp.size());
+}
+
+static std::string read_all_tmpfile(FILE* f) {
+  std::string res;
+  if (!f) return res;
+  std::fflush(f);
+  if (std::fseek(f, 0, SEEK_END) == 0) {
+    const long sz = std::ftell(f);
+    if (sz > 0) res.reserve((size_t)sz);
+  }
+  std::fseek(f, 0, SEEK_SET);
+  char buf[16384];
+  while (true) {
+    const size_t n = std::fread(buf, 1, sizeof(buf), f);
+    if (n > 0) res.append(buf, n);
+    if (n < sizeof(buf)) break;
+  }
+  return res;
+}
+
+static int run_server(const char* argv0) {
+  const int orig_out = ::dup(STDOUT_FILENO);
+  const int orig_err = ::dup(STDERR_FILENO);
+  if (orig_out < 0 || orig_err < 0) {
+    std::fprintf(stderr, "ERROR: --server failed to duplicate stdout/stderr fds\n");
+    if (orig_out >= 0) ::close(orig_out);
+    if (orig_err >= 0) ::close(orig_err);
+    return 1;
+  }
+#ifdef _OPENMP
+  const int default_omp_threads = omp_get_max_threads();
+#endif
+  const std::string prog_name = (argv0 && argv0[0]) ? argv0 : "heterosim_cpu";
+  char* line_buf = nullptr;
+  size_t line_cap = 0;
+
+  while (true) {
+    const ssize_t nread = ::getline(&line_buf, &line_cap, stdin);
+    if (nread < 0) break;  // EOF exits cleanly with rc 0
+    std::string line(line_buf, (size_t)nread);
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' ||
+                             line.back() == ' ' || line.back() == '\t')) {
+      line.pop_back();
+    }
+    if (line.empty()) continue;
+
+    bool is_quit = false;
+    bool has_argv = false;
+    std::vector<std::string> req_args;
+    std::string perr;
+    if (!parse_server_request(line, is_quit, has_argv, req_args, perr)) {
+      send_server_response(orig_out, 2, "", "ERROR: invalid request JSON: " + perr + "\n");
+      continue;
+    }
+    if (is_quit) break;
+
+    bool recursive_server = false;
+    for (const auto& a : req_args) {
+      if (a == "--server") { recursive_server = true; break; }
+    }
+    if (recursive_server) {
+      send_server_response(orig_out, 2, "", "ERROR: --server is not allowed inside a server request\n");
+      continue;
+    }
+
+    FILE* cap_out = std::tmpfile();
+    FILE* cap_err = std::tmpfile();
+    if (!cap_out || !cap_err) {
+      if (cap_out) std::fclose(cap_out);
+      if (cap_err) std::fclose(cap_err);
+      send_server_response(orig_out, 2, "", "ERROR: failed to create capture tmpfile\n");
+      continue;
+    }
+
+    std::vector<std::string> full_args;
+    full_args.reserve(req_args.size() + 1);
+    full_args.push_back(prog_name);
+    for (auto& a : req_args) full_args.push_back(std::move(a));
+    std::vector<char*> c_argv;
+    c_argv.reserve(full_args.size() + 1);
+    for (auto& a : full_args) c_argv.push_back(const_cast<char*>(a.c_str()));
+    c_argv.push_back(nullptr);
+
+#ifdef _OPENMP
+    if (default_omp_threads > 0) omp_set_num_threads(default_omp_threads);
+#endif
+    reset_cli_globals();
+
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::clearerr(stdout);
+    std::clearerr(stderr);
+
+    const int rc_dup1 = ::dup2(::fileno(cap_out), STDOUT_FILENO);
+    const int rc_dup2 = ::dup2(::fileno(cap_err), STDERR_FILENO);
+    int rc = 2;
+    if (rc_dup1 >= 0 && rc_dup2 >= 0) {
+      rc = run_cli((int)full_args.size(), c_argv.data());
+    }
+
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    (void)::dup2(orig_out, STDOUT_FILENO);
+    (void)::dup2(orig_err, STDERR_FILENO);
+    std::clearerr(stdout);
+    std::clearerr(stderr);
+
+    const std::string out_s = read_all_tmpfile(cap_out);
+    const std::string err_s = (rc_dup1 >= 0 && rc_dup2 >= 0)
+                                  ? read_all_tmpfile(cap_err)
+                                  : std::string("ERROR: failed to redirect stdout/stderr\n");
+    std::fclose(cap_out);
+    std::fclose(cap_err);
+
+    send_server_response(orig_out, rc, out_s, err_s);
+  }
+
+  std::free(line_buf);
+  ::close(orig_out);
+  ::close(orig_err);
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc >= 2 && std::strcmp(argv[1], "--server") == 0) {
+    return run_server(argv[0]);
+  }
+  return run_cli(argc, argv);
 }

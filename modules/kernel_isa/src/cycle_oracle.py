@@ -424,6 +424,7 @@ class KernelSimCache(L2IoCoSimMixin):
         progress_label: str = "",
         use_small_pair_sem: bool = False,
         fabric_topology: bool | None = None,
+        cache_htrb: bool | None = None,
     ) -> dict:
         use_topo = self.fabric_topology if fabric_topology is None else bool(fabric_topology)
         topo_path = self._fabric_topology_path(arch, _preset_gpus(arch)) if use_topo else ""
@@ -433,6 +434,17 @@ class KernelSimCache(L2IoCoSimMixin):
         def _exec_htr() -> dict:
             bin_path = self._ensure_bin()
             eff_threads = max(1, int(threads_override)) if threads_override else self.threads
+            trace_arg = htr_path
+            should_htrb = cache_htrb
+            if should_htrb is None and "," not in str(htr_path) and str(htr_path).endswith(".htr"):
+                try:
+                    in_tmp = os.path.abspath(htr_path).startswith(os.path.abspath(self.tmp_dir) + os.sep)
+                    should_htrb = (not in_tmp) and os.path.getsize(htr_path) >= 262144
+                except OSError:
+                    should_htrb = False
+            if should_htrb and os.environ.get("HSIM_DISABLE_HTRB") != "1":
+                from modules.microarch.python.htrb_codec import get_or_compile_htrb
+                trace_arg = get_or_compile_htrb(htr_path, sim_bin=bin_path)
             cmd = [
                 bin_path,
                 "--arch", arch,
@@ -440,7 +452,7 @@ class KernelSimCache(L2IoCoSimMixin):
                 "--threads", str(eff_threads),
                 "--fidelity", self.fidelity,
                 "--launch-cyc", "0",
-                "--trace", htr_path,
+                "--trace", trace_arg,
             ]
             if topo_path:
                 cmd += ["--fabric-topology", topo_path]
@@ -457,10 +469,11 @@ class KernelSimCache(L2IoCoSimMixin):
                 cmd += ["--nuna-iods", n_iods, "--nuna-port-hash", "1", "--nuna-nps", "1", "--remote-lat-stats", "1"]
             is_multi_gpu = ("-8g" in str(arch or "").lower())
             sem = self._small_pair_sem if use_small_pair_sem else (self._comm_sim_sem if is_multi_gpu else self._sim_sem)
+            from modules.microarch.python.runner import run_microarch_cmd
             sub_env = os.environ.copy()
             sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
             with sem:
-                p = subprocess.run(cmd, capture_output=True, text=True, env=sub_env)
+                p = run_microarch_cmd(cmd, env=sub_env)
             if p.returncode != 0:
                 raise RuntimeError(f"Microarch execution failed (rc={p.returncode}, cmd={' '.join(cmd)}): {p.stderr}\n{p.stdout}")
             res = self._parse_sim_output(p.stdout)
@@ -894,8 +907,9 @@ class KernelSimCache(L2IoCoSimMixin):
                 n_iods = 2 if ("355" in str(arch).lower() or "350" in str(arch).lower()) else 4
                 run_cmd_l += ["--nuna-iods", str(n_iods), "--nuna-port-hash", "1", "--nuna-nps", "1", "--remote-lat-stats", "1"]
             try:
+                from modules.microarch.python.runner import run_microarch_cmd
                 with self._sim_sem:
-                    proc = subprocess.run(run_cmd_l, capture_output=True, text=True)
+                    proc = run_microarch_cmd(run_cmd_l)
             finally:
                 for fp in (s1_path, s2_path):
                     try:

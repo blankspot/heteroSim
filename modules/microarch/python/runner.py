@@ -10,14 +10,17 @@ Supports dual execution modes:
 """
 from __future__ import annotations
 
+import atexit
 import copy
 import hashlib
+import json
 import os
 import re
+import select
 import subprocess
 import threading
 import time
-from typing import Dict
+from typing import Dict, List, Optional, Tuple
 
 from contracts import MicroarchMetrics, TraceJob, validate_mode
 
@@ -38,7 +41,7 @@ def _file_signature(path: str) -> str:
         st = os.stat(path)
     except OSError:
         return ""
-    key = (os.path.abspath(path), int(st.st_size), int(st.st_mtime_ns))
+    key = (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
     with _RESULT_CACHE_LOCK:
         cached = _FILE_SIG_CACHE.get(key)
     if cached is not None:
@@ -50,7 +53,7 @@ def _file_signature(path: str) -> str:
                 h.update(chunk)
     except OSError:
         return ""
-    sig = f"{key[1]}:{h.hexdigest()[:20]}"
+    sig = f"{key[2]}:{h.hexdigest()[:20]}"
     with _RESULT_CACHE_LOCK:
         _FILE_SIG_CACHE[key] = sig
     return sig
@@ -400,6 +403,342 @@ def parse_microarch_output(stdout: str, arch: str, mode: str, elapsed_host_s: fl
     )
 
 
+_RELEVANT_ENV_PREFIXES = ("HSIM_", "OMP_", "OPENMP_", "GOMP_")
+_SERVER_POOL_MAX_PER_KEY = 4
+_SERVER_POOL_MAX_TOTAL = 8
+
+
+def _binary_stat_sig(bin_path: str) -> Optional[Tuple[str, int, int, int, int]]:
+    try:
+        real = os.path.realpath(bin_path)
+        st = os.stat(real)
+        return (real, int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return None
+
+
+def _relevant_env_key(env: Optional[Dict[str, str]]) -> Tuple[frozenset, frozenset]:
+    env_dict = os.environ if env is None else env
+    rel = frozenset(
+        (k, v) for k, v in env_dict.items()
+        if k.startswith(_RELEVANT_ENV_PREFIXES)
+    )
+    if env is None:
+        extra = frozenset()
+    else:
+        extra = frozenset(
+            (k, v) for k, v in env.items()
+            if not k.startswith(_RELEVANT_ENV_PREFIXES) and os.environ.get(k) != v
+        )
+    return (rel, extra)
+
+
+class _ServerWorker:
+    __slots__ = ("bin_path", "key", "proc", "_buf", "requests")
+
+    def __init__(self, bin_path: str, key: tuple, env: Optional[Dict[str, str]], cwd_abs: str):
+        self.bin_path = bin_path
+        self.key = key
+        self._buf = bytearray()
+        self.requests = 0
+        self.proc = subprocess.Popen(
+            [bin_path, "--server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd_abs,
+            env=env,
+            bufsize=0,
+        )
+
+    def is_alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def request(self, argv: List[str], timeout: Optional[float] = None) -> dict:
+        if self.proc.stdin is None or self.proc.stdout is None:
+            raise BrokenPipeError("server pipes closed")
+        payload = (json.dumps({"argv": [str(a) for a in argv]}) + "\n").encode("utf-8")
+        self.proc.stdin.write(payload)
+        self.proc.stdin.flush()
+
+        deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+        fd = self.proc.stdout.fileno()
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl >= 0:
+                raw_line = bytes(self._buf[:nl])
+                del self._buf[:nl + 1]
+                break
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise subprocess.TimeoutExpired(cmd=[self.bin_path] + list(argv), timeout=timeout)
+                rlist, _, _ = select.select([fd], [], [], rem)
+                if not rlist:
+                    raise subprocess.TimeoutExpired(cmd=[self.bin_path] + list(argv), timeout=timeout)
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise EOFError("server stdout EOF")
+            self._buf.extend(chunk)
+
+        if not raw_line:
+            raise ValueError("empty server response line")
+        resp = json.loads(raw_line.decode("utf-8"))
+        if not isinstance(resp, dict) or "rc" not in resp:
+            raise ValueError(f"invalid server response: {resp!r}")
+        self.requests += 1
+        return resp
+
+    def close(self, graceful: bool = True) -> None:
+        stdin = self.proc.stdin
+        stdout = self.proc.stdout
+        if graceful and stdin is not None and self.proc.poll() is None:
+            try:
+                stdin.write(b'{"cmd":"quit"}\n')
+                stdin.flush()
+            except OSError:
+                pass
+        if stdin is not None:
+            try:
+                stdin.close()
+            except OSError:
+                pass
+        if self.proc.poll() is None:
+            try:
+                self.proc.wait(timeout=1.0 if graceful else 0.1)
+            except subprocess.TimeoutExpired:
+                try:
+                    self.proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    self.proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        self.proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        self.proc.wait(timeout=0.5)
+                    except OSError:
+                        pass
+        if stdout is not None:
+            try:
+                stdout.close()
+            except OSError:
+                pass
+
+
+class MicroarchServerPool:
+    """Thread-safe bounded pool of persistent `heterosim_cpu --server` daemons."""
+
+    def __init__(
+        self,
+        max_per_key: int = _SERVER_POOL_MAX_PER_KEY,
+        max_total: int = _SERVER_POOL_MAX_TOTAL,
+    ):
+        self.max_per_key = max(1, int(max_per_key))
+        self.max_total = max(self.max_per_key, int(max_total))
+        self._lock = threading.Lock()
+        self._idle: Dict[tuple, List[_ServerWorker]] = {}
+        self._active_per_key: Dict[tuple, int] = {}
+        self._total_live = 0
+        self._shutdown = False
+        self._owner_pid = os.getpid()
+
+    def _check_pid_locked(self) -> None:
+        pid = os.getpid()
+        if pid != self._owner_pid:
+            # Post-fork child must not close parent's server workers.
+            self._idle.clear()
+            self._active_per_key.clear()
+            self._total_live = 0
+            self._shutdown = False
+            self._owner_pid = pid
+
+    def _make_key(self, bin_path: str, cwd_abs: str, env: Optional[Dict[str, str]]) -> Optional[tuple]:
+        bsig = _binary_stat_sig(bin_path)
+        if bsig is None:
+            return None
+        return (bsig, cwd_abs, _relevant_env_key(env))
+
+    def _acquire(self, bin_path: str, key: tuple, cwd_abs: str, env: Optional[Dict[str, str]]) -> Optional[_ServerWorker]:
+        to_close: List[_ServerWorker] = []
+        need_spawn = False
+        with self._lock:
+            self._check_pid_locked()
+            if self._shutdown:
+                return None
+            bucket = self._idle.get(key)
+            while bucket:
+                w = bucket.pop()
+                if w.is_alive():
+                    self._active_per_key[key] = self._active_per_key.get(key, 0) + 1
+                    return w
+                self._total_live -= 1
+                to_close.append(w)
+
+            active = self._active_per_key.get(key, 0)
+            if active >= self.max_per_key:
+                need_spawn = False
+            else:
+                while self._total_live >= self.max_total:
+                    evicted = False
+                    for other_key, other_bucket in list(self._idle.items()):
+                        if other_bucket:
+                            victim = other_bucket.pop(0)
+                            if not other_bucket:
+                                del self._idle[other_key]
+                            self._total_live -= 1
+                            to_close.append(victim)
+                            evicted = True
+                            break
+                    if not evicted:
+                        break
+                if self._total_live < self.max_total:
+                    self._active_per_key[key] = active + 1
+                    self._total_live += 1
+                    need_spawn = True
+
+        for w in to_close:
+            w.close(graceful=False)
+
+        if not need_spawn:
+            return None
+
+        spawn_env = None if env is None else dict(env)
+        try:
+            return _ServerWorker(bin_path, key, spawn_env, cwd_abs)
+        except OSError:
+            with self._lock:
+                self._active_per_key[key] = max(0, self._active_per_key.get(key, 1) - 1)
+                self._total_live = max(0, self._total_live - 1)
+            return None
+
+    def _release(self, worker: _ServerWorker, healthy: bool) -> None:
+        close_now = False
+        with self._lock:
+            self._check_pid_locked()
+            key = worker.key
+            self._active_per_key[key] = max(0, self._active_per_key.get(key, 1) - 1)
+            if self._active_per_key[key] == 0:
+                self._active_per_key.pop(key, None)
+            if (not healthy) or self._shutdown or (not worker.is_alive()):
+                self._total_live = max(0, self._total_live - 1)
+                close_now = True
+            else:
+                self._idle.setdefault(key, []).append(worker)
+        if close_now:
+            worker.close(graceful=healthy)
+
+    def run_cmd(
+        self,
+        cmd: List[str],
+        env: Optional[Dict[str, str]] = None,
+        timeout: Optional[float] = None,
+        cwd: Optional[str] = None,
+    ) -> subprocess.CompletedProcess:
+        cmd_list = [str(c) for c in cmd]
+        if not cmd_list:
+            raise ValueError("cmd must be non-empty")
+        env_check = os.environ if env is None else env
+        disable_server = (
+            os.environ.get("HSIM_DISABLE_SERVER") == "1"
+            or env_check.get("HSIM_DISABLE_SERVER") == "1"
+            or "--server" in cmd_list[1:]
+        )
+        cwd_abs = os.path.abspath(cwd) if cwd else os.getcwd()
+        key = None if disable_server else self._make_key(cmd_list[0], cwd_abs, env)
+        if key is None:
+            return subprocess.run(
+                cmd_list,
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=cwd,
+                timeout=timeout,
+                check=False,
+            )
+
+        worker = self._acquire(cmd_list[0], key, cwd_abs, env)
+        if worker is None:
+            return subprocess.run(
+                cmd_list,
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=cwd,
+                timeout=timeout,
+                check=False,
+            )
+
+        healthy = False
+        try:
+            resp = worker.request(cmd_list[1:], timeout=timeout)
+            rc = int(resp["rc"])
+            out = resp.get("stdout", "")
+            err = resp.get("stderr", "")
+            if not isinstance(out, str) or not isinstance(err, str):
+                raise ValueError("server stdout/stderr must be strings")
+            healthy = True
+            return subprocess.CompletedProcess(args=cmd_list, returncode=rc, stdout=out, stderr=err)
+        except subprocess.TimeoutExpired:
+            self._release(worker, healthy=False)
+            raise
+        except (BrokenPipeError, EOFError, OSError, ValueError, TypeError, json.JSONDecodeError):
+            self._release(worker, healthy=False)
+            return subprocess.run(
+                cmd_list,
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=cwd,
+                timeout=timeout,
+                check=False,
+            )
+        finally:
+            if healthy:
+                self._release(worker, healthy=True)
+
+    def shutdown(self) -> None:
+        workers: List[_ServerWorker] = []
+        with self._lock:
+            self._check_pid_locked()
+            self._shutdown = True
+            for bucket in self._idle.values():
+                workers.extend(bucket)
+            self._idle.clear()
+            self._total_live = max(0, self._total_live - len(workers))
+        for w in workers:
+            w.close(graceful=True)
+
+    def reset_for_reuse(self) -> None:
+        """Shut down all idle workers and allow subsequent server requests."""
+        self.shutdown()
+        with self._lock:
+            self._shutdown = False
+
+
+_SERVER_POOL = MicroarchServerPool()
+
+
+def shutdown_server_pool() -> None:
+    _SERVER_POOL.shutdown()
+
+
+def run_microarch_cmd(
+    cmd,
+    env: Optional[Dict[str, str]] = None,
+    timeout: Optional[float] = None,
+    cwd: Optional[str] = None,
+) -> subprocess.CompletedProcess:
+    """Execute a `heterosim_cpu` command via persistent `--server` pool, with cold fallback."""
+    return _SERVER_POOL.run_cmd(cmd, env=env, timeout=timeout, cwd=cwd)
+
+
+atexit.register(shutdown_server_pool)
+
+
 class MicroarchRunner:
     """Executes TraceJob requests against the C++/CUDA HeteroSim-GPU microarchitecture binary."""
 
@@ -482,13 +821,14 @@ class MicroarchRunner:
         t0 = time.perf_counter()
         sub_env = os.environ.copy()
         sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False, env=sub_env)
+        proc = run_microarch_cmd(cmd, env=sub_env)
         elapsed = time.perf_counter() - t0
+        combined_out = proc.stdout + (("\n" + proc.stderr) if proc.stderr else "") if proc.stdout else (proc.stderr or "")
         if proc.returncode != 0:
             raise RuntimeError(
-                f"Microarch simulation failed (rc={proc.returncode}): {' '.join(cmd)}\n{proc.stdout}"
+                f"Microarch simulation failed (rc={proc.returncode}): {' '.join(cmd)}\n{combined_out}"
             )
-        metrics = parse_microarch_output(proc.stdout, arch=job.arch, mode=job.mode, elapsed_host_s=elapsed)
+        metrics = parse_microarch_output(combined_out, arch=job.arch, mode=job.mode, elapsed_host_s=elapsed)
         if not include_raw_stdout:
             metrics.raw_stdout = ""
         if cache_key is not None:

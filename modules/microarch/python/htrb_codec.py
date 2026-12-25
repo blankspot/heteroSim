@@ -6,13 +6,17 @@ binary wire format stays 1:1 with the C++ `Inst` / `InstExt` / `WaveTemplate` st
 """
 from __future__ import annotations
 
+import hashlib
 import os
-import subprocess
+import tempfile
+import threading
 from typing import Optional
 
-from .runner import find_binary
+from .runner import find_binary, run_microarch_cmd
 
 HTRB_MAGIC = b"HTRB"
+HTRB_SCHEMA_VER = 1
+_HTRB_CACHE_LOCK = threading.Lock()
 
 
 def is_htrb(path: str) -> bool:
@@ -39,10 +43,58 @@ def compile_htr_to_htrb(htr_path: str, htrb_path: str = "", bin_path: str = "") 
     os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
     sim_bin = bin_path or find_binary("cpu")
     cmd = [sim_bin, "--trace", src, "--compile-htrb", dst]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    proc = run_microarch_cmd(cmd)
     if proc.returncode != 0 or not is_htrb(dst):
         err = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"failed to compile {src} -> {dst} (rc={proc.returncode}): {err}")
+    return dst
+
+
+def get_or_compile_htrb(
+    src_htr: str,
+    cache_dir: Optional[str] = None,
+    sim_bin: Optional[str] = None,
+) -> str:
+    """Return a content-hash-cached `.htrb` path for `src_htr`, compiling only on miss.
+
+    Respects `HSIM_DISABLE_HTRB=1` (returns `src_htr` directly).
+    """
+    if os.environ.get("HSIM_DISABLE_HTRB") == "1":
+        return src_htr
+    if is_htrb(src_htr):
+        return src_htr
+    src = os.path.abspath(src_htr)
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"trace not found: {src}")
+
+    h = hashlib.sha256()
+    h.update(f"htrb_schema:{HTRB_SCHEMA_VER}\0".encode("utf-8"))
+    with open(src, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+
+    cdir = cache_dir or os.environ.get("HSIM_HTRB_CACHE_DIR") or os.path.join(
+        tempfile.gettempdir(), "heterosim_htrb_cache"
+    )
+    os.makedirs(cdir, exist_ok=True)
+    dst = os.path.join(cdir, f"{digest}.htrb")
+    if is_htrb(dst):
+        return dst
+
+    with _HTRB_CACHE_LOCK:
+        if is_htrb(dst):
+            return dst
+        tmp_dst = os.path.join(cdir, f".{digest}.{os.getpid()}.{threading.get_ident()}.tmp.htrb")
+        try:
+            compile_htr_to_htrb(src, htrb_path=tmp_dst, bin_path=sim_bin or "")
+            os.replace(tmp_dst, dst)
+        except Exception:
+            try:
+                os.remove(tmp_dst)
+            except OSError:
+                pass
+            raise
     return dst
 
 

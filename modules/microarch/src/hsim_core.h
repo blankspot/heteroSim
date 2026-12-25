@@ -15,6 +15,19 @@
 
 namespace hsim {
 
+inline std::atomic<bool>& br_overflow_warned_flag() {
+  static std::atomic<bool> f{false};
+  return f;
+}
+inline std::atomic<bool>& atomic_if_warned_flag() {
+  static std::atomic<bool> f{false};
+  return f;
+}
+inline void reset_sim_warning_flags() {
+  br_overflow_warned_flag().store(false, std::memory_order_relaxed);
+  atomic_if_warned_flag().store(false, std::memory_order_relaxed);
+}
+
 enum class SchedPolicy { LRR, GTO };
 
 struct WaveTemplate {
@@ -2007,9 +2020,7 @@ class Sim {
         br_state.push_back(CfgBranchState{br_pc, 0u, 0u});
         return &br_state.back();
       }
-      static bool warned_br_overflow = false;
-      if (!warned_br_overflow) {
-        warned_br_overflow = true;
+      if (!br_overflow_warned_flag().exchange(true)) {
         std::fprintf(stderr, "WARN: Wave exceeded kMaxCfgBranches (%d); branch state aliasing may occur\n",
                      kMaxCfgBranches);
       }
@@ -5180,8 +5191,7 @@ default: return STALL_NONE;
     if (scope != ASCOPE_SYSTEM) return false;
     if (!atomic_if_supported(ex.atomic_op, ex.atomic_dtype)) {
       ++X.S.atomic_unsupported;
-      static std::atomic<bool> warned{false};
-      if (!warned.exchange(true)) {
+      if (!atomic_if_warned_flag().exchange(true)) {
         std::fprintf(stderr, "WARN: atomic op=%d dtype=%d is not supported by Infinity Fabric on MI300/MI350 "
                              "(int/bitwise, FP32 add, packed FP16/BF16 add, FP64 add/min/max); modelled as plain RMW\n",
                      (int)ex.atomic_op, (int)ex.atomic_dtype);
@@ -5368,7 +5378,7 @@ default: return STALL_NONE;
     }
     const uint64_t span = (uint64_t)tmax - tmin + 1ull;
     if (span > 65536ull || n > (1ull << 22)) {
-      sort_reqs_by_gseq(nr);
+      std::sort(nr.begin(), nr.end(), [](const MemReq& a, const MemReq& b) { return a.gseq < b.gseq; });
       return;
     }
     sort_scratch_.assign((size_t)span + 1, 0);

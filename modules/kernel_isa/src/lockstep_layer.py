@@ -4153,7 +4153,7 @@ def run_lockstep_layer_simulation(
     routing_trace_path: str = "",
     full_grid: bool = False,
     megamoe_fused: Any = "auto",
-    emit_htrb: bool = False,
+    emit_htrb: bool = True,
     quick_reduce_quant: str = "none",
     quick_reduce_threshold_bytes: int = 1048576,
 ) -> Dict[str, Any]:
@@ -4269,9 +4269,9 @@ def run_lockstep_layer_simulation(
         meta["loop_iters"] = int(sp.get("loop_iters", 2))
         lifted_meta.append(meta)
         trace_ref = htr_path
-        if emit_htrb:
-            from modules.microarch.python.htrb_codec import compile_htr_to_htrb
-            trace_ref = compile_htr_to_htrb(htr_path, bin_path=bin_path or _default_heterosim_bin())
+        if emit_htrb and os.environ.get("HSIM_DISABLE_HTRB") != "1":
+            from modules.microarch.python.htrb_codec import get_or_compile_htrb
+            trace_ref = get_or_compile_htrb(htr_path, sim_bin=bin_path or _default_heterosim_bin())
         mk_entry: Dict[str, Any] = {
             "name": meta["name"],
             "role": meta["role"],
@@ -4335,16 +4335,13 @@ def run_lockstep_layer_simulation(
     if _env_to.isdigit() and int(_env_to) > 0:
         eff_timeout = int(_env_to)
 
+    from modules.microarch.python.runner import run_microarch_cmd
     sub_env = os.environ.copy()
     sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
-    proc = subprocess.run(
+    proc = run_microarch_cmd(
         cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=(eff_timeout if eff_timeout > 0 else None),
-        check=False,
         env=sub_env,
+        timeout=(eff_timeout if eff_timeout > 0 else None),
     )
     if proc.returncode != 0 or not os.path.isfile(engine_out_path):
         raise RuntimeError(

@@ -181,7 +181,11 @@ class L2IoCoSimMixin:
         self._lockstep_cache: "OrderedDict[Tuple[Any, ...], Dict[str, Any]]" = OrderedDict()
         self._lockstep_reports: "OrderedDict[Tuple[Any, ...], Dict[str, Any]]" = OrderedDict()
         self._lockstep_neg_cache: Dict[Tuple[Any, ...], Tuple[float, str]] = {}
-        self._lockstep_cache_max: int = 128
+        try:
+            _lsc_max = int(os.environ.get("HSIM_LOCKSTEP_CACHE_MAX", "4096"))
+        except (TypeError, ValueError):
+            _lsc_max = 4096
+        self._lockstep_cache_max: int = max(16, _lsc_max)
         self._lockstep_neg_ttl_s: float = 30.0
         self._primary_lockstep_report: Optional[Dict[str, Any]] = None
         self._last_lockstep_error: str = ""
