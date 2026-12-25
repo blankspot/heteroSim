@@ -52,6 +52,7 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--from-rootfs", default=None)
     p.add_argument("--rocprofv3-csv", default=None)
     p.add_argument("--dryrun-pack-dir", default=None, help="Directory of offline dry-run probe bundle (R-02)")
+    p.add_argument("--sglang-src", default=None, help="Path to extracted SGLang srt source archive (.tar.gz) or directory for symbolic L3 tracing")
     dryrun_grp = p.add_mutually_exclusive_group()
     dryrun_grp.add_argument("--enable-pytorch-dryrun", dest="enable_pytorch_dryrun", action="store_true", default=None, help="Enable PyTorch meta-tensor dry-run tracer in L3 (R-02)")
     dryrun_grp.add_argument("--no-pytorch-dryrun", dest="enable_pytorch_dryrun", action="store_false", help="Disable PyTorch meta-tensor dry-run tracer in L3")
@@ -138,6 +139,7 @@ def _build_cfg_from_args(args):
         "from_rootfs": args.from_rootfs,
         "rocprofv3_csv": args.rocprofv3_csv,
         "dryrun_pack_dir": args.dryrun_pack_dir,
+        "sglang_src": args.sglang_src,
         "enable_pytorch_dryrun": args.enable_pytorch_dryrun,
         "manifest_path": args.manifest,
         "cal_file": args.cal_file,

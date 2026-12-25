@@ -442,6 +442,7 @@ class PipelineConfig(_JsonMixin):
     from_rootfs: str = ""
     rocprofv3_csv: str = ""
     dryrun_pack_dir: str = ""
+    sglang_src: str = ""
     enable_pytorch_dryrun: bool = False
     manifest_path: str = ""
     cal_file: str = ""

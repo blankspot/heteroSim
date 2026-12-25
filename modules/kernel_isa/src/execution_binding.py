@@ -328,6 +328,8 @@ _COMM_OP_PATTERN: Dict[str, Dict[str, str]] = {
     "comm_alltoall": {"role": "alltoall", "stage": "", "pattern": "alltoall"},
     "comm_p2p": {"role": "p2p", "stage": "", "pattern": "p2p"},
     "comm_ring": {"role": "ring_transfer", "stage": "", "pattern": "ring_transfer"},
+    "comm_dp_allgather": {"role": "allgather", "stage": "", "pattern": "allgather"},
+    "comm_tp_reduce_scatter": {"role": "reduce_scatter", "stage": "", "pattern": "reduce_scatter"},
 }
 
 

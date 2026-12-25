@@ -500,6 +500,25 @@ def _attn_decode_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[s
             add("rope", _mk("rope_and_kv_append", "glue", ctx.attn_scope, "glue_rope_kv",
                             bytes_per_tok=ctx.kv_lora * 2 + ctx.H // 2, valu_per_line=8, tag="rope_kv"),
                 prep_key, cl, c["line"])
+    if ctx.q_lora > 0 and "qkv_a_fused" not in seen:
+        # `forward_absorb_rocm_prepare` calls `fetch_qkv_latent()` which executes
+        # `DeepseekV2AttentionMLA.prepare_qkv_latent` (`fused_qkv_a_proj_with_mqa`).
+        lat_calls = _plan_calls(plans, "DeepseekV2AttentionMLA.prepare_qkv_latent")
+        lat_ref = next((c for c in lat_calls if "fused_qkv_a_proj_with_mqa" in c["call"].lower()), None)
+        if lat_ref is None:
+            lat_ref = next((c for c in lat_calls if "linear_with_fused_a_gemm" in c["call"].lower()), None)
+        qkv_op = _mk(
+            "fused_qkv_a_proj_with_mqa", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
+            N=ctx.q_lora + ctx.kv_lora + ctx.qk_rope, K=ctx.H, precision=ctx.attn_prec,
+            fused_qkv_a=True,
+        )
+        src_m = "DeepseekV2AttentionMLA.prepare_qkv_latent"
+        src_c = lat_ref["call"] if lat_ref else "self.fused_qkv_a_proj_with_mqa"
+        src_l = lat_ref["line"] if lat_ref else 0
+        qkv_op["image_source"] = ctx.ref(src_m, src_c, src_l)
+        seen.add("qkv_a_fused")
+        ops.insert(0, qkv_op)
+        refs.insert(0, {"op": qkv_op["name"], **qkv_op["image_source"]})
     wvc_done = False
     for c in core_calls:
         cl = c["call"]
@@ -1237,21 +1256,48 @@ def build_image_execution_graph(
     gfx_arch: str = "gfx942",
     topology: Optional[Dict[str, Any]] = None,
     adapter: str = "auto",
+    sglang_src: str = "",
+    l4_context: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Build `execution_graph.json`-compatible graph via a registered image-source adapter.
+    """Build `execution_graph.json`-compatible graph via symbolic execution or AST adapter.
 
-    Returns None when the required source call plans are absent (callers must then
-    record an explicit non-image fallback, not claim image provenance).
+    When `sglang_src` (or `deepseek_exec_info["sglang_src_path"]`) points to an SGLang `srt`
+    source archive/directory, attempts zero-dependency symbolic execution first; otherwise
+    falls back cleanly to registered AST call-plan adapters.
     """
+    eff_src = str(sglang_src or ((deepseek_exec_info or {}).get("sglang_src_path") or "")).strip()
+    sym_err = ""
+    req = str(adapter or "auto").strip().lower()
+    if eff_src and req in ("auto", "sglang_deepseek", "sglang_deepseek_symbolic"):
+        try:
+            from .symbolic_tracer import build_symbolic_execution_graph
+
+            sg = build_symbolic_execution_graph(
+                eff_src,
+                model_spec=model_spec,
+                profile=profile,
+                runtime_probe=runtime_probe,
+                parallel=parallel,
+                gfx_arch=gfx_arch,
+                topology=topology,
+                l4_context=l4_context,
+            )
+            if isinstance(sg, dict):
+                return sg
+        except Exception as exc:
+            sym_err = f"{type(exc).__name__}: {exc}"
+
     kwargs = dict(
         model_spec=model_spec, profile=profile, runtime_probe=runtime_probe,
         deepseek_exec_info=deepseek_exec_info, parallel=parallel,
         gfx_arch=gfx_arch, topology=topology,
     )
-    req = str(adapter or "auto").strip().lower()
     if req != "auto":
         fn = _GRAPH_ADAPTERS.get(req)
-        return fn(**kwargs) if fn is not None else None
+        res = fn(**kwargs) if fn is not None else None
+        if isinstance(res, dict) and sym_err:
+            res.setdefault("image_graph", {})["symbolic_trace_fallback_reason"] = sym_err
+        return res
     ordered = ["sglang_deepseek"] + [k for k in sorted(_GRAPH_ADAPTERS) if k != "sglang_deepseek"]
     for key in ordered:
         fn = _GRAPH_ADAPTERS.get(key)
@@ -1259,6 +1305,8 @@ def build_image_execution_graph(
             continue
         res = fn(**kwargs)
         if isinstance(res, dict):
+            if sym_err:
+                res.setdefault("image_graph", {})["symbolic_trace_fallback_reason"] = sym_err
             return res
     return None
 

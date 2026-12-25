@@ -828,7 +828,10 @@ class HeteroSimStepOracle:
         tbo_active = False
         comm_skipped_for_lockstep = bool(skip_strict_comm_for_lockstep)
         has_collective_comm = any(
-            o.get("op_type") in ("comm_ep_dispatch", "comm_ep_combine", "comm_tp_allreduce")
+            o.get("op_type") in (
+                "comm_ep_dispatch", "comm_ep_combine",
+                "comm_tp_allreduce", "comm_dp_allgather", "comm_tp_reduce_scatter",
+            )
             for o in ops
         )
 
@@ -852,9 +855,11 @@ class HeteroSimStepOracle:
             d_skew = None
 
             l3_geom = op.get("prefill_launch_geometry") if (pf_tok_rank > 0 and dec_seqs_rank == 0 and op.get("prefill_launch_geometry")) else op.get("launch_geometry")
+            m_mult = float(pr.get("m_multiplier", 1.0) or 1.0)
+            M_op = max(1, int(round(M_a * m_mult))) if m_mult != 1.0 else M_a
             if otype == "gemm":
                 t = self._sim_gemm(
-                    M_a, pr["N"], pr["K"], co_override=co_override,
+                    M_op, pr["N"], pr["K"], co_override=co_override,
                     precision=pr.get("precision"), weight_bpe=pr.get("weight_bpe"),
                     l3_launch_geom=l3_geom,
                 )
@@ -867,7 +872,7 @@ class HeteroSimStepOracle:
                     d_proj += t
             elif otype == "bmm":
                 d_proj += self._sim_bmm(
-                    pr.get("B_heads", 1), M_a, pr["N"], pr["K"], co_override=co_override,
+                    pr.get("B_heads", 1), M_op, pr["N"], pr["K"], co_override=co_override,
                     precision=pr.get("precision"), weight_bpe=pr.get("weight_bpe")
                 )
             elif otype == "mla_absorb":
@@ -1077,7 +1082,7 @@ class HeteroSimStepOracle:
                             arch, glue_toks * pr["bytes_per_tok"], valu_per_line=pr.get("valu_per_line", 4), cus=cus, tag=pr.get("tag", op["name"])
                         )
                 else:
-                    glue_toks = M_a
+                    glue_toks = M_op
                     d_glue += self._glue_stream(
                         arch, glue_toks * pr["bytes_per_tok"], valu_per_line=pr.get("valu_per_line", 4), cus=cus, tag=pr.get("tag", op["name"])
                     )
@@ -1107,6 +1112,19 @@ class HeteroSimStepOracle:
                     d_comm += u_ar
                 else:
                     d_comm += self._sim_tp_allreduce(multi_arch, b, tokens_per_rank=int(M_a), hidden_dim=int(pr.get("H", H_model)))
+            elif otype in ("comm_dp_allgather", "comm_tp_reduce_scatter"):
+                if not comm_skipped_for_lockstep:
+                    ngpu = max(2, int(pr.get("ngpu", self.active_gpus)))
+                    b = max(16384, int(M_a * pr.get("bytes_per_tok", H_model * 2) * ((ngpu - 1.0) / float(ngpu))))
+                    d_comm += 0.5 * self._call_xgmi_comm(
+                        multi_arch, b, mode="allreduce", num_gpus=ngpu,
+                        metadata={
+                            "phase": "allgather" if otype == "comm_dp_allgather" else "reduce_scatter",
+                            "tokens_per_rank": int(M_a),
+                            "hidden_dim": int(pr.get("H", H_model)),
+                            "dtype": "bf16",
+                        },
+                    )
             elif otype in (
                 "activation", "norm", "rope", "kv_cache", "quant", "dequant",
                 "sampling", "dsa_indexer", "indexer", "moe_align", "moe_permute",

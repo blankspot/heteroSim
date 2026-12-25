@@ -6064,6 +6064,35 @@ else:
         _add_json_bytes(tar, "sglang_kernels_registry.json", reg_payload)
         for _df_name, _df_obj in dryrun_pack_files.items():
             _add_json_bytes(tar, f"dryrun/{_df_name}", _df_obj)
+        if framework == "sglang" and sgl_dir:
+            _srt_root = os.path.join(sgl_dir, "srt") if os.path.isdir(os.path.join(sgl_dir, "srt")) else sgl_dir
+            if os.path.isfile(os.path.join(_srt_root, "models", "deepseek_v2.py")):
+                _sbuf = io.BytesIO()
+                _sfiles = 0
+                with tarfile.open(fileobj=_sbuf, mode="w:gz", compresslevel=6) as _star:
+                    for _sub in ("models", "layers"):
+                        _sp = os.path.join(_srt_root, _sub)
+                        if not os.path.isdir(_sp):
+                            continue
+                        for _dp, _dns, _fns in os.walk(_sp):
+                            _dns[:] = [d for d in _dns if d != "__pycache__"]
+                            for _fn in _fns:
+                                if not _fn.endswith(".py"):
+                                    continue
+                                _fp = os.path.join(_dp, _fn)
+                                _rel = os.path.relpath(_fp, _srt_root).replace(os.sep, "/")
+                                try:
+                                    _star.add(_fp, arcname=f"sglang_srt/{_rel}", recursive=False)
+                                    _sfiles += 1
+                                except Exception:
+                                    pass
+                if _sfiles > 0:
+                    _sbytes = _sbuf.getvalue()
+                    _sti = tarfile.TarInfo(name="dryrun/sglang_srt_src.tar.gz")
+                    _sti.size = len(_sbytes)
+                    _sti.mode = 0o644
+                    _sti.mtime = int(time.time())
+                    tar.addfile(_sti, io.BytesIO(_sbytes))
         for src_fp, safe_fn, inline_bytes in selected_co_files:
             try:
                 if inline_bytes is not None:
@@ -7142,6 +7171,30 @@ def _scan_local_rootfs(
     for fn, obj in dr_files.items():
         with open(os.path.join(dr_out, fn), "w", encoding="utf-8") as _df:
             json.dump(obj, _df, indent=2, ensure_ascii=False)
+    if fw_rf == "sglang" and sgl_dir_rf:
+        _srt_rf = os.path.join(sgl_dir_rf, "srt") if os.path.isdir(os.path.join(sgl_dir_rf, "srt")) else sgl_dir_rf
+        if os.path.isfile(os.path.join(_srt_rf, "models", "deepseek_v2.py")):
+            _srt_arc = os.path.join(dr_out, "sglang_srt_src.tar.gz")
+            _sfiles_rf = 0
+            try:
+                with tarfile.open(_srt_arc, "w:gz", compresslevel=6) as _star:
+                    for _sub in ("models", "layers"):
+                        _sp = os.path.join(_srt_rf, _sub)
+                        if not os.path.isdir(_sp):
+                            continue
+                        for _dp, _dns, _fns in os.walk(_sp):
+                            _dns[:] = [d for d in _dns if d != "__pycache__"]
+                            for _fn in _fns:
+                                if not _fn.endswith(".py"):
+                                    continue
+                                _fp = os.path.join(_dp, _fn)
+                                _rel = os.path.relpath(_fp, _srt_rf).replace(os.sep, "/")
+                                _star.add(_fp, arcname=f"sglang_srt/{_rel}", recursive=False)
+                                _sfiles_rf += 1
+                if _sfiles_rf > 0:
+                    dr_summary["sglang_srt_src"] = "dryrun/sglang_srt_src.tar.gz"
+            except Exception:
+                pass
     cat["dryrun_pack"] = dr_summary
     with open(os.path.join(out_dir, "image_catalog.json"), "w", encoding="utf-8") as f:
         json.dump(cat, f, indent=2, ensure_ascii=False)

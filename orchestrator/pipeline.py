@@ -204,6 +204,15 @@ class HeteroSimOrchestrator:
             graph_region="L3 框架计算图解析、显存预算与算子 DAG 拓扑构建",
         )
         t0 = time.perf_counter()
+        _l4_ctx: Dict[str, Any] = {
+            "batch_tokens": int(getattr(cfg, "batch_tokens", 0) or 0),
+            "concurrencies": list(getattr(cfg.workload, "concurrencies", None) or []),
+            "input_len": int(getattr(cfg.workload, "input_len", 0) or 0),
+            "output_len": int(getattr(cfg.workload, "output_len", 0) or 0),
+            "gpus_per_node": int(getattr(cfg, "gpus_per_node", 0) or 0),
+            "deployment_mode": str(getattr(cfg, "deployment_mode", "colocated") or "colocated"),
+            "multi_stream_overlap": bool(getattr(cfg, "multi_stream_overlap", True)),
+        }
         bundle = build_framework_bundle(
             mode=modes.framework_graph,
             profile=cfg.profile,
@@ -218,6 +227,8 @@ class HeteroSimOrchestrator:
             rocprofv3_csv=cfg.rocprofv3_csv,
             manifest_path=cfg.manifest_path,
             dryrun_pack_dir=cfg.dryrun_pack_dir,
+            sglang_src=str(getattr(cfg, "sglang_src", "") or ""),
+            l4_context=_l4_ctx,
             enable_pytorch_dryrun=cfg.enable_pytorch_dryrun,
         )
         timings["framework_graph"] = round(time.perf_counter() - t0, 6)
@@ -231,6 +242,18 @@ class HeteroSimOrchestrator:
             p_fg = os.path.join(out_dir, "01_framework_bundle.json")
             bundle.to_json(p_fg)
             artifacts["framework_bundle"] = p_fg
+            _sym_rows = (
+                (((bundle.execution_graph or {}).get("image_graph") or {}).get("symbolic_trace") or {}).get("raw_rows")
+                or []
+            )
+            if _sym_rows:
+                try:
+                    from modules.framework_graph.src.symbolic_tracer import write_symbolic_trace_csv
+                    p_sym = os.path.join(out_dir, "01_symbolic_ops.csv")
+                    write_symbolic_trace_csv(_sym_rows, p_sym)
+                    artifacts["symbolic_ops_csv"] = p_sym
+                except Exception:
+                    pass
 
         # ------------------------------------------------------------------
         # Stage 2: Layer 2 (kernel_isa) + Layer 1 (microarch) Oracle Wiring

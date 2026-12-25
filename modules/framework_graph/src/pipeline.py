@@ -234,18 +234,36 @@ def _graph_execution_disclosures(
     if graph_structure == "image_source_dag" and gsrc == "image_source":
         ig = exec_graph.get("image_graph") if isinstance(exec_graph.get("image_graph"), dict) else {}
         decisions = ig.get("branch_decisions") or []
-        entries.append(execution_disclosure(
-            "L3", "l3.image_branch_static_resolution", "approximation",
-            "执行图来自镜像 SGLang 源码 AST call plans，但源码内运行时分支按静态探测 env/server_args "
-            "与 L4 profile/launch 标志单次求值；同一进程内随 batch/形状变化的动态分支切换不展开",
-            affects=["op_sequence", "comm_sequence", "latency"],
-            quantification={
-                "branch_decision_count": len(decisions),
-                "branches": sorted({str(d.get("branch")) for d in decisions if isinstance(d, dict)})[:16],
-                "source_files": list(ig.get("source_files") or [])[:8],
-            },
-            source="framework_graph.image_graph.build_image_execution_graph",
-        ))
+        if prov.get("graph_method") == "image_source_symbolic_exec" or ig.get("method") == "symbolic_exec":
+            sym_info = ig.get("symbolic_trace") if isinstance(ig.get("symbolic_trace"), dict) else {}
+            entries.append(execution_disclosure(
+                "L3", "l3.image_symbolic_execution", "approximation",
+                "Decode 执行图由镜像 SGLang 源码真实 forward() 通过符号张量动态执行得到（输入参数来自 L4 batch/并行/capture 上下文），"
+                "算子顺序、张量 shape 与 dtype 精确匹配源码；Prefill/Tail/MTP 由同源 AST call_plans 补充，实际耗时由 L2/L1 仿真给出",
+                affects=["op_sequence", "comm_sequence", "tensor_shapes"],
+                quantification={
+                    "row_count": sym_info.get("row_count", 0),
+                    "dense_row_count": sym_info.get("dense_row_count", 0),
+                    "moe_row_count": sym_info.get("moe_row_count", 0),
+                    "l4_inputs": dict(sym_info.get("l4_inputs") or {}),
+                    "source_files": list(ig.get("source_files") or [])[:12],
+                },
+                source="framework_graph.symbolic_tracer.build_symbolic_execution_graph",
+                severity="info",
+            ))
+        else:
+            entries.append(execution_disclosure(
+                "L3", "l3.image_branch_static_resolution", "approximation",
+                "执行图来自镜像 SGLang 源码 AST call plans，但源码内运行时分支按静态探测 env/server_args "
+                "与 L4 profile/launch 标志单次求值；同一进程内随 batch/形状变化的动态分支切换不展开",
+                affects=["op_sequence", "comm_sequence", "latency"],
+                quantification={
+                    "branch_decision_count": len(decisions),
+                    "branches": sorted({str(d.get("branch")) for d in decisions if isinstance(d, dict)})[:16],
+                    "source_files": list(ig.get("source_files") or [])[:8],
+                },
+                source="framework_graph.image_graph.build_image_execution_graph",
+            ))
     else:
         entries.append(execution_disclosure(
             "L3", "l3.rule_spec_dag_fallback", "fallback",
@@ -368,6 +386,8 @@ def build_framework_bundle(
     enable_pytorch_dryrun: bool = False,
     precomputed_profile: Optional[Dict[str, Any]] = None,
     dryrun_pack_dir: str = "",
+    sglang_src: str = "",
+    l4_context: Optional[Dict[str, Any]] = None,
 ) -> FrameworkBundle:
     m = validate_mode(mode, "framework_graph")
     t0 = time.perf_counter()
@@ -578,19 +598,61 @@ def build_framework_bundle(
     )
 
     # --- 3. Build Execution Graph DAG ---
-    # Image is the source of truth for the graph: prefer a pre-built image-source graph
-    # from the embedded dryrun pack, else derive it from the image's SGLang source call
-    # plans (`deepseek_exec_info.call_plans`). Rule synthesis is only a recorded fallback.
+    # Image is the source of truth for the graph:
+    #   (a) zero-dependency symbolic execution of real SGLang forward() driven by L4 inputs
+    #   (b) pre-built image-source graph from the embedded dryrun pack
+    #   (c) image SGLang AST call plans (`deepseek_exec_info.call_plans`)
+    # Rule synthesis is only a recorded fallback.
     exec_graph: Dict[str, Any] = {}
     _image_graph: Optional[Dict[str, Any]] = None
     _pack_eg = pack_data.get("execution_graph")
-    if isinstance(_pack_eg, dict) and str(_pack_eg.get("graph_structure") or "") == "image_source_dag":
+    _eff_sglang_src = ""
+    if framework_name == "sglang":
+        try:
+            from .symbolic_tracer import discover_sglang_src
+
+            _eff_sglang_src = discover_sglang_src(
+                sglang_src=sglang_src,
+                dryrun_pack_dir=dryrun_pack_dir,
+                from_rootfs=from_rootfs,
+                catalog_dir=os.environ.get("HSIM_IMAGE_CATALOG_DIR", ""),
+            )
+        except Exception:
+            _eff_sglang_src = ""
+    if _eff_sglang_src:
+        try:
+            from .symbolic_tracer import build_symbolic_execution_graph
+
+            _sg = build_symbolic_execution_graph(
+                _eff_sglang_src,
+                model_spec=model_spec,
+                profile=fw_profile,
+                runtime_probe=pack_data.get("runtime_probe") if isinstance(pack_data.get("runtime_probe"), dict) else {},
+                parallel=str(topology.get("parallel") or parallel or ""),
+                gfx_arch=gfx_arch,
+                topology=topology,
+                l4_context=l4_context,
+            )
+            if isinstance(_sg, dict):
+                _image_graph = _sg
+                _sym_meta = ((_sg.get("image_graph") or {}).get("symbolic_trace") or {})
+                prov["graph_method"] = "image_source_symbolic_exec"
+                prov["graph_structure"] = "image_source_dag"
+                prov["sglang_src"] = _eff_sglang_src
+                prov["symbolic_trace_rows"] = int(_sym_meta.get("row_count") or 0)
+                prov["symbolic_trace_l4_inputs"] = dict(_sym_meta.get("l4_inputs") or {})
+                prov["image_graph_source_files"] = list(((_sg.get("image_graph") or {}).get("source_files") or []))
+                graph_source = "image_source"
+        except Exception as _sym_exc:
+            prov["symbolic_trace_fallback_reason"] = f"{type(_sym_exc).__name__}: {_sym_exc}"
+
+    if _image_graph is None and isinstance(_pack_eg, dict) and str(_pack_eg.get("graph_structure") or "") == "image_source_dag":
         _image_graph = dict(_pack_eg)
         prov["graph_method"] = "image_source_execution_graph"
         prov["graph_structure"] = "image_source_dag"
         prov["image_graph_source_files"] = list(((_pack_eg.get("image_graph") or {}).get("source_files") or []))
         graph_source = "image_source"
-    else:
+    elif _image_graph is None:
         _img_probe = pack_data.get("deepseek_exec_info")
         if isinstance(_img_probe, dict):
             try:
@@ -604,6 +666,7 @@ def build_framework_bundle(
                     parallel=str(topology.get("parallel") or parallel or ""),
                     gfx_arch=gfx_arch,
                     topology=topology,
+                    l4_context=l4_context,
                 )
             except Exception as _ig_exc:
                 _ig = None
