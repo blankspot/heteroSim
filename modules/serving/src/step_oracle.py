@@ -372,7 +372,7 @@ class HeteroSimStepOracle:
         """Invoke Layer 2 collective IO (scalar xGMI/RDMA or die-aware L2-io flow/packet/microarch, R-01)."""
         rdma_gbps = self.profile.get("inter_node_nic_gbps")
         rdma_lat = self.profile.get("inter_node_rdma_lat_us")
-        if getattr(self.cache, "io_mode", "scalar") in ("flow", "packet", "microarch") and hasattr(self.cache, "run_collective_io"):
+        if getattr(self.cache, "io_mode", "scalar") == "microarch" and hasattr(self.cache, "run_collective_io"):
             try:
                 res = self.cache.run_collective_io(
                     multi_arch,
@@ -1107,7 +1107,11 @@ class HeteroSimStepOracle:
           - Core Attention runs decode kernel on `dec_seqs` + prefill FMHA on `pf_tokens`
         """
         if self.exec_graph is not None:
-            ops = self.exec_graph["dense_layer_ops"] if layer_type == "dense" else self.exec_graph["moe_layer_ops"]
+            _key = "dense_layer_ops" if layer_type == "dense" else "moe_layer_ops"
+            # Image-source graphs carry phase-specific prefill ops; use them for pure prefill.
+            if int(dec_seqs or 0) <= 0 and isinstance(self.exec_graph.get("prefill_" + _key), list):
+                _key = "prefill_" + _key
+            ops = self.exec_graph[_key]
             return self._eval_graph_layer(ops, total_tokens_padded, dec_seqs, dec_seqs_max_rank, dec_q_len, dec_kv_len,
                                           pf_tokens, pf_tok_max_rank, pf_kv_len, skew_factor,
                                           total_tokens_padded_rank=total_tokens_padded_rank)
@@ -1473,6 +1477,16 @@ class HeteroSimStepOracle:
         disp_surf = None
         comb_surf = None
         ar_surf = None
+        # L4-derived kernel hints / frozen policy: comm-window must pick the same
+        # `.co` family as the lockstep plan (e.g. FlyDSL vs MORI, L4 bound_co).
+        _ls_pol = getattr(self.cache, "lockstep_comm_policy", {}) or {}
+        _ls_hints = getattr(self.cache, "lockstep_comm_hints", {}) or {}
+        _role_be = (_ls_pol.get("role_backend") or {}) if isinstance(_ls_pol, dict) else {}
+        _ep_backend = str(_role_be.get("moe_a2a", "") or "")
+        _ar_backend = str(_role_be.get("allreduce", "") or "")
+        _disp_hint = _ls_hints.get("moe_a2a_dispatch") if isinstance(_ls_hints, dict) else None
+        _comb_hint = _ls_hints.get("moe_a2a_combine") if isinstance(_ls_hints, dict) else None
+        _ar_hint = _ls_hints.get("allreduce") if isinstance(_ls_hints, dict) else None
         if self.is_ep and n_m > 0 and n_routed > 0:
             ep_n = max(2, min(int(self.ep_size), R))
             disp_bytes = max(16384, int(ls_tok * topk * H * 1.0 * ((ep_n - 1.0) / float(ep_n))))
@@ -1490,6 +1504,8 @@ class HeteroSimStepOracle:
                 payload_bytes_per_rank=disp_bytes,
                 typical_skew_us=max(2.0, attn_skew_us if attn_skew_us > 0.5 else typical_skew),
                 fitted_layer_count=n_m,
+                comm_backend=_ep_backend,
+                comm_hints=_disp_hint if isinstance(_disp_hint, dict) else None,
             )
             comb_surf = self.cache.eval_comm_window_surface(
                 op_kind="comm_ep_combine",
@@ -1503,6 +1519,8 @@ class HeteroSimStepOracle:
                 payload_bytes_per_rank=comb_bytes,
                 typical_skew_us=max(2.0, moe_skew_us if moe_skew_us > 0.5 else typical_skew),
                 fitted_layer_count=n_m,
+                comm_backend=_ep_backend,
+                comm_hints=_comb_hint if isinstance(_comb_hint, dict) else None,
             )
 
         if self.is_tp and (n_d + n_m) > 0:
@@ -1521,6 +1539,8 @@ class HeteroSimStepOracle:
                 payload_bytes_per_rank=ar_bytes,
                 typical_skew_us=typical_skew,
                 fitted_layer_count=max(1, ar_layers),
+                comm_backend=_ar_backend,
+                comm_hints=_ar_hint if isinstance(_ar_hint, dict) else None,
             )
 
         if disp_surf is None and comb_surf is None and ar_surf is None:

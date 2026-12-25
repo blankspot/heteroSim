@@ -11,8 +11,10 @@ import {
   Upload,
   Wrench,
 } from 'lucide-react';
-import type { ImageCatalogSummary, ImagePreflightReport } from '../types';
+import type { ImageCatalogSummary, ImagePreflightReport, SimulationRequest } from '../types';
 import { useI18n } from '../i18n/I18nContext';
+import { triggerBlobDownload } from '../utils/download';
+import { DEFAULT_ROCM_IMAGE_REF } from '../utils/imagePreflight';
 import {
   formatUploadMb,
   uploadCatalogArchiveRaw,
@@ -20,6 +22,7 @@ import {
 } from '../utils/uploadArchive';
 
 interface L4ImageImportSectionProps {
+  config: SimulationRequest;
   imageCatalogs: ImageCatalogSummary[];
   activeCatalogId: string;
   targetArch: string;
@@ -38,6 +41,7 @@ interface L4ImageImportSectionProps {
 }
 
 export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
+  config,
   imageCatalogs,
   activeCatalogId,
   targetArch,
@@ -89,7 +93,31 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
   const effArch = targetArch.toLowerCase().includes('950') || targetArch.toLowerCase().includes('355') || targetArch.toLowerCase().includes('350')
     ? 'gfx950'
     : 'gfx942';
-  const tier1Cmd = `python3 hsim_image_ingest.py image-ingest --image lmsysorg/sglang:v0.5.19-rocm700-mi30x --arch ${effArch} --pack-mode curated --max-co-mb 512 --out sglang_${effArch}_catalog.tar.gz`;
+  // L4 workload is the default parameter source for the extractor; manual CLI flags win.
+  const l4Workload = Object.fromEntries(
+    Object.entries({
+      model: config.model,
+      gpu: config.gpu,
+      parallel: config.parallel,
+      concurrencies: config.concurrencies.length > 0 ? config.concurrencies : undefined,
+      isl: config.isl,
+      osl: config.osl,
+      num_requests: config.num_requests > 0 ? config.num_requests : undefined,
+      mtp_k: config.mtp_k > 0 ? config.mtp_k : undefined,
+      mtp_alpha: config.mtp_k > 0 ? config.mtp_alpha : undefined,
+      workload_mode: config.workload_mode,
+      qps: config.workload_mode === 'open-loop' ? config.qps : undefined,
+      launch_cmd: config.launch_cmd.trim() || undefined,
+    }).filter(([, v]) => v !== undefined)
+  );
+  const downloadL4Workload = () => {
+    triggerBlobDownload(
+      JSON.stringify(l4Workload, null, 2) + '\n',
+      'l4_workload.json',
+      'application/json;charset=utf-8'
+    );
+  };
+  const tier1Cmd = `python3 hsim_image_ingest.py image-ingest --image ${DEFAULT_ROCM_IMAGE_REF} --from-l4 l4_workload.json --arch ${effArch} --pack-mode curated --max-co-mb 512 --out sglang_${effArch}_catalog.tar.gz`;
 
   const uploadArchive = async (file: File, mergeTargetId?: string) => {
     setUploading(true);
@@ -173,6 +201,19 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
             <Upload className="w-3.5 h-3.5" />
             {uploading ? t('Uploading...', '导入中...') : t('Import Image Pack', '导入镜像包')}
           </button>
+          <button
+            type="button"
+            data-testid="l4-export-workload-btn"
+            onClick={downloadL4Workload}
+            title={t(
+              'Export current L4 workload as l4_workload.json (default parameters for image extraction)',
+              '导出当前 L4 负载为 l4_workload.json（镜像提取的默认参数）'
+            )}
+            className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            {t('L4 Workload', 'L4 负载')}
+          </button>
           <a
             href="/api/image-catalogs/download-extractor"
             className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md whitespace-nowrap"
@@ -242,20 +283,81 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
 
       {/* Tier-1 CLI helper */}
       {showTier1Cmd && (
-        <div className="p-2.5 bg-slate-900 text-slate-100 rounded-md flex items-center justify-between gap-2 text-[11px] font-mono">
-          <code className="overflow-x-auto whitespace-nowrap">{tier1Cmd}</code>
-          <button
-            type="button"
-            onClick={() => {
-              navigator.clipboard?.writeText(tier1Cmd).catch(() => {});
-              setCopiedTier1(true);
-              window.setTimeout(() => setCopiedTier1(false), 1500);
-            }}
-            className="px-2 py-1 bg-slate-800 hover:bg-slate-700 rounded text-slate-200 inline-flex items-center gap-1 shrink-0"
-          >
-            {copiedTier1 ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-            {copiedTier1 ? t('Copied', '已复制') : t('Copy', '复制')}
-          </button>
+        <div className="space-y-1.5">
+          <div className="p-2.5 bg-slate-900 text-slate-100 rounded-md flex items-center justify-between gap-2 text-[11px] font-mono">
+            <code className="overflow-x-auto whitespace-nowrap">{tier1Cmd}</code>
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(tier1Cmd).catch(() => {});
+                setCopiedTier1(true);
+                window.setTimeout(() => setCopiedTier1(false), 1500);
+              }}
+              className="px-2 py-1 bg-slate-800 hover:bg-slate-700 rounded text-slate-200 inline-flex items-center gap-1 shrink-0"
+            >
+              {copiedTier1 ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+              {copiedTier1 ? t('Copied', '已复制') : t('Copy', '复制')}
+            </button>
+          </div>
+          <p className="text-[10px] text-slate-500">
+            {t(
+              'Export l4_workload.json first. L4 workload is the default parameter source; manual CLI flags (e.g. --parallel tp8) have the highest priority.',
+              '请先导出 l4_workload.json。L4 负载为默认参数来源；命令行手动参数（如 --parallel tp8）优先级最高。'
+            )}
+          </p>
+        </div>
+      )}
+
+      {/* Three-layer parallel binding evidence emitted by the extractor */}
+      {activeCatalog?.parallel_binding && (
+        <div
+          data-testid="l4-parallel-binding-summary"
+          className="p-2.5 bg-white border border-slate-200 rounded-md space-y-1.5 text-[11px] text-slate-700"
+        >
+          <div className="font-semibold text-slate-900">
+            {t('Image Parallel Binding (requested / activated / image_supported)', '镜像并行绑定（请求 / 激活 / 镜像支持）')}
+            <span className="ml-1.5 font-mono text-[10px] font-normal text-slate-500">
+              {activeCatalog.parallel_binding.schema || 'hsim.parallel_binding.v2'} · {activeCatalog.gfx_arch}
+            </span>
+          </div>
+          {(() => {
+            const pb = activeCatalog.parallel_binding!;
+            const req = pb.requested;
+            const act = pb.activated;
+            const sup = pb.image_supported;
+            const reqTopo = req?.topology as { parallel?: string; tp_size?: number; ep_size?: number; pp_size?: number } | undefined;
+            const reqDims = req?.active_parallel_dims || [];
+            const manual = req?.manual_overrides || [];
+            const fieldSrc = req?.field_sources || {};
+            const dimRows = Object.entries(act?.activated_by_dim || {}).map(
+              ([dim, v]) => `${dim}:${v?.co_count ?? 0} co (${v?.arch_matched_count ?? 0} arch-matched)`
+            );
+            const supportedDims = Object.entries(sup?.parallel_dimensions_supported || {})
+              .filter(([, v]) => v?.supported_in_image)
+              .map(([dim]) => dim);
+            return (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2 font-mono text-[10px]">
+                <div className="p-2 bg-slate-50 rounded border border-slate-100">
+                  <div className="font-semibold text-slate-800 mb-0.5">requested</div>
+                  <div>{reqTopo?.parallel || '-'} · dims=[{reqDims.join(',') || '-'}]</div>
+                  <div className="text-slate-500">parallel_src={fieldSrc.parallel || '-'}</div>
+                  <div className="text-slate-500">manual=[{manual.join(',') || '-'}]</div>
+                  <div className="text-slate-500">l4_src={req?.l4_workload_source || '-'}</div>
+                </div>
+                <div className="p-2 bg-slate-50 rounded border border-slate-100">
+                  <div className="font-semibold text-slate-800 mb-0.5">activated</div>
+                  <div>packed_co={act?.packed_co_variant_count ?? 0}</div>
+                  <div className="text-slate-500">{dimRows.join(' · ') || 'no dim-activated co'}</div>
+                  <div className="text-slate-500">jit={act?.jit_compiled_co?.length ?? 0}</div>
+                </div>
+                <div className="p-2 bg-slate-50 rounded border border-slate-100">
+                  <div className="font-semibold text-slate-800 mb-0.5">image_supported</div>
+                  <div>dims=[{supportedDims.join(',') || '-'}]</div>
+                  <div className="text-slate-500">alltoall={String(sup?.alltoall_primitive_present ?? false)}</div>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 
@@ -421,8 +523,8 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
             >
               <div className="text-[11px] text-amber-950 font-medium">
                 {t(
-                  'Step 1: Run targeted Tier-2 extraction on your host to compile/extract missing .co binaries:',
-                  '步骤 1：在宿主镜像环境运行定向二次提取命令，编译/补齐缺失算子的 .co：'
+                  'Step 1: Export l4_workload.json above if not yet done, then run targeted Tier-2 extraction on your host:',
+                  '步骤 1：如尚未导出，请先点击上方「L4 负载」导出 l4_workload.json，再运行定向二次提取命令：'
                 )}
               </div>
               <div className="p-2.5 bg-slate-900 text-slate-100 rounded-md flex items-center justify-between gap-2 text-[11px] font-mono">

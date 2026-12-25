@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import ast
 import os
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 _NOISE_CALLS = {
     "len", "int", "float", "bool", "str", "list", "dict", "set", "tuple", "min", "max", "sum",
@@ -71,6 +71,10 @@ _SOURCE_SPECS: Dict[str, Dict[str, Sequence[str]]] = {
     },
     "layers/moe/mega_moe.py": {
         "__module__": ["forward_mega_moe", "_run_mega_routed"],
+    },
+    "models/deepseek_nextn.py": {
+        "DeepseekModelNextN": ["forward"],
+        "DeepseekV3ForCausalLMNextN": ["forward"],
     },
 }
 
@@ -1045,11 +1049,93 @@ def _resolve_topology(model_spec: Dict[str, Any], profile: Dict[str, Any], paral
                 "tp_size": 8, "dp_size": 8, "is_ep_moe": True}
 
 
+def _mtp_draft_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Extract image-source MTP/NEXTN draft ops when `deepseek_nextn.py` call plans exist."""
+    nextn_calls = list(plans.get("DeepseekModelNextN.forward") or [])
+    head_calls = list(plans.get("DeepseekV3ForCausalLMNextN.forward") or [])
+    if not nextn_calls and not head_calls:
+        return [], []
+    ops: List[Dict[str, Any]] = []
+    refs: List[Dict[str, Any]] = []
+
+    def _find(calls: List[Dict[str, Any]], tokens: Sequence[str]) -> Optional[Dict[str, Any]]:
+        for c in calls:
+            cl = str(c.get("call") or "").lower()
+            if any(t in cl for t in tokens):
+                return c
+        return None
+
+    def _add(name: str, op_type: str, co_role: str, params: Dict[str, Any], fn_key: str,
+             hit: Optional[Dict[str, Any]], fallback_call: str) -> None:
+        src = {
+            "file": "models/deepseek_nextn.py",
+            "function": fn_key,
+            "call": str((hit or {}).get("call") or fallback_call),
+            "line": int((hit or {}).get("line") or 0),
+        }
+        ops.append({
+            "name": name, "op_type": op_type, "parallel_scope": ctx.attn_scope,
+            "co_role": co_role, "params": params, "image_source": src,
+        })
+        refs.append({"op": name, **src})
+
+    en_hit = _find(nextn_calls, ("enorm", "hnorm", "layernorm", "rmsnorm"))
+    if en_hit or nextn_calls:
+        _add(
+            "mtp_enorm_hnorm", "glue", "glue_rmsnorm",
+            {"bytes_per_tok": ctx.H * 4, "tag": "mtp_norm"},
+            "DeepseekModelNextN.forward", en_hit, "self.enorm/self.hnorm",
+        )
+    eh_hit = _find(nextn_calls, ("eh_proj", "linear"))
+    if eh_hit or nextn_calls:
+        _add(
+            "mtp_eh_proj", "gemm", ctx.gemm_role(ctx.attn_prec),
+            {"N": ctx.H, "K": ctx.H * 2, "precision": ctx.attn_prec},
+            "DeepseekModelNextN.forward", eh_hit, "self.eh_proj",
+        )
+    dec_hit = _find(nextn_calls, ("decoder", "layer"))
+    if dec_hit or nextn_calls:
+        _add(
+            "mtp_decoder_layer_proxy", "glue", "",
+            {"bytes_per_tok": ctx.H * 2, "tag": "mtp_decoder"},
+            "DeepseekModelNextN.forward", dec_hit, "self.decoder",
+        )
+    sh_hit = _find(nextn_calls, ("shared_head", "head")) or _find(head_calls, ("lm_head", "logits_processor", "model"))
+    if sh_hit or head_calls:
+        _add(
+            "mtp_shared_head_lm_head", "gemm", ctx.gemm_role(ctx.attn_prec),
+            {"N": max(1, ctx.vocab // max(1, ctx.attn_tp)), "K": ctx.H,
+             "precision": ctx.attn_prec, "weight_bpe": 1.0},
+            "DeepseekModelNextN.forward" if _find(nextn_calls, ("shared_head", "head")) else "DeepseekV3ForCausalLMNextN.forward",
+            sh_hit, "self.shared_head",
+        )
+    return ops, refs
+
+
 def is_image_graph(graph: Any) -> bool:
     return bool(isinstance(graph, dict) and str(graph.get("graph_structure") or "") == "image_source_dag")
 
 
-def build_image_execution_graph(
+# ---------------------------------------------------------------------------
+# Pluggable framework/model graph adapter registry
+# ---------------------------------------------------------------------------
+_GRAPH_ADAPTERS: Dict[str, Callable[..., Optional[Dict[str, Any]]]] = {}
+
+
+def register_graph_adapter(name: str, builder: Callable[..., Optional[Dict[str, Any]]]) -> None:
+    """Register a named image-source graph builder adapter (e.g. `vllm_deepseek`, `sglang_qwen`)."""
+    key = str(name or "").strip().lower()
+    if not key:
+        raise ValueError("graph adapter name must be non-empty")
+    _GRAPH_ADAPTERS[key] = builder
+
+
+def list_graph_adapters() -> List[str]:
+    """Return sorted names of registered image-source graph adapters."""
+    return sorted(_GRAPH_ADAPTERS.keys())
+
+
+def _build_sglang_deepseek_image_graph(
     *,
     model_spec: Dict[str, Any],
     profile: Optional[Dict[str, Any]] = None,
@@ -1059,11 +1145,7 @@ def build_image_execution_graph(
     gfx_arch: str = "gfx942",
     topology: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Build `execution_graph.json`-compatible graph strictly from image source facts.
-
-    Returns None when the required source call plans are absent (callers must then
-    record an explicit non-image fallback, not claim image provenance).
-    """
+    """Build `execution_graph.json`-compatible graph strictly from SGLang DeepSeek source facts."""
     info = deepseek_exec_info if isinstance(deepseek_exec_info, dict) else {}
     plans = info.get("call_plans") if isinstance(info.get("call_plans"), dict) else None
     if not plans:
@@ -1088,6 +1170,7 @@ def build_image_execution_graph(
     pf_dense, pf_dense_refs, pf_dense_dec = _layer_ops(ctx, plans, kind="dense", phase="prefill")
     pf_moe, pf_moe_refs, pf_moe_dec = _layer_ops(ctx, plans, kind="moe", phase="prefill")
     tail_ops, tail_refs = _tail_ops(ctx, plans)
+    mtp_ops, mtp_refs = _mtp_draft_ops(ctx, plans)
 
     graph: Dict[str, Any] = {
         "schema_version": "1.3",
@@ -1105,7 +1188,7 @@ def build_image_execution_graph(
         "dense_layer_ops": dense_ops,
         "moe_layer_ops": moe_ops,
         "tail_ops": tail_ops,
-        "mtp_draft_ops": [],
+        "mtp_draft_ops": mtp_ops,
     }
     if pf_dense:
         graph["prefill_dense_layer_ops"] = pf_dense
@@ -1124,17 +1207,60 @@ def build_image_execution_graph(
         _seen_dec.add(_key)
         _decisions.append(_d)
     graph["image_graph"] = {
+        "adapter": "sglang_deepseek",
         "source_files": list(info.get("files") or info.get("source_files") or []),
         "call_plan_files": dict(info.get("call_plan_files") or {}),
         "branch_decisions": _decisions,
+        "mixed_batch_supported": bool(dense_ops and moe_ops and pf_dense and pf_moe),
+        "mtp_nextn_available": bool(mtp_ops),
         "op_sources": {
             "dense": dense_refs, "moe": moe_refs,
             "prefill_dense": pf_dense_refs, "prefill_moe": pf_moe_refs,
             "tail": tail_refs,
+            "mtp_draft": mtp_refs,
         },
-        "branch_policy": "SGLang DeepSeek-V2/V3 source branches resolved from image env/server_args + L4 launch/profile flags",
+        "branch_policy": "SGLang DeepSeek-V2/V3/NextN source branches resolved from image env/server_args + L4 launch/profile flags",
     }
     return graph
+
+
+register_graph_adapter("sglang_deepseek", _build_sglang_deepseek_image_graph)
+
+
+def build_image_execution_graph(
+    *,
+    model_spec: Dict[str, Any],
+    profile: Optional[Dict[str, Any]] = None,
+    runtime_probe: Optional[Dict[str, Any]] = None,
+    deepseek_exec_info: Optional[Dict[str, Any]] = None,
+    parallel: str = "ep8",
+    gfx_arch: str = "gfx942",
+    topology: Optional[Dict[str, Any]] = None,
+    adapter: str = "auto",
+) -> Optional[Dict[str, Any]]:
+    """Build `execution_graph.json`-compatible graph via a registered image-source adapter.
+
+    Returns None when the required source call plans are absent (callers must then
+    record an explicit non-image fallback, not claim image provenance).
+    """
+    kwargs = dict(
+        model_spec=model_spec, profile=profile, runtime_probe=runtime_probe,
+        deepseek_exec_info=deepseek_exec_info, parallel=parallel,
+        gfx_arch=gfx_arch, topology=topology,
+    )
+    req = str(adapter or "auto").strip().lower()
+    if req != "auto":
+        fn = _GRAPH_ADAPTERS.get(req)
+        return fn(**kwargs) if fn is not None else None
+    ordered = ["sglang_deepseek"] + [k for k in sorted(_GRAPH_ADAPTERS) if k != "sglang_deepseek"]
+    for key in ordered:
+        fn = _GRAPH_ADAPTERS.get(key)
+        if fn is None:
+            continue
+        res = fn(**kwargs)
+        if isinstance(res, dict):
+            return res
+    return None
 
 
 def build_image_graph_from_srt_dir(

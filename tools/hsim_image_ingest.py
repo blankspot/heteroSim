@@ -29,6 +29,14 @@ Single-Pass Model & Topology-Aware Workflow (Recommended):
     `dryrun_pack` directory. When EP is disabled (e.g. `tp8` or Dense), MORI/FlyDSL EP compilation
     is skipped automatically and matching `N{hidden_dim}` AllReduce kernels are boosted in Pass 0.
 
+  Option C — L4 workload as default parameters (manual CLI flags always win):
+    python3 tools/hsim_image_ingest.py image-ingest \\
+      --image <YOUR_IMAGE> --from-l4 runs/dryrun_pack.json --pack-mode curated \\
+      --out catalog.tar.gz
+    # Precedence: manual CLI > L4 workload (--from-l4 > --from-bundle embedded L4 >
+    # HSIM_MODEL/HSIM_PARALLEL/HSIM_CONCURRENCIES/HSIM_BATCH_TOKENS/... env)
+    # > L3 bundle > extractor built-in defaults.
+
   Optional Tier 2 (Incremental backfill from `missing_kernels.json`):
     python3 tools/hsim_image_ingest.py model-bind \\
       --image lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915 \\
@@ -52,7 +60,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
-SCRIPT_VERSION = "1.12.0"
+SCRIPT_VERSION = "1.15.0"
 CATALOG_SCHEMA = "hsim.image_catalog.v1"
 STORE_SCHEMA = "hsim.kernel_store.v1"
 
@@ -630,6 +638,189 @@ def load_upstream_bundle_context(bundle_path: str) -> Dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# L4 workload input layer (default parameter source, unless explicitly filled).
+# Precedence (highest -> lowest):
+#   1. manual CLI flags (--model/--parallel/--*-size/--launch-cmd/--arch)
+#   2. L4 workload input (--from-l4 > --from-bundle embedded L4 > HSIM_* env)
+#   3. L3 bundle (--from-bundle model_spec / topology / gfx_arch / co_roles)
+#   4. extractor built-in defaults (only when nothing above was filled)
+# ---------------------------------------------------------------------------
+_L4_WORKLOAD_FIELDS = (
+    "model", "arch", "gpu", "parallel", "launch_cmd",
+    "concurrencies", "batch_tokens", "isl", "osl", "num_requests",
+    "mtp_k", "mtp_alpha", "workload_mode", "qps", "seed",
+    "tp_size", "dp_size", "ep_size", "pp_size",
+)
+_L4_ENV_MAP = {
+    "HSIM_MODEL": "model",
+    "HSIM_GPU": "gpu",
+    "HSIM_ARCH": "arch",
+    "HSIM_PARALLEL": "parallel",
+    "HSIM_LAUNCH_CMD": "launch_cmd",
+    "HSIM_CONCURRENCIES": "concurrencies",
+    "HSIM_BATCH_TOKENS": "batch_tokens",
+    "HSIM_ISL": "isl",
+    "HSIM_OSL": "osl",
+    "HSIM_NUM_REQS": "num_requests",
+    "HSIM_NUM_REQUESTS": "num_requests",
+    "HSIM_MTP_K": "mtp_k",
+    "HSIM_MTP_ALPHA": "mtp_alpha",
+    "HSIM_WORKLOAD_MODE": "workload_mode",
+    "HSIM_QPS": "qps",
+    "HSIM_SEED": "seed",
+}
+_L4_INT_FIELDS = ("batch_tokens", "isl", "osl", "num_requests", "mtp_k", "seed",
+                  "tp_size", "dp_size", "ep_size", "pp_size")
+_L4_FLOAT_FIELDS = ("mtp_alpha", "qps")
+
+
+def _l4_filled(val: Any) -> bool:
+    if val is None or val == "":
+        return False
+    if isinstance(val, (list, tuple, dict, set)) and len(val) == 0:
+        return False
+    return True
+
+
+def _l4_to_int(val: Any) -> Optional[int]:
+    if not _l4_filled(val):
+        return None
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _l4_to_float(val: Any) -> Optional[float]:
+    if not _l4_filled(val):
+        return None
+    try:
+        return float(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _l4_to_int_list(val: Any) -> Optional[List[int]]:
+    if not _l4_filled(val):
+        return None
+    if isinstance(val, (list, tuple)):
+        toks = [str(x) for x in val]
+    else:
+        toks = re.split(r"[\s,]+", str(val).strip())
+    out = [_l4_to_int(t) for t in toks if str(t).strip()]
+    out = [int(x) for x in out if x is not None and x > 0]
+    return out or None
+
+
+def _normalize_l4_workload(raw: Dict[str, Any], source: str) -> Dict[str, Any]:
+    """Normalize one L4 workload dict into typed fields + per-field provenance."""
+    out: Dict[str, Any] = {"source": source, "fields": {}, "field_sources": {}}
+    if not isinstance(raw, dict):
+        return out
+    for k in _L4_WORKLOAD_FIELDS:
+        v = raw.get(k)
+        if not _l4_filled(v):
+            continue
+        if k == "concurrencies":
+            v = _l4_to_int_list(v)
+        elif k in _L4_INT_FIELDS:
+            v = _l4_to_int(v)
+        elif k in _L4_FLOAT_FIELDS:
+            v = _l4_to_float(v)
+        elif isinstance(v, str):
+            v = v.strip()
+        if _l4_filled(v):
+            out["fields"][k] = v
+            out["field_sources"][k] = source
+    return out
+
+
+def _extract_l4_from_obj(obj: Dict[str, Any], source: str) -> Dict[str, Any]:
+    """Extract L4 workload fields from dryrun_pack / PipelineConfig / WorkloadSpec / bundle JSON."""
+    if not isinstance(obj, dict):
+        return _normalize_l4_workload({}, source)
+    raw: Dict[str, Any] = {}
+    tgt = obj.get("target") if isinstance(obj.get("target"), dict) else {}
+    l4 = obj.get("l4") if isinstance(obj.get("l4"), dict) else {}
+    wl = l4.get("workload") if isinstance(l4.get("workload"), dict) else {}
+    sa = l4.get("serving_assumptions") if isinstance(l4.get("serving_assumptions"), dict) else {}
+
+    # Direct workload containers (WorkloadSpec / PipelineConfig.workload / l4.workload)
+    for container in (obj.get("l4_workload"), obj.get("workload"), wl, obj):
+        if not isinstance(container, dict):
+            continue
+        for k in _L4_WORKLOAD_FIELDS:
+            if _l4_filled(container.get(k)) and not _l4_filled(raw.get(k)):
+                raw[k] = container.get(k)
+
+    # dryrun_pack / pipeline target fields (L4 input snapshot)
+    for k in ("model", "gpu", "gfx_arch", "parallel", "launch_cmd"):
+        if not _l4_filled(raw.get(k)) and _l4_filled(tgt.get(k)):
+            raw[k] = tgt.get(k)
+    if not _l4_filled(raw.get("arch")) and _l4_filled(tgt.get("gfx_arch")):
+        raw["arch"] = tgt.get("gfx_arch")
+    if not _l4_filled(raw.get("arch")) and _l4_filled(raw.get("gpu")):
+        raw["arch"] = _infer_arch_from_text(str(raw["gpu"]))
+    # serving_assumptions carry effective topology but only as L4 topology fallback
+    for k in ("tp_size", "dp_size", "ep_size", "pp_size"):
+        if not _l4_filled(raw.get(k)) and sa.get(k) is not None:
+            raw[k] = sa.get(k)
+    return _normalize_l4_workload(raw, source)
+
+
+def load_l4_workload_context(path: str) -> Dict[str, Any]:
+    """Load L4 workload parameters from an explicit file or directory (--from-l4)."""
+    raw_p = str(path or "").strip()
+    if not raw_p:
+        return _normalize_l4_workload({}, "l4_none")
+    if not os.path.exists(raw_p):
+        raise ValueError(f"--from-l4 path not found: {raw_p}")
+    src = f"l4_file:{os.path.basename(os.path.abspath(raw_p))}"
+    if os.path.isdir(raw_p):
+        for fn in ("l4_workload.json", "workload.json", "workload_spec.json",
+                   "dryrun_pack.json", "pipeline_config.json"):
+            fp = os.path.join(raw_p, fn)
+            if os.path.isfile(fp):
+                with open(fp, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                return _extract_l4_from_obj(loaded, f"{src}/{fn}")
+        return _normalize_l4_workload({}, src)
+    with open(raw_p, "r", encoding="utf-8") as f:
+        loaded = json.load(f)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"--from-l4 JSON must be an object: {raw_p}")
+    return _extract_l4_from_obj(loaded, src)
+
+
+def parse_l4_workload_env(environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Read HSIM_* L4 workload environment defaults (only filled entries)."""
+    env = os.environ if environ is None else environ
+    raw: Dict[str, Any] = {}
+    for env_k, field in _L4_ENV_MAP.items():
+        v = env.get(env_k)
+        if _l4_filled(v):
+            raw[field] = v
+    if not _l4_filled(raw.get("arch")) and _l4_filled(raw.get("gpu")):
+        raw["arch"] = _infer_arch_from_text(str(raw["gpu"]))
+    return _normalize_l4_workload(raw, "l4_env:HSIM_*")
+
+
+def _merge_l4_contexts(*ctxs: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge L4 contexts highest-priority first; keep per-field provenance."""
+    merged: Dict[str, Any] = {"source": "l4_none", "fields": {}, "field_sources": {}}
+    for ctx in ctxs:
+        if not ctx:
+            continue
+        for k, v in (ctx.get("fields") or {}).items():
+            if k not in merged["fields"] and _l4_filled(v):
+                merged["fields"][k] = v
+                merged["field_sources"][k] = (ctx.get("field_sources") or {}).get(k, ctx.get("source", "l4"))
+    if merged["fields"]:
+        merged["source"] = "+".join(sorted(set(merged["field_sources"].values())))
+    return merged
+
+
 def resolve_ingest_target_spec(
     model_arg: str = "",
     parallel: str = "",
@@ -640,18 +831,45 @@ def resolve_ingest_target_spec(
     launch_cmd: str = "",
     from_bundle: str = "",
     arch_arg: str = "",
+    from_l4: str = "",
+    use_l4_env: bool = True,
 ) -> Dict[str, Any]:
-    """Resolve unified model shape + parallel topology + upstream bundle requirements (zero host paths)."""
+    """Resolve model shape + parallel topology + L4 workload defaults (zero host paths).
+
+    Strict precedence (highest -> lowest):
+      manual CLI flags > L4 workload (--from-l4 > --from-bundle embedded L4 > HSIM_* env)
+      > L3 bundle > extractor built-in defaults.
+    """
     bundle_ctx: Dict[str, Any] = {}
     if str(from_bundle or "").strip():
         bundle_ctx = load_upstream_bundle_context(from_bundle)
 
-    lc_info = parse_launch_cmd_topology(launch_cmd)
+    # L4 workload is the default parameter layer unless the field was not filled.
+    l4_from_bundle = load_l4_workload_context(str(from_bundle or "")) if os.path.isdir(str(from_bundle or "")) else _normalize_l4_workload({}, "l4_none")
+    l4_ctx = _merge_l4_contexts(
+        load_l4_workload_context(from_l4),
+        l4_from_bundle,
+        parse_l4_workload_env() if use_l4_env else _normalize_l4_workload({}, "l4_env_disabled"),
+    )
+    l4_fields = l4_ctx["fields"]
+    field_sources: Dict[str, str] = dict(l4_ctx["field_sources"])
 
-    # 1. Resolve model shape
+    # Effective launch command: manual CLI > L4 workload (never merged half-and-half)
+    eff_launch_cmd = str(launch_cmd or "").strip()
+    if eff_launch_cmd:
+        field_sources["launch_cmd"] = "manual_cli"
+    elif _l4_filled(l4_fields.get("launch_cmd")):
+        eff_launch_cmd = str(l4_fields["launch_cmd"]).strip()
+    lc_info = parse_launch_cmd_topology(eff_launch_cmd)
+
+    # 1. Resolve model shape: manual CLI > L4 workload > L3 bundle > launch_cmd > built-in
     raw_model = str(model_arg or "").strip()
     if raw_model:
         mspec = resolve_model_shape_spec(raw_model, ep_size=1)
+        field_sources["model"] = "manual_cli"
+    elif _l4_filled(l4_fields.get("model")):
+        mspec = resolve_model_shape_spec(str(l4_fields["model"]), ep_size=1)
+        mspec["source"] = "l4_workload"
     elif bundle_ctx.get("model_dict"):
         md = bundle_ctx["model_dict"]
         n_r = int(md["n_routed_experts"])
@@ -692,7 +910,7 @@ def resolve_ingest_target_spec(
     n_routed = int(mspec["n_routed_experts"])
 
     # 2. Resolve parallel topology with strict precedence:
-    #    from_bundle < launch_cmd < --parallel < explicit --tp/--dp/--ep/--pp < model_default
+    #    model_default < from_bundle < l4_workload < launch_cmd < --parallel < explicit --*-size
     topo: Optional[Dict[str, Any]] = None
     parallel_source = "model_default"
 
@@ -700,11 +918,24 @@ def resolve_ingest_target_spec(
         topo = dict(bundle_ctx["topology"])
         parallel_source = "from_bundle"
 
+    l4_par = str(l4_fields.get("parallel") or "").strip()
+    l4_topo: Optional[Dict[str, Any]] = None
+    if l4_par and l4_par.lower() != "auto":
+        try:
+            l4_topo = _parse_parallel_string(l4_par)
+        except ValueError:
+            l4_topo = None
+    if l4_topo is None and any(_l4_filled(l4_fields.get(k)) for k in ("tp_size", "dp_size", "ep_size", "pp_size")):
+        l4_topo = _resolve_topology_from_profile_flags(l4_fields)
+    if l4_topo:
+        topo = l4_topo
+        parallel_source = "l4_workload"
+
     if lc_info.get("has_topology_flags"):
         lc_topo = _resolve_topology_from_profile_flags(lc_info)
         if lc_topo:
             topo = lc_topo
-            parallel_source = "launch_cmd"
+            parallel_source = "launch_cmd" if str(launch_cmd or "").strip() else "l4_workload:launch_cmd"
 
     par_str = str(parallel or "").strip()
     if par_str and par_str.lower() != "auto":
@@ -792,7 +1023,35 @@ def resolve_ingest_target_spec(
         if r.startswith("glue_") and r not in req_glue:
             req_glue.append(r)
 
-    resolved_arch = str(arch_arg or "").lower().strip() or str(bundle_ctx.get("gfx_arch") or "") or "gfx942"
+    arch_from_l4 = str(l4_fields.get("arch") or "").lower().strip()
+    resolved_arch = (
+        str(arch_arg or "").lower().strip()
+        or arch_from_l4
+        or str(bundle_ctx.get("gfx_arch") or "").lower().strip()
+        or "gfx942"
+    )
+
+    # Field-level provenance of the effective target spec (manual CLI always wins).
+    manual_overrides = []
+    for flag, val in (("model", model_arg), ("parallel", parallel), ("launch_cmd", launch_cmd),
+                      ("arch", arch_arg), ("tp_size", tp_size), ("dp_size", dp_size),
+                      ("ep_size", ep_size), ("pp_size", pp_size)):
+        if _l4_filled(val) and not (flag == "parallel" and str(val).strip().lower() == "auto"):
+            manual_overrides.append(flag)
+            field_sources[flag] = "manual_cli"
+    _model_src = mspec.get("source", "extractor_default")
+    field_sources.setdefault("model", "extractor_default" if str(_model_src).startswith("default_") else str(_model_src))
+    if str(parallel_source).startswith("cli_") or parallel_source == "launch_cmd":
+        field_sources["parallel"] = "manual_cli"
+    elif str(parallel_source).startswith("l4_workload"):
+        field_sources["parallel"] = "l4_workload"
+    else:
+        field_sources["parallel"] = str(parallel_source)
+    if "arch" not in field_sources:
+        field_sources["arch"] = (
+            "l4_workload" if arch_from_l4 else
+            ("from_bundle" if bundle_ctx.get("gfx_arch") else "extractor_default")
+        )
 
     mspec.update({
         "parallel": str(topo["parallel"]),
@@ -810,6 +1069,16 @@ def resolve_ingest_target_spec(
         "required_glue_roles": req_glue,
         "bundle_required_roles": bundle_roles,
         "resolved_arch": resolved_arch,
+        "l4_workload": dict(l4_fields),
+        "l4_workload_field_sources": dict(l4_ctx["field_sources"]),
+        "l4_workload_source": l4_ctx["source"],
+        "input_precedence": {
+            "order": ["manual_cli", "l4_workload", "l3_bundle", "extractor_default"],
+            "field_sources": dict(field_sources),
+            "manual_overrides": manual_overrides,
+            "parallel_source": parallel_source,
+            "l4_workload_source": l4_ctx["source"],
+        },
         **({"bundle_source": bundle_ctx["bundle_source"]} if bundle_ctx.get("bundle_source") else {}),
     })
     return mspec
@@ -2538,6 +2807,349 @@ def extract_host_launch_specs(
     )
 
 
+# Shared stdlib-only binding helper: executed by the host AND injected verbatim
+# into the container probe so `image-ingest --image` and `--rootfs` emit identical
+# structured three-layer parallel binding evidence.
+_PARALLEL_BINDING_HELPER_PY = r'''
+from typing import Any, Dict, List, Optional
+
+_PARALLEL_DIM_SPEC: Dict[str, Dict[str, Any]] = {
+    "tp": {
+        "server_args": ("tp_size", "moe_dense_tp_size", "disable_custom_all_reduce",
+                        "enable_aiter_allreduce_fusion", "enable_flashinfer_allreduce_fusion",
+                        "enable_tp_lm_head_all_to_all", "enable_attn_tp_input_scattered",
+                        "disable_attn_tp_gather", "enable_layernorm_sp"),
+        "primitives": ("all_reduce", "allreduce", "all_gather", "allgather",
+                       "reduce_scatter", "reducescatter"),
+        "component_match": ("all-reduce", "rccl", "mori"),
+        "co_match": ("allreduce", "all_reduce", "qr_reduce", "rccl"),
+    },
+    "ep": {
+        "server_args": ("ep_size", "moe_a2a_backend", "deepep_mode", "deepep_v2_mode",
+                        "ep_dispatch_algorithm", "enable_eplb", "ep_num_redundant_experts",
+                        "moe_dp_size", "moe_runner_backend", "elastic_ep_backend",
+                        "w4a4_mxfp4_megamoe", "enable_fused_moe_sum_all_reduce"),
+        "primitives": ("moe_dispatch", "moe_combine", "all_to_all", "alltoall"),
+        "component_match": ("mori-ep", "megamoe", "deepep", "rocshmem"),
+        "co_match": ("flydsl_ep", "mori_ep", "dispatch", "combine"),
+    },
+    "dp": {
+        "server_args": ("dp_size", "enable_dp_attention", "enable_dp_lm_head",
+                        "enable_dp_attention_local_control_broadcast", "dwdp_size",
+                        "mm_enable_dp_encoder"),
+        "primitives": (),
+        "component_match": (),
+        "co_match": (),
+    },
+    "pp": {
+        "server_args": ("pp_size", "pp_async_batch_depth", "pp_max_micro_batch_size"),
+        "primitives": ("p2p", "send", "recv"),
+        "component_match": ("rccl",),
+        "co_match": (),
+    },
+    "cp_sp": {
+        "server_args": ("attn_cp_size", "dcp_size", "enable_prefill_cp", "cp_strategy",
+                        "dcp_comm_backend", "enable_cp_decode_attn_tp",
+                        "enable_layernorm_sp", "enable_dsa_cache_layer_split"),
+        "primitives": ("all_gather", "allgather", "reduce_scatter", "reducescatter", "broadcast"),
+        "component_match": ("rccl",),
+        "co_match": (),
+    },
+}
+
+_COLLECTIVE_PRIMITIVE_KEYS = (
+    "all_reduce", "all_gather", "reduce_scatter", "all_to_all",
+    "broadcast", "p2p", "moe_dispatch", "moe_combine",
+)
+
+
+def derive_parallel_binding(
+    comm_inventory: Dict[str, Any],
+    host_launch_specs: Dict[str, Any],
+    kernel_entries: List[Dict[str, Any]],
+    server_args_defaults: Dict[str, Any],
+    gfx_arch: str,
+    model_spec: Optional[Dict[str, Any]] = None,
+    registry_ops: Optional[List[Dict[str, Any]]] = None,
+    parallel_dims: Optional[List[str]] = None,
+    ingest_diagnostics: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Derive three-layer runtime-binding facts from one extracted image.
+
+    Layers:
+      requested       : effective L4 workload + L3 bundle + manual CLI inputs (with provenance)
+      activated       : .co binaries / JIT outputs / tuning rows actually packed this run
+      image_supported : static capabilities found in the image (all parallel dims & primitives)
+
+    Pure function over extraction outputs, called identically by both catalog writers.
+    """
+    comps = (comm_inventory or {}).get("components") or []
+    api_hits = sorted({str(h).lower() for c in comps for h in (c.get("api_hits") or [])})
+    sa = server_args_defaults or {}
+    ops = registry_ops or []
+    registry_names = [str(o.get("name") or "") for o in ops if isinstance(o, dict)]
+
+    # 1. Every real communication .co binary, tagged by parallel dimension / backend.
+    co_variants: List[Dict[str, Any]] = []
+    for e in (kernel_entries or []):
+        fn = str(e.get("filename") or "")
+        low = fn.lower()
+        src_tag = str(e.get("source") or "").lower()
+        role = str(e.get("role") or "").lower()
+        # Only real packed/compiled .co binaries are runtime-binding candidates;
+        # .so host symbols indexed under comm roles are not GPU kernels.
+        if not fn.endswith(".co") or not e.get("has_binary"):
+            continue
+        extra = e.get("extra") or {}
+        variant = extra.get("flydsl_variant") or extra.get("mori_phase") or None
+        dims = [d for d, spec in _PARALLEL_DIM_SPEC.items()
+                if any(w in low for w in spec["co_match"])]
+        if not dims and not variant:
+            continue
+        if "flydsl" in src_tag or "flydsl_ep" in low:
+            backend = "flydsl"
+        elif "mori" in src_tag or "mori_ep" in low:
+            backend = "mori"
+        elif "rccl" in src_tag or "rccl" in low:
+            backend = "rccl"
+        elif "quick" in low or "quickreduce" in low:
+            backend = "aiter_quick_ar"
+        elif "allreduce" in low or "all_reduce" in low or "comm_allreduce" in role or "allreduce_rmsnorm" in role:
+            backend = "aiter_custom_ar"
+        else:
+            backend = "unknown"
+        co_variants.append({
+            "filename": fn,
+            "role": e.get("role"),
+            "parallel_dims": sorted(dims),
+            "backend": backend,
+            "variant": variant,
+            "precision": e.get("precision"),
+            "arch": e.get("arch"),
+            "arch_matched": (str(e.get("arch") or "") == gfx_arch),
+            "geometry_source": "co_compile_attr",
+            "waves_per_block": int(e.get("waves_per_block") or 0),
+            "reqd_workgroup_size": list(e.get("reqd_workgroup_size") or []),
+            "kernarg_segment_size": int(e.get("kernarg_segment_size") or 0),
+            "has_dwarf": bool(e.get("has_dwarf")),
+            "origin_path": e.get("origin_path") or extra.get("origin_source") or "",
+        })
+    co_variants.sort(key=lambda x: (x["filename"]))
+
+    # 2. Collective primitive evidence from registry AST scan + comm_inventory api_hits.
+    primitives: Dict[str, Any] = {}
+    for key in _COLLECTIVE_PRIMITIVE_KEYS:
+        aliases = (key, key.replace("_", ""))
+        hits = [n for n in registry_names if any(a in n.lower() for a in aliases)]
+        api = [h for h in api_hits if any(a in h for a in aliases)]
+        comp_names = [c.get("component") for c in comps
+                      if any(a in h for h in (c.get("api_hits") or []) for a in aliases)]
+        primitives[key] = {
+            "registry_op_count": len(hits),
+            "registry_op_names": hits[:24],
+            "comm_api_hits": api,
+            "comm_components": comp_names,
+            "present": bool(hits or api or comp_names),
+        }
+    # Strict: only an explicit alltoall collective API counts; MoE dispatch/combine
+    # over LSA store+atomic is tracked separately (it is NOT an alltoall launch).
+    alltoall_present = any("alltoall" in h or "all_to_all" in h for h in api_hits)
+
+    # 3. Parallel-dimension evidence: what this image supports (independent of CLI).
+    dims_out: Dict[str, Any] = {}
+    active_dims = list(parallel_dims) if parallel_dims else list(_PARALLEL_DIM_SPEC.keys())
+    for dim in active_dims:
+        spec = _PARALLEL_DIM_SPEC.get(dim)
+        if not spec:
+            continue
+        sa_keys = [k for k in spec["server_args"] if k in sa]
+        prim_hits = {}
+        alias_map = {"allreduce": "all_reduce", "allgather": "all_gather",
+                     "reducescatter": "reduce_scatter", "alltoall": "all_to_all"}
+        for pk in spec["primitives"]:
+            base = alias_map.get(pk, pk)
+            if base in primitives and primitives[base]["present"]:
+                prim_hits[base] = primitives[base]["registry_op_count"]
+        comp_names = [c.get("component") for c in comps
+                      if any(w in str(c.get("component") or "").lower() for w in spec["component_match"])]
+        dim_cos = [v["filename"] for v in co_variants if dim in v["parallel_dims"]]
+        dims_out[dim] = {
+            "server_args_keys": {k: sa[k] for k in sa_keys},
+            "server_args_key_count": len(sa_keys),
+            "collective_primitives": prim_hits,
+            "comm_components": comp_names,
+            "co_variants": dim_cos,
+            "supported_in_image": bool(sa_keys or prim_hits or comp_names or dim_cos),
+        }
+
+    io = (host_launch_specs or {}).get("io") or {}
+    fd = io.get("flydsl_megamoe") or {}
+    mr = io.get("mori_ep") or {}
+    car = io.get("custom_all_reduce") or {}
+    ms = model_spec or {}
+    invoked = {k: ms.get(k) for k in (
+        "parallel", "parallel_source", "tp_size", "dp_size", "ep_size", "moe_tp_size",
+        "pp_size", "world_size", "enable_dp_attention", "uses_ep", "uses_tp_allreduce",
+        "experts_per_rank", "resolved_arch",
+    ) if k in ms}
+    sa_probe = {
+        k: sa.get(k) for k in (
+            "tp_size", "dp_size", "ep_size", "pp_size", "dcp_size", "attn_cp_size",
+            "moe_dp_size", "dwdp_size", "enable_dp_attention", "enable_prefill_cp",
+            "moe_a2a_backend", "moe_runner_backend", "disable_custom_all_reduce",
+            "enable_aiter_allreduce_fusion", "enable_flashinfer_allreduce_fusion",
+            "tbo_token_distribution_threshold",
+        )
+    }
+    geometry_precedence = [
+        "co_compile_attr (arch_matched .co)",
+        "arch_matched_tuning",
+        "extrapolated_arch_tuning",
+        "model_default",
+    ]
+    tuning_arch_match = {
+        "flydsl": {
+            "present": bool(fd.get("present")),
+            "gpu_arch": fd.get("gpu_arch"),
+            "arch_matched": bool(fd.get("arch_matched")),
+            "dispatch_rows": len(fd.get("dispatch") or []),
+            "combine_rows": len(fd.get("combine") or []),
+        },
+        "mori": {
+            "present": bool(mr.get("present")),
+            "tuning_dispatch_rows": len(((mr.get("tuning_tables") or {}).get("dispatch") or [])),
+            "tuning_combine_rows": len(((mr.get("tuning_tables") or {}).get("combine") or [])),
+        },
+        "custom_all_reduce": {
+            "present": bool(car.get("present")),
+            "max_blocks": car.get("max_blocks"),
+            "threads_per_block": car.get("threads_per_block"),
+            "two_stage_threshold_bytes": car.get("two_stage_threshold_bytes"),
+        },
+    }
+
+    # Layer 1 — requested: effective L4 workload / L3 bundle / manual CLI inputs.
+    prec = ms.get("input_precedence") or {}
+    l4 = ms.get("l4_workload") or {}
+    diag = ingest_diagnostics or {}
+    invoked_dims: List[str] = []
+    if int(ms.get("tp_size") or 1) > 1 or int(ms.get("moe_tp_size") or 1) > 1:
+        invoked_dims.append("tp")
+    if int(ms.get("ep_size") or 1) > 1:
+        invoked_dims.append("ep")
+    if int(ms.get("dp_size") or 1) > 1:
+        invoked_dims.append("dp")
+    if int(ms.get("pp_size") or 1) > 1:
+        invoked_dims.append("pp")
+    requested = {
+        "source_precedence": ["manual_cli", "l4_workload", "l3_bundle", "extractor_default"],
+        "field_sources": dict(prec.get("field_sources") or {}),
+        "manual_overrides": list(prec.get("manual_overrides") or []),
+        "topology": invoked,
+        "active_parallel_dims": invoked_dims,
+        "l4_workload": dict(l4),
+        "l4_workload_field_sources": dict(ms.get("l4_workload_field_sources") or {}),
+        "l4_workload_source": str(ms.get("l4_workload_source") or "l4_none"),
+        "required_co_roles": sorted(set(
+            [str(r) for r in (ms.get("bundle_required_roles") or []) if r]
+            + [str(r) for r in (ms.get("required_glue_roles") or []) if r]
+        )),
+        "tuning_context": {
+            "target_ep_size": int(ms.get("ep_size") or 1),
+            "target_hidden_dim": int(ms.get("hidden_dim") or 0),
+            "target_batch_tokens": l4.get("batch_tokens"),
+            "target_concurrencies": l4.get("concurrencies"),
+            "gfx_arch": gfx_arch,
+        },
+    }
+
+    # Layer 2 — activated: .co binaries / JIT outputs / tuning rows from THIS extraction.
+    activated_by_dim: Dict[str, Any] = {}
+    for dim in invoked_dims:
+        dim_variants = [v for v in co_variants if dim in v["parallel_dims"]]
+        activated_by_dim[dim] = {
+            "co_count": len(dim_variants),
+            "co_filenames": [v["filename"] for v in dim_variants],
+            "backends": sorted({v["backend"] for v in dim_variants if v["backend"] != "unknown"}),
+            "arch_matched_count": sum(1 for v in dim_variants if v["arch_matched"]),
+        }
+    jit_ok: List[Dict[str, Any]] = []
+    for attempt_key in ("hipcc_attempts", "flydsl_jit_attempts", "triton_aot_attempts"):
+        for a in (diag.get(attempt_key) or []):
+            if isinstance(a, dict) and (a.get("ok") or a.get("success")):
+                jit_ok.append({
+                    "stage": attempt_key,
+                    **{k: a.get(k) for k in ("file", "component", "kernels", "has_dwarf", "role", "arch") if k in a},
+                })
+    compute = (host_launch_specs or {}).get("compute") or {}
+    activated = {
+        "gfx_arch": gfx_arch,
+        "packed_co_variant_count": len(co_variants),
+        "co_binding_variants": co_variants,
+        "activated_by_dim": activated_by_dim,
+        "tuning_rows": {
+            "flydsl_dispatch_rows": len(fd.get("dispatch") or []),
+            "flydsl_combine_rows": len(fd.get("combine") or []),
+            "mori_dispatch_rows": len(((mr.get("tuning_tables") or {}).get("dispatch") or [])),
+            "mori_combine_rows": len(((mr.get("tuning_tables") or {}).get("combine") or [])),
+            "aiter_gemm_rules": len((compute.get("aiter_gemm") or {}).get("rules") or []),
+            "aiter_fmoe_rules": len((compute.get("aiter_fmoe") or {}).get("rules") or []),
+        },
+        "tuning_arch_match": tuning_arch_match,
+        "jit_compiled_co": jit_ok,
+        "bundle_role_coverage": diag.get("bundle_role_coverage"),
+    }
+
+    # Layer 3 — image_supported: static capability inventory of this image only.
+    image_supported = {
+        "parallel_dimensions_supported": dims_out,
+        "collective_primitives": primitives,
+        "comm_api_hits": api_hits,
+        "api_hits_source": "comm_inventory.components[].api_hits",
+        "alltoall_primitive_present": alltoall_present,
+        "server_args_default_probe": sa_probe,
+        "server_args_default_probe_provenance": (
+            "server_args_default (image probe; NOT runtime launch command)"
+        ),
+        "geometry_precedence": geometry_precedence,
+    }
+
+    _par_src = str(prec.get("parallel_source") or ms.get("parallel_source") or "model_default")
+    _manual = list(prec.get("manual_overrides") or [])
+    invoked_source_desc = _par_src + (f" (manual overrides: {','.join(_manual)})" if _manual else "")
+    return {
+        "schema": "hsim.parallel_binding.v2",
+        "gfx_arch": gfx_arch,
+        "requested": requested,
+        "activated": activated,
+        "image_supported": image_supported,
+        # Backward-compatible flat aliases (v1 consumers)
+        "invoked_topology": invoked,
+        "invoked_topology_source": invoked_source_desc,
+        "server_args_default_probe": sa_probe,
+        "server_args_default_probe_provenance": image_supported["server_args_default_probe_provenance"],
+        "parallel_dimensions_supported": dims_out,
+        "collective_primitives": primitives,
+        "comm_api_hits": api_hits,
+        "api_hits_source": "comm_inventory.components[].api_hits",
+        "alltoall_primitive_present": alltoall_present,
+        "tuning_arch_match": tuning_arch_match,
+        "co_binding_variants": co_variants,
+        "geometry_precedence": geometry_precedence,
+    }
+'''
+
+
+_PARALLEL_BINDING_NS: Dict[str, Any] = {}
+exec(compile(_PARALLEL_BINDING_HELPER_PY, "<hsim_parallel_binding_helper>", "exec"), _PARALLEL_BINDING_NS)
+_PARALLEL_DIM_SPEC = _PARALLEL_BINDING_NS["_PARALLEL_DIM_SPEC"]
+_COLLECTIVE_PRIMITIVE_KEYS = _PARALLEL_BINDING_NS["_COLLECTIVE_PRIMITIVE_KEYS"]
+
+
+def derive_parallel_binding(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    return _PARALLEL_BINDING_NS["derive_parallel_binding"](*args, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Embedded zero-dependency L3/L4 dry-run framework probe helper (stdlib only)
 # Produces dryrun/{runtime_probe,framework_profile,deepseek_exec_info,dryrun_pack}.json
@@ -2705,6 +3317,127 @@ def _dr_infer_gpu_mem_gb(target_arch, model_spec):
     return _DRYRUN_GPU_MEM_GB.get(str((model_spec or {}).get("gpu") or "mi300x").lower(), 192)
 
 
+_DR_NOISE_CALLS = {
+    "len", "int", "float", "bool", "str", "list", "dict", "set", "tuple", "min", "max", "sum",
+    "range", "enumerate", "zip", "sorted", "isinstance", "issubclass", "hasattr", "getattr",
+    "setattr", "super", "print", "type", "abs", "round", "any", "all", "next", "iter", "repr",
+    "__import__", "id", "eval", "exec",
+}
+
+_DR_PLAN_SPECS = {
+    "models/deepseek_v2.py": {
+        "DeepseekV2DecoderLayer": ["forward"],
+        "DeepseekV2AttentionMLA": [
+            "forward", "forward_prepare", "forward_core", "prepare_qkv_latent",
+            "forward_absorb_fused_mla_rope_prepare", "forward_absorb_fused_mla_rope_core",
+            "forward_absorb_rocm_prepare", "forward_absorb_rocm_core",
+            "forward_normal_rocm_prepare", "forward_normal_rocm_core",
+            "forward_normal_one_shot_rocm_prepare", "forward_normal_one_shot_rocm_core",
+            "forward_absorb_prepare", "forward_absorb_core",
+        ],
+        "DeepseekV2MoE": [
+            "forward", "forward_normal", "forward_normal_dual_stream", "forward_deepep",
+            "op_gate", "op_select_experts", "op_dispatch_a", "op_dispatch_b", "op_experts",
+            "op_combine_a", "op_combine_b", "op_shared_experts", "op_output",
+        ],
+        "DeepseekV2MLP": ["forward"],
+        "MoEGate": ["forward"],
+        "DeepseekV2Model": ["forward"],
+        "DeepseekV2ForCausalLM": ["forward"],
+    },
+    "models/deepseek_common/attention_forward_methods/forward_mla_fused_rope_rocm.py": {
+        "DeepseekMLAFusedRopeRocmForwardMixin": [
+            "forward_absorb_fused_mla_rope_prepare", "forward_absorb_fused_mla_rope_core",
+        ],
+    },
+    "models/deepseek_common/attention_forward_methods/forward_mha_rocm.py": {
+        "DeepseekMHARocmForwardMixin": [
+            "forward_normal_rocm_prepare", "forward_normal_one_shot_rocm_prepare",
+            "_set_mla_kv_buffer_rocm",
+        ],
+    },
+    "models/deepseek_common/attention_forward_methods/forward_mha.py": {
+        "DeepseekMHAForwardMixin": ["forward_normal_core"],
+    },
+    "models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": {
+        "DeepseekMLARocmForwardMixin": ["forward_absorb_rocm_prepare", "forward_absorb_rocm_core"],
+    },
+    "layers/communicator.py": {
+        "LayerCommunicator": ["prepare_attn", "prepare_mlp", "postprocess_layer"],
+    },
+    "layers/moe/mega_moe.py": {"__module__": ["forward_mega_moe", "_run_mega_routed"]},
+    "models/deepseek_nextn.py": {
+        "DeepseekModelNextN": ["forward"],
+        "DeepseekV3ForCausalLMNextN": ["forward"],
+    },
+}
+
+
+def _dr_dotted(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dr_dotted(node.value)
+        return f"{base}.{node.attr}" if base else node.attr
+    if isinstance(node, ast.Call):
+        return _dr_dotted(node.func)
+    if isinstance(node, ast.Subscript):
+        return _dr_dotted(node.value)
+    return ""
+
+
+def _dr_func_calls(fn):
+    calls = []
+    for n in sorted((x for x in ast.walk(fn) if isinstance(x, ast.Call)),
+                    key=lambda x: (getattr(x, "lineno", 0), getattr(x, "col_offset", 0))):
+        d = _dr_dotted(n.func)
+        if not d:
+            continue
+        if "." not in d and d in _DR_NOISE_CALLS:
+            continue
+        calls.append({"call": d, "line": int(getattr(n, "lineno", 0))})
+    return calls
+
+
+def _dr_extract_call_plans(srt_dir):
+    """Extract image-source forward call plans (class/method -> ordered calls + line)."""
+    out = {"call_plans": {}, "call_plan_files": {}, "files": []}
+    if not srt_dir or not os.path.isdir(srt_dir):
+        return out
+    for rel, cls_map in _DR_PLAN_SPECS.items():
+        p = os.path.join(srt_dir, rel)
+        if not os.path.isfile(p):
+            continue
+        txt = _dr_read_text(p)
+        if not txt:
+            continue
+        try:
+            tree = ast.parse(txt)
+        except SyntaxError:
+            continue
+        out["files"].append(rel)
+        classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+        funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        for cname, mnames in cls_map.items():
+            if cname == "__module__":
+                for mname in mnames:
+                    fn = funcs.get(mname)
+                    if fn is not None:
+                        key = "module." + mname
+                        out["call_plans"][key] = _dr_func_calls(fn)
+                        out["call_plan_files"][key] = rel
+                continue
+            node = classes.get(cname)
+            if node is None:
+                continue
+            for fn in node.body:
+                if isinstance(fn, ast.FunctionDef) and fn.name in mnames:
+                    key = cname + "." + fn.name
+                    out["call_plans"][key] = _dr_func_calls(fn)
+                    out["call_plan_files"][key] = rel
+    return out
+
+
 def _dr_extract_sglang_srt_probe(srt_dir, sa, profile, env_vars, cmd_flags, target_arch, model_spec):
     if not srt_dir or not os.path.isdir(srt_dir):
         return None
@@ -2806,11 +3539,15 @@ def _dr_extract_sglang_srt_probe(srt_dir, sa, profile, env_vars, cmd_flags, targ
         sim_overrides["page_size"] = int(profile["page_size"])
     sim_overrides["cuda_graph_max_bs"] = int(dec_max_bs)
 
+    _src_plans = _dr_extract_call_plans(srt_dir)
     return {
         "schema": "hsim.deepseek_exec_info.v1",
         "model": str((model_spec or {}).get("model_id") or "deepseek-r1-671b"),
         "gfx_arch": str(target_arch or "gfx942"),
         "source": {"srt_root": "embedded_image_scan", "embedded_in_image_catalog": True},
+        "call_plans": _src_plans.get("call_plans") or {},
+        "call_plan_files": _src_plans.get("call_plan_files") or {},
+        "source_files": _src_plans.get("files") or [],
         "model_structure": {
             "model_class": "DeepseekV3ForCausalLM" if "DeepseekV3ForCausalLM" in classes_found else ("DeepseekV2ForCausalLM" if "DeepseekV2ForCausalLM" in classes_found else ""),
             "classes": classes_found,
@@ -3063,6 +3800,9 @@ HOST_GID = int(sys.argv[11])
 MODEL_SPEC = json.loads(sys.argv[12]) if len(sys.argv) > 12 and sys.argv[12].strip() else {}
 ENABLE_TRITON_AOT = (sys.argv[13] != "0") if len(sys.argv) > 13 else True
 LAUNCH_CMD = sys.argv[14] if len(sys.argv) > 14 else ""
+
+__HSIM_INGEST_CONSTANTS__
+__HSIM_PARALLEL_BINDING_HELPER__
 
 MODEL_ID = str(MODEL_SPEC.get("model_id") or "deepseek-r1-671b")
 MODEL_HIDDEN_DIM = int(MODEL_SPEC.get("hidden_dim") or 7168)
@@ -5183,7 +5923,7 @@ ingest_diagnostics = {
 
 catalog_meta = {
     "schema": "hsim.image_catalog.v1",
-    "extractor_version": "1.12.0",
+    "extractor_version": SCRIPT_VERSION,
     "pack_kind": "image_ingest",
     "catalog_id": CATALOG_ID,
     "image_ref": IMAGE_REF,
@@ -5199,6 +5939,10 @@ catalog_meta = {
     "server_args_defaults": server_args_defaults,
     "comm_inventory": comm_inventory,
     "host_launch_specs": host_launch_specs,
+    "parallel_binding": derive_parallel_binding(
+        comm_inventory, host_launch_specs, entries, server_args_defaults, TARGET_ARCH,
+        MODEL_SPEC, registry_ops, ingest_diagnostics=ingest_diagnostics,
+    ),
     "ingest_diagnostics": ingest_diagnostics,
     "stats": {
         "total_indexed_kernels": len(entries),
@@ -5864,6 +6608,8 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
             launch_cmd=getattr(args, "launch_cmd", ""),
             from_bundle=getattr(args, "from_bundle", ""),
             arch_arg=getattr(args, "arch", ""),
+            from_l4=getattr(args, "from_l4", ""),
+            use_l4_env=not bool(getattr(args, "no_l4_env", False)),
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -5896,6 +6642,14 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
             f"uses_ep={model_spec['uses_ep']}, uses_tp_ar={model_spec['uses_tp_allreduce']}, parallel_source={model_spec['parallel_source']})",
             flush=True,
         )
+        print(
+            f"  input_precedence={json.dumps(model_spec['input_precedence'], ensure_ascii=False)}",
+            flush=True,
+        )
+        print(
+            f"  l4_workload={json.dumps(model_spec['l4_workload'], ensure_ascii=False)}",
+            flush=True,
+        )
         runner_name = f".hsim_ingest_runner_{os.getpid()}.py"
         runner_host_path = os.path.join(out_dir, runner_name)
         expanded_script = (
@@ -5903,6 +6657,12 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
             .replace("__HSIM_FATBIN_HELPER__", _FATBIN_HELPER_PY)
             .replace("__HSIM_HOST_SPEC_HELPER__", _HOST_SPEC_HELPER_PY)
             .replace("__HSIM_DRYRUN_L3_HELPER__", _DRYRUN_L3_HELPER_PY)
+            .replace("__HSIM_PARALLEL_BINDING_HELPER__", _PARALLEL_BINDING_HELPER_PY)
+            .replace("__HSIM_INGEST_CONSTANTS__", "\n".join([
+                f"SCRIPT_VERSION = {SCRIPT_VERSION!r}",
+                f"CATALOG_SCHEMA = {CATALOG_SCHEMA!r}",
+                f"STORE_SCHEMA = {STORE_SCHEMA!r}",
+            ]))
         )
         with open(runner_host_path, "w", encoding="utf-8") as rf:
             rf.write(expanded_script)
@@ -6238,6 +6998,10 @@ def _scan_local_rootfs(
             },
         },
         "host_launch_specs": host_launch_specs,
+        "parallel_binding": derive_parallel_binding(
+            comm_inventory, host_launch_specs, entries, server_args_defaults, arch,
+            model_spec, [],
+        ),
         "stats": {
             "total_indexed_kernels": len(entries),
             "packed_co_binaries": packed_files,
@@ -6305,12 +7069,15 @@ def cmd_model_bind(args: argparse.Namespace) -> int:
             launch_cmd=getattr(args, "launch_cmd", ""),
             from_bundle=getattr(args, "from_bundle", ""),
             arch_arg=getattr(args, "arch", ""),
+            from_l4=getattr(args, "from_l4", ""),
+            use_l4_env=not bool(getattr(args, "no_l4_env", False)),
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
     arch = str(model_spec.pop("resolved_arch", "") or "gfx942").lower().strip()
+    print(f"  input_precedence={json.dumps(model_spec['input_precedence'], ensure_ascii=False)}", flush=True)
     out_path = args.out or f"model_bind_{_slugify(model_spec['model_id'])}_{arch}.tar.gz"
     out_abs = os.path.abspath(out_path)
     out_dir = os.path.dirname(out_abs) or "."
@@ -6389,6 +7156,8 @@ def build_parser() -> argparse.ArgumentParser:
     p1.add_argument("--pp-size", type=int, default=None, help="Override Pipeline Parallel size")
     p1.add_argument("--launch-cmd", default="", help="Server launch command (SGLang/vLLM) to auto-parse TP/DP/EP/PP flags")
     p1.add_argument("--from-bundle", default="", help="Upstream 01_framework_bundle.json, standardized profile.json, or dryrun_pack dir to auto-import model, parallel topology, gfx_arch, and required co_roles")
+    p1.add_argument("--from-l4", default="", help="L4 workload input (dryrun_pack.json / PipelineConfig / WorkloadSpec / l4_workload.json / dir). Used as default parameters unless overridden by manual CLI flags")
+    p1.add_argument("--no-l4-env", action="store_true", help="Ignore HSIM_* environment L4 workload defaults")
     p1.add_argument("--no-triton-aot", action="store_true", help="Disable Pass-1 CPU-only Triton AOT compilation for missing glue_* kernels")
     p1.add_argument("--pack-mode", choices=["index", "curated", "full"], default="curated", help="index (~200KB JSON) | curated (diverse .co) | full (all .co up to budget)")
     p1.add_argument("--max-co-files", type=int, default=800, help="Maximum .co binaries to bundle in curated/full mode (default: 800)")
@@ -6400,7 +7169,7 @@ def build_parser() -> argparse.ArgumentParser:
     p2 = sub.add_parser("model-bind", help="Optional Tier-2: Incremental backfill for missing_kernels.json via Docker + Triton AOT")
     p2.add_argument("--image", required=True, help="Docker image reference")
     p2.add_argument("--missing-json", required=True, help="Path to missing_kernels.json exported from CLI audit or UI")
-    p2.add_argument("--model", default="deepseek-r1-671b", help="Model preset or HuggingFace config.json path (no weights needed)")
+    p2.add_argument("--model", default="", help="Model preset or HuggingFace config.json path (no weights needed; defaults to L4 workload > bundle > deepseek-r1-671b)")
     p2.add_argument("--parallel", default="", help="Parallel topology: tp8, ep8, tp8_ep8, dp2_tp4_ep8, tp8_pp2, auto")
     p2.add_argument("--tp-size", type=int, default=None, help="Override Tensor Parallel size")
     p2.add_argument("--dp-size", type=int, default=None, help="Override Data Parallel size")
@@ -6408,6 +7177,8 @@ def build_parser() -> argparse.ArgumentParser:
     p2.add_argument("--pp-size", type=int, default=None, help="Override Pipeline Parallel size")
     p2.add_argument("--launch-cmd", default="", help="Server launch command (SGLang/vLLM) to auto-parse TP/DP/EP/PP flags")
     p2.add_argument("--from-bundle", default="", help="Upstream 01_framework_bundle.json, standardized profile.json, or dryrun_pack dir")
+    p2.add_argument("--from-l4", default="", help="L4 workload input (dryrun_pack.json / PipelineConfig / WorkloadSpec / l4_workload.json / dir)")
+    p2.add_argument("--no-l4-env", action="store_true", help="Ignore HSIM_* environment L4 workload defaults")
     p2.add_argument("--arch", default="", help="Target AMDGPU gfx arch (auto-detected from --from-bundle if omitted, else gfx942)")
     p2.add_argument("--max-co-mb", type=int, default=512, help="Maximum total MB of backfilled .co binaries (default: 512)")
     p2.add_argument("--out", default="", help="Output .tar.gz path")

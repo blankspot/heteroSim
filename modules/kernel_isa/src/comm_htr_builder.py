@@ -101,6 +101,7 @@ def build_comm_htr_bundle(
     sdma_msg_bytes: Optional[int] = None,
     include_sdma_cmds: bool = False,
     dual_batch_sequential: bool = False,
+    use_real_co_backbone: bool = False,
 ) -> Dict[str, Any]:
     """Generate `.htr`, `fabric_routes.json`, `routing_plan.json`, and optional `signal_events.json`."""
     os.makedirs(out_dir, exist_ok=True)
@@ -144,6 +145,68 @@ def build_comm_htr_bundle(
         json.dump({"tiles": plan_tiles}, f, indent=1)
 
     htr_path = os.path.join(out_dir, f"{kpath}.htr")
+    if (
+        use_real_co_backbone
+        and str(sim_scale) == "full"
+        and transport != "sdma"
+        and kpath in ("custom_allreduce_1stage", "custom_allreduce_2stage", "mori_ep_staged")
+    ):
+        from modules.kernel_isa.src.lockstep_layer import (
+            lift_real_co_for_lockstep,
+            resolve_real_co_for_role,
+        )
+        _topo_arch, _ = _gpu_arch_for_hw(cfg.hardware_id)
+        _role_hint = "mori_dispatch" if kpath == "mori_ep_staged" else "allreduce_rmsnorm"
+        _co_path, _ = resolve_real_co_for_role(_role_hint, _topo_arch)
+        if _co_path and os.path.isfile(_co_path):
+            _pat = (
+                "ep_dispatch"
+                if kpath == "mori_ep_staged"
+                else ("allreduce_2stage" if kpath == "custom_allreduce_2stage" else "allreduce_1stage")
+            )
+            _lifted = lift_real_co_for_lockstep(
+                co_path=_co_path,
+                out_htr_path=htr_path,
+                kernel_name=kpath,
+                role="comm",
+                num_gpus=R,
+                per_rank_ctas=[max(1, min(max_wgs_per_rank, 4))] * R,
+                waves_per_cta=min(4, max(1, int(waves_per_wg))),
+                xcds_per_gpu=max(1, int(hw.get("xcds_per_gpu", 1))),
+                loop_iters=2,
+                comm_pattern=_pat,
+                payload_bytes_per_rank=int(target_wire_bytes),
+                use_write_through_sync=use_wt,
+                peer_traffic_matrix=routing.get("src_dst_matrix"),
+                va_layout=va,
+                gfx_arch="gfx942" if _topo_arch == "mi300x" else "gfx950",
+                strict_binding=True,
+                template_policy="parametric_real_co",
+            )
+            return {
+                "htr_path": htr_path,
+                "routes_path": routes_path,
+                "plan_path": plan_path,
+                "signal_events_path": "",
+                "cpu_arch": cpu_arch,
+                "num_ranks_simulated": R,
+                "total_ranks": R,
+                "requested_ranks": int(cfg.num_ranks),
+                "active_ranks": list(range(R)),
+                "sim_scale": sim_scale,
+                "mesh_all_to_all": True,
+                "payload_lines": int(_lifted.get("lines_per_wg_peer", payload_lines)),
+                "target_wire_bytes": int(target_wire_bytes),
+                "simulated_wire_bytes": int(target_wire_bytes),
+                "payload_scale_factor": 1.0,
+                "payload_clamped": False,
+                "flydsl_tuning": None,
+                "mori_tuning": None,
+                "frontend": str(_lifted.get("frontend") or "unified_co_backbone_v1"),
+                "co_source": _lifted.get("co_source", ""),
+                "binding_check": _lifted.get("binding_check"),
+            }
+
     ext_events: List[Dict[str, Any]] = []
     lines: List[str] = [
         f"# HeteroSim-GPU Instruction-Level Comm Trace (path={kpath}, hw={cfg.hardware_id}, "
@@ -676,6 +739,18 @@ def build_comm_htr_bundle(
         except Exception:
             mori_tuning = None
 
+    from modules.kernel_isa.src.execution_binding import audit_comm_htr_contract
+    _contract = audit_comm_htr_contract(lines, strict=False)
+    _binding_check = {
+        "schema": "hsim.binding_check.v2",
+        "frontend": "comm_htr_builder_audited_v1",
+        "ok": bool(_contract.ok),
+        "plan_id": f"studio_{kpath}",
+        "whole_binary": False,
+        "dropped_branch_ops": 0,
+        "contract": _contract.to_dict(),
+    }
+
     return {
         "htr_path": htr_path,
         "routes_path": routes_path,
@@ -695,4 +770,6 @@ def build_comm_htr_bundle(
         "payload_clamped": bool(target_wire_bytes > simulated_wire_bytes),
         "flydsl_tuning": flydsl_tuning,
         "mori_tuning": mori_tuning,
+        "frontend": "comm_htr_builder_audited_v1",
+        "binding_check": _binding_check,
     }

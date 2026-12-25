@@ -24,6 +24,14 @@ from .schemas import (
     E2EPipelineReport,
 )
 from .oracle import OperatorOracle
+from .execution_disclosure import (
+    SCHEMA as EXECUTION_DISCLOSURE_SCHEMA,
+    VALID_STAGES as DISCLOSURE_STAGES,
+    VALID_KINDS as DISCLOSURE_KINDS,
+    disclosure as execution_disclosure,
+    merge_disclosures,
+    summarize_disclosures,
+)
 from .serving_helpers import (
     GPU_HBM_GB,
     INFERENCEX_REF,
@@ -111,4 +119,10 @@ __all__ = [
     "load_io_calibration",
     "default_io_cal_path",
     "set_link_failures",
+    "EXECUTION_DISCLOSURE_SCHEMA",
+    "DISCLOSURE_STAGES",
+    "DISCLOSURE_KINDS",
+    "execution_disclosure",
+    "merge_disclosures",
+    "summarize_disclosures",
 ]

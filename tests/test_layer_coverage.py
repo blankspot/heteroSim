@@ -649,8 +649,7 @@ def test_layer3_framework_graph():
 # ---------------------------------------------------------------------------
 def test_layer4_serving():
     from modules.serving import cli as sv_cli
-    from modules.serving.src import alignment_suite, legacy_des_cli, legacy_e2e_sim
-    from modules.microarch.python.memio import find_cpp_io_binary
+    from modules.serving.src import alignment_suite
 
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, "serving.json")
@@ -692,34 +691,7 @@ def test_layer4_serving():
         alignment_suite.write_markdown_report(rep, md)
         assert os.path.isfile(md) and "Axis 0" in open(md, encoding="utf-8").read()
 
-    # legacy CLIs (small workloads, fast fidelity)
-    bin_path = find_cpp_io_binary()
-    if bin_path:
-        with tempfile.TemporaryDirectory() as td:
-            outj = os.path.join(td, "legacy_des.json")
-            old_argv = sys.argv
-            try:
-                sys.argv = ["serving_des.py", "--repo", REPO_ROOT, "--framework", "sglang", "--model",
-                            "deepseek-r1-671b", "--gpu", "mi300x", "--parallel", "ep8", "--fidelity", "fast",
-                            "--threads", "2", "--concurrencies", "1", "--num-requests", "2", "--isl", "1024",
-                            "--osl", "64", "--mtp-k", "0", "--out-json", outj]
-                with contextlib.redirect_stdout(io.StringIO()):
-                    legacy_des_cli.main()
-            finally:
-                sys.argv = old_argv
-            assert os.path.isfile(outj)
-        old_argv = sys.argv
-        try:
-            sys.argv = ["deepseek_r1_e2e_sim.py", "--repo", REPO_ROOT, "--model", "deepseek-r1-671b",
-                        "--gpu", "mi300x", "--parallel", "ep8", "--fidelity", "fast", "--threads", "2",
-                        "--isl", "1024", "--osl", "64", "--mtp-k", "0", "--concurrencies", "1"]
-            with contextlib.redirect_stdout(io.StringIO()):
-                legacy_e2e_sim.main()
-        finally:
-            sys.argv = old_argv
-    else:
-        print("SKIP [layer4_serving]: legacy CLIs need heterosim_cpu binary")
-    print("PASS [layer4_serving]: serving CLI (fast/compare), alignment-suite helpers/report, legacy CLIs")
+    print("PASS [layer4_serving]: serving CLI (fast/compare), alignment-suite helpers/report")
 
 
 # ---------------------------------------------------------------------------
@@ -738,8 +710,13 @@ def test_layer_orchestrator():
             raise AssertionError(f"invalid mode override must raise: {bad}")
         except ValueError:
             pass
+    cfg_default = resolve_pipeline_config()
+    assert cfg_default.modes.to_dict() == {
+        "framework_graph": "cycle", "kernel_isa": "cycle", "microarch": "cycle", "serving": "cycle"
+    }
+    assert cfg_default.lockstep_layer is True and cfg_default.io_mode == "microarch"
     cfg = resolve_pipeline_config(preset="full-fast")
-    assert cfg.modes.serving == "fast" and set(MODE_PRESETS) >= {"full-fast", "fast-des"}
+    assert cfg.modes.serving == "fast" and set(MODE_PRESETS) == {"full-cycle", "full-fast"}
     try:
         resolve_pipeline_config(preset="nope")
         raise AssertionError("unknown preset must raise")
@@ -758,7 +735,7 @@ def test_layer_orchestrator():
         rc, txt = _capture(orch_cli.main, ["inspect", report_path])
         assert rc == 0 and txt.strip()
         rc, txt = _capture(orch_cli.main, [
-            "compare", "--modes-a", "serving=fast", "--modes-b", "serving=fast",
+            "compare", "--preset", "full-fast", "--modes-a", "serving=fast", "--modes-b", "serving=fast",
             "--concurrencies", "1", "--num-requests", "4", "--isl", "1024", "--osl", "64",
             "--out-dir", os.path.join(td, "cmp"),
         ])
@@ -823,21 +800,7 @@ def test_layer_tools():
     rc, txt = _capture(cal_mod.main, ["--regress-axis2-axis7", "--no-io-cal"])
     assert rc == 0 and "axis2_io" in json.loads(txt)
 
-    # backward-compatibility shims forward to their implementation modules
-    shims = [
-        "aiter_eval", "aiter_isa_extractor", "aiter_trace_gen", "alignment_benchmark_suite",
-        "cal_sensitivity", "cfg_rocprofv3_eval", "check_golden", "cycle_calibration_eval",
-        "deepseek_r1_e2e_sim", "framework_adapter", "framework_dryrun_tracer",
-        "framework_image_extractor", "offline_co_collector", "p2_profile_validation",
-        "serving_des", "test_framework_image_extractor", "v41_mixed_eval", "xgmi_aiter_eval",
-    ]
-    for name in shims:
-        path = os.path.join(REPO_ROOT, "tools", f"{name}.py")
-        spec = importlib.util.spec_from_file_location(f"_shim_{name}", path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        assert mod is not None
-    print("PASS [layer_tools]: calibrate_io CLI (template/sharp/dry-run/out/errors/regression) + %d shims" % len(shims))
+    print("PASS [layer_tools]: calibrate_io CLI (template/sharp/dry-run/out/errors/regression)")
 
 
 def test_layer_frontend_server_guards():
@@ -868,7 +831,7 @@ def test_architecture_review_r01_to_r10():
     # R-09: AST static import guardrail — core L4 serving modules must NOT import L2/L3 directly
     # (standalone multi-layer CLI/benchmark harnesses are explicitly allowlisted)
     serving_src_dir = os.path.join(REPO_ROOT, "modules", "serving", "src")
-    multi_layer_harnesses = {"alignment_suite.py", "legacy_des_cli.py", "legacy_e2e_sim.py"}
+    multi_layer_harnesses = {"alignment_suite.py"}
     forbidden_prefixes = ("modules.framework_graph", "modules.kernel_isa")
     for fname in sorted(os.listdir(serving_src_dir)):
         if not fname.endswith(".py") or fname in multi_layer_harnesses:
@@ -928,7 +891,7 @@ def test_architecture_review_r01_to_r10():
     # R-01: Closed-loop L2-IO + Co-Sim wired through Orchestrator -> L4 Serving
     cfg_io = resolve_pipeline_config(
         preset="full-fast",
-        io_mode="flow",
+        io_mode="microarch",
         io_algo="ring",
         enable_cosim=True,
         fabric_topology=True,
@@ -936,7 +899,7 @@ def test_architecture_review_r01_to_r10():
     )
     rep_io = HeteroSimOrchestrator(cfg_io).run()
     io_sim = rep_io.kernel_summary.get("io_simulation")
-    assert io_sim and io_sim["io_mode"] == "flow" and io_sim["enable_cosim"] is True
+    assert io_sim and io_sim["io_mode"] == "microarch" and io_sim["enable_cosim"] is True
     assert io_sim["io_comm_calls"] > 0
     assert rep_io.kernel_summary.get("asset_coverage") is not None
     assert rep_io.kernel_summary.get("calibration_provenance") is not None

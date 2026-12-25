@@ -32,7 +32,7 @@ else:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Layer 3 (framework_graph) standalone extractor, tracer & analyzer")
-    ap.add_argument("--mode", default="fast", choices=["cycle", "fast"])
+    ap.add_argument("--mode", default="cycle", choices=["cycle", "fast"])
     ap.add_argument("--profile", default="inferencex_dsr1_mi300x_sglang_v0519", help="Profile name, preset, or JSON path")
     ap.add_argument("--model", default="deepseek-r1-671b", help="Model preset or HF config.json")
     ap.add_argument("--gpu", default="mi300x", choices=["mi300x", "mi325x", "mi350x", "mi355x"])

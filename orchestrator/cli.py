@@ -64,7 +64,7 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--threads", type=int, default=None, help="OpenMP threads per microarch worker (0=auto)")
     p.add_argument("--workers", type=int, default=None, help="Concurrent microarch workers (0=auto)")
     p.add_argument("--cache-json", default=None)
-    p.add_argument("--io-mode", default=None, choices=["scalar", "flow", "packet", "microarch"], help="L2-IO / L1-memio / Scale-Up IO microarch collective fidelity (R-01)")
+    p.add_argument("--io-mode", default=None, choices=["microarch", "scalar"], help="L2-IO / L1-memio / Scale-Up IO microarch collective fidelity (microarch | scalar)")
     p.add_argument("--io-algo", default=None, help="Collective algorithm (auto, ring, tree, rhd, oneshot, twoshot, hierarchical, sharp, autotune)")
     p.add_argument("--enable-cosim", action="store_true", default=None, help="Enable L1 compute+IO co-simulation overlap (R-01)")
     p.add_argument("--fabric-topology", action="store_true", default=None, help="Enable multi-hop fabric topology routing in L1-memio (R-01)")
@@ -84,6 +84,8 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--lockstep-scope", default=None, choices=["decode", "prefill", "both"], help="Layer phase scope for cross-layer lockstep simulation")
     p.add_argument("--lockstep-layers", default=None, help="Model layers to simulate in lockstep (representative | all | dense | moe | e.g. 0,3 or 0-2,3,60)")
     p.add_argument("--lockstep-addr-trace", default=None, help="Optional rocprofv3 dynamic VA trace JSON/CSV to override static peer bindings in lockstep mode")
+    p.add_argument("--full-grid", dest="lockstep_full_grid", action="store_true", default=None, help="Instantiate all real CTAs in 8-GPU lockstep (disable per-XCD rep CTA io_scale reduction)")
+    p.add_argument("--megamoe-fused", dest="lockstep_megamoe_fused", default=None, choices=["auto", "on", "off"], help="FlyDSL MegaMoE v2 persistent tile-pipelined fused mode (auto=MI355X only)")
     p.add_argument("--batch-tokens", type=int, default=None, help="Explicit per-rank batch tokens point for 4b/4c/4d microscope & full-cycle (0=auto from L4 hotspots)")
     p.add_argument("--workload-points-json", default=None, help="JSON file listing specific workload points for extracted 4b/4c/4d and strict full-cycle")
     p.add_argument("--no-l2-warm-residency", dest="l2_warm_residency", action="store_false", default=None, help="Disable cross-operator L2/MALL warm activation residency (R-05)")
@@ -145,6 +147,8 @@ def _build_cfg_from_args(args):
         "lockstep_scope": args.lockstep_scope,
         "lockstep_layers": args.lockstep_layers,
         "lockstep_addr_trace": args.lockstep_addr_trace,
+        "lockstep_full_grid": args.lockstep_full_grid,
+        "lockstep_megamoe_fused": args.lockstep_megamoe_fused,
         "batch_tokens": args.batch_tokens,
         "workload_points_json": args.workload_points_json,
         "l2_warm_residency": args.l2_warm_residency,
@@ -306,8 +310,8 @@ def main(argv=None) -> int:
     p_cmp.set_defaults(func=cmd_compare)
 
     p_bm = sub.add_parser("benchmark", help="Run 8-axis alignment suite (Axis 0 audit + Axis 1-7 physics & blind validation)")
-    p_bm.add_argument("--kernel-mode", default="fast", choices=["cycle", "fast"])
-    p_bm.add_argument("--microarch-mode", default="fast", choices=["cycle", "fast"])
+    p_bm.add_argument("--kernel-mode", default="cycle", choices=["cycle", "fast"])
+    p_bm.add_argument("--microarch-mode", default="cycle", choices=["cycle", "fast"])
     p_bm.add_argument("--serving-mode", default="cycle", choices=["cycle", "fast"])
     p_bm.add_argument("--axes", default="0,1,2,3,4,5,6,7")
     p_bm.add_argument("--threads", type=int, default=0, help="OpenMP threads per worker (0=auto)")

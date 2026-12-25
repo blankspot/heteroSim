@@ -459,8 +459,19 @@ class TestIoCalibrationInterfaces(unittest.TestCase):
 
         runner = MicroarchRunner(threads=2)
         with tempfile.TemporaryDirectory() as td:
-            for key in ("all_reduce_co", "mori_epv2_dwarf"):
-                b = lower_comm_ir_to_htr(key, os.path.join(td, key), num_ranks=4)
+            for key, hw_id, expect_unified in (
+                ("all_reduce_co", "cdna4_mi355x_xgmi", True),
+                ("mori_epv2_dwarf", "cdna3_mi300x_xgmi", True),
+                ("mori_epv2_dwarf", "cdna4_mi355x_xgmi", False),
+            ):
+                b = lower_comm_ir_to_htr(key, os.path.join(td, f"{key}_{hw_id}"), num_ranks=4, hw_id=hw_id)
+                if expect_unified:
+                    self.assertEqual(b["frontend"], "unified_co_backbone_v1", (key, hw_id))
+                    self.assertTrue((b.get("binding_check") or {}).get("ok"), (key, hw_id))
+                else:
+                    self.assertIn(b["frontend"], ("unified_co_backbone_v1", "legacy_count_fallback"), (key, hw_id))
+                if key == "all_reduce_co":
+                    self.assertIn("all_reduce", str(b.get("co_source") or ""))
                 m = runner.run(TraceJob(
                     arch=b["cpu_arch"], mode="fast", htr_path=b["htr_path"],
                     extra_args=["--fabric-topology", b["routes_path"]],
@@ -469,6 +480,23 @@ class TestIoCalibrationInterfaces(unittest.TestCase):
                 self.assertEqual(ev.get("timeouts", 0), 0)
                 self.assertEqual(ev.get("waits", 0), ev.get("wakes", 0))
                 self.assertGreater(m.remote, 0)
+
+            from modules.kernel_isa.src.comm_htr_builder import build_comm_htr_bundle
+            from modules.kernel_isa.src.io_modeling_studio import (
+                HARDWARE_PROFILES,
+                generate_routing_schedule,
+                synthesize_va_layout,
+            )
+            cfg_ar = IoStudyConfig(hardware_id="cdna3_mi300x_xgmi", kernel_path="custom_allreduce_1stage", num_ranks=4)
+            hw_ar = HARDWARE_PROFILES[cfg_ar.hardware_id]
+            rt_ar = generate_routing_schedule(cfg_ar)
+            va_ar = synthesize_va_layout(cfg_ar, hw_ar, rt_ar)
+            b_co = build_comm_htr_bundle(
+                cfg_ar, hw_ar, rt_ar, va_ar, os.path.join(td, "htr_co"),
+                sim_scale="full", max_ranks=4, use_real_co_backbone=True,
+            )
+            self.assertEqual(b_co["frontend"], "unified_co_backbone_v1")
+            self.assertTrue((b_co.get("binding_check") or {}).get("ok"))
 
     def test_microarch_10_check_suite(self) -> None:
         from modules.kernel_isa.src.io_modeling_studio import run_microarch_verification_suite

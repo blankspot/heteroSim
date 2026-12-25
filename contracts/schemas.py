@@ -14,7 +14,7 @@ VALID_MODES = ("cycle", "fast")
 VALID_BACKENDS = ("cpu", "gpu")
 VALID_WORKLOAD_MODES = ("closed-loop", "open-loop")
 VALID_WORKLOAD_DISTS = ("fixed", "inferencex", "gamma")
-VALID_IO_MODES = ("scalar", "flow", "packet", "microarch")
+VALID_IO_MODES = ("microarch", "scalar")
 VALID_DEPLOYMENT_MODES = ("colocated", "pd_disaggregated")
 VALID_GRAPH_SOURCES = ("rule_spec_dag", "dryrun_pack", "pytorch_dryrun", "docker_ast")
 VALID_LOCKSTEP_SCOPES = ("decode", "prefill", "both")
@@ -356,7 +356,7 @@ class ServingMetricsReport(_JsonMixin):
     model: str
     gpu: str
     parallel: str
-    oracle_mode: str = "fast"
+    oracle_mode: str = "cycle"
     results: List[Dict[str, Any]] = field(default_factory=list)
     hbm_budget: Dict[str, Any] = field(default_factory=dict)
     oracle_calls: int = 0
@@ -407,9 +407,9 @@ class ServingMetricsReport(_JsonMixin):
 @dataclass
 class ModuleModes(_JsonMixin):
     """Per-module simulation mode configuration."""
-    microarch: str = "fast"
-    kernel_isa: str = "fast"
-    framework_graph: str = "fast"
+    microarch: str = "cycle"
+    kernel_isa: str = "cycle"
+    framework_graph: str = "cycle"
     serving: str = "cycle"
 
     def __post_init__(self):
@@ -453,20 +453,22 @@ class PipelineConfig(_JsonMixin):
     arch_override_json: str = ""
     addrstream_path: str = ""
     # R-01: Closed-loop L2-IO / L1-memio / Co-Sim / TopologyFabric / Scale-Up IO Microarch
-    io_mode: str = "scalar"  # "scalar" | "flow" | "packet" | "microarch"
-    io_algo: str = "auto"
-    enable_cosim: bool = False
-    fabric_topology: bool = False
-    all_loops: bool = False
-    # Optional extracted 4b/4c/4d microscope suite & strict L4->L1 full-cycle mode
-    with_microscope: bool = False
-    strict_layer_trace: bool = False
-    # Opt-in arbitrary N-GPU, full-payload, cross-layer continuous real .co lockstep mode
-    lockstep_layer: bool = False
+    io_mode: str = "microarch"  # "microarch" | "scalar"
+    io_algo: str = "autotune"
+    enable_cosim: bool = True
+    fabric_topology: bool = True
+    all_loops: bool = True
+    # Extracted 4b/4c/4d microscope suite & strict L4->L1 full-cycle mode (enabled by default)
+    with_microscope: bool = True
+    strict_layer_trace: bool = True
+    # Arbitrary N-GPU, full-payload, cross-layer continuous real .co lockstep mode (enabled by default)
+    lockstep_layer: bool = True
     lockstep_gpus: int = 0  # 0 => inherit effective world_size (min 2), or explicit arbitrary N >= 2
-    lockstep_scope: str = "decode"  # "decode" | "prefill" | "both"
+    lockstep_scope: str = "both"  # "decode" | "prefill" | "both"
     lockstep_layers: str = "representative"  # "representative" | "all" | "dense" | "moe" | "0,3,60" | "0-2,3"
     lockstep_addr_trace: str = ""  # optional rocprofv3 dynamic VA trace override
+    lockstep_full_grid: bool = False  # False => per-XCD rep CTA + io_scale; True => instantiate full grid
+    lockstep_megamoe_fused: str = "auto"  # "auto" | "on" | "off"
     batch_tokens: int = 0
     workload_points_json: str = ""
     # R-05: Cross-operator L2/MALL activation residency & multi-stream overlap
@@ -514,6 +516,9 @@ class PipelineConfig(_JsonMixin):
         )
         self.lockstep_layers = str(self.lockstep_layers or "representative").strip() or "representative"
         self.lockstep_addr_trace = str(self.lockstep_addr_trace or "")
+        self.lockstep_full_grid = bool(self.lockstep_full_grid)
+        _mmf = str(self.lockstep_megamoe_fused or "auto").strip().lower()
+        self.lockstep_megamoe_fused = _mmf if _mmf in ("auto", "on", "off") else "auto"
         self.prefill_instances = max(1, int(self.prefill_instances or 1))
         self.decode_instances = max(1, int(self.decode_instances or 1))
 
@@ -554,4 +559,7 @@ class E2EPipelineReport(_JsonMixin):
     kernel_summary: Dict[str, Any] = field(default_factory=dict)
     serving_report: Dict[str, Any] = field(default_factory=dict)
     total_elapsed_s: float = 0.0
+    # Unified L4->L3->L2->L1 bias / heuristic / fallback / gap_compensation disclosures
+    # (schema hsim.execution_disclosure.v1, produced by contracts.execution_disclosure).
+    execution_disclosures: Dict[str, Any] = field(default_factory=dict)
     schema_version: str = SCHEMA_VERSION

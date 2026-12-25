@@ -21,9 +21,9 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-from contracts import FrameworkBundle, validate_mode
+from contracts import FrameworkBundle, execution_disclosure, merge_disclosures, summarize_disclosures, validate_mode
 from .adapter import (
     calibrate_profile_from_rocprofv3_with_diag,
     compute_model_hbm_budget,
@@ -66,6 +66,8 @@ def _load_dryrun_pack_artifacts(pack_dir: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "framework_profile": None,
         "execution_graph": None,
+        "runtime_probe": None,
+        "deepseek_exec_info": None,
         "sim_overrides": {},
         "isa_path_manifest": {},
         "files_loaded": [],
@@ -109,7 +111,13 @@ def _load_dryrun_pack_artifacts(pack_dir: str) -> Dict[str, Any]:
                 if k in probe:
                     sim_ov[k] = probe[k]
         out["sim_overrides"] = dict(sim_ov)
+        out["deepseek_exec_info"] = probe
         out["files_loaded"].append(probe_rel)
+
+    rt_probe, rt_rel = _read_json(("runtime_probe.json",))
+    if isinstance(rt_probe, dict):
+        out["runtime_probe"] = rt_probe
+        out["files_loaded"].append(rt_rel)
 
     isa_m, isa_rel = _read_json(("isa_path/isa_path.json", "isa_path.json"))
     if isinstance(isa_m, dict):
@@ -204,6 +212,144 @@ def _bind_isa_paths_to_graph(exec_graph: Dict[str, Any], isa_manifest: Dict[str,
                 op["isa_path_bound"] = True
                 bound += 1
     return bound
+
+
+def _graph_execution_disclosures(
+    prov: Dict[str, Any],
+    exec_graph: Dict[str, Any],
+    *,
+    graph_source: str = "",
+    fw_profile: Optional[Dict[str, Any]] = None,
+    hbm_budget: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Collect L3 biases / heuristics / fallbacks into the canonical disclosure schema."""
+    prov = prov if isinstance(prov, dict) else {}
+    exec_graph = exec_graph if isinstance(exec_graph, dict) else {}
+    fw_profile = fw_profile if isinstance(fw_profile, dict) else {}
+    hbm_budget = hbm_budget if isinstance(hbm_budget, dict) else {}
+    entries: List[Dict[str, Any]] = []
+
+    graph_structure = str(exec_graph.get("graph_structure") or prov.get("graph_structure") or "")
+    gsrc = str(graph_source or prov.get("graph_source") or exec_graph.get("source") or "")
+    if graph_structure == "image_source_dag" and gsrc == "image_source":
+        ig = exec_graph.get("image_graph") if isinstance(exec_graph.get("image_graph"), dict) else {}
+        decisions = ig.get("branch_decisions") or []
+        entries.append(execution_disclosure(
+            "L3", "l3.image_branch_static_resolution", "approximation",
+            "执行图来自镜像 SGLang 源码 AST call plans，但源码内运行时分支按静态探测 env/server_args "
+            "与 L4 profile/launch 标志单次求值；同一进程内随 batch/形状变化的动态分支切换不展开",
+            affects=["op_sequence", "comm_sequence", "latency"],
+            quantification={
+                "branch_decision_count": len(decisions),
+                "branches": sorted({str(d.get("branch")) for d in decisions if isinstance(d, dict)})[:16],
+                "source_files": list(ig.get("source_files") or [])[:8],
+            },
+            source="framework_graph.image_graph.build_image_execution_graph",
+        ))
+    else:
+        entries.append(execution_disclosure(
+            "L3", "l3.rule_spec_dag_fallback", "fallback",
+            f"未使用镜像源码执行图，回退到规则合成 DAG（graph_source={gsrc or 'rule_spec_dag'}, "
+            f"graph_method={prov.get('graph_method', '')}）；算子种类/顺序/融合来自 model_spec 规则而非镜像实际源码路径",
+            affects=["op_sequence", "kernel_selection", "comm_sequence"],
+            quantification={
+                "graph_source": gsrc or "rule_spec_dag",
+                "graph_structure": graph_structure or "rule_spec_dag",
+                "graph_method": prov.get("graph_method", ""),
+                "unavailable_reason": prov.get("image_graph_unavailable_reason") or prov.get("graph_fallback_reason") or "",
+            },
+            source="framework_graph.pipeline.build_framework_bundle / dryrun_tracer.build_graph_from_model_spec",
+        ))
+    if prov.get("old_catalog_missing_call_plans"):
+        entries.append(execution_disclosure(
+            "L3", "l3.old_catalog_missing_call_plans", "fallback",
+            "当前镜像目录 dryrun/deepseek_exec_info.json 缺少 v1.15.0+ AST call_plans，"
+            "请使用 tools/hsim_image_ingest.py 重新提取以启用镜像源码执行图",
+            affects=["op_sequence", "kernel_selection", "comm_sequence"],
+            quantification={"hint": "re-ingest with tools/hsim_image_ingest.py v1.15.0+"},
+            source="framework_graph.pipeline.build_framework_bundle",
+            severity="major",
+            direction="uncertain",
+        ))
+
+    if prov.get("trace_metadata_only") or prov.get("graph_method") == "rule_dag_with_aten_probe":
+        entries.append(execution_disclosure(
+            "L3", "l3.trace_metadata_only_annotation", "approximation",
+            "rocprofv3 / PyTorch meta dryrun 仅作为元数据叠加在规则 DAG 上（trace_metadata_only），并非真实内核启动顺序追踪",
+            affects=["op_sequence", "graph_capture"],
+            quantification={"graph_method": prov.get("graph_method"), "trace_metadata_only": prov.get("trace_metadata_only")},
+            source="framework_graph.pipeline.build_framework_bundle",
+        ))
+
+    method = str(prov.get("extraction_method") or "")
+    if method in ("standardized_profile", "standardized_profile_plus_launch_parse", "precomputed_profile"):
+        entries.append(execution_disclosure(
+            "L3", "l3.static_profile_substitution", "fallback",
+            f"框架参数来自预置 profile / 预计算参数（{method}）加 launch_cmd 字符串解析，"
+            "未从本次运行容器进程动态读取 server_args / 环境变量",
+            affects=["parallelism_flags", "backend_flags", "hbm_budget"],
+            quantification={
+                "extraction_method": method,
+                "profile_source": prov.get("profile_source", ""),
+                "embedded_dryrun_applied": bool(prov.get("embedded_dryrun_files")),
+            },
+            source="framework_graph.pipeline.build_framework_bundle",
+        ))
+    elif prov.get("embedded_dryrun_files"):
+        entries.append(execution_disclosure(
+            "L3", "l3.embedded_dryrun_override", "approximation",
+            "从 HSIM_IMAGE_CATALOG_DIR 内嵌 dryrun 包覆盖部分框架参数，参数反映提取时探针输入而非本次推理进程实测值",
+            affects=["backend_flags", "parallelism_flags"],
+            quantification={
+                "merged_field_count": len(prov.get("embedded_dryrun_profile_fields") or []),
+                "pack_dir": prov.get("embedded_dryrun_pack_dir", ""),
+            },
+            source="framework_graph.pipeline.build_framework_bundle",
+        ))
+
+    if prov.get("topology_warnings"):
+        entries.append(execution_disclosure(
+            "L3", "l3.parallel_topology_coercion", "bias",
+            "并行拓扑维度被规则调整/归一（如 TP×DP×PP 与 EP 兼容约束），可能与用户原始请求字符串不完全一致",
+            affects=["world_size", "comm_volume", "hbm_budget"],
+            quantification={"warnings": list(prov.get("topology_warnings") or [])[:8]},
+            source="framework_graph.adapter.resolve_parallel_topology",
+        ))
+
+    entries.append(execution_disclosure(
+        "L3", "l3.analytic_hbm_budget_model", "approximation",
+        "HBM/KV 预算由解析模型估算：权重按正交 TP×DP×EP×PP 分片近似，activation/graph 余量按经验公式扣减，"
+        "FP8 KV scale 开销在缺省 profile 时取 0.03125",
+        affects=["kv_capacity", "max_concurrency"],
+        quantification={
+            "activation_and_graph_gb": hbm_budget.get("activation_and_graph_gb"),
+            "weights_per_gpu_gb": hbm_budget.get("weights_per_gpu_gb"),
+            "kv_pool_per_gpu_gb": hbm_budget.get("kv_pool_per_gpu_gb"),
+            "kv_scale_overhead_ratio": float(fw_profile.get("kv_scale_overhead_ratio") or 0.03125),
+        },
+        source="framework_graph.adapter.compute_model_hbm_budget / pipeline.py kv_scale_overhead_ratio",
+    ))
+
+    if prov.get("rocprofv3_calibrated"):
+        entries.append(execution_disclosure(
+            "L3", "l3.rocprofv3_empirical_host_glue_calibration", "approximation",
+            "框架 host/glue 参数由外部 rocprofv3 CSV 经验校准，适用域受采集时的负载形状与 kernel 覆盖范围约束",
+            affects=["host_overhead", "glue_latency"],
+            quantification={"calibration_source": prov.get("rocprofv3_calibrated_from", "")},
+            source="framework_graph.adapter.calibrate_profile_from_rocprofv3_with_diag",
+        ))
+
+    if prov.get("isa_path_bound_ops"):
+        entries.append(execution_disclosure(
+            "L3", "l3.isa_path_role_matching", "heuristic",
+            "ISA 路径绑定按 op.role / co_role / op_type / name 关键字与 isa_path.json 角色表匹配，"
+            "同名/相似角色可能绑定到非唯一实例",
+            affects=["kernel_binding"],
+            quantification={"bound_ops": prov.get("isa_path_bound_ops")},
+            source="framework_graph.pipeline._bind_isa_paths_to_graph",
+        ))
+
+    return summarize_disclosures(entries)
 
 
 def build_framework_bundle(
@@ -327,6 +473,13 @@ def build_framework_bundle(
                 sim_overrides.update(emb_data["sim_overrides"])
             if emb_data.get("isa_path_manifest") and not isa_path_manifest:
                 isa_path_manifest = dict(emb_data["isa_path_manifest"])
+            if emb_data.get("execution_graph") and not pack_data.get("execution_graph"):
+                pack_data = dict(pack_data)
+                pack_data["execution_graph"] = emb_data["execution_graph"]
+            if emb_data.get("deepseek_exec_info") and not pack_data.get("deepseek_exec_info"):
+                pack_data = dict(pack_data)
+                pack_data["deepseek_exec_info"] = emb_data["deepseek_exec_info"]
+                pack_data["runtime_probe"] = emb_data.get("runtime_probe")
             if merged_fields:
                 prov["embedded_dryrun_profile_fields"] = sorted(merged_fields)
             prov["embedded_dryrun_pack_dir"] = os.path.abspath(embedded_dir)
@@ -425,8 +578,49 @@ def build_framework_bundle(
     )
 
     # --- 3. Build Execution Graph DAG ---
+    # Image is the source of truth for the graph: prefer a pre-built image-source graph
+    # from the embedded dryrun pack, else derive it from the image's SGLang source call
+    # plans (`deepseek_exec_info.call_plans`). Rule synthesis is only a recorded fallback.
     exec_graph: Dict[str, Any] = {}
-    if pack_data.get("execution_graph"):
+    _image_graph: Optional[Dict[str, Any]] = None
+    _pack_eg = pack_data.get("execution_graph")
+    if isinstance(_pack_eg, dict) and str(_pack_eg.get("graph_structure") or "") == "image_source_dag":
+        _image_graph = dict(_pack_eg)
+        prov["graph_method"] = "image_source_execution_graph"
+        prov["graph_structure"] = "image_source_dag"
+        prov["image_graph_source_files"] = list(((_pack_eg.get("image_graph") or {}).get("source_files") or []))
+        graph_source = "image_source"
+    else:
+        _img_probe = pack_data.get("deepseek_exec_info")
+        if isinstance(_img_probe, dict):
+            try:
+                from .image_graph import build_image_execution_graph
+
+                _ig = build_image_execution_graph(
+                    model_spec=model_spec,
+                    profile=fw_profile,
+                    runtime_probe=pack_data.get("runtime_probe") if isinstance(pack_data.get("runtime_probe"), dict) else {},
+                    deepseek_exec_info=_img_probe,
+                    parallel=str(topology.get("parallel") or parallel or ""),
+                    gfx_arch=gfx_arch,
+                    topology=topology,
+                )
+            except Exception as _ig_exc:
+                _ig = None
+                prov["image_graph_error"] = f"{type(_ig_exc).__name__}: {_ig_exc}"
+            if isinstance(_ig, dict):
+                _image_graph = _ig
+                prov["graph_method"] = "image_source_ast"
+                prov["graph_structure"] = "image_source_dag"
+                prov["image_graph_source_files"] = list(((_ig.get("image_graph") or {}).get("source_files") or []))
+                graph_source = "image_source"
+            else:
+                prov["image_graph_unavailable_reason"] = "image_source_call_plans_missing_or_branch_unresolved"
+                if not (_img_probe.get("call_plans") or ((_img_probe.get("model_structure") or {}).get("forward_plans"))):
+                    prov["old_catalog_missing_call_plans"] = True
+    if _image_graph is not None:
+        exec_graph = _image_graph
+    elif pack_data.get("execution_graph"):
         exec_graph = dict(pack_data["execution_graph"])
         prov["graph_method"] = "dryrun_pack_execution_graph"
         prov["graph_structure"] = "dryrun_pack"
@@ -506,6 +700,9 @@ def build_framework_bundle(
             graph_source = "dryrun_pack"
 
     prov["graph_source"] = graph_source
+    prov["execution_disclosures"] = _graph_execution_disclosures(
+        prov, exec_graph, graph_source=graph_source, fw_profile=fw_profile, hbm_budget=hbm_budget
+    )
     elapsed = time.perf_counter() - t0
     return FrameworkBundle(
         mode=m,

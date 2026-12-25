@@ -152,7 +152,7 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
   if (cfg.cache_json.trim()) {
     parts.push(`--cache-json ${shellQuote(cfg.cache_json.trim())}`);
   }
-  if (cfg.io_mode && cfg.io_mode !== 'scalar') {
+  if (cfg.io_mode) {
     parts.push(`--io-mode ${cfg.io_mode}`);
   }
   if (cfg.io_algo && cfg.io_algo !== 'auto') {
@@ -242,13 +242,8 @@ const PRESET_MODES: Record<
   string,
   { framework_graph: LayerMode; kernel_isa: LayerMode; microarch: LayerMode; serving: LayerMode }
 > = {
-  'full-fast': { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'fast' },
-  'fast-des': { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'cycle' },
-  'hybrid-co-fast-serving': { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'fast' },
-  'hybrid-co': { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'cycle' },
-  'deep-cycle': { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
   'full-cycle': { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
-  'lockstep-layer': { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
+  'full-fast': { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'fast' },
 };
 
 const VALID_PRECISIONS = new Set<PrecisionOption>(['auto', 'fp8', 'fp4', 'mxfp4', 'int4', 'bf16', 'fp16']);
@@ -493,7 +488,7 @@ export function parseOrchestratorCli(
         const presetModes = PRESET_MODES[key];
         if (presetModes) {
           next.modes = { ...presetModes };
-          if (key === 'full-cycle' || key === 'lockstep-layer') {
+          if (key === 'full-cycle') {
             next.io_mode = 'microarch';
             next.io_algo = 'autotune';
             next.enable_cosim = true;
@@ -503,15 +498,16 @@ export function parseOrchestratorCli(
             next.strict_layer_trace = true;
             next.lockstep_layer = true;
             next.lockstep_scope = 'both';
-          } else if (key === 'deep-cycle') {
-            next.io_mode = 'microarch';
-            next.io_algo = 'autotune';
-            next.enable_cosim = true;
-            next.fabric_topology = true;
-            next.all_loops = true;
+          } else if (key === 'full-fast') {
+            next.io_mode = 'scalar';
+            next.io_algo = 'auto';
+            next.enable_cosim = false;
+            next.fabric_topology = false;
+            next.all_loops = false;
             next.with_microscope = false;
             next.strict_layer_trace = false;
             next.lockstep_layer = false;
+            next.lockstep_scope = 'decode';
           }
           appliedFlags.push(flag);
         }
@@ -711,7 +707,7 @@ export function parseOrchestratorCli(
         appliedFlags.push(flag);
         break;
       case '--io-mode':
-        if (val === 'scalar' || val === 'flow' || val === 'packet' || val === 'microarch') {
+        if (val === 'microarch' || val === 'scalar') {
           next.io_mode = val;
           appliedFlags.push(flag);
         }

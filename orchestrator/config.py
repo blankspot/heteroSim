@@ -8,69 +8,27 @@ from typing import Any, Dict, Optional
 from contracts import ModuleModes, PipelineConfig, validate_mode
 
 MODE_PRESETS: Dict[str, Dict[str, str]] = {
+    "full-cycle": {
+        "framework_graph": "cycle",
+        "kernel_isa": "cycle",
+        "microarch": "cycle",
+        "serving": "cycle",
+    },
     "full-fast": {
         "framework_graph": "fast",
         "kernel_isa": "fast",
         "microarch": "fast",
         "serving": "fast",
     },
-    "fast-des": {
-        "framework_graph": "fast",
-        "kernel_isa": "fast",
-        "microarch": "fast",
-        "serving": "cycle",
-    },
-    "hybrid-co": {
-        "framework_graph": "fast",
-        "kernel_isa": "cycle",
-        "microarch": "fast",
-        "serving": "cycle",
-    },
-    "hybrid-co-fast-serving": {
-        "framework_graph": "fast",
-        "kernel_isa": "cycle",
-        "microarch": "fast",
-        "serving": "fast",
-    },
-    "deep-cycle": {
-        "framework_graph": "cycle",
-        "kernel_isa": "cycle",
-        "microarch": "cycle",
-        "serving": "cycle",
-    },
-    "full-cycle": {
-        "framework_graph": "cycle",
-        "kernel_isa": "cycle",
-        "microarch": "cycle",
-        "serving": "cycle",
-    },
-    "lockstep-layer": {
-        "framework_graph": "cycle",
-        "kernel_isa": "cycle",
-        "microarch": "cycle",
-        "serving": "cycle",
-    },
 }
 
 # Preset-specific pipeline defaults. Explicit CLI flags / overrides always take precedence.
-# - `deep-cycle`: previous unified E2E cycle-mode preset (microarch IO + all-loops + cosim + fabric),
-#                 without Stage 3.5 microscope or Stage 4e continuous lockstep.
-# - `full-cycle`: default strict top-down L4 -> L3 -> L2 -> L1 finest-granularity preset combining
-#                 `deep-cycle` with extracted 4b/4c/4d trace+ablation+Perfetto execution, accounting
-#                 guards, and closed-loop Stage 4e N-GPU cross-layer real `.co` lockstep execution
-#                 (`lockstep_scope="both"`). Opt out via `--no-lockstep-layer` or `--preset deep-cycle`.
-# - `lockstep-layer`: backwards-compatible alias for `full-cycle` with Stage 4e lockstep enabled.
+# - `full-cycle` (DEFAULT): strict top-down L4 -> L3 -> L2 -> L1 finest-granularity mode combining
+#   microarch IO, Co-Sim, fabric topology, all-loops CFG, Stage 3.5 microscope (4b/4c/4d), and
+#   closed-loop Stage 4e N-GPU cross-layer real `.co` lockstep execution (`lockstep_scope="both"`).
+# - `full-fast`: fastest end-to-end analytic mode across all 4 layers (scalar IO, no lockstep,
+#   no microscope, no Co-Sim). Individual layers can still be overridden via `--modes` / `--*-mode`.
 PRESET_DEFAULTS: Dict[str, Dict[str, Any]] = {
-    "deep-cycle": {
-        "io_mode": "microarch",
-        "io_algo": "autotune",
-        "enable_cosim": True,
-        "fabric_topology": True,
-        "all_loops": True,
-        "with_microscope": False,
-        "strict_layer_trace": False,
-        "lockstep_layer": False,
-    },
     "full-cycle": {
         "io_mode": "microarch",
         "io_algo": "autotune",
@@ -82,16 +40,16 @@ PRESET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "lockstep_layer": True,
         "lockstep_scope": "both",
     },
-    "lockstep-layer": {
-        "io_mode": "microarch",
-        "io_algo": "autotune",
-        "enable_cosim": True,
-        "fabric_topology": True,
-        "all_loops": True,
-        "with_microscope": True,
-        "strict_layer_trace": True,
-        "lockstep_layer": True,
-        "lockstep_scope": "both",
+    "full-fast": {
+        "io_mode": "scalar",
+        "io_algo": "auto",
+        "enable_cosim": False,
+        "fabric_topology": False,
+        "all_loops": False,
+        "with_microscope": False,
+        "strict_layer_trace": False,
+        "lockstep_layer": False,
+        "lockstep_scope": "decode",
     },
 }
 

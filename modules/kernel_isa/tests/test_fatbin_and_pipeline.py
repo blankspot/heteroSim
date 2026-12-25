@@ -1536,19 +1536,34 @@ class TestFatbinAndPipeline(unittest.TestCase):
         from contracts import FrameworkBundle
         from modules.kernel_isa.src.fast_oracle import CalibratedAnalyticCache
 
-        # Previous unified preset is now `deep-cycle` (microscope opt-in)
-        cfg_deep = resolve_pipeline_config(preset="deep-cycle")
-        self.assertEqual(cfg_deep.modes.framework_graph, "cycle")
-        self.assertEqual(cfg_deep.modes.kernel_isa, "cycle")
-        self.assertEqual(cfg_deep.modes.microarch, "cycle")
-        self.assertEqual(cfg_deep.modes.serving, "cycle")
-        self.assertEqual(cfg_deep.io_mode, "microarch")
-        self.assertEqual(cfg_deep.io_algo, "autotune")
-        self.assertTrue(cfg_deep.enable_cosim)
-        self.assertTrue(cfg_deep.fabric_topology)
-        self.assertTrue(cfg_deep.all_loops)
-        self.assertFalse(cfg_deep.with_microscope)
-        self.assertFalse(cfg_deep.strict_layer_trace)
+        # Default pipeline config is `full-cycle` (strict L4->L1 + microscope + lockstep)
+        cfg_default = resolve_pipeline_config()
+        self.assertEqual(cfg_default.modes.framework_graph, "cycle")
+        self.assertEqual(cfg_default.modes.kernel_isa, "cycle")
+        self.assertEqual(cfg_default.modes.microarch, "cycle")
+        self.assertEqual(cfg_default.modes.serving, "cycle")
+        self.assertEqual(cfg_default.io_mode, "microarch")
+        self.assertEqual(cfg_default.io_algo, "autotune")
+        self.assertTrue(cfg_default.enable_cosim)
+        self.assertTrue(cfg_default.fabric_topology)
+        self.assertTrue(cfg_default.all_loops)
+        self.assertTrue(cfg_default.with_microscope)
+        self.assertTrue(cfg_default.strict_layer_trace)
+        self.assertTrue(cfg_default.lockstep_layer)
+
+        # `full-fast` disables all cycle/microscope/lockstep options
+        cfg_fast = resolve_pipeline_config(preset="full-fast")
+        self.assertEqual(cfg_fast.modes.framework_graph, "fast")
+        self.assertEqual(cfg_fast.modes.kernel_isa, "fast")
+        self.assertEqual(cfg_fast.modes.microarch, "fast")
+        self.assertEqual(cfg_fast.modes.serving, "fast")
+        self.assertEqual(cfg_fast.io_mode, "scalar")
+        self.assertFalse(cfg_fast.enable_cosim)
+        self.assertFalse(cfg_fast.fabric_topology)
+        self.assertFalse(cfg_fast.all_loops)
+        self.assertFalse(cfg_fast.with_microscope)
+        self.assertFalse(cfg_fast.strict_layer_trace)
+        self.assertFalse(cfg_fast.lockstep_layer)
 
         # New `full-cycle` enables strict L4->L1 microscope + accounting guard by default
         cfg = resolve_pipeline_config(preset="full-cycle")
@@ -1567,9 +1582,9 @@ class TestFatbinAndPipeline(unittest.TestCase):
         # Explicit overrides win over preset defaults
         cfg_ov = resolve_pipeline_config(
             preset="full-cycle",
-            overrides={"io_mode": "packet", "all_loops": False, "with_microscope": False, "strict_layer_trace": False},
+            overrides={"io_mode": "scalar", "all_loops": False, "with_microscope": False, "strict_layer_trace": False},
         )
-        self.assertEqual(cfg_ov.io_mode, "packet")
+        self.assertEqual(cfg_ov.io_mode, "scalar")
         self.assertFalse(cfg_ov.all_loops)
         self.assertFalse(cfg_ov.with_microscope)
         self.assertFalse(cfg_ov.strict_layer_trace)

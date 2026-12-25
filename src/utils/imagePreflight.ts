@@ -38,11 +38,19 @@ export interface PreflightProfileCandidate {
   };
 }
 
+export const DEFAULT_ROCM_IMAGE_REF = 'lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915';
+
 export interface PreflightQuery {
   model: string;
   parallel: string;
   precision?: string;
   framework?: string;
+  arch?: string;
+  l4_workload_file?: string;
+}
+
+function quoteShellArg(value: string): string {
+  return "'" + value.replace(/'/g, "'\\''") + "'";
 }
 
 interface RequiredOpRule {
@@ -274,12 +282,18 @@ export function evaluateImageCatalogCoverage(
   }
 
   const matched = matchProfileForImageCatalog(catalog, profiles);
-  const arch = String(catalog.gfx_arch || 'gfx942').split('/')[0].trim() || 'gfx942';
-  const imgRef = String(catalog.image_ref || 'lmsysorg/sglang:latest');
-  const opArgs = missingOps.map((m) => m.op_name).join(',');
+  const arch = String(query.arch || catalog.gfx_arch || 'gfx942').split('/')[0].trim() || 'gfx942';
+  const imgRef = String(catalog.image_ref || DEFAULT_ROCM_IMAGE_REF);
+  // Align with Tier-1: L4 workload (l4_workload.json) is the default parameter source;
+  // pass l4_workload_file='' to opt out and use --model <query.model> instead.
+  const useL4File = query.l4_workload_file !== '';
+  const l4Arg = useL4File
+    ? ` --from-l4 ${quoteShellArg(query.l4_workload_file || 'l4_workload.json')}` : '';
+  const modelArg = !useL4File && query.model
+    ? ` --model ${quoteShellArg(query.model)}` : '';
   const tier2Cmd =
     missingOps.length > 0
-      ? `python3 hsim_image_ingest.py model-bind --image ${imgRef} --arch ${arch} --model ${query.model || 'deepseek-r1-671b'} --missing-ops "${opArgs}" --out tier2_patch_${arch}.tar.gz`
+      ? `python3 hsim_image_ingest.py model-bind --image ${quoteShellArg(imgRef)} --arch ${arch}${modelArg}${l4Arg} --missing-json missing_kernels.json --out tier2_patch_${arch}.tar.gz`
       : '';
 
   return {

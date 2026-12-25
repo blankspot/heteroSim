@@ -31,6 +31,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .execution_binding import (
+    audit_comm_htr_contract,
+    classify_sync_structure,
+    find_barrier_spanning_prob_cbrs,
+    normalize_nested_loop_cbrs,
+    order_peers_by_xcd_affinity,
+)
 from .gpu_registry import GPU_SHIFT, LINE_BYTES, REPO_ROOT, default_co_dir
 from .isa_extractor import parse_co_file_cached
 from .kernel_store import (
@@ -44,6 +51,7 @@ from .lockstep_layer import (
     FLAG_BASE,
     SYMM_HEAP_BASE,
     _arch_to_microarch_preset,
+    _build_comm_ir_for_binding,
     _detect_spin_wait_backedges,
     _format_non_mem_inst,
     _pc_bytes_suffix,
@@ -112,23 +120,45 @@ def resolve_comm_window_spec(
     dtype: str = "fp8",
     payload_bytes_per_rank: int = 65536,
     image_catalog_dir: str = "",
+    backend: str = "",
+    comm_hints: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Resolve real `.co` binary, catalog tuning geometry, and calibration baseline for a comm op."""
+    """Resolve real `.co` binary, catalog tuning geometry, and calibration baseline for a comm op.
+
+    `backend` / `comm_hints` come from L4 inputs (execution_graph op hint or frozen comm
+    policy): an L4 `bound_co` wins, otherwise `op_q` carries the requested backend so
+    image `KernelStore` selection follows L4 instead of a hard-coded MORI kernel name.
+    """
     topo_arch, micro_preset, xcds_per_gpu = _arch_to_microarch_preset(gpu_arch)
     gfx_arch = "gfx950" if ("355" in topo_arch or "350" in topo_arch or "950" in str(gpu_arch).lower()) else "gfx942"
     n_iods = 2 if gfx_arch == "gfx950" else 4
     cat_dir = resolve_active_image_catalog_dir(gfx_arch=gfx_arch, explicit_dir=image_catalog_dir)
 
+    hints = comm_hints if isinstance(comm_hints, dict) else {}
+    # Op-level L4 hint (from execution_graph) outranks the global comm policy.
+    want_backend = str(hints.get("backend") or backend or "").lower().strip()
+    ep_prefix = (
+        "flydsl" if ("flydsl" in want_backend or "megamoe" in want_backend)
+        else ("mori" if "mori" in want_backend else want_backend)
+    )
     op_l = str(op_kind or "").lower()
     if "dispatch" in op_l:
         comm_pattern = "alltoall_dispatch"
         role_q = "mori_comm"
-        op_q = "mori_ep_dispatch_a2a"
+        op_q = (
+            "flydsl_ep_dispatch" if ep_prefix == "flydsl"
+            else ("mori_ep_dispatch_a2a" if ep_prefix == "mori"
+                  else (f"{ep_prefix}_ep_dispatch" if ep_prefix else "ep_dispatch_a2a"))
+        )
         phase_q = "dispatch"
     elif "combine" in op_l:
         comm_pattern = "alltoall_combine"
         role_q = "mori_comm"
-        op_q = "mori_ep_combine_a2a"
+        op_q = (
+            "flydsl_ep_combine" if ep_prefix == "flydsl"
+            else ("mori_ep_combine_a2a" if ep_prefix == "mori"
+                  else (f"{ep_prefix}_ep_combine" if ep_prefix else "ep_combine_a2a"))
+        )
         phase_q = "combine"
     else:
         comm_pattern = "allreduce_1stage" if int(payload_bytes_per_rank) <= 512 * 1024 else "allreduce_2stage"
@@ -145,6 +175,17 @@ def resolve_comm_window_spec(
     catalog_id = os.path.basename(cat_dir) if cat_dir else "builtin"
     comm_inventory: Dict[str, Any] = {}
 
+    # L4 execution_graph `bound_co` wins over image probing (same rule as lockstep selection).
+    bound_co = str(hints.get("bound_co") or "").strip()
+    if bound_co and not os.path.isabs(bound_co):
+        for _root in (os.getcwd(), os.environ.get("HSIM_REPO_ROOT", "")):
+            if _root and os.path.isfile(os.path.join(_root, bound_co)):
+                bound_co = os.path.join(_root, bound_co)
+                break
+    if bound_co and os.path.isfile(bound_co):
+        co_path = bound_co
+        co_source_kind = "l4_bound_co"
+
     if cat_dir and os.path.isdir(cat_dir):
         ic_path = os.path.join(cat_dir, "image_catalog.json")
         if os.path.isfile(ic_path):
@@ -155,20 +196,21 @@ def resolve_comm_window_spec(
                 catalog_id = str(ic_obj.get("image_ref") or ic_obj.get("catalog_id") or catalog_id)
             except Exception:
                 pass
-        try:
-            ks = KernelStore.load(cat_dir, include_builtin=False)
-            sel_op = "" if op_q == "allreduce_rmsnorm" else op_q
-            sel = ks.select_kernel(gfx_arch, role_q, dt_norm, op_name=sel_op)
-            if sel and sel.entry and sel.entry.has_binary:
-                cand = sel.entry.abs_path or (
-                    os.path.join(cat_dir, sel.entry.rel_path) if sel.entry.rel_path else ""
-                )
-                if cand and os.path.isfile(cand):
-                    co_path = cand
-                    symbol = str(sel.entry.symbol or "")
-                    co_source_kind = "uploaded_image_catalog"
-        except Exception:
-            pass
+        if not co_path:
+            try:
+                ks = KernelStore.load(cat_dir, include_builtin=False)
+                sel_op = "" if op_q == "allreduce_rmsnorm" else op_q
+                sel = ks.select_kernel(gfx_arch, role_q, dt_norm, op_name=sel_op)
+                if sel and sel.entry and sel.entry.has_binary:
+                    cand = sel.entry.abs_path or (
+                        os.path.join(cat_dir, sel.entry.rel_path) if sel.entry.rel_path else ""
+                    )
+                    if cand and os.path.isfile(cand):
+                        co_path = cand
+                        symbol = str(sel.entry.symbol or "")
+                        co_source_kind = "uploaded_image_catalog"
+            except Exception:
+                pass
 
     if not co_path:
         # Clean builtin fallback via KernelStore (never arbitrary listdir)
@@ -194,25 +236,28 @@ def resolve_comm_window_spec(
 
     host_specs = load_host_launch_specs(cat_dir) if cat_dir else {}
     if phase_q in ("dispatch", "combine"):
-        mc = lookup_mori_launch_config(
-            phase=phase_q,
-            ngpu=int(num_gpus),
-            batch_tokens=max(1, int(batch_tokens)),
-            catalog_dir=cat_dir,
-            host_specs=host_specs,
-            hidden_dim=int(hidden_dim),
-            dtype=dt_norm,
-            arch=gfx_arch,
-        )
-        if mc:
-            ctas = max(1, int(mc.get("ctas") or ctas))
-            waves_per_cta = max(1, min(16, int(mc.get("waves_per_block") or waves_per_cta)))
-            rdma_block_num = int(mc.get("rdma_block_num") or 0)
-            kernel_type = str(mc.get("kernel_type") or kernel_type)
-            measured_latency_us = float(mc.get("measured_latency_us") or 0.0)
-            measured_bandwidth_gbps = float(mc.get("measured_bandwidth_gbps") or 0.0)
-            launch_source = str(mc.get("source") or "image_mori_tuning_json")
-            launch_detail = str(mc.get("detail") or "")
+        # MORI tuning tables apply only to MORI EP kernels; a FlyDSL/other backend
+        # must not inherit MORI launch geometry silently.
+        if ep_prefix in ("", "mori"):
+            mc = lookup_mori_launch_config(
+                phase=phase_q,
+                ngpu=int(num_gpus),
+                batch_tokens=max(1, int(batch_tokens)),
+                catalog_dir=cat_dir,
+                host_specs=host_specs,
+                hidden_dim=int(hidden_dim),
+                dtype=dt_norm,
+                arch=gfx_arch,
+            )
+            if mc:
+                ctas = max(1, int(mc.get("ctas") or ctas))
+                waves_per_cta = max(1, min(16, int(mc.get("waves_per_block") or waves_per_cta)))
+                rdma_block_num = int(mc.get("rdma_block_num") or 0)
+                kernel_type = str(mc.get("kernel_type") or kernel_type)
+                measured_latency_us = float(mc.get("measured_latency_us") or 0.0)
+                measured_bandwidth_gbps = float(mc.get("measured_bandwidth_gbps") or 0.0)
+                launch_source = str(mc.get("source") or "image_mori_tuning_json")
+                launch_detail = str(mc.get("detail") or "")
     else:
         ac = lookup_allreduce_launch_config(
             msg_bytes=max(1, int(payload_bytes_per_rank)),
@@ -251,6 +296,7 @@ def resolve_comm_window_spec(
         "co_path": co_path,
         "co_basename": os.path.basename(co_path) if co_path else "synthetic_fallback",
         "co_source_kind": co_source_kind,
+        "backend_requested": want_backend,
         "symbol": symbol,
         "ctas": int(ctas),
         "waves_per_cta": int(waves_per_cta),
@@ -379,12 +425,7 @@ def _iod_hop_dist(src_iod: int, dst_iod: int, n_iods: int) -> int:
 
 def _xcd_affinity_peer_order(rank_r: int, num_gpus: int, src_iod: int, n_iods: int) -> List[int]:
     """Order peer GPUs so local-IOD direct xGMI peers come first, then nearest IOD hops."""
-    peers = [p for p in range(num_gpus) if p != rank_r]
-    def _key(peer: int) -> Tuple[int, int, int]:
-        egress_iod = _xgmi_port_iod(rank_r, peer, n_iods)
-        hops = _iod_hop_dist(src_iod, egress_iod, n_iods)
-        return (hops, egress_iod, peer)
-    return sorted(peers, key=_key)
+    return order_peers_by_xcd_affinity(rank_r, num_gpus, src_iod, n_iods)
 
 
 def lift_comm_window_trace(
@@ -476,7 +517,18 @@ def lift_comm_window_trace(
     recv_repeat = max(1, int(math.ceil(lines_per_recv_wave_peer / float(recv_inst_lines))))
 
     # Partition real `.co` instructions into prologue (pack/quant) & epilogue (reduce/writeback)
+    comm_ir = (
+        _build_comm_ir_for_binding(ops, co_path, co_basename, str(spec.get("op_q") or comm_pattern), meta)
+        if has_real_co
+        else None
+    )
     spin_cbrs = _detect_spin_wait_backedges(ops)
+    sync_structure = classify_sync_structure(ops, comm_ir if isinstance(comm_ir, dict) else None)
+    loop_trip_overrides = normalize_nested_loop_cbrs(ops) if has_real_co else {}
+    barrier_prob_cbrs = set(find_barrier_spanning_prob_cbrs(ops)) if has_real_co else set()
+    wait_op_indices = set(sync_structure.wait_op_indices) if sync_structure.wait_op_indices else set(spin_cbrs.keys())
+    dropped_branch_ops = 0
+
     first_atomic_idx = next((i for i, ins in enumerate(ops) if ins.get("op") == "ATOMIC"), -1)
     first_spin_idx = min(spin_cbrs.keys()) if spin_cbrs else -1
     split_idx = first_spin_idx if first_spin_idx >= 0 else (first_atomic_idx if first_atomic_idx >= 0 else len(ops) // 2)
@@ -511,18 +563,30 @@ def lift_comm_window_trace(
     def _local_recv_done_base(rank_r: int) -> int:
         return FLAG_BASE + stage_flag_stride + (R * 0x40000) + (rank_r * 0x4000)
 
-    def _emit_local_real_slice(f, slice_ops: Sequence[Dict[str, Any]], valid_labels: set, rank_r: int, is_post: bool) -> int:
+    def _emit_local_real_slice(
+        f,
+        slice_ops: Sequence[Dict[str, Any]],
+        valid_labels: set,
+        rank_r: int,
+        is_post: bool,
+        count_dropped: bool = False,
+    ) -> int:
+        nonlocal dropped_branch_ops
         emitted = 0
+        base_off = split_idx if is_post else 0
         for idx_s, ins in enumerate(slice_ops):
             op = ins.get("op", "")
+            g_idx = idx_s + base_off
             if op in ("BARRIER", "BAR"):
                 # Specialized warp roles synchronize strictly via causal warp-handoff events
                 continue
             if op in ("BR", "CBR"):
                 tgt = str(ins.get("target", ""))
                 if tgt not in valid_labels:
+                    if count_dropped:
+                        dropped_branch_ops += 1
                     continue
-                if is_post and (idx_s + split_idx) in spin_cbrs:
+                if is_post and g_idx in wait_op_indices:
                     continue
             if op in ("LD", "ST", "ASYNC", "ATOMIC"):
                 # Keep local prologue/epilogue memory accesses on local rank HBM/L2;
@@ -543,7 +607,13 @@ def lift_comm_window_trace(
                     f.write(f"LD 0x{base:x} {nlines} {int(ins.get('dst', -1))} {int(ins.get('s0', -1))} {int(ins.get('s1', -1))} peer={rank_r}{grp_attr}{pb}\n")
                 emitted += 1
             else:
-                line = _format_non_mem_inst(ins)
+                fmt_ins = ins
+                if op == "CBR":
+                    if g_idx in barrier_prob_cbrs:
+                        fmt_ins = {**ins, "prob": 0.0}
+                    elif ins.get("mode") == "loop" and g_idx in loop_trip_overrides:
+                        fmt_ins = {**ins, "trip": loop_trip_overrides[g_idx]}
+                line = _format_non_mem_inst(fmt_ins)
                 if line:
                     f.write(line + "\n")
                     emitted += 1
@@ -592,7 +662,7 @@ def lift_comm_window_trace(
                 # 1. Sender / Producer Warp Template (Data Plane -> Release Fence -> Wait -> Local/Peer Signal)
                 f.write(f"TEMPLATE cw_r{r}_iod{src_iod}_sender\n")
                 f.write("PHASE warp_sender\n")
-                _emit_local_real_slice(f, pre_ops, pre_labels, r, is_post=False)
+                _emit_local_real_slice(f, pre_ops, pre_labels, r, is_post=False, count_dropped=(r == 0 and src_iod == 0))
                 active_tx_peers: List[Tuple[int, int]] = []
                 for peer in peers_ord:
                     raw_w, w_mult = _peer_weight(r, peer)
@@ -662,7 +732,7 @@ def lift_comm_window_trace(
                             if recv_repeat > 1:
                                 f.write("ENDLOOP\n")
                     f.write("WAITCNT 0 -1\n")
-                    _emit_local_real_slice(f, post_ops, post_labels, r, is_post=True)
+                    _emit_local_real_slice(f, post_ops, post_labels, r, is_post=True, count_dropped=(r == 0 and src_iod == 0))
                 f.write("EXIT\nENDTEMPLATE\n")
 
                 # 2. Signal / Control Warp Template (waits ONLY for local warp_sender, never blocks receiver)
@@ -747,7 +817,7 @@ def lift_comm_window_trace(
                         f.write("WAITCNT 0 -1\n")
                     else:
                         f.write("PHASE warp_reducer\n")
-                        _emit_local_real_slice(f, post_ops, post_labels, r, is_post=True)
+                        _emit_local_real_slice(f, post_ops, post_labels, r, is_post=True, count_dropped=(r == 0 and src_iod == 0))
                         f.write("WAITCNT 0 -1\n")
                     f.write("EXIT\nENDTEMPLATE\n")
 
@@ -763,7 +833,7 @@ def lift_comm_window_trace(
                     else:
                         _emit_per_sender_receive(f, "spin_red")
                         f.write("WAITCNT 0 -1\n")
-                    _emit_local_real_slice(f, post_ops, post_labels, r, is_post=True)
+                    _emit_local_real_slice(f, post_ops, post_labels, r, is_post=True, count_dropped=(r == 0 and src_iod == 0))
                     f.write("WAITCNT 0 -1\n")
                     f.write("EXIT\nENDTEMPLATE\n")
 
@@ -810,12 +880,52 @@ def lift_comm_window_trace(
                     )
                 f.write("ENDWG\n")
 
+    with open(out_htr_path, "r", encoding="utf-8") as _hf:
+        _emitted_lines = _hf.read().splitlines()
+    contract = audit_comm_htr_contract(
+        _emitted_lines,
+        comm_ir=comm_ir,
+        dropped_branch_ops=dropped_branch_ops,
+        replaced_spin_cbrs=len(wait_op_indices),
+        strict=False,
+    )
+    binding_check = {
+        "schema": "hsim.binding_check.v2",
+        "frontend": "unified_co_backbone_v1",
+        "ok": bool(contract.ok),
+        "plan_id": "comm_window_warp_spec_v3",
+        "whole_binary": False,
+        "dropped_branch_ops": int(dropped_branch_ops),
+        "replaced_spin_cbrs": len(wait_op_indices),
+        "unmatched_spin_cbrs": list(sync_structure.unmatched_spin_cbrs),
+        "wait_binding_source": sync_structure.wait_source,
+        "sync_kind": sync_structure.kind,
+        "normalized_loop_cbrs": sum(
+            1 for i, t in loop_trip_overrides.items()
+            if int(t) != int(ops[i].get("trip", 1) or 1)
+        ),
+        "uniformized_barrier_cbrs": sorted(barrier_prob_cbrs),
+        "comm_ir": ({
+            "schema": comm_ir.get("schema"),
+            "provenance": comm_ir.get("provenance"),
+            "confidence": comm_ir.get("confidence"),
+            "annotation_count": len(comm_ir.get("annotations") or []),
+            "unresolved_count": len(comm_ir.get("unresolved_mem_ops") or []),
+            "folded_wait_count": len(comm_ir.get("folded_waits") or []),
+            "source": (comm_ir.get("binding_meta") or {}).get("source", "same_ops_route_a"),
+        } if isinstance(comm_ir, dict) else None),
+        "contract": contract.to_dict(),
+        "note": "comm_window strips real .co peer ops into warp-specialized XCD-IOD aligned templates while retaining prologue/epilogue ISA",
+    }
+
     return {
         "name": str(spec.get("op_q") or comm_pattern),
         "role": "comm",
+        "frontend": "unified_co_backbone_v1",
         "co_source": co_basename,
         "co_source_kind": str(spec.get("co_source_kind") or ""),
         "binding_mode": binding_mode,
+        "binding_check": binding_check,
         "trace_path": out_htr_path,
         "comm_pattern": comm_pattern,
         "payload_bytes_per_rank": int(payload_bytes_per_rank),
@@ -1113,6 +1223,8 @@ def run_comm_window_lockstep(
 
         return {
             "schema": "hsim.comm_window_result.v3",
+            "frontend": str(lifted.get("frontend") or "unified_co_backbone_v1"),
+            "binding_check": lifted.get("binding_check"),
             "op_kind": spec.get("op_kind"),
             "op_q": spec.get("op_q"),
             "comm_pattern": spec.get("comm_pattern"),
@@ -1301,6 +1413,8 @@ def build_comm_window_response_surface(
     rep_cta_per_xcd: bool = True,
     fitted_layer_count: int = 1,
     image_catalog_dir: str = "",
+    backend: str = "",
+    comm_hints: Optional[Dict[str, Any]] = None,
     bin_path: str = "",
     cal_file: str = "",
     no_cal: bool = False,
@@ -1320,6 +1434,8 @@ def build_comm_window_response_surface(
         dtype=dtype,
         payload_bytes_per_rank=payload_bytes_per_rank,
         image_catalog_dir=image_catalog_dir,
+        backend=backend,
+        comm_hints=comm_hints,
     )
 
     mid_skew = max(1.5, float(typical_skew_us or 4.0))

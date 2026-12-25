@@ -80,62 +80,6 @@ export const PRESET_CONFIG_PATCHES: Record<
     lockstep_layer: true,
     lockstep_scope: 'both',
   },
-  'deep-cycle': {
-    modes: { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
-    io_mode: 'microarch',
-    io_algo: 'autotune',
-    enable_cosim: true,
-    fabric_topology: true,
-    all_loops: true,
-    with_microscope: false,
-    strict_layer_trace: false,
-    lockstep_layer: false,
-  },
-  'lockstep-layer': {
-    modes: { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
-    io_mode: 'microarch',
-    io_algo: 'autotune',
-    enable_cosim: true,
-    fabric_topology: true,
-    all_loops: true,
-    with_microscope: true,
-    strict_layer_trace: true,
-    lockstep_layer: true,
-    lockstep_scope: 'both',
-  },
-  'hybrid-co': {
-    modes: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'cycle' },
-    io_mode: 'packet',
-    io_algo: 'auto',
-    enable_cosim: true,
-    fabric_topology: false,
-    all_loops: false,
-    with_microscope: false,
-    strict_layer_trace: false,
-    lockstep_layer: false,
-  },
-  'hybrid-co-fast-serving': {
-    modes: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'fast' },
-    io_mode: 'flow',
-    io_algo: 'auto',
-    enable_cosim: false,
-    fabric_topology: false,
-    all_loops: false,
-    with_microscope: false,
-    strict_layer_trace: false,
-    lockstep_layer: false,
-  },
-  'fast-des': {
-    modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'cycle' },
-    io_mode: 'scalar',
-    io_algo: 'auto',
-    enable_cosim: false,
-    fabric_topology: false,
-    all_loops: false,
-    with_microscope: false,
-    strict_layer_trace: false,
-    lockstep_layer: false,
-  },
   'full-fast': {
     modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'fast' },
     io_mode: 'scalar',
@@ -146,6 +90,7 @@ export const PRESET_CONFIG_PATCHES: Record<
     with_microscope: false,
     strict_layer_trace: false,
     lockstep_layer: false,
+    lockstep_scope: 'decode',
   },
 };
 
@@ -194,72 +139,12 @@ export function classifyFidelityProfile(config: SimulationRequest): FidelityProf
   }`;
 
   if (isAllCycle) {
-    if (config.lockstep_layer && config.strict_layer_trace) {
-      return {
-        id: 'full-cycle',
-        labelEn: 'Full Cycle (Strict L4→L1 + 4e Lockstep)',
-        labelZh: '全周期精确 (Strict L4→L1 + 4e 锁步)',
-        isFullCycle: true,
-        isCycleHeavy: true,
-        stackSummary,
-      };
-    }
-    if (config.lockstep_layer) {
-      return {
-        id: 'lockstep-layer',
-        labelEn: 'Lockstep Real .co',
-        labelZh: '跨层锁步真实 .co',
-        isFullCycle: true,
-        isCycleHeavy: true,
-        stackSummary,
-      };
-    }
-    if (config.strict_layer_trace) {
-      return {
-        id: 'full-cycle',
-        labelEn: 'Full Cycle (Strict L4→L1)',
-        labelZh: '全周期精确 (Strict L4→L1)',
-        isFullCycle: true,
-        isCycleHeavy: true,
-        stackSummary,
-      };
-    }
     return {
-      id: 'deep-cycle',
-      labelEn: 'Deep Cycle',
-      labelZh: '深度周期 (Deep Cycle)',
+      id: 'full-cycle',
+      labelEn: config.lockstep_layer ? 'Full Cycle (Strict L4→L1 + 4e Lockstep)' : 'Full Cycle (Strict L4→L1)',
+      labelZh: config.lockstep_layer ? '全周期精确 (Strict L4→L1 + 4e 锁步)' : '全周期精确 (Strict L4→L1)',
       isFullCycle: true,
       isCycleHeavy: true,
-      stackSummary,
-    };
-  }
-  if (m.framework_graph === 'fast' && m.kernel_isa === 'cycle' && m.microarch === 'fast' && m.serving === 'cycle') {
-    return {
-      id: 'hybrid-co',
-      labelEn: 'Hybrid .co + DES',
-      labelZh: '混合 .co + DES',
-      isFullCycle: false,
-      isCycleHeavy: true,
-      stackSummary,
-    };
-  }
-  if (m.framework_graph === 'fast' && m.kernel_isa === 'cycle' && m.microarch === 'fast' && m.serving === 'fast') {
-    return {
-      id: 'hybrid-co-fast-serving',
-      labelEn: 'Hybrid .co + Fast Serving',
-      labelZh: '混合 .co + 快速服务',
-      isFullCycle: false,
-      isCycleHeavy: true,
-      stackSummary,
-    };
-  }
-  if (m.framework_graph === 'fast' && m.kernel_isa === 'fast' && m.microarch === 'fast' && m.serving === 'cycle') {
-    return {
-      id: 'fast-des',
-      labelEn: 'Fast + DES',
-      labelZh: '快速算子 + DES',
-      isFullCycle: false,
-      isCycleHeavy: false,
       stackSummary,
     };
   }

@@ -180,7 +180,7 @@ class DisaggregatedPDServingModel:
 
         def _p2p_comm(nbytes: int) -> float:
             n_tot = max(self.total_gpus, gpn * 2)
-            if getattr(self.cache, "io_mode", "scalar") in ("flow", "packet") and hasattr(self.cache, "run_collective_io"):
+            if getattr(self.cache, "io_mode", "scalar") == "microarch" and hasattr(self.cache, "run_collective_io"):
                 return float(
                     self.cache.run_collective_io(
                         multi_arch, int(nbytes), mode="p2p",

@@ -133,8 +133,12 @@ class KernelSimCache(L2IoCoSimMixin):
         lockstep_scope: str = "decode",
         lockstep_layers: str = "representative",
         lockstep_addr_trace: str = "",
+        lockstep_full_grid: bool = False,
+        lockstep_megamoe_fused: str = "auto",
         lockstep_out_dir: str = "",
         lockstep_model_spec=None,
+        lockstep_comm_policy=None,
+        lockstep_comm_hints=None,
     ):
         self.strict_layer_trace = bool(strict_layer_trace)
         self._init_io_cosim(
@@ -151,9 +155,13 @@ class KernelSimCache(L2IoCoSimMixin):
             lockstep_scope=str(lockstep_scope or "decode"),
             lockstep_layers=str(lockstep_layers or "representative"),
             lockstep_addr_trace=str(lockstep_addr_trace or ""),
+            lockstep_full_grid=bool(lockstep_full_grid),
+            lockstep_megamoe_fused=str(lockstep_megamoe_fused or "auto"),
             lockstep_out_dir=str(lockstep_out_dir or ""),
             lockstep_model_spec=lockstep_model_spec,
             lockstep_fidelity="cycle" if str(fidelity or "fast").lower() == "cycle" else "fast",
+            lockstep_comm_policy=lockstep_comm_policy,
+            lockstep_comm_hints=lockstep_comm_hints,
         )
         self.repo_root = repo_root or REPO_ROOT
         self.backend = backend

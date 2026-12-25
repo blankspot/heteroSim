@@ -1523,6 +1523,8 @@ def _run_one_microarch_case(
                 "simulated_wire_bytes": bundle.get("simulated_wire_bytes", 0),
                 "payload_scale_factor": bundle.get("payload_scale_factor", 1.0),
                 "payload_clamped": bundle.get("payload_clamped", False),
+                "frontend": bundle.get("frontend", ""),
+                "binding_check": bundle.get("binding_check"),
             },
         }
 

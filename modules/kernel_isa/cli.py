@@ -26,8 +26,8 @@ else:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Layer 2 (kernel_isa) standalone operator simulator & analyzer")
-    ap.add_argument("--mode", default="fast", choices=["cycle", "fast"], help="Layer 2 mode")
-    ap.add_argument("--microarch-mode", default="fast", choices=["cycle", "fast"], help="Layer 1 mode (used when --mode cycle)")
+    ap.add_argument("--mode", default="cycle", choices=["cycle", "fast"], help="Layer 2 mode")
+    ap.add_argument("--microarch-mode", default="cycle", choices=["cycle", "fast"], help="Layer 1 mode (used when --mode cycle)")
     ap.add_argument("--gpu", default="mi300x", choices=["mi300x", "mi325x", "mi350x", "mi355x"])
     ap.add_argument("--ops-json", default="", help="Optional JSON file listing operators to evaluate")
     ap.add_argument("--suite", default="default", choices=["default", "extended", "full"],

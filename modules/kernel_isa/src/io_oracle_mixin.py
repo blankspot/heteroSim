@@ -102,9 +102,13 @@ class L2IoCoSimMixin:
         lockstep_scope: str = "decode",
         lockstep_layers: str = "representative",
         lockstep_addr_trace: str = "",
+        lockstep_full_grid: bool = False,
+        lockstep_megamoe_fused: str = "auto",
         lockstep_out_dir: str = "",
         lockstep_model_spec: Optional[Dict[str, Any]] = None,
         lockstep_fidelity: str = "fast",
+        lockstep_comm_policy: Optional[Dict[str, Any]] = None,
+        lockstep_comm_hints: Optional[Dict[str, Any]] = None,
     ) -> None:
         m = str(io_mode or "scalar").lower().strip()
         if m not in ("scalar", "flow", "packet", "microarch"):
@@ -120,9 +124,40 @@ class L2IoCoSimMixin:
         self.lockstep_scope = ls_sc if ls_sc in ("decode", "prefill", "both") else "decode"
         self.lockstep_layers = str(lockstep_layers or "representative").strip() or "representative"
         self.lockstep_addr_trace = str(lockstep_addr_trace or "").strip()
+        self.lockstep_full_grid = bool(lockstep_full_grid)
+        _mmf = str(lockstep_megamoe_fused or "auto").strip().lower()
+        self.lockstep_megamoe_fused = _mmf if _mmf in ("auto", "on", "off") else "auto"
         self.lockstep_out_dir = str(lockstep_out_dir or "").strip()
         self.lockstep_model_spec = dict(lockstep_model_spec) if isinstance(lockstep_model_spec, dict) else {}
         self.lockstep_fidelity = "cycle" if str(lockstep_fidelity or "").lower() == "cycle" else "fast"
+        self.lockstep_comm_hints: Dict[str, Any] = (
+            dict(lockstep_comm_hints) if isinstance(lockstep_comm_hints, dict) else {}
+        )
+        if not self.lockstep_comm_hints and isinstance(self.lockstep_model_spec, dict):
+            _hc = self.lockstep_model_spec.get("comm_hints")
+            if isinstance(_hc, dict):
+                self.lockstep_comm_hints = dict(_hc)
+        self.lockstep_comm_policy: Dict[str, Any] = (
+            dict(lockstep_comm_policy) if isinstance(lockstep_comm_policy, dict) else {}
+        )
+        if not self.lockstep_comm_policy and isinstance(self.lockstep_model_spec, dict):
+            _cp = self.lockstep_model_spec.get("comm_policy")
+            if isinstance(_cp, dict):
+                self.lockstep_comm_policy = dict(_cp)
+        if not self.lockstep_comm_policy:
+            # Derive from any upstream framework/launch inputs carried in model_spec.
+            try:
+                from .execution_binding import resolve_comm_backend_policy
+
+                _ms = self.lockstep_model_spec if isinstance(self.lockstep_model_spec, dict) else {}
+                _fp = _ms.get("framework_profile") if isinstance(_ms.get("framework_profile"), dict) else {}
+                _lc = str(_ms.get("launch_cmd") or _ms.get("launch_command") or "")
+                if _fp or _lc:
+                    self.lockstep_comm_policy = resolve_comm_backend_policy(
+                        server_args=_fp, framework_profile=_fp, launch_cmd=_lc,
+                    )
+            except Exception:
+                self.lockstep_comm_policy = {}
         self._system_topology = system_topology
         self.arch_override_json = str(
             arch_override_json or os.environ.get("HSIM_CUSTOM_HW_JSON", "") or ""
@@ -1035,9 +1070,11 @@ class L2IoCoSimMixin:
         eff_gpus = max(2, eff_gpus)
         arch_key = _normalize_topo_arch(gpu_arch)
         tok_bucket = self._bucket_lockstep_tokens(batch_tokens, ph)
-        skew_b = 1.15 if float(skew_factor or 1.45) < 1.28 else 1.45
+        skew_b = round(max(1.0, float(skew_factor or 1.25)), 2)
         layers_spec = str(getattr(self, "lockstep_layers", "representative") or "representative")
         fid = str(getattr(self, "lockstep_fidelity", "fast") or "fast")
+        full_grid = bool(getattr(self, "lockstep_full_grid", False))
+        megamoe_fused = str(getattr(self, "lockstep_megamoe_fused", "auto") or "auto")
         mspec = getattr(self, "lockstep_model_spec", None) or {}
         eff_num_layers = int(mspec.get("num_layers") or num_layers or 61)
         eff_dense = mspec.get("dense_layers") if mspec.get("dense_layers") is not None else dense_layers
@@ -1046,9 +1083,10 @@ class L2IoCoSimMixin:
         addr_tr = str(getattr(self, "lockstep_addr_trace", "") or "")
 
         cache_key = (
-            "lockstep_4e_v1", arch_key, eff_gpus, ph, tok_bucket,
+            "lockstep_4e_v2", arch_key, eff_gpus, ph, tok_bucket,
             int(hidden_dim or 7168), int(top_k or 8), dt_norm,
             layers_spec, eff_num_layers, eff_dense, eff_moe, skew_b, fid, addr_tr,
+            full_grid, megamoe_fused,
         )
 
         with self._io_lock:
@@ -1105,6 +1143,12 @@ class L2IoCoSimMixin:
             os.makedirs(run_sub, exist_ok=True)
 
             eff_threads = int(getattr(self, "threads", 0) or 0)
+            _comm_policy = getattr(self, "lockstep_comm_policy", None) or {}
+            _comm_hints = getattr(self, "lockstep_comm_hints", None) or {}
+            _comm_plan = _comm_hints.get("layer_comm_plan") if isinstance(_comm_hints, dict) else None
+            _comm_backend = ""
+            if isinstance(_comm_policy, dict):
+                _comm_backend = str((_comm_policy.get("role_backend") or {}).get("moe_a2a", "") or "")
             sim_gate = getattr(self, "_lockstep_sem", None) or getattr(self, "_comm_sim_sem", None) or getattr(self, "_sim_sem", None)
             with (sim_gate if sim_gate is not None else nullcontext()):
                 rep = run_lockstep_layer_simulation(
@@ -1128,6 +1172,12 @@ class L2IoCoSimMixin:
                     moe_layers=int(eff_moe) if eff_moe is not None else None,
                     cal_file=str(getattr(self, "cal_file", "") or ""),
                     no_cal=bool(getattr(self, "no_cal", False)),
+                    comm_backend=_comm_backend,
+                    comm_policy=_comm_policy or None,
+                    comm_hints=_comm_hints or None,
+                    comm_plan=_comm_plan if isinstance(_comm_plan, dict) else None,
+                    full_grid=full_grid,
+                    megamoe_fused=megamoe_fused,
                 )
             rep["scope"] = scope
             rep["closed_loop"] = True
@@ -1193,6 +1243,8 @@ class L2IoCoSimMixin:
         anchor_count: int = 3,
         rep_cta_per_xcd: bool = True,
         image_catalog_dir: str = "",
+        comm_backend: str = "",
+        comm_hints: Optional[Dict[str, Any]] = None,
     ) -> Optional[Any]:
         """Build or fetch cached representative-layer Comm-Window v3 response surface.
 
@@ -1227,6 +1279,8 @@ class L2IoCoSimMixin:
             "cw_surf_v3", str(op_kind), arch_key, R, gpn, ph,
             tok_b, int(hidden_dim or 7168), dt_norm, pay_b, fid,
             bool(rep_cta_per_xcd), cat_dir,
+            str(comm_backend or ""),
+            json.dumps(comm_hints or {}, sort_keys=True, default=str) if comm_hints else "",
         )
 
         while True:
@@ -1294,6 +1348,8 @@ class L2IoCoSimMixin:
                         rep_cta_per_xcd=bool(rep_cta_per_xcd),
                         fitted_layer_count=max(1, int(fitted_layer_count or 1)),
                         image_catalog_dir=cat_dir,
+                        backend=str(comm_backend or ""),
+                        comm_hints=comm_hints,
                         bin_path=str(getattr(self, "bin_path", "") or ""),
                         cal_file=str(getattr(self, "cal_file", "") or ""),
                         no_cal=bool(getattr(self, "no_cal", False)),
@@ -1370,6 +1426,8 @@ class L2IoCoSimMixin:
                 "comm_window_surface_hits": cw_hits,
                 "scope": str(getattr(self, "lockstep_scope", "decode")),
                 "layers_spec": str(getattr(self, "lockstep_layers", "representative")),
+                "full_grid": bool(getattr(self, "lockstep_full_grid", False)),
+                "megamoe_fused": str(getattr(self, "lockstep_megamoe_fused", "auto") or "auto"),
                 "l4_lockstep_calls": calls,
                 "l4_lockstep_hits": hits,
                 "l4_applied_steps": steps,

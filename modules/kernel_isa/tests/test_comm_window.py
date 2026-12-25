@@ -84,6 +84,40 @@ class TestCommWindowV3(unittest.TestCase):
             self.assertGreater(spec_disp["measured_latency_us"], 0.0)
             self.assertGreater(spec_disp["ctas"], 8)
 
+    def test_l4_backend_and_bound_co_drive_comm_window_selection(self) -> None:
+        cat = resolve_active_image_catalog_dir(
+            gfx_arch="gfx942",
+            explicit_dir=UPLOADED_CATALOG if os.path.isdir(UPLOADED_CATALOG) else "",
+        )
+        if not cat:
+            self.skipTest("uploaded image catalog not present")
+        common = dict(
+            gpu_arch="mi300x", num_gpus=8, batch_tokens=32, hidden_dim=7168,
+            dtype="bf16", payload_bytes_per_rank=65536, image_catalog_dir=cat,
+        )
+        disp_fly = resolve_comm_window_spec(op_kind="comm_ep_dispatch", backend="flydsl", **common)
+        comb_fly = resolve_comm_window_spec(op_kind="comm_ep_combine", backend="flydsl", **common)
+        self.assertIn("flydsl_ep_intranode_dispatch", disp_fly["co_basename"])
+        self.assertIn("flydsl_ep_intranode_combine", comb_fly["co_basename"])
+        # MORI tuning geometry must NOT be applied to a FlyDSL kernel.
+        self.assertEqual(disp_fly["launch_source"], "heuristic_payload_fallback")
+        self.assertEqual(disp_fly["backend_requested"], "flydsl")
+
+        disp_mori = resolve_comm_window_spec(op_kind="comm_ep_dispatch", backend="mori", **common)
+        self.assertIn("mori_ep_intranode_dispatch", disp_mori["co_basename"])
+        self.assertEqual(disp_mori["launch_source"], "image_mori_tuning_json")
+
+        # L4 execution_graph bound_co wins over image probing.
+        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        bound_abs = os.path.join(repo_root, "modules", "kernel_isa", "assets", "real_aiter_co", "all_reduce.co")
+        if os.path.isfile(bound_abs):
+            ar = resolve_comm_window_spec(
+                op_kind="comm_tp_allreduce", **common,
+                comm_hints={"bound_co": bound_abs, "co_role": "allreduce"},
+            )
+            self.assertEqual(ar["co_basename"], "all_reduce.co")
+            self.assertEqual(ar["co_source_kind"], "l4_bound_co")
+
     def test_warp_specialization_role_allocation(self) -> None:
         sample_ops_disp = [
             {"op": "ST"}, {"op": "ST"}, {"op": "ATOMIC"}, {"op": "LD"},
@@ -412,6 +446,9 @@ class TestCommWindowV3(unittest.TestCase):
             with open(htr_ev, "r", encoding="utf-8") as f:
                 txt = f.read()
             self.assertEqual(lifted_ev["wait_mode"], "event")
+            self.assertEqual(lifted_ev["frontend"], "unified_co_backbone_v1")
+            self.assertEqual(lifted_ev["binding_check"]["schema"], "hsim.binding_check.v2")
+            self.assertIsNotNone(lifted_ev["binding_check"]["comm_ir"])
             self.assertTrue(lifted_ev["per_sender_pipelining"])
             self.assertTrue(lifted_ev["aligned_sym_slots"])
             self.assertTrue(lifted_ev["full_duplex_concurrent_rx_tx"])

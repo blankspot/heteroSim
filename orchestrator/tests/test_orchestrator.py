@@ -16,6 +16,12 @@ from orchestrator.comparator import format_comparison_markdown
 
 
 def test_per_module_mode_routing_and_artifacts():
+    cfg_default = resolve_pipeline_config()
+    assert cfg_default.modes.to_dict() == {
+        "framework_graph": "cycle", "kernel_isa": "cycle", "microarch": "cycle", "serving": "cycle"
+    }
+    assert cfg_default.io_mode == "microarch" and cfg_default.lockstep_layer is True
+
     with tempfile.TemporaryDirectory() as td:
         cfg_fast = resolve_pipeline_config(
             preset="full-fast",
@@ -30,6 +36,7 @@ def test_per_module_mode_routing_and_artifacts():
         cfg_fast.workload = WorkloadSpec(concurrencies=[9, 17], isl=8192, osl=1024, num_requests=18)
 
         cfg_mixed = resolve_pipeline_config(
+            preset="full-fast",
             modes_str="framework_graph=cycle,kernel_isa=fast,microarch=fast,serving=cycle",
             overrides={
                 "profile": "inferencex_dsr1_mi300x_sglang_v0519",

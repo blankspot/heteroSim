@@ -104,11 +104,13 @@ class SyncStructure:
     probe_source: str = "decoded_co_ops"
     wait_op_indices: List[int] = field(default_factory=list)
     unmatched_spin_cbrs: List[int] = field(default_factory=list)
+    unmatched_spin_classifications: Dict[int, str] = field(default_factory=dict)
     wait_source: str = "none"
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
         d["spin_cbrs"] = {str(k): v for k, v in self.spin_cbrs.items()}
+        d["unmatched_spin_classifications"] = {str(k): v for k, v in self.unmatched_spin_classifications.items()}
         return d
 
 
@@ -122,6 +124,8 @@ class LaunchGeometry:
     arch: str = ""
     backend: str = ""
     dtype: str = ""
+    block_provenance: str = ""
+    grid_provenance: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -776,6 +780,7 @@ def classify_sync_structure(
     )
     wait_op_indices: List[int] = []
     unmatched: List[int] = []
+    unmatched_cls: Dict[int, str] = {}
     wait_source = "none"
     if isinstance(comm_ir, dict):
         bm = comm_ir.get("binding_meta") if isinstance(comm_ir.get("binding_meta"), dict) else {}
@@ -790,6 +795,19 @@ def classify_sync_structure(
         if wait_op_indices:
             _wait_set = set(wait_op_indices)
             unmatched = sorted(i for i in spin_cbrs if i not in _wait_set)
+            for idx in unmatched:
+                start = labels.get(spin_cbrs[idx], -1)
+                body = ops[start:idx] if 0 <= start < idx else []
+                if any(b.get("op") == "ST" for b in body):
+                    unmatched_cls[idx] = "data_copy_loop"
+                elif any(
+                    b.get("op") == "ATOMIC"
+                    or (b.get("op") == "LD" and any(str(m).lower() == "sc1" for m in (b.get("mods") or ())))
+                    for b in body
+                ):
+                    unmatched_cls[idx] = "flag_or_credit_poll"
+                else:
+                    unmatched_cls[idx] = "unknown_spin"
     first_spin = min(spin_cbrs.keys()) if spin_cbrs else -1
     first_atomic = atomics[0] if atomics else -1
     n_spin = len(spin_cbrs)
@@ -828,6 +846,7 @@ def classify_sync_structure(
         epoch_wait_hits=epoch_hits,
         wait_op_indices=wait_op_indices,
         unmatched_spin_cbrs=unmatched,
+        unmatched_spin_classifications=unmatched_cls,
         wait_source=wait_source,
     )
 
@@ -846,26 +865,29 @@ def resolve_launch_geometry(
     fallback_waves: int = 1,
     fallback_loop_iters: int = 1,
 ) -> LaunchGeometry:
-    """Resolve (ctas, waves, loop_iters) from real `.co` compile attrs or tuning rows.
+    """Resolve (ctas, waves, loop_iters) with independent blockDim vs gridDim provenance.
 
-    Tuning rows may carry `gpu_arch` / `arch` plus `block_num` / `ctas` and
-    `warp_num_per_block` / `waves_per_cta`. Rows whose `gpu_arch` differs from
-    `arch` are marked `extrapolated_arch_tuning`, never `exact_arch_tuning`.
+    A compiled `.co` ELF knows only `blockDim` (`waves_per_block` / `reqd_workgroup_size[0]` /
+    `max_flat_workgroup_size` divided by wavefront size), NEVER `gridDim` (`ctas_per_gpu`).
+    `ctas_per_gpu` must come from host tuning tables (`exact_arch_tuning` >
+    `extrapolated_arch_tuning`) or `fallback_ctas` (`model_default`).
     """
     cm = co_meta or {}
     tgt_arch = str(arch or "").lower().strip()
     c_arch = str(cm.get("arch") or cm.get("elf_arch") or "").lower().strip()
+    wave_size = max(32, int(cm.get("wavefront_size") or 64))
     wg = list(cm.get("reqd_workgroup_size") or [])
-    waves = int(cm.get("waves_per_block") or 0)
-    if (c_arch and c_arch == tgt_arch) and (waves > 0 or (wg and wg[0] > 0)):
-        return LaunchGeometry(
-            ctas_per_gpu=max(1, int(wg[0]) if wg else fallback_ctas),
-            waves_per_cta=max(1, waves or fallback_waves),
-            loop_iters=max(1, int(cm.get("loop_iters") or fallback_loop_iters)),
-            provenance="exact_arch_co",
-            source_detail=f"co_compile_attr(arch={c_arch}, waves_per_block={waves}, reqd_wg={wg})",
-            arch=tgt_arch, backend=backend, dtype=dtype,
-        )
+    raw_waves = int(cm.get("waves_per_block") or 0)
+    max_flat_wg = int(cm.get("max_flat_workgroup_size") or 0)
+
+    co_waves = 0
+    if c_arch and (not tgt_arch or c_arch == tgt_arch):
+        if raw_waves > 0:
+            co_waves = raw_waves
+        elif wg and int(wg[0]) > 0:
+            co_waves = max(1, int(math.ceil(int(wg[0]) / float(wave_size))))
+        elif max_flat_wg > 0:
+            co_waves = max(1, min(16, max_flat_wg // wave_size))
 
     exact: List[Dict[str, Any]] = []
     extrap: List[Dict[str, Any]] = []
@@ -875,28 +897,312 @@ def resolve_launch_geometry(
         r_arch = str(row.get("gpu_arch") or row.get("arch") or "").lower().strip()
         if not r_arch:
             extrap.append(row)
-        elif r_arch == tgt_arch:
+        elif tgt_arch and r_arch == tgt_arch:
             exact.append(row)
         else:
             extrap.append(row)
+
+    grid_ctas = max(1, int(fallback_ctas))
+    grid_prov = "model_default"
+    tuning_waves = 0
+    grid_detail = "model_default"
     for rows, prov in ((exact, "exact_arch_tuning"), (extrap, "extrapolated_arch_tuning")):
         if not rows:
             continue
         best = max(rows, key=lambda r: int(r.get("block_num") or r.get("ctas") or 0))
-        return LaunchGeometry(
-            ctas_per_gpu=max(1, int(best.get("block_num") or best.get("ctas") or fallback_ctas)),
-            waves_per_cta=max(1, int(best.get("warp_num_per_block") or best.get("waves_per_cta") or fallback_waves)),
-            loop_iters=fallback_loop_iters,
-            provenance=prov,
-            source_detail=f"tuning_row(arch={best.get('gpu_arch') or best.get('arch') or 'unknown'})",
-            arch=tgt_arch, backend=backend, dtype=dtype,
-        )
+        grid_ctas = max(1, int(best.get("block_num") or best.get("ctas") or fallback_ctas))
+        tuning_waves = int(best.get("warp_num_per_block") or best.get("waves_per_cta") or 0)
+        grid_prov = prov
+        grid_detail = f"tuning_row(arch={best.get('gpu_arch') or best.get('arch') or 'unknown'}, ctas={grid_ctas})"
+        break
+
+    if co_waves > 0:
+        final_waves = co_waves
+        block_prov = "exact_arch_co"
+        block_detail = f"co_compile_attr(arch={c_arch}, waves={co_waves}, reqd_wg={wg})"
+    elif tuning_waves > 0:
+        final_waves = tuning_waves
+        block_prov = grid_prov
+        block_detail = f"tuning_waves({tuning_waves})"
+    else:
+        final_waves = max(1, int(fallback_waves))
+        block_prov = "model_default"
+        block_detail = "fallback_waves"
+
+    if block_prov == "exact_arch_co" and grid_prov in ("exact_arch_tuning", "model_default"):
+        overall_prov = "exact_arch_co"
+    elif grid_prov != "model_default":
+        overall_prov = grid_prov
+    else:
+        overall_prov = "model_default"
+
     return LaunchGeometry(
-        ctas_per_gpu=fallback_ctas, waves_per_cta=fallback_waves,
-        loop_iters=fallback_loop_iters, provenance="model_default",
-        source_detail="no_arch_matched_co_or_tuning",
-        arch=tgt_arch, backend=backend, dtype=dtype,
+        ctas_per_gpu=grid_ctas,
+        waves_per_cta=final_waves,
+        loop_iters=max(1, int(cm.get("loop_iters") or fallback_loop_iters)),
+        provenance=overall_prov,
+        source_detail=f"{block_detail}; {grid_detail}",
+        arch=tgt_arch,
+        backend=backend,
+        dtype=dtype,
+        block_provenance=block_prov,
+        grid_provenance=grid_prov,
     )
+
+
+# ---------------------------------------------------------------------------
+# 3b. O(N) CFG dominator signal anchor & dynamic peer byte estimator
+# ---------------------------------------------------------------------------
+def find_causal_signal_anchor(
+    ops: Sequence[Dict[str, Any]],
+    wait_op_indices: Sequence[int],
+    signal_op_indices: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """Find the latest execute-once CFG dominator before `first_wait` in O(N) time.
+
+    Uses difference-array sweeps so even 100k-op `.co` binaries stay fast. Never
+    places a causal barrier signal inside a conditional forward-branch span, a
+    backward-branch loop body, or a `LOOP`/`ENDLOOP` region.
+    """
+    n = len(ops)
+    first_wait = min((int(w) for w in wait_op_indices), default=n)
+    first_wait = max(0, min(first_wait, n))
+    pre_wait_signals = sorted({int(s) for s in (signal_op_indices or ()) if 0 <= int(s) < first_wait})
+    if n == 0:
+        return {
+            "anchor_idx": 0,
+            "first_wait_idx": 0,
+            "ops_before_signal": 0,
+            "placement": "pre_body_hoisted_fallback",
+            "pre_wait_signals": [],
+            "signals_before_anchor": [],
+        }
+
+    label_pos: Dict[str, int] = {}
+    for idx, ins in enumerate(ops):
+        if ins.get("op") == "LABEL":
+            label_pos[str(ins.get("name", ""))] = idx
+
+    # Difference array for strictly-spanning forward jumps (s < idx < d)
+    # and inclusive backward-jump loop bodies (d <= idx <= s).
+    cov_diff = [0] * (n + 2)
+    for idx, ins in enumerate(ops):
+        if ins.get("op") not in ("BR", "CBR"):
+            continue
+        tgt = label_pos.get(str(ins.get("target", "")), -1)
+        if tgt < 0:
+            continue
+        if tgt > idx:
+            lo = idx + 1
+            hi = min(tgt, n + 1)
+            if lo < hi:
+                cov_diff[lo] += 1
+                cov_diff[hi] -= 1
+        else:
+            lo = tgt
+            hi = min(idx + 1, n + 1)
+            if lo < hi:
+                cov_diff[lo] += 1
+                cov_diff[hi] -= 1
+
+    loop_depth_before = [0] * (n + 1)
+    depth = 0
+    for idx, ins in enumerate(ops):
+        op = ins.get("op")
+        if op == "ENDLOOP":
+            depth = max(0, depth - 1)
+        loop_depth_before[idx] = depth
+        if op == "LOOP":
+            depth += 1
+    loop_depth_before[n] = depth
+
+    max_candidate = first_wait if first_wait < n else n
+    cov = 0
+    anchor_idx = 0
+    for idx in range(0, max_candidate + 1):
+        cov += cov_diff[idx]
+        if idx > 0 and cov == 0 and loop_depth_before[idx] == 0:
+            anchor_idx = idx
+
+    return {
+        "anchor_idx": int(anchor_idx),
+        "first_wait_idx": int(first_wait),
+        "ops_before_signal": int(anchor_idx),
+        "placement": "cfg_dominator_in_place" if anchor_idx > 0 else "pre_body_hoisted_fallback",
+        "pre_wait_signals": pre_wait_signals,
+        "signals_before_anchor": [s for s in pre_wait_signals if s < anchor_idx],
+    }
+
+
+DEFAULT_MAX_NESTED_LOOP_ITERS = 8
+
+
+def normalize_nested_loop_cbrs(
+    ops: Sequence[Dict[str, Any]],
+    max_effective_iters: int = DEFAULT_MAX_NESTED_LOOP_ITERS,
+) -> Dict[int, int]:
+    """Deduplicate multi-latch headers and cap nested `CBR(mode='loop')` trips.
+
+    Without normalization, assigning `trip=loop_iters` to every back-edge causes
+    `k^d` combinatorial instruction blowup (e.g. `4^6 = 4096x` on `flydsl_combine`)
+    and multiple latches sharing one header reset each other repeatedly.
+
+    Returns `{cbr_op_idx: effective_trip}` for every back-edge `CBR(mode='loop')`
+    whose original `trip > 1`. Runs in O(N + L log L).
+    """
+    budget = max(1, int(max_effective_iters or DEFAULT_MAX_NESTED_LOOP_ITERS))
+    label_pos: Dict[str, int] = {}
+    for idx, ins in enumerate(ops):
+        if ins.get("op") == "LABEL":
+            label_pos[str(ins.get("name", ""))] = idx
+
+    by_header: Dict[int, List[Tuple[int, int]]] = {}
+    for idx, ins in enumerate(ops):
+        if ins.get("op") != "CBR" or ins.get("mode") != "loop":
+            continue
+        trip = int(ins.get("trip", 1) or 1)
+        if trip <= 1:
+            continue
+        tgt = label_pos.get(str(ins.get("target", "")), -1)
+        if 0 <= tgt <= idx:
+            by_header.setdefault(tgt, []).append((idx, trip))
+
+    result: Dict[int, int] = {}
+    unique_loops: List[Tuple[int, int, int]] = []
+    for tgt, latches in by_header.items():
+        latches.sort(key=lambda x: x[0])
+        for earlier_idx, _ in latches[:-1]:
+            result[earlier_idx] = 1
+        closing_idx, closing_trip = latches[-1]
+        unique_loops.append((tgt, closing_idx, closing_trip))
+
+    # Outermost first: ascending header, descending latch.
+    unique_loops.sort(key=lambda x: (x[0], -x[1]))
+    stack: List[Tuple[int, int, int]] = []
+    for tgt, idx, orig_trip in unique_loops:
+        while stack and stack[-1][1] < idx:
+            stack.pop()
+        enclosing_prod = 1
+        for _o_tgt, o_idx, o_trip in stack:
+            if o_idx >= idx:
+                enclosing_prod = min(budget * 4, enclosing_prod * o_trip)
+        eff_trip = max(1, min(orig_trip, max(1, budget // max(1, enclosing_prod))))
+        result[idx] = eff_trip
+        if eff_trip > 1:
+            stack.append((tgt, idx, eff_trip))
+    return result
+
+
+def find_barrier_spanning_prob_cbrs(ops: Sequence[Dict[str, Any]]) -> List[int]:
+    """Find forward probabilistic `CBR` branches that strictly span a `BARRIER`.
+
+    In real CDNA3/4 hardware, any branch spanning `s_barrier` must be workgroup-
+    uniform; sampling it per-wave via `W.wave_seed` causes intra-WG barrier deadlock.
+    Runs in O(N).
+    """
+    n = len(ops)
+    if n == 0:
+        return []
+    label_pos: Dict[str, int] = {}
+    bar_prefix = [0] * (n + 1)
+    for idx, ins in enumerate(ops):
+        op = ins.get("op")
+        if op == "LABEL":
+            label_pos[str(ins.get("name", ""))] = idx
+        bar_prefix[idx + 1] = bar_prefix[idx] + (1 if op == "BARRIER" else 0)
+
+    out: List[int] = []
+    for idx, ins in enumerate(ops):
+        if ins.get("op") != "CBR":
+            continue
+        if ins.get("mode", "prob") != "prob":
+            continue
+        if float(ins.get("prob", 0.5) or 0.0) <= 0.0:
+            continue
+        tgt = label_pos.get(str(ins.get("target", "")), -1)
+        if tgt > idx and (bar_prefix[tgt] - bar_prefix[idx + 1]) > 0:
+            out.append(idx)
+    return out
+
+
+def estimate_dynamic_peer_bytes_per_wave(
+    ops: Sequence[Dict[str, Any]],
+    line_bytes: int = 128,
+    max_effective_iters: int = DEFAULT_MAX_NESTED_LOOP_ITERS,
+) -> Dict[str, Any]:
+    """Estimate static and loop-multiplied dynamic peer data bytes per wave in O(N) time."""
+    n = len(ops)
+    line = max(1, int(line_bytes))
+    if n == 0:
+        return {
+            "static_peer_data_ops": 0,
+            "static_peer_data_bytes_per_wave": 0,
+            "dynamic_peer_data_bytes_per_wave": 0,
+            "avg_loop_mult": 1.0,
+        }
+
+    label_pos: Dict[str, int] = {}
+    for idx, ins in enumerate(ops):
+        if ins.get("op") == "LABEL":
+            label_pos[str(ins.get("name", ""))] = idx
+
+    loop_trip_overrides = normalize_nested_loop_cbrs(ops, max_effective_iters=max_effective_iters)
+
+    # Log-domain difference array for back-edge CBR(mode="loop") trip multipliers
+    import math as _m
+    log_diff = [0.0] * (n + 2)
+    for idx, ins in enumerate(ops):
+        if ins.get("op") == "CBR" and ins.get("mode") == "loop":
+            trip = int(loop_trip_overrides.get(idx, int(ins.get("trip", 1) or 1)))
+            if trip <= 1:
+                continue
+            tgt = label_pos.get(str(ins.get("target", "")), -1)
+            if 0 <= tgt <= idx:
+                lv = _m.log(min(64.0, float(trip)))
+                log_diff[tgt] += lv
+                log_diff[min(idx + 1, n + 1)] -= lv
+
+    stack_mult: List[int] = []
+    cur_struct_mult = 1
+    log_cbr_mult = 0.0
+    static_ops = 0
+    static_bytes = 0
+    dynamic_bytes = 0
+
+    for idx, ins in enumerate(ops):
+        log_cbr_mult += log_diff[idx]
+        op = ins.get("op")
+        if op == "LOOP":
+            cnt = max(1, min(64, int(ins.get("count", 1) or 1)))
+            stack_mult.append(cnt)
+            cur_struct_mult = min(64, cur_struct_mult * cnt)
+            continue
+        if op == "ENDLOOP":
+            if stack_mult:
+                stack_mult.pop()
+                m_val = 1
+                for c in stack_mult:
+                    m_val = min(64, m_val * c)
+                cur_struct_mult = m_val
+            continue
+        if op in ("LD", "ST"):
+            mods_set = {str(m).lower() for m in (ins.get("mods") or ())}
+            if mods_set & {"sc0", "sc1"}:
+                nlines = max(1, int(ins.get("nlines", 1) or 1))
+                b = nlines * line
+                cbr_m = _m.exp(min(log_cbr_mult, _m.log(64.0))) if log_cbr_mult > 1e-9 else 1.0
+                eff_m = min(64.0, float(cur_struct_mult) * cbr_m)
+                static_ops += 1
+                static_bytes += b
+                dynamic_bytes += int(round(b * eff_m))
+
+    avg_mult = (float(dynamic_bytes) / float(static_bytes)) if static_bytes > 0 else 1.0
+    return {
+        "static_peer_data_ops": int(static_ops),
+        "static_peer_data_bytes_per_wave": int(static_bytes),
+        "dynamic_peer_data_bytes_per_wave": int(dynamic_bytes),
+        "avg_loop_mult": float(avg_mult),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -921,6 +1227,8 @@ def validate_binding_contract(
     replaced_spin_cbrs: int = 0,
     strict: bool = False,
     template_policy: Optional[Dict[str, Any]] = None,
+    whole_binary: bool = False,
+    signal_anchor: Optional[Dict[str, Any]] = None,
 ) -> BindingContract:
     """Validate reconstructed HTR against VA / optional `comm_ir` / conservation contracts.
 
@@ -996,7 +1304,7 @@ def validate_binding_contract(
         p_inst = int(template_policy.get("publish_inst_lines") or 0)
         g_inst = int(template_policy.get("gather_inst_lines") or 0)
         tp_gap = int(template_policy.get("gap_bytes") or 0)
-        if tp_mode == "real_only":
+        if tp_mode in ("real_only", "parametric_real_co"):
             tp_ok = (p_inst == 0 and g_inst == 0 and tp_gap == 0)
         elif tp_mode == "supplement":
             tp_ok = (p_inst > 0 and g_inst > 0 and tp_gap > 0)
@@ -1009,6 +1317,35 @@ def validate_binding_contract(
             violations.append(
                 f"template_policy inconsistent: mode={tp_mode!r} publish_inst={p_inst} "
                 f"gather_inst={g_inst} gap_bytes={tp_gap}"
+            )
+
+    if whole_binary and isinstance(signal_anchor, dict) and int(signal_anchor.get("anchor_idx") or 0) > 0:
+        in_lead = False
+        saw_real_inst = False
+        found_pre_signal_real_inst = False
+        saw_signal = False
+        for raw_ln in emitted_lines:
+            ln = raw_ln.strip()
+            if ln.startswith("TEMPLATE comm_r0_lead"):
+                in_lead = True
+                continue
+            if in_lead and ln == "ENDTEMPLATE":
+                break
+            if not in_lead or not ln or ln.startswith("#"):
+                continue
+            if "signal=1" in ln and ln.startswith("ATOMIC"):
+                saw_signal = True
+                found_pre_signal_real_inst = saw_real_inst
+                break
+            if not ln.startswith(("FENCE", "WAITCNT")):
+                saw_real_inst = True
+        causal_ok = (saw_signal and found_pre_signal_real_inst)
+        checks["causal_signal_placement"] = causal_ok
+        if not causal_ok:
+            violations.append(
+                f"causal_signal_placement failed: saw_signal={saw_signal} "
+                f"found_pre_signal_real_inst={found_pre_signal_real_inst} "
+                f"anchor_idx={signal_anchor.get('anchor_idx')}"
             )
 
     ok = all(checks.values())
@@ -1027,6 +1364,72 @@ def geometry_precedence() -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# 4b. Shared XCD->IOD affinity ordering & standardized comm HTR contract gate
+# ---------------------------------------------------------------------------
+def _xgmi_port_iod(local_gpu: int, peer_gpu: int, n_iods: int = 4) -> int:
+    """Map an xGMI link `(local_gpu -> peer_gpu)` to its egress IOD (matches `hsim_model.h`)."""
+    if n_iods <= 1 or peer_gpu == local_gpu:
+        return 0
+    pidx = (peer_gpu - 1) if peer_gpu > local_gpu else peer_gpu
+    return (pidx // 2) % int(n_iods)
+
+
+def _iod_hop_dist(src_iod: int, dst_iod: int, n_iods: int = 4) -> int:
+    """Unified IOD hop distance matching `hsim_model.h iod_hop_dist_n` (2x2 Manhattan for 4 IODs)."""
+    if src_iod == dst_iod or n_iods <= 1:
+        return 0
+    if n_iods == 4:
+        return (1 if (src_iod & 1) != (dst_iod & 1) else 0) + (
+            1 if ((src_iod >> 1) & 1) != ((dst_iod >> 1) & 1) else 0
+        )
+    diff = abs(src_iod - dst_iod)
+    return min(diff, int(n_iods) - diff)
+
+
+def order_peers_by_xcd_affinity(
+    rank_r: int,
+    num_gpus: int,
+    src_iod: int = 0,
+    n_iods: int = 4,
+) -> List[int]:
+    """Order peer GPUs so local-IOD direct xGMI peers come first, then nearest IOD hops."""
+    peers = [p for p in range(num_gpus) if p != rank_r]
+
+    def _key(peer: int) -> Tuple[int, int, int]:
+        egress_iod = _xgmi_port_iod(rank_r, peer, n_iods)
+        hops = _iod_hop_dist(src_iod, egress_iod, n_iods)
+        return (hops, egress_iod, peer)
+
+    return sorted(peers, key=_key)
+
+
+def audit_comm_htr_contract(
+    emitted_lines: Sequence[str],
+    *,
+    va_bind: Optional[Dict[str, Any]] = None,
+    comm_ir: Optional[Dict[str, Any]] = None,
+    dropped_branch_ops: int = 0,
+    replaced_spin_cbrs: int = 0,
+    template_policy: Optional[Dict[str, Any]] = None,
+    whole_binary: bool = False,
+    signal_anchor: Optional[Dict[str, Any]] = None,
+    strict: bool = False,
+) -> BindingContract:
+    """Standardized contract audit gate shared across all communication HTR frontends."""
+    return validate_binding_contract(
+        emitted_lines,
+        va_bind=va_bind,
+        comm_ir=comm_ir,
+        dropped_branch_ops=dropped_branch_ops,
+        replaced_spin_cbrs=replaced_spin_cbrs,
+        strict=strict,
+        template_policy=template_policy,
+        whole_binary=whole_binary,
+        signal_anchor=signal_anchor,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Template scaffold gap policy (data plane dedup driven by comm_ir facts)
 # ---------------------------------------------------------------------------
 def resolve_template_payload_policy(
@@ -1040,23 +1443,17 @@ def resolve_template_payload_policy(
     legacy_repeat: int = 1,
     line_bytes: int = 128,
     policy: str = "comm_ir_gap",
+    ops: Optional[Sequence[Dict[str, Any]]] = None,
+    default_loop_iters: int = 1,
 ) -> Dict[str, Any]:
     """Decide how much of the template publish/gather scaffold is still needed.
 
-    The template scaffold (publish ST -> FENCE -> ATOMIC signal -> wait -> gather LD)
-    always existed on top of the real `.co` body. When the real binary already moves
-    peer data itself (fact from `comm_ir.validation`), inserting the full scaffold
-    double-counts peer traffic. This policy compares the decoded real peer volume with
-    the payload budget and emits only the *gap*:
-
-      - `real_only`     : real peer bytes >= payload -> no publish/gather lines inserted
-      - `supplement`    : 0 < real < payload -> insert only the gap lines
-      - `template_only` : no usable `comm_ir` facts (or legacy policy) -> full legacy scaffold
-
-    Signal (`ATOMIC signal=1`) is *not* deduplicated yet: the real `.co` writes its flag
-    at its own kernarg-derived VA while the template wait reads `flag_self_va`, so real
-    signals cannot be proven to satisfy the template wait. The gap is reported instead of
-    silently dropped. Every unit and heuristic is recorded in the returned dict.
+    Modes:
+      - `parametric_real_co`: unit-consistent dynamic estimation (loop_mult * ctas * waves)
+        parameterizes the real `.co` peer LD/ST ops in-place with 0 external scaffold bytes.
+      - `real_only`     : (comm_ir_gap) real peer bytes >= payload -> no publish/gather lines inserted.
+      - `supplement`    : (comm_ir_gap) 0 < real < payload -> insert only the gap lines (legacy basis).
+      - `template_only` : no usable peer facts (or legacy policy) -> full legacy scaffold.
     """
     line = max(1, int(line_bytes))
     payload = max(line, int(payload_bytes_per_rank))
@@ -1077,6 +1474,114 @@ def resolve_template_payload_policy(
     )
     real_wait_until = max(0, int(prim.get("wait_until") or 0)) if isinstance(prim, dict) else 0
     has_real_comm = has_ir and (real_bytes > 0 or real_ops > 0 or real_signals > 0)
+
+    if req == "parametric_real_co":
+        if ops is not None:
+            dyn = estimate_dynamic_peer_bytes_per_wave(ops, line_bytes=line)
+            dyn_ops = int(dyn["static_peer_data_ops"])
+            dyn_bytes_per_wave = int(dyn["dynamic_peer_data_bytes_per_wave"])
+            avg_loop_mult = float(dyn["avg_loop_mult"])
+        elif has_real_comm:
+            dyn_ops = int(real_ops)
+            lm = max(1, int(default_loop_iters))
+            dyn_bytes_per_wave = int(real_bytes) * lm
+            avg_loop_mult = float(lm)
+        else:
+            dyn_ops = 0
+            dyn_bytes_per_wave = 0
+            avg_loop_mult = 1.0
+
+        real_dynamic_per_rank = int(dyn_bytes_per_wave) * ctas * waves
+        if dyn_ops > 0 and real_dynamic_per_rank > 0:
+            peer_scale_factor = float(payload) / float(real_dynamic_per_rank)
+            unit_note = (
+                f"UNIT CONSISTENT: real_dynamic_peer_bytes_per_rank={real_dynamic_per_rank}B "
+                f"(dynamic_peer_bytes_per_wave={dyn_bytes_per_wave}B x ctas={ctas} x waves={waves}, "
+                f"avg_loop_mult={avg_loop_mult:.2f}) matched against target_bytes={payload}B via in-place "
+                f"peer_scale_factor={peer_scale_factor:.4f} on real .co peer LD/ST ops (0 external scaffold bytes)."
+            )
+            return {
+                "schema": "hsim.template_payload_policy.v1",
+                "policy": req,
+                "mode": "parametric_real_co",
+                "reason": "real_co_peer_ops_parameterized_to_payload",
+                "payload_bytes_per_rank": int(payload),
+                "target_bytes": int(payload),
+                "real_peer_bytes": int(real_bytes),
+                "real_peer_ops": int(dyn_ops),
+                "real_dynamic_peer_bytes_per_rank": int(real_dynamic_per_rank),
+                "dynamic_peer_bytes_per_wave": int(dyn_bytes_per_wave),
+                "peer_scale_factor": round(peer_scale_factor, 6),
+                "avg_loop_mult": round(avg_loop_mult, 3),
+                "scale_clamped_floor": bool(peer_scale_factor < 1.0),
+                "real_signal_ops": int(real_signals),
+                "real_wait_until_ops": int(real_wait_until),
+                "gap_bytes": 0,
+                "gap_lines_total": 0,
+                "grid_ctas_per_rank": int(ctas),
+                "waves_per_cta": int(waves),
+                "num_peers": int(peers),
+                "line_bytes": int(line),
+                "publish_inst_lines": 0,
+                "publish_repeat": 0,
+                "gather_inst_lines": 0,
+                "gather_repeat": 0,
+                "template_data_bytes_estimate": 0,
+                "template_signal_ops_per_lead": int(peers),
+                "signal_gap_ops_per_lead": int(peers),
+                "signal_dedup": "pending_anchor_binding",
+                "signal_note": (
+                    "real .co flag ATOMIC targets its own kernarg-derived VA; barrier signal placement "
+                    "is resolved by CFG dominator analysis before wait_op_indices."
+                ),
+                "real_bytes_basis": "dynamic_per_rank_ops_x_ctas_x_waves",
+                "basis_mismatch": False,
+                "unit_note": unit_note,
+                "notes": [
+                    "real .co peer LD/ST ops parameterized in-place to match payload_bytes_per_rank; "
+                    "0 external publish/gather scaffold lines emitted"
+                ],
+            }
+        # No real peer data ops in .co (synthetic fallback or metadata-only kernel)
+        pub_inst = max(1, int(legacy_inst_lines))
+        pub_rep = max(1, int(legacy_repeat))
+        inserted_bytes = (pub_inst * pub_rep * ctas * peers + pub_inst * pub_rep * ctas * waves * peers) * line
+        return {
+            "schema": "hsim.template_payload_policy.v1",
+            "policy": req,
+            "mode": "template_only",
+            "reason": "no_real_co_peer_data_ops",
+            "payload_bytes_per_rank": int(payload),
+            "target_bytes": int(payload),
+            "real_peer_bytes": int(real_bytes),
+            "real_peer_ops": 0,
+            "real_dynamic_peer_bytes_per_rank": 0,
+            "dynamic_peer_bytes_per_wave": 0,
+            "peer_scale_factor": 1.0,
+            "avg_loop_mult": 1.0,
+            "scale_clamped_floor": False,
+            "real_signal_ops": int(real_signals),
+            "real_wait_until_ops": int(real_wait_until),
+            "gap_bytes": int(payload),
+            "gap_lines_total": int(math.ceil(float(payload) / float(line))),
+            "grid_ctas_per_rank": int(ctas),
+            "waves_per_cta": int(waves),
+            "num_peers": int(peers),
+            "line_bytes": int(line),
+            "publish_inst_lines": int(pub_inst),
+            "publish_repeat": int(pub_rep),
+            "gather_inst_lines": int(pub_inst),
+            "gather_repeat": int(pub_rep),
+            "template_data_bytes_estimate": int(inserted_bytes),
+            "template_signal_ops_per_lead": int(peers),
+            "signal_gap_ops_per_lead": int(peers),
+            "signal_dedup": "not_applied_no_real_signal",
+            "signal_note": "no real .co peer data ops present; full publish/gather scaffold emitted",
+            "real_bytes_basis": "none_template_only",
+            "basis_mismatch": False,
+            "unit_note": "no real .co peer data ops; template-only payload budget emitted.",
+            "notes": ["no real .co peer LD/ST ops found; falling back to template_only scaffold"],
+        }
 
     notes: List[str] = []
     reason = ""
@@ -1172,4 +1677,167 @@ def resolve_template_payload_policy(
             "likewise does not include per-rank CTA multiplicity normalization of real_peer_bytes."
         ),
         "notes": notes,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. G3 Sensitivity Envelope (disclosure-bounded or C++ lockstep sweep)
+# ---------------------------------------------------------------------------
+def build_g3_sensitivity_envelope(
+    disclosures: Optional[Dict[str, Any]],
+    *,
+    nominal_latency_ms: float = 0.0,
+    comm_fraction: float = 0.25,
+    sweep_results: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build an honest `[lower, nominal, upper]` G3 sensitivity envelope for missing-HW unknowns."""
+    entries = list((disclosures or {}).get("entries") or []) if isinstance(disclosures, dict) else []
+    codes = [str(e.get("code") or "") for e in entries if isinstance(e, dict)]
+    cf = max(0.05, min(0.8, float(comm_fraction or 0.25)))
+    sw = dict(sweep_results or {})
+    nom_us = float(sw.get("nominal_us") or 0.0)
+
+    axes: List[Dict[str, Any]] = []
+
+    def _pct(val_us: float) -> float:
+        return round(100.0 * (float(val_us) - nom_us) / max(1e-9, nom_us), 2)
+
+    va_triggers = [
+        c for c in codes
+        if any(t in c for t in ("canonical_flat_va", "compute_srd_va_anchor", "no_dynamic_va_trace"))
+    ]
+    if va_triggers or ("flush_l2_true_us" in sw and nom_us > 0.0):
+        if "flush_l2_true_us" in sw and nom_us > 0.0:
+            d_hi = max(0.0, _pct(float(sw["flush_l2_true_us"])))
+            axes.append({
+                "axis": "va_l2_residency",
+                "trigger_codes": va_triggers[:4],
+                "method": "cpp_lockstep_sweep",
+                "lower_delta_pct": 0.0,
+                "upper_delta_pct": d_hi,
+                "detail": f"C++ flush_l2=True vs canonical warm L2: +{d_hi}%",
+            })
+        else:
+            axes.append({
+                "axis": "va_l2_residency",
+                "trigger_codes": va_triggers[:4],
+                "method": "disclosure_bounded_analytic",
+                "lower_delta_pct": -3.0,
+                "upper_delta_pct": 12.0,
+                "detail": "canonical flat VA / SRD anchor heuristic may overestimate L2/MALL residency",
+            })
+
+    skew_triggers = [
+        c for c in codes
+        if any(t in c for t in ("lockstep_cta_loop_and_skew_model", "peer_binding_uniform"))
+    ]
+    if skew_triggers or ("skew_low_us" in sw and "skew_high_us" in sw and nom_us > 0.0):
+        if "skew_low_us" in sw and "skew_high_us" in sw and nom_us > 0.0:
+            d_lo = min(0.0, _pct(float(sw["skew_low_us"])))
+            d_hi = max(0.0, _pct(float(sw["skew_high_us"])))
+            axes.append({
+                "axis": "routing_skew",
+                "trigger_codes": skew_triggers[:4],
+                "method": "cpp_lockstep_sweep",
+                "lower_delta_pct": d_lo,
+                "upper_delta_pct": d_hi,
+                "detail": f"C++ skew sweep vs nominal: [{d_lo}%, +{d_hi}%]",
+            })
+        else:
+            axes.append({
+                "axis": "routing_skew",
+                "trigger_codes": skew_triggers[:4],
+                "method": "disclosure_bounded_analytic",
+                "lower_delta_pct": round(-18.0 * cf, 2),
+                "upper_delta_pct": round(30.0 * cf, 2),
+                "detail": f"analytic routing-skew sensitivity scaled by comm_fraction={cf:.2f}",
+            })
+
+    backend_triggers = [
+        c for c in codes
+        if any(t in c for t in ("runtime_determined", "flydsl_persistent_split", "internode_co_missing"))
+        or (
+            "template_scaffold" in c
+            and any(
+                e.get("code") == c and str(e.get("kind") or "") == "fallback"
+                for e in entries if isinstance(e, dict)
+            )
+        )
+    ]
+    if backend_triggers or ("alt_backend_us" in sw and nom_us > 0.0):
+        if "alt_backend_us" in sw and nom_us > 0.0:
+            d_alt = _pct(float(sw["alt_backend_us"]))
+            axes.append({
+                "axis": "comm_backend_choice",
+                "trigger_codes": backend_triggers[:4],
+                "method": "cpp_lockstep_sweep",
+                "lower_delta_pct": min(0.0, d_alt),
+                "upper_delta_pct": max(0.0, d_alt),
+                "detail": f"C++ alternate comm backend delta: {d_alt:+.2f}%",
+            })
+        else:
+            axes.append({
+                "axis": "comm_backend_choice",
+                "trigger_codes": backend_triggers[:4],
+                "method": "disclosure_bounded_analytic",
+                "lower_delta_pct": round(-20.0 * cf, 2),
+                "upper_delta_pct": round(25.0 * cf, 2),
+                "detail": f"backend/persistent-overlap/internode uncertainty scaled by comm_fraction={cf:.2f}",
+            })
+
+    geom_triggers = [
+        c for c in codes
+        if any(t in c for t in ("launch_geometry", "rule_spec_dag_fallback"))
+    ]
+    if geom_triggers or ("cta_low_us" in sw and "cta_high_us" in sw and nom_us > 0.0):
+        if "cta_low_us" in sw and "cta_high_us" in sw and nom_us > 0.0:
+            d_lo = min(0.0, _pct(float(sw["cta_low_us"])))
+            d_hi = max(0.0, _pct(float(sw["cta_high_us"])))
+            axes.append({
+                "axis": "launch_geometry_cta",
+                "trigger_codes": geom_triggers[:4],
+                "method": "cpp_lockstep_sweep",
+                "lower_delta_pct": d_lo,
+                "upper_delta_pct": d_hi,
+                "detail": f"C++ CTA geometry sweep: [{d_lo}%, +{d_hi}%]",
+            })
+        else:
+            axes.append({
+                "axis": "launch_geometry_cta",
+                "trigger_codes": geom_triggers[:4],
+                "method": "disclosure_bounded_analytic",
+                "lower_delta_pct": -6.0,
+                "upper_delta_pct": 10.0,
+                "detail": "launch geometry / rule-spec DAG fallback uncertainty",
+            })
+
+    rss_lower_pct = -round(math.sqrt(sum(min(0.0, float(a["lower_delta_pct"])) ** 2 for a in axes)), 2) if axes else 0.0
+    rss_upper_pct = round(math.sqrt(sum(max(0.0, float(a["upper_delta_pct"])) ** 2 for a in axes)), 2) if axes else 0.0
+    worst_lower_pct = round(sum(min(0.0, float(a["lower_delta_pct"])) for a in axes), 2)
+    worst_upper_pct = round(sum(max(0.0, float(a["upper_delta_pct"])) for a in axes), 2)
+
+    nom_ms = float(nominal_latency_ms or 0.0)
+    interval_ms = (
+        {
+            "lower": round(nom_ms * (1.0 + rss_lower_pct / 100.0), 4),
+            "nominal": round(nom_ms, 4),
+            "upper": round(nom_ms * (1.0 + rss_upper_pct / 100.0), 4),
+        }
+        if nom_ms > 0.0
+        else None
+    )
+
+    return {
+        "schema": "hsim.g3_sensitivity_envelope.v1",
+        "status": "uncalibrated_g3_sensitivity_envelope",
+        "basis": "cpp_lockstep_sweep" if any(a["method"] == "cpp_lockstep_sweep" for a in axes) else "disclosure_bounded_analytic",
+        "active_axes_count": len(axes),
+        "axes": axes,
+        "rss_delta_pct": {"lower": rss_lower_pct, "upper": rss_upper_pct},
+        "worst_case_delta_pct": {"lower": worst_lower_pct, "upper": worst_upper_pct},
+        "interval_ms": interval_ms,
+        "honesty_note": (
+            "Sensitivity bounds reflect missing real-hardware G3 unknowns "
+            "(VA/L2, routing skew, backend/CTA); NOT calibrated against real GPU measurements."
+        ),
     }

@@ -440,6 +440,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
           <div className="space-y-5">
             {/* Offline Docker Image Import & Missing-Op Guard + Inline Tier-2 Extraction */}
             <L4ImageImportSection
+              config={config}
               imageCatalogs={imageCatalogs}
               activeCatalogId={config.image_catalog_id ?? ''}
               targetArch={config.gpu}

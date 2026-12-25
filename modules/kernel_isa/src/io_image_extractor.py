@@ -407,6 +407,60 @@ def lower_comm_ir_to_htr(
     write_fabric_topology(routes_path, topo)
 
     htr_path = os.path.join(out_dir, f"{kernel_key}.htr")
+
+    # Unified CO-Backbone frontend: lift real `.co` binary directly when available.
+    try:
+        from modules.kernel_isa.src.gpu_registry import REPO_ROOT as _REPO_ROOT
+        from modules.kernel_isa.src.lockstep_layer import (
+            lift_real_co_for_lockstep,
+            resolve_real_co_for_role,
+        )
+
+        real_co_path = ""
+        if kernel_key == "all_reduce_co":
+            cand = os.path.join(_REPO_ROOT, "modules", "kernel_isa", "assets", "real_aiter_co", "all_reduce.co")
+            if os.path.isfile(cand):
+                real_co_path = cand
+            else:
+                p, _ = resolve_real_co_for_role("allreduce_rmsnorm", topo_arch)
+                if p and os.path.isfile(p):
+                    real_co_path = p
+        elif kernel_key == "mori_epv2_dwarf":
+            p, _ = resolve_real_co_for_role("mori_dispatch", topo_arch)
+            if p and os.path.isfile(p):
+                real_co_path = p
+
+        if real_co_path:
+            lifted = lift_real_co_for_lockstep(
+                co_path=real_co_path,
+                out_htr_path=htr_path,
+                kernel_name=kernel_key,
+                role="comm",
+                num_gpus=R,
+                per_rank_ctas=[max(1, int(wgs_per_rank))] * R,
+                waves_per_cta=max(1, int(waves_per_wg)),
+                xcds_per_gpu=1,
+                loop_iters=2,
+                comm_pattern="allreduce_1stage" if kernel_key == "all_reduce_co" else "ep_dispatch",
+                payload_bytes_per_rank=65536,
+                gfx_arch="gfx942" if topo_arch == "mi300x" else "gfx950",
+                strict_binding=True,
+                template_policy="parametric_real_co",
+            )
+            return {
+                "kernel_key": kernel_key,
+                "htr_path": htr_path,
+                "routes_path": routes_path,
+                "cpu_arch": cpu_arch,
+                "num_ranks": R,
+                "source_schema": data.get("schema", ""),
+                "frontend": str(lifted.get("frontend") or "unified_co_backbone_v1"),
+                "co_source": lifted.get("co_source", ""),
+                "binding_check": lifted.get("binding_check"),
+            }
+    except Exception:
+        pass
+
     GPU_SHIFT = 40
     DATA_OFF = 0x0800000000
     FLAG_OFF = 0x0FC0000000
@@ -481,6 +535,8 @@ def lower_comm_ir_to_htr(
     with open(htr_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
+    from modules.kernel_isa.src.execution_binding import audit_comm_htr_contract
+    _contract = audit_comm_htr_contract(lines, strict=False)
     return {
         "kernel_key": kernel_key,
         "htr_path": htr_path,
@@ -488,6 +544,9 @@ def lower_comm_ir_to_htr(
         "cpu_arch": cpu_arch,
         "num_ranks": R,
         "source_schema": data.get("schema", ""),
+        "frontend": "legacy_count_fallback",
+        "co_source": "synthetic_count_ir",
+        "binding_check": _contract.to_dict(),
     }
 
 

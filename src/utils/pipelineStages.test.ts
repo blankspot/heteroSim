@@ -70,7 +70,7 @@ function makeBaseConfig(): SimulationRequest {
   };
 }
 
-test('applyFidelityPresetToConfig switches cleanly between full-cycle and fast-des while preserving workload', () => {
+test('applyFidelityPresetToConfig switches cleanly between full-cycle and full-fast while preserving workload', () => {
   const base = makeBaseConfig();
   const fullCycle = applyFidelityPresetToConfig(base, 'full-cycle');
   assert.deepEqual(fullCycle.modes, {
@@ -97,14 +97,14 @@ test('applyFidelityPresetToConfig switches cleanly between full-cycle and fast-d
   assert.match(profile.stackSummary, /IO=microarch/);
   assert.match(profile.stackSummary, /4e Lockstep/);
 
-  const fastDes = applyFidelityPresetToConfig(fullCycle, 'fast-des');
-  assert.equal(fastDes.modes.kernel_isa, 'fast');
-  assert.equal(fastDes.modes.serving, 'cycle');
-  assert.equal(fastDes.io_mode, 'scalar');
-  assert.equal(fastDes.with_microscope, false);
-  assert.equal(fastDes.strict_layer_trace, false);
-  assert.equal(fastDes.lockstep_layer, false);
-  assert.equal(classifyFidelityProfile(fastDes).id, 'fast-des');
+  const fullFast = applyFidelityPresetToConfig(fullCycle, 'full-fast');
+  assert.equal(fullFast.modes.kernel_isa, 'fast');
+  assert.equal(fullFast.modes.serving, 'fast');
+  assert.equal(fullFast.io_mode, 'scalar');
+  assert.equal(fullFast.with_microscope, false);
+  assert.equal(fullFast.strict_layer_trace, false);
+  assert.equal(fullFast.lockstep_layer, false);
+  assert.equal(classifyFidelityProfile(fullFast).id, 'full-fast');
 });
 
 test('inferActiveStageIndex maps backend progress strings across all 6 stages', () => {
@@ -232,7 +232,7 @@ test('closed-loop Stage 4e progress maps to L4 Serving and displays step delta',
     4
   );
 
-  const cfg = applyFidelityPresetToConfig(makeBaseConfig(), 'lockstep-layer');
+  const cfg = applyFidelityPresetToConfig(makeBaseConfig(), 'full-cycle');
   const closedLoopPayload = {
     run_id: 'e2e-cl4e-001',
     markdown: '',

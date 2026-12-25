@@ -33,6 +33,35 @@ def _hw_id_for_gpu(gpu: str) -> str:
     return "cdna3_mi300x_xgmi"
 
 
+def resolve_bundle_comm_hints(bundle: Any) -> Dict[str, Any]:
+    """Build lockstep comm hints/plan from a FrameworkBundle's L4 `execution_graph`.
+
+    Shared by the microscope/Stage-3.5 fallback paths so a direct Stage 4e run uses
+    the same L4-driven comm sequence and kernel selection as the L4 closed loop.
+    """
+    try:
+        from modules.kernel_isa.src.execution_binding import (
+            build_comm_hints_from_plan,
+            build_comm_plan_from_execution_graph,
+            build_layer_op_plan_from_execution_graph,
+        )
+
+        eg = getattr(bundle, "execution_graph", None)
+        if eg is None and isinstance(bundle, dict):
+            eg = bundle.get("execution_graph")
+        plan = build_comm_plan_from_execution_graph(eg or {})
+        if plan.get("source") == "l4_execution_graph":
+            hints = build_comm_hints_from_plan(plan)
+            if str((eg or {}).get("graph_structure") or "") == "image_source_dag":
+                lop = build_layer_op_plan_from_execution_graph(eg)
+                if lop.get("source") == "image_source_dag":
+                    hints["layer_op_plan"] = lop
+            return hints
+    except Exception:
+        pass
+    return {}
+
+
 def _slug(s: str) -> str:
     out = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(s or "point")).strip("_")
     return out or "point"
@@ -675,6 +704,7 @@ def run_stage_4e_lockstep_layer(
     threads: int = 0,
     addr_trace_path: str = "",
     co_dir: str = "",
+    comm_hints: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Stage 4e: Arbitrary N-GPU, full-payload, cross-layer continuous real `.co` lockstep simulation."""
     from modules.kernel_isa.src.lockstep_layer import run_lockstep_layer_simulation
@@ -682,13 +712,17 @@ def run_stage_4e_lockstep_layer(
     eff_gpus = max(2, int(num_gpus or point_ctx.get("num_ranks") or 8))
     phases = ["decode", "prefill"] if str(scope).lower() == "both" else [str(scope or "decode").lower()]
     phase_reports: Dict[str, Any] = {}
+    token_clamps: List[Dict[str, Any]] = []
     for ph in phases:
         ph_dir = os.path.join(out_dir, f"lockstep_{ph}") if len(phases) > 1 else out_dir
-        ph_tokens = int(point_ctx.get("batch_tokens") or 32)
+        raw_tokens = int(point_ctx.get("batch_tokens") or 32)
+        ph_tokens = raw_tokens
         if ph == "prefill" and ph_tokens < 128:
             ph_tokens = 256
         elif ph == "decode" and ph_tokens > 256:
             ph_tokens = 64
+        if ph_tokens != raw_tokens:
+            token_clamps.append({"phase": ph, "input_batch_tokens": raw_tokens, "lockstep_batch_tokens": ph_tokens})
         phase_reports[ph] = run_lockstep_layer_simulation(
             out_dir=ph_dir,
             num_gpus=eff_gpus,
@@ -707,6 +741,7 @@ def run_stage_4e_lockstep_layer(
             num_layers=int(num_layers or 61),
             dense_layers=dense_layers,
             moe_layers=moe_layers,
+            comm_hints=comm_hints,
         )
 
     primary_phase = phases[0]
@@ -715,6 +750,24 @@ def run_stage_4e_lockstep_layer(
         primary["phases"] = phase_reports
     primary["scope"] = str(scope or "decode").lower()
     primary["layers_spec"] = str(layers_spec or "representative")
+    primary["token_clamps"] = token_clamps
+    if len(phases) > 1:
+        from contracts import merge_disclosures, summarize_disclosures
+        primary["disclosures"] = summarize_disclosures(
+            merge_disclosures(*(phase_reports[p].get("disclosures") for p in phases))
+        )
+    if token_clamps:
+        from contracts import execution_disclosure, merge_disclosures, summarize_disclosures
+        clamp_entry = execution_disclosure(
+            "L2", "l2.stage4e_token_clamp", "sampling",
+            "Stage 4e 独立重放对 batch_tokens 做了区间截断（prefill<128→256，decode>256→64），与实际请求点的 token 数存在差异",
+            affects=["payload_bytes_per_rank", "comm_bytes", "compute_ctas", "latency"],
+            quantification={"clamps": token_clamps},
+            source="orchestrator.microscope.run_stage_4e_lockstep_layer",
+        )
+        primary["disclosures"] = summarize_disclosures(
+            merge_disclosures(primary.get("disclosures"), [clamp_entry])
+        )
     return primary
 
 
@@ -875,6 +928,7 @@ def run_microscope_suite(
                 m_num_layers = int(mspec.get("num_layers") or 61)
                 m_dense = mspec.get("dense_layers")
                 m_moe = mspec.get("moe_layers")
+                _ls_hints = resolve_bundle_comm_hints(bundle)
                 try:
                     lockstep_report = run_stage_4e_lockstep_layer(
                         point_ctx=points[-1],
@@ -888,6 +942,7 @@ def run_microscope_suite(
                         fidelity="cycle",
                         threads=eff_threads,
                         addr_trace_path=str(lockstep_addr_trace or ""),
+                        comm_hints=_ls_hints or None,
                     )
                 except Exception as exc:
                     errors.append(f"4e_lockstep: {type(exc).__name__}: {exc}")

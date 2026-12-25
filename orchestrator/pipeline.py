@@ -27,6 +27,9 @@ from contracts import (
     ServingMetricsReport,
     audit_calibration_provenance,
     build_system_topology,
+    execution_disclosure,
+    merge_disclosures,
+    summarize_disclosures,
 )
 from modules.framework_graph import analyze_framework_bundle, build_framework_bundle
 from modules.kernel_isa import (
@@ -53,6 +56,63 @@ def _emit_stage_progress(stage: str, **extra: Any) -> None:
         sys.stderr.flush()
     except OSError:
         pass
+
+
+def _load_parallel_binding_fact(cfg: PipelineConfig) -> Dict[str, Any]:
+    """Best-effort load `parallel_binding` v2 fact from image catalog / dryrun pack outputs."""
+    cand_dirs: List[str] = []
+    env_cat = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip()
+    for base in (env_cat, str(getattr(cfg, "dryrun_pack_dir", "") or "")):
+        if base and os.path.isdir(base):
+            cand_dirs.extend([base, os.path.dirname(os.path.abspath(base))])
+    seen = set()
+    for d in cand_dirs:
+        if not d or d in seen:
+            continue
+        seen.add(d)
+        for fname in ("image_catalog.json", "parallel_binding.json", "hsim_image_bundle.json"):
+            p = os.path.join(d, fname)
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    obj = json.load(f)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if isinstance(obj.get("parallel_binding"), dict):
+                return obj["parallel_binding"]
+            if obj.get("schema") == "hsim.parallel_binding.v2":
+                return obj
+    return {}
+
+
+def _fmt_quant_compact(q: Any, limit: int = 150) -> str:
+    """Compact k=v summary for a Markdown disclosure table cell (no raw pipes)."""
+    if not isinstance(q, dict) or not q:
+        return "-"
+    parts: List[str] = []
+    for k, v in q.items():
+        if isinstance(v, (int, float, bool)) or v is None:
+            vs = str(v)
+        elif isinstance(v, str):
+            vs = v if len(v) <= 48 else (v[:45] + "...")
+        elif isinstance(v, (list, tuple)):
+            vs = f"list[{len(v)}]"
+        elif isinstance(v, dict):
+            vs = f"dict[{len(v)}]"
+        else:
+            vs = str(v)[:32]
+        parts.append(f"{k}={vs}")
+        joined = "; ".join(parts)
+        if len(joined) > limit:
+            return joined[: limit - 3].replace("|", "/") + "..."
+    return "; ".join(parts).replace("|", "/")
+
+
+def _md_escape(text: Any) -> str:
+    return str(text if text is not None else "").replace("|", "/").replace("\n", " ")
 
 
 def _resolve_eff_gpus(bundle: FrameworkBundle, fallback_parallel: str) -> int:
@@ -194,6 +254,84 @@ class HeteroSimOrchestrator:
             topo_error = f"{type(exc).__name__}: {exc}"
 
         ls_out_dir_init = os.path.join(out_dir, "microscope", "4e_lockstep_layer") if out_dir else ""
+        # Freeze the communication-backend policy from L4/L3 inputs (launch cmd > framework
+        # profile > parsed launch overrides) and carry it into every lockstep step.
+        ls_comm_policy: Dict[str, Any] = {}
+        try:
+            from modules.kernel_isa.src.execution_binding import resolve_comm_backend_policy
+
+            _bp = getattr(bundle, "framework_profile", {}) or {}
+            _bprov = getattr(bundle, "provenance", {}) or {}
+            _po = _bprov.get("parsed_launch_overrides") if isinstance(_bprov, dict) else {}
+            _merged_sa = dict(_bp) if isinstance(_bp, dict) else {}
+            if isinstance(_po, dict):
+                for _k in ("moe_a2a_backend", "disable_custom_all_reduce",
+                           "enable_aiter_allreduce_fusion", "enable_flashinfer_allreduce_fusion"):
+                    if _k in _po and _po[_k] is not None:
+                        _merged_sa[_k] = _po[_k]
+            _launch_cmd = str(
+                (_bprov.get("launch_command") if isinstance(_bprov, dict) else "")
+                or getattr(cfg, "launch_cmd", "") or ""
+            )
+            ls_comm_policy = resolve_comm_backend_policy(
+                server_args=_merged_sa, framework_profile=_merged_sa, launch_cmd=_launch_cmd,
+            )
+        except Exception:
+            ls_comm_policy = {}
+        self._lockstep_comm_policy = dict(ls_comm_policy) if isinstance(ls_comm_policy, dict) else {}
+        # L4/L3 comm-op hints: execution_graph already carries co_role / params.backend
+        # / bound_co for dispatch/combine/allreduce; carry them into lockstep selection
+        # instead of inventing a preference rule. The ordered comm plan mirrors the
+        # graph's actual comm ops per layer kind (EP8: dispatch+combine, TP8: allreduce),
+        # replacing the old hard-coded lockstep comm template.
+        ls_comm_hints: Dict[str, Any] = {}
+        try:
+            from modules.kernel_isa.src.execution_binding import (
+                build_comm_plan_from_execution_graph,
+                build_layer_op_plan_from_execution_graph,
+            )
+
+            _eg = getattr(bundle, "execution_graph", {}) or {}
+            _eg_ops = []
+            for _k in ("dense_layer_ops", "moe_layer_ops", "ops", "tail_ops"):
+                for _op in (_eg.get(_k) or []):
+                    if isinstance(_op, dict):
+                        _eg_ops.append(_op)
+
+            def _comm_hint_of(_op: Dict[str, Any]) -> Dict[str, Any]:
+                _params = _op.get("params") if isinstance(_op.get("params"), dict) else {}
+                return {
+                    "op_name": str(_op.get("name") or ""),
+                    "co_role": str(_op.get("co_role") or ""),
+                    "backend": str(_params.get("backend") or _params.get("moe_a2a_backend") or ""),
+                    "bound_co": str(_op.get("bound_co") or _op.get("bound_prefill_co") or ""),
+                    "dtype": str(
+                        _params.get("precision") or _params.get("mori_quant") or _params.get("dtype") or ""
+                    ),
+                }
+
+            for _op in _eg_ops:
+                _ot = str(_op.get("op_type") or "").lower()
+                _nm = str(_op.get("name") or "").lower()
+                if _ot == "comm_ep_dispatch" or ("dispatch" in _nm and "moe" in _nm):
+                    ls_comm_hints.setdefault("moe_a2a_dispatch", _comm_hint_of(_op))
+                elif _ot == "comm_ep_combine" or ("combine" in _nm and "moe" in _nm):
+                    ls_comm_hints.setdefault("moe_a2a_combine", _comm_hint_of(_op))
+                elif "allreduce" in _ot or "allreduce" in _nm or "all_reduce" in _nm:
+                    ls_comm_hints.setdefault("allreduce", _comm_hint_of(_op))
+            _comm_plan = build_comm_plan_from_execution_graph(_eg)
+            if _comm_plan.get("source") == "l4_execution_graph":
+                ls_comm_hints["layer_comm_plan"] = _comm_plan
+            if str(_eg.get("graph_structure") or "") == "image_source_dag":
+                _layer_plan = build_layer_op_plan_from_execution_graph(_eg)
+                if _layer_plan.get("source") == "image_source_dag":
+                    ls_comm_hints["layer_op_plan"] = _layer_plan
+            if ls_comm_policy:
+                _mb = str(((ls_comm_policy.get("role_backend") or {}).get("moe_a2a", "")) or "")
+                if _mb and "moe_a2a_backend" not in ls_comm_hints:
+                    ls_comm_hints["moe_a2a_backend"] = _mb
+        except Exception:
+            ls_comm_hints = {}
         oracle = create_operator_oracle(
             mode=modes.kernel_isa,
             microarch_mode=modes.microarch,
@@ -217,8 +355,12 @@ class HeteroSimOrchestrator:
             lockstep_scope=str(getattr(cfg, "lockstep_scope", "decode") or "decode"),
             lockstep_layers=str(getattr(cfg, "lockstep_layers", "representative") or "representative"),
             lockstep_addr_trace=str(getattr(cfg, "lockstep_addr_trace", "") or ""),
+            lockstep_full_grid=bool(getattr(cfg, "lockstep_full_grid", False)),
+            lockstep_megamoe_fused=str(getattr(cfg, "lockstep_megamoe_fused", "auto") or "auto"),
             lockstep_out_dir=ls_out_dir_init,
             lockstep_model_spec=getattr(bundle, "model_spec", None),
+            lockstep_comm_policy=ls_comm_policy,
+            lockstep_comm_hints=ls_comm_hints,
         )
         res_plan = (
             oracle.resource_plan
@@ -364,6 +506,297 @@ class HeteroSimOrchestrator:
 
         return kernel_summary
 
+    def _collect_l4_disclosures(
+        self,
+        bundle: FrameworkBundle,
+        serving_report: ServingMetricsReport,
+    ) -> List[Dict[str, Any]]:
+        """L4 workload, serving model, calibration, and parallel-binding disclosures."""
+        cfg = self.config
+        wl = cfg.workload
+        modes = cfg.modes
+        entries: List[Dict[str, Any]] = []
+
+        if modes.serving == "fast":
+            prof = getattr(bundle, "framework_profile", {}) or {}
+            cal = dict(prof.get("serving_fast_cal") or {}) if isinstance(prof.get("serving_fast_cal"), dict) else {}
+            entries.append(execution_disclosure(
+                "L4", "l4.fast_serving_steady_state_model", "approximation",
+                "L4 serving 使用 SteadyStateServingModel 解析稳态模型而非事件驱动排队仿真（SingleNodeServingDES）；"
+                "队列瞬态、请求到达突发与逐请求生命周期被解析近似",
+                affects=["ttft", "itl", "throughput", "queueing"],
+                quantification={
+                    "model": "SteadyStateServingModel",
+                    "cal": {
+                        "itl_scale": float(cal.get("itl_scale", 1.0)),
+                        "ttft_scale": float(cal.get("ttft_scale", 1.0)),
+                        "throughput_scale": float(cal.get("throughput_scale", 1.0)),
+                        "dp_straggler_extra": float(cal.get("dp_straggler_extra", 0.12)),
+                    },
+                    "profile_cal_overrides": sorted(cal.keys()),
+                },
+                source="modules/serving/src/fast_engine.py SteadyStateServingModel",
+            ))
+
+        oracle_mode = str(getattr(serving_report, "oracle_mode", modes.kernel_isa) or modes.kernel_isa)
+        oracle_calls = int(getattr(serving_report, "oracle_calls", 0) or 0)
+        oracle_hits = int(getattr(serving_report, "oracle_hits", 0) or 0)
+        if oracle_mode != "cycle":
+            entries.append(execution_disclosure(
+                "L4", "l4.serving_oracle_fast_or_cached", "approximation",
+                "L4 serving 调用算子 oracle 时使用 fast 模式或缓存结果（非逐步骤真实 .co 周期仿真）；"
+                "同 (phase, bucket) 内核结果跨请求/批次复用",
+                affects=["step_latency", "kernel_time"],
+                quantification={
+                    "serving_mode": str(getattr(serving_report, "mode", modes.serving)),
+                    "oracle_mode": oracle_mode,
+                    "oracle_calls": oracle_calls,
+                    "oracle_hits": oracle_hits,
+                },
+                source="modules/serving engine / step_oracle.py / io_oracle_mixin.py",
+            ))
+
+        entries.append(execution_disclosure(
+            "L4", "l4.workload_distribution_synthesis", "heuristic",
+            "请求到达与输入输出长度由 WorkloadSpec 分布合成（非线上真实 trace 逐请求回放），"
+            "closed-loop 模式下并发度对到达速率自限；prefix 命中与 MTP 接受率由设定值注入，"
+            "MoE 专家负载倾斜采用 i.i.d. 正态顺序统计量近似（Acklam/Blom）而非真实 router logits 回放",
+            affects=["ttft", "itl", "batching", "moe_expert_load"],
+            quantification={
+                "workload_mode": wl.workload_mode,
+                "workload_dist": wl.workload_dist,
+                "isl": wl.isl,
+                "osl": wl.osl,
+                "concurrencies": list(wl.concurrencies or []),
+                "qps": wl.qps,
+                "num_requests": wl.num_requests,
+                "prefix_hit_rate": wl.prefix_hit_rate,
+                "mtp_k": wl.mtp_k,
+                "mtp_alpha": wl.mtp_alpha,
+                "deployment_mode": cfg.deployment_mode,
+            },
+            source="contracts.WorkloadSpec / modules/serving/src/des_engine.py / moe_routing.py",
+        ))
+
+        comm_policy = getattr(self, "_lockstep_comm_policy", {}) or {}
+        sources = comm_policy.get("sources") if isinstance(comm_policy.get("sources"), dict) else {}
+        rt_roles = sorted(k for k, v in sources.items() if str(v) == "runtime_determined")
+        if rt_roles:
+            entries.append(execution_disclosure(
+                "L2", "l2.comm_backend_runtime_determined_placeholder", "heuristic",
+                "部分通信原语的 backend 无法从静态 L4 输入与镜像事实唯一确定，真实选择取决于推理进程启动；"
+                "锁步为该角色选取了占位候选 .co，运行期真实 backend 可能不同",
+                affects=["comm_kernel_binary", "comm_latency"],
+                quantification={
+                    "runtime_determined_roles": rt_roles,
+                    "role_backend_placeholder": {
+                        r: str((comm_policy.get("role_backend") or {}).get(r, "")) for r in rt_roles
+                    },
+                },
+                source="execution_binding.resolve_comm_backend_policy / select_comm_kernel",
+            ))
+
+        pb = _load_parallel_binding_fact(cfg)
+        if pb:
+            req = pb.get("requested") if isinstance(pb.get("requested"), dict) else {}
+            act = pb.get("activated") if isinstance(pb.get("activated"), dict) else {}
+            field_sources = dict(req.get("field_sources") or {})
+            fs_counts: Dict[str, int] = {}
+            for v in field_sources.values():
+                key = str(v or "unknown")
+                fs_counts[key] = fs_counts.get(key, 0) + 1
+            non_l4_fields = sorted(k for k, v in field_sources.items() if str(v) not in ("l4_workload", "manual_cli"))
+            entries.append(execution_disclosure(
+                "L4", "l4.parallel_and_workload_input_precedence", "heuristic",
+                "镜像提取阶段部分拓扑/负载参数并非直接来自 L4 workload 实测输入，而是回落到 manual/l3_bundle/extractor_default；"
+                "此处披露各来源字段数量与非 L4 来源字段名",
+                affects=["parallel_topology", "comm_plan", "tuning_row_match"],
+                quantification={
+                    "l4_workload_source": req.get("l4_workload_source"),
+                    "field_source_counts": fs_counts,
+                    "non_l4_fallback_fields_sample": non_l4_fields[:20],
+                    "manual_overrides": list(req.get("manual_overrides") or []),
+                },
+                source="tools/hsim_image_ingest.py derive_parallel_binding (parallel_binding.v2.requested)",
+            ))
+            ab_dim = act.get("activated_by_dim") if isinstance(act.get("activated_by_dim"), dict) else {}
+            missing_dims = [
+                d for d, info in ab_dim.items()
+                if isinstance(info, dict) and int(info.get("co_count") or 0) == 0
+            ]
+            unarch_dims = [
+                d for d, info in ab_dim.items()
+                if isinstance(info, dict) and int(info.get("co_count") or 0) > 0
+                and int(info.get("arch_matched_count") or 0) == 0
+            ]
+            if missing_dims or unarch_dims:
+                entries.append(execution_disclosure(
+                    "L4", "l4.requested_vs_activated_co_gap", "bias",
+                    "L4 requested 请求的并行维度在本次镜像提取 activated 层缺少 .co 变体（或无目标 gfx arch 匹配的 .co），"
+                    "后续仿真对这些维度只能使用跨角色/跨架构替代或占位内核",
+                    affects=["kernel_binding", "real_co_coverage"],
+                    quantification={
+                        "active_dims": req.get("active_parallel_dims"),
+                        "dims_without_co": missing_dims,
+                        "dims_without_arch_matched_co": unarch_dims,
+                        "packed_co_variant_count": act.get("packed_co_variant_count"),
+                    },
+                    source="parallel_binding.v2.activated.activated_by_dim",
+                ))
+
+        return entries
+
+    def _collect_oracle_and_lockstep_disclosures(
+        self,
+        bundle: FrameworkBundle,
+        kernel_summary: Dict[str, Any],
+        oracle: Any = None,
+    ) -> List[Dict[str, Any]]:
+        cfg = self.config
+        modes = cfg.modes
+        entries: List[Dict[str, Any]] = []
+
+        if modes.kernel_isa != "cycle":
+            entries.append(execution_disclosure(
+                "L2", "l2.kernel_isa_fast_mode", "approximation",
+                "L2 kernel_isa 运行在 fast 模式（使用快速解析/查表模型而非完整周期级真实 .co 逐指令执行）",
+                affects=["kernel_latency", "l2_hit_rate", "comm_overlap"],
+                quantification={"kernel_isa_mode": modes.kernel_isa},
+                source="modules/kernel_isa create_operator_oracle(mode=fast)",
+            ))
+        if modes.kernel_isa == "cycle" and modes.microarch != "cycle":
+            entries.append(execution_disclosure(
+                "L1", "l1.microarch_fast_mode", "approximation",
+                "L1 microarch 运行在 fast 模式（周期模型被简化或绕过），与真实 .co 的 cycle 级流水/缓存/互联模拟存在模型差",
+                affects=["kernel_latency", "memory_latency", "contention"],
+                quantification={"microarch_mode": modes.microarch, "kernel_isa_mode": modes.kernel_isa},
+                source="modules/kernel_isa / modules/microarch fast path",
+            ))
+
+        io_sim = kernel_summary.get("io_simulation") if isinstance(kernel_summary.get("io_simulation"), dict) else {}
+        io_mode = str(io_sim.get("io_mode") or cfg.io_mode or "scalar")
+        if io_mode == "scalar":
+            entries.append(execution_disclosure(
+                "L2", "l2.io_scalar_comm_model", "approximation",
+                "L2-IO 通信评估使用 scalar 模式（run_xgmi_comm 聚合标量公式：有效带宽+固定延迟），"
+                "不展开逐链路拓扑争用、流级排队与 packet 级冲突；p99 退化为与均值相等",
+                affects=["comm_latency", "comm_contention"],
+                quantification={
+                    "io_mode": io_mode,
+                    "io_algo": io_sim.get("io_algo", cfg.io_algo),
+                    "io_comm_calls": io_sim.get("io_comm_calls", 0),
+                },
+                source="modules/kernel_isa/src/io_oracle_mixin.py eval_io (fid=scalar)",
+            ))
+
+        cov = kernel_summary.get("asset_coverage") if isinstance(kernel_summary.get("asset_coverage"), dict) else {}
+        synth = int(cov.get("synthetic_ops") or 0)
+        triton = int(cov.get("triton_ops") or 0)
+        if synth or triton:
+            entries.append(execution_disclosure(
+                "L2", "l2.operator_asset_fallback_mix", "fallback",
+                "执行图算子的资产绑定并非全部为真实匹配 .co：包含 Triton/JIT 路径或合成 kernel 资产",
+                affects=["instruction_mix", "kernel_latency"],
+                quantification={
+                    "real_co_ops": cov.get("real_co_ops"),
+                    "real_co_pct": cov.get("real_co_pct"),
+                    "triton_ops": triton,
+                    "synthetic_ops": synth,
+                },
+                source="modules/kernel_isa compute_asset_coverage",
+            ))
+
+        calp = kernel_summary.get("calibration_provenance") if isinstance(kernel_summary.get("calibration_provenance"), dict) else {}
+        est_cnt = int(calp.get("estimated_count") or 0)
+        if est_cnt > 0:
+            entries.append(execution_disclosure(
+                "L1", "l1.calibration_estimated_parameters", "heuristic",
+                "L1 微架构/互联校准参数中存在非实测来源（估计值/经验默认值），未全部来自硬件实测标定",
+                affects=["memory_latency", "link_latency", "bandwidth"],
+                quantification={
+                    "measured_count": calp.get("measured_count"),
+                    "estimated_count": est_cnt,
+                    "measured_pct": calp.get("measured_pct"),
+                },
+                source="contracts.audit_calibration_provenance",
+            ))
+
+        missing_cnt = int(kernel_summary.get("missing_operator_count") or 0)
+        if missing_cnt > 0:
+            entries.append(execution_disclosure(
+                "L2", "l2.missing_operators_audit_fallback", "fallback",
+                "CFG/Comm-IR 审计发现未命中镜像真实实现的算子，使用回退资产继续仿真",
+                affects=["kernel_source", "latency"],
+                quantification={
+                    "missing_operator_count": missing_cnt,
+                    "sample_ops": list(kernel_summary.get("missing_operators") or [])[:10],
+                },
+                source="orchestrator.microscope.audit_and_fallback_operators",
+            ))
+
+        ls_summary = kernel_summary.get("lockstep_layer") if isinstance(kernel_summary.get("lockstep_layer"), dict) else {}
+        ls_tel = {}
+        if oracle is not None and hasattr(oracle, "lockstep_telemetry_summary"):
+            try:
+                ls_tel = oracle.lockstep_telemetry_summary() or {}
+            except Exception:
+                ls_tel = {}
+        if ls_tel.get("closed_loop") or int(ls_summary.get("l4_applied_steps") or 0) > 0:
+            entries.append(execution_disclosure(
+                "L4", "l4.closed_loop_lockstep_bucketing_and_caching", "sampling",
+                "L4 闭环内的 4e 锁步仅对粗粒度 token 桶运行真实锁步（decode: <=64→32、其余→128；prefill: <=512→256、其余→512），"
+                "结果按桶缓存并在同桶内跨 L4 步骤复用（cache hits 不重跑）；MoE 倾斜来自 compute_moe_routing_stats() 连续分布（已移除 1.15/1.45 二值量化），"
+                "且闭环内单次锁步默认使用 fast 微架构 fidelity 与 representative 层子集，再折算回全模型层步长",
+                affects=["l4_step_latency_feedback", "skew_feedback", "l2_residency_feedback"],
+                quantification={
+                    "token_buckets_rule": {"decode": "<=64->32, else 128", "prefill": "<=512->256, else 512"},
+                    "skew_source": "moe_routing_first_principles_continuous",
+                    "lockstep_full_grid": bool(getattr(cfg, "lockstep_full_grid", False)),
+                    "lockstep_megamoe_fused": str(getattr(cfg, "lockstep_megamoe_fused", "auto") or "auto"),
+                    "lockstep_scope": cfg.lockstep_scope,
+                    "layers_spec": cfg.lockstep_layers,
+                    "l4_lockstep_calls": ls_tel.get("l4_lockstep_calls"),
+                    "l4_lockstep_hits": ls_tel.get("l4_lockstep_hits"),
+                    "l4_applied_steps": ls_tel.get("l4_applied_steps"),
+                    "mean_step_delta_pct": ls_tel.get("mean_step_delta_pct"),
+                    "mean_heuristic_l2_stripped_us": ls_tel.get("mean_heuristic_l2_stripped_us"),
+                },
+                source="io_oracle_mixin.py _bucket_lockstep_tokens / eval_lockstep_layer_closed_loop",
+            ))
+        elif cfg.l2_warm_residency:
+            entries.append(execution_disclosure(
+                "L2", "l2.warm_residency_heuristic_discount", "heuristic",
+                "未启用 4e 闭环锁步替换 L2 驻留模型（或未触发闭环），跨算子 L2/MALL 暖缓存收益来自解析驻留折扣启发式",
+                affects=["l2_hit_rate", "kernel_latency"],
+                quantification={"l2_warm_residency": cfg.l2_warm_residency, "multi_stream_overlap": cfg.multi_stream_overlap},
+                source="io_oracle_mixin / operator_engine l2_warm_residency",
+            ))
+        return entries
+
+    def _build_execution_disclosures(
+        self,
+        bundle: Optional[FrameworkBundle],
+        kernel_summary: Dict[str, Any],
+        serving_report: ServingMetricsReport,
+        oracle: Any = None,
+    ) -> Dict[str, Any]:
+        stage_rank = {"L4": 0, "L3": 1, "L2": 2, "L1": 3}
+        provenance = getattr(bundle, "provenance", {}) if bundle is not None else {}
+        if not isinstance(provenance, dict):
+            provenance = {}
+        l3_prov_disc = provenance.get("execution_disclosures") or {}
+        merged = merge_disclosures(
+            self._collect_l4_disclosures(bundle, serving_report),
+            l3_prov_disc,
+            self._collect_oracle_and_lockstep_disclosures(bundle, kernel_summary, oracle=oracle),
+            (kernel_summary.get("lockstep_layer") or {}).get("disclosures")
+            if isinstance(kernel_summary.get("lockstep_layer"), dict) else None,
+        )
+        merged.sort(key=lambda e: stage_rank.get(str(e.get("stage") or "").upper(), 9))
+        summary = summarize_disclosures(merged)
+        summary["stages_disclosed"] = sorted(k for k, v in summary["by_stage"].items() if v > 0)
+        return summary
+
     def _finalize_report(
         self,
         out_dir: str,
@@ -373,10 +806,29 @@ class HeteroSimOrchestrator:
         fw_analysis: Dict[str, Any],
         kernel_summary: Dict[str, Any],
         serving_report: ServingMetricsReport,
+        oracle: Any = None,
+        bundle: Optional[FrameworkBundle] = None,
     ) -> E2EPipelineReport:
         cfg = self.config
         modes = cfg.modes
         sv_analysis = analyze_serving_report(serving_report)
+        exec_disc = self._build_execution_disclosures(bundle, kernel_summary, serving_report, oracle=oracle)
+        try:
+            from modules.kernel_isa.src.execution_binding import build_g3_sensitivity_envelope
+            _res0 = (serving_report.results[0] if serving_report.results else {}) or {}
+            _nom_ms = float(_res0.get("itl_mean_ms") or _res0.get("tpot_ms") or 0.0)
+            g3_env = build_g3_sensitivity_envelope(
+                exec_disc,
+                nominal_latency_ms=_nom_ms,
+                comm_fraction=0.25,
+            )
+            exec_disc["g3_sensitivity_envelope"] = g3_env
+            kernel_summary["g3_sensitivity_envelope"] = g3_env
+        except Exception:
+            pass
+        kernel_summary["execution_disclosures_summary"] = {
+            k: v for k, v in exec_disc.items() if k != "entries"
+        }
 
         if out_dir:
             p_sv = os.path.join(out_dir, "02_serving_report.json")
@@ -399,6 +851,7 @@ class HeteroSimOrchestrator:
             kernel_summary=kernel_summary,
             serving_report=serving_report.to_dict(),
             total_elapsed_s=total_elapsed,
+            execution_disclosures=exec_disc,
         )
 
         if out_dir:
@@ -466,7 +919,12 @@ class HeteroSimOrchestrator:
         )
         t_ms = time.perf_counter()
         try:
-            from .microscope import load_workload_points, run_microscope_suite, run_stage_4e_lockstep_layer
+            from .microscope import (
+                load_workload_points,
+                resolve_bundle_comm_hints,
+                run_microscope_suite,
+                run_stage_4e_lockstep_layer,
+            )
             ms_points = load_workload_points(
                 workload_points_json=str(getattr(cfg, "workload_points_json", "") or ""),
                 batch_tokens=int(getattr(cfg, "batch_tokens", 0) or 0),
@@ -538,6 +996,7 @@ class HeteroSimOrchestrator:
                         fidelity="cycle" if cfg.modes.microarch == "cycle" else "fast",
                         threads=int(getattr(cfg, "threads", 0) or 0),
                         addr_trace_path=ls_addr,
+                        comm_hints=resolve_bundle_comm_hints(bundle) or None,
                     )
                 if out_dir:
                     ms_root = os.path.join(out_dir, "microscope")
@@ -583,9 +1042,14 @@ class HeteroSimOrchestrator:
                     else ("closed_loop_4e_lockstep" if ls_closed_loop else "sidecar_lockstep_only")
                 )
                 cw_v3 = ls_rep.get("comm_window_v3")
-                if cw_v3 is None and isinstance(io_tel, dict):
-                    cw_v3 = io_tel.get("comm_window_v3")
+                if cw_v3 is None:
+                    io_sim_sum = kernel_summary.get("io_simulation")
+                    if isinstance(io_sim_sum, dict):
+                        cw_v3 = io_sim_sum.get("comm_window_v3")
                 kernel_summary["lockstep_layer"] = {
+                    "disclosures": ls_rep.get("disclosures") or {},
+                    "template_payload_summary": ls_rep.get("template_payload_summary") or {},
+                    "token_clamps": list(ls_rep.get("token_clamps") or []),
                     "closed_loop": bool(ls_closed_loop),
                     "comm_window_v3_active": bool(ls_tel.get("comm_window_v3_active", False) or bool(cw_v3)),
                     "feedback_mode": fb_mode,
@@ -695,7 +1159,8 @@ class HeteroSimOrchestrator:
         )
 
         return self._finalize_report(
-            out_dir, t_total, timings, artifacts, fw_analysis, kernel_summary, serving_report
+            out_dir, t_total, timings, artifacts, fw_analysis, kernel_summary, serving_report,
+            oracle=oracle, bundle=bundle,
         )
 
     def run_matrix(
@@ -841,7 +1306,8 @@ class HeteroSimOrchestrator:
             bundle, eff_gpu, eff_gpus, eff_out_dir, artifacts, kernel_summary, timings, merged_report, oracle=oracle
         )
         return self._finalize_report(
-            eff_out_dir, t_total, timings, artifacts, fw_analysis, kernel_summary, merged_report
+            eff_out_dir, t_total, timings, artifacts, fw_analysis, kernel_summary, merged_report,
+            oracle=oracle, bundle=bundle,
         )
 
     @staticmethod
@@ -926,6 +1392,119 @@ class HeteroSimOrchestrator:
             )
         if ks.get("manifest_error"):
             lines.append(f"- **Manifest Warning**: `{ks['manifest_error']}`")
+        ed = e2e.execution_disclosures if isinstance(getattr(e2e, "execution_disclosures", None), dict) else {}
+        if ed.get("count"):
+            bs = ed.get("by_stage") or {}
+            bsev = ed.get("by_severity") or {}
+            lines.append(
+                f"- **Execution Disclosures (偏差/启发式披露)**: 共 `{ed.get('count')}` 条 "
+                f"(L4={bs.get('L4', 0)}, L3={bs.get('L3', 0)}, L2={bs.get('L2', 0)}, L1={bs.get('L1', 0)}; "
+                f"critical={bsev.get('critical', 0)}, major={bsev.get('major', 0)}, info={bsev.get('info', 0)})，"
+                f"详见下文 **Execution Disclosures** 章节"
+            )
         lines = [ln for ln in lines if ln != "" or True]
+
+        disc_lines: List[str] = [
+            "",
+            "## Execution Disclosures — L4→L1 偏差、启发式与差额披露",
+            "",
+        ]
+        if ed and ed.get("entries") is not None:
+            bs = ed.get("by_stage") or {}
+            bk = ed.get("by_kind") or {}
+            bsev = ed.get("by_severity") or {}
+            bdir = ed.get("by_direction") or {}
+            kind_str = ", ".join(f"{k}={v}" for k, v in sorted(bk.items())) or "-"
+            disc_lines.append(
+                f"- **Schema**: `{ed.get('schema', 'hsim.execution_disclosure.v1')}` | **总数**: `{ed.get('count', 0)}`"
+            )
+            disc_lines.append(
+                f"- **按阶段**: L4=`{bs.get('L4', 0)}` / L3=`{bs.get('L3', 0)}` / L2=`{bs.get('L2', 0)}` / L1=`{bs.get('L1', 0)}`"
+            )
+            disc_lines.append(
+                f"- **按严重度**: critical=`{bsev.get('critical', 0)}` / major=`{bsev.get('major', 0)}` / info=`{bsev.get('info', 0)}`"
+                f" | **按方向**: optimistic=`{bdir.get('optimistic', 0)}` / pessimistic=`{bdir.get('pessimistic', 0)}` / uncertain=`{bdir.get('uncertain', 0)}`"
+            )
+            disc_lines.append(f"- **按类型**: `{kind_str}`")
+            disc_lines.append("")
+
+            ls_ks = ks.get("lockstep_layer") if isinstance(ks.get("lockstep_layer"), dict) else {}
+            tps = ls_ks.get("template_payload_summary") if isinstance(ls_ks.get("template_payload_summary"), dict) else None
+            if tps and (tps.get("per_kernel") or []):
+                by_mode = tps.get("by_mode") or {}
+                disc_lines.extend([
+                    "### 模板 publish/gather 差额落点（每个通信 kernel 的差额在哪里）",
+                    "",
+                    f"- 模式分布: `parametric_real_co={by_mode.get('parametric_real_co', 0)}`, "
+                    f"`real_only={by_mode.get('real_only', 0)}`, `supplement={by_mode.get('supplement', 0)}`, "
+                    f"`template_only={by_mode.get('template_only', 0)}`",
+                    f"- 汇总（各 rank 字节求和，注意口径差异）: payload=`{tps.get('total_payload_bytes_per_rank', 0)}` B, "
+                    f"real_peer(static)=`{tps.get('total_real_peer_bytes_static_basis', 0)}` B, "
+                    f"gap=`{tps.get('total_gap_bytes', 0)}` B, 模板实际插入估计=`{tps.get('total_template_data_bytes_estimate', 0)}` B",
+                    f"- ⚠️ 口径警告: {_md_escape(tps.get('basis_warning', ''))}",
+                    "",
+                    "| Kernel | Mode | Payload (B/rank) | Real peer 静态(B) | Gap (B) | 模板插入估计 (B) | Publish (lines×rep) | Gather (lines×rep) | Signal 去重 |",
+                    "| :--- | :--- | ---: | ---: | ---: | ---: | :---: | :---: | :--- |",
+                ])
+                rows = list(tps.get("per_kernel") or [])
+                for r in rows[:80]:
+                    disc_lines.append(
+                        f"| {_md_escape(r.get('name'))} | `{_md_escape(r.get('mode'))}` | {r.get('payload_bytes_per_rank', 0)} | "
+                        f"{r.get('real_peer_bytes', 0)} | {r.get('gap_bytes', 0)} | {r.get('template_data_bytes_estimate', 0)} | "
+                        f"{r.get('publish_inst_lines', 0)}×{r.get('publish_repeat', 0)} | "
+                        f"{r.get('gather_inst_lines', 0)}×{r.get('gather_repeat', 0)} | {_md_escape(r.get('signal_dedup', '-'))} |"
+                    )
+                if len(rows) > 80:
+                    disc_lines.append(f"\n（仅展示前 80/{len(rows)} 个通信 kernel，全量见 `e2e_report.json` 与 `lockstep_layer_report.json` 的 `template_payload_summary.per_kernel`。）")
+                disc_lines.append("")
+
+            entries = list(ed.get("entries") or [])
+            disc_lines.extend([
+                "### 分级偏差与启发式明细（按 L4 → L3 → L2 → L1 排序）",
+                "",
+                "| 阶段 | 严重度 | 方向 | 类型 | Code | 关键量化（节选） | 说明 | 来源 |",
+                "| :---: | :---: | :---: | :--- | :--- | :--- | :--- | :--- |",
+            ])
+            for e in entries[:200]:
+                disc_lines.append(
+                    f"| {_md_escape(e.get('stage'))} | `{_md_escape(e.get('severity', '-'))}` | `{_md_escape(e.get('direction', '-'))}` | "
+                    f"`{_md_escape(e.get('kind'))}` | `{_md_escape(e.get('code'))}` | "
+                    f"{_md_escape(_fmt_quant_compact(e.get('quantification')))} | {_md_escape(e.get('detail'))} | {_md_escape(e.get('source'))} |"
+                )
+            if len(entries) > 200:
+                disc_lines.append(f"\n（仅展示前 200/{len(entries)} 条，全量见 `e2e_report.json` 的 `execution_disclosures.entries`。）")
+            disc_lines.append("")
+
+            g3_env = ed.get("g3_sensitivity_envelope") if isinstance(ed.get("g3_sensitivity_envelope"), dict) else (
+                ks.get("g3_sensitivity_envelope") if isinstance(ks.get("g3_sensitivity_envelope"), dict) else None
+            )
+            if g3_env and (g3_env.get("axes") or []):
+                rss = g3_env.get("rss_delta_pct") or {}
+                itv = g3_env.get("interval_ms")
+                disc_lines.extend([
+                    "### G3 缺失真实硬件假设敏感性区间 ([lower, nominal, upper])",
+                    "",
+                    f"- **Basis**: `{g3_env.get('basis')}` | **RSS 区间**: `[{rss.get('lower', 0.0)}%, +{rss.get('upper', 0.0)}%]`"
+                    + (
+                        f" | **ITL/TPOT 区间**: `[{itv.get('lower')}, {itv.get('nominal')}, {itv.get('upper')}] ms`"
+                        if isinstance(itv, dict)
+                        else ""
+                    ),
+                    f"- **声明**: {_md_escape(g3_env.get('honesty_note', ''))}",
+                    "",
+                    "| 敏感性轴 | 触发披露 | 方法 | 下界 Δ% | 上界 Δ% | 说明 |",
+                    "| :--- | :--- | :--- | ---: | ---: | :--- |",
+                ])
+                for ax in g3_env.get("axes") or []:
+                    trig = ", ".join(str(x) for x in (ax.get("trigger_codes") or [])) or "-"
+                    disc_lines.append(
+                        f"| `{_md_escape(ax.get('axis'))}` | `{_md_escape(trig)}` | `{_md_escape(ax.get('method'))}` | "
+                        f"{ax.get('lower_delta_pct', 0.0)}% | +{ax.get('upper_delta_pct', 0.0)}% | {_md_escape(ax.get('detail', ''))} |"
+                    )
+                disc_lines.append("")
+        else:
+            disc_lines.extend(["- 本次运行未产生披露记录（旧版产物或空结果）。", ""])
+
+        lines.extend(disc_lines)
         lines.extend(["", format_serving_md(sv_analysis)])
         return "\n".join(lines)

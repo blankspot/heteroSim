@@ -747,12 +747,20 @@ def build_deepseek_exec_info(srt_dir=None, image=None, model="deepseek-r1-671b",
         tcompile = extract_torch_compile(src, profile, sa_defaults, launch_cmd)
         cgraph = extract_cuda_graph(src, profile, sa_defaults, launch_cmd, gpu=gpu)
         spec = extract_speculative(src, profile, sa_defaults)
+        try:
+            from .image_graph import extract_source_graph_plans as _extract_src_plans
+        except ImportError:
+            from image_graph import extract_source_graph_plans as _extract_src_plans
+        _src_plans = _extract_src_plans(srt_dir) if srt_dir else {}
         return {
             "schema": SCHEMA,
             "model": model,
             "gpu": gpu,
             "source": {"image": image or "", "srt_root": srt_dir},
             "model_structure": model_info,
+            "call_plans": (_src_plans.get("call_plans") or {}) if isinstance(_src_plans, dict) else {},
+            "call_plan_files": (_src_plans.get("call_plan_files") or {}) if isinstance(_src_plans, dict) else {},
+            "source_files": (_src_plans.get("files") or []) if isinstance(_src_plans, dict) else [],
             "kernel_inventory": kernels,
             "torch_compile": tcompile,
             "cuda_graph": cgraph,

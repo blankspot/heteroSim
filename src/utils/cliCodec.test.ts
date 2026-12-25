@@ -68,7 +68,7 @@ test('cliCodec round-trips R-01..R-07 orchestrator flags', () => {
     ...base,
     dryrun_pack_dir: 'artifacts/dryrun_dsr1',
     enable_pytorch_dryrun: true,
-    io_mode: 'flow',
+    io_mode: 'microarch',
     io_algo: 'ring',
     enable_cosim: true,
     fabric_topology: true,
@@ -86,7 +86,7 @@ test('cliCodec round-trips R-01..R-07 orchestrator flags', () => {
   const cli = formatOrchestratorCli(custom);
   assert.match(cli, /--dryrun-pack-dir/);
   assert.match(cli, /--enable-pytorch-dryrun/);
-  assert.match(cli, /--io-mode flow/);
+  assert.match(cli, /--io-mode microarch/);
   assert.match(cli, /--io-algo ring/);
   assert.match(cli, /--enable-cosim/);
   assert.match(cli, /--fabric-topology/);
@@ -103,7 +103,7 @@ test('cliCodec round-trips R-01..R-07 orchestrator flags', () => {
   const parsed = parseOrchestratorCli(cli, base, [base.profile]);
   assert.equal(parsed.config.dryrun_pack_dir, 'artifacts/dryrun_dsr1');
   assert.equal(parsed.config.enable_pytorch_dryrun, true);
-  assert.equal(parsed.config.io_mode, 'flow');
+  assert.equal(parsed.config.io_mode, 'microarch');
   assert.equal(parsed.config.io_algo, 'ring');
   assert.equal(parsed.config.enable_cosim, true);
   assert.equal(parsed.config.fabric_topology, true);
@@ -176,5 +176,18 @@ test('cliCodec round-trips full-cycle mainline flags and --preset full-cycle', (
     [base.profile]
   );
   assert.equal(noLsParsed.config.lockstep_layer, false);
+
+  const fastParsed = parseOrchestratorCli(
+    'python3 -m orchestrator run --preset full-fast',
+    presetParsed.config,
+    [base.profile]
+  );
+  assert.equal(fastParsed.config.modes.framework_graph, 'fast');
+  assert.equal(fastParsed.config.modes.kernel_isa, 'fast');
+  assert.equal(fastParsed.config.modes.microarch, 'fast');
+  assert.equal(fastParsed.config.modes.serving, 'fast');
+  assert.equal(fastParsed.config.io_mode, 'scalar');
+  assert.equal(fastParsed.config.lockstep_layer, false);
+  assert.equal(fastParsed.config.with_microscope, false);
 });
 

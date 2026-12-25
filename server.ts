@@ -1291,35 +1291,10 @@ print(json.dumps({"models": models, "gpus": gpus, "host_resources": host_resourc
           'Default maximum-fidelity pipeline: L4 DES + L3 strict DAG + L2 real .co (all loops) + L1 C++ cycle engine + 8-rank microarch IO & Co-Sim + Stage 3.5 Microscope (4b/4c/4d) + Stage 4e Lockstep (decode+prefill).',
       },
       {
-        id: 'deep-cycle',
-        label: 'Deep Cycle (No 4e)',
-        modes: { framework_graph: 'cycle', kernel_isa: 'cycle', microarch: 'cycle', serving: 'cycle' },
-        description:
-          'Cycle-mode pipeline with microarch IO, Co-Sim, fabric topology, and all-loops enabled, without Stage 3.5 Microscope (4b/4c/4d) or Stage 4e cross-layer continuous lockstep.',
-      },
-      {
-        id: 'hybrid-co',
-        label: 'Hybrid .co + DES',
-        modes: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'cycle' },
-        description: 'Real .co instruction simulation paired with full discrete-event scheduling.',
-      },
-      {
-        id: 'hybrid-co-fast-serving',
-        label: 'Hybrid .co + Fast Serving',
-        modes: { framework_graph: 'fast', kernel_isa: 'cycle', microarch: 'fast', serving: 'fast' },
-        description: 'Real AMDGPU .co disassembly via heterosim_cpu combined with fast steady-state extrapolation.',
-      },
-      {
-        id: 'fast-des',
-        label: 'Fast + DES',
-        modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'cycle' },
-        description: 'Event-driven discrete-event serving scheduler with calibrated roofline operator costs.',
-      },
-      {
         id: 'full-fast',
         label: 'Full Fast',
         modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'fast' },
-        description: 'Sub-20ms steady-state mean-field sweep for rapid hyperparameter exploration.',
+        description: 'Fastest end-to-end steady-state mean-field sweep (scalar IO, no lockstep/microscope).',
       },
     ],
     kernels: {
@@ -1649,9 +1624,7 @@ async function createServer() {
     const manifestPath = sanitizeSafeText(body.manifest_path, 256);
     const cacheJsonOverride = sanitizeSafeText(body.cache_json, 256);
     const ioMode: SimulationRequest['io_mode'] =
-      body.io_mode === 'flow' || body.io_mode === 'packet' || body.io_mode === 'microarch'
-        ? body.io_mode
-        : 'scalar';
+      body.io_mode === 'scalar' ? 'scalar' : 'microarch';
     const ALLOWED_IO_ALGOS = new Set([
       'auto',
       'ring',

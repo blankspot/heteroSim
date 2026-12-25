@@ -31,7 +31,7 @@ else:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Layer 1 (microarch) standalone runner & analyzer")
-    ap.add_argument("--mode", default="fast", choices=["cycle", "fast"], help="Simulation mode")
+    ap.add_argument("--mode", default="cycle", choices=["cycle", "fast"], help="Simulation mode")
     ap.add_argument("--arch", default="mi300x-hf", help="Architecture preset")
     ap.add_argument("--workload", default="moe-decode", help="Synthetic workload (when --trace omitted)")
     ap.add_argument("--trace", default="", help="Path to .htr trace file")

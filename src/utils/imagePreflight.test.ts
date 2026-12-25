@@ -113,6 +113,10 @@ test('evaluateImageCatalogCoverage flags missing mori_ep dispatch/combine when m
   assert.ok(report.missing_ops.some((m) => m.op_name === 'mori_ep_combine_a2a'));
   assert.equal(report.missing_ops[0].reason, 'index_only_no_packed_co');
   assert.ok((report.tier2_cmd || '').includes('model-bind'));
+  assert.ok((report.tier2_cmd || '').includes('--missing-json missing_kernels.json'));
+  assert.ok(!(report.tier2_cmd || '').includes('--missing-ops'));
+  assert.ok((report.tier2_cmd || '').includes("--from-l4 'l4_workload.json'"));
+  assert.ok(!(report.tier2_cmd || '').includes('--model deepseek-r1-671b'));
 });
 
 test('computeProgressEta computes positive point and total ETAs from completed points and point_pct', () => {

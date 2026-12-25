@@ -45,8 +45,12 @@ def create_operator_oracle(
     lockstep_scope: str = "decode",
     lockstep_layers: str = "representative",
     lockstep_addr_trace: str = "",
+    lockstep_full_grid: bool = False,
+    lockstep_megamoe_fused: str = "auto",
     lockstep_out_dir: str = "",
     lockstep_model_spec: Optional[Dict[str, Any]] = None,
+    lockstep_comm_policy: Optional[Dict[str, Any]] = None,
+    lockstep_comm_hints: Optional[Dict[str, Any]] = None,
 ):
     """Instantiate Layer 2 OperatorOracle in either `cycle` or `fast` mode."""
     m = validate_mode(mode, "kernel_isa")
@@ -68,9 +72,13 @@ def create_operator_oracle(
             lockstep_scope=str(lockstep_scope or "decode"),
             lockstep_layers=str(lockstep_layers or "representative"),
             lockstep_addr_trace=str(lockstep_addr_trace or ""),
+            lockstep_full_grid=bool(lockstep_full_grid),
+            lockstep_megamoe_fused=str(lockstep_megamoe_fused or "auto"),
             lockstep_out_dir=str(lockstep_out_dir or ""),
             lockstep_model_spec=lockstep_model_spec,
             lockstep_fidelity="cycle" if ma_mode == "cycle" else "fast",
+            lockstep_comm_policy=lockstep_comm_policy,
+            lockstep_comm_hints=lockstep_comm_hints,
         )
     return KernelSimCache(
         bin_path=bin_path,
@@ -95,8 +103,12 @@ def create_operator_oracle(
         lockstep_scope=str(lockstep_scope or "decode"),
         lockstep_layers=str(lockstep_layers or "representative"),
         lockstep_addr_trace=str(lockstep_addr_trace or ""),
+        lockstep_full_grid=bool(lockstep_full_grid),
+        lockstep_megamoe_fused=str(lockstep_megamoe_fused or "auto"),
         lockstep_out_dir=str(lockstep_out_dir or ""),
         lockstep_model_spec=lockstep_model_spec,
+        lockstep_comm_policy=lockstep_comm_policy,
+        lockstep_comm_hints=lockstep_comm_hints,
     )
 
 

@@ -495,7 +495,7 @@ export type WorkloadDist = 'fixed' | 'inferencex' | 'gamma';
 export type PrecisionOption = 'auto' | 'fp8' | 'fp4' | 'mxfp4' | 'int4' | 'bf16' | 'fp16';
 export type KvDtypeOption = 'auto' | 'fp8' | 'bf16' | 'fp16';
 export type MicroarchBackend = 'cpu' | 'gpu';
-export type IoModeOption = 'scalar' | 'flow' | 'packet' | 'microarch';
+export type IoModeOption = 'microarch' | 'scalar';
 export type DeploymentModeOption = 'colocated' | 'pd_disaggregated';
 export type LockstepScopeOption = 'decode' | 'prefill' | 'both';
 
@@ -2269,6 +2269,45 @@ export interface ImageCatalogSummary {
   server_args_count?: number;
   is_builtin?: boolean;
   extractor_version?: string;
+  model_spec?: Record<string, unknown> | null;
+  l4_workload?: Record<string, unknown> | null;
+  parallel_binding?: {
+    schema?: string;
+    gfx_arch?: string;
+    requested?: {
+      source_precedence?: string[];
+      field_sources?: Record<string, string>;
+      manual_overrides?: string[];
+      topology?: Record<string, unknown>;
+      active_parallel_dims?: string[];
+      l4_workload?: Record<string, unknown>;
+      l4_workload_field_sources?: Record<string, string>;
+      l4_workload_source?: string;
+      required_co_roles?: string[];
+    } | null;
+    activated?: {
+      gfx_arch?: string;
+      packed_co_variant_count?: number;
+      activated_by_dim?: Record<string, {
+        co_count?: number;
+        co_filenames?: string[];
+        backends?: string[];
+        arch_matched_count?: number;
+      }>;
+      tuning_rows?: Record<string, number>;
+      jit_compiled_co?: Array<Record<string, unknown>>;
+      bundle_role_coverage?: Record<string, unknown> | null;
+    } | null;
+    image_supported?: {
+      parallel_dimensions_supported?: Record<string, {
+        supported_in_image?: boolean;
+        co_variants?: string[];
+        server_args_key_count?: number;
+      }>;
+      collective_primitives?: Record<string, unknown>;
+      alltoall_primitive_present?: boolean;
+    } | null;
+  } | null;
   comm_inventory?: CommInventory | null;
   host_launch_specs?: Record<string, unknown> | null;
   ingest_diagnostics?: {

@@ -37,9 +37,9 @@ else:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Layer 4 (serving) standalone simulator & analyzer")
     ap.add_argument("--mode", default="cycle", choices=["cycle", "fast"], help="Layer 4 mode (cycle=DES, fast=steady-state)")
-    ap.add_argument("--oracle-mode", default="fast", choices=["cycle", "fast"], help="Layer 2 operator oracle mode")
-    ap.add_argument("--microarch-mode", default="fast", choices=["cycle", "fast"], help="Layer 1 microarch mode (when oracle-mode=cycle)")
-    ap.add_argument("--io-mode", default="scalar", choices=["scalar", "flow", "packet", "microarch"], help="Collective IO fidelity (scalar|flow|packet|microarch)")
+    ap.add_argument("--oracle-mode", default="cycle", choices=["cycle", "fast"], help="Layer 2 operator oracle mode")
+    ap.add_argument("--microarch-mode", default="cycle", choices=["cycle", "fast"], help="Layer 1 microarch mode (when oracle-mode=cycle)")
+    ap.add_argument("--io-mode", default="microarch", choices=["microarch", "scalar"], help="Collective IO fidelity (microarch|scalar)")
     ap.add_argument("--io-algo", default="auto", help="Collective algorithm (auto, ring, tree, rhd, oneshot, twoshot, hierarchical, sharp, autotune)")
     ap.add_argument("--enable-cosim", action="store_true", help="Enable L1 compute+IO co-simulation overlap")
     ap.add_argument("--fabric-topology", action="store_true", help="Enable multi-hop fabric topology routing in L1-memio")
@@ -72,7 +72,7 @@ def main(argv=None) -> int:
         bundle = FrameworkBundle.from_json(args.bundle)
     else:
         bundle = build_framework_bundle(
-            mode="fast",
+            mode=args.mode,
             profile=args.profile,
             model=args.model,
             gpu=args.gpu,
