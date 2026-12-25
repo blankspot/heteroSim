@@ -25,6 +25,7 @@ from .gpu_registry import default_co_dir, resolve_co_path
 from .hsaco_meta import parse_hsaco_metadata, summarize_hsaco_meta
 from .isa_extractor import (
     emit_htr,
+    infer_memory_pattern_profile,
     inspect_co_primary_loop,
     parse_co_file_cached,
 )
@@ -1443,6 +1444,50 @@ def extract_kernel_cfg(
 
     real_lds_bytes = int(meta.get("lds_bytes", 0)) or int(hsaco_summary.get("lds_bytes", 0))
 
+    def _ops_to_disasm_lines(ir_ops: List[Dict[str, Any]]) -> List[str]:
+        out_lines: List[str] = []
+        for o in ir_ops:
+            op_n = str(o.get("op", ""))
+            if op_n in ("LDS", "LDS_ATOMIC"):
+                w = str(o.get("width", "b32")).lower()
+                st = int(o.get("stride", 1) or 1)
+                mn = (
+                    "ds_read_b128" if w == "r128"
+                    else "ds_write_b128" if w == "w128"
+                    else "ds_read_b64" if w == "b64"
+                    else "ds_read_b32"
+                )
+                extra = f" stride={st}" if st > 1 else ""
+                if o.get("pattern"):
+                    extra += f" pattern={o['pattern']}"
+                out_lines.append(f"{mn} v{max(0, int(o.get('dst', 0)))}, v{max(0, int(o.get('s0', 0)))}{extra}")
+            elif op_n in ("LD", "ASYNC", "ATOMIC"):
+                dst_r = int(o.get("dst", -1))
+                s0_r = int(o.get("s0", -1))
+                extra = f" pattern={o['pattern']}" if o.get("pattern") else ""
+                out_lines.append(f"LD 0x{int(o.get('imm_off', 0)):x} {int(o.get('nlines', 1))} {dst_r} {s0_r} -1{extra}")
+            elif op_n == "ST":
+                s0_r = int(o.get("s0", -1))
+                s1_r = int(o.get("s1", -1))
+                extra = f" pattern={o['pattern']}" if o.get("pattern") else ""
+                out_lines.append(f"ST 0x{int(o.get('imm_off', 0)):x} {int(o.get('nlines', 1))} {s0_r} {s1_r}{extra}")
+        return out_lines
+
+    mem_source_hints: Optional[Dict[str, Any]] = None
+    k_name_str = str(meta.get("kernel_name", os.path.basename(resolved)) or "")
+    if image_catalog_dir:
+        try:
+            from .kernel_store import KernelStore
+            ks_pat = KernelStore.load(image_catalog_dir, include_builtin=False)
+            mem_source_hints = ks_pat.lookup_kernel_memory_pattern(k_name_str) or ks_pat.lookup_kernel_memory_pattern(os.path.basename(resolved))
+        except Exception:
+            mem_source_hints = None
+    memory_pattern_profile = infer_memory_pattern_profile(
+        k_name_str,
+        disasm_lines=_ops_to_disasm_lines(ops),
+        source_hints=mem_source_hints,
+    )
+
     comm_ir = annotate_cfg_with_comm_ir(
         blocks,
         edges,
@@ -1652,6 +1697,7 @@ def extract_kernel_cfg(
         "edges": edges,
         "kernarg_metadata": hsaco_summary,
         "comm_ir": comm_ir,
+        "memory_pattern_profile": memory_pattern_profile,
         "l1_overlay": l1_overlay,
         "l1_error": l1_error,
         "htr_preview": {

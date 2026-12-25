@@ -2055,8 +2055,473 @@ def parse_co_file_cached(
     return res
 
 
+_VALID_LDS_WIDTHS = ("b32", "b64", "r128", "w128")
+_MEM_PAT_GATHER_RE = re.compile(r"^gather\s*[:(]\s*(-?\d+)\s*\)?$", re.IGNORECASE)
+_DISASM_LOAD_RE = re.compile(
+    r"\b(?:global|flat|buffer|scratch)_load(?:_[a-z0-9]+)?\b", re.IGNORECASE
+)
+_DISASM_STORE_RE = re.compile(
+    r"\b(?:global|flat|buffer|scratch)_store(?:_[a-z0-9]+)?\b", re.IGNORECASE
+)
+_DISASM_DS_RE = re.compile(r"\bds_(?:read|write)[a-z0-9_]*\b", re.IGNORECASE)
+_DISASM_TACT_RE = re.compile(
+    r"\bv_(?:lshlrev|lshl|mul|mad|fma|add|mov|or|and|xor|bfe|bfi)[a-z0-9_]*\b",
+    re.IGNORECASE,
+)
+_DISASM_VGPR_RANGE_RE = re.compile(r"\bv(?:\[(\d+):(\d+)\]|(\d+))\b", re.IGNORECASE)
+_STRIDE_KV_RE = re.compile(r"\bstride=(\d+)\b", re.IGNORECASE)
+_PAT_KV_RE = re.compile(r"\bpattern=(coalesced|strided|broadcast|gather(?:\(-?\d+\)|:-?\d+)?)\b", re.IGNORECASE)
+
+
+def _clamp_gather_k(k):
+    """Clamp gather(K) cacheline count to [1, 63] matching hsim_trace.h:71."""
+    try:
+        kv = int(k)
+    except (TypeError, ValueError):
+        kv = 16
+    return max(1, min(63, kv))
+
+
+def _normalize_mem_pattern(raw, default_gather_k=16):
+    """Normalize a memory pattern string to canonical HTR syntax."""
+    if raw is None:
+        return "coalesced"
+    s = str(raw).strip().lower()
+    if s in ("", "coalesced", "linear", "seq", "sequential"):
+        return "coalesced"
+    if s == "strided":
+        return "strided"
+    if s == "broadcast":
+        return "broadcast"
+    if s == "gather":
+        return f"gather({_clamp_gather_k(default_gather_k)})"
+    m = _MEM_PAT_GATHER_RE.match(s)
+    if m:
+        return f"gather({_clamp_gather_k(int(m.group(1)))})"
+    return "coalesced"
+
+
+def _vgpr_nums(text):
+    out = set()
+    for m in _DISASM_VGPR_RANGE_RE.finditer(text):
+        if m.group(1) is not None and m.group(2) is not None:
+            lo, hi = int(m.group(1)), int(m.group(2))
+            if hi >= lo and (hi - lo) <= 16:
+                out.update(range(lo, hi + 1))
+        elif m.group(3) is not None:
+            out.add(int(m.group(3)))
+    return out
+
+
+def _mem_pattern_attrs(profile, op_kind, existing_mods=()):
+    """Return extra HTR attributes (`pattern=...` and optional `stride=...`) when non-default."""
+    if not isinstance(profile, dict):
+        return ""
+    if op_kind in ("LD", "ASYNC", "ATOMIC"):
+        pat = _normalize_mem_pattern(profile.get("global_load_pattern", "coalesced"))
+        stride = int(profile.get("load_stride_lines") or 1)
+    elif op_kind == "ST":
+        pat = _normalize_mem_pattern(profile.get("global_store_pattern", "coalesced"))
+        stride = int(profile.get("store_stride_lines") or 1)
+    elif op_kind in ("LDS", "LDS_ATOMIC"):
+        pat = _normalize_mem_pattern(profile.get("lds_pattern", "coalesced"))
+        stride = 1
+    else:
+        return ""
+    parts = []
+    if pat != "coalesced":
+        parts.append(f"pattern={pat}")
+    if pat == "strided" and stride > 1 and op_kind in ("LD", "ASYNC", "ATOMIC", "ST"):
+        if not any(str(m).startswith("stride=") for m in existing_mods):
+            parts.append(f"stride={stride}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def format_addrtable_line(pc: int, addrs: list[int], peer: int | None = None) -> str:
+    """Emit HTR `ADDRTABLE pc=<hex> [peer=<gpu>] <addr0> ...` matching `hsim_trace.h:790-820`."""
+    if not addrs:
+        raise ValueError("ADDRTABLE requires at least one address")
+    pc_u32 = int(pc) & 0xFFFFFFFF
+    parts = ["ADDRTABLE", f"pc=0x{pc_u32:x}"]
+    if peer is not None and int(peer) >= 0:
+        parts.append(f"peer={int(peer)}")
+    for a in addrs:
+        parts.append(f"0x{int(a) & 0xFFFFFFFFFFFFFFFF:x}")
+    return " ".join(parts)
+
+
+def infer_memory_pattern_profile(
+    kernel_name: str,
+    disasm_lines: list[str] | None = None,
+    source_hints: dict | None = None,
+) -> dict:
+    """Infer HTR P2 memory access pattern profile from kernel name, disassembly, and source hints.
+
+    Returns a dictionary aligned with `image_catalog v2` `memory_patterns.entries[]`:
+      - `kernel_id`, `global_load_pattern`, `global_store_pattern`
+      - `load_stride_lines`, `store_stride_lines`
+      - `lds_width` (`b32`|`b64`|`r128`|`w128`), `lds_pattern`
+      - `lds_xor_swizzle` (bool), `weight_preshuffle` (bool)
+      - `kv_layout` (`paged_5d_kv`|`mla_compressed_kv`|None)
+      - `addr_table_ref` (str)
+      - `confidence` (`"source_verified"` | `"disasm_heuristic"`)
+    """
+    kname = str(kernel_name or "")
+    klow = kname.lower()
+    hints = source_hints if isinstance(source_hints, dict) else {}
+    lines = [str(ln) for ln in (disasm_lines or []) if ln is not None]
+    joined_low = "\n".join(lines).lower()
+
+    has_verified_hint = any(
+        k in hints and hints[k] is not None
+        for k in (
+            "global_load_pattern",
+            "global_store_pattern",
+            "lds_pattern",
+            "lds_width",
+            "lds_xor_swizzle",
+            "weight_preshuffle",
+            "kv_layout",
+            "load_stride_lines",
+            "store_stride_lines",
+            "gather_k",
+        )
+    )
+    if hints.get("confidence") in ("source_verified", "disasm_heuristic"):
+        confidence = str(hints["confidence"])
+    else:
+        confidence = "source_verified" if has_verified_hint else "disasm_heuristic"
+
+    # Optional explicit gather_k hint (clamped 1..63)
+    hint_gather_k = _clamp_gather_k(hints["gather_k"]) if hints.get("gather_k") is not None else 16
+
+    # --- 1. Scan disassembly lines for address-source & LDS cues ---
+    tainted_vgprs = set()
+    has_dep_load = False
+    has_dep_store = False
+    has_strided_load = False
+    has_strided_store = False
+    has_broadcast_load = False
+    has_any_global_load = False
+    has_vgpr_global_load = False
+    has_xor_swizzle_disasm = False
+    has_lds_strided_disasm = False
+    has_lds_broadcast_disasm = False
+    disasm_load_pat = None
+    disasm_store_pat = None
+    disasm_lds_pat = None
+    disasm_load_stride = None
+    disasm_store_stride = None
+    lds_widths_seen = set()
+    stride_tainted = {}  # vgpr -> int stride
+
+    for raw_ln in lines:
+        s = raw_ln.strip()
+        if not s:
+            continue
+        low = s.lower()
+
+        if (
+            "v_xor_b32" in low
+            or "s_xor_b32" in low
+            or "xor_swizzle" in low
+            or "swizzle_byte_offset" in low
+            or "ds_xor" in low
+            or re.search(r"\^\s*\(?\s*[a-z_][a-z0-9_]*\s*>>", low)
+        ):
+            has_xor_swizzle_disasm = True
+
+        # Track LDS widths and explicit patterns/strides
+        if "ds_read_b128" in low or "ds_read2_b64" in low or re.search(r"\br128\b", low):
+            lds_widths_seen.add("r128")
+        if "ds_write_b128" in low or "ds_write2_b64" in low or re.search(r"\bw128\b", low):
+            lds_widths_seen.add("w128")
+        if "ds_read_b64" in low or "ds_write_b64" in low or re.search(r"\bb64\b", low):
+            lds_widths_seen.add("b64")
+        if "ds_read_b32" in low or "ds_write_b32" in low or re.search(r"\bb32\b", low):
+            lds_widths_seen.add("b32")
+
+        m_pat = _PAT_KV_RE.search(s)
+        m_str = _STRIDE_KV_RE.search(s)
+        parsed_stride = int(m_str.group(1)) if m_str else None
+
+        if _DISASM_DS_RE.search(low) or low.startswith(("lds ", "lds_atomic ")):
+            if m_pat:
+                disasm_lds_pat = _normalize_mem_pattern(m_pat.group(1), default_gather_k=hint_gather_k)
+            if parsed_stride is not None and parsed_stride > 1:
+                has_lds_strided_disasm = True
+            elif "broadcast" in low:
+                has_lds_broadcast_disasm = True
+            elif "strided" in low or "bank_conflict" in low:
+                has_lds_strided_disasm = True
+            else:
+                # Detect power-of-2 offset stride on ds_read2/ds_write2
+                m_o0 = re.search(r"\boffset0:(\d+)", low)
+                m_o1 = re.search(r"\boffset1:(\d+)", low)
+                if m_o0 and m_o1:
+                    d = abs(int(m_o1.group(1)) - int(m_o0.group(1)))
+                    if d >= 2 and (d & (d - 1)) == 0:
+                        has_lds_strided_disasm = True
+                # Detect DS address fed by strided VGPR
+                src_vgprs = _vgpr_nums(s.split(",", 1)[0] if "ds_write" in low else s)
+                if any(stride_tainted.get(v, 1) >= 2 for v in src_vgprs):
+                    has_lds_strided_disasm = True
+            continue
+
+        # Global / flat / buffer / HTR loads
+        if _DISASM_LOAD_RE.search(low) or low.startswith("ld "):
+            has_any_global_load = True
+            if m_pat:
+                disasm_load_pat = _normalize_mem_pattern(m_pat.group(1), default_gather_k=hint_gather_k)
+            if parsed_stride is not None and parsed_stride > 1:
+                has_strided_load = True
+                disasm_load_stride = parsed_stride
+            parts = [p.strip() for p in re.split(r"[,]", s)]
+            if _DISASM_LOAD_RE.search(low) and len(parts) >= 2:
+                dst_part = parts[0].split()[-1] if parts[0].split() else ""
+                addr_part = parts[1]
+                saddr_part = parts[2] if len(parts) >= 3 else ""
+                addr_vs = _vgpr_nums(addr_part)
+                if addr_vs:
+                    has_vgpr_global_load = True
+                    if addr_vs & tainted_vgprs:
+                        has_dep_load = True
+                    for v in addr_vs:
+                        st_v = stride_tainted.get(v, 1)
+                        if st_v >= 2:
+                            has_strided_load = True
+                            disasm_load_stride = max(disasm_load_stride or 1, st_v)
+                elif addr_part.lower() in ("off", "0", "0x0") or re.search(r"\bs(?:\[\d+:\d+\]|\d+)\b", saddr_part):
+                    has_broadcast_load = True
+                tainted_vgprs.update(_vgpr_nums(dst_part))
+            elif low.startswith("ld "):
+                toks = s.split()
+                if len(toks) >= 5:
+                    try:
+                        dst_r = int(toks[3])
+                        s0_r = int(toks[4])
+                        if 0 <= s0_r < 256:
+                            has_vgpr_global_load = True
+                            if s0_r in tainted_vgprs:
+                                has_dep_load = True
+                            if stride_tainted.get(s0_r, 1) >= 2:
+                                has_strided_load = True
+                        elif s0_r >= 512:
+                            has_broadcast_load = True
+                        if 0 <= dst_r < 256:
+                            tainted_vgprs.add(dst_r)
+                    except ValueError:
+                        pass
+            continue
+
+        # Global / flat / buffer / HTR stores
+        if _DISASM_STORE_RE.search(low) or low.startswith("st "):
+            if m_pat:
+                disasm_store_pat = _normalize_mem_pattern(m_pat.group(1), default_gather_k=hint_gather_k)
+            if parsed_stride is not None and parsed_stride > 1:
+                has_strided_store = True
+                disasm_store_stride = parsed_stride
+            parts = [p.strip() for p in re.split(r"[,]", s)]
+            if _DISASM_STORE_RE.search(low) and len(parts) >= 2:
+                addr_vs = _vgpr_nums(parts[0].split()[-1] if parts[0].split() else "")
+                if addr_vs & tainted_vgprs:
+                    has_dep_store = True
+                for v in addr_vs:
+                    st_v = stride_tainted.get(v, 1)
+                    if st_v >= 2:
+                        has_strided_store = True
+                        disasm_store_stride = max(disasm_store_stride or 1, st_v)
+            continue
+
+        # VALU propagation for dependent-load taint and constant-stride detection
+        if _DISASM_TACT_RE.search(low):
+            parts = [p.strip() for p in re.split(r"[,]", s)]
+            if len(parts) >= 2:
+                dst_tok = parts[0].split()[-1] if parts[0].split() else ""
+                dst_vs = _vgpr_nums(dst_tok)
+                src_text = " ".join(parts[1:])
+                src_vs = _vgpr_nums(src_text)
+                if src_vs & tainted_vgprs:
+                    tainted_vgprs.update(dst_vs)
+                # Detect stride shift/multiply by constant >= 2
+                mnem_l = parts[0].split()[0].lower() if parts[0].split() else ""
+                if "lshl" in mnem_l:
+                    m_imm = re.search(r"\b(0x[0-9a-f]+|\d+)\b", parts[1])
+                    if m_imm:
+                        sh = int(m_imm.group(1), 0)
+                        if 1 <= sh <= 8:
+                            st_val = 1 << sh
+                            for dv in dst_vs:
+                                stride_tainted[dv] = max(stride_tainted.get(dv, 1), st_val)
+                elif "mul" in mnem_l:
+                    for p in parts[1:]:
+                        ps = p.strip()
+                        if re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", ps):
+                            mv = int(ps, 0)
+                            if mv >= 2:
+                                for dv in dst_vs:
+                                    stride_tainted[dv] = max(stride_tainted.get(dv, 1), min(64, mv))
+                elif src_vs:
+                    inherited = max((stride_tainted.get(sv, 1) for sv in src_vs), default=1)
+                    if inherited >= 2:
+                        for dv in dst_vs:
+                            stride_tainted[dv] = max(stride_tainted.get(dv, 1), inherited)
+
+    # --- 2. Resolve layout flags ---
+    if "weight_preshuffle" in hints and hints["weight_preshuffle"] is not None:
+        weight_preshuffle = bool(hints["weight_preshuffle"])
+    else:
+        weight_preshuffle = any(
+            tok in klow or tok in joined_low
+            for tok in (
+                "preshuffle", "bpreshuffle", "b_preshuffle", "w_shuffle",
+                "shuffled_weight", "shuffle_weight", "n_16_k_32",
+            )
+        )
+
+    if "kv_layout" in hints:
+        kv_layout = hints["kv_layout"]
+    elif any(
+        tok in klow or tok in joined_low
+        for tok in ("mla_compressed", "compressed_kv", "kv_lora", "qk_rope", "absorbed_mla", "decode_mla", "mla")
+    ):
+        kv_layout = "mla_compressed_kv"
+    elif any(
+        tok in klow or tok in joined_low
+        for tok in ("paged_5d", "paged_kv", "5d_kv", "paged_attention", "paged_attn", "block_table", "paged")
+    ):
+        kv_layout = "paged_5d_kv"
+    else:
+        kv_layout = None
+
+    explicit_unswizzled = any(
+        tok in klow or tok in joined_low
+        for tok in ("unswizzle", "unswizzled", "no_swizzle", "without_swizzle")
+    )
+    if "lds_xor_swizzle" in hints and hints["lds_xor_swizzle"] is not None:
+        lds_xor_swizzle = bool(hints["lds_xor_swizzle"])
+    else:
+        lds_xor_swizzle = (
+            not explicit_unswizzled
+            and (
+                has_xor_swizzle_disasm
+                or "xor_swizzle" in klow
+                or "swizzle" in klow
+                or "swizzle_byte_offset" in joined_low
+            )
+        )
+
+    # --- 3. Resolve LDS width & pattern ---
+    if hints.get("lds_width") and str(hints["lds_width"]).lower() in _VALID_LDS_WIDTHS:
+        lds_width = str(hints["lds_width"]).lower()
+    elif "r128" in lds_widths_seen:
+        lds_width = "r128"
+    elif "w128" in lds_widths_seen:
+        lds_width = "w128"
+    elif "b64" in lds_widths_seen:
+        lds_width = "b64"
+    else:
+        lds_width = "b32"
+
+    if hints.get("lds_pattern") is not None:
+        lds_pattern = _normalize_mem_pattern(hints["lds_pattern"], default_gather_k=hint_gather_k)
+    elif lds_xor_swizzle:
+        lds_pattern = "coalesced"
+    elif disasm_lds_pat is not None:
+        lds_pattern = disasm_lds_pat
+    elif has_lds_broadcast_disasm:
+        lds_pattern = "broadcast"
+    elif has_lds_strided_disasm or (
+        explicit_unswizzled
+        or (
+            not lds_xor_swizzle
+            and any(tok in klow for tok in ("transpose", "bank_conflict", "strided"))
+        )
+    ):
+        lds_pattern = "strided"
+    else:
+        lds_pattern = "coalesced"
+
+    # --- 4. Resolve global load/store patterns & strides ---
+    is_moe_gather = any(
+        tok in klow or tok in joined_low
+        for tok in (
+            "moe_align", "permute", "unpermute", "topk_ids", "token_gather",
+            "fmoe", "moe_s1", "stage1", "ep_dispatch", "ep_combine",
+        )
+    )
+    if hints.get("global_load_pattern") is not None:
+        global_load_pattern = _normalize_mem_pattern(
+            hints["global_load_pattern"], default_gather_k=hint_gather_k
+        )
+    elif disasm_load_pat is not None:
+        global_load_pattern = disasm_load_pat
+    elif has_dep_load:
+        global_load_pattern = f"gather({hint_gather_k})"
+    elif is_moe_gather:
+        global_load_pattern = f"gather({hint_gather_k})"
+    elif kv_layout == "paged_5d_kv":
+        global_load_pattern = f"gather({hint_gather_k})"
+    elif kv_layout == "mla_compressed_kv":
+        kv_k = hint_gather_k if hints.get("gather_k") is not None else 8
+        global_load_pattern = f"gather({_clamp_gather_k(kv_k)})"
+    elif has_any_global_load and has_broadcast_load and not has_vgpr_global_load:
+        global_load_pattern = "broadcast"
+    elif has_strided_load and not weight_preshuffle:
+        global_load_pattern = "strided"
+    elif weight_preshuffle:
+        global_load_pattern = "coalesced"
+    elif any(tok in klow for tok in ("broadcast", "bias_only", "scale_load")):
+        global_load_pattern = "broadcast"
+    else:
+        global_load_pattern = "coalesced"
+
+    if hints.get("global_store_pattern") is not None:
+        global_store_pattern = _normalize_mem_pattern(
+            hints["global_store_pattern"], default_gather_k=hint_gather_k
+        )
+    elif disasm_store_pat is not None:
+        global_store_pattern = disasm_store_pat
+    elif has_dep_store:
+        global_store_pattern = f"gather({hint_gather_k})"
+    elif has_strided_store:
+        global_store_pattern = "strided"
+    else:
+        global_store_pattern = "coalesced"
+
+    if hints.get("load_stride_lines") is not None:
+        load_stride_lines = max(1, int(hints["load_stride_lines"]))
+    elif global_load_pattern == "strided":
+        load_stride_lines = max(2, int(disasm_load_stride or 2))
+    else:
+        load_stride_lines = 1
+
+    if hints.get("store_stride_lines") is not None:
+        store_stride_lines = max(1, int(hints["store_stride_lines"]))
+    elif global_store_pattern == "strided":
+        store_stride_lines = max(2, int(disasm_store_stride or 2))
+    else:
+        store_stride_lines = 1
+
+    return {
+        "kernel_id": kname,
+        "global_load_pattern": global_load_pattern,
+        "global_store_pattern": global_store_pattern,
+        "load_stride_lines": load_stride_lines,
+        "store_stride_lines": store_stride_lines,
+        "lds_width": lds_width,
+        "lds_pattern": lds_pattern,
+        "lds_xor_swizzle": lds_xor_swizzle,
+        "weight_preshuffle": weight_preshuffle,
+        "kv_layout": kv_layout,
+        "addr_table_ref": str(hints.get("addr_table_ref") or ""),
+        "confidence": confidence,
+    }
+
+
 def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocprof=None,
-             sharing_mode="private", grid_dim=(0, 1, 1), compact=False, peer_attr=False):
+             sharing_mode="private", grid_dim=(0, 1, 1), compact=False, peer_attr=False,
+             emit_mem_pattern=False, memory_pattern=None):
     """Materialize `.htr` with independent physical tensor regions (grounded in rocprofv3 allocations
     when available), CFG labels/branches, and optional inline dynamic ADDRSTREAM.
 
@@ -2064,6 +2529,15 @@ def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocp
     emits a single `TEMPLATE w0` block and per-wave `WAVE_FROM w0` lines that expand to the
     exact bit-identical instruction stream and physical addresses inside `hsim_trace.h`.
     """
+    mem_pat_profile = None
+    if emit_mem_pattern or memory_pattern is not None:
+        if isinstance(memory_pattern, dict):
+            mem_pat_profile = memory_pattern
+        else:
+            mem_pat_profile = infer_memory_pattern_profile(meta.get("kernel_name", ""))
+    lds_width_override = ""
+    if mem_pat_profile and str(mem_pat_profile.get("lds_width") or "").lower() in _VALID_LDS_WIDTHS:
+        lds_width_override = str(mem_pat_profile["lds_width"]).lower()
     vgprs = meta["vgprs"]
     sgprs = meta.get("sgprs", 0)
     lds = meta["lds_bytes"]
@@ -2156,8 +2630,13 @@ def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocp
                         extra += f" s1w={ins['s1w']}"
                     if ins.get("s2w", 1) > 1:
                         extra += f" s2w={ins['s2w']}"
+                    if mem_pat_profile is not None:
+                        extra += _mem_pattern_attrs(mem_pat_profile, op)
+                    elif ins.get("pattern"):
+                        extra += f" pattern={_normalize_mem_pattern(ins['pattern'])}"
+                    w_tok = lds_width_override or ins["width"]
                     extra += _pc_bytes(ins)
-                    f.write(f"{op} {ins['stride']} {ins['dst']} {ins['s0']} {ins['s1']} {ins['width']}{extra}\n")
+                    f.write(f"{op} {ins['stride']} {ins['dst']} {ins['s0']} {ins['s1']} {w_tok}{extra}\n")
                 elif op in ("LD", "ATOMIC", "ST", "ASYNC"):
                     # grp=0: default private cta_off; grp=1/2: sharing-mode axis offsets
                     grp = 0
@@ -2177,19 +2656,20 @@ def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocp
                     srd_base = 0x10000000 + (ins["srd_id"] * 0x04000000)
                     base_addr = srd_base + ins["imm_off"]
                     mods = " ".join(ins["mods"])
+                    pat_attr = _mem_pattern_attrs(mem_pat_profile, op, ins["mods"]) if mem_pat_profile is not None else (f" pattern={_normalize_mem_pattern(ins['pattern'])}" if ins.get("pattern") else "")
                     pb = _pc_bytes(ins)
                     grp_attr = f" grp={grp}" if grp != 0 else ""
                     if op in ("LD", "ATOMIC"):
                         dw_attr = f" dw={ins['dw']}" if ins.get("dw", 1) > 1 else ""
                         f.write(f"{op} 0x{base_addr:x} {ins['nlines']} {ins['dst']} {ins['s0']} {ins['s1']}"
-                                + (f" {mods}" if mods else "") + dw_attr + grp_attr + pb + "\n")
+                                + (f" {mods}" if mods else "") + dw_attr + grp_attr + pat_attr + pb + "\n")
                     elif op == "ST":
                         sw_attr = f" s0w={ins['s0w']}" if ins.get("s0w", 1) > 1 else ""
                         f.write(f"ST 0x{base_addr:x} {ins['nlines']} {ins['s0']} {ins['s1']}"
-                                + (f" {mods}" if mods else "") + sw_attr + grp_attr + pb + "\n")
+                                + (f" {mods}" if mods else "") + sw_attr + grp_attr + pat_attr + pb + "\n")
                     else:
                         f.write(f"ASYNC 0x{base_addr:x} {ins['nlines']}"
-                                + (f" {mods}" if mods else "") + grp_attr + pb + "\n")
+                                + (f" {mods}" if mods else "") + grp_attr + pat_attr + pb + "\n")
                 elif op == "WAITCNT":
                     vs = ins.get("vs", -1)
                     pb = _pc_bytes(ins)
@@ -2303,8 +2783,13 @@ def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocp
                                 extra += f" s1w={ins['s1w']}"
                             if ins.get("s2w", 1) > 1:
                                 extra += f" s2w={ins['s2w']}"
+                            if mem_pat_profile is not None:
+                                extra += _mem_pattern_attrs(mem_pat_profile, op)
+                            elif ins.get("pattern"):
+                                extra += f" pattern={_normalize_mem_pattern(ins['pattern'])}"
+                            w_tok = lds_width_override or ins["width"]
                             extra += _pc_bytes(ins)
-                            f.write(f"{op} {ins['stride']} {ins['dst']} {ins['s0']} {ins['s1']} {ins['width']}{extra}\n")
+                            f.write(f"{op} {ins['stride']} {ins['dst']} {ins['s0']} {ins['s1']} {w_tok}{extra}\n")
                         elif op in ("LD", "ATOMIC", "ST", "ASYNC"):
                             tgt_gpu = (g + ins["peer_off"]) % gpus if ins["peer_off"] else g
                             eff_cta_off = cta_off
@@ -2345,18 +2830,19 @@ def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocp
                                 addr &= va_mask
                                 peer_str = f" peer={eff_gpu}"
                             mods = " ".join(ins["mods"])
+                            pat_attr = _mem_pattern_attrs(mem_pat_profile, op, ins["mods"]) if mem_pat_profile is not None else (f" pattern={_normalize_mem_pattern(ins['pattern'])}" if ins.get("pattern") else "")
                             pb = _pc_bytes(ins)
                             if op in ("LD", "ATOMIC"):
                                 dw_attr = f" dw={ins['dw']}" if ins.get("dw", 1) > 1 else ""
                                 f.write(f"{op} 0x{addr:x} {ins['nlines']} {ins['dst']} {ins['s0']} {ins['s1']}"
-                                        + (f" {mods}" if mods else "") + dw_attr + peer_str + pb + "\n")
+                                        + (f" {mods}" if mods else "") + dw_attr + peer_str + pat_attr + pb + "\n")
                             elif op == "ST":
                                 sw_attr = f" s0w={ins['s0w']}" if ins.get("s0w", 1) > 1 else ""
                                 f.write(f"ST 0x{addr:x} {ins['nlines']} {ins['s0']} {ins['s1']}"
-                                        + (f" {mods}" if mods else "") + sw_attr + peer_str + pb + "\n")
+                                        + (f" {mods}" if mods else "") + sw_attr + peer_str + pat_attr + pb + "\n")
                             else:
                                 f.write(f"ASYNC 0x{addr:x} {ins['nlines']}"
-                                        + (f" {mods}" if mods else "") + peer_str + pb + "\n")
+                                        + (f" {mods}" if mods else "") + peer_str + pat_attr + pb + "\n")
                         elif op == "WAITCNT":
                             vs = ins.get("vs", -1)
                             pb = _pc_bytes(ins)

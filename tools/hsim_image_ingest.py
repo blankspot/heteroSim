@@ -7448,6 +7448,9 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
                 model_spec=model_spec,
                 launch_cmd=str(getattr(args, "launch_cmd", "") or ""),
                 max_cos=int(getattr(args, "max_cos", 256)),
+                framework=str(getattr(args, "framework", "auto") or "auto"),
+                gpu_backend=str(getattr(args, "gpu_backend", "auto") or "auto"),
+                explicit_arch=str(getattr(args, "arch", "") or "").strip(),
             )
             if out_abs.lower().endswith(".json"):
                 with open(os.path.join(staging, "image_catalog.json"), "r", encoding="utf-8") as _cf:
@@ -7507,6 +7510,19 @@ def _infer_host_meta(filename: str, symbol: str = "", default_arch: str = "") ->
         return {"arch": default_arch or "shared", "role": role, "precision": "fp8", "tile_m": 0, "tile_n": 0, "tile_k": 0, "split_k": False, "head_dim": 0, "q_seqlen": 0, "gqa_ratio": 0}
 
 
+def _load_ingest_adapters():
+    """Import sibling `ingest_adapters` module cleanly for script and package invocations."""
+    try:
+        from tools import ingest_adapters as _ia
+        return _ia
+    except Exception:
+        _tools_dir = os.path.dirname(os.path.abspath(__file__))
+        if _tools_dir not in sys.path:
+            sys.path.insert(0, _tools_dir)
+        import ingest_adapters as _ia
+        return _ia
+
+
 def _scan_local_rootfs(
     rootfs: str,
     out_dir: str,
@@ -7518,7 +7534,34 @@ def _scan_local_rootfs(
     model_spec: Optional[Dict[str, Any]] = None,
     launch_cmd: str = "",
     max_cos: int = 256,
+    framework: str = "auto",
+    gpu_backend: str = "auto",
+    explicit_arch: str = "",
 ) -> None:
+    fw_req = str(framework or "auto").lower().strip()
+    be_req = str(gpu_backend or "auto").lower().strip()
+    if fw_req != "sglang" or be_req != "amdgcn":
+        _ia = _load_ingest_adapters()
+        _arch_hint = explicit_arch or (arch if str(arch or "").lower().startswith("sm_") else "auto")
+        det_fw, det_be, det_arch = _ia.detect_framework_and_backend(
+            rootfs,
+            framework=fw_req,
+            backend=be_req,
+            arch=_arch_hint,
+        )
+        if det_fw == "vllm" or det_be == "cuda":
+            eff_arch = det_arch if (be_req == "cuda" or det_be == "cuda" or not explicit_arch) else arch
+            cat_v2, store_v2 = _ia.build_catalog_v2_from_rootfs(
+                rootfs,
+                framework=det_fw,
+                backend=det_be,
+                arch=eff_arch,
+                catalog_id=catalog_id,
+            )
+            htr_traces = _ia.extract_cuda_htr_traces(rootfs, arch=eff_arch) if det_be == "cuda" else None
+            _ia.write_catalog_v2_bundle(out_dir, cat_v2, store_v2, htr_traces=htr_traces)
+            return
+
     gfx_re = re.compile(r"gfx[0-9][0-9a-f]{2,3}")
     co_out = os.path.join(out_dir, "co")
     os.makedirs(co_out, exist_ok=True)
@@ -7956,7 +7999,9 @@ def build_parser() -> argparse.ArgumentParser:
     p1 = sub.add_parser("image-ingest", help="Pass-1: Extract image catalog & KernelStore from a local ROCm Docker image (CPU-only)")
     p1.add_argument("--image", default="", help="Docker image reference, e.g. lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915")
     p1.add_argument("--rootfs", default="", help="Optional unpacked rootfs directory instead of Docker")
-    p1.add_argument("--arch", default="", help="Target AMDGPU gfx arch (auto-detected from --from-bundle if omitted, else gfx942)")
+    p1.add_argument("--arch", default="", help="Target GPU arch (e.g. gfx942, gfx950, sm_90, sm_100; auto-detected if omitted)")
+    p1.add_argument("--framework", choices=["auto", "sglang", "vllm"], default="auto", help="Framework adapter for offline rootfs extraction (default: auto)")
+    p1.add_argument("--gpu-backend", choices=["auto", "amdgcn", "cuda"], default="auto", help="GPU backend adapter for offline rootfs extraction (default: auto)")
     p1.add_argument("--model", default="", help="Model preset (e.g. deepseek-r1-671b, qwen3-235b-a22b) or HuggingFace config.json path (no weights needed; defaults to bundle or deepseek-r1-671b)")
     p1.add_argument("--parallel", default="", help="Parallel topology: tp8, ep8, tp8_ep8, dp2_tp4_ep8, tp8_pp2, auto")
     p1.add_argument("--tp-size", type=int, default=None, help="Override Tensor Parallel size")

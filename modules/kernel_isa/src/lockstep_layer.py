@@ -55,7 +55,7 @@ from .execution_binding import (
     validate_binding_contract,
 )
 from .gpu_registry import GPU_SHIFT, LINE_BYTES, REPO_ROOT, default_co_dir, resolve_co_path
-from .isa_extractor import parse_co_file_cached
+from .isa_extractor import _mem_pattern_attrs, format_addrtable_line, parse_co_file_cached
 
 # Canonical flat-VA layout per GPU (each GPU owns a 1 TB window: gpu_id << 40)
 ACT_CHAIN_BASE = 0x0200000000  # Chained activation buffer across consecutive kernels (L2/MALL continuity)
@@ -852,7 +852,45 @@ def _pc_bytes_suffix(ins: Dict[str, Any], default_bytes: int = 4) -> str:
     return s
 
 
-def _format_non_mem_inst(ins: Dict[str, Any]) -> Optional[str]:
+def format_paged_kv_addrtable(
+    pc: int,
+    block_table: Sequence[int],
+    kv_base: int,
+    block_bytes: int,
+    peer: Optional[int] = None,
+) -> str:
+    """Format an HTR `ADDRTABLE` line for a Paged KV block table."""
+    if not block_table:
+        raise ValueError("block_table must be non-empty")
+    if int(block_bytes) <= 0:
+        raise ValueError("block_bytes must be positive")
+    base_i = int(kv_base)
+    blk_b = int(block_bytes)
+    addrs = [base_i + int(blk_id) * blk_b for blk_id in block_table]
+    return format_addrtable_line(pc, addrs, peer=peer)
+
+
+def _format_addrtable_entries(addr_tables: Any) -> List[str]:
+    if not addr_tables:
+        return []
+    out: List[str] = []
+    if isinstance(addr_tables, dict):
+        for pc_k, addrs in addr_tables.items():
+            if addrs:
+                out.append(format_addrtable_line(int(pc_k), [int(a) for a in addrs]))
+    else:
+        for entry in addr_tables:
+            s = str(entry or "").strip()
+            if s:
+                out.append(s if s.upper().startswith("ADDRTABLE ") else f"ADDRTABLE {s}")
+    return out
+
+
+def _format_non_mem_inst(
+    ins: Dict[str, Any],
+    *,
+    mem_pattern_profile: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
     """Format a non-VMEM IR instruction from `parse_co_file_cached` into `.htr` syntax."""
     op = ins.get("op", "")
     if op == "LABEL":
@@ -902,9 +940,15 @@ def _format_non_mem_inst(ins: Dict[str, Any]) -> Optional[str]:
             if int(ins.get(k, 1)) > 1:
                 extra += f" {k}={int(ins[k])}"
         extra += _pc_bytes_suffix(ins)
+        width = ins.get("width", "b32")
+        if mem_pattern_profile is not None:
+            pw = str(mem_pattern_profile.get("lds_width") or "").lower()
+            if pw in ("b32", "b64", "r128", "w128"):
+                width = pw
+            extra += _mem_pattern_attrs(mem_pattern_profile, op)
         return (
             f"{op} {int(ins.get('stride', 1))} {int(ins.get('dst', -1))} "
-            f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))} {ins.get('width', 'b32')}{extra}"
+            f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))} {width}{extra}"
         )
     if op == "WAITCNT":
         vs = int(ins.get("vs", -1))
@@ -1408,6 +1452,8 @@ def lift_real_co_for_lockstep(
     rep_ctas_per_xcd: int = 2,
     memory_regions: Optional[List[Dict[str, Any]]] = None,
     kernel_store: Any = None,
+    memory_pattern: Optional[Dict[str, Any]] = None,
+    addr_tables: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Lift a real AMDGPU `.co` binary into a compact template-instantiated N-GPU `.htr` trace.
 
@@ -1519,6 +1565,8 @@ def lift_real_co_for_lockstep(
             for _rl in _comp_region_lines:
                 f.write(_rl + "\n")
             f.write("TEMPLATE w_compute\n")
+            for _at_line in _format_addrtable_entries(addr_tables):
+                f.write(_at_line + "\n")
             for idx_op, ins in enumerate(ops):
                 op = ins.get("op", "")
                 if op in ("LD", "ST", "ASYNC", "ATOMIC"):
@@ -1526,7 +1574,9 @@ def lift_real_co_for_lockstep(
                     sid = int(ins.get("srd_id", 0))
                     imm = int(ins.get("imm_off", 0))
                     nlines = max(1, int(ins.get("nlines", 1)))
-                    mods = " ".join(ins.get("mods") or [])
+                    mods_list = list(ins.get("mods") or [])
+                    mods = " ".join(mods_list)
+                    pat_attr = _mem_pattern_attrs(memory_pattern, op, mods_list) if memory_pattern is not None else ""
                     pb = _pc_bytes_suffix(ins)
                     if op == "ST":
                         base = output_va_base + (imm & 0xFFFF)
@@ -1544,20 +1594,20 @@ def lift_real_co_for_lockstep(
                             f"{op} 0x{base:x} {nlines} {int(ins.get('dst', -1))} "
                             f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
                             + (f" {mods}" if mods else "")
-                            + dw_attr + grp_attr + pb + "\n"
+                            + dw_attr + grp_attr + pat_attr + pb + "\n"
                         )
                     elif op == "ST":
                         sw_attr = f" s0w={int(ins['s0w'])}" if int(ins.get("s0w", 1)) > 1 else ""
                         f.write(
                             f"ST 0x{base:x} {nlines} {int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
                             + (f" {mods}" if mods else "")
-                            + sw_attr + grp_attr + pb + "\n"
+                            + sw_attr + grp_attr + pat_attr + pb + "\n"
                         )
                     else:
                         f.write(
                             f"ASYNC 0x{base:x} {nlines}"
                             + (f" {mods}" if mods else "")
-                            + grp_attr + pb + "\n"
+                            + grp_attr + pat_attr + pb + "\n"
                         )
                 else:
                     fmt_ins = ins
@@ -1566,7 +1616,7 @@ def lift_real_co_for_lockstep(
                             fmt_ins = {**ins, "prob": 0.0}
                         elif ins.get("mode") == "loop" and idx_op in loop_trip_overrides:
                             fmt_ins = {**ins, "trip": loop_trip_overrides[idx_op]}
-                    line = _format_non_mem_inst(fmt_ins)
+                    line = _format_non_mem_inst(fmt_ins, mem_pattern_profile=memory_pattern)
                     if line:
                         f.write(line + "\n")
             f.write("ENDTEMPLATE\n")
@@ -1890,26 +1940,27 @@ def lift_real_co_for_lockstep(
                     )
                     base = loc_anchor + imm
                     mods = " ".join(mods_list)
+                    pat_attr = _mem_pattern_attrs(memory_pattern, op, mods_list) if memory_pattern is not None else ""
                     grp = 1 if (is_post and op == "ST") else 0
                     grp_attr = f" grp={grp}" if grp != 0 else ""
                     if op == "ST":
                         f.write(
                             f"ST 0x{base:x} {nlines} {int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
                             + (f" {mods}" if mods else "")
-                            + f" peer={rank_r}{grp_attr}{pb}\n"
+                            + f" peer={rank_r}{grp_attr}{pat_attr}{pb}\n"
                         )
                     elif op == "ASYNC":
                         f.write(
                             f"ASYNC 0x{base:x} {nlines}"
                             + (f" {mods}" if mods else "")
-                            + f" peer={rank_r}{grp_attr}{pb}\n"
+                            + f" peer={rank_r}{grp_attr}{pat_attr}{pb}\n"
                         )
                     else:
                         f.write(
                             f"LD 0x{base:x} {nlines} {int(ins.get('dst', -1))} "
                             f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
                             + (f" {mods}" if mods else "")
-                            + f" peer={rank_r}{grp_attr}{pb}\n"
+                            + f" peer={rank_r}{grp_attr}{pat_attr}{pb}\n"
                         )
             else:
                 fmt_ins = ins
@@ -1918,7 +1969,7 @@ def lift_real_co_for_lockstep(
                         fmt_ins = {**ins, "prob": 0.0}
                     elif ins.get("mode") == "loop" and g_idx in loop_trip_overrides:
                         fmt_ins = {**ins, "trip": loop_trip_overrides[g_idx]}
-                line = _format_non_mem_inst(fmt_ins)
+                line = _format_non_mem_inst(fmt_ins, mem_pattern_profile=memory_pattern)
                 if line:
                     f.write(line + "\n")
         if (
@@ -2006,6 +2057,8 @@ def lift_real_co_for_lockstep(
 
             for wave_role in ("lead", "work"):
                 f.write(f"TEMPLATE comm_r{r}_{wave_role}\n")
+                for _at_line in _format_addrtable_entries(addr_tables):
+                    f.write(_at_line + "\n")
                 f.write("PHASE warp_sender\n")
                 is_lead = wave_role == "lead"
                 _anchor_idx = int(signal_anchor["anchor_idx"]) if (whole_binary and signal_anchor) else -1
