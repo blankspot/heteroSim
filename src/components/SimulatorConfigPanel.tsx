@@ -1645,6 +1645,26 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                           className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
                         />
                       </div>
+                      <div className="sm:col-span-2 pt-2 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2">
+                        <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                          <input
+                            id="l2-lockstep-full-grid"
+                            type="checkbox"
+                            checked={Boolean(config.lockstep_full_grid)}
+                            onChange={(e) =>
+                              onConfigChange({ ...config, lockstep_full_grid: e.target.checked })
+                            }
+                            className="mt-0.5 rounded border-slate-300"
+                          />
+                          <span>
+                            <span className="font-medium text-slate-900">全网格 CTA 实例化</span>{' '}
+                            <code className="font-mono text-[10px] text-slate-500">--full-grid</code>
+                            <span className="block text-[11px] text-slate-500">
+                              关闭代表 CTA 代理（io_scale 缩放），在 L1 中实例化全部真实 CTA 以消除 CU/L2/Fabric 突发竞争近似。
+                            </span>
+                          </span>
+                        </label>
+                      </div>
                     </div>
                   </div>
                 );

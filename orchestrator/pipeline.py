@@ -88,6 +88,31 @@ def _load_parallel_binding_fact(cfg: PipelineConfig) -> Dict[str, Any]:
     return {}
 
 
+def _load_image_catalog_diagnostics(cfg: PipelineConfig) -> Dict[str, Any]:
+    """Best-effort load `ingest_diagnostics` from active image_catalog.json."""
+    cand_dirs: List[str] = []
+    env_cat = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip()
+    for base in (env_cat, str(getattr(cfg, "dryrun_pack_dir", "") or "")):
+        if base and os.path.isdir(base):
+            cand_dirs.extend([base, os.path.dirname(os.path.abspath(base))])
+    seen = set()
+    for d in cand_dirs:
+        if not d or d in seen:
+            continue
+        seen.add(d)
+        p = os.path.join(d, "image_catalog.json")
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                obj = json.load(f)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("ingest_diagnostics"), dict):
+            return obj["ingest_diagnostics"]
+    return {}
+
+
 def _fmt_quant_compact(q: Any, limit: int = 150) -> str:
     """Compact k=v summary for a Markdown disclosure table cell (no raw pipes)."""
     if not isinstance(q, dict) or not q:
@@ -233,17 +258,57 @@ class HeteroSimOrchestrator:
                     stacklevel=2,
                 )
 
+        # Apply custom hardware cache/compute sizing from HSIM_CUSTOM_HW_JSON into gpu_cfg
+        custom_gpn = 0
+        raw_hw_json = os.environ.get("HSIM_CUSTOM_HW_JSON", "").strip()
+        if raw_hw_json:
+            try:
+                import json as _json
+                hw_obj = _json.loads(raw_hw_json)
+                if isinstance(hw_obj, dict):
+                    g_ov = hw_obj.get("gpu") if isinstance(hw_obj.get("gpu"), dict) else hw_obj
+                    io_ov = hw_obj.get("io") if isinstance(hw_obj.get("io"), dict) else {}
+                    if isinstance(g_ov, dict):
+                        if g_ov.get("l2_mb_total") is not None:
+                            gpu_cfg["l2_mb_total"] = float(g_ov["l2_mb_total"])
+                        if g_ov.get("l2_mb_per_xcd") is not None:
+                            gpu_cfg["l2_mb_per_xcd"] = float(g_ov["l2_mb_per_xcd"])
+                        if g_ov.get("mall_mb") is not None:
+                            gpu_cfg["mall_mb"] = float(g_ov["mall_mb"])
+                        if g_ov.get("xcds") is not None:
+                            gpu_cfg["xcds"] = int(g_ov["xcds"])
+                        if int(g_ov.get("cus") or 0) > 0:
+                            gpu_cfg["cus"] = int(g_ov["cus"])
+                        if float(g_ov.get("hbm_peak_gbps") or 0.0) > 0.0:
+                            gpu_cfg["hbm_bw_gbs"] = float(g_ov["hbm_peak_gbps"])
+                        if float(g_ov.get("hbm_gb") or 0.0) > 0.0:
+                            gpu_cfg["hbm_gb"] = float(g_ov["hbm_gb"])
+                    if isinstance(io_ov, dict) and int(io_ov.get("gpus_per_node") or 0) > 0:
+                        custom_gpn = int(io_ov["gpus_per_node"])
+            except Exception:
+                pass
+
         # Build die-aware SystemTopology BEFORE Stage 2 so L2-IO & Co-Sim share it (R-01)
         topo_eff = None
         topo_error = ""
         try:
-            gpn_eff = max(1, min(8, int(eff_gpus)))
+            cfg_gpn = int(getattr(cfg, "gpus_per_node", 0) or 0)
+            bundle_gpn = int(getattr(bundle.topology, "gpus_per_node", 0) or 0) if getattr(bundle, "topology", None) else 0
+            raw_gpn = cfg_gpn or custom_gpn or bundle_gpn or min(8, max(1, int(eff_gpus)))
+            gpn_eff = max(1, int(raw_gpn))
             total_topo_gpus = max(1, int(eff_gpus))
             if cfg.deployment_mode == "pd_disaggregated":
                 total_topo_gpus = max(
                     total_topo_gpus,
                     (max(1, int(cfg.prefill_instances)) + max(1, int(cfg.decode_instances))) * gpn_eff,
                 )
+            # Keep bundle topology & profile synchronized with resolved gpus_per_node
+            if isinstance(getattr(bundle, "framework_profile", None), dict):
+                bundle.framework_profile["gpus_per_node"] = gpn_eff
+            if isinstance(getattr(bundle, "execution_graph", None), dict) and isinstance(bundle.execution_graph.get("topology"), dict):
+                bundle.execution_graph["topology"]["gpus_per_node"] = min(total_topo_gpus, gpn_eff)
+                bundle.execution_graph["topology"]["nodes"] = int((total_topo_gpus + gpn_eff - 1) // gpn_eff)
+                bundle.execution_graph["topology"]["is_multinode"] = bool(bundle.execution_graph["topology"]["nodes"] > 1)
             topo_eff = build_system_topology(
                 arch=eff_gpu,
                 gpus=total_topo_gpus,
@@ -744,15 +809,18 @@ class HeteroSimOrchestrator:
         if ls_tel.get("closed_loop") or int(ls_summary.get("l4_applied_steps") or 0) > 0:
             entries.append(execution_disclosure(
                 "L4", "l4.closed_loop_lockstep_bucketing_and_caching", "sampling",
-                "L4 闭环内的 4e 锁步仅对粗粒度 token 桶运行真实锁步（decode: <=64→32、其余→128；prefill: <=512→256、其余→512），"
-                "结果按桶缓存并在同桶内跨 L4 步骤复用（cache hits 不重跑）；MoE 倾斜来自 compute_moe_routing_stats() 连续分布（已移除 1.15/1.45 二值量化），"
-                "且闭环内单次锁步默认使用 fast 微架构 fidelity 与 representative 层子集，再折算回全模型层步长",
+                "L4 闭环内的 4e 锁步 / Comm-Window 响应面按精细 token 分桶网格（1, 2, 4, 8, 16, 32, 64, 128, 256, 512）"
+                "执行锚点仿真并对相邻桶做分段线性插值，缓存键包含 phase/tokens/payload/skew/rank/拓扑上下文；"
+                "MoE 倾斜来自 compute_moe_routing_stats() 连续分布（已移除 1.15/1.45 二值量化），"
+                "单次锁步按所选微架构 fidelity 与 representative 层子集折算回全模型层步长",
                 affects=["l4_step_latency_feedback", "skew_feedback", "l2_residency_feedback"],
                 quantification={
-                    "token_buckets_rule": {"decode": "<=64->32, else 128", "prefill": "<=512->256, else 512"},
+                    "token_buckets_grid": [1, 2, 4, 8, 16, 32, 64, 128, 256, 512],
+                    "interpolation": "piecewise_linear_between_adjacent_buckets",
                     "skew_source": "moe_routing_first_principles_continuous",
                     "lockstep_full_grid": bool(getattr(cfg, "lockstep_full_grid", False)),
                     "lockstep_megamoe_fused": str(getattr(cfg, "lockstep_megamoe_fused", "auto") or "auto"),
+                    "gpus_per_node": int(getattr(cfg, "gpus_per_node", 0) or 0),
                     "lockstep_scope": cfg.lockstep_scope,
                     "layers_spec": cfg.lockstep_layers,
                     "l4_lockstep_calls": ls_tel.get("l4_lockstep_calls"),
@@ -761,7 +829,7 @@ class HeteroSimOrchestrator:
                     "mean_step_delta_pct": ls_tel.get("mean_step_delta_pct"),
                     "mean_heuristic_l2_stripped_us": ls_tel.get("mean_heuristic_l2_stripped_us"),
                 },
-                source="io_oracle_mixin.py _bucket_lockstep_tokens / eval_lockstep_layer_closed_loop",
+                source="io_oracle_mixin.py / comm_window.py piecewise linear bucket interpolation",
             ))
         elif cfg.l2_warm_residency:
             entries.append(execution_disclosure(
@@ -771,6 +839,115 @@ class HeteroSimOrchestrator:
                 quantification={"l2_warm_residency": cfg.l2_warm_residency, "multi_stream_overlap": cfg.multi_stream_overlap},
                 source="io_oracle_mixin / operator_engine l2_warm_residency",
             ))
+
+        # L2/L1 inherent approximation disclosures: static CFG/synthetic VA, Lookahead window, event-driven spin-wait
+        has_addr_trace = bool(str(getattr(cfg, "lockstep_addr_trace", "") or "").strip())
+        if modes.kernel_isa == "cycle" and not has_addr_trace:
+            entries.append(execution_disclosure(
+                "L2", "l2.static_cfg_synthetic_va", "approximation",
+                "未提供 rocprofv3 动态 ATT / VA 地址流（--lockstep-addr-trace），"
+                "真实 .co 算子执行依赖静态 CFG 分支权重与合成步长访存地址布局",
+                affects=["cache_reuse", "branch_distribution", "memory_latency"],
+                quantification={"has_dynamic_va_trace": False, "kernel_isa_mode": modes.kernel_isa},
+                source="modules/kernel_isa/src/parse_co.py / cycle_oracle.py",
+                severity="major",
+                direction="optimistic",
+            ))
+
+        if modes.microarch == "cycle":
+            entries.append(execution_disclosure(
+                "L1", "l1.lookahead_window_causality", "approximation",
+                "多卡 L1 周期引擎按 Lookahead 时间窗推进（默认 256 周期，存在在途跨卡事件时收紧至 64 周期）；"
+                "窗口内细粒度跨卡竞争按窗边界同步近似",
+                affects=["sync_latency", "cross_gpu_contention"],
+                quantification={"default_window_cycles": 256, "pending_event_window_cycles": 64},
+                source="modules/microarch/src/hsim_multigpu.h eff_window()",
+                severity="info",
+                direction="uncertain",
+            ))
+            entries.append(execution_disclosure(
+                "L1", "l1.event_wait_zero_poll_traffic", "approximation",
+                "被替换为因果事件等待（BR_EVENT）的通信自旋循环采用纯阻塞唤醒语义（wait_poll=0），"
+                "等待期间不产生重复的远端 flag 轮询读流量",
+                affects=["comm_traffic", "sync_latency"],
+                quantification={"wait_poll_mode": 0},
+                source="modules/microarch/src/hsim_core.h BR_EVENT",
+                severity="info",
+                direction="optimistic",
+            ))
+
+        # Offline image ingest truncation & Triton AOT proxy kernel disclosures
+        ingest_diag = _load_image_catalog_diagnostics(cfg)
+        if ingest_diag:
+            skips = ingest_diag.get("packing_skips") if isinstance(ingest_diag.get("packing_skips"), dict) else {}
+            fb_trunc = ingest_diag.get("fatbin_truncation") if isinstance(ingest_diag.get("fatbin_truncation"), dict) else {}
+            tus_dropped = int(fb_trunc.get("tus_dropped") or skips.get("fatbin_tu_cap") or 0)
+            budget_files_skip = int(skips.get("budget_files") or 0)
+            budget_mb_skip = int(skips.get("budget_mb") or 0)
+            if tus_dropped > 0 or budget_files_skip > 0 or budget_mb_skip > 0:
+                entries.append(execution_disclosure(
+                    "L2", "l2.image_ingest_truncation", "scope_limit",
+                    "离线镜像提取阶段存在 .co 打包配额或 fatbin TU 数量上限截断，部分算子变体未进入本次 KernelStore",
+                    affects=["kernel_binding", "real_co_coverage"],
+                    quantification={
+                        "fatbin_tus_dropped": tus_dropped,
+                        "fatbin_files_truncated": int(fb_trunc.get("files_truncated") or 0),
+                        "max_cos_per_lib": fb_trunc.get("max_cos_per_lib"),
+                        "packing_skip_budget_files": budget_files_skip,
+                        "packing_skip_budget_mb": budget_mb_skip,
+                    },
+                    source="tools/hsim_image_ingest.py ingest_diagnostics",
+                    severity="major",
+                    direction="uncertain",
+                ))
+            proxy_roles = list(ingest_diag.get("triton_aot_proxy_roles") or [])
+            if not proxy_roles and isinstance(ingest_diag.get("triton_aot_attempts"), list):
+                proxy_roles = [
+                    str(a.get("role"))
+                    for a in ingest_diag["triton_aot_attempts"]
+                    if isinstance(a, dict) and a.get("ok") and a.get("role")
+                ]
+            if proxy_roles:
+                entries.append(execution_disclosure(
+                    "L2", "l2.triton_aot_proxy_kernels", "fallback",
+                    "镜像内缺少部分 glue 算子的原生预编译 .co，离线提取器已通过 CPU-only Triton AOT 合成代理内核替代",
+                    affects=["glue_kernel_latency", "instruction_mix"],
+                    quantification={"triton_aot_proxy_roles": sorted(set(proxy_roles))},
+                    source="tools/hsim_image_ingest.py triton_aot_proxy_roles",
+                    severity="major",
+                    direction="uncertain",
+                ))
+
+        # Active custom hardware / IO topology override provenance disclosure
+        custom_hw_path = os.environ.get("HSIM_CUSTOM_HW_JSON", "").strip()
+        io_cal_path = os.environ.get("HSIM_IO_CAL_FILE", "").strip()
+        if (custom_hw_path and os.path.isfile(custom_hw_path)) or (io_cal_path and os.path.isfile(io_cal_path)):
+            hw_quant: Dict[str, Any] = {
+                "custom_hw_json": os.path.basename(custom_hw_path) if custom_hw_path else "",
+                "io_cal_file": os.path.basename(io_cal_path) if io_cal_path else "",
+            }
+            if custom_hw_path and os.path.isfile(custom_hw_path):
+                try:
+                    with open(custom_hw_path, "r", encoding="utf-8") as _hf:
+                        _hc = json.load(_hf)
+                    if isinstance(_hc, dict):
+                        _g = _hc.get("gpu") if isinstance(_hc.get("gpu"), dict) else {}
+                        _io = _hc.get("io") if isinstance(_hc.get("io"), dict) else {}
+                        hw_quant["gpu_override_fields"] = sorted(_g.keys())[:24]
+                        hw_quant["io_override_fields"] = sorted(_io.keys())[:24]
+                except Exception:
+                    pass
+            entries.append(execution_disclosure(
+                "L1", "l1.custom_hw_and_io_overrides_active", "approximation",
+                "本次仿真激活了自定义 GPU 微架构与/或真实 Scale-Up/Scale-Out IO 拓扑参数覆写，"
+                "已端到端透传至 L4 缓存/重叠模型、Python 拓扑引擎及 C++ L1 引擎（无 7-peer 标量坍缩）",
+                affects=["memory_latency", "bandwidth", "comm_latency", "topology_routing"],
+                quantification=hw_quant,
+                source="HSIM_CUSTOM_HW_JSON / HSIM_IO_CAL_FILE -> hsim_arch.h & contracts/topology.py",
+                severity="info",
+                direction="uncertain",
+            ))
+
         return entries
 
     def _build_execution_disclosures(

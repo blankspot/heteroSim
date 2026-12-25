@@ -453,6 +453,7 @@ class PipelineConfig(_JsonMixin):
     arch_override_json: str = ""
     addrstream_path: str = ""
     # R-01: Closed-loop L2-IO / L1-memio / Co-Sim / TopologyFabric / Scale-Up IO Microarch
+    gpus_per_node: int = 0  # 0 => derive from custom IO/HW spec or default 8
     io_mode: str = "microarch"  # "microarch" | "scalar"
     io_algo: str = "autotune"
     enable_cosim: bool = True
@@ -495,6 +496,9 @@ class PipelineConfig(_JsonMixin):
         self.deployment_mode = _validate_choice(
             self.deployment_mode, VALID_DEPLOYMENT_MODES, "PipelineConfig.deployment_mode"
         )
+        if int(self.gpus_per_node or 0) < 0:
+            raise ValueError(f"PipelineConfig.gpus_per_node must be >= 0 (0=auto), got {self.gpus_per_node!r}")
+        self.gpus_per_node = int(self.gpus_per_node or 0)
         if int(self.threads) < 0:
             raise ValueError(f"PipelineConfig.threads must be >= 0 (0=auto), got {self.threads!r}")
         if int(self.workers) < 0:

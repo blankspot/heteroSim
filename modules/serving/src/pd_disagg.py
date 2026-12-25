@@ -231,7 +231,7 @@ class DisaggregatedPDServingModel:
         arch = str(self.base_gpu.get("name_key") or "").lower()
         if arch not in ("mi300x", "mi325x", "mi350x", "mi355x"):
             arch = "mi355x" if str(self.base_gpu.get("gfx_arch", "")) == "gfx950" else "mi300x"
-        gpn = max(1, min(8, int(self.profile.get("gpus_per_node", 8) or 8)))
+        gpn = max(1, int(self.profile.get("gpus_per_node", self.p_topo.get("gpus_per_node", 8)) or 8))
         total_gpus = max(2, int(self.total_gpus))
         src_gpu = 0
         dst_gpu = min(total_gpus - 1, int(self.total_p_gpus))

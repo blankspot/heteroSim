@@ -1638,9 +1638,10 @@ def _find_rocm_tool(names):
     return ""
 
 
-def _unbundle_via_rocm_tools(filepath, target_arch, zstd_slices=None, max_cos=64):
+def _unbundle_via_rocm_tools(filepath, target_arch, zstd_slices=None, max_cos=256):
     """Fallback using ROCm roc-obj-extract (multi-TU native) or clang-offload-bundler on CCOB slices."""
     extracted = []
+    limit = None if (max_cos is None or int(max_cos) <= 0) else int(max_cos)
     roc_extract = _find_rocm_tool(("roc-obj-extract",))
     if roc_extract and filepath:
         tmpd = _fb_tf.mkdtemp(prefix="hsim_rocobj_")
@@ -1653,7 +1654,7 @@ def _unbundle_via_rocm_tools(filepath, target_arch, zstd_slices=None, max_cos=64
                 check=False,
             )
             for fn in sorted(_fb_os.listdir(tmpd)):
-                if len(extracted) >= max_cos:
+                if limit is not None and len(extracted) >= limit:
                     break
                 fp = _fb_os.path.join(tmpd, fn)
                 if not _fb_os.path.isfile(fp) or _fb_os.path.getsize(fp) <= 64:
@@ -1685,14 +1686,15 @@ def _unbundle_via_rocm_tools(filepath, target_arch, zstd_slices=None, max_cos=64
             probe_paths = [filepath]
         else:
             probe_paths = []
-            for sl in inputs[:max_cos]:
+            slice_iter = inputs if limit is None else inputs[:limit]
+            for sl in slice_iter:
                 tf = _fb_tf.NamedTemporaryFile(suffix=".fatbin", delete=False)
                 tf.write(sl)
                 tf.close()
                 tmp_files.append(tf.name)
                 probe_paths.append(tf.name)
         for p_in in probe_paths:
-            if len(extracted) >= max_cos:
+            if limit is not None and len(extracted) >= limit:
                 break
             try:
                 out_lst = _fb_sp.check_output(
@@ -1705,7 +1707,7 @@ def _unbundle_via_rocm_tools(filepath, target_arch, zstd_slices=None, max_cos=64
                 continue
             targets = [ln.strip() for ln in out_lst.splitlines() if target_arch in ln.lower() and "amdgcn" in ln.lower()]
             for tgt in targets:
-                if len(extracted) >= max_cos:
+                if limit is not None and len(extracted) >= limit:
                     break
                 tf_out = _fb_tf.NamedTemporaryFile(suffix=".co", delete=False)
                 tf_out.close()
@@ -1732,13 +1734,16 @@ def _unbundle_via_rocm_tools(filepath, target_arch, zstd_slices=None, max_cos=64
     return extracted
 
 
-def extract_all_fatbin_cos_for_arch(filepath, target_arch, max_cos=64):
+def extract_all_fatbin_cos_for_arch(filepath, target_arch, max_cos=256, trunc_out=None):
     """
     Extract ALL target_arch AMDGPU ELF (.co) translation units from a HIP .so/.a/.o file.
     Returns list of (tu_index, raw_co_bytes, elf_info) deduplicated by SHA-256.
+    Pass max_cos<=0 for unlimited extraction. If trunc_out dict is provided, records
+    exact dropped_tus when limit truncates additional unique target_arch TUs.
     Fast <1ms exit for host-only .so libraries without .hip_fatbin.
     """
     t_arch = target_arch.lower().strip()
+    limit = None if (max_cos is None or int(max_cos) <= 0) else int(max_cos)
     low_p = filepath.lower()
     has_oversized_fb = False
     if low_p.endswith(".a"):
@@ -1771,13 +1776,14 @@ def extract_all_fatbin_cos_for_arch(filepath, target_arch, max_cos=64):
 
     # If .hip_fatbin existed (including oversized or zstd CCOB in ROCm 7.0), invoke roc-obj-extract / bundler
     if not raw_cos or zstd_slices or has_oversized_fb:
-        raw_cos.extend(_unbundle_via_rocm_tools(filepath, t_arch, zstd_slices=zstd_slices, max_cos=max_cos))
+        # When tracking truncation with a finite limit, probe +1 to detect overflow accurately
+        probe_limit = (limit + 1) if (limit is not None and trunc_out is not None) else limit
+        raw_cos.extend(_unbundle_via_rocm_tools(filepath, t_arch, zstd_slices=zstd_slices, max_cos=probe_limit))
 
     deduped = []
     seen_sha = set()
+    dropped_tus = 0
     for raw in raw_cos:
-        if len(deduped) >= max_cos:
-            break
         if len(raw) <= 64 or raw[:4] != b"\x7fELF":
             continue
         h = _fb_hashlib.sha256(raw).hexdigest()
@@ -1789,7 +1795,16 @@ def extract_all_fatbin_cos_for_arch(filepath, target_arch, max_cos=64):
         if einfo["elf_arch"] and einfo["elf_arch"] != t_arch:
             continue
         seen_sha.add(h)
+        if limit is not None and len(deduped) >= limit:
+            dropped_tus += 1
+            if trunc_out is None:
+                break
+            continue
         deduped.append((len(deduped), raw, einfo))
+    if isinstance(trunc_out, dict):
+        trunc_out["limit"] = limit or 0
+        trunc_out["extracted_tus"] = len(deduped)
+        trunc_out["dropped_tus"] = dropped_tus
     return deduped
 '''
 
@@ -1801,8 +1816,15 @@ def inspect_amdgpu_co_bytes(raw_bytes: bytes) -> Dict[str, Any]:
     return _FATBIN_NS["inspect_amdgpu_co_bytes"](raw_bytes)
 
 
-def extract_all_fatbin_cos_for_arch(filepath: str, target_arch: str, max_cos: int = 64) -> List[Any]:
-    return _FATBIN_NS["extract_all_fatbin_cos_for_arch"](filepath, target_arch, max_cos=max_cos)
+def extract_all_fatbin_cos_for_arch(
+    filepath: str,
+    target_arch: str,
+    max_cos: int = 256,
+    trunc_out: Optional[Dict[str, Any]] = None,
+) -> List[Any]:
+    return _FATBIN_NS["extract_all_fatbin_cos_for_arch"](
+        filepath, target_arch, max_cos=max_cos, trunc_out=trunc_out
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3800,6 +3822,7 @@ HOST_GID = int(sys.argv[11])
 MODEL_SPEC = json.loads(sys.argv[12]) if len(sys.argv) > 12 and sys.argv[12].strip() else {}
 ENABLE_TRITON_AOT = (sys.argv[13] != "0") if len(sys.argv) > 13 else True
 LAUNCH_CMD = sys.argv[14] if len(sys.argv) > 14 else ""
+FATBIN_MAX_COS = int(sys.argv[15]) if len(sys.argv) > 15 and str(sys.argv[15]).strip() else 256
 
 __HSIM_INGEST_CONSTANTS__
 __HSIM_PARALLEL_BINDING_HELPER__
@@ -4701,15 +4724,35 @@ diag_rocm_tools = {
 log(f"  ROCm tools: roc-obj-extract={diag_rocm_tools['roc_obj_extract'] or 'MISSING'}, clang-offload-bundler={diag_rocm_tools['clang_offload_bundler'] or 'MISSING'}, hipcc={diag_rocm_tools['hipcc'] or 'MISSING'}")
 
 
-def _ingest_fatbin_file(fp, fn, src_tag, rel_origin, max_cos=64):
-    global fatbin_extracted, fatbin_so_unpacked
+fatbin_truncation_events = []
+fatbin_tus_dropped = 0
+
+
+def _ingest_fatbin_file(fp, fn, src_tag, rel_origin, max_cos=None):
+    global fatbin_extracted, fatbin_so_unpacked, fatbin_tus_dropped
     is_watch_lib = (
         src_tag in ("mori_co", "flydsl_co", "deepep_co")
         or any(w in fn.lower() for w in ("mori", "megamoe", "mega_moe", "flydsl", "dispatch", "combine", "deepep"))
     )
-    eff_max_cos = max(max_cos, 128) if is_watch_lib else max_cos
+    req_max = FATBIN_MAX_COS if max_cos is None else int(max_cos)
+    if req_max <= 0 or FATBIN_MAX_COS <= 0:
+        eff_max_cos = 0
+    else:
+        eff_max_cos = max(req_max, 256) if is_watch_lib else req_max
     fb_probe = _probe_elf_fatbin_sections(fp) if not fn.lower().endswith(".a") else []
-    tus = extract_all_fatbin_cos_for_arch(fp, TARGET_ARCH, max_cos=eff_max_cos)
+    _trunc = {}
+    tus = extract_all_fatbin_cos_for_arch(fp, TARGET_ARCH, max_cos=eff_max_cos, trunc_out=_trunc)
+    if int(_trunc.get("dropped_tus") or 0) > 0:
+        _dropped = int(_trunc["dropped_tus"])
+        fatbin_tus_dropped += _dropped
+        fatbin_truncation_events.append({
+            "file": fn,
+            "source": src_tag,
+            "limit": eff_max_cos,
+            "extracted_tus": int(_trunc.get("extracted_tus") or len(tus)),
+            "dropped_tus": _dropped,
+        })
+        log(f"    [FATBIN-TRUNC] {fn}: extracted {len(tus)} TUs, truncated {_dropped} additional {TARGET_ARCH} TUs (cap={eff_max_cos}; pass --max-cos 0 for unlimited)")
     if is_watch_lib:
         try:
             f_mb = os.path.getsize(fp) / (1024 * 1024)
@@ -4963,15 +5006,16 @@ for src_tag, root in search_dirs:
                             "symbol": sym,
                         })
                 # Unbundle ALL real TARGET_ARCH .co translation units from any .so/.a containing .hip_fatbin!
-                _ingest_fatbin_file(fp, fn, src_tag, rel_origin, max_cos=32)
+                _ingest_fatbin_file(fp, fn, src_tag, rel_origin, max_cos=FATBIN_MAX_COS)
 
-# Also unbundle ROCm collective libraries (librccl.so / librocshmem.a) with a modest per-lib TU cap
+# Also unbundle ROCm collective libraries (librccl.so / librocshmem.a) with generous per-lib TU cap (or unlimited if --max-cos 0)
 for comm_tag, comm_fp in explicit_comm_libs:
     if comm_fp in seen_paths:
         continue
     seen_paths.add(comm_fp)
     so_scanned += 1
-    _ingest_fatbin_file(comm_fp, os.path.basename(comm_fp), comm_tag, comm_fp, max_cos=12)
+    _comm_cap = 0 if FATBIN_MAX_COS <= 0 else max(128, FATBIN_MAX_COS)
+    _ingest_fatbin_file(comm_fp, os.path.basename(comm_fp), comm_tag, comm_fp, max_cos=_comm_cap)
 
 # Step 3b: Image-wide forensic audit for MORI (dispatch/combine) & MegaMoE / FlyDSL
 log("Step 3b/5: Running image-wide forensic audit for MORI (dispatch/combine) & MegaMoE / FlyDSL...")
@@ -5045,7 +5089,8 @@ for _ar in audit_roots:
                     bucket_dict["so_a_files"].append(_rec_so)
                     if _rp not in seen_paths:
                         seen_paths.add(_rp)
-                        _ingest_fatbin_file(_rp, _fn, "mori_co" if tag_label == "mori" else "flydsl_co", _rp, max_cos=128)
+                        _watch_cap = 0 if FATBIN_MAX_COS <= 0 else max(256, FATBIN_MAX_COS)
+                        _ingest_fatbin_file(_rp, _fn, "mori_co" if tag_label == "mori" else "flydsl_co", _rp, max_cos=_watch_cap)
                 elif _low.endswith((".bc", ".mlir", ".ll", ".o")):
                     if len(bucket_dict["bc_mlir_files"]) < 40:
                         bucket_dict["bc_mlir_files"].append(_rec)
@@ -5106,7 +5151,7 @@ def _unbundle_hipcc_genco_bytes(raw_path, target_arch):
     ccob_cos, z_sl = _decompress_ccob_blocks(raw, target_arch)
     cands.extend(ccob_cos)
     if not cands or z_sl:
-        cands.extend(_unbundle_via_rocm_tools(raw_path, target_arch, zstd_slices=z_sl, max_cos=8))
+        cands.extend(_unbundle_via_rocm_tools(raw_path, target_arch, zstd_slices=z_sl, max_cos=32))
     for cb in cands:
         if len(cb) > 64 and cb[:4] == b"\x7fELF":
             einfo = inspect_amdgpu_co_bytes(cb)
@@ -5652,12 +5697,13 @@ if PACK_MODE in ("curated", "full") and ENABLE_TRITON_AOT:
                             "waves_per_block": int(_teinfo.get("waves_per_block", 0)),
                             "extra": {
                                 "source_kind": "triton_aot_pass1",
+                                "is_proxy_kernel": True,
                                 "model_id": MODEL_ID,
                                 "consts": _consts,
                             },
                         })
                         co_candidates.append((215, None, _tidx, _raw_bytes, []))
-                        triton_aot_attempts.append({"role": _role, "filename": _out_fn, "ok": True, "size_kb": round(len(_raw_bytes) / 1024.0, 1), "consts": _consts})
+                        triton_aot_attempts.append({"role": _role, "filename": _out_fn, "ok": True, "is_proxy_kernel": True, "size_kb": round(len(_raw_bytes) / 1024.0, 1), "consts": _consts})
                         log(f"    [DIAG-TRITON-AOT] Compiled {_role}: {_out_fn} ({len(_raw_bytes)/1024:.1f} KB, consts={_consts})")
                     else:
                         triton_aot_attempts.append({"role": _role, "filename": _out_fn, "ok": False, "error": "empty_hsaco"})
@@ -5671,11 +5717,13 @@ if PACK_MODE in ("curated", "full") and ENABLE_TRITON_AOT:
 log(f"  Indexed {len(entries)} {TARGET_ARCH} kernels ({len(co_candidates)} .co/.hsaco candidates, {fatbin_extracted} fatbin .co TUs unbundled from {fatbin_so_unpacked} .so/.a libs, {so_scanned} .so/.a scanned, {skipped_wrong_arch} non-{TARGET_ARCH} skipped)")
 
 # 5. Select curated / full .co binaries with 3-pass role-guarantee + shape diversity
-log(f"Step 4/5: Selecting up to {MAX_CO_FILES} .co binaries (budget {MAX_CO_BYTES // (1024*1024)} MB, mode={PACK_MODE})...")
+_max_co_files_label = "unlimited" if MAX_CO_FILES <= 0 else str(MAX_CO_FILES)
+_max_co_mb_label = "unlimited" if MAX_CO_BYTES <= 0 else f"{MAX_CO_BYTES // (1024*1024)} MB"
+log(f"Step 4/5: Selecting up to {_max_co_files_label} .co binaries (budget {_max_co_mb_label}, mode={PACK_MODE})...")
 packed_co_count = 0
 packed_co_bytes = 0
 selected_co_files = []  # (src_fp_or_None, safe_fn, raw_bytes_or_None)
-skip_stats = {"size_cap": 0, "budget_mb": 0, "budget_files": 0, "dup_sha": 0, "read_err": 0}
+skip_stats = {"size_cap": 0, "budget_mb": 0, "budget_files": 0, "dup_sha": 0, "read_err": 0, "fatbin_tu_cap": fatbin_tus_dropped}
 
 if PACK_MODE in ("curated", "full") and co_candidates:
     co_candidates.sort(key=lambda t: (-t[0], entries[t[2]]["size_bytes"]))
@@ -5690,10 +5738,10 @@ if PACK_MODE in ("curated", "full") and co_candidates:
     pass_modes = ("role", "shape", "fill") if PACK_MODE == "curated" else ("fill",)
     for pmode in pass_modes:
         for prio, fp, idx, inline_bytes, companions in co_candidates:
-            if packed_co_count >= MAX_CO_FILES:
+            if MAX_CO_FILES > 0 and packed_co_count >= MAX_CO_FILES:
                 skip_stats["budget_files"] += 1
                 break
-            if packed_co_bytes >= MAX_CO_BYTES:
+            if MAX_CO_BYTES > 0 and packed_co_bytes >= MAX_CO_BYTES:
                 skip_stats["budget_mb"] += 1
                 break
             e = entries[idx]
@@ -5706,7 +5754,7 @@ if PACK_MODE in ("curated", "full") and co_candidates:
                     skip_stats["size_cap"] += 1
                     log(f"    [SKIP-SIZE] {e['filename']} ({sz/(1024*1024):.1f} MB > 256 MB)")
                 continue
-            if (packed_co_bytes + sz) > MAX_CO_BYTES:
+            if MAX_CO_BYTES > 0 and (packed_co_bytes + sz) > MAX_CO_BYTES:
                 if pmode == pass_modes[-1]:
                     skip_stats["budget_mb"] += 1
                 continue
@@ -5915,6 +5963,13 @@ ingest_diagnostics = {
     "hipcc_attempts": hipcc_attempts,
     "flydsl_jit_attempts": flydsl_jit_attempts,
     "triton_aot_attempts": triton_aot_attempts,
+    "triton_aot_proxy_roles": [a.get("role") for a in triton_aot_attempts if a.get("ok") and a.get("role")],
+    "fatbin_truncation": {
+        "max_cos_per_lib": FATBIN_MAX_COS,
+        "files_truncated": len(fatbin_truncation_events),
+        "tus_dropped": fatbin_tus_dropped,
+        "details": fatbin_truncation_events[:32],
+    },
     **({"bundle_role_coverage": bundle_role_coverage} if bundle_role_coverage else {}),
     "packing_skips": skip_stats,
     "skipped_comm_candidates": skipped_comm_candidates[:20],
@@ -6282,7 +6337,7 @@ for root in roots:
                     continue
                 _pack_co_bytes(raw_bytes, fn, matched_role, "model_bind_co")
             elif is_so_or_a:
-                tus = extract_all_fatbin_cos_for_arch(fp, TARGET_ARCH, max_cos=32)
+                tus = extract_all_fatbin_cos_for_arch(fp, TARGET_ARCH, max_cos=256)
                 if not tus:
                     continue
                 stem_base = re.sub(r"(\.abi3|\.cpython-[^./]+)?(\.so(\.[0-9]+)*|\.a)$", "", fn, flags=re.IGNORECASE)
@@ -6311,7 +6366,7 @@ if any(r in wanted_roles and r not in satisfied_roles for r in ("mori_comm", "co
     for comm_lib in ("/opt/rocm/lib/librccl.so", "/opt/rocm/lib/librocshmem.a", "/opt/rocm/lib/librocshmem.so"):
         if not os.path.isfile(comm_lib):
             continue
-        tus = extract_all_fatbin_cos_for_arch(os.path.realpath(comm_lib), TARGET_ARCH, max_cos=12)
+        tus = extract_all_fatbin_cos_for_arch(os.path.realpath(comm_lib), TARGET_ARCH, max_cos=128)
         stem_base = os.path.splitext(os.path.basename(comm_lib))[0]
         for tu_idx, raw_bytes, einfo in tus:
             k_names = [k.get("name") or k.get("symbol") or "" for k in (einfo.get("kernels") or [])]
@@ -6371,7 +6426,7 @@ if "mori_comm" in wanted_roles and _bind_hipcc:
                     _cands = [ _raw ] if _raw[:4] == b"\x7fELF" else (
                         _parse_uncompressed_clang_bundles(_raw, TARGET_ARCH)
                         + _decompress_ccob_blocks(_raw, TARGET_ARCH)[0]
-                        + _unbundle_via_rocm_tools(_op, TARGET_ARCH, max_cos=8)
+                        + _unbundle_via_rocm_tools(_op, TARGET_ARCH, max_cos=32)
                     )
                     for _cb in _cands:
                         if _cb[:4] == b"\x7fELF":
@@ -6397,6 +6452,7 @@ if "mori_comm" in wanted_roles and _bind_hipcc:
 
 # 2. Optional CPU-only Triton AOT compilation for still-missing glue kernels
 triton_compiled = []
+triton_proxy_roles = []
 try:
     import triton
     import triton.language as tl
@@ -6490,8 +6546,10 @@ try:
                     "has_binary": True,
                     "size_bytes": len(raw_bytes),
                     "sha256": h,
+                    "extra": {"source_kind": "triton_aot_model_bind", "is_proxy_kernel": True},
                 })
                 triton_compiled.append(out_fn)
+                triton_proxy_roles.append(role)
         except Exception:
             pass
 except Exception:
@@ -6507,6 +6565,7 @@ meta = {
     "elapsed_s": round(time.time() - t0, 2),
     "requested_roles": sorted(wanted_roles),
     "triton_aot_compiled": triton_compiled,
+    "triton_aot_proxy_roles": triton_proxy_roles,
     "fatbin_unbundled_cos": fatbin_unbundled,
     "stats": {
         "total_indexed_kernels": len(entries),
@@ -6694,6 +6753,7 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
             json.dumps(model_spec),
             "1" if enable_triton_aot else "0",
             str(getattr(args, "launch_cmd", "") or ""),
+            str(getattr(args, "max_cos", 256)),
         ]
         try:
             rc, stdout_summary = _run_docker_streaming(cmd)
@@ -6723,6 +6783,7 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
                 catalog_id=catalog_id,
                 model_spec=model_spec,
                 launch_cmd=str(getattr(args, "launch_cmd", "") or ""),
+                max_cos=int(getattr(args, "max_cos", 256)),
             )
             if out_abs.lower().endswith(".json"):
                 with open(os.path.join(staging, "image_catalog.json"), "r", encoding="utf-8") as _cf:
@@ -6792,6 +6853,7 @@ def _scan_local_rootfs(
     catalog_id: str,
     model_spec: Optional[Dict[str, Any]] = None,
     launch_cmd: str = "",
+    max_cos: int = 256,
 ) -> None:
     gfx_re = re.compile(r"gfx[0-9][0-9a-f]{2,3}")
     co_out = os.path.join(out_dir, "co")
@@ -6800,9 +6862,11 @@ def _scan_local_rootfs(
     packed_files = 0
     packed_bytes = 0
     fatbin_unpacked_cos = 0
-    max_bytes = max_co_mb * 1024 * 1024
+    max_bytes = max_co_mb * 1024 * 1024 if max_co_mb > 0 else 0
     seen_sha: set[str] = set()
     used_names: set[str] = set()
+    skip_stats: Dict[str, int] = {"size_cap": 0, "budget_mb": 0, "budget_files": 0, "dup_sha": 0, "read_err": 0, "fatbin_tu_cap": 0}
+    fatbin_truncation_events: List[Dict[str, Any]] = []
 
     def _emit_packed_co(raw_bytes: bytes, base_fn: str, source_tag: str, origin_rel: str, tu_idx: int = -1) -> None:
         nonlocal packed_files, packed_bytes
@@ -6811,6 +6875,7 @@ def _scan_local_rootfs(
             return
         digest = hashlib.sha256(raw_bytes).hexdigest()
         if digest in seen_sha:
+            skip_stats["dup_sha"] += 1
             return
         einfo = inspect_amdgpu_co_bytes(raw_bytes)
         k_list = einfo.get("kernels") or []
@@ -6836,7 +6901,9 @@ def _scan_local_rootfs(
         safe_fn = re.sub(r"[^a-zA-Z0-9._-]", "_", base_fn)
         if not safe_fn.endswith((".co", ".hsaco")):
             safe_fn += ".co"
-        if pack_mode in ("curated", "full") and packed_files < max_co_files and (packed_bytes + sz) <= max_bytes:
+        files_ok = (max_co_files <= 0) or (packed_files < max_co_files)
+        bytes_ok = (max_bytes <= 0) or ((packed_bytes + sz) <= max_bytes)
+        if pack_mode in ("curated", "full") and files_ok and bytes_ok:
             if safe_fn in used_names:
                 stem, ext = os.path.splitext(safe_fn)
                 safe_fn = f"{stem}_{packed_files}{ext}"
@@ -6849,6 +6916,11 @@ def _scan_local_rootfs(
             seen_sha.add(digest)
             packed_files += 1
             packed_bytes += sz
+        elif pack_mode in ("curated", "full"):
+            if not files_ok:
+                skip_stats["budget_files"] += 1
+            elif not bytes_ok:
+                skip_stats["budget_mb"] += 1
 
         for km, sym in role_hits:
             entries.append({
@@ -6913,7 +6985,18 @@ def _scan_local_rootfs(
                     continue
                 _emit_packed_co(raw, fn, "aiter_co", rel_origin, tu_idx=-1)
             elif is_so_or_a:
-                tus = extract_all_fatbin_cos_for_arch(fp, arch, max_cos=32)
+                _rf_trunc: Dict[str, Any] = {}
+                tus = extract_all_fatbin_cos_for_arch(fp, arch, max_cos=max_cos, trunc_out=_rf_trunc)
+                if int(_rf_trunc.get("dropped_tus") or 0) > 0:
+                    _d = int(_rf_trunc["dropped_tus"])
+                    skip_stats["fatbin_tu_cap"] += _d
+                    fatbin_truncation_events.append({
+                        "file": fn,
+                        "source": "rootfs",
+                        "limit": max_cos,
+                        "extracted_tus": int(_rf_trunc.get("extracted_tus") or len(tus)),
+                        "dropped_tus": _d,
+                    })
                 if not tus:
                     continue
                 stem_base = re.sub(r"(\.abi3|\.cpython-[^./]+)?(\.so(\.[0-9]+)*|\.a)$", "", fn, flags=re.IGNORECASE)
@@ -6974,6 +7057,27 @@ def _scan_local_rootfs(
             "api_hits": [],
         },
     ]
+    comm_inventory = {
+        "schema": "hsim.comm_inventory.v1",
+        "components": comm_components,
+        "init_params": {
+            "mori_shmem_static_heap_gb": shmem_gb if shmem_gb > 0 else 4.0,
+            "mori_shmem_heap_source": "image_host_code" if shmem_gb > 0 else "default_fallback",
+            "recommended_transport": "LSA+SDMA" if has_mori else "LSA",
+            "megamoe_detected": has_megamoe,
+        },
+    }
+    server_args_defaults: Dict[str, Any] = {}
+    ingest_diagnostics = {
+        "packing_skips": skip_stats,
+        "fatbin_truncation": {
+            "max_cos_per_lib": max_cos,
+            "files_truncated": len(fatbin_truncation_events),
+            "tus_dropped": skip_stats["fatbin_tu_cap"],
+            "details": fatbin_truncation_events[:32],
+        },
+        "triton_aot_proxy_roles": [],
+    }
     cat = {
         "schema": CATALOG_SCHEMA,
         "extractor_version": SCRIPT_VERSION,
@@ -6987,21 +7091,13 @@ def _scan_local_rootfs(
         **({"model_spec": model_spec} if model_spec else {}),
         "versions": {},
         "created_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "comm_inventory": {
-            "schema": "hsim.comm_inventory.v1",
-            "components": comm_components,
-            "init_params": {
-                "mori_shmem_static_heap_gb": shmem_gb if shmem_gb > 0 else 4.0,
-                "mori_shmem_heap_source": "image_host_code" if shmem_gb > 0 else "default_fallback",
-                "recommended_transport": "LSA+SDMA" if has_mori else "LSA",
-                "megamoe_detected": has_megamoe,
-            },
-        },
+        "comm_inventory": comm_inventory,
         "host_launch_specs": host_launch_specs,
         "parallel_binding": derive_parallel_binding(
             comm_inventory, host_launch_specs, entries, server_args_defaults, arch,
-            model_spec, [],
+            model_spec, [], ingest_diagnostics=ingest_diagnostics,
         ),
+        "ingest_diagnostics": ingest_diagnostics,
         "stats": {
             "total_indexed_kernels": len(entries),
             "packed_co_binaries": packed_files,
@@ -7160,8 +7256,9 @@ def build_parser() -> argparse.ArgumentParser:
     p1.add_argument("--no-l4-env", action="store_true", help="Ignore HSIM_* environment L4 workload defaults")
     p1.add_argument("--no-triton-aot", action="store_true", help="Disable Pass-1 CPU-only Triton AOT compilation for missing glue_* kernels")
     p1.add_argument("--pack-mode", choices=["index", "curated", "full"], default="curated", help="index (~200KB JSON) | curated (diverse .co) | full (all .co up to budget)")
-    p1.add_argument("--max-co-files", type=int, default=800, help="Maximum .co binaries to bundle in curated/full mode (default: 800)")
-    p1.add_argument("--max-co-mb", type=int, default=512, help="Maximum total MB of .co binaries to bundle (default: 512)")
+    p1.add_argument("--max-co-files", type=int, default=800, help="Maximum .co binaries to bundle in curated/full mode (0 = unlimited; default: 800)")
+    p1.add_argument("--max-co-mb", type=int, default=512, help="Maximum total MB of .co binaries to bundle (0 = unlimited; default: 512)")
+    p1.add_argument("--max-cos", type=int, default=256, help="Maximum fatbin .co translation units extracted per .so/.a library (0 = unlimited; default: 256)")
     p1.add_argument("--catalog-id", default="", help="Optional custom catalog ID slug")
     p1.add_argument("--out", default="", help="Output path (.tar.gz or .json)")
     p1.set_defaults(func=cmd_image_ingest)

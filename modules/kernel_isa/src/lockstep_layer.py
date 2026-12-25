@@ -3864,6 +3864,32 @@ def _lockstep_execution_disclosures(
         source="lockstep_layer.summarize_lockstep_engine_output",
     ))
 
+    if int(num_gpus) > 1:
+        entries.append(execution_disclosure(
+            "L1", "l1.lookahead_window_causality", "approximation",
+            "多卡 L1 锁步引擎按 Lookahead 时间窗推进（默认 256 周期，存在在途跨卡事件时收紧至 64 周期）；"
+            "窗口内的细粒度跨卡竞争与写后读顺序按窗边界同步近似",
+            affects=["sync_latency", "cross_gpu_contention"],
+            quantification={
+                "default_window_cycles": 256,
+                "pending_event_window_cycles": 64,
+                "num_gpus": int(num_gpus),
+            },
+            source="modules/microarch/src/hsim_multigpu.h eff_window()",
+            severity="info",
+            direction="uncertain",
+        ))
+        entries.append(execution_disclosure(
+            "L1", "l1.event_wait_zero_poll_traffic", "approximation",
+            "被替换为因果事件等待（BR_EVENT）的通信自旋循环采用纯阻塞唤醒语义（wait_poll=0），"
+            "等待期间不产生重复的远端 flag 轮询读流量与链路带宽占用",
+            affects=["comm_traffic", "sync_latency", "link_contention"],
+            quantification={"wait_poll_mode": 0, "num_gpus": int(num_gpus)},
+            source="modules/microarch/src/hsim_core.h BR_EVENT",
+            severity="info",
+            direction="optimistic",
+        ))
+
     # L2 observations from selected kernel sources / template inputs
     real_src = 0
     fallback_names: List[str] = []

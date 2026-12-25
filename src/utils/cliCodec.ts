@@ -111,7 +111,9 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
   if (cfg.num_requests > 0) {
     parts.push(`--num-requests ${cfg.num_requests}`);
   }
-  if (cfg.warmup_reqs !== null && cfg.warmup_reqs > 0) {
+  if (cfg.warmup_reqs === null) {
+    parts.push('--warmup-reqs auto');
+  } else if (cfg.warmup_reqs >= 0) {
     parts.push(`--warmup-reqs ${cfg.warmup_reqs}`);
   }
   if (cfg.mtp_k > 0) {
@@ -152,16 +154,23 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
   if (cfg.cache_json.trim()) {
     parts.push(`--cache-json ${shellQuote(cfg.cache_json.trim())}`);
   }
+  if (cfg.io_fabric?.gpus_per_node && cfg.io_fabric.gpus_per_node >= 1) {
+    parts.push(`--gpus-per-node ${cfg.io_fabric.gpus_per_node}`);
+  }
   if (cfg.io_mode) {
     parts.push(`--io-mode ${cfg.io_mode}`);
   }
-  if (cfg.io_algo && cfg.io_algo !== 'auto') {
+  if (cfg.io_algo) {
     parts.push(`--io-algo ${shellQuote(cfg.io_algo)}`);
   }
-  if (cfg.enable_cosim) {
+  if (cfg.enable_cosim === false) {
+    parts.push('--no-enable-cosim');
+  } else if (cfg.enable_cosim) {
     parts.push('--enable-cosim');
   }
-  if (cfg.fabric_topology) {
+  if (cfg.fabric_topology === false) {
+    parts.push('--no-fabric-topology');
+  } else if (cfg.fabric_topology) {
     parts.push('--fabric-topology');
   }
   if (cfg.l2_warm_residency === false) {
@@ -173,21 +182,29 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
   if (cfg.addrstream_path?.trim()) {
     parts.push(`--addrstream-path ${shellQuote(cfg.addrstream_path.trim())}`);
   }
-  if (cfg.all_loops) {
+  if (cfg.all_loops === false) {
+    parts.push('--no-all-loops');
+  } else if (cfg.all_loops) {
     parts.push('--all-loops');
   }
-  if (cfg.with_microscope) {
+  if (cfg.with_microscope === false) {
+    parts.push('--no-with-microscope');
+  } else if (cfg.with_microscope) {
     parts.push('--with-microscope');
   }
-  if (cfg.strict_layer_trace) {
+  if (cfg.strict_layer_trace === false) {
+    parts.push('--no-strict-layer-trace');
+  } else if (cfg.strict_layer_trace) {
     parts.push('--strict-layer-trace');
   }
-  if (cfg.lockstep_layer) {
+  if (cfg.lockstep_layer === false) {
+    parts.push('--no-lockstep-layer');
+  } else if (cfg.lockstep_layer) {
     parts.push('--lockstep-layer');
     if (cfg.lockstep_gpus && cfg.lockstep_gpus >= 2) {
       parts.push(`--lockstep-gpus ${cfg.lockstep_gpus}`);
     }
-    if (cfg.lockstep_scope && cfg.lockstep_scope !== 'decode') {
+    if (cfg.lockstep_scope) {
       parts.push(`--lockstep-scope ${cfg.lockstep_scope}`);
     }
     if (cfg.lockstep_layers && cfg.lockstep_layers.trim() && cfg.lockstep_layers.trim() !== 'representative') {
@@ -196,6 +213,15 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
     if (cfg.lockstep_addr_trace?.trim()) {
       parts.push(`--lockstep-addr-trace ${shellQuote(cfg.lockstep_addr_trace.trim())}`);
     }
+    if (cfg.lockstep_full_grid) {
+      parts.push('--full-grid');
+    }
+    if (cfg.lockstep_megamoe_fused && cfg.lockstep_megamoe_fused !== 'auto') {
+      parts.push(`--megamoe-fused ${cfg.lockstep_megamoe_fused}`);
+    }
+  }
+  if (cfg.batch_tokens && cfg.batch_tokens > 0) {
+    parts.push(`--batch-tokens ${cfg.batch_tokens}`);
   }
 
   // L4 PD Disaggregation (R-07)
@@ -334,14 +360,38 @@ export function parseOrchestratorCli(
       i += 1;
       continue;
     }
+    if (flag === '--no-enable-cosim') {
+      next.enable_cosim = false;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
     if (flag === '--fabric-topology') {
       next.fabric_topology = true;
       appliedFlags.push(flag);
       i += 1;
       continue;
     }
+    if (flag === '--no-fabric-topology') {
+      next.fabric_topology = false;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--l2-warm-residency') {
+      next.l2_warm_residency = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
     if (flag === '--no-l2-warm-residency') {
       next.l2_warm_residency = false;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--multi-stream-overlap') {
+      next.multi_stream_overlap = true;
       appliedFlags.push(flag);
       i += 1;
       continue;
@@ -396,6 +446,18 @@ export function parseOrchestratorCli(
     }
     if (flag === '--no-lockstep-layer') {
       next.lockstep_layer = false;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--full-grid') {
+      next.lockstep_full_grid = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--no-full-grid') {
+      next.lockstep_full_grid = false;
       appliedFlags.push(flag);
       i += 1;
       continue;
@@ -587,10 +649,16 @@ export function parseOrchestratorCli(
         break;
       }
       case '--warmup-reqs': {
-        const n = Number.parseInt(val, 10);
-        if (Number.isFinite(n) && n >= 0) {
-          next.warmup_reqs = n;
+        const rawW = val.trim().toLowerCase();
+        if (rawW === 'auto' || rawW === 'none' || rawW === '-1') {
+          next.warmup_reqs = null;
           appliedFlags.push(flag);
+        } else {
+          const n = Number.parseInt(val, 10);
+          if (Number.isFinite(n) && n >= 0) {
+            next.warmup_reqs = n;
+            appliedFlags.push(flag);
+          }
         }
         break;
       }
@@ -740,6 +808,31 @@ export function parseOrchestratorCli(
           appliedFlags.push(flag);
         }
         break;
+      case '--gpus-per-node': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 1) {
+          next.io_fabric = {
+            ...(next.io_fabric ?? buildIoConfigForGpu(next.gpu_preset_id || next.gpu || 'mi300x')),
+            gpus_per_node: n,
+          };
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--megamoe-fused':
+        if (val === 'auto' || val === 'on' || val === 'off') {
+          next.lockstep_megamoe_fused = val;
+          appliedFlags.push(flag);
+        }
+        break;
+      case '--batch-tokens': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 0) {
+          next.batch_tokens = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
       case '--lockstep-addr-trace':
         next.lockstep_addr_trace = val;
         appliedFlags.push(flag);

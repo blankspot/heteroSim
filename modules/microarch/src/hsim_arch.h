@@ -233,6 +233,41 @@ inline bool _json_find_bool(const std::string& text, const char* key, bool& out)
   return false;
 }
 
+// Extract a brace-matched JSON sub-object for a given key (e.g. "gpu" or "io").
+inline std::string _json_extract_object(const std::string& text, const char* key) {
+  std::string needle = std::string("\"") + key + "\"";
+  size_t pos = 0;
+  while ((pos = text.find(needle, pos)) != std::string::npos) {
+    size_t p = pos + needle.size();
+    while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r' || text[p] == '\n')) ++p;
+    if (p >= text.size() || text[p] != ':') { pos += needle.size(); continue; }
+    ++p;
+    while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r' || text[p] == '\n')) ++p;
+    if (p >= text.size() || text[p] != '{') { pos += needle.size(); continue; }
+    int depth = 0;
+    bool in_str = false;
+    bool esc = false;
+    size_t start = p;
+    for (size_t i = p; i < text.size(); ++i) {
+      char ch = text[i];
+      if (in_str) {
+        if (esc) { esc = false; }
+        else if (ch == '\\') { esc = true; }
+        else if (ch == '"') { in_str = false; }
+      } else {
+        if (ch == '"') { in_str = true; }
+        else if (ch == '{') { ++depth; }
+        else if (ch == '}') {
+          --depth;
+          if (depth == 0) return text.substr(start, i - start + 1);
+        }
+      }
+    }
+    break;
+  }
+  return "";
+}
+
 inline bool apply_arch_override_json(Config& c, const std::string& path) {
   FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) {
@@ -249,69 +284,129 @@ inline bool apply_arch_override_json(Config& c, const std::string& path) {
     return false;
   }
 
+  // Scope parsing to "gpu" and "io" blocks when nested, falling back to flat JSON root.
+  const std::string gpu_sub = _json_extract_object(buf, "gpu");
+  const std::string io_sub  = _json_extract_object(buf, "io");
+  const std::string& gbuf = gpu_sub.empty() ? buf : gpu_sub;
+  const std::string& ibuf = io_sub.empty()  ? buf : io_sub;
+
   double v = 0.0;
   bool bv = false;
-  if (_json_find_number(buf, "xcds", v) && v >= 1.0 && v <= 64.0) c.xcd_per_gpu = (int)(v + 0.5);
-  if (_json_find_number(buf, "cu_per_xcd", v) && v >= 1.0 && v <= 512.0) {
+  if (_json_find_number(gbuf, "xcds", v) && v >= 1.0 && v <= 64.0) c.xcd_per_gpu = (int)(v + 0.5);
+  if (_json_find_number(gbuf, "iods", v) && v >= 1.0 && v <= 32.0) {
+    int iods = std::max(1, (int)(v + 0.5));
+    c.xcd_per_iod = std::max(1, (c.xcd_per_gpu + iods - 1) / iods);
+  }
+  if (_json_find_number(gbuf, "cu_per_xcd", v) && v >= 1.0 && v <= 512.0) {
     c.cu_per_xcd = (int)(v + 0.5);
-  } else if (_json_find_number(buf, "cus", v) && v >= 1.0 && v <= 4096.0) {
+  } else if (_json_find_number(gbuf, "cus", v) && v >= 1.0 && v <= 4096.0) {
     int xcds = std::max(1, c.xcd_per_gpu);
     c.cu_per_xcd = std::max(1, (int)(v / xcds + 0.5));
   }
-  if (_json_find_number(buf, "simds_per_cu", v) && v >= 1.0 && v <= 16.0) c.simd_per_cu = (int)(v + 0.5);
-  if (_json_find_number(buf, "waves_per_cu", v) && v >= 1.0 && v <= 64.0) c.waves_per_cu = (int)(v + 0.5);
-  if (_json_find_number(buf, "clock_ghz", v) && v >= 0.3 && v <= 5.0) c.freq_ghz = v;
-  else if (_json_find_number(buf, "freq_ghz", v) && v >= 0.3 && v <= 5.0) c.freq_ghz = v;
-  if (_json_find_number(buf, "tdp_watts", v) && v >= 50.0 && v <= 5000.0) c.tdp_watts = v;
-  if (_json_find_number(buf, "l1_mshr", v) && v >= 8.0 && v <= 1024.0) c.l1_mshr = (int)(v + 0.5);
-  if (_json_find_number(buf, "lds_kb_per_cu", v) && v >= 16.0 && v <= 1024.0) c.lds_size_bytes = (int)(v * 1024.0 + 0.5);
-  else if (_json_find_number(buf, "lds_kb", v) && v >= 16.0 && v <= 1024.0) c.lds_size_bytes = (int)(v * 1024.0 + 0.5);
-  if (_json_find_number(buf, "lds_banks", v) && v >= 16.0 && v <= 128.0) c.lds_banks = (int)(v + 0.5);
-  if (_json_find_bool(buf, "native_fp4", bv) && bv && c.cdna_gen < 4) c.cdna_gen = 4;
-
-  // L2 & MALL sizing (power-of-two sets)
-  if (_json_find_number(buf, "l2_mb_total", v) && v > 0.0 && c.xcd_per_gpu > 0 && c.l2_ways > 0) {
-    double bytes_per_xcd = (v * 1024.0 * 1024.0) / c.xcd_per_gpu;
-    int sets = std::max(64, (int)(bytes_per_xcd / (c.line_bytes * c.l2_ways) + 0.5));
-    int p2 = 64; while (p2 * 2 <= sets && p2 < 16384) p2 *= 2;
-    c.l2_sets = p2;
-  }
-  if (_json_find_number(buf, "mall_mb", v) && v > 0.0 && c.hbm_channels > 0 && c.ic_ways > 0) {
-    double bytes_per_ch = (v * 1024.0 * 1024.0) / c.hbm_channels;
-    int sets = std::max(64, (int)(bytes_per_ch / (c.line_bytes * c.ic_ways) + 0.5));
-    int p2 = 64; while (p2 * 2 <= sets && p2 < 8192) p2 *= 2;
-    c.ic_sets = p2;
-  }
-
-  // HBM bandwidth -> burst cycles per 128B line across hbm_channels
-  double hbm_gbs = 0.0;
-  if (_json_find_number(buf, "hbm_peak_gbps", v) && v > 100.0) hbm_gbs = v;
-  else if (_json_find_number(buf, "hbm_bw_tb_s", v) && v > 0.1) hbm_gbs = v * 1000.0;
-  if (hbm_gbs > 0.0 && c.hbm_channels > 0 && c.freq_ghz > 0.0) {
-    double bytes_per_clk_total = hbm_gbs / c.freq_ghz;
-    double bytes_per_clk_ch = bytes_per_clk_total / c.hbm_channels;
-    if (bytes_per_clk_ch > 0.1) {
-      int burst = std::max(1, std::min(64, (int)((double)c.line_bytes / bytes_per_clk_ch + 0.5)));
-      c.hbm_burst = burst;
+  if (_json_find_number(gbuf, "simds_per_cu", v) && v >= 1.0 && v <= 4.0) c.simd_per_cu = (int)(v + 0.5);
+  if (_json_find_number(gbuf, "wave_size", v) && (v == 32.0 || v == 64.0)) c.wave_size = (int)(v + 0.5);
+  if (_json_find_number(gbuf, "waves_per_cu", v) && v >= 1.0 && v <= 64.0) c.waves_per_cu = (int)(v + 0.5);
+  if (_json_find_number(gbuf, "clock_ghz", v) && v >= 0.3 && v <= 5.0) c.freq_ghz = v;
+  else if (_json_find_number(gbuf, "freq_ghz", v) && v >= 0.3 && v <= 5.0) c.freq_ghz = v;
+  if (_json_find_number(gbuf, "tdp_watts", v) && v >= 50.0 && v <= 5000.0) c.tdp_watts = v;
+  if (_json_find_number(gbuf, "vgprs_per_simd", v) && v >= 64.0 && v <= 2048.0) c.vgprs_per_simd = (int)(v + 0.5);
+  if (_json_find_number(gbuf, "lds_kb_per_cu", v) && v >= 16.0 && v <= 1024.0) c.lds_size_bytes = (int)(v * 1024.0 + 0.5);
+  else if (_json_find_number(gbuf, "lds_kb", v) && v >= 16.0 && v <= 1024.0) c.lds_size_bytes = (int)(v * 1024.0 + 0.5);
+  if (_json_find_number(gbuf, "lds_banks", v) && v >= 16.0 && v <= 64.0) c.lds_banks = (int)(v + 0.5);
+  if (_json_find_number(gbuf, "l1_mshr", v) && v >= 8.0 && v <= 1024.0) c.l1_mshr = (int)(v + 0.5);
+  if (_json_find_number(gbuf, "l1_kb_per_cu", v) && v >= 4.0 && v <= 1024.0 && c.line_bytes > 0) {
+    int total_lines = std::max(16, (int)((v * 1024.0) / (double)c.line_bytes + 0.5));
+    if (c.l1_ways > 0 && total_lines >= c.l1_ways) {
+      c.l1_sets = std::max(1, (int)((double)total_lines / (double)c.l1_ways + 0.5));
+    } else {
+      c.l1_ways = std::max(4, std::min(64, total_lines));
+      c.l1_sets = std::max(1, total_lines / c.l1_ways);
     }
   }
-  if (_json_find_number(buf, "hbm_lat_ns", v) && v >= 50.0 && v <= 2000.0) {
-    c.hbm_ctrl = std::max(20, (int)(v * c.freq_ghz + 0.5));
+  if (_json_find_number(gbuf, "l1_lat_cyc", v) && v >= 4.0 && v <= 1000.0) c.l1_lat = (int)(v + 0.5);
+  if (_json_find_bool(gbuf, "native_fp4", bv) && bv && c.cdna_gen < 4) c.cdna_gen = 4;
+  if (_json_find_number(gbuf, "sfu_ops_clk_cu", v) && v >= 1.0 && v <= 64.0) {
+    c.sfu_interval = std::max(1, std::min(64, (int)((double)c.wave_size / v + 0.5)));
   }
-  if (_json_find_number(buf, "l2_lat_ns", v) && v >= 5.0 && v <= 500.0) {
+  if (_json_find_number(gbuf, "launch_lat_us", v) && v >= 0.0 && v <= 500.0) {
+    c.launch_cyc = std::max(0, (int)(v * 1000.0 * c.freq_ghz + 0.5));
+  }
+  if (_json_find_number(gbuf, "sdf_lanes", v) && v >= 1.0 && v <= 16.0) {
+    c.noc_sdf_lanes = std::max(1, std::min(16, (int)(v + 0.5)));
+  }
+
+  // HBM geometry (must precede MALL & HBM bandwidth derivations)
+  if (_json_find_number(gbuf, "hbm_channels", v) && v >= 8.0 && v <= 512.0) c.hbm_channels = (int)(v + 0.5);
+  if (_json_find_number(gbuf, "hbm_banks", v) && v >= 4.0 && v <= 64.0) c.hbm_banks = (int)(v + 0.5);
+
+  // Exact non-power-of-two L2 & MALL sizing (swizzle_set & ic_set_slot use exact modulo indexing)
+  if (_json_find_number(gbuf, "l2_mb_total", v) && v > 0.0 && c.xcd_per_gpu > 0 && c.l2_ways > 0) {
+    double bytes_per_xcd = (v * 1024.0 * 1024.0) / c.xcd_per_gpu;
+    int sets = std::max(16, std::min(16384, (int)(bytes_per_xcd / (c.line_bytes * c.l2_ways) + 0.5)));
+    c.l2_sets = sets;
+  }
+  if (_json_find_number(gbuf, "l2_bw_gbps", v) && v >= 500.0 && c.xcd_per_gpu > 0 && c.freq_ghz > 0.0) {
+    double bytes_per_clk_xcd = (v / c.freq_ghz) / (double)c.xcd_per_gpu;
+    int ch = std::max(1, std::min(64, (int)(bytes_per_clk_xcd / (double)c.line_bytes + 0.5)));
+    c.l2_channels = ch;
+    c.l2_ch_cycles = 1;
+  }
+  if (_json_find_number(gbuf, "mall_mb", v) && v > 0.0 && c.hbm_channels > 0 && c.ic_ways > 0) {
+    double bytes_per_ch = (v * 1024.0 * 1024.0) / c.hbm_channels;
+    int sets = std::max(16, std::min(8192, (int)(bytes_per_ch / (c.line_bytes * c.ic_ways) + 0.5)));
+    c.ic_sets = sets;
+  }
+  if (_json_find_number(gbuf, "mall_bw_gbps", v) && v >= 500.0 && c.hbm_channels > 0 && c.freq_ghz > 0.0) {
+    double peak_1cyc = (double)c.hbm_channels * (double)c.line_bytes * c.freq_ghz;
+    c.ic_ch_cycles = std::max(1, std::min(16, (int)(peak_1cyc / v + 0.5)));
+  }
+
+  // Fractional-cycle HBM bandwidth -> eliminates integer hbm_burst quantization cliffs
+  double hbm_gbs = 0.0;
+  if (_json_find_number(gbuf, "hbm_peak_gbps", v) && v > 100.0) hbm_gbs = v;
+  else if (_json_find_number(gbuf, "hbm_bw_tb_s", v) && v > 0.1) hbm_gbs = v * 1000.0;
+  double hbm_eff = 0.0;
+  if (_json_find_number(gbuf, "hbm_stream_eff", v) && v > 0.05 && v <= 1.0) hbm_eff = v;
+  if (hbm_gbs > 0.0 && c.hbm_channels > 0 && c.freq_ghz > 0.0) {
+    const double eff_scale = (hbm_eff > 0.0) ? std::max(0.15, std::min(1.18, hbm_eff / 0.85)) : 1.0;
+    const double bytes_per_clk_ch = ((hbm_gbs * eff_scale) / c.freq_ghz) / (double)c.hbm_channels;
+    if (bytes_per_clk_ch > 0.1) {
+      const double exact_burst = std::max(0.5, std::min(64.0, (double)c.line_bytes / bytes_per_clk_ch));
+      c.hbm_burst_exact = exact_burst;
+      c.hbm_burst = std::max(1, std::min(64, (int)(exact_burst + 0.5)));
+    }
+  }
+  if (_json_find_number(gbuf, "hbm_lat_ns", v) && v >= 50.0 && v <= 2000.0) {
+    int total_cyc = (int)(v * c.freq_ghz + 0.5);
+    c.hbm_ctrl = std::max(20, total_cyc - c.tCL - c.hbm_burst);
+  }
+  if (_json_find_number(gbuf, "l2_lat_cyc", v) && v >= 8.0 && v <= 1000.0) {
+    c.l2_lat = (int)(v + 0.5);
+  } else if (_json_find_number(gbuf, "l2_lat_ns", v) && v >= 5.0 && v <= 500.0) {
     c.l2_lat = std::max(8, (int)(v * c.freq_ghz + 0.5));
   }
-  if (_json_find_number(buf, "noc_lat_ns", v) && v >= 2.0 && v <= 500.0) {
+  if (_json_find_number(gbuf, "noc_lat_ns", v) && v >= 2.0 && v <= 500.0) {
     c.noc_lat = std::max(4, (int)(v * c.freq_ghz + 0.5));
   }
-  if (_json_find_number(buf, "xgmi_raw_gbs", v) && v > 1.0 && v <= 2000.0) {
+
+  // IO fabric parameters from "io" block (or flat root)
+  if (_json_find_number(ibuf, "scale_up_bw_per_link_gbs", v) && v > 1.0 && v <= 2000.0) {
     c.xgmi_raw_gbs = v;
-  } else if (_json_find_number(buf, "scale_up_bw_per_link_gbs", v) && v > 1.0 && v <= 2000.0) {
+  } else if (_json_find_number(ibuf, "xgmi_raw_gbs", v) && v > 1.0 && v <= 2000.0) {
     c.xgmi_raw_gbs = v;
   }
-  if (_json_find_number(buf, "scale_up_link_lat_ns", v) && v >= 40.0 && v <= 100000.0) {
+  if (_json_find_number(ibuf, "scale_up_wire_eff", v) && v >= 0.1 && v <= 0.995) {
+    c.xgmi_data_wire_bytes = std::max(c.line_bytes, (int)((double)c.line_bytes / v + 0.5));
+  } else if (_json_find_number(ibuf, "xgmi_wire_eff", v) && v >= 0.1 && v <= 0.995) {
+    c.xgmi_data_wire_bytes = std::max(c.line_bytes, (int)((double)c.line_bytes / v + 0.5));
+  }
+  if (_json_find_number(ibuf, "scale_up_link_lat_ns", v) && v >= 20.0 && v <= 100000.0) {
     c.xgmi_prop_lat = std::max(20, (int)(v * c.freq_ghz + 0.5));
   }
+  if (_json_find_number(ibuf, "scale_up_credit_kb", v) && v >= 1.0 && v <= 4096.0) {
+    c.xgmi_credits = std::max(16, std::min(kMaxXgmiCredits, (int)((v * 1024.0) / (double)c.line_bytes + 0.5)));
+  }
+
   snapshot_arch_latencies(c);
   return true;
 }

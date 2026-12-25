@@ -228,7 +228,7 @@ class L2IoCoSimMixin:
         from contracts import build_system_topology
 
         n_gpu = max(1, int(num_gpus))
-        gpn = max(1, min(8, int(gpus_per_node or 8)))
+        gpn = max(1, int(gpus_per_node or 8))
         arch_key = _normalize_topo_arch(multi_arch)
 
         topo = getattr(self, "_system_topology", None)

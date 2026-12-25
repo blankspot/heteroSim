@@ -387,7 +387,9 @@ class KernelSimCache(L2IoCoSimMixin):
         n = max(1, int(gpus))
         if not base or n < 2:
             return ""
-        key = (base, n)
+        gpn_topo = int(getattr(getattr(self, "_system_topology", None), "gpus_per_node", 0) or 0)
+        gpn_eff = gpn_topo if gpn_topo > 0 else min(8, n)
+        key = (base, n, gpn_eff)
         with self._lock:
             hit = self._fabric_topo_paths.get(key)
         if hit and os.path.exists(hit):
@@ -395,8 +397,17 @@ class KernelSimCache(L2IoCoSimMixin):
         try:
             from contracts import build_system_topology
             from modules.microarch.python.fabric_topology import write_fabric_topology
-            topo = build_system_topology(base, gpus=n, gpus_per_node=min(8, n))
-            path = os.path.join(self.tmp_dir, f"fabric_routes_{base}_g{n}.json")
+            cur_topo = getattr(self, "_system_topology", None)
+            if (
+                cur_topo is not None
+                and int(getattr(cur_topo, "gpus", 0)) == n
+                and int(getattr(cur_topo, "gpus_per_node", 0)) == gpn_eff
+                and str(getattr(cur_topo, "gpu_arch", "")).lower() == base
+            ):
+                topo = cur_topo
+            else:
+                topo = build_system_topology(base, gpus=n, gpus_per_node=gpn_eff)
+            path = os.path.join(self.tmp_dir, f"fabric_routes_{base}_g{n}_gpn{gpn_eff}.json")
             write_fabric_topology(path, topo)
         except Exception:
             return ""

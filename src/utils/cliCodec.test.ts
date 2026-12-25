@@ -191,3 +191,88 @@ test('cliCodec round-trips full-cycle mainline flags and --preset full-cycle', (
   assert.equal(fastParsed.config.with_microscope, false);
 });
 
+test('cliCodec round-trips negative toggles, auto warmup, full-grid, gpus-per-node, and megamoe-fused', () => {
+  const base = makeBaseConfig();
+  const cfg: SimulationRequest = {
+    ...base,
+    modes: {
+      framework_graph: 'cycle',
+      kernel_isa: 'cycle',
+      microarch: 'cycle',
+      serving: 'cycle',
+    },
+    enable_cosim: false,
+    fabric_topology: false,
+    all_loops: false,
+    with_microscope: false,
+    strict_layer_trace: false,
+    lockstep_layer: true,
+    lockstep_full_grid: true,
+    lockstep_megamoe_fused: 'on',
+    batch_tokens: 128,
+    warmup_reqs: null,
+    io_fabric: {
+      gpus_per_node: 16,
+      scale_up_preset: 'nvlink5_nvswitch',
+      scale_up_tech: 'NVLink-5',
+      scale_up_topology: 'nvswitch_full_bisection',
+      scale_up_links_per_gpu: 18,
+      scale_up_bw_per_link_gbs: 50,
+      scale_up_transport_format: '256B Flit',
+      scale_up_flit_bytes: 256,
+      scale_up_wire_eff: 0.94,
+      scale_up_link_lat_ns: 200,
+      scale_up_switch_lat_ns: 150,
+      scale_up_credit_kb: 512,
+      scale_up_flow_control: 'cbfc_llr',
+      scale_up_packet_loss_rate: 0,
+      scale_up_retry_lat_us: 1.0,
+      scale_out_preset: 'rocev2_400g',
+      scale_out_tech: 'RoCEv2-400G',
+      scale_out_nics_per_gpu: 1,
+      scale_out_bw_per_nic_gbs: 50,
+      scale_out_mtu_bytes: 4096,
+      scale_out_wire_eff: 0.92,
+      scale_out_hop_lat_us: 1.2,
+      scale_out_switch_lat_us: 0.8,
+      scale_out_buffer_mb: 64,
+      scale_out_credit_kb: 1024,
+      scale_out_packet_loss_rate: 0,
+      dcqcn_enabled: true,
+      pfc_enabled: true,
+      ecn_max_prob: 0.5,
+      in_network_reduction: false,
+      sharp_reduce_gbps: 800,
+      collective_algo: 'auto',
+      io_fidelity: 'flow',
+      comm_compute_overlap: true,
+    },
+  };
+
+  const cli = formatOrchestratorCli(cfg);
+  assert.match(cli, /--no-enable-cosim/);
+  assert.match(cli, /--no-fabric-topology/);
+  assert.match(cli, /--no-all-loops/);
+  assert.match(cli, /--no-with-microscope/);
+  assert.match(cli, /--no-strict-layer-trace/);
+  assert.match(cli, /--full-grid/);
+  assert.match(cli, /--megamoe-fused on/);
+  assert.match(cli, /--batch-tokens 128/);
+  assert.match(cli, /--warmup-reqs auto/);
+  assert.match(cli, /--gpus-per-node 16/);
+
+  const parsed = parseOrchestratorCli(cli, base, [base.profile]);
+  assert.equal(parsed.config.enable_cosim, false);
+  assert.equal(parsed.config.fabric_topology, false);
+  assert.equal(parsed.config.all_loops, false);
+  assert.equal(parsed.config.with_microscope, false);
+  assert.equal(parsed.config.strict_layer_trace, false);
+  assert.equal(parsed.config.lockstep_full_grid, true);
+  assert.equal(parsed.config.lockstep_megamoe_fused, 'on');
+  assert.equal(parsed.config.batch_tokens, 128);
+  assert.equal(parsed.config.warmup_reqs, null);
+  assert.equal(parsed.config.io_fabric?.gpus_per_node, 16);
+  assert.equal(parsed.unknownTokens.length, 0);
+});
+
+

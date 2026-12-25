@@ -726,7 +726,7 @@ def run_stage_4e_lockstep_layer(
         phase_reports[ph] = run_lockstep_layer_simulation(
             out_dir=ph_dir,
             num_gpus=eff_gpus,
-            gpus_per_node=min(8, eff_gpus),
+            gpus_per_node=max(1, int(point_ctx.get("gpus_per_node") or min(8, eff_gpus))),
             gpu_arch=str(point_ctx.get("gpu_arch") or "mi300x"),
             batch_tokens=ph_tokens,
             hidden_dim=int(point_ctx.get("hidden_dim") or 7168),

@@ -860,6 +860,9 @@ export interface SimulationRequest {
   lockstep_scope?: LockstepScopeOption;
   lockstep_layers?: string;
   lockstep_addr_trace?: string;
+  lockstep_full_grid?: boolean;
+  lockstep_megamoe_fused?: 'auto' | 'on' | 'off';
+  batch_tokens?: number;
 
   // L1 Microarch
   backend: MicroarchBackend;

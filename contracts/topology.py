@@ -218,10 +218,22 @@ _IO_CAL_CACHE: Dict[tuple, Dict[str, Any]] = {}
 # Arch keys that calibration_io.json may override (kept explicit for auditability).
 IO_CAL_OVERRIDABLE_KEYS = (
     "sdf_lanes", "sdf_wire_eff", "sdf_bandwidth_gbps", "sdf_credit_bytes", "iod_hop_lat_us",
-    "xgmi_raw_gbs", "xgmi_wire_eff", "xgmi_prop_us", "xgmi_credit_bytes",
+    "xgmi_links_per_gpu", "xgmi_raw_gbs", "xgmi_wire_eff", "xgmi_prop_us", "xgmi_credit_bytes",
+    "scale_up_topology", "scale_up_switch_lat_us", "scale_up_packet_loss_rate", "scale_up_retry_lat_us",
+    "nics_per_gpu", "gpus_per_node",
     "nic_raw_gbs", "nic_wire_eff", "nic_hop_lat_us", "nic_mtu_bytes", "nic_credit_bytes",
+    "scale_out_packet_loss_rate",
     "pcie_gbps", "pcie_lat_us", "pcie_wire_eff", "switch_lat_us",
     "hbm_stream_eff", "hbm_lat_ns", "l2_bw_gbps",
+)
+_IO_CAL_NONNEG_KEYS = (
+    "scale_up_switch_lat_us", "scale_up_packet_loss_rate", "scale_up_retry_lat_us",
+    "scale_out_packet_loss_rate",
+)
+_IO_CAL_STR_KEYS = ("scale_up_topology",)
+_VALID_SCALE_UP_TOPOS = (
+    "full_mesh", "nvswitch", "switch", "ualink_switch", "switched", "pcie_tree",
+    "ring", "torus", "torus_2d", "2d_torus",
 )
 
 
@@ -281,7 +293,15 @@ def load_io_calibration(path: Optional[str] = None, enabled: bool = True) -> Dic
         for k, v in ov.items():
             if k not in IO_CAL_OVERRIDABLE_KEYS:
                 raise ValueError(f"calibration_io {resolved}: unsupported override arch.{arch_key}.{k}")
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+            if k in _IO_CAL_STR_KEYS:
+                if not isinstance(v, str) or v.strip().lower() not in _VALID_SCALE_UP_TOPOS:
+                    raise ValueError(
+                        f"calibration_io {resolved}: arch.{arch_key}.{k} must be one of {_VALID_SCALE_UP_TOPOS}"
+                    )
+            elif k in _IO_CAL_NONNEG_KEYS:
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+                    raise ValueError(f"calibration_io {resolved}: arch.{arch_key}.{k} must be a non-negative number")
+            elif isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
                 raise ValueError(f"calibration_io {resolved}: arch.{arch_key}.{k} must be a positive number")
     out = {
         "enabled": 1 if data.get("enabled", 1) else 0,
@@ -361,8 +381,8 @@ def build_system_topology(
     if gpus < 1:
         raise ValueError("gpus must be >= 1")
     gpn = int(gpus_per_node)
-    if gpn < 1 or gpn > 8:
-        raise ValueError("gpus_per_node must be in 1..8 (UBB 8-GPU OAM full mesh)")
+    if gpn < 1 or gpn > 128:
+        raise ValueError("gpus_per_node must be in 1..128")
     nodes = int(nodes) if nodes else int(math.ceil(gpus / float(gpn)))
     if nodes < 1 or nodes * gpn < gpus:
         nodes = int(math.ceil(gpus / float(gpn)))
@@ -377,8 +397,12 @@ def build_system_topology(
         sdf_bw = float(spec["sdf_lanes"]) * 128.0 * clock * float(spec.get("sdf_wire_eff", 1.0))
     nics = int(nics_per_gpu if nics_per_gpu is not None else spec["nics_per_gpu"])
     nics = max(1, min(8, nics))
-    nic_raw = float(rail_nic_gbps if rail_nic_gbps is not None else spec["nic_raw_gbs"])
+    so_loss = max(0.0, min(0.5, float(spec.get("scale_out_packet_loss_rate", 0.0))))
+    nic_raw = float(rail_nic_gbps if rail_nic_gbps is not None else spec["nic_raw_gbs"]) * (1.0 - so_loss)
     nic_wire_eff = float(spec["nic_wire_eff"])
+    nic_hop_lat_us = float(spec["nic_hop_lat_us"]) + (
+        (so_loss / (1.0 - so_loss)) * (10.0 + 2.0 * float(spec["nic_hop_lat_us"])) if so_loss > 0.0 else 0.0
+    )
 
     dies: List[DieSpec] = []
     links: List[LinkSpec] = []
@@ -431,23 +455,123 @@ def build_system_topology(
                 credit_bytes=512 * 1024, bidirectional=True, protocol="pcie",
             ))
 
-    # Intra-node full-mesh xGMI between GPUs of the same node (7 peers per GPU for 8-GPU UBB)
+    # Intra-node scale-up interconnect: honor real scale_up_topology (full_mesh | switch/nvswitch | ring | torus_2d)
+    su_topo = str(spec.get("scale_up_topology") or "full_mesh").strip().lower()
+    su_links = max(1, int(spec.get("xgmi_links_per_gpu", 7)))
+    su_bw_per_link = float(spec["xgmi_raw_gbs"])
+    su_wire_eff = float(spec["xgmi_wire_eff"])
+    su_prop_us = float(spec["xgmi_prop_us"])
+    su_sw_lat_us = max(0.0, float(spec.get("scale_up_switch_lat_us", 0.0)))
+    su_credit = int(spec["xgmi_credit_bytes"])
+    su_loss = max(0.0, min(0.5, float(spec.get("scale_up_packet_loss_rate", 0.0))))
+    su_retry_us = max(0.0, float(spec.get("scale_up_retry_lat_us", 1.2)))
+    # Geometric retransmission physics: E[transmissions] = 1/(1-p) -> goodput *(1-p), E[retry_lat] = (p/(1-p))*(retry + RTT)
+    su_eff_bw_link = su_bw_per_link * (1.0 - su_loss)
+    su_retry_add_us = ((su_loss / (1.0 - su_loss)) * (su_retry_us + 2.0 * su_prop_us)) if su_loss > 0.0 else 0.0
+    su_eff_lat_us = su_prop_us + su_retry_add_us
+    is_switched_su = su_topo in ("nvswitch", "switch", "ualink_switch", "switched", "pcie_tree") or (
+        su_topo == "full_mesh" and gpn > 16
+    )
+
     for n in range(nodes):
         g0 = n * gpn
         gs = [g for g in range(g0, min(gpus, g0 + gpn))]
-        for i in range(len(gs)):
-            for j in range(i + 1, len(gs)):
-                a, b = gs[i], gs[j]
+        k = len(gs)
+        if k < 2:
+            continue
+        if is_switched_su:
+            sw_id = f"scaleup-sw-n{n}"
+            dies.append(DieSpec(
+                id=sw_id, kind="switch", gpu_index=-1, node_id=n,
+                package_id=f"node{n}-scaleup-switch", clock_ghz=clock,
+                metadata={"role": "scaleup_switch", "topology": su_topo, "gpus_per_node": gpn, "switch_lat_us": su_sw_lat_us},
+            ))
+            per_gpu_agg_bw = su_links * su_eff_bw_link
+            hop_lat = su_eff_lat_us + 0.5 * su_sw_lat_us
+            for g in gs:
                 links.append(LinkSpec(
-                    id=f"xgmi-n{n}-g{a}-g{b}",
-                    src=f"gpu{a}-iod0", dst=f"gpu{b}-iod0", kind="xgmi",
-                    bandwidth_gbps=float(spec["xgmi_raw_gbs"]),
-                    latency_us=float(spec["xgmi_prop_us"]),
-                    wire_efficiency=float(spec["xgmi_wire_eff"]),
-                    mtu_bytes=128, credit_bytes=int(spec["xgmi_credit_bytes"]),
+                    id=f"xgmi-sw-n{n}-g{g}",
+                    src=f"gpu{g}-iod0", dst=sw_id, kind="xgmi",
+                    bandwidth_gbps=per_gpu_agg_bw,
+                    latency_us=hop_lat,
+                    wire_efficiency=su_wire_eff,
+                    mtu_bytes=256 if su_topo in ("nvswitch", "ualink_switch") else 128,
+                    credit_bytes=su_credit,
                     bidirectional=True, protocol="xgmi3",
-                    metadata={"gpus_per_node": gpn},
+                    metadata={"gpus_per_node": gpn, "scale_up_topology": su_topo, "scaleup_switch": True},
                 ))
+        elif su_topo == "ring":
+            ring_bw = max(1.0, (su_links / 2.0) * su_eff_bw_link) if k > 2 else (su_links * su_eff_bw_link)
+            seen_edges = set()
+            for idx in range(k):
+                a, b = gs[idx], gs[(idx + 1) % k]
+                ek = (min(a, b), max(a, b))
+                if ek in seen_edges:
+                    continue
+                seen_edges.add(ek)
+                links.append(LinkSpec(
+                    id=f"xgmi-ring-n{n}-g{a}-g{b}",
+                    src=f"gpu{a}-iod0", dst=f"gpu{b}-iod0", kind="xgmi",
+                    bandwidth_gbps=ring_bw,
+                    latency_us=su_eff_lat_us,
+                    wire_efficiency=su_wire_eff,
+                    mtu_bytes=128, credit_bytes=su_credit,
+                    bidirectional=True, protocol="xgmi3",
+                    metadata={"gpus_per_node": gpn, "scale_up_topology": "ring"},
+                ))
+        elif su_topo in ("torus", "torus_2d", "2d_torus"):
+            rows = max(1, int(math.isqrt(k)))
+            cols = max(1, int(math.ceil(k / float(rows))))
+            adj_pairs = set()
+            deg = {g: 0 for g in gs}
+            for idx, a in enumerate(gs):
+                r, c_idx = divmod(idx, cols)
+                nbrs = []
+                if cols > 1:
+                    r_right = r * cols + ((c_idx + 1) % cols)
+                    if r_right < k:
+                        nbrs.append(gs[r_right])
+                if rows > 1:
+                    r_down = ((r + 1) % rows) * cols + c_idx
+                    if r_down < k:
+                        nbrs.append(gs[r_down])
+                for b in nbrs:
+                    if b != a:
+                        ek = (min(a, b), max(a, b))
+                        if ek not in adj_pairs:
+                            adj_pairs.add(ek)
+                            deg[a] += 1
+                            deg[b] += 1
+            avg_deg = max(1.0, sum(deg.values()) / float(max(1, k)))
+            torus_bw = max(1.0, (su_links / avg_deg) * su_eff_bw_link)
+            for a, b in sorted(adj_pairs):
+                links.append(LinkSpec(
+                    id=f"xgmi-torus-n{n}-g{a}-g{b}",
+                    src=f"gpu{a}-iod0", dst=f"gpu{b}-iod0", kind="xgmi",
+                    bandwidth_gbps=torus_bw,
+                    latency_us=su_eff_lat_us,
+                    wire_efficiency=su_wire_eff,
+                    mtu_bytes=128, credit_bytes=su_credit,
+                    bidirectional=True, protocol="xgmi3",
+                    metadata={"gpus_per_node": gpn, "scale_up_topology": "torus_2d"},
+                ))
+        else:
+            # Direct full-mesh: divide GPU's scale-up links across its (k - 1) peers (7/7 = 1.0 on 8-GPU UBB)
+            peer_scale = float(su_links) / float(max(1, k - 1)) if "xgmi_links_per_gpu" in cal_applied else 1.0
+            mesh_bw = max(1.0, su_eff_bw_link * peer_scale)
+            for i in range(k):
+                for j in range(i + 1, k):
+                    a, b = gs[i], gs[j]
+                    links.append(LinkSpec(
+                        id=f"xgmi-n{n}-g{a}-g{b}",
+                        src=f"gpu{a}-iod0", dst=f"gpu{b}-iod0", kind="xgmi",
+                        bandwidth_gbps=mesh_bw,
+                        latency_us=su_eff_lat_us + su_sw_lat_us,
+                        wire_efficiency=su_wire_eff,
+                        mtu_bytes=128, credit_bytes=su_credit,
+                        bidirectional=True, protocol="xgmi3",
+                        metadata={"gpus_per_node": gpn, "scale_up_topology": "full_mesh"},
+                    ))
 
     # Scale-out rail-optimized fat-tree: GPU NIC -> rail leaf -> (spine) -> rail leaf -> NIC
     if include_scale_out:
@@ -471,7 +595,7 @@ def build_system_topology(
                 links.append(LinkSpec(
                     id=f"rdma-nic-gpu{g}-r{r}-leaf{leaf_l}",
                     src=f"gpu{g}-nic{r}", dst=f"leaf-r{r}-l{leaf_l}", kind="rdma",
-                    bandwidth_gbps=nic_raw, latency_us=float(spec["nic_hop_lat_us"]),
+                    bandwidth_gbps=nic_raw, latency_us=nic_hop_lat_us,
                     wire_efficiency=nic_wire_eff, mtu_bytes=int(spec["nic_mtu_bytes"]),
                     credit_bytes=int(spec["nic_credit_bytes"]),
                     bidirectional=True, protocol="rocev2",
@@ -534,6 +658,8 @@ def build_system_topology(
         "topology": {
             "name": f"{key}-{gpus}g-n{nodes}",
             "gpus": gpus, "nodes": nodes, "gpus_per_node": gpn,
+            "scale_up_topology": su_topo,
+            "scaleup_switch": bool(is_switched_su),
             "scale_out": bool(include_scale_out),
             "rails": nics if include_scale_out else 0,
             "leaves_per_rail": max(1, int(math.ceil(nodes / 8.0))) if include_scale_out else 0,

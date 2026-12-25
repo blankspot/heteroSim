@@ -183,6 +183,7 @@ def resolve_parallel_topology(
     num_gpus: Optional[int] = None,
     profile: Optional[Dict[str, Any]] = None,
     model: Optional[Dict[str, Any]] = None,
+    gpus_per_node: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Canonical parser for parallelism topologies (ep8, tp8, dp8ep8, tp8_pp8, etc.)."""
     p = str(parallel or "ep8").strip().lower()
@@ -238,15 +239,27 @@ def resolve_parallel_topology(
     if num_gpus is not None and int(num_gpus) > 0:
         world_size = max(world_size, int(num_gpus))
 
-    gpus_per_node = int(prof.get("gpus_per_node", 8) or 8)
-    nodes = max(1, math.ceil(world_size / max(1, gpus_per_node)))
+    gpn_val = gpus_per_node if (gpus_per_node is not None and int(gpus_per_node) > 0) else prof.get("gpus_per_node")
+    if not gpn_val:
+        raw_hw = os.environ.get("HSIM_CUSTOM_HW_JSON", "").strip()
+        if raw_hw:
+            try:
+                import json as _json
+                hw = _json.loads(raw_hw)
+                io_hw = hw.get("io") if isinstance(hw, dict) else None
+                if isinstance(io_hw, dict) and int(io_hw.get("gpus_per_node") or 0) > 0:
+                    gpn_val = int(io_hw["gpus_per_node"])
+            except Exception:
+                pass
+    eff_gpn = max(1, int(gpn_val or 8))
+    nodes = max(1, math.ceil(world_size / float(eff_gpn)))
 
     return {
         "parallel": p,
         "world_size": int(world_size),
         "num_gpus": int(world_size),
         "nodes": int(nodes),
-        "gpus_per_node": int(min(world_size, gpus_per_node)),
+        "gpus_per_node": int(min(world_size, eff_gpn)),
         "dp_size": int(dp_size),
         "dp_ranks": int(dp_size),
         "attn_tp_size": int(attn_tp),

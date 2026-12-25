@@ -1201,7 +1201,7 @@ class TestFatbinAndPipeline(unittest.TestCase):
             )
             with open(os.path.join(out_dir, "image_catalog.json"), "r", encoding="utf-8") as f:
                 cat = json.load(f)
-            self.assertEqual(cat["extractor_version"], "1.11.0")
+            self.assertEqual(cat["extractor_version"], ingest.SCRIPT_VERSION)
             self.assertEqual(cat["model_spec"]["model_id"], "qwen3-235b-a22b")
             self.assertEqual(cat["model_spec"]["ep_size"], 4)
 

@@ -77,7 +77,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     msg_bytes = _parse_bytes(args.msg_bytes) if not str(args.msg_bytes).lstrip("-").isdigit() else int(args.msg_bytes)
-    gpn = max(1, min(8, args.gpus_per_node))
+    gpn = max(1, int(args.gpus_per_node))
     nodes = args.nodes or max(1, (args.gpus + gpn - 1) // gpn)
     topo = build_system_topology(
         arch=args.arch, gpus=args.gpus, nodes=nodes, gpus_per_node=gpn,

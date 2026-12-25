@@ -302,8 +302,8 @@ inline double dvfs_window_freq_ghz(const Config& c, uint64_t d_cyc,
   const double u_valu = std::min(1.0, (double)(d_valu * 4ull) / denom);
   const double t_boost_s = (double)d_cyc / (c.freq_ghz * 1e9);
   const double hbm_gbs_boost = ((double)d_hbm * c.line_bytes / 1e9) / (t_boost_s > 0.0 ? t_boost_s : 1e-12);
-  const double peak_hbm = ((double)c.hbm_channels * (double)c.line_bytes * c.freq_ghz) /
-                          (double)std::max(1, c.hbm_burst);
+  const double eff_burst = (c.hbm_burst_exact > 0.0) ? c.hbm_burst_exact : (double)std::max(1, c.hbm_burst);
+  const double peak_hbm = ((double)c.hbm_channels * (double)c.line_bytes * c.freq_ghz) / eff_burst;
   const double u_hbm = std::min(1.0, hbm_gbs_boost / (peak_hbm * (double)c.sim_gpus()));
   const double u_cu = std::max(p.u_cu_floor, std::min(1.0, (double)d_insts / ((double)d_cyc * (double)c.n_cu() * p.u_cu_ipc_ref)));
   const double cu_scale = (double)c.cus_per_gpu() / p.ref_cus;
@@ -343,7 +343,8 @@ inline double estimated_power_watts(const Config& c, const Stats& s) {
   const double u_valu = std::min(1.0, (double)(s.valu_insts * 4ull) / denom);
   const double t_boost_s = (double)d_cyc / (c.freq_ghz * 1e9);
   const double hbm_gbs_boost = ((double)s.hbm * c.line_bytes / 1e9) / (t_boost_s > 0.0 ? t_boost_s : 1e-12);
-  const double peak_hbm = ((double)c.hbm_channels * (double)c.line_bytes * c.freq_ghz) / (double)std::max(1, c.hbm_burst);
+  const double eff_burst = (c.hbm_burst_exact > 0.0) ? c.hbm_burst_exact : (double)std::max(1, c.hbm_burst);
+  const double peak_hbm = ((double)c.hbm_channels * (double)c.line_bytes * c.freq_ghz) / eff_burst;
   const double u_hbm = std::min(1.0, hbm_gbs_boost / (peak_hbm * (double)c.sim_gpus()));
   const double u_cu = std::max(p.u_cu_floor, std::min(1.0, (double)s.insts / ((double)d_cyc * (double)c.n_cu() * p.u_cu_ipc_ref)));
   const double cu_scale = (double)c.cus_per_gpu() / p.ref_cus;
@@ -5095,8 +5096,12 @@ default: return STALL_NONE;
 
   double sdma_bw_gbs(bool remote) const {
     if (c_.sdma_bw_gbs > 0.0) return c_.sdma_bw_gbs;
-    if (remote) return c_.xgmi_raw_gbs > 0.0 ? c_.xgmi_raw_gbs * 0.7529 : 57.8;  // xGMI3 payload rate
-    const double hbm = ((double)c_.hbm_channels * (double)c_.line_bytes * c_.freq_ghz) / (double)std::max(1, c_.hbm_burst);
+    if (remote) {
+      const double wire_eff = (double)c_.line_bytes / (double)std::max(c_.line_bytes, c_.xgmi_data_wire_bytes);
+      return c_.xgmi_raw_gbs > 0.0 ? c_.xgmi_raw_gbs * wire_eff : 57.8;  // xGMI3 payload rate
+    }
+    const double eff_burst = (c_.hbm_burst_exact > 0.0) ? c_.hbm_burst_exact : (double)std::max(1, c_.hbm_burst);
+    const double hbm = ((double)c_.hbm_channels * (double)c_.line_bytes * c_.freq_ghz) / eff_burst;
     return 0.25 * hbm;  // SDMA share of local HBM bandwidth (calibrate via --sdma-bw)
   }
   struct SdmaTiming { uint32_t end = 0, ctrl = 0, sched = 0, copy = 0, sync = 0; };

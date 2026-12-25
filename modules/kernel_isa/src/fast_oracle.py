@@ -455,27 +455,31 @@ class CalibratedAnalyticCache(L2IoCoSimMixin):
                         elif _gpu.get("native_fp4") is False:
                             _spec["cdna_gen"] = 3
                     if _io:
-                        _su_loss = max(0.0, min(0.25, float(_io.get("scale_up_packet_loss_rate", 0.0))))
+                        _su_loss = max(0.0, min(0.5, float(_io.get("scale_up_packet_loss_rate", 0.0))))
                         _su_retry = max(0.0, float(_io.get("scale_up_retry_lat_us", 1.2)))
                         _su_links = max(1.0, float(_io.get("scale_up_links_per_gpu", 7.0)))
                         _su_bw_link = max(1.0, float(_io.get("scale_up_bw_per_link_gbs", _spec["xgmi_raw_gbs"])))
-                        # Normalize aggregate per-GPU egress to 7-peer full-mesh equivalent for fast_oracle collectives
-                        _su_eff_per_peer = (_su_links * _su_bw_link) / 7.0
+                        _su_topo = str(_io.get("scale_up_topology") or "full_mesh").strip().lower()
                         _sharp_boost = 1.45 if bool(_io.get("in_network_reduction", False)) else 1.0
-                        _loss_bw_scale = max(0.25, 1.0 - _su_loss * 3.0)
-                        _spec["xgmi_raw_gbs"] = _su_eff_per_peer * _sharp_boost * _loss_bw_scale
-                        _spec["xgmi_wire_eff"] = max(0.1, min(0.995, float(_io.get("scale_up_wire_eff", _spec["xgmi_wire_eff"]))))
                         _su_lat_ns = float(_io.get("scale_up_link_lat_ns", 450.0)) + float(_io.get("scale_up_switch_lat_ns", 0.0))
-                        _spec["xgmi_prop_us"] = max(0.05, _su_lat_ns / 1000.0 + _su_loss * _su_retry * 2.0)
+                        _su_base_prop = max(0.05, _su_lat_ns / 1000.0)
+                        _su_retrans = (_su_loss / max(1e-6, 1.0 - _su_loss)) * (_su_retry + 2.0 * _su_base_prop) if _su_loss > 0.0 else 0.0
+                        _spec["xgmi_raw_gbs"] = _su_bw_link * _sharp_boost * max(0.05, 1.0 - _su_loss)
+                        _spec["xgmi_links_per_gpu"] = _su_links
+                        _spec["scale_up_topology"] = _su_topo
+                        _spec["xgmi_wire_eff"] = max(0.1, min(0.995, float(_io.get("scale_up_wire_eff", _spec["xgmi_wire_eff"]))))
+                        _spec["xgmi_prop_us"] = max(0.05, _su_base_prop + _su_retrans)
                         if "gpus_per_node" in _io and int(_io["gpus_per_node"]) > 0:
                             _spec["gpus_per_node"] = int(_io["gpus_per_node"])
-                        _so_loss = max(0.0, min(0.25, float(_io.get("scale_out_packet_loss_rate", 0.0))))
+                        _so_loss = max(0.0, min(0.5, float(_io.get("scale_out_packet_loss_rate", 0.0))))
                         _so_nics = max(1.0, float(_io.get("scale_out_nics_per_gpu", 1.0)))
                         _so_bw_nic = max(1.0, float(_io.get("scale_out_bw_per_nic_gbs", _spec["rdma_raw_gbs"])))
-                        _spec["rdma_raw_gbs"] = _so_nics * _so_bw_nic * max(0.2, 1.0 - _so_loss * 4.0)
+                        _so_base_lat = max(0.2, float(_io.get("scale_out_hop_lat_us", 1.4)) + float(_io.get("scale_out_switch_lat_us", 0.8)))
+                        _so_retry = max(0.0, float(_io.get("scale_out_retry_lat_us", _su_retry)))
+                        _so_retrans = (_so_loss / max(1e-6, 1.0 - _so_loss)) * (_so_retry + 2.0 * _so_base_lat) if _so_loss > 0.0 else 0.0
+                        _spec["rdma_raw_gbs"] = _so_nics * _so_bw_nic * max(0.05, 1.0 - _so_loss)
                         _spec["rdma_wire_eff"] = max(0.1, min(0.995, float(_io.get("scale_out_wire_eff", _spec["rdma_wire_eff"]))))
-                        _so_lat = float(_io.get("scale_out_hop_lat_us", 1.4)) + float(_io.get("scale_out_switch_lat_us", 0.8))
-                        _spec["rdma_hop_lat_us"] = max(0.2, _so_lat + _so_loss * 10.0)
+                        _spec["rdma_hop_lat_us"] = max(0.2, _so_base_lat + _so_retrans)
             except Exception:
                 pass
 
@@ -1517,7 +1521,18 @@ class CalibratedAnalyticCache(L2IoCoSimMixin):
         hw = self._hw(multi_arch)
         n = max(2, int(num_gpus))
         gpn = max(1, int(gpus_per_node or hw.get("gpus_per_node", 8)))
-        link_bw = float(hw["xgmi_raw_gbs"]) * float(hw["xgmi_wire_eff"])  # GB/s unidirectional payload per xGMI3 link
+        raw_link_bw = float(hw["xgmi_raw_gbs"]) * float(hw["xgmi_wire_eff"])  # GB/s unidirectional payload per Scale-Up link
+        intra_peers_eff = max(1, min(n, gpn) - 1)
+        su_links = float(hw.get("xgmi_links_per_gpu", intra_peers_eff) or intra_peers_eff)
+        su_topo = str(hw.get("scale_up_topology") or "full_mesh").lower()
+        if su_topo == "ring":
+            eff_links_per_peer = min(2.0, su_links) / float(intra_peers_eff)
+        elif su_topo in ("torus", "torus_2d"):
+            eff_links_per_peer = min(4.0, su_links) / float(intra_peers_eff)
+        else:
+            # full_mesh / nvswitch / switch / ualink_switch: aggregate egress distributed across active intra-node peers
+            eff_links_per_peer = su_links / float(intra_peers_eff) if ("xgmi_links_per_gpu" in hw) else 1.0
+        link_bw = max(1e-3, raw_link_bw * eff_links_per_peer)
         prop_us = float(hw["xgmi_prop_us"])
         launch_us = float(hw["launch_lat_us"])
         hbm_bw = float(hw["hbm_peak_gbps"]) * float(hw["hbm_stream_eff"])
@@ -1617,11 +1632,12 @@ class CalibratedAnalyticCache(L2IoCoSimMixin):
             return "mi325x"
         return "mi300x"
 
-    def system_topology(self, multi_arch: str, num_gpus: int = 8, gpus_per_node: int = 8,
+    def system_topology(self, multi_arch: str, num_gpus: int = 8, gpus_per_node: int = 0,
                         nodes: Optional[int] = None, nics_per_gpu: Optional[int] = None):
         """Return (and cache) the die-aware `SystemTopology` for this GPU arch/cluster size."""
         from contracts import build_system_topology
-        gpn = max(1, min(8, int(gpus_per_node or 8)))
+        hw = self._hw(multi_arch)
+        gpn = max(1, int(gpus_per_node or hw.get("gpus_per_node", 8)))
         n_gpu = max(1, int(num_gpus))
         if nodes is None:
             nodes = int(math.ceil(n_gpu / float(gpn)))
@@ -1642,7 +1658,7 @@ class CalibratedAnalyticCache(L2IoCoSimMixin):
         msg_bytes: int,
         mode: str = "allreduce",
         num_gpus: int = 8,
-        gpus_per_node: int = 8,
+        gpus_per_node: int = 0,
         *,
         participants: Optional[list] = None,
         algo: str = "auto",
@@ -1662,7 +1678,8 @@ class CalibratedAnalyticCache(L2IoCoSimMixin):
         legacy `run_xgmi_comm()` scalar oracle; callers can migrate incrementally.
         """
         from modules.kernel_isa.src.l2_io.engine import L2IoEngine
-        gpn = max(1, min(8, int(gpus_per_node or 8)))
+        hw = self._hw(multi_arch)
+        gpn = max(1, int(gpus_per_node or hw.get("gpus_per_node", 8)))
         n_gpu = max(2, int(num_gpus))
         topo = topology or self.system_topology(multi_arch, num_gpus=n_gpu, gpus_per_node=gpn)
         key = (topo.name, fidelity)

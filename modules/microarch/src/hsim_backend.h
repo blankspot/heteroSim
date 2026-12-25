@@ -84,7 +84,7 @@ class CpuBackend : public IMemBackend {
     l2_.assign(z.l2, CacheLine{NO_TAG, 0, 0});
     ic_.assign(z.ic, CacheLine{NO_TAG, 0, 0});
     banks_.assign(z.banks, BankState{NO_TAG, 0, 0, 0, 0, 0});
-    hbm_ch_.assign(z.hbm_ch, HbmChanState{0, 0, 0, 0, 0, 0, {0, 0, 0, 0}, 0, 0});
+    hbm_ch_.assign(z.hbm_ch, HbmChanState{});
     link_.assign(z.link, 0u);
     l2ch_.assign(z.l2ch, 0u);
     icch_.assign(z.icch, 0u);
@@ -101,7 +101,7 @@ class CpuBackend : public IMemBackend {
     for (auto& ln : l2_) { ln.ready = 0u; ln.last_use &= DIRTY_BIT; }
     for (auto& ln : ic_) { ln.ready = 0u; ln.last_use &= DIRTY_BIT; }
     for (auto& bk : banks_) { bk.free_at = 0u; bk.last = 0u; bk.last_wr = 0u; bk.act_t = 0u; bk.hit_streak = 0u; }
-    std::fill(hbm_ch_.begin(), hbm_ch_.end(), HbmChanState{0, 0, 0, 0, 0, 0, {0, 0, 0, 0}, 0, 0});
+    std::fill(hbm_ch_.begin(), hbm_ch_.end(), HbmChanState{});
     std::fill(link_.begin(), link_.end(), 0u);
     std::fill(l2ch_.begin(), l2ch_.end(), 0u);
     std::fill(icch_.begin(), icch_.end(), 0u);
@@ -659,16 +659,31 @@ class FabricFeedbackBackend : public IMemBackend {
         if (lat > nuna_max_lat_) nuna_max_lat_ = lat;
       }
       fabric_requests_++;
-      // `TopologyFabric::submit` returns one-way delivery cycle (start + tx + prop).
-      // Propagate one-way fabric + IOD queueing into d.arrive_t even when initial d.arrive_t == 0,
-      // while keeping d.t >= d.arrive_t.
-      if (fd > 0ull && (d.arrive_t == 0u || fd > (uint64_t)d.arrive_t)) {
-        d.arrive_t = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
-      }
-      if (fd > d.t) {
-        fabric_extra_lat_cycles_ += (fd - (uint64_t)d.t);
-        d.t = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
-        fabric_stalled_++;
+      if (topo_ && c_.fabric_topo_en && !c_.xgmi_en) {
+        // CpuBackend skipped legacy ST_LINK/xGMI delay; combine authoritative TopologyFabric
+        // transit (fd - submit_t) with local/remote memory hierarchy latency cleanly (zero double counting).
+        const uint64_t mem_ovh = (d.t > submit_t) ? ((uint64_t)d.t - submit_t) : 0ull;
+        const uint64_t arr_ovh = (d.arrive_t > submit_t) ? ((uint64_t)d.arrive_t - submit_t) : 0ull;
+        const uint64_t target_arr = fd + arr_ovh;
+        const uint64_t target_t = fd + mem_ovh;
+        if (target_arr > 0ull) {
+          d.arrive_t = (uint32_t)std::min<uint64_t>(target_arr, (uint64_t)INF32 - 1u);
+        }
+        if (target_t > d.t) {
+          fabric_extra_lat_cycles_ += (target_t - (uint64_t)d.t);
+          d.t = (uint32_t)std::min<uint64_t>(target_t, (uint64_t)INF32 - 1u);
+          fabric_stalled_++;
+        }
+      } else {
+        // Legacy / dual-model mode: clamp completion and arrival against fabric arrival cycle.
+        if (fd > 0ull && (d.arrive_t == 0u || fd > (uint64_t)d.arrive_t)) {
+          d.arrive_t = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
+        }
+        if (fd > d.t) {
+          fabric_extra_lat_cycles_ += (fd - (uint64_t)d.t);
+          d.t = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
+          fabric_stalled_++;
+        }
       }
     }
   }

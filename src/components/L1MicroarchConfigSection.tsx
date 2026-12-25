@@ -232,8 +232,20 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
             </div>
             <div>
               Cycle .co:{' '}
-              <span className={`font-semibold ${isCustomOrTemplate ? 'text-amber-700' : 'text-emerald-700'}`}>
-                {isCustomOrTemplate ? 'Fast-Analytic Only' : 'Native CDNA .co'}
+              <span
+                className={`font-semibold ${
+                  !isCustomOrTemplate
+                    ? 'text-emerald-700'
+                    : gpuSpec.isa_family.startsWith('cdna')
+                    ? 'text-indigo-700'
+                    : 'text-amber-700'
+                }`}
+              >
+                {!isCustomOrTemplate
+                  ? '原生 CDNA .co'
+                  : gpuSpec.isa_family.startsWith('cdna')
+                  ? 'CDNA .co + 自定义微架构覆写'
+                  : 'Fast-Analytic 估算'}
               </span>
             </div>
           </div>

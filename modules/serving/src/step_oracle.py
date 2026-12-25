@@ -184,10 +184,12 @@ class HeteroSimStepOracle:
         m = self.model
         wb_default = float(m.get("weight_bytes_per_param", 1.0))
         if component == "moe":
-            raw_p = prec_override or m.get("moe_precision") or m.get("weight_precision")
+            comp_prec = m.get("moe_precision") or m.get("weight_precision")
+            raw_p = prec_override or comp_prec
             raw_bpe = bpe_override if bpe_override is not None else m.get("moe_weight_bytes_per_param", wb_default)
         else:
-            raw_p = prec_override or m.get("attn_precision") or m.get("weight_precision")
+            comp_prec = m.get("attn_precision") or m.get("weight_precision")
+            raw_p = prec_override or comp_prec
             raw_bpe = bpe_override if bpe_override is not None else m.get("attn_weight_bytes_per_param", wb_default)
 
         if raw_p:
@@ -200,11 +202,106 @@ class HeteroSimStepOracle:
 
         if bpe_override is not None:
             w_bpe = float(bpe_override)
-        elif prec in ("fp8", "int8") and float(raw_bpe) <= 1.05:
-            w_bpe = _PREC_DEFAULT_BPE[prec]  # Include 128-elem blockscale overhead (1.03125 B/elem)
+        elif prec in _PREC_DEFAULT_BPE:
+            comp_p_norm = str(comp_prec or "").lower().strip()
+            if comp_p_norm == "mxfp4":
+                comp_p_norm = "fp4"
+            raw_b = float(raw_bpe) if raw_bpe is not None else 0.0
+            default_b = _PREC_DEFAULT_BPE[prec]
+            if prec_override is not None and comp_p_norm and prec != comp_p_norm:
+                w_bpe = default_b
+            elif prec in ("fp8", "int8") and raw_b <= 1.05:
+                w_bpe = default_b  # Include 128-elem blockscale overhead (1.03125 B/elem)
+            elif raw_b <= 0.0 or abs(raw_b - default_b) > 0.25 * default_b:
+                w_bpe = default_b
+            else:
+                w_bpe = raw_b
         else:
             w_bpe = float(raw_bpe) if float(raw_bpe) > 0 else _PREC_DEFAULT_BPE.get(prec, 1.03125)
         return prec, w_bpe
+
+    def _resolve_dispatch_quant(self, pr=None):
+        """Resolve EP dispatch activation dtype & bytes/elem from op/model/profile (no FP8 hardcoding)."""
+        if isinstance(pr, str):
+            p_dict = {"dispatch_precision": pr}
+        elif isinstance(pr, dict):
+            p_dict = pr
+        else:
+            p_dict = {}
+        m = self.model
+        disp_override = str(
+            p_dict.get("dispatch_precision")
+            or p_dict.get("dispatch_dtype")
+            or self.profile.get("dispatch_dtype")
+            or ""
+        ).strip().lower()
+        mori_q = str(p_dict.get("mori_quant") or self.profile.get("mori_quant") or "").strip().lower()
+        raw_p = str(
+            disp_override
+            or p_dict.get("precision")
+            or m.get("moe_precision")
+            or m.get("weight_precision")
+            or ""
+        ).strip().lower()
+        if raw_p in ("bf16", "fp16", "int4"):
+            return ("fp16" if raw_p == "fp16" else "bf16"), 2.0
+        if raw_p in ("fp8-blockwise", "fp8_blockwise") or (raw_p in ("fp8", "int8") and mori_q == "fp8-blockwise"):
+            return "fp8-blockwise", 1.008
+        if raw_p in ("fp8", "int8"):
+            return ("int8" if raw_p == "int8" else "fp8"), 1.0
+        if raw_p in ("fp4", "mxfp4"):
+            return "fp4", 0.53125
+        if mori_q in ("bf16", "fp16"):
+            return mori_q, 2.0
+        if mori_q == "fp8-blockwise":
+            return "fp8-blockwise", 1.008
+        return "fp8", 1.0
+
+    def _resolve_l2_mall_bytes(self):
+        """Resolve total shared on-chip L2 + MALL cache bytes from GPU config or custom HW override."""
+        l2_mb = self.gpu.get("l2_mb_total")
+        if l2_mb is None:
+            l2_per_xcd = self.gpu.get("l2_mb_per_xcd")
+            xcds = self.gpu.get("xcds")
+            if l2_per_xcd is not None and xcds is not None:
+                l2_mb = float(l2_per_xcd) * float(xcds)
+            elif self.gpu.get("l2_mb") is not None:
+                l2_mb = float(self.gpu.get("l2_mb"))
+        mall_mb = self.gpu.get("mall_mb")
+        if l2_mb is None or mall_mb is None:
+            raw_hw = os.environ.get("HSIM_CUSTOM_HW_JSON", "").strip()
+            if raw_hw:
+                try:
+                    import json as _json
+                    hw = _json.loads(raw_hw)
+                    g_hw = hw.get("gpu") if isinstance(hw, dict) and isinstance(hw.get("gpu"), dict) else hw
+                    if isinstance(g_hw, dict):
+                        if l2_mb is None and g_hw.get("l2_mb_total") is not None:
+                            l2_mb = float(g_hw["l2_mb_total"])
+                        elif l2_mb is None and g_hw.get("l2_mb_per_xcd") is not None and g_hw.get("xcds") is not None:
+                            l2_mb = float(g_hw["l2_mb_per_xcd"]) * float(g_hw["xcds"])
+                        if mall_mb is None and g_hw.get("mall_mb") is not None:
+                            mall_mb = float(g_hw["mall_mb"])
+                except Exception:
+                    pass
+        if l2_mb is None or mall_mb is None:
+            try:
+                from contracts import GPU_ARCH_SPECS
+                key = str(self.gpu.get("name_key") or "").lower()
+                if key not in GPU_ARCH_SPECS:
+                    key = "mi355x" if str(self.gpu.get("gfx_arch", "")) == "gfx950" else "mi300x"
+                spec = GPU_ARCH_SPECS.get(key, {})
+                if l2_mb is None:
+                    l2_mb = float(spec.get("l2_mb_per_xcd", 4.0)) * float(spec.get("xcds", 8))
+                if mall_mb is None:
+                    mall_mb = float(spec.get("mall_mb", 256.0))
+            except Exception:
+                if l2_mb is None:
+                    l2_mb = 32.0
+                if mall_mb is None:
+                    mall_mb = 256.0
+        total_mb = max(1.0, float(l2_mb or 0.0) + float(mall_mb or 0.0))
+        return total_mb * 1024.0 * 1024.0
 
     def _select_gemm_co_and_tile(self, M, prec, co_override=""):
         g = self.gpu
@@ -412,8 +509,8 @@ class HeteroSimStepOracle:
         l2_saved_us = 0.0
         ms_saved_us = 0.0
         if self.l2_warm_residency and glue_us > 0.0:
-            # L2 + MALL shared on-chip cache capacity (~288 MB on MI300X/MI355X)
-            l2_mall_bytes = 288.0 * 1024.0 * 1024.0
+            # L2 + MALL shared on-chip cache capacity derived dynamically from GPU spec / custom HW
+            l2_mall_bytes = self._resolve_l2_mall_bytes()
             act_ws = max(1.0, float(M_a) * float(H) * 2.0 * 4.0)
             warm_hit = min(1.0, (0.35 * l2_mall_bytes) / act_ws)
             l2_saved_us = glue_us * (0.10 * warm_hit)
@@ -587,7 +684,7 @@ class HeteroSimStepOracle:
             "num_experts": int(self.model.get("n_routed", 256) or 256),
             "tokens_per_rank": int(tokens_per_rank or 0),
             "dtype": str(dtype or "bf16"),
-            "dispatch_dtype": "fp8",
+            "dispatch_dtype": str(dtype) if str(phase or "dispatch") == "dispatch" else self._resolve_dispatch_quant()[0],
             "combine_dtype": str(self.profile.get("mori_quant", "bf16") or "bf16"),
             "eplb_enabled": bool(self.profile.get("eplb_enabled", False)),
         }
@@ -987,10 +1084,11 @@ class HeteroSimStepOracle:
             elif otype == "comm_ep_dispatch":
                 if not comm_skipped_for_lockstep:
                     ep_n = max(2, int(pr.get("ngpu", ep_size)))
-                    b = int(M_a * pr["topk"] * pr["H"] * 1.0 * ((ep_n - 1.0) / float(ep_n)))
+                    disp_dtype, disp_bpe = self._resolve_dispatch_quant(pr)
+                    b = int(M_a * pr["topk"] * pr["H"] * disp_bpe * ((ep_n - 1.0) / float(ep_n)))
                     d_disp += self._sim_ep_alltoall(
                         multi_arch, b, ep_n, topk=int(pr.get("topk", m.get("topk", 8))),
-                        phase="dispatch", tokens_per_rank=int(M_a), hidden_dim=int(pr["H"]), dtype="fp8",
+                        phase="dispatch", tokens_per_rank=int(M_a), hidden_dim=int(pr["H"]), dtype=disp_dtype,
                     )
             elif otype == "comm_ep_combine":
                 if not comm_skipped_for_lockstep:
@@ -1107,7 +1205,8 @@ class HeteroSimStepOracle:
                 ep_n = max(2, ep_size)
                 H = int(m.get("H", 7168))
                 topk_m = int(m.get("topk", 8) or 8)
-                disp_b = int(M_a * topk_m * H * 1.0 * ((ep_n - 1.0) / float(ep_n)))
+                _, disp_bpe = self._resolve_dispatch_quant()
+                disp_b = int(M_a * topk_m * H * disp_bpe * ((ep_n - 1.0) / float(ep_n)))
                 comb_bpe = 2.0 if mori_quant == "bf16" else (1.008 if mori_quant == "fp8-blockwise" else 1.0)
                 comb_b = int(M_a * topk_m * H * comb_bpe * ((ep_n - 1.0) / float(ep_n)))
                 comm_us += self._eval_tbo_overlap_us(
@@ -1405,7 +1504,8 @@ class HeteroSimStepOracle:
         if self.is_ep and layer_type == "moe" and m["n_routed"] > 0:
             has_collective_comm = True
             ep_n = max(2, ep_size)
-            dispatch_bytes = int(M_a * m["topk"] * H * 1.0 * ((ep_n - 1.0) / float(ep_n)))
+            disp_dtype, disp_bpe = self._resolve_dispatch_quant()
+            dispatch_bytes = int(M_a * m["topk"] * H * disp_bpe * ((ep_n - 1.0) / float(ep_n)))
             comb_bpe = 2.0 if mori_quant == "bf16" else (1.008 if mori_quant == "fp8-blockwise" else 1.0)
             combine_bytes = int(M_a * m["topk"] * H * comb_bpe * ((ep_n - 1.0) / float(ep_n)))
             if self._can_use_tbo(dec_seqs_rank, pf_tok_rank, dec_q_len=dec_q_len):
@@ -1413,7 +1513,7 @@ class HeteroSimStepOracle:
             if not comm_skipped_for_lockstep:
                 disp_us = self._sim_ep_alltoall(
                     multi_arch, dispatch_bytes, ep_n, topk=int(m["topk"]),
-                    phase="dispatch", tokens_per_rank=int(M_a), hidden_dim=int(H), dtype="fp8",
+                    phase="dispatch", tokens_per_rank=int(M_a), hidden_dim=int(H), dtype=disp_dtype,
                 )
                 comb_us = self._sim_ep_alltoall(
                     multi_arch, combine_bytes, ep_n, topk=int(m["topk"]),

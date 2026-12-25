@@ -353,21 +353,28 @@ async function writeCustomIoCalJson(
   const suLoss = Math.max(0, Math.min(0.25, Number(ioFabric.scale_up_packet_loss_rate) || 0));
   const soLoss = Math.max(0, Math.min(0.25, Number(ioFabric.scale_out_packet_loss_rate) || 0));
   const suRetry = Math.max(0, Number(ioFabric.scale_up_retry_lat_us) || 1.2);
-  const suLinks = Math.max(1, Number(ioFabric.scale_up_links_per_gpu) || 7);
+  const suLinks = Math.max(1, Math.round(Number(ioFabric.scale_up_links_per_gpu) || 7));
   const suBwLink = Math.max(1, Number(ioFabric.scale_up_bw_per_link_gbs) || 64);
-  // Normalize aggregate scale-up egress to 7-peer full-mesh equivalent for topology.py's xGMI link graph
-  const normalizedXgmiBw = ((suLinks * suBwLink) / 7.0) * Math.max(0.25, 1.0 - suLoss * 3.0);
-  const xgmiLatUs =
-    (Math.max(40, Number(ioFabric.scale_up_link_lat_ns) || 450) +
-      Math.max(0, Number(ioFabric.scale_up_switch_lat_ns) || 0)) /
-      1000.0 +
-    suLoss * suRetry * 2.0;
-  const nicBw =
-    Math.max(1, Number(ioFabric.scale_out_bw_per_nic_gbs) || 50) *
-    Math.max(0.2, 1.0 - soLoss * 4.0);
-  const nicLatUs =
-    Math.max(0.1, Number(ioFabric.scale_out_hop_lat_us) || 1.4) + soLoss * 10.0;
+  const suLinkLatUs = Math.max(0.04, (Number(ioFabric.scale_up_link_lat_ns) || 450) / 1000.0);
+  const suSwitchLatUs = Math.max(0, (Number(ioFabric.scale_up_switch_lat_ns) || 0) / 1000.0);
+  const suTopoRaw = String(ioFabric.scale_up_topology || 'full_mesh').trim().toLowerCase();
+  const suTopoAlias: Record<string, string> = {
+    nvswitch_full_bisection: 'nvswitch',
+    pod_switch_single_hop: 'ualink_switch',
+    pcie_switch_tree: 'pcie_tree',
+    ring_2d: 'torus_2d',
+  };
+  const suTopoMapped = suTopoAlias[suTopoRaw] ?? suTopoRaw;
+  const validSuTopos = new Set([
+    'full_mesh', 'nvswitch', 'switch', 'ualink_switch', 'switched', 'pcie_tree',
+    'ring', 'torus', 'torus_2d', '2d_torus',
+  ]);
+  const suTopo = validSuTopos.has(suTopoMapped) ? suTopoMapped : 'full_mesh';
+  const nicBw = Math.max(1, Number(ioFabric.scale_out_bw_per_nic_gbs) || 50);
+  const nicLatUs = Math.max(0.1, Number(ioFabric.scale_out_hop_lat_us) || 1.4);
   const switchLatUs = Math.max(0.05, Number(ioFabric.scale_out_switch_lat_us) || 0.8);
+  const nicsPerGpu = Math.max(1, Math.min(8, Math.round(Number(ioFabric.scale_out_nics_per_gpu) || 1)));
+  const gpusPerNode = Math.max(1, Math.min(128, Math.round(Number(ioFabric.gpus_per_node) || 8)));
   const isPcieGen6 =
     ioFabric.scale_up_preset === 'pcie_gen6' ||
     String(ioFabric.scale_up_tech || '').toLowerCase().includes('pcie-gen6') ||
@@ -380,14 +387,22 @@ async function writeCustomIoCalJson(
       sdf_lanes: Math.max(1, Math.round(gpuSpec.sdf_lanes || 4)),
       sdf_wire_eff: typeof baseEntry.sdf_wire_eff === 'number' ? baseEntry.sdf_wire_eff : 1.0,
       iod_hop_lat_us: typeof baseEntry.iod_hop_lat_us === 'number' ? baseEntry.iod_hop_lat_us : 0.022,
-      xgmi_raw_gbs: Number(Math.max(1, normalizedXgmiBw).toFixed(3)),
+      scale_up_topology: suTopo,
+      xgmi_links_per_gpu: suLinks,
+      xgmi_raw_gbs: Number(suBwLink.toFixed(3)),
       xgmi_wire_eff: Number(Math.max(0.1, Math.min(0.995, ioFabric.scale_up_wire_eff)).toFixed(4)),
-      xgmi_prop_us: Number(Math.max(0.01, xgmiLatUs).toFixed(4)),
+      xgmi_prop_us: Number(suLinkLatUs.toFixed(4)),
+      scale_up_switch_lat_us: Number(suSwitchLatUs.toFixed(4)),
+      scale_up_packet_loss_rate: Number(suLoss.toFixed(6)),
+      scale_up_retry_lat_us: Number(suRetry.toFixed(4)),
       xgmi_credit_bytes: Math.max(1024, Math.round((ioFabric.scale_up_credit_kb || 64) * 1024)),
-      nic_raw_gbs: Number(Math.max(1, nicBw).toFixed(3)),
+      gpus_per_node: gpusPerNode,
+      nics_per_gpu: nicsPerGpu,
+      nic_raw_gbs: Number(nicBw.toFixed(3)),
       nic_wire_eff: Number(Math.max(0.1, Math.min(0.995, ioFabric.scale_out_wire_eff)).toFixed(4)),
-      nic_hop_lat_us: Number(Math.max(0.05, nicLatUs).toFixed(4)),
-      switch_lat_us: Number(Math.max(0.05, switchLatUs).toFixed(4)),
+      nic_hop_lat_us: Number(nicLatUs.toFixed(4)),
+      scale_out_packet_loss_rate: Number(soLoss.toFixed(6)),
+      switch_lat_us: Number(switchLatUs.toFixed(4)),
       nic_mtu_bytes: Math.max(256, Math.round(ioFabric.scale_out_mtu_bytes || 4096)),
       nic_credit_bytes: Math.max(4096, Math.round((ioFabric.scale_out_credit_kb || 1024) * 1024)),
       pcie_gbps: isPcieGen6 ? 128.0 : 64.0,
@@ -1655,6 +1670,13 @@ async function createServer() {
     const lockstepLayersRaw = sanitizeSafeText(body.lockstep_layers, 128).replace(/[^a-zA-Z0-9,\-\s]/g, '').trim();
     const lockstepLayers = lockstepLayersRaw || 'representative';
     const lockstepAddrTrace = sanitizeSafeText(body.lockstep_addr_trace, 256);
+    const lockstepFullGrid = Boolean(body.lockstep_full_grid);
+    const lockstepMegamoeFused: 'auto' | 'on' | 'off' =
+      body.lockstep_megamoe_fused === 'on' || body.lockstep_megamoe_fused === 'off'
+        ? body.lockstep_megamoe_fused
+        : 'auto';
+    const batchTokens = sanitizeInt(body.batch_tokens, 0, 131072, 0);
+    const gpusPerNode = sanitizeInt(activeIoFabric.gpus_per_node, 1, 72, 8);
     const deploymentMode: SimulationRequest['deployment_mode'] =
       body.deployment_mode === 'pd_disaggregated' ? 'pd_disaggregated' : 'colocated';
     const prefillInstances = sanitizeInt(body.prefill_instances, 1, 64, 1);
@@ -1841,7 +1863,11 @@ async function createServer() {
         if (precision) args.push('--precision', precision);
         if (kvDtype) args.push('--kv-dtype', kvDtype);
         if (numRequests > 0) args.push('--num-requests', String(numRequests));
-        if (warmupReqs !== null && warmupReqs > 0) args.push('--warmup-reqs', String(warmupReqs));
+        if (warmupReqs === null) {
+          args.push('--warmup-reqs', 'auto');
+        } else if (warmupReqs >= 0) {
+          args.push('--warmup-reqs', String(warmupReqs));
+        }
         if (launchCmd) args.push('--launch-cmd', launchCmd);
         if (fromDocker) args.push('--from-docker', fromDocker);
         if (fromRootfs) args.push('--from-rootfs', fromRootfs);
@@ -1853,31 +1879,18 @@ async function createServer() {
           const safePack = resolveSafeArtifactPath(dryrunPackDir);
           if (safePack) args.push('--dryrun-pack-dir', safePack);
         }
-        if (enablePytorchDryrun) {
-          args.push('--enable-pytorch-dryrun');
-        }
+        args.push(enablePytorchDryrun ? '--enable-pytorch-dryrun' : '--no-pytorch-dryrun');
         if (manifestPath) {
           const safeMan = resolveSafeArtifactPath(manifestPath);
           if (safeMan) args.push('--manifest', safeMan);
         }
-        if (ioMode && ioMode !== 'scalar') {
-          args.push('--io-mode', ioMode);
-        }
-        if (ioAlgo && ioAlgo !== 'auto') {
-          args.push('--io-algo', ioAlgo);
-        }
-        if (enableCosim) {
-          args.push('--enable-cosim');
-        }
-        if (fabricTopology) {
-          args.push('--fabric-topology');
-        }
-        if (!l2WarmResidency) {
-          args.push('--no-l2-warm-residency');
-        }
-        if (!multiStreamOverlap) {
-          args.push('--no-multi-stream-overlap');
-        }
+        args.push('--gpus-per-node', String(gpusPerNode));
+        args.push('--io-mode', ioMode);
+        args.push('--io-algo', ioAlgo);
+        args.push(enableCosim ? '--enable-cosim' : '--no-enable-cosim');
+        args.push(fabricTopology ? '--fabric-topology' : '--no-fabric-topology');
+        args.push(l2WarmResidency ? '--l2-warm-residency' : '--no-l2-warm-residency');
+        args.push(multiStreamOverlap ? '--multi-stream-overlap' : '--no-multi-stream-overlap');
         if (isCustomHwOrIo) {
           args.push('--arch-override-json', customHwPath);
         }
@@ -1885,15 +1898,9 @@ async function createServer() {
           const safeAddr = resolveSafeArtifactPath(addrstreamPath);
           if (safeAddr) args.push('--addrstream-path', safeAddr);
         }
-        if (allLoops) {
-          args.push('--all-loops');
-        }
-        if (withMicroscope) {
-          args.push('--with-microscope');
-        }
-        if (strictLayerTrace) {
-          args.push('--strict-layer-trace');
-        }
+        args.push(allLoops ? '--all-loops' : '--no-all-loops');
+        args.push(withMicroscope ? '--with-microscope' : '--no-with-microscope');
+        args.push(strictLayerTrace ? '--strict-layer-trace' : '--no-strict-layer-trace');
         if (lockstepLayer) {
           args.push('--lockstep-layer');
           if (lockstepGpus >= 2) {
@@ -1902,13 +1909,20 @@ async function createServer() {
           if (lockstepScope) {
             args.push('--lockstep-scope', lockstepScope);
           }
-          if (lockstepLayers && lockstepLayers !== 'representative') {
+          if (lockstepLayers) {
             args.push('--lockstep-layers', lockstepLayers);
           }
           if (lockstepAddrTrace) {
             const safeLsAddr = resolveSafeArtifactPath(lockstepAddrTrace);
             if (safeLsAddr) args.push('--lockstep-addr-trace', safeLsAddr);
           }
+          args.push(lockstepFullGrid ? '--full-grid' : '--no-full-grid');
+          args.push('--megamoe-fused', lockstepMegamoeFused);
+        } else {
+          args.push('--no-lockstep-layer');
+        }
+        if (batchTokens > 0) {
+          args.push('--batch-tokens', String(batchTokens));
         }
         if (deploymentMode === 'pd_disaggregated') {
           args.push(
@@ -1928,9 +1942,7 @@ async function createServer() {
           const safeCal = resolveSafeArtifactPath(calFile);
           if (safeCal) args.push('--cal-file', safeCal);
         }
-        if (noCal) {
-          args.push('--no-cal');
-        }
+        args.push(noCal ? '--no-cal' : '--with-cal');
         if (threads > 0) args.push('--threads', String(threads));
         if (workers > 0) args.push('--workers', String(workers));
         if (usesCycleKernel || cacheJsonOverride) {
@@ -2067,17 +2079,74 @@ async function createServer() {
         );
       }
 
+      const bundlePath = path.join(absDir, '01_framework_bundle.json');
+      const frameworkBundle = await extractFrameworkBundlePreview(bundlePath);
+
+      // Derive workload-aligned IO probe parameters from actual FrameworkBundle + simulated step telemetry
+      const repConc =
+        concurrencies.length > 0
+          ? concurrencies[Math.floor(concurrencies.length / 2)]
+          : 16;
+      let bundleModelSpec: Record<string, unknown> = {};
+      let bundleTopo: Record<string, unknown> = {};
+      try {
+        const rawBundle = JSON.parse(await fs.readFile(bundlePath, 'utf-8')) as Record<string, unknown>;
+        if (rawBundle.model_spec && typeof rawBundle.model_spec === 'object') {
+          bundleModelSpec = rawBundle.model_spec as Record<string, unknown>;
+        }
+        const prov = rawBundle.provenance as Record<string, unknown> | undefined;
+        if (prov?.topology && typeof prov.topology === 'object') {
+          bundleTopo = prov.topology as Record<string, unknown>;
+        }
+      } catch {
+        // Best-effort bundle read; fallback defaults below remain safe
+      }
+
+      const topoInfo = resolveParallelGpuCount(parallel);
+      const probeGpus = Math.max(2, Number(bundleTopo.world_size ?? topoInfo.gpus) || topoInfo.gpus);
+      const configuredGpn = Math.max(1, Math.round(activeIoFabric.gpus_per_node || Number(bundleTopo.gpus_per_node) || 8));
+      const probeGpn = Math.max(1, Math.min(probeGpus, configuredGpn));
+      const probeNodes = Math.max(1, Math.ceil(probeGpus / probeGpn));
+      const dpSize = Math.max(1, Number(bundleTopo.dp_size ?? (topoInfo.hasEp ? probeGpus : 1)) || 1);
+      const modelH = Math.max(128, Number(bundleModelSpec.H ?? bundleModelSpec.hidden_size ?? 7168) || 7168);
+      const modelTopk = Math.max(1, Number(bundleModelSpec.topk ?? bundleModelSpec.experts_per_token ?? 8) || 8);
+      const modelLayers = Math.max(1, Number(bundleModelSpec.n_layers ?? bundleModelSpec.num_hidden_layers ?? 61) || 61);
+      const rawPrec = String(bundleModelSpec.moe_prec ?? bundleModelSpec.precision ?? 'fp8').toLowerCase();
+      const dispatchBpe =
+        rawPrec.includes('bf16') || rawPrec.includes('fp16')
+          ? 2.0
+          : rawPrec.includes('fp4') || rawPrec.includes('mxfp4')
+            ? 0.53125
+            : rawPrec.includes('fp32')
+              ? 4.0
+              : 1.03125;
+      const tokensPerRank = Math.max(1, Math.round((repConc / dpSize) * (1 + Math.max(0, mtpK || 0))));
+      const epDispatchMsgBytes = Math.max(4096, Math.round(tokensPerRank * modelTopk * modelH * dispatchBpe));
+      const tpAllreduceMsgBytes = Math.max(4096, Math.round(tokensPerRank * modelH * 2.0));
+      const primaryColl = topoInfo.hasEp ? 'alltoall' : 'allreduce';
+      const primaryMsgBytes = primaryColl === 'alltoall' ? epDispatchMsgBytes : tpAllreduceMsgBytes;
+
+      // Derive representative per-layer compute overlap window (us) from simulated decode step latency
+      const repPoint =
+        mergedResults.find((r) => Number(r.concurrency) === repConc) ??
+        mergedResults[Math.floor(mergedResults.length / 2)];
+      const repStepMs = Number(
+        repPoint?.avg_decode_step_ms ??
+        repPoint?.decode_step_ms ??
+        repPoint?.tpot_ms ??
+        0
+      );
+      const probeComputeUs =
+        Number.isFinite(repStepMs) && repStepMs > 0
+          ? Math.max(5, Math.min(5000, Math.round(((repStepMs * 1000) / modelLayers) * 0.7 * 10) / 10))
+          : 120;
+
       // Run L2-IO Collective Fabric Probe with the active custom IO calibration
       let layerIoProbe: LayerIoProbeResult | null = null;
       let ioProbePath = '';
       try {
         ctx.onProgress?.({ stage: 'Running L2-IO Fabric Collective Probe' });
-        const topoInfo = resolveParallelGpuCount(parallel);
-        const probeGpus = Math.max(2, topoInfo.gpus);
-        const probeGpn = Math.max(1, Math.min(8, activeIoFabric.gpus_per_node || 8));
-        const probeNodes = Math.max(1, Math.ceil(probeGpus / probeGpn));
         const ioAlgo = mapCollectiveAlgoForIoCli(activeIoFabric.collective_algo);
-        const primaryColl = topoInfo.hasEp ? 'alltoall' : 'allreduce';
         const ioProbeArgs = [
           '-m',
           'modules.kernel_isa.io_cli',
@@ -2094,13 +2163,15 @@ async function createServer() {
           '--collective',
           primaryColl,
           '--bytes',
-          '16M',
+          String(primaryMsgBytes),
+          '--topk',
+          String(modelTopk),
           '--algo',
           ioAlgo,
           '--fidelity',
           activeIoFabric.io_fidelity === 'packet' ? 'packet' : 'flow',
           '--compute-us',
-          '120',
+          String(probeComputeUs),
           '--io-cal-file',
           customIoCalPath,
           '--json',
@@ -2117,7 +2188,7 @@ async function createServer() {
         const ioParsed = JSON.parse(ioOut.trim()) as Record<string, unknown>;
         layerIoProbe = parseIoProbeResult(ioParsed, {
           collective: primaryColl,
-          msg_bytes: 16 * 1024 * 1024,
+          msg_bytes: primaryMsgBytes,
           gpus: probeGpus,
           nodes: probeNodes,
           gpus_per_node: probeGpn,
@@ -2126,9 +2197,11 @@ async function createServer() {
 
         // Also probe AllReduce when primary was AllToAll (MoE EP) for complete collective visibility
         if (primaryColl === 'alltoall') {
-          const arArgs = ioProbeArgs.map((tok, i) =>
-            i > 0 && ioProbeArgs[i - 1] === '--collective' ? 'allreduce' : tok
-          );
+          const arArgs = ioProbeArgs.map((tok, i) => {
+            if (i > 0 && ioProbeArgs[i - 1] === '--collective') return 'allreduce';
+            if (i > 0 && ioProbeArgs[i - 1] === '--bytes') return String(tpAllreduceMsgBytes);
+            return tok;
+          });
           const { stdout: arOut } = await runPythonStreamed(arArgs, {
             timeoutMs: 20_000,
             signal: ctx.signal,
@@ -2138,7 +2211,7 @@ async function createServer() {
             const arParsed = JSON.parse(arOut.trim()) as Record<string, unknown>;
             const arRes = parseIoProbeResult(arParsed, {
               collective: 'allreduce',
-              msg_bytes: 16 * 1024 * 1024,
+              msg_bytes: tpAllreduceMsgBytes,
               gpus: probeGpus,
               nodes: probeNodes,
               gpus_per_node: probeGpn,
@@ -2159,11 +2232,11 @@ async function createServer() {
         await fs.writeFile(ioProbePath, JSON.stringify(layerIoProbe, null, 2) + '\n', 'utf-8');
       } catch (probeErr) {
         layerIoProbe = {
-          collective: 'allreduce',
-          msg_bytes: 16 * 1024 * 1024,
-          gpus: Math.max(2, resolveParallelGpuCount(parallel).gpus),
-          nodes: 1,
-          gpus_per_node: activeIoFabric.gpus_per_node || 8,
+          collective: primaryColl,
+          msg_bytes: primaryMsgBytes,
+          gpus: probeGpus,
+          nodes: probeNodes,
+          gpus_per_node: probeGpn,
           algo: activeIoFabric.collective_algo,
           fidelity: activeIoFabric.io_fidelity,
           makespan_us: 0,
@@ -2174,18 +2247,11 @@ async function createServer() {
         };
       }
 
-      const bundlePath = path.join(absDir, '01_framework_bundle.json');
-      const frameworkBundle = await extractFrameworkBundlePreview(bundlePath);
-
       // Run L2 Operator & L1 Microarch Telemetry Probe against the exact FrameworkBundle
       let layerComputeProbe: LayerComputeProbeResult | null = null;
       let layerProbePath = '';
       try {
         ctx.onProgress?.({ stage: 'Running L2 Operator & L1 Microarch Telemetry Probe' });
-        const repConc =
-          concurrencies.length > 0
-            ? concurrencies[Math.floor(concurrencies.length / 2)]
-            : 16;
         layerProbePath = path.join(absDir, '02_layer_probe.json');
         const layerProbeArgs = [
           '-m',

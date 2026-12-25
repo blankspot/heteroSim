@@ -382,7 +382,7 @@ def _attn_decode_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[s
                 add("qkv_a_fused",
                     _mk("fused_qkv_a_proj_with_mqa", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                         N=ctx.q_lora + ctx.kv_lora + ctx.qk_rope, K=ctx.H,
-                        precision=ctx.attn_prec, weight_bpe=1.0, fused_qkv_a=True),
+                        precision=ctx.attn_prec, fused_qkv_a=True),
                     prep_key, cl, c["line"])
             elif low.endswith("self.q_a_layernorm") or low == "self.q_a_layernorm":
                 add_rmsnorm("q_a_ln", "q_a_layernorm", ctx.q_lora, prep_key, cl, c["line"])
@@ -390,20 +390,20 @@ def _attn_decode_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[s
                 add("q_b_proj",
                     _mk("q_b_proj", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                         N=ctx.heads_local * ctx.qk_head_dim, K=max(1, ctx.q_lora),
-                        precision=ctx.attn_prec, weight_bpe=1.0),
+                        precision=ctx.attn_prec),
                     prep_key, cl, c["line"])
             elif ctx.q_lora <= 0 and ("self.q_proj" in low or "self.kv_a_proj_with_mqa" in low):
                 nm = "q_proj" if "q_proj" in low else "kv_a_proj_with_mqa"
                 n_dim = ctx.heads_local * ctx.qk_head_dim if nm == "q_proj" else ctx.kv_lora + ctx.qk_rope
                 add(nm, _mk(nm, "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
-                            N=n_dim, K=ctx.H, precision=ctx.attn_prec, weight_bpe=1.0),
+                            N=n_dim, K=ctx.H, precision=ctx.attn_prec),
                     prep_key, cl, c["line"])
             elif (not prep_bmm_seen) and (low.startswith("self.w_kc") or low == "torch.bmm" or low == "bmm_fp8"):
                 prep_bmm_seen = True
                 add("w_kc_bmm",
                     _mk("mla_w_kc_bmm", "bmm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                         B_heads=ctx.heads_local, N=ctx.kv_lora, K=ctx.qk_nope,
-                        precision=ctx.attn_prec, weight_bpe=1.0),
+                        precision=ctx.attn_prec),
                     prep_key, cl, c["line"])
             elif low.endswith("self.kv_a_layernorm") or low == "self.kv_a_layernorm":
                 add_rmsnorm("kv_a_ln", "kv_a_layernorm", ctx.kv_lora + ctx.qk_rope, prep_key, cl, c["line"])
@@ -429,13 +429,13 @@ def _attn_decode_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[s
                 add("w_vc_bmm",
                     _mk("mla_w_vc_bmm", "bmm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                         B_heads=ctx.heads_local, N=ctx.v_dim, K=ctx.kv_lora,
-                        precision=ctx.attn_prec, weight_bpe=1.0),
+                        precision=ctx.attn_prec),
                     core_key, cl, c["line"])
             elif low.endswith("self.o_proj") or low == "self.o_proj":
                 add("o_proj",
                     _mk("o_proj", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                         N=ctx.H, K=ctx.heads_local * ctx.v_dim,
-                        precision=ctx.attn_prec, weight_bpe=1.0),
+                        precision=ctx.attn_prec),
                     core_key, cl, c["line"])
         add_allreduce("attn", "attn", "layer_communicator.prepare_attn")
         return ops, refs, {"decisions": decisions}
@@ -471,12 +471,12 @@ def _attn_decode_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[s
             add("qkv_a_fused",
                 _mk("fused_qkv_a_proj_with_mqa", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                     N=ctx.q_lora + ctx.kv_lora + ctx.qk_rope, K=ctx.H, precision=ctx.attn_prec,
-                    weight_bpe=1.0, fused_qkv_a=True), prep_key, cl, c["line"])
+                    fused_qkv_a=True), prep_key, cl, c["line"])
         elif ctx.q_lora <= 0 and ("self.q_proj" in low or "self.kv_a_proj_with_mqa" in low) and "qkv_a_fused" not in seen:
             nm = "q_proj" if "self.q_proj" in low else "kv_a_proj_with_mqa"
             n_dim = ctx.heads_local * ctx.qk_head_dim if nm == "q_proj" else ctx.kv_lora + ctx.qk_rope
             add(nm, _mk(nm, "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec), N=n_dim, K=ctx.H,
-                        precision=ctx.attn_prec, weight_bpe=1.0), prep_key, cl, c["line"])
+                        precision=ctx.attn_prec), prep_key, cl, c["line"])
         elif ("q_a_layernorm" in low or "fused_qk_rmsnorm" in low) and not q_ln_done:
             q_ln_done = True
             add_rmsnorm("q_a_ln", "q_a_layernorm", ctx.q_lora or ctx.qk_head_dim, prep_key, cl, c["line"])
@@ -485,13 +485,13 @@ def _attn_decode_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[s
             add("q_b_proj",
                 _mk("q_b_proj", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                     N=ctx.heads_local * ctx.qk_head_dim, K=max(1, ctx.q_lora),
-                    precision=ctx.attn_prec, weight_bpe=1.0), prep_key, cl, c["line"])
+                    precision=ctx.attn_prec), prep_key, cl, c["line"])
         elif ("rocm_absorb_q_bmm" in low or "w_kc" in low or low == "torch.bmm") and not wkc_done:
             wkc_done = True
             add("w_kc_bmm",
                 _mk("mla_w_kc_bmm", "bmm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                     B_heads=ctx.heads_local, N=ctx.kv_lora, K=ctx.qk_nope,
-                    precision=ctx.attn_prec, weight_bpe=1.0), prep_key, cl, c["line"])
+                    precision=ctx.attn_prec), prep_key, cl, c["line"])
         elif ("kv_a_layernorm" in low) and not kvln_done:
             kvln_done = True
             add_rmsnorm("kv_a_ln", "kv_a_layernorm", ctx.kv_lora + ctx.qk_rope, prep_key, cl, c["line"])
@@ -517,11 +517,11 @@ def _attn_decode_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[s
                 add("w_vc_bmm",
                     _mk("mla_w_vc_bmm", "bmm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                         B_heads=ctx.heads_local, N=ctx.v_dim, K=ctx.kv_lora,
-                        precision=ctx.attn_prec, weight_bpe=1.0), core_key, cl, c["line"])
+                        precision=ctx.attn_prec), core_key, cl, c["line"])
         elif ("self.o_proj" in low):
             add("o_proj",
                 _mk("o_proj", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
-                    N=ctx.H, K=ctx.heads_local * ctx.v_dim, precision=ctx.attn_prec, weight_bpe=1.0),
+                    N=ctx.H, K=ctx.heads_local * ctx.v_dim, precision=ctx.attn_prec),
                 core_key, cl, c["line"])
     if "mla_attn" not in seen:
         # Attention kernel call may be behind a helper; use its source line marker
@@ -536,11 +536,11 @@ def _attn_decode_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[s
         add("w_vc_bmm",
             _mk("mla_w_vc_bmm", "bmm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                 B_heads=ctx.heads_local, N=ctx.v_dim, K=ctx.kv_lora,
-                precision=ctx.attn_prec, weight_bpe=1.0), core_key, "w_vc", 0)
+                precision=ctx.attn_prec), core_key, "w_vc", 0)
     if "o_proj" not in seen:
         add("o_proj",
             _mk("o_proj", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
-                N=ctx.H, K=ctx.heads_local * ctx.v_dim, precision=ctx.attn_prec, weight_bpe=1.0),
+                N=ctx.H, K=ctx.heads_local * ctx.v_dim, precision=ctx.attn_prec),
             core_key, "self.o_proj", 0)
     add_allreduce("attn", "attn", "layer_communicator.prepare_attn")
     return ops, refs, {"decisions": decisions}
@@ -598,7 +598,7 @@ def _attn_prefill_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[
                 break
         op = _mk("fused_qkv_a_proj_with_mqa", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                  N=ctx.q_lora + ctx.kv_lora + ctx.qk_rope, K=ctx.H, precision=ctx.attn_prec,
-                 weight_bpe=1.0, fused_qkv_a=True)
+                 fused_qkv_a=True)
         add("qkv_a_fused", op, src_method, src_call, src_line)
 
     qkv_done = qln_done = qb_done = kvln_done = False
@@ -611,12 +611,12 @@ def _attn_prefill_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[
             add("qkv_a_fused",
                 _mk("fused_qkv_a_proj_with_mqa", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                     N=ctx.q_lora + ctx.kv_lora + ctx.qk_rope, K=ctx.H, precision=ctx.attn_prec,
-                    weight_bpe=1.0, fused_qkv_a=True), prep_key, cl, c["line"])
+                    fused_qkv_a=True), prep_key, cl, c["line"])
         elif ctx.q_lora <= 0 and ("self.q_proj" in low or "self.kv_a_proj_with_mqa" in low) and not ("q_proj" in seen or "kv_a_proj_with_mqa" in seen):
             nm = "q_proj" if "self.q_proj" in low else "kv_a_proj_with_mqa"
             n_dim = ctx.heads_local * ctx.qk_head_dim if nm == "q_proj" else ctx.kv_lora + ctx.qk_rope
             add(nm, _mk(nm, "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec), N=n_dim, K=ctx.H,
-                        precision=ctx.attn_prec, weight_bpe=1.0), prep_key, cl, c["line"])
+                        precision=ctx.attn_prec), prep_key, cl, c["line"])
         elif ("q_a_layernorm" in low) and not qln_done:
             qln_done = True
             add("q_a_ln", _mk("q_a_layernorm", "glue", ctx.attn_scope, "glue_rmsnorm",
@@ -627,7 +627,7 @@ def _attn_prefill_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[
             add("q_b_proj",
                 _mk("q_b_proj", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                     N=ctx.heads_local * ctx.qk_head_dim, K=max(1, ctx.q_lora),
-                    precision=ctx.attn_prec, weight_bpe=1.0), prep_key, cl, c["line"])
+                    precision=ctx.attn_prec), prep_key, cl, c["line"])
         elif ("kv_a_layernorm" in low) and not kvln_done:
             kvln_done = True
             add("kv_a_ln", _mk("kv_a_layernorm", "glue", ctx.attn_scope, "glue_rmsnorm",
@@ -648,7 +648,7 @@ def _attn_prefill_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[
             add("kv_b_proj",
                 _mk("kv_b_proj", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
                     N=ctx.heads_local * (ctx.qk_nope + ctx.v_dim), K=ctx.kv_lora,
-                    precision=ctx.attn_prec, weight_bpe=1.0), prep_key, cl, c["line"])
+                    precision=ctx.attn_prec), prep_key, cl, c["line"])
     attn_done = False
     for c in core_calls:
         cl = c["call"]
@@ -663,7 +663,7 @@ def _attn_prefill_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[
         elif "self.o_proj" in low:
             add("o_proj",
                 _mk("o_proj", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
-                    N=ctx.H, K=ctx.heads_local * ctx.v_dim, precision=ctx.attn_prec, weight_bpe=1.0),
+                    N=ctx.H, K=ctx.heads_local * ctx.v_dim, precision=ctx.attn_prec),
                 core_key, cl, c["line"])
     if "mla_attn" not in seen:
         add("mla_attn",
@@ -674,7 +674,7 @@ def _attn_prefill_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[
     if "o_proj" not in seen:
         add("o_proj",
             _mk("o_proj", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.attn_prec),
-                N=ctx.H, K=ctx.heads_local * ctx.v_dim, precision=ctx.attn_prec, weight_bpe=1.0),
+                N=ctx.H, K=ctx.heads_local * ctx.v_dim, precision=ctx.attn_prec),
             core_key, "self.o_proj", 0)
     if ctx.attn_tp > 1:
         add("allreduce_attn", _mk("attn_tp_allreduce", "comm_tp_allreduce", "tp_rank", "allreduce",
@@ -712,7 +712,7 @@ def _mlp_ops(ctx: _GraphCtx, plans: Dict[str, Any], *, shared: bool = False) -> 
     down_ref = next((c for c in calls if "down_proj" in c["call"].lower()), None)
     if gate_up_ref is not None:
         op = _mk(f"{prefix}_gate_up_proj", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.weight_prec),
-                 N=2 * max(1, inter), K=ctx.H, precision=ctx.weight_prec, weight_bpe=1.0)
+                 N=2 * max(1, inter), K=ctx.H, precision=ctx.weight_prec)
         op["image_source"] = ctx.ref(key, gate_up_ref["call"], gate_up_ref["line"])
         ops.append(op); refs.append({"op": op["name"], **op["image_source"]})
         seen.add("gate_up")
@@ -723,7 +723,7 @@ def _mlp_ops(ctx: _GraphCtx, plans: Dict[str, Any], *, shared: bool = False) -> 
         ops.append(op); refs.append({"op": op["name"], **op["image_source"]})
     if down_ref is not None:
         op = _mk(f"{prefix}_down_proj", "gemm", ctx.attn_scope, ctx.gemm_role(ctx.weight_prec),
-                 N=ctx.H, K=max(1, inter), precision=ctx.weight_prec, weight_bpe=1.0)
+                 N=ctx.H, K=max(1, inter), precision=ctx.weight_prec)
         op["image_source"] = ctx.ref(key, down_ref["call"], down_ref["line"])
         ops.append(op); refs.append({"op": op["name"], **op["image_source"]})
     return ops, refs
@@ -813,7 +813,7 @@ def _moe_ops(ctx: _GraphCtx, plans: Dict[str, Any], *, phase: str = "decode") ->
         exp_gpu = max(1, ctx.n_routed // max(1, ep_eff)) if ctx.n_routed else 0
         base = dict(n_routed=ctx.n_routed, topk=ctx.topk, experts_per_gpu=exp_gpu,
                     moe_inter_local=ctx.moe_inter_local, H=ctx.H, is_2stage=two_stage,
-                    precision=ctx.moe_prec, weight_bpe=1.0)
+                    precision=ctx.moe_prec)
         add("fmoe_s1", _mk(stage_names[0], "fmoe", "ep_cluster" if ctx.is_ep_moe else ctx.attn_scope,
                            stage1_role, **base), method_key, call, line)
         if two_stage:
@@ -835,7 +835,7 @@ def _moe_ops(ctx: _GraphCtx, plans: Dict[str, Any], *, phase: str = "decode") ->
         else:
             nm = f"{be}_dispatch_a2a"
             be_norm = be
-        p = dict(topk=ctx.topk, H=ctx.H, ngpu=ctx.ep, backend=be_norm)
+        p = dict(topk=ctx.topk, H=ctx.H, ngpu=ctx.ep, backend=be_norm, precision=ctx.moe_prec)
         if be in ("mori", "megamoe"):
             p["mori_quant"] = str(ctx.profile.get("mori_quant") or "bf16")
         add("dispatch", _mk(nm, "comm_ep_dispatch", "ep_cluster", "mori_comm" if be_norm in ("mori", "flydsl") else be_norm,
@@ -1027,7 +1027,7 @@ def _tail_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[str, Any
         {"name": "lm_head_proj", "op_type": "gemm", "parallel_scope": ctx.attn_scope,
          "co_role": ctx.gemm_role(ctx.attn_prec),
          "params": {"N": max(1, ctx.vocab // max(1, ctx.attn_tp)), "K": ctx.H,
-                    "precision": ctx.attn_prec, "weight_bpe": 1.0},
+                    "precision": ctx.attn_prec},
          "image_source": src},
         {"name": "sampler_verify", "op_type": "glue", "parallel_scope": ctx.attn_scope, "co_role": "",
          "params": {"bytes_per_tok": ctx.vocab * 2, "valu_per_line": 4, "tag": "sample_verify"},
@@ -1105,7 +1105,7 @@ def _mtp_draft_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[str
         _add(
             "mtp_shared_head_lm_head", "gemm", ctx.gemm_role(ctx.attn_prec),
             {"N": max(1, ctx.vocab // max(1, ctx.attn_tp)), "K": ctx.H,
-             "precision": ctx.attn_prec, "weight_bpe": 1.0},
+             "precision": ctx.attn_prec},
             "DeepseekModelNextN.forward" if _find(nextn_calls, ("shared_head", "head")) else "DeepseekV3ForCausalLMNextN.forward",
             sh_hit, "self.shared_head",
         )

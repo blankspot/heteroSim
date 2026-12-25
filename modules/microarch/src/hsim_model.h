@@ -84,6 +84,7 @@ struct Config {
   int l1_lat = 28, noc_lat = 30, l2_lat = 50, fabric_lat = 40, ic_lat = 60;
   int link_lat = 300, link_burst = 8;
   int hbm_row_hit = 40, hbm_row_miss = 100, hbm_burst = 4;
+  double hbm_burst_exact = 0.0;  // >0: fractional cycles/line per HBM channel (1/16-cycle precision)
   int smem_lat = 30, smem_atomic_extra = 12, alu_lat = 4, mma_lat = 32, mma_interval = 16;
   int salu_lat = 4, sl1_lat = 50, sfu_lat = 16, sfu_interval = 16;
   // ---- geometry
@@ -645,6 +646,7 @@ struct BankState {
 
 struct HbmChanState {
   uint32_t bus_free;
+  uint64_t bus_free_subtick;  // 1/16-cycle fixed-point HBM data-bus serializer
   uint32_t last_cmd_t;   // actual scheduled CAS command cycle (distinct from data-bus t0)
   uint32_t last_cmd_bg;
   uint32_t last_cmd_wr;
@@ -949,6 +951,28 @@ HSIM_HD inline uint32_t noc_route_ring(const Config& c, uint32_t* noc_ring, uint
   return t;
 }
 
+// Fractional-cycle HBM channel data-bus serializer (1/16-cycle precision; bit-exact when hbm_burst_exact == 0).
+HSIM_HD inline uint32_t hbm_bus_schedule(const Config& c, HbmChanState& ch, uint32_t ready_t,
+                                         uint16_t io_scale_x16, bool apply_scale) {
+  if (c.hbm_burst_exact <= 0.0) {
+    const uint32_t t0 = umax(ready_t, ch.bus_free);
+    ch.bus_free = t0 + scale_by_io((uint32_t)c.hbm_burst, io_scale_x16, apply_scale);
+    ch.bus_free_subtick = (uint64_t)ch.bus_free * 16ull;
+    return t0;
+  }
+  const uint64_t ready_sub = (uint64_t)ready_t * 16ull;
+  const uint64_t cur_sub = (ch.bus_free_subtick > ((uint64_t)ch.bus_free * 16ull))
+                               ? ch.bus_free_subtick
+                               : ((uint64_t)ch.bus_free * 16ull);
+  const uint64_t start_sub = (ready_sub > cur_sub) ? ready_sub : cur_sub;
+  const double mult = (apply_scale && io_scale_x16 > 16u) ? ((double)io_scale_x16 / 16.0) : 1.0;
+  uint64_t dur_sub = (uint64_t)(c.hbm_burst_exact * mult * 16.0 + 0.5);
+  if (dur_sub < 1ull) dur_sub = 1ull;
+  ch.bus_free_subtick = start_sub + dur_sub;
+  ch.bus_free = (uint32_t)((ch.bus_free_subtick + 15ull) >> 4);
+  return (uint32_t)(start_sub >> 4);
+}
+
 // Non-recursive single-request HBM3/HBM3E timing kernel (shared by FR-FCFS & in-order ST_HBM)
 HSIM_HD inline void hbm_issue_one(const Config& c, const DevState& d, MemReq& r, uint32_t unit,
                                   bool from_frfcfs) {
@@ -1016,14 +1040,13 @@ HSIM_HD inline void hbm_issue_one(const Config& c, const DevState& d, MemReq& r,
           cas_sched = umax(cas_sched, ch.last_cmd_t + ccd);
         }
       }
-      t0 = umax(cas_sched + (uint32_t)c.tCL, ch.bus_free);
+      t0 = hbm_bus_schedule(c, ch, cas_sched + (uint32_t)c.tCL, r.io_scale_x16, r.kind != REQ_ATOMIC);
       const uint32_t eff_cas = (t0 > (uint32_t)c.tCL) ? (t0 - (uint32_t)c.tCL) : cas_sched;
       const uint32_t final_cas = umax(cas_sched, eff_cas);
       bk.free_at = final_cas + (uint32_t)c.tCCD;
       bk.last = final_cas;
       bk.last_wr = is_wr;
       bk.open_row = row;
-      ch.bus_free = t0 + scale_by_io((uint32_t)c.hbm_burst, r.io_scale_x16, r.kind != REQ_ATOMIC);
       ch.last_cmd_t = final_cas;
       ch.last_cmd_bg = bg;
       ch.last_cmd_wr = is_wr;
@@ -1039,8 +1062,7 @@ HSIM_HD inline void hbm_issue_one(const Config& c, const DevState& d, MemReq& r,
       else                             { lat = c.tRP + c.tRCD + c.tCL;  occ = c.tRP + c.tRCD + c.tCCD; }
       const uint32_t ready = start + lat;
       bk.free_at = start + occ; bk.last = start; bk.last_wr = is_wr; bk.open_row = row;
-      t0 = umax(ready, ch.bus_free);
-      ch.bus_free = t0 + scale_by_io((uint32_t)c.hbm_burst, r.io_scale_x16, r.kind != REQ_ATOMIC);
+      t0 = hbm_bus_schedule(c, ch, ready, r.io_scale_x16, r.kind != REQ_ATOMIC);
       ctrl = (uint32_t)c.hbm_ctrl;
     }
   } else {
@@ -1048,8 +1070,7 @@ HSIM_HD inline void hbm_issue_one(const Config& c, const DevState& d, MemReq& r,
     const uint32_t lat = (bk.open_row == row) ? (uint32_t)c.hbm_row_hit : (uint32_t)c.hbm_row_miss;
     const uint32_t ready = start + lat;
     bk.free_at = ready; bk.last = start; bk.last_wr = is_wr; bk.open_row = row;
-    t0 = umax(ready, ch.bus_free);
-    ch.bus_free = t0 + scale_by_io((uint32_t)c.hbm_burst, r.io_scale_x16, r.kind != REQ_ATOMIC);
+    t0 = hbm_bus_schedule(c, ch, ready, r.io_scale_x16, r.kind != REQ_ATOMIC);
   }
 
   const uint32_t hop = (uint32_t)r.iod_rem * (uint32_t)c.iod_hop_lat;
@@ -1226,19 +1247,28 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
         const bool scale_io = (r.kind != REQ_ATOMIC && r.io_scale_x16 > 16u);
         if (c.l2_channels) { st = umax(a, d.l2ch[unit]); d.l2ch[unit] = st + scale_by_io((uint32_t)ch_occ, r.io_scale_x16, scale_io); }
 
-        if (remote && c.xgmi_en) {
-          // CDNA3 fine-grained P2P over xGMI: remote GPU addresses bypass local XCD L2 caching
+        if (remote && (c.xgmi_en || c.fabric_topo_en)) {
+          // Fine-grained P2P remote GPU accesses bypass local XCD L2 caching.
           if (c.l2_channels && c.l2_iod_cycles > ch_occ)
             d.l2ch[unit] += scale_by_io((uint32_t)(c.l2_iod_cycles - ch_occ), r.io_scale_x16, scale_io);
-          const uint32_t src_gpu = gpu_of_cu(c, r.cu);
-          const uint32_t dst_gpu = home_gpu(c, r.addr);
-          const uint32_t niod = (uint32_t)c.n_iod();
-          const uint32_t liod = local_iod_of_cu(c, r.cu) % niod;
-          const uint32_t eiod = xgmi_port_iod(c, src_gpu, dst_gpu);
-          const uint32_t src_hop = (c.xgmi_iod_map && c.iod_hop_lat > 0) ? iod_hop_dist(c, liod, eiod) * (uint32_t)c.iod_hop_lat : 0u;
           const uint32_t coh_pen_r = (is_sc1 && c.coh_probe_lat > 0) ? (uint32_t)c.coh_probe_lat : 0u;
-          r.t = st + (uint32_t)c.l2_lat + coh_pen_r + (uint32_t)c.fabric_lat + src_hop;
-          r.stage = ST_XGMI_REQ;
+          uint32_t dummy_lat = 0u, dummy_burst = 0u;
+          if (c.xgmi_en || domain_link_override(c, r.domain, dummy_lat, dummy_burst)) {
+            const uint32_t src_gpu = gpu_of_cu(c, r.cu);
+            const uint32_t dst_gpu = home_gpu(c, r.addr);
+            const uint32_t niod = (uint32_t)c.n_iod();
+            const uint32_t liod = local_iod_of_cu(c, r.cu) % niod;
+            const uint32_t eiod = xgmi_port_iod(c, src_gpu, dst_gpu);
+            const uint32_t src_hop = (c.xgmi_en && c.xgmi_iod_map && c.iod_hop_lat > 0)
+                                         ? iod_hop_dist(c, liod, eiod) * (uint32_t)c.iod_hop_lat
+                                         : 0u;
+            r.t = st + (uint32_t)c.l2_lat + coh_pen_r + (uint32_t)c.fabric_lat + src_hop;
+            r.stage = ST_XGMI_REQ;
+          } else {
+            // TopologyFabric is authoritative for inter-GPU link timing; proceed directly to destination IC/HBM.
+            r.t = st + (uint32_t)c.l2_lat + coh_pen_r + (uint32_t)c.fabric_lat;
+            r.stage = ST_IC;
+          }
           break;
         }
         CacheLine* vic = nullptr;
@@ -1538,6 +1568,11 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
             src_hop = iod_hop_dist(c, liod, eiod) * (uint32_t)c.iod_hop_lat;
           }
           r.t = dep_t + (uint32_t)c.xgmi_prop_lat + src_hop + (uint32_t)c.fabric_lat + (uint32_t)c.noc_lat;
+          r.stage = ST_DONE;
+        } else if (c.fabric_topo_en) {
+          // Authoritative TopologyFabric prices inter-GPU link delay in FabricFeedbackBackend;
+          // charge only local return-path on-package fabric/NoC without legacy link_lat double counting.
+          r.t = a + (uint32_t)c.fabric_lat + (uint32_t)c.noc_lat;
           r.stage = ST_DONE;
         } else {
           uint32_t start = a > d.link[unit] ? a : d.link[unit];

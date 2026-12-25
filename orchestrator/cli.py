@@ -64,10 +64,15 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--threads", type=int, default=None, help="OpenMP threads per microarch worker (0=auto)")
     p.add_argument("--workers", type=int, default=None, help="Concurrent microarch workers (0=auto)")
     p.add_argument("--cache-json", default=None)
+    p.add_argument("--gpus-per-node", type=int, default=None, help="GPUs per node domain (0=auto from HW/IO spec or 8)")
     p.add_argument("--io-mode", default=None, choices=["microarch", "scalar"], help="L2-IO / L1-memio / Scale-Up IO microarch collective fidelity (microarch | scalar)")
     p.add_argument("--io-algo", default=None, help="Collective algorithm (auto, ring, tree, rhd, oneshot, twoshot, hierarchical, sharp, autotune)")
-    p.add_argument("--enable-cosim", action="store_true", default=None, help="Enable L1 compute+IO co-simulation overlap (R-01)")
-    p.add_argument("--fabric-topology", action="store_true", default=None, help="Enable multi-hop fabric topology routing in L1-memio (R-01)")
+    cosim_grp = p.add_mutually_exclusive_group()
+    cosim_grp.add_argument("--enable-cosim", dest="enable_cosim", action="store_true", default=None, help="Enable L1 compute+IO co-simulation overlap (R-01)")
+    cosim_grp.add_argument("--no-enable-cosim", dest="enable_cosim", action="store_false", help="Disable L1 compute+IO co-simulation overlap")
+    ftopo_grp = p.add_mutually_exclusive_group()
+    ftopo_grp.add_argument("--fabric-topology", dest="fabric_topology", action="store_true", default=None, help="Enable multi-hop fabric topology routing in L1-memio (R-01)")
+    ftopo_grp.add_argument("--no-fabric-topology", dest="fabric_topology", action="store_false", help="Disable multi-hop fabric topology routing")
     loops_grp = p.add_mutually_exclusive_group()
     loops_grp.add_argument("--all-loops", dest="all_loops", action="store_true", default=None, help="Expand all loops (not just primary loop) in L2 cycle CFG extraction")
     loops_grp.add_argument("--no-all-loops", dest="all_loops", action="store_false", help="Restrict L2 cycle CFG extraction to primary loop")
@@ -84,12 +89,18 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--lockstep-scope", default=None, choices=["decode", "prefill", "both"], help="Layer phase scope for cross-layer lockstep simulation")
     p.add_argument("--lockstep-layers", default=None, help="Model layers to simulate in lockstep (representative | all | dense | moe | e.g. 0,3 or 0-2,3,60)")
     p.add_argument("--lockstep-addr-trace", default=None, help="Optional rocprofv3 dynamic VA trace JSON/CSV to override static peer bindings in lockstep mode")
-    p.add_argument("--full-grid", dest="lockstep_full_grid", action="store_true", default=None, help="Instantiate all real CTAs in 8-GPU lockstep (disable per-XCD rep CTA io_scale reduction)")
+    fg_grp = p.add_mutually_exclusive_group()
+    fg_grp.add_argument("--full-grid", dest="lockstep_full_grid", action="store_true", default=None, help="Instantiate all real CTAs in N-GPU lockstep (disable per-XCD rep CTA io_scale reduction)")
+    fg_grp.add_argument("--no-full-grid", dest="lockstep_full_grid", action="store_false", help="Use per-XCD representative CTAs + io_scale reduction in lockstep")
     p.add_argument("--megamoe-fused", dest="lockstep_megamoe_fused", default=None, choices=["auto", "on", "off"], help="FlyDSL MegaMoE v2 persistent tile-pipelined fused mode (auto=MI355X only)")
     p.add_argument("--batch-tokens", type=int, default=None, help="Explicit per-rank batch tokens point for 4b/4c/4d microscope & full-cycle (0=auto from L4 hotspots)")
     p.add_argument("--workload-points-json", default=None, help="JSON file listing specific workload points for extracted 4b/4c/4d and strict full-cycle")
-    p.add_argument("--no-l2-warm-residency", dest="l2_warm_residency", action="store_false", default=None, help="Disable cross-operator L2/MALL warm activation residency (R-05)")
-    p.add_argument("--no-multi-stream-overlap", dest="multi_stream_overlap", action="store_false", default=None, help="Disable multi-stream compute+comm overlap in step oracle (R-05)")
+    l2w_grp = p.add_mutually_exclusive_group()
+    l2w_grp.add_argument("--l2-warm-residency", dest="l2_warm_residency", action="store_true", default=None, help="Enable cross-operator L2/MALL warm activation residency (R-05)")
+    l2w_grp.add_argument("--no-l2-warm-residency", dest="l2_warm_residency", action="store_false", help="Disable cross-operator L2/MALL warm activation residency (R-05)")
+    mso_grp = p.add_mutually_exclusive_group()
+    mso_grp.add_argument("--multi-stream-overlap", dest="multi_stream_overlap", action="store_true", default=None, help="Enable multi-stream compute+comm overlap in step oracle (R-05)")
+    mso_grp.add_argument("--no-multi-stream-overlap", dest="multi_stream_overlap", action="store_false", help="Disable multi-stream compute+comm overlap in step oracle (R-05)")
     p.add_argument("--deployment-mode", default=None, choices=["colocated", "pd_disaggregated"], help="Serving deployment mode (R-07)")
     p.add_argument("--prefill-instances", type=int, default=None, help="Prefill instance count in PD disaggregated mode (R-07)")
     p.add_argument("--decode-instances", type=int, default=None, help="Decode instance count in PD disaggregated mode (R-07)")
@@ -103,7 +114,7 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--isl", type=int, default=None)
     p.add_argument("--osl", type=int, default=None)
     p.add_argument("--num-requests", type=int, default=None)
-    p.add_argument("--warmup-reqs", type=int, default=None)
+    p.add_argument("--warmup-reqs", type=str, default=None, help="Warmup requests: 'auto' (or -1) for DES auto warmup, 0 to disable, or positive integer")
     p.add_argument("--workload-dist", default=None, choices=["fixed", "inferencex", "gamma"])
     p.add_argument("--mtp-k", type=int, default=None)
     p.add_argument("--mtp-alpha", type=float, default=None)
@@ -135,6 +146,7 @@ def _build_cfg_from_args(args):
         "threads": args.threads,
         "workers": args.workers,
         "cache_json": args.cache_json,
+        "gpus_per_node": args.gpus_per_node,
         "io_mode": args.io_mode,
         "io_algo": args.io_algo,
         "enable_cosim": args.enable_cosim,
@@ -183,7 +195,11 @@ def _build_cfg_from_args(args):
     if args.num_requests is not None:
         wl.num_requests = args.num_requests
     if args.warmup_reqs is not None:
-        wl.warmup_reqs = args.warmup_reqs
+        raw_w = str(args.warmup_reqs).strip().lower()
+        if raw_w in ("auto", "none", "-1"):
+            wl.warmup_reqs = None
+        else:
+            wl.warmup_reqs = int(raw_w)
     if args.workload_dist is not None:
         wl.workload_dist = args.workload_dist
     if args.mtp_k is not None:
