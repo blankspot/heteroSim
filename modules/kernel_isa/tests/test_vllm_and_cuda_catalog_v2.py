@@ -409,10 +409,16 @@ class TestVllmAndCudaCatalogV2(unittest.TestCase):
             ks = KernelStore.load(cat_dir, include_builtin=False)
             self.assertTrue(ks.is_v2_catalog)
             self.assertEqual(ks.catalog_meta["gfx_arch"], "sm_90")
+            self.assertEqual(ks.catalog_meta.get("gpu_backend"), "cuda")
+            self.assertIsInstance(ks.catalog_meta.get("gpu_backend_spec"), dict)
             self.assertEqual(len(ks.catalog_meta["kernel_geometry_v2"]["entries"]), 2)
             _assert_static_disclosures_complete(self, ks.catalog_meta)
-            # Confirm the emitted archive itself carries gpu_backend="cuda" and co/*.htr
-            # (note: safe_catalog_unpack.py currently filters copied binaries to .co/.hsaco)
+            # Confirm co/*.htr and gpu_backend survive safe_catalog_unpack
+            self.assertTrue(any(e.has_binary and e.filename.endswith(".htr") for e in ks.entries))
+            self.assertTrue(os.path.isfile(os.path.join(cat_dir, "co", "flash_wgmma_kernel_sm_90.htr")))
+
+            # Also confirm .htrb traces under co/ and gpu_backend survive safe_catalog_unpack
+            import io
             import tarfile
             with tarfile.open(cuda_tar, "r:gz") as tf:
                 names = tf.getnames()
@@ -422,11 +428,48 @@ class TestVllmAndCudaCatalogV2(unittest.TestCase):
                 self.assertEqual(raw_cat["gpu_backend"], "cuda")
                 htr_meta = next(e for e in raw_ks["entries"] if e["filename"].endswith(".htr"))
                 self.assertTrue(htr_meta["has_binary"])
-                direct_dir = os.path.join(tmp, "direct_cuda_cat")
-                os.makedirs(direct_dir, exist_ok=True)
-                tf.extractall(direct_dir, filter="data")
-            ks_direct = KernelStore.load(direct_dir, include_builtin=False)
-            self.assertTrue(any(e.has_binary and e.filename.endswith(".htr") for e in ks_direct.entries))
+
+            htrb_tar = os.path.join(tmp, "cuda_htrb.tar.gz")
+            htrb_cat = dict(raw_cat, catalog_id="cuda_htrb_v2")
+            htrb_bytes = b"HTRB\x01\x00\x00\x00"
+            htrb_ks = {
+                "schema": raw_ks["schema"],
+                "catalog_id": "cuda_htrb_v2",
+                "entries": [{
+                    "filename": "synth_kernel_sm_90.htrb",
+                    "rel_path": "co/synth_kernel_sm_90.htrb",
+                    "arch": "sm_90",
+                    "has_binary": True,
+                    "source": "cuda_sass_htr",
+                }],
+            }
+            with tarfile.open(htrb_tar, "w:gz") as tf:
+                for name, payload in (
+                    ("image_catalog.json", json.dumps(htrb_cat).encode("utf-8")),
+                    ("kernel_store.json", json.dumps(htrb_ks).encode("utf-8")),
+                    ("co/synth_kernel_sm_90.htrb", htrb_bytes),
+                ):
+                    ti = tarfile.TarInfo(name=name)
+                    ti.size = len(payload)
+                    tf.addfile(ti, io.BytesIO(payload))
+            p_htrb = subprocess.run(
+                [
+                    sys.executable, unpack_py,
+                    "--input", htrb_tar,
+                    "--orig-name", "cuda_htrb.tar.gz",
+                    "--catalogs-root", cat_root,
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p_htrb.returncode, 0, f"safe_catalog_unpack .htrb failed:\n{p_htrb.stdout}\n{p_htrb.stderr}")
+            htrb_dir = os.path.join(cat_root, "cuda_htrb_v2")
+            ks_htrb = KernelStore.load(htrb_dir, include_builtin=False)
+            self.assertEqual(ks_htrb.catalog_meta.get("gpu_backend"), "cuda")
+            self.assertTrue(os.path.isfile(os.path.join(htrb_dir, "co", "synth_kernel_sm_90.htrb")))
+            self.assertTrue(any(e.has_binary and e.filename == "synth_kernel_sm_90.htrb" for e in ks_htrb.entries))
 
 
 if __name__ == "__main__":

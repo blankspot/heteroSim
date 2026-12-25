@@ -12,6 +12,10 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#endif
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -169,9 +173,50 @@ inline uint8_t parse_atomic_dtype(const std::string& s) {
   return ADT_I32;
 }
 
-// ------------------------------------------------------------------ .htrb compact binary codec
-inline bool save_htrb_trace(const std::string& path, const std::vector<Workgroup>& grid,
-                            const TraceHeader* hdr = nullptr) {
+// ------------------------------------------------------------------ .htrb compact binary codec (v1 & v2)
+struct HtrbMmapRegion {
+  void* addr = nullptr;
+  size_t len = 0;
+  HtrbMmapRegion() = default;
+  HtrbMmapRegion(const HtrbMmapRegion&) = delete;
+  HtrbMmapRegion& operator=(const HtrbMmapRegion&) = delete;
+  HtrbMmapRegion(HtrbMmapRegion&& o) noexcept : addr(o.addr), len(o.len) { o.addr = nullptr; o.len = 0; }
+  HtrbMmapRegion& operator=(HtrbMmapRegion&& o) noexcept {
+    if (this != &o) { reset(); addr = o.addr; len = o.len; o.addr = nullptr; o.len = 0; }
+    return *this;
+  }
+  void reset() noexcept {
+#if defined(__unix__) || defined(__APPLE__)
+    if (addr && len > 0) ::munmap(addr, len);
+#endif
+    addr = nullptr;
+    len = 0;
+  }
+  ~HtrbMmapRegion() { reset(); }
+};
+
+struct HtrbV2Header {
+  char magic[4];            // {'H', 'T', 'R', 'B'}
+  uint16_t version;         // 2
+  uint16_t flags;           // bit 0: has TraceHeader metadata
+  uint32_t inst_size;       // sizeof(Inst)
+  uint32_t ext_size;        // sizeof(InstExt)
+  uint32_t n_phases;        // phase string table count
+  uint32_t n_tmpls;         // WaveTemplate count
+  uint32_t n_wgs;           // Workgroup count
+  uint32_t reserved;        // 0
+  uint64_t inst_sec_off;    // 64B-aligned offset to contiguous Inst[] pool
+  uint64_t ext_sec_off;     // 64B-aligned offset to contiguous InstExt[] pool
+  uint64_t meta_sec_off;    // 64B-aligned offset to metadata section
+  uint64_t file_bytes;      // total file size in bytes
+};
+static_assert(sizeof(HtrbV2Header) == 64, "HtrbV2Header must be exactly 64 bytes");
+
+inline constexpr size_t kHtrbMmapMinBytes = 4096;
+inline constexpr uint64_t htrb_align64(uint64_t n) { return (n + 63ull) & ~63ull; }
+
+inline bool save_htrb_trace_v1(const std::string& path, const std::vector<Workgroup>& grid,
+                               const TraceHeader* hdr = nullptr) {
   std::ofstream ofs(path, std::ios::binary);
   if (!ofs.is_open()) {
     std::fprintf(stderr, "failed to open .htrb for writing: %s\n", path.c_str());
@@ -312,8 +357,410 @@ inline bool save_htrb_trace(const std::string& path, const std::vector<Workgroup
   return ofs.good();
 }
 
+inline bool save_htrb_trace_v2(const std::string& path, const std::vector<Workgroup>& grid,
+                               const TraceHeader* hdr = nullptr) {
+  std::ofstream ofs(path, std::ios::binary);
+  if (!ofs.is_open()) {
+    std::fprintf(stderr, "failed to open .htrb v2 for writing: %s\n", path.c_str());
+    return false;
+  }
+  std::vector<uint8_t> meta;
+  auto ap_raw = [&](const void* p, size_t n) {
+    if (n == 0) return;
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(p);
+    meta.insert(meta.end(), b, b + n);
+  };
+  auto ap_u8  = [&](uint8_t v)  { ap_raw(&v, 1); };
+  auto ap_u32 = [&](uint32_t v) { ap_raw(&v, 4); };
+  auto ap_i32 = [&](int32_t v)  { ap_raw(&v, 4); };
+  auto ap_u64 = [&](uint64_t v) { ap_raw(&v, 8); };
+  auto ap_f64 = [&](double v)   { ap_raw(&v, 8); };
+  auto ap_str = [&](const std::string& s) {
+    const uint32_t n = (uint32_t)s.size();
+    ap_u32(n);
+    if (n > 0) ap_raw(s.data(), n);
+  };
+  auto ap_addr_table_map = [&](const std::unordered_map<uint32_t, std::vector<uint64_t>>& tbl) {
+    ap_u32((uint32_t)tbl.size());
+    for (const auto& kv : tbl) {
+      ap_u32(kv.first);
+      ap_u32((uint32_t)kv.second.size());
+      if (!kv.second.empty()) ap_raw(kv.second.data(), kv.second.size() * sizeof(uint64_t));
+    }
+  };
+
+  // Deduplicate shared WaveTemplate pointers and OP_PHASE names.
+  std::vector<const WaveTemplate*> tmpls;
+  std::unordered_map<const WaveTemplate*, int32_t> tmpl_id;
+  std::vector<std::string> phase_names;
+  std::unordered_map<uint32_t, uint32_t> phase_to_local;
+  auto reg_phase = [&](uint32_t pid) -> uint32_t {
+    auto it = phase_to_local.find(pid);
+    if (it != phase_to_local.end()) return it->second;
+    const uint32_t lid = (uint32_t)phase_names.size();
+    phase_to_local[pid] = lid;
+    phase_names.push_back(phase_name((int)pid));
+    return lid;
+  };
+  auto scan_insts_phases = [&](const std::vector<Inst>& vec) {
+    for (const auto& ins : vec)
+      if (ins.op == OP_PHASE) reg_phase(ins.aux);
+  };
+  for (const auto& wg : grid) {
+    for (const auto& tp : wg.wave_tmpls) {
+      if (tp && tmpl_id.find(tp.get()) == tmpl_id.end()) {
+        tmpl_id[tp.get()] = (int32_t)tmpls.size();
+        tmpls.push_back(tp.get());
+        scan_insts_phases(tp->insts);
+      }
+    }
+    for (const auto& wv : wg.waves) scan_insts_phases(wv);
+  }
+
+  // Pack all Inst / InstExt slices contiguously into 64B-aligned pools.
+  std::vector<Inst> inst_pool;
+  std::vector<InstExt> ext_pool;
+  auto push_insts = [&](const std::vector<Inst>& vec) -> std::pair<uint64_t, uint32_t> {
+    const uint64_t off = (uint64_t)inst_pool.size();
+    if (!vec.empty()) {
+      inst_pool.insert(inst_pool.end(), vec.begin(), vec.end());
+      for (size_t i = 0; i < vec.size(); ++i) {
+        Inst& dst = inst_pool[(size_t)off + i];
+        if (dst.op == OP_PHASE) dst.aux = reg_phase(dst.aux);
+      }
+    }
+    return {off, (uint32_t)vec.size()};
+  };
+  auto push_exts = [&](const std::vector<InstExt>& vec) -> std::pair<uint64_t, uint32_t> {
+    const uint64_t off = (uint64_t)ext_pool.size();
+    if (!vec.empty()) ext_pool.insert(ext_pool.end(), vec.begin(), vec.end());
+    return {off, (uint32_t)vec.size()};
+  };
+
+  // Reserve pool counts header at start of meta (filled after packing).
+  ap_u64(0);
+  ap_u64(0);
+
+  const uint16_t flags = (hdr && hdr->schema_ver > 0) ? 1u : 0u;
+  if (flags & 1u) {
+    ap_u32(hdr->schema_ver);
+    ap_u32(hdr->grid);
+    ap_u32(hdr->block);
+    ap_u32(hdr->gpus);
+    ap_f64(hdr->k_tile_scale);
+    ap_str(hdr->arch);
+    ap_str(hdr->name);
+    ap_u32((uint32_t)hdr->regions.size());
+    if (!hdr->regions.empty()) ap_raw(hdr->regions.data(), hdr->regions.size() * sizeof(AddrRegion));
+  }
+
+  // Phase string table
+  for (const auto& pn : phase_names) ap_str(pn);
+
+  // Templates descriptors referencing inst_pool / ext_pool
+  for (const WaveTemplate* tp : tmpls) {
+    const auto ir = push_insts(tp->insts);
+    const auto er = push_exts(tp->exts);
+    ap_u64(ir.first);
+    ap_u32(ir.second);
+    ap_u64(er.first);
+    ap_u32(er.second);
+    ap_u32((uint32_t)tp->addr_grps.size());
+    if (!tp->addr_grps.empty()) ap_raw(tp->addr_grps.data(), tp->addr_grps.size());
+    ap_addr_table_map(tp->addr_tables);
+  }
+
+  // Workgroups
+  const std::vector<InstExt> empty_ext;
+  const std::vector<uint64_t> empty_va;
+  const std::unordered_map<uint32_t, std::vector<uint64_t>> empty_tbl;
+  for (const auto& wg : grid) {
+    ap_i32(wg.target_gpu);
+    ap_i32(wg.target_xcd);
+    ap_i32(wg.vgprs_per_wave);
+    ap_i32(wg.sgprs_per_wave);
+    ap_i32(wg.lds_bytes);
+    ap_i32(wg.granularity_coarse);
+    ap_f64(wg.io_scale);
+    const uint32_t nw = (uint32_t)wg.num_waves();
+    ap_u32(nw);
+    for (uint32_t k = 0; k < nw; ++k) {
+      const bool is_tmpl = (k < wg.wave_tmpls.size() && wg.wave_tmpls[k] != nullptr);
+      ap_u8(is_tmpl ? 1u : 0u);
+      if (is_tmpl) {
+        ap_i32(tmpl_id[wg.wave_tmpls[k].get()]);
+        WaveBinding wb = wg.wave_binding(k);
+        ap_raw(&wb, sizeof(WaveBinding));
+      } else {
+        const auto ir = push_insts(wg.waves[k]);
+        const auto& ext = (k < wg.wave_exts.size()) ? wg.wave_exts[k] : empty_ext;
+        const auto er = push_exts(ext);
+        ap_u64(ir.first);
+        ap_u32(ir.second);
+        ap_u64(er.first);
+        ap_u32(er.second);
+      }
+      const auto& vas = (k < wg.wave_addrs.size()) ? wg.wave_addrs[k] : empty_va;
+      ap_u32((uint32_t)vas.size());
+      if (!vas.empty()) ap_raw(vas.data(), vas.size() * sizeof(uint64_t));
+      const auto& tbl = (k < wg.wave_addr_tables.size()) ? wg.wave_addr_tables[k] : empty_tbl;
+      ap_addr_table_map(tbl);
+    }
+  }
+
+  const uint64_t inst_count = (uint64_t)inst_pool.size();
+  const uint64_t ext_count = (uint64_t)ext_pool.size();
+  std::memcpy(meta.data(), &inst_count, 8);
+  std::memcpy(meta.data() + 8, &ext_count, 8);
+
+  const uint64_t inst_bytes = inst_count * (uint64_t)sizeof(Inst);
+  const uint64_t ext_bytes = ext_count * (uint64_t)sizeof(InstExt);
+  const uint64_t inst_sec_off = htrb_align64(sizeof(HtrbV2Header));
+  const uint64_t ext_sec_off = htrb_align64(inst_sec_off + inst_bytes);
+  const uint64_t meta_sec_off = htrb_align64(ext_sec_off + ext_bytes);
+  const uint64_t file_bytes = meta_sec_off + (uint64_t)meta.size();
+
+  HtrbV2Header h{};
+  h.magic[0] = 'H'; h.magic[1] = 'T'; h.magic[2] = 'R'; h.magic[3] = 'B';
+  h.version = 2u;
+  h.flags = flags;
+  h.inst_size = (uint32_t)sizeof(Inst);
+  h.ext_size = (uint32_t)sizeof(InstExt);
+  h.n_phases = (uint32_t)phase_names.size();
+  h.n_tmpls = (uint32_t)tmpls.size();
+  h.n_wgs = (uint32_t)grid.size();
+  h.reserved = 0u;
+  h.inst_sec_off = inst_sec_off;
+  h.ext_sec_off = ext_sec_off;
+  h.meta_sec_off = meta_sec_off;
+  h.file_bytes = file_bytes;
+
+  static const uint8_t kZeroPad[64] = {};
+  ofs.write(reinterpret_cast<const char*>(&h), (std::streamsize)sizeof(h));
+  if (inst_bytes > 0) ofs.write(reinterpret_cast<const char*>(inst_pool.data()), (std::streamsize)inst_bytes);
+  if (ext_sec_off > inst_sec_off + inst_bytes)
+    ofs.write(reinterpret_cast<const char*>(kZeroPad), (std::streamsize)(ext_sec_off - (inst_sec_off + inst_bytes)));
+  if (ext_bytes > 0) ofs.write(reinterpret_cast<const char*>(ext_pool.data()), (std::streamsize)ext_bytes);
+  if (meta_sec_off > ext_sec_off + ext_bytes)
+    ofs.write(reinterpret_cast<const char*>(kZeroPad), (std::streamsize)(meta_sec_off - (ext_sec_off + ext_bytes)));
+  if (!meta.empty()) ofs.write(reinterpret_cast<const char*>(meta.data()), (std::streamsize)meta.size());
+  ofs.flush();
+  return ofs.good();
+}
+
+inline bool save_htrb_trace(const std::string& path, const std::vector<Workgroup>& grid,
+                            const TraceHeader* hdr = nullptr) {
+  const char* ev = std::getenv("HSIM_HTRB_VER");
+  if (ev && std::strcmp(ev, "1") == 0) return save_htrb_trace_v1(path, grid, hdr);
+  return save_htrb_trace_v2(path, grid, hdr);
+}
+
+inline bool parse_htrb_v2_buffer(const uint8_t* base, size_t file_sz, const std::string& path,
+                                 std::vector<Workgroup>& grid, TraceHeader* out_header) {
+  if (file_sz < sizeof(HtrbV2Header)) {
+    std::fprintf(stderr, "truncated .htrb v2 header in %s\n", path.c_str());
+    return false;
+  }
+  HtrbV2Header h{};
+  std::memcpy(&h, base, sizeof(HtrbV2Header));
+  if (std::memcmp(h.magic, "HTRB", 4) != 0 || h.version != 2u ||
+      h.inst_size != (uint32_t)sizeof(Inst) || h.ext_size != (uint32_t)sizeof(InstExt) ||
+      (h.inst_sec_off & 63ull) != 0 || (h.ext_sec_off & 63ull) != 0 || (h.meta_sec_off & 63ull) != 0 ||
+      h.inst_sec_off < sizeof(HtrbV2Header) || h.ext_sec_off < h.inst_sec_off ||
+      h.meta_sec_off < h.ext_sec_off || h.meta_sec_off > file_sz || h.file_bytes > file_sz) {
+    std::fprintf(stderr, "invalid .htrb v2 header/alignment in %s\n", path.c_str());
+    return false;
+  }
+
+  size_t pos = (size_t)h.meta_sec_off;
+  const size_t limit = (size_t)h.file_bytes;
+  auto rd_raw = [&](void* dst, size_t n) -> bool {
+    if (n > limit - pos) return false;
+    if (n > 0) std::memcpy(dst, base + pos, n);
+    pos += n;
+    return true;
+  };
+  auto rd_u8  = [&](uint8_t& v)  { return rd_raw(&v, 1); };
+  auto rd_u32 = [&](uint32_t& v) { return rd_raw(&v, 4); };
+  auto rd_i32 = [&](int32_t& v)  { return rd_raw(&v, 4); };
+  auto rd_u64 = [&](uint64_t& v) { return rd_raw(&v, 8); };
+  auto rd_f64 = [&](double& v)   { return rd_raw(&v, 8); };
+  auto rd_str = [&](std::string& s) -> bool {
+    uint32_t n = 0;
+    if (!rd_u32(n) || n > limit - pos) return false;
+    s.assign(reinterpret_cast<const char*>(base + pos), n);
+    pos += n;
+    return true;
+  };
+  auto rd_addr_table_map = [&](std::unordered_map<uint32_t, std::vector<uint64_t>>& tbl) -> bool {
+    uint32_t nt = 0;
+    if (!rd_u32(nt)) return false;
+    tbl.clear();
+    for (uint32_t i = 0; i < nt; ++i) {
+      uint32_t pc = 0, nv = 0;
+      if (!rd_u32(pc) || !rd_u32(nv)) return false;
+      const size_t bytes = (size_t)nv * sizeof(uint64_t);
+      if (bytes > limit - pos) return false;
+      std::vector<uint64_t> v(nv);
+      if (nv > 0) std::memcpy(v.data(), base + pos, bytes);
+      pos += bytes;
+      tbl[pc] = std::move(v);
+    }
+    return true;
+  };
+
+  uint64_t inst_count = 0, ext_count = 0;
+  if (!rd_u64(inst_count) || !rd_u64(ext_count)) return false;
+  if (inst_count * (uint64_t)sizeof(Inst) > (h.ext_sec_off - h.inst_sec_off) ||
+      ext_count * (uint64_t)sizeof(InstExt) > (h.meta_sec_off - h.ext_sec_off)) {
+    std::fprintf(stderr, "invalid .htrb v2 section bounds in %s\n", path.c_str());
+    return false;
+  }
+  const Inst* inst_pool = reinterpret_cast<const Inst*>(base + h.inst_sec_off);
+  const InstExt* ext_pool = reinterpret_cast<const InstExt*>(base + h.ext_sec_off);
+
+  TraceHeader hdr;
+  if (h.flags & 1u) {
+    uint32_t nr = 0;
+    if (!rd_u32(hdr.schema_ver) || !rd_u32(hdr.grid) || !rd_u32(hdr.block) || !rd_u32(hdr.gpus) ||
+        !rd_f64(hdr.k_tile_scale) || !rd_str(hdr.arch) || !rd_str(hdr.name) || !rd_u32(nr)) return false;
+    const size_t rbytes = (size_t)nr * sizeof(AddrRegion);
+    if (rbytes > limit - pos) return false;
+    hdr.regions.resize(nr);
+    if (nr > 0) std::memcpy(hdr.regions.data(), base + pos, rbytes);
+    pos += rbytes;
+  }
+  if (out_header) *out_header = hdr;
+
+  std::vector<uint32_t> phase_map(h.n_phases, 0u);
+  for (uint32_t i = 0; i < h.n_phases; ++i) {
+    std::string pn;
+    if (!rd_str(pn)) return false;
+    phase_map[i] = intern_phase(pn);
+  }
+  auto load_insts_slice = [&](uint64_t off, uint32_t cnt, std::vector<Inst>& out) -> bool {
+    if (off > inst_count || (uint64_t)cnt > inst_count - off) return false;
+    if (cnt == 0) { out.clear(); return true; }
+    out.resize(cnt);
+    std::memcpy(out.data(), inst_pool + off, (size_t)cnt * sizeof(Inst));
+    if (!phase_map.empty()) {
+      for (auto& ins : out) {
+        if (ins.op == OP_PHASE && ins.aux < phase_map.size()) ins.aux = phase_map[ins.aux];
+      }
+    }
+    return true;
+  };
+  auto load_exts_slice = [&](uint64_t off, uint32_t cnt, std::vector<InstExt>& out) -> bool {
+    if (off > ext_count || (uint64_t)cnt > ext_count - off) return false;
+    if (cnt == 0) { out.clear(); return true; }
+    out.resize(cnt);
+    std::memcpy(out.data(), ext_pool + off, (size_t)cnt * sizeof(InstExt));
+    return true;
+  };
+
+  std::vector<std::shared_ptr<WaveTemplate>> tmpls(h.n_tmpls);
+  for (uint32_t i = 0; i < h.n_tmpls; ++i) {
+    auto wt = std::make_shared<WaveTemplate>();
+    uint64_t ioff = 0, eoff = 0;
+    uint32_t ni = 0, ne = 0, ng = 0;
+    if (!rd_u64(ioff) || !rd_u32(ni) || !rd_u64(eoff) || !rd_u32(ne) || !rd_u32(ng)) return false;
+    if (!load_insts_slice(ioff, ni, wt->insts) || !load_exts_slice(eoff, ne, wt->exts)) return false;
+    if (ng > limit - pos) return false;
+    wt->addr_grps.resize(ng);
+    if (ng > 0) std::memcpy(wt->addr_grps.data(), base + pos, ng);
+    pos += ng;
+    if (!rd_addr_table_map(wt->addr_tables)) return false;
+    tmpls[i] = std::move(wt);
+  }
+
+  grid.clear();
+  grid.reserve(h.n_wgs);
+  for (uint32_t wi = 0; wi < h.n_wgs; ++wi) {
+    Workgroup wg;
+    uint32_t nw = 0;
+    if (!rd_i32(wg.target_gpu) || !rd_i32(wg.target_xcd) || !rd_i32(wg.vgprs_per_wave) ||
+        !rd_i32(wg.sgprs_per_wave) || !rd_i32(wg.lds_bytes) || !rd_i32(wg.granularity_coarse) ||
+        !rd_f64(wg.io_scale) || !rd_u32(nw)) return false;
+    wg.waves.resize(nw);
+    wg.wave_exts.resize(nw);
+    wg.wave_addrs.resize(nw);
+    wg.wave_addr_tables.resize(nw);
+    bool any_tmpl = false;
+    for (uint32_t k = 0; k < nw; ++k) {
+      uint8_t is_tmpl = 0;
+      if (!rd_u8(is_tmpl)) return false;
+      if (is_tmpl) {
+        if (!any_tmpl) { wg.wave_tmpls.resize(nw); wg.wave_bindings.resize(nw); any_tmpl = true; }
+        int32_t tid = -1;
+        if (!rd_i32(tid) || tid < 0 || (uint32_t)tid >= h.n_tmpls) return false;
+        wg.wave_tmpls[k] = tmpls[(uint32_t)tid];
+        if (!rd_raw(&wg.wave_bindings[k], sizeof(WaveBinding))) return false;
+      } else {
+        uint64_t ioff = 0, eoff = 0;
+        uint32_t ni = 0, ne = 0;
+        if (!rd_u64(ioff) || !rd_u32(ni) || !rd_u64(eoff) || !rd_u32(ne)) return false;
+        if (!load_insts_slice(ioff, ni, wg.waves[k]) || !load_exts_slice(eoff, ne, wg.wave_exts[k])) return false;
+      }
+      uint32_t nva = 0;
+      if (!rd_u32(nva)) return false;
+      const size_t vbytes = (size_t)nva * sizeof(uint64_t);
+      if (vbytes > limit - pos) return false;
+      wg.wave_addrs[k].resize(nva);
+      if (nva > 0) std::memcpy(wg.wave_addrs[k].data(), base + pos, vbytes);
+      pos += vbytes;
+      if (!rd_addr_table_map(wg.wave_addr_tables[k])) return false;
+    }
+    grid.push_back(std::move(wg));
+  }
+  return !grid.empty();
+}
+
+inline bool load_htrb_trace_v2(const std::string& path, std::vector<Workgroup>& grid,
+                               TraceHeader* out_header = nullptr,
+                               std::shared_ptr<HtrbMmapRegion>* out_mmap = nullptr) {
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0 || st.st_size < (off_t)sizeof(HtrbV2Header)) {
+    std::fprintf(stderr, "failed to stat .htrb v2 trace: %s\n", path.c_str());
+    return false;
+  }
+  const size_t fsz = (size_t)st.st_size;
+#if defined(__unix__) || defined(__APPLE__)
+  const char* no_mmap_env = std::getenv("HSIM_HTRB_NO_MMAP");
+  const bool use_mmap = (fsz >= kHtrbMmapMinBytes) && !(no_mmap_env && std::strcmp(no_mmap_env, "1") == 0);
+  if (use_mmap) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+      void* p = ::mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+      ::close(fd);
+      if (p != MAP_FAILED) {
+        auto reg = std::make_shared<HtrbMmapRegion>();
+        reg->addr = p;
+        reg->len = fsz;
+        const bool ok = parse_htrb_v2_buffer(reinterpret_cast<const uint8_t*>(p), fsz, path, grid, out_header);
+        if (ok && out_mmap) *out_mmap = std::move(reg);
+        return ok;
+      }
+    }
+  }
+#endif
+  // Safe fallback to single read() for small files or non-POSIX platforms.
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) {
+    std::fprintf(stderr, "failed to open .htrb v2 trace: %s\n", path.c_str());
+    return false;
+  }
+  std::vector<uint8_t> buf(fsz);
+  ifs.read(reinterpret_cast<char*>(buf.data()), (std::streamsize)fsz);
+  if ((size_t)ifs.gcount() != fsz) {
+    std::fprintf(stderr, "short read on .htrb v2 trace: %s\n", path.c_str());
+    return false;
+  }
+  return parse_htrb_v2_buffer(buf.data(), fsz, path, grid, out_header);
+}
+
 inline bool load_htrb_trace(const std::string& path, std::vector<Workgroup>& grid,
-                            TraceHeader* out_header = nullptr) {
+                            TraceHeader* out_header = nullptr,
+                            std::shared_ptr<HtrbMmapRegion>* out_mmap = nullptr) {
   std::ifstream ifs(path, std::ios::binary);
   if (!ifs.is_open()) {
     std::fprintf(stderr, "failed to open .htrb trace: %s\n", path.c_str());
@@ -355,6 +802,10 @@ inline bool load_htrb_trace(const std::string& path, std::vector<Workgroup>& gri
   if (!rd_raw(magic, 4) || std::memcmp(magic, "HTRB", 4) != 0 || !rd_u16(ver) || !rd_u16(flags)) {
     std::fprintf(stderr, "invalid .htrb header in %s\n", path.c_str());
     return false;
+  }
+  if (ver == 2u) {
+    ifs.close();
+    return load_htrb_trace_v2(path, grid, out_header, out_mmap);
   }
   if (ver != 1u) {
     std::fprintf(stderr, "unsupported .htrb version %u in %s\n", (unsigned)ver, path.c_str());
@@ -457,8 +908,9 @@ inline bool file_is_htrb(const std::string& path) {
 }
 
 inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgroup>& grid, int gpu_shift = 40,
-                                    TraceHeader* out_header = nullptr) {
-  if (file_is_htrb(path)) return load_htrb_trace(path, grid, out_header);
+                                    TraceHeader* out_header = nullptr,
+                                    std::shared_ptr<HtrbMmapRegion>* out_mmap = nullptr) {
+  if (file_is_htrb(path)) return load_htrb_trace(path, grid, out_header, out_mmap);
   std::ifstream ifs(path);
   if (!ifs.is_open()) {
     std::fprintf(stderr, "failed to open trace: %s\n", path.c_str());
@@ -1246,7 +1698,11 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
 // a manifest references many distinct traces.
 inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid, int gpu_shift = 40,
                            TraceHeader* out_header = nullptr) {
-  struct CachedTrace { std::vector<Workgroup> grid; TraceHeader hdr; };
+  struct CachedTrace {
+    std::vector<Workgroup> grid;
+    TraceHeader hdr;
+    std::shared_ptr<HtrbMmapRegion> mmap_region;
+  };
   struct stat st {};
   if (::stat(path.c_str(), &st) != 0) return load_htr_trace_uncached(path, grid, gpu_shift, out_header);
   using Key = std::tuple<std::string, long long, long long, int>;
@@ -1264,11 +1720,12 @@ inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid
   }
   std::vector<Workgroup> parsed;
   TraceHeader hdr;
-  if (!load_htr_trace_uncached(path, parsed, gpu_shift, &hdr)) { grid.clear(); return false; }
+  std::shared_ptr<HtrbMmapRegion> mmap_reg;
+  if (!load_htr_trace_uncached(path, parsed, gpu_shift, &hdr, &mmap_reg)) { grid.clear(); return false; }
   {
     std::lock_guard<std::mutex> lk(mu);
     if (cache.size() >= 32) cache.erase(cache.begin());
-    cache[key] = CachedTrace{parsed, hdr};
+    cache[key] = CachedTrace{parsed, hdr, std::move(mmap_reg)};
   }
   grid = std::move(parsed);
   if (out_header) *out_header = hdr;

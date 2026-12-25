@@ -36,9 +36,12 @@ from modules.kernel_isa.src.kernel_store import (
 
 ALLOWED_EXTS = {".json", ".co", ".hsaco", ".htr", ".htrb", ".txt", ".md"}
 _SUPPORTED_CATALOG_SCHEMAS = (CATALOG_SCHEMA, CATALOG_SCHEMA_V2)
+_KERNEL_BIN_EXTS = (".co", ".hsaco", ".htr", ".htrb")
 _ALLOWED_DRYRUN_ARCHIVES = {"sglang_srt_src.tar.gz"}
 _V2_CATALOG_SECTIONS = (
     "compat_schemas",
+    "gpu_backend",
+    "gpu_backend_spec",
     "memory_topology",
     "comm_micro_mechanisms",
     "stream_event_graph",
@@ -281,7 +284,7 @@ def _normalize_entries(raw_entries: List[Dict[str, Any]], catalog_dir: str, cata
             if not cand:
                 continue
             cand_abs = os.path.realpath(os.path.join(base_real, cand))
-            if cand_abs.startswith(base_real + os.sep) and os.path.isfile(cand_abs) and cand_abs.lower().endswith((".co", ".hsaco")):
+            if cand_abs.startswith(base_real + os.sep) and os.path.isfile(cand_abs) and cand_abs.lower().endswith(_KERNEL_BIN_EXTS):
                 has_bin = True
                 actual_rel = os.path.relpath(cand_abs, base_real).replace(os.sep, "/")
                 size_b = os.path.getsize(cand_abs)
@@ -463,7 +466,7 @@ def install_or_merge_catalog(
             co_found = []
             for dp, _, fns in os.walk(work_dir):
                 for fn in sorted(fns):
-                    if fn.lower().endswith((".co", ".hsaco")):
+                    if fn.lower().endswith(_KERNEL_BIN_EXTS):
                         rel = os.path.relpath(os.path.join(dp, fn), work_dir).replace(os.sep, "/")
                         co_found.append({"filename": fn, "rel_path": rel, "source": "uploaded_co"})
             if not co_found and not has_dryrun:
@@ -492,7 +495,7 @@ def install_or_merge_catalog(
             os.makedirs(os.path.join(target_dir, "co"), exist_ok=True)
             for dp, _, fns in os.walk(work_dir):
                 for fn in fns:
-                    if fn.lower().endswith((".co", ".hsaco")):
+                    if fn.lower().endswith(_KERNEL_BIN_EXTS):
                         safe_fn = re.sub(r"[^a-zA-Z0-9._-]", "_", fn)
                         shutil.copy2(os.path.join(dp, fn), os.path.join(target_dir, "co", safe_fn))
 
@@ -532,6 +535,8 @@ def install_or_merge_catalog(
             for v2_key in _V2_CATALOG_SECTIONS:
                 if v2_key in cat_meta and cat_meta[v2_key] is not None:
                     existing_cat[v2_key] = cat_meta[v2_key]
+            if isinstance(cat_meta.get("extractor_version"), str) and cat_meta["extractor_version"]:
+                existing_cat["extractor_version"] = cat_meta["extractor_version"]
             merged_dryrun = _sync_embedded_dryrun_artifacts(work_dir, target_dir)
             if merged_dryrun:
                 existing_cat["dryrun_pack"] = merged_dryrun
@@ -569,7 +574,7 @@ def install_or_merge_catalog(
 
         for dp, _, fns in os.walk(work_dir):
             for fn in fns:
-                if fn.lower().endswith((".co", ".hsaco")):
+                if fn.lower().endswith(_KERNEL_BIN_EXTS):
                     safe_fn = re.sub(r"[^a-zA-Z0-9._-]", "_", fn)
                     shutil.copy2(os.path.join(dp, fn), os.path.join(target_dir, "co", safe_fn))
         if os.path.isfile(reg_path):

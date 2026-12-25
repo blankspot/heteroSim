@@ -182,8 +182,13 @@ def test_layer1_microarch_python():
     else:
         _bad(lambda: simulate_memio(t8, fabric_stream=fs, backend="cpp", cpp_bin="/nonexistent/bin"),
              FileNotFoundError)
+    # Oversized packet-mode request uses adaptive super-packet aggregation (not flow fallback)
     fb = simulate_memio(t8, fabric_stream=fs, fidelity="packet", max_packets=4)
-    assert fb["metadata"]["packet_mode_fallback"] and fb["metadata"]["packet_mode_fallback_info"]
+    assert fb["metadata"]["packet_mode_fallback"] is False
+    agg = fb["metadata"]["packet_mode_fallback_info"].get("adaptive_mtu_agg")
+    assert isinstance(agg, dict) and agg.get("enabled") is True
+    assert agg["requested_packets"] > 4 and 0 < agg["simulated_packets"] <= 4 and agg["mtu_scale"] >= 2
+    assert fb["metadata"]["num_packets"] == agg["simulated_packets"]
     sn = simulate_memio(t8, mem_stream=MemRequestStream(requests=[
         MemRequest(req_id="s0", bytes=128, target="hbm", kind="read", source_gpu=0, source_die="gpu0-xcd0",
                    metadata={"address": 0x20000}),

@@ -815,6 +815,7 @@ class Sim {
 #pragma omp parallel for schedule(static)
 #endif
       for (int x = 0; x < nx; ++x) run_window(x, cycle, end);
+      drain_sdma_evs();
       if (prof_en) { t_ctrl_ms += ms_since(tp0); tp0 = ProfClk::now(); }
 
       nr.clear();
@@ -1665,6 +1666,7 @@ class Sim {
 #pragma omp parallel for schedule(static)
 #endif
       for (int x = 0; x < nx; ++x) run_window(x, cycle, end);
+      drain_sdma_evs();
 
       nr.clear();
       for (int x = 0; x < nx; ++x) {
@@ -2238,6 +2240,7 @@ class Sim {
 #pragma omp parallel for schedule(static)
 #endif
       for (int x = 0; x < nx; ++x) run_window(x, cycle, end);
+      drain_sdma_evs();
 
       nr.clear();
       for (int x = 0; x < nx; ++x) {
@@ -2604,6 +2607,26 @@ class Sim {
     uint8_t unknown = 0;  // 1 = store payload unknown in a trace-driven model
     int16_t src_gpu = -1;
   };
+  // Deferred SDMA submission/quiet event: buffered per-XCD inside parallel windows and committed
+  // in deterministic ascending (t, xcd, cu, wave, seq) order after the window barrier.
+  enum SdmaEvKind : uint8_t { SDMA_EV_PUT = 0, SDMA_EV_BCST = 1, SDMA_EV_ATOMIC = 2, SDMA_EV_QUIET = 3 };
+  struct SdmaEvent {
+    uint32_t t = 0;
+    uint32_t xcd = 0;
+    uint32_t cu = 0;
+    uint32_t wave = 0;
+    uint32_t seq = 0;
+    uint8_t kind = SDMA_EV_PUT;
+    uint8_t vc_class = 1;
+    uint8_t has_sig = 0;
+    int16_t gpu = 0;
+    int16_t dst1 = 0;
+    int16_t dst2 = 0;
+    uint64_t nbytes = 0;
+    uint64_t addr = 0;
+    uint64_t sig_addr = 0;
+    uint64_t sig_val = 0;
+  };
   // P0-2: one cache line per XCD context. Each context is advanced by exactly one OpenMP thread
   // at a time and updates its own Stats counters every cycle; padding removes cross-XCD false sharing.
   struct alignas(64) XCtx {
@@ -2619,6 +2642,7 @@ class Sim {
     std::vector<uint32_t> k_max_finish;
     std::vector<SigWrite> sig;
     std::vector<FenceReq> fences;
+    std::vector<SdmaEvent> sdma_evs;
     std::unordered_map<int, PhaseSpan> phases;
     // P0-1: waves that entered an event wait inside this XCD's parallel window. Drained into the
     // shared `waiters_` list from the single-threaded section, so no cross-thread vector mutation.
@@ -3975,26 +3999,23 @@ default: return STALL_NONE;
         break;
       }
       case OP_SDMA: {
-        // Offload copy engine put: models local HBM/L2 reads from sdma_src + engine/fabric completion.
+        // Offload copy engine put: models local HBM/L2 reads from sdma_src + deferred deterministic commit.
         const InstExt& ex = inst_ext(W, in);
         const uint64_t sig_addr = resolved_sig_addr(W, ex.sdma_signal_addr);
         const uint64_t nbytes = (uint64_t)in.aux;
         const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
         const int raw_dst = (int)home_gpu(c_, in.addr);
         const int dst_gpu = c_.force_peer_local ? gpu : raw_dst;
-        emit_sdma_src_reads(X, cu / c_.cu_per_xcd, cu, t, ex.sdma_src, nbytes, in.vc_class());
+        const uint32_t sx = (uint32_t)(cu / c_.cu_per_xcd);
+        emit_sdma_src_reads(X, (int)sx, cu, t, ex.sdma_src, nbytes, in.vc_class());
         note_domain_stat(X, (uint8_t)in.domain(), nbytes);
         const bool has_sig = (sig_addr != 0) || (ex.has_explicit_signal != 0);
-        const SdmaTiming st = sdma_submit_staged(gpu, t, nbytes, dst_gpu != gpu, dst_gpu, in.vc_class(), has_sig);
         ++X.S.sdma_ops;
         X.S.sdma_bytes += nbytes;
-        X.S.sdma_ctrl_cycles += st.ctrl;
-        X.S.sdma_sched_cycles += st.sched;
-        X.S.sdma_copy_cycles += st.copy;
-        X.S.sdma_sync_cycles += st.sync;
-        // Completion signals are deferred to the single-threaded drain (events_ is shared state).
-        if (sig_addr) X.sig.push_back(SigWrite{sig_addr, ex.sdma_signal_val, st.end, 0, 0, (int16_t)gpu});
-        X.sig.push_back(SigWrite{in.addr, ex.sdma_signal_val ? ex.sdma_signal_val : 1ull, st.end, 0, 0, (int16_t)gpu});
+        X.sdma_evs.push_back(SdmaEvent{t, sx, (uint32_t)cu, (uint32_t)w, (uint32_t)X.sdma_evs.size(),
+                                       SDMA_EV_PUT, in.vc_class(), (uint8_t)(has_sig ? 1u : 0u),
+                                       (int16_t)gpu, (int16_t)dst_gpu, -1, nbytes, in.addr,
+                                       sig_addr, ex.sdma_signal_val});
         break;
       }
       case OP_SDMA_BCST: {
@@ -4006,20 +4027,17 @@ default: return STALL_NONE;
         const int raw_d2 = (ex.peer_gpu2 >= 0) ? (int)ex.peer_gpu2 : (int)home_gpu(c_, ex.dst_addr2);
         const int d1 = c_.force_peer_local ? gpu : raw_d1;
         const int d2 = c_.force_peer_local ? gpu : raw_d2;
-        emit_sdma_src_reads(X, cu / c_.cu_per_xcd, cu, t, ex.sdma_src, nbytes, in.vc_class());
+        const uint32_t sx = (uint32_t)(cu / c_.cu_per_xcd);
+        emit_sdma_src_reads(X, (int)sx, cu, t, ex.sdma_src, nbytes, in.vc_class());
         note_domain_stat(X, (uint8_t)in.domain(), nbytes * 2ull);
         const bool has_sig = (sig_addr != 0) || (ex.has_explicit_signal != 0);
-        const SdmaTiming st1 = sdma_submit_staged(gpu, t, nbytes, d1 != gpu, d1, in.vc_class(), has_sig);
-        const SdmaTiming st2 = sdma_submit_staged(gpu, t, nbytes / 2 + (nbytes & 1), d2 != gpu, d2, in.vc_class(), false);
-        const uint32_t end = umax(st1.end, st2.end);
         ++X.S.sdma_ops;
         ++X.S.sdma_bcst_ops;
         X.S.sdma_bytes += nbytes * 2ull;
-        X.S.sdma_ctrl_cycles += st1.ctrl;
-        X.S.sdma_sched_cycles += st1.sched;
-        X.S.sdma_copy_cycles += (uint64_t)umax(st1.copy, st2.copy);
-        X.S.sdma_sync_cycles += st1.sync;
-        if (sig_addr) X.sig.push_back(SigWrite{sig_addr, ex.sdma_signal_val, end, 0, 0, (int16_t)gpu});
+        X.sdma_evs.push_back(SdmaEvent{t, sx, (uint32_t)cu, (uint32_t)w, (uint32_t)X.sdma_evs.size(),
+                                       SDMA_EV_BCST, in.vc_class(), (uint8_t)(has_sig ? 1u : 0u),
+                                       (int16_t)gpu, (int16_t)d1, (int16_t)d2, nbytes, in.addr,
+                                       sig_addr, ex.sdma_signal_val});
         break;
       }
       case OP_SDMA_ATOMIC: {
@@ -4027,23 +4045,22 @@ default: return STALL_NONE;
         const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
         const int raw_dst = (int)home_gpu(c_, in.addr);
         const int dst_gpu = c_.force_peer_local ? gpu : raw_dst;
-        const SdmaTiming st = sdma_submit_staged(gpu, t, 64ull, dst_gpu != gpu, dst_gpu, in.vc_class(), true);
+        const uint32_t sx = (uint32_t)(cu / c_.cu_per_xcd);
         ++X.S.sdma_ops;
         ++X.S.sdma_atomic_ops;
         X.S.sdma_bytes += 64ull;
-        X.S.sdma_ctrl_cycles += st.ctrl;
-        X.S.sdma_sched_cycles += st.sched;
-        X.S.sdma_copy_cycles += st.copy;
-        X.S.sdma_sync_cycles += st.sync;
-        X.sig.push_back(SigWrite{in.addr, ex.sdma_signal_val ? ex.sdma_signal_val : 1ull, st.end, 1, 0, (int16_t)gpu});
+        X.sdma_evs.push_back(SdmaEvent{t, sx, (uint32_t)cu, (uint32_t)w, (uint32_t)X.sdma_evs.size(),
+                                       SDMA_EV_ATOMIC, in.vc_class(), 1u,
+                                       (int16_t)gpu, (int16_t)dst_gpu, -1, 64ull, in.addr,
+                                       0ull, ex.sdma_signal_val});
         break;
       }
       case OP_SDMA_QUIET: {
-        const uint32_t free_at = sdma_free_at((int)gpu_of_cu(c_, (uint32_t)cu));
-        if (t < free_at) {
-          W.nop_until = umax(W.nop_until, free_at);
-          X.S.sdma_stall_cycles += (uint64_t)(free_at - t);
-        }
+        const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
+        const uint32_t sx = (uint32_t)(cu / c_.cu_per_xcd);
+        X.sdma_evs.push_back(SdmaEvent{t, sx, (uint32_t)cu, (uint32_t)w, (uint32_t)X.sdma_evs.size(),
+                                       SDMA_EV_QUIET, 0u, 0u, (int16_t)gpu, -1, -1, 0ull, 0ull, 0ull, 0ull});
+        W.at_fence = true;  // hold wave until drain_sdma_evs() commits cross-XCD SDMA ops
         break;
       }
       case OP_FENCE: {
@@ -5083,19 +5100,16 @@ default: return STALL_NONE;
         const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
         const int raw_dst = (int)home_gpu(c_, in.addr);
         const int dst_gpu = c_.force_peer_local ? gpu : raw_dst;
-        emit_sdma_src_reads(X, cu / c_.cu_per_xcd, cu, t, ex.sdma_src, nbytes, in.vc_class());
+        const uint32_t sx = (uint32_t)(cu / c_.cu_per_xcd);
+        emit_sdma_src_reads(X, (int)sx, cu, t, ex.sdma_src, nbytes, in.vc_class());
         note_domain_stat(X, (uint8_t)in.domain(), nbytes);
         const bool has_sig = (sig_addr != 0) || (ex.has_explicit_signal != 0);
-        const SdmaTiming st = sdma_submit_staged(gpu, t, nbytes, dst_gpu != gpu, dst_gpu, in.vc_class(), has_sig);
         ++X.S.sdma_ops;
         X.S.sdma_bytes += nbytes;
-        X.S.sdma_ctrl_cycles += st.ctrl;
-        X.S.sdma_sched_cycles += st.sched;
-        X.S.sdma_copy_cycles += st.copy;
-        X.S.sdma_sync_cycles += st.sync;
-        // Completion signals are deferred to the single-threaded drain (events_ is shared state).
-        if (sig_addr) X.sig.push_back(SigWrite{sig_addr, ex.sdma_signal_val, st.end, 0, 0, (int16_t)gpu});
-        X.sig.push_back(SigWrite{in.addr, ex.sdma_signal_val ? ex.sdma_signal_val : 1ull, st.end, 0, 0, (int16_t)gpu});
+        X.sdma_evs.push_back(SdmaEvent{t, sx, (uint32_t)cu, (uint32_t)w, (uint32_t)X.sdma_evs.size(),
+                                       SDMA_EV_PUT, in.vc_class(), (uint8_t)(has_sig ? 1u : 0u),
+                                       (int16_t)gpu, (int16_t)dst_gpu, -1, nbytes, in.addr,
+                                       sig_addr, ex.sdma_signal_val});
         break;
       }
       case OP_SDMA_BCST: {
@@ -5107,20 +5121,17 @@ default: return STALL_NONE;
         const int raw_d2 = (ex.peer_gpu2 >= 0) ? (int)ex.peer_gpu2 : (int)home_gpu(c_, ex.dst_addr2);
         const int d1 = c_.force_peer_local ? gpu : raw_d1;
         const int d2 = c_.force_peer_local ? gpu : raw_d2;
-        emit_sdma_src_reads(X, cu / c_.cu_per_xcd, cu, t, ex.sdma_src, nbytes, in.vc_class());
+        const uint32_t sx = (uint32_t)(cu / c_.cu_per_xcd);
+        emit_sdma_src_reads(X, (int)sx, cu, t, ex.sdma_src, nbytes, in.vc_class());
         note_domain_stat(X, (uint8_t)in.domain(), nbytes * 2ull);
         const bool has_sig = (sig_addr != 0) || (ex.has_explicit_signal != 0);
-        const SdmaTiming st1 = sdma_submit_staged(gpu, t, nbytes, d1 != gpu, d1, in.vc_class(), has_sig);
-        const SdmaTiming st2 = sdma_submit_staged(gpu, t, nbytes / 2 + (nbytes & 1), d2 != gpu, d2, in.vc_class(), false);
-        const uint32_t end = umax(st1.end, st2.end);
         ++X.S.sdma_ops;
         ++X.S.sdma_bcst_ops;
         X.S.sdma_bytes += nbytes * 2ull;
-        X.S.sdma_ctrl_cycles += st1.ctrl;
-        X.S.sdma_sched_cycles += st1.sched;
-        X.S.sdma_copy_cycles += (uint64_t)umax(st1.copy, st2.copy);
-        X.S.sdma_sync_cycles += st1.sync;
-        if (sig_addr) X.sig.push_back(SigWrite{sig_addr, ex.sdma_signal_val, end, 0, 0, (int16_t)gpu});
+        X.sdma_evs.push_back(SdmaEvent{t, sx, (uint32_t)cu, (uint32_t)w, (uint32_t)X.sdma_evs.size(),
+                                       SDMA_EV_BCST, in.vc_class(), (uint8_t)(has_sig ? 1u : 0u),
+                                       (int16_t)gpu, (int16_t)d1, (int16_t)d2, nbytes, in.addr,
+                                       sig_addr, ex.sdma_signal_val});
         break;
       }
       case OP_SDMA_ATOMIC: {
@@ -5128,23 +5139,22 @@ default: return STALL_NONE;
         const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
         const int raw_dst = (int)home_gpu(c_, in.addr);
         const int dst_gpu = c_.force_peer_local ? gpu : raw_dst;
-        const SdmaTiming st = sdma_submit_staged(gpu, t, 64ull, dst_gpu != gpu, dst_gpu, in.vc_class(), true);
+        const uint32_t sx = (uint32_t)(cu / c_.cu_per_xcd);
         ++X.S.sdma_ops;
         ++X.S.sdma_atomic_ops;
         X.S.sdma_bytes += 64ull;
-        X.S.sdma_ctrl_cycles += st.ctrl;
-        X.S.sdma_sched_cycles += st.sched;
-        X.S.sdma_copy_cycles += st.copy;
-        X.S.sdma_sync_cycles += st.sync;
-        X.sig.push_back(SigWrite{in.addr, ex.sdma_signal_val ? ex.sdma_signal_val : 1ull, st.end, 1, 0, (int16_t)gpu});
+        X.sdma_evs.push_back(SdmaEvent{t, sx, (uint32_t)cu, (uint32_t)w, (uint32_t)X.sdma_evs.size(),
+                                       SDMA_EV_ATOMIC, in.vc_class(), 1u,
+                                       (int16_t)gpu, (int16_t)dst_gpu, -1, 64ull, in.addr,
+                                       0ull, ex.sdma_signal_val});
         break;
       }
       case OP_SDMA_QUIET: {
-        const uint32_t free_at = sdma_free_at((int)gpu_of_cu(c_, (uint32_t)cu));
-        if (t < free_at) {
-          W.nop_until = umax(W.nop_until, free_at);
-          X.S.sdma_stall_cycles += (uint64_t)(free_at - t);
-        }
+        const int gpu = (int)gpu_of_cu(c_, (uint32_t)cu);
+        const uint32_t sx = (uint32_t)(cu / c_.cu_per_xcd);
+        X.sdma_evs.push_back(SdmaEvent{t, sx, (uint32_t)cu, (uint32_t)w, (uint32_t)X.sdma_evs.size(),
+                                       SDMA_EV_QUIET, 0u, 0u, (int16_t)gpu, -1, -1, 0ull, 0ull, 0ull, 0ull});
+        W.at_fence = true;  // hold wave until drain_sdma_evs() commits cross-XCD SDMA ops
         break;
       }
       case OP_FENCE: {
@@ -5469,44 +5479,75 @@ default: return STALL_NONE;
     else signal_val_[addr] = val;
     signal_unknown_.erase(addr);
     signal_last_writer_[addr] = std::make_pair(src_gpu, fire_t);
+    dirty_sig_addrs_.push_back(addr);
   }
   void schedule_signal(uint32_t t, uint64_t addr, uint8_t mode, uint64_t val, int16_t src_gpu = -1) {
     events_.push_back(SimEvent{t, addr, val, mode, src_gpu});
   }
+  void register_waiter_index(int w) {
+    const Wave& W = waves_[w];
+    waiter_by_addr_[W.ev_addr].push_back(w);
+    const uint32_t wt = std::min(W.ev_wake_t, W.ev_deadline);
+    if (wt != INF32) {
+      timed_waiters_.push_back(w);
+      if (wt < next_waiter_timer_) next_waiter_timer_ = wt;
+    }
+  }
+  void rebuild_timed_waiters() {
+    uint32_t min_t = INF32;
+    size_t keep = 0;
+    for (size_t i = 0; i < timed_waiters_.size(); ++i) {
+      const int w = timed_waiters_[i];
+      const Wave& W = waves_[w];
+      if (!W.ev_wait || W.done) continue;
+      const uint32_t wt = std::min(W.ev_wake_t, W.ev_deadline);
+      if (wt == INF32) continue;
+      if (wt < min_t) min_t = wt;
+      timed_waiters_[keep++] = w;
+    }
+    timed_waiters_.resize(keep);
+    next_waiter_timer_ = min_t;
+  }
   // P0-1: compact waiter bookkeeping. Waves register inside parallel windows into their XCD-local
-  // `new_waiters`; this drains them into `waiters_` and drops stale entries from the single-threaded
-  // section. Semantics are identical to scanning all waves, but cost is O(waiters) not O(waves).
+  // `new_waiters`; this drains them into `waiters_` and `waiter_by_addr_` from the single-threaded
+  // section. Semantics are identical to scanning all waves, with O(changed + due) wake cost.
   void refresh_waiters() {
     bool appended = false;
     for (auto& X : ctx_) {
       if (X.new_waiters.empty()) continue;
-      waiters_.insert(waiters_.end(), X.new_waiters.begin(), X.new_waiters.end());
+      for (int w : X.new_waiters) {
+        Wave& W = waves_[w];
+        if (!W.ev_wait || W.done) { W.ev_wait = false; W.ev_queued = false; continue; }
+        waiters_.push_back(w);
+        register_waiter_index(w);
+        appended = true;
+      }
       X.new_waiters.clear();
-      appended = true;
     }
     if (appended) {
-      // Keep the historical ascending-wave iteration order: wake-side telemetry (wake flows) and
-      // phase spans are appended in this order, so sorting makes the compact list bit-identical.
+      // Keep the historical ascending-wave iteration order.
       std::sort(waiters_.begin(), waiters_.end());
       waiters_.erase(std::unique(waiters_.begin(), waiters_.end()), waiters_.end());
     }
     if (waiters_.empty()) return;
     size_t keep = 0;
+    bool dropped = false;
     for (size_t i = 0; i < waiters_.size(); ++i) {
       const int w = waiters_[i];
       Wave& W = waves_[w];
-      if (W.done) { W.ev_wait = false; W.ev_queued = false; continue; }  // kernel relaunch / CTA reset
-      if (!W.ev_wait) { W.ev_queued = false; continue; }                // already woken elsewhere
+      if (W.done) { W.ev_wait = false; W.ev_queued = false; dropped = true; continue; }  // kernel relaunch / CTA reset
+      if (!W.ev_wait) { W.ev_queued = false; dropped = true; continue; }                // already woken elsewhere
       waiters_[keep++] = w;
     }
     waiters_.resize(keep);
+    if (dropped) rebuild_timed_waiters();
   }
   int count_event_waiters() const { return (int)waiters_.size(); }
   bool has_pending_events() const { return !events_.empty() || !waiters_.empty(); }
   uint32_t next_event_horizon(uint32_t now) const {
     uint32_t h = INF32;
     for (const auto& e : events_) if (e.t > now && e.t < h) h = e.t;
-    for (int w : waiters_) {
+    for (int w : timed_waiters_) {
       const Wave& W = waves_[w];
       if (!W.ev_wait || W.done) continue;
       if (W.ev_wake_t > now && W.ev_wake_t < h) h = W.ev_wake_t;
@@ -5524,7 +5565,7 @@ default: return STALL_NONE;
     }
     return std::min<uint32_t>(step, 64u);
   }
-  // Fire due events and resume blocked waves whose watched signal now satisfies the condition.
+  // Fire due events and resume blocked waves via signal-changed + ev_addr index fast-path.
   void process_events(uint32_t now) {
     if (!events_.empty()) {
       auto ev_cmp = [](const SimEvent& a, const SimEvent& b) {
@@ -5540,17 +5581,58 @@ default: return STALL_NONE;
       }
       if (i > 0) events_.erase(events_.begin(), events_.begin() + (long)i);
     }
-    if (waiters_.empty()) return;
-    size_t keep = 0;
-    for (size_t wi = 0; wi < waiters_.size(); ++wi) {
-      const int w = waiters_[wi];
+    if (waiters_.empty()) {
+      dirty_sig_addrs_.clear();
+      return;
+    }
+    const bool timer_due = (next_waiter_timer_ != INF32 && now >= next_waiter_timer_);
+    if (dirty_sig_addrs_.empty() && !timer_due) return;
+
+    woken_buf_.clear();
+    if (!dirty_sig_addrs_.empty()) {
+      for (uint64_t addr : dirty_sig_addrs_) {
+        auto it = waiter_by_addr_.find(addr);
+        if (it == waiter_by_addr_.end()) continue;
+        auto& vec = it->second;
+        size_t keep_a = 0;
+        for (size_t j = 0; j < vec.size(); ++j) {
+          const int w = vec[j];
+          if (!waves_[w].ev_wait || waves_[w].done) continue;
+          vec[keep_a++] = w;
+          woken_buf_.push_back(w);
+        }
+        if (keep_a == 0) waiter_by_addr_.erase(it);
+        else vec.resize(keep_a);
+      }
+      dirty_sig_addrs_.clear();
+    }
+    if (timer_due) {
+      for (int w : timed_waiters_) {
+        const Wave& W = waves_[w];
+        if (!W.ev_wait || W.done) continue;
+        if ((W.ev_poll > 0 && now >= W.ev_wake_t) || (W.ev_deadline != INF32 && now >= W.ev_deadline)) {
+          woken_buf_.push_back(w);
+        }
+      }
+    }
+    if (woken_buf_.empty()) {
+      if (timer_due) rebuild_timed_waiters();
+      return;
+    }
+    // Preserve strict ascending wave ID order for bit-exact wake flows & phase spans.
+    if (woken_buf_.size() > 1) {
+      std::sort(woken_buf_.begin(), woken_buf_.end());
+      woken_buf_.erase(std::unique(woken_buf_.begin(), woken_buf_.end()), woken_buf_.end());
+    }
+    bool any_woken = false;
+    for (int w : woken_buf_) {
       Wave& W = waves_[w];
-      if (!W.ev_wait || W.done) { if (W.ev_wait && W.done) W.ev_wait = false; W.ev_queued = false; continue; }
+      if (!W.ev_wait || W.done) { if (W.ev_wait && W.done) W.ev_wait = false; W.ev_queued = false; any_woken = true; continue; }
       const bool unknown = signal_unknown_.count(W.ev_addr) > 0;
       const bool sat = unknown || signal_cond(signal_peek(W.ev_addr), W.ev_val, W.ev_op);
       const bool timeout = !sat && W.ev_deadline != INF32 && now >= W.ev_deadline;
       const bool poll_due = !sat && W.ev_poll > 0 && now >= W.ev_wake_t;
-      if (!sat && !timeout && !poll_due) { waiters_[keep++] = w; continue; }  // keep waiting
+      if (!sat && !timeout && !poll_due) continue;  // keep waiting
       const uint32_t next = (sat || timeout) ? (W.ev_pc + 1u) : W.ev_tgt;
       const uint32_t waited = (now > W.ev_wait_start_t) ? (now - W.ev_wait_start_t) : 1u;
       const int wx = (w / c_.waves_per_cu) / c_.cu_per_xcd;
@@ -5577,6 +5659,7 @@ default: return STALL_NONE;
       W.ev_queued = false;
       W.ev_wake_t = 0;
       W.ev_deadline = 0;
+      any_woken = true;
       if (c_.cycle_mode) {
         W.ibuf_cnt = 0;
         W.ibuf_head = 0;
@@ -5587,7 +5670,18 @@ default: return STALL_NONE;
         W.pc = next;
       }
     }
-    waiters_.resize(keep);
+    if (any_woken) {
+      size_t keep = 0;
+      for (size_t i = 0; i < waiters_.size(); ++i) {
+        const int w = waiters_[i];
+        if (!waves_[w].ev_wait || waves_[w].done) continue;
+        waiters_[keep++] = w;
+      }
+      waiters_.resize(keep);
+      rebuild_timed_waiters();
+    } else if (timer_due) {
+      rebuild_timed_waiters();
+    }
   }
   bool has_pending_lockstep_launches() const {
     if (!lockstep_mode_) return false;
@@ -5637,6 +5731,10 @@ default: return STALL_NONE;
       }
     }
     waiters_.clear();
+    waiter_by_addr_.clear();
+    timed_waiters_.clear();
+    dirty_sig_addrs_.clear();
+    next_waiter_timer_ = INF32;
     return true;
   }
 
@@ -5836,6 +5934,67 @@ default: return STALL_NONE;
     ++X.S.signal_writes;
   }
 
+  // Commit per-XCD buffered SDMA submissions/quiets in strict ascending (t, xcd, cu, wave, seq) order
+  // after each parallel window barrier so multi-XCD same-GPU execution is bit-exact across thread counts.
+  void drain_sdma_evs() {
+    sdma_drain_buf_.clear();
+    for (auto& X : ctx_) {
+      if (X.sdma_evs.empty()) continue;
+      sdma_drain_buf_.insert(sdma_drain_buf_.end(), X.sdma_evs.begin(), X.sdma_evs.end());
+      X.sdma_evs.clear();
+    }
+    if (sdma_drain_buf_.empty()) return;
+    if (sdma_drain_buf_.size() > 1) {
+      std::sort(sdma_drain_buf_.begin(), sdma_drain_buf_.end(), [](const SdmaEvent& a, const SdmaEvent& b) {
+        if (a.t != b.t) return a.t < b.t;
+        if (a.xcd != b.xcd) return a.xcd < b.xcd;
+        if (a.cu != b.cu) return a.cu < b.cu;
+        if (a.wave != b.wave) return a.wave < b.wave;
+        return a.seq < b.seq;
+      });
+    }
+    for (const SdmaEvent& e : sdma_drain_buf_) {
+      XCtx& X = ctx_[e.xcd];
+      if (e.kind == SDMA_EV_PUT) {
+        const SdmaTiming st = sdma_submit_staged((int)e.gpu, e.t, e.nbytes, e.dst1 != e.gpu,
+                                                 (int)e.dst1, e.vc_class, e.has_sig != 0);
+        X.S.sdma_ctrl_cycles += st.ctrl;
+        X.S.sdma_sched_cycles += st.sched;
+        X.S.sdma_copy_cycles += st.copy;
+        X.S.sdma_sync_cycles += st.sync;
+        if (e.sig_addr) X.sig.push_back(SigWrite{e.sig_addr, e.sig_val, st.end, 0, 0, e.gpu});
+        X.sig.push_back(SigWrite{e.addr, e.sig_val ? e.sig_val : 1ull, st.end, 0, 0, e.gpu});
+      } else if (e.kind == SDMA_EV_BCST) {
+        const SdmaTiming st1 = sdma_submit_staged((int)e.gpu, e.t, e.nbytes, e.dst1 != e.gpu,
+                                                  (int)e.dst1, e.vc_class, e.has_sig != 0);
+        const SdmaTiming st2 = sdma_submit_staged((int)e.gpu, e.t, e.nbytes / 2 + (e.nbytes & 1), e.dst2 != e.gpu,
+                                                  (int)e.dst2, e.vc_class, false);
+        const uint32_t end_t = umax(st1.end, st2.end);
+        X.S.sdma_ctrl_cycles += st1.ctrl;
+        X.S.sdma_sched_cycles += st1.sched;
+        X.S.sdma_copy_cycles += (uint64_t)umax(st1.copy, st2.copy);
+        X.S.sdma_sync_cycles += st1.sync;
+        if (e.sig_addr) X.sig.push_back(SigWrite{e.sig_addr, e.sig_val, end_t, 0, 0, e.gpu});
+      } else if (e.kind == SDMA_EV_ATOMIC) {
+        const SdmaTiming st = sdma_submit_staged((int)e.gpu, e.t, 64ull, e.dst1 != e.gpu,
+                                                 (int)e.dst1, e.vc_class, true);
+        X.S.sdma_ctrl_cycles += st.ctrl;
+        X.S.sdma_sched_cycles += st.sched;
+        X.S.sdma_copy_cycles += st.copy;
+        X.S.sdma_sync_cycles += st.sync;
+        X.sig.push_back(SigWrite{e.addr, e.sig_val ? e.sig_val : 1ull, st.end, 1, 0, e.gpu});
+      } else if (e.kind == SDMA_EV_QUIET) {
+        const uint32_t free_at = sdma_free_at((int)e.gpu);
+        Wave& W = waves_[e.wave];
+        W.at_fence = false;
+        if (e.t < free_at) {
+          W.nop_until = umax(W.nop_until, free_at);
+          X.S.sdma_stall_cycles += (uint64_t)(free_at - e.t);
+        }
+      }
+    }
+  }
+
   // Apply deferred signal writes collected inside parallel per-XCD windows (single-threaded here).
   void drain_sig_writes() {
     for (auto& X : ctx_) {
@@ -5844,6 +6003,7 @@ default: return STALL_NONE;
         if (s.unknown) {
           signal_val_[s.addr] = UINT64_MAX;
           signal_unknown_[s.addr] = 1;
+          dirty_sig_addrs_.push_back(s.addr);
           ++ev_stats_.signal_writes;
         } else {
           events_.push_back(SimEvent{s.t, s.addr, s.val, s.mode, s.src_gpu});
@@ -5929,7 +6089,15 @@ default: return STALL_NONE;
     claim_counters_.clear();
     events_.clear();
     waiters_.clear();
-    for (auto& X : ctx_) X.new_waiters.clear();
+    waiter_by_addr_.clear();
+    timed_waiters_.clear();
+    dirty_sig_addrs_.clear();
+    next_waiter_timer_ = INF32;
+    sdma_drain_buf_.clear();
+    for (auto& X : ctx_) {
+      X.new_waiters.clear();
+      X.sdma_evs.clear();
+    }
     wake_flows_.clear();
     wake_dedup_.clear();
     sdma_.assign((size_t)std::max(1, c_.sim_gpus()) * (size_t)std::max(1, c_.sdma_engines), SdmaEngine{});
@@ -5979,6 +6147,13 @@ default: return STALL_NONE;
   std::vector<SimEvent> events_;
   // P0-1: compact list of waves currently blocked on an event wait (single-threaded view).
   std::vector<int> waiters_;
+  // Signal-changed / ev_addr wakeup index fast-path (avoids scanning non-matching waiters).
+  std::unordered_map<uint64_t, std::vector<int>> waiter_by_addr_;
+  std::vector<int> timed_waiters_;
+  std::vector<uint64_t> dirty_sig_addrs_;
+  std::vector<int> woken_buf_;
+  uint32_t next_waiter_timer_ = INF32;
+  std::vector<SdmaEvent> sdma_drain_buf_;
   // P1-2: scratch buffers for counting sort of MemReq by gseq (cycle bucket + low-bit sort).
   std::vector<size_t> sort_scratch_;
   std::vector<MemReq> sort_tmp_;
