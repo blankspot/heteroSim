@@ -526,6 +526,7 @@ class L2IoCoSimMixin:
 
             co_p = ""
             sym = ""
+            mem_pat: Optional[Dict[str, Any]] = None
             miss_reason = "image_catalog_dir_unset_or_missing" if not (cat_dir and os.path.isdir(cat_dir)) else "missing_co_in_image_catalog"
             miss_detail = ""
             if cat_dir and os.path.isdir(cat_dir):
@@ -541,6 +542,10 @@ class L2IoCoSimMixin:
                         if cand and os.path.isfile(cand):
                             co_p = cand
                             sym = str(sel.entry.symbol or "")
+                            mem_pat = (
+                                ks.lookup_kernel_memory_pattern(sym)
+                                or ks.lookup_kernel_memory_pattern(os.path.basename(co_p))
+                            )
                     if not co_p:
                         other_arches = sorted({
                             e.arch for e in ks.entries
@@ -631,6 +636,7 @@ class L2IoCoSimMixin:
                     "vmcnt_pct": round(vmcnt_pct, 2),
                     "beta_serial": round(beta_serial, 4),
                     "launch_resolution": launch_res,
+                    **({"memory_pattern": mem_pat} if mem_pat else {}),
                 }
 
         return self._io_singleflight(
@@ -1176,6 +1182,17 @@ class L2IoCoSimMixin:
             _comm_backend = ""
             if isinstance(_comm_policy, dict):
                 _comm_backend = str((_comm_policy.get("role_backend") or {}).get("moe_a2a", "") or "")
+            _ks = None
+            _mem_regions = None
+            _ls_cat_dir = str(os.environ.get("HSIM_IMAGE_CATALOG_DIR", "") or "").strip()
+            if _ls_cat_dir and os.path.isdir(_ls_cat_dir):
+                try:
+                    from .kernel_store import KernelStore
+                    _ks = KernelStore.load(_ls_cat_dir, include_builtin=False)
+                    _mem_regions = _ks.lookup_memory_regions() or None
+                except Exception:
+                    _ks = None
+                    _mem_regions = None
             sim_gate = getattr(self, "_lockstep_sem", None) or getattr(self, "_comm_sim_sem", None) or getattr(self, "_sim_sem", None)
             with (sim_gate if sim_gate is not None else nullcontext()):
                 rep = run_lockstep_layer_simulation(
@@ -1207,6 +1224,8 @@ class L2IoCoSimMixin:
                     megamoe_fused=megamoe_fused,
                     quick_reduce_quant=qr_q,
                     quick_reduce_threshold_bytes=qr_thresh,
+                    memory_regions=_mem_regions,
+                    kernel_store=_ks,
                 )
             rep["scope"] = scope
             rep["closed_loop"] = True

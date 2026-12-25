@@ -728,6 +728,7 @@ class FabricFeedbackBackend : public IMemBackend {
       const uint64_t decn = (topo_ ? topo_->ecn_marks() : 0ull) - prev_ecn;
       const uint64_t dpfc = (topo_ ? topo_->pfc_pause_cycles() : 0ull) - prev_pfc;
       record_gpu_fab(info.src, info.dst, submit_t, fd, dtx, info.vc, dq, dvc0, dvc1, dcred, decn, dpfc);
+      uint64_t nuna_total_pen = 0ull;
       if (c_.nuna_iods > 1 && !c_.zero_io_limit) {
         const int xpg = std::max(1, c_.xcd_per_gpu);
         const int cpx = std::max(1, c_.cu_per_xcd);
@@ -798,7 +799,8 @@ class FabricFeedbackBackend : public IMemBackend {
           }
           nuna_iod_queue_cycles_ += iod_q;
         }
-        fd += nuna_pen + iod_q;
+        nuna_total_pen = nuna_pen + iod_q;
+        fd += nuna_total_pen;
         if (hops > 0) ++nuna_cross_iod_reqs_;
         else ++nuna_local_iod_reqs_;
         nuna_hop_cycles_ += nuna_pen;
@@ -826,13 +828,16 @@ class FabricFeedbackBackend : public IMemBackend {
           fabric_stalled_++;
         }
       } else {
-        // Legacy / dual-model mode: clamp completion and arrival against fabric arrival cycle.
-        if (fd > 0ull && (d.arrive_t == 0u || fd > (uint64_t)d.arrive_t)) {
-          d.arrive_t = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
+        // Legacy / dual-model mode: CpuBackend models inter-GPU xGMI + remote HBM but NOT
+        // intra-GPU XCD->IOD NUNA hops/queueing, so preserve nuna_total_pen additively.
+        const uint64_t target_arr = std::max<uint64_t>(fd, (uint64_t)d.arrive_t + nuna_total_pen);
+        const uint64_t target_t = std::max<uint64_t>(fd, (uint64_t)d.t + nuna_total_pen);
+        if (target_arr > 0ull && (d.arrive_t == 0u || target_arr > (uint64_t)d.arrive_t)) {
+          d.arrive_t = (uint32_t)std::min<uint64_t>(target_arr, (uint64_t)INF32 - 1u);
         }
-        if (fd > d.t) {
-          fabric_extra_lat_cycles_ += (fd - (uint64_t)d.t);
-          d.t = (uint32_t)std::min<uint64_t>(fd, (uint64_t)INF32 - 1u);
+        if (target_t > d.t) {
+          fabric_extra_lat_cycles_ += (target_t - (uint64_t)d.t);
+          d.t = (uint32_t)std::min<uint64_t>(target_t, (uint64_t)INF32 - 1u);
           fabric_stalled_++;
         }
       }

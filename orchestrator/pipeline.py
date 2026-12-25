@@ -58,6 +58,133 @@ def _emit_stage_progress(stage: str, **extra: Any) -> None:
         pass
 
 
+def _fill_missing_dict(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
+    """Recursively fill missing, None, or empty container keys in dst from src without overwriting live values."""
+    for k, v in src.items():
+        if v is None:
+            continue
+        if k not in dst or dst[k] is None:
+            dst[k] = copy.deepcopy(v)
+        elif isinstance(dst[k], dict) and isinstance(v, dict):
+            _fill_missing_dict(dst[k], v)
+        elif isinstance(dst[k], list) and len(dst[k]) == 0 and isinstance(v, list) and len(v) > 0:
+            dst[k] = copy.deepcopy(v)
+
+
+def _has_valid_stream_event_graph(seg: Any) -> bool:
+    return (
+        isinstance(seg, dict)
+        and isinstance(seg.get("streams"), list)
+        and len(seg["streams"]) > 0
+        and isinstance(seg.get("nodes"), list)
+        and len(seg["nodes"]) > 0
+    )
+
+
+def _hydrate_bundle_from_catalog_v2(bundle: FrameworkBundle, catalog_dir: str) -> Dict[str, Any]:
+    """Hydrate missing/default v2 catalog metadata onto FrameworkBundle without overwriting live tracer data.
+
+    Non-fatal if catalog_dir is unset, missing, unreadable, or v1. Returns a compact summary dict.
+    """
+    summary: Dict[str, Any] = {"hydrated": False, "catalog_dir": "", "fields_filled": []}
+    cat_dir = str(catalog_dir or "").strip()
+    if not cat_dir or not os.path.isdir(cat_dir):
+        return summary
+    if not os.path.isfile(os.path.join(cat_dir, "image_catalog.json")):
+        return summary
+
+    try:
+        from modules.kernel_isa.src.kernel_store import KernelStore
+        ks = KernelStore.load(cat_dir, include_builtin=False)
+    except Exception:
+        return summary
+
+    summary["catalog_dir"] = os.path.basename(os.path.abspath(cat_dir))
+    summary["schema"] = ks.catalog_schema
+    filled: List[str] = []
+
+    if not isinstance(getattr(bundle, "framework_profile", None), dict):
+        bundle.framework_profile = {}
+    if not isinstance(getattr(bundle, "execution_graph", None), dict):
+        bundle.execution_graph = {}
+    if not isinstance(getattr(bundle, "provenance", None), dict):
+        bundle.provenance = {}
+
+    prof = bundle.framework_profile
+    eg = bundle.execution_graph
+
+    # 1. comm_micro_mechanisms
+    cmm = ks.lookup_comm_micro_mechanisms()
+    if cmm:
+        for tgt in (prof, eg):
+            if not isinstance(tgt.get("comm_micro_mechanisms"), dict):
+                tgt["comm_micro_mechanisms"] = copy.deepcopy(cmm)
+            else:
+                _fill_missing_dict(tgt["comm_micro_mechanisms"], cmm)
+        filled.append("comm_micro_mechanisms")
+
+    # 2. graph_capture_and_jit.capture_buckets
+    buckets = ks.lookup_capture_buckets()
+    if buckets:
+        for tgt in (prof, eg):
+            gcj = tgt.get("graph_capture_and_jit")
+            if not isinstance(gcj, dict):
+                tgt["graph_capture_and_jit"] = {"capture_buckets": list(buckets)}
+            elif not isinstance(gcj.get("capture_buckets"), list) or len(gcj["capture_buckets"]) == 0:
+                gcj["capture_buckets"] = list(buckets)
+        filled.append("graph_capture_and_jit.capture_buckets")
+
+    # 3. stream_event_graph (only when absent/invalid on BOTH eg and prof)
+    seg = ks.lookup_stream_event_graph()
+    if _has_valid_stream_event_graph(seg):
+        if not _has_valid_stream_event_graph(eg.get("stream_event_graph")) and not _has_valid_stream_event_graph(
+            prof.get("stream_event_graph")
+        ):
+            eg["stream_event_graph"] = copy.deepcopy(seg)
+            prof["stream_event_graph"] = copy.deepcopy(seg)
+            filled.append("stream_event_graph")
+
+    # 4. memory_topology.regions
+    regions = ks.lookup_memory_regions()
+    if regions:
+        for tgt in (eg, prof):
+            mt = tgt.get("memory_topology")
+            if not isinstance(mt, dict):
+                tgt["memory_topology"] = {"regions": copy.deepcopy(regions)}
+            elif not isinstance(mt.get("regions"), list) or len(mt["regions"]) == 0:
+                mt["regions"] = copy.deepcopy(regions)
+        filled.append("memory_topology.regions")
+
+    # 5. Deduplicate & merge catalog compat_disclosures / extraction_disclosures
+    raw_ext = (ks.catalog_meta.get("extraction_disclosures") if isinstance(ks.catalog_meta, dict) else None) or {}
+    merged_list = merge_disclosures(
+        bundle.provenance.get("execution_disclosures") or {},
+        getattr(bundle, "execution_disclosures", None) or {},
+        ks.compat_disclosures or [],
+        raw_ext,
+    )
+    if merged_list:
+        merged_summary = summarize_disclosures(merged_list)
+        bundle.provenance["execution_disclosures"] = merged_summary
+        bundle.execution_disclosures = merged_summary
+        filled.append("execution_disclosures")
+
+    summary["hydrated"] = bool(filled)
+    summary["fields_filled"] = filled
+    return summary
+
+
+def _resolve_active_catalog_dir(cfg: PipelineConfig) -> str:
+    """Resolve the active image_catalog directory containing image_catalog.json, if any."""
+    env_cat = os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip()
+    for base in (env_cat, str(getattr(cfg, "dryrun_pack_dir", "") or "")):
+        if base and os.path.isdir(base):
+            for cand in (base, os.path.dirname(os.path.abspath(base))):
+                if cand and os.path.isfile(os.path.join(cand, "image_catalog.json")):
+                    return cand
+    return ""
+
+
 def _load_parallel_binding_fact(cfg: PipelineConfig) -> Dict[str, Any]:
     """Best-effort load `parallel_binding` v2 fact from image catalog / dryrun pack outputs."""
     cand_dirs: List[str] = []
@@ -232,6 +359,9 @@ class HeteroSimOrchestrator:
             enable_pytorch_dryrun=cfg.enable_pytorch_dryrun,
         )
         timings["framework_graph"] = round(time.perf_counter() - t0, 6)
+        _active_cat_dir = _resolve_active_catalog_dir(cfg)
+        if _active_cat_dir:
+            _hydrate_bundle_from_catalog_v2(bundle, _active_cat_dir)
         fw_analysis = analyze_framework_bundle(bundle)
         if isinstance(fw_analysis, dict):
             fw_analysis.setdefault("graph_source", getattr(bundle, "graph_source", "rule_spec_dag"))
@@ -985,9 +1115,11 @@ class HeteroSimOrchestrator:
         if not isinstance(provenance, dict):
             provenance = {}
         l3_prov_disc = provenance.get("execution_disclosures") or {}
+        l3_attr_disc = getattr(bundle, "execution_disclosures", None) or {}
         merged = merge_disclosures(
             self._collect_l4_disclosures(bundle, serving_report),
             l3_prov_disc,
+            l3_attr_disc,
             self._collect_oracle_and_lockstep_disclosures(bundle, kernel_summary, oracle=oracle),
             (kernel_summary.get("lockstep_layer") or {}).get("disclosures")
             if isinstance(kernel_summary.get("lockstep_layer"), dict) else None,
