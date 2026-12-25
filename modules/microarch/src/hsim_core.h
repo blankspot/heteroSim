@@ -121,6 +121,7 @@ struct Stats {
   double dyn_time_ns = 0.0;
   std::vector<uint32_t> wave_finish;
   std::vector<uint32_t> gpu_finish;
+  std::vector<Layer2Disclosure> layer2_disclosures;
 
   std::vector<std::string> diff(const Stats& o) const {
     std::vector<std::string> m;
@@ -382,6 +383,79 @@ class Sim {
   void set_routing_plan(const std::vector<TilePlan>& plan) { routing_plan_ = plan; }
   const TimelineSnapshot& timeline_snapshot() const { return timeline_snap_; }
 
+  // Layer 2 safety predicate (single source of truth for M1 and M2 hard-disable).
+  static std::string detect_inst_comm_sync(const Inst& in, const Config& c, bool check_remote_addr) {
+    switch (in.op) {
+      case OP_ATOMIC:       return "op_atomic";
+      case OP_SDMA:         return "op_sdma";
+      case OP_SDMA_BCST:    return "op_sdma_bcst";
+      case OP_SDMA_ATOMIC:  return "op_sdma_atomic";
+      case OP_SDMA_QUIET:   return "op_sdma_quiet";
+      case OP_CLAIM_TICKET: return "op_claim_ticket";
+      case OP_CLAIM_TILE:   return "op_claim_tile";
+      case OP_CBRANCH:
+        if (branch_mode(in.aux) == BR_EVENT) return "cbr_event";
+        break;
+      default:
+        break;
+    }
+    const MemDomain dom = in.domain();
+    if (dom == DOM_XGMI)  return "dom_xgmi";
+    if (dom == DOM_RDMA)  return "dom_rdma";
+    if (dom == DOM_SHARP) return "dom_sharp";
+    if (check_remote_addr && c.num_gpu > 1 && dom != DOM_LOCAL &&
+        (in.op == OP_LD || in.op == OP_ST || in.op == OP_CP_ASYNC)) {
+      if (home_gpu(c, in.addr) != 0) return "remote_peer_addr";
+    }
+    return {};
+  }
+
+  static std::string detect_comm_sync_reason(const std::vector<std::vector<Inst>>* flat,
+                                             const std::vector<Workgroup>* grid,
+                                             const Config& c,
+                                             bool is_multi_stream = false) {
+    if (c.sim_gpus() > 1) return "multi_gpu";
+    if (is_multi_stream) return "multi_stream";
+    if (flat) {
+      for (const auto& tr : *flat) {
+        for (const auto& in : tr) {
+          std::string r = detect_inst_comm_sync(in, c, true);
+          if (!r.empty()) return r;
+        }
+      }
+    }
+    if (grid) {
+      for (const auto& wg : *grid) {
+        if (wg.target_gpu > 0) return "multi_gpu_target";
+        const size_t nw_g = wg.num_waves();
+        for (size_t wi = 0; wi < nw_g; ++wi) {
+          const WaveBinding wb = wg.wave_binding(wi);
+          if (c.num_gpu > 1) {
+            if (wb.peer > 0) return "remote_peer_binding";
+            for (int g = 0; g < WaveBinding::kMaxGrps; ++g) {
+              if (wb.grp_peers[g] > 0) return "remote_peer_binding";
+            }
+          }
+          const auto& tr = wg.wave_insts(wi);
+          for (const auto& in : tr) {
+            std::string r = detect_inst_comm_sync(in, c, true);
+            if (!r.empty()) return r;
+          }
+        }
+      }
+    }
+    return {};
+  }
+
+  static bool detect_static_atomic_or_event_insts(const std::vector<Inst>& tr) {
+    for (const auto& in : tr) {
+      if (in.op == OP_ATOMIC || in.op == OP_SDMA_ATOMIC ||
+          in.op == OP_CLAIM_TICKET || in.op == OP_CLAIM_TILE) return true;
+      if (in.op == OP_CBRANCH && branch_mode(in.aux) == BR_EVENT) return true;
+    }
+    return false;
+  }
+
   void load(const std::vector<std::vector<Inst>>& traces, int wg_size = 0) {
     grid_mode_ = false;
     nw_ = c_.n_waves();
@@ -574,6 +648,127 @@ class Sim {
     auto ms_since = [](ProfClk::time_point a) {
       return std::chrono::duration<double, std::milli>(ProfClk::now() - a).count();
     };
+
+    // ---- Layer 2 opt-in controllers (M1: steady-state early stop, M4: fast-window)
+    std::string m1_skip_reason;
+    bool m1_active = false;
+    bool m1_cta_mode = false;
+    bool m1_early_stopped = false;
+    uint32_t m1_warmup = 0, m1_win_units = 0;
+    uint64_t m1_total_units = 0, m1_sampled_units = 0, m1_extrap_cyc = 0, m1_saved_cyc = 0;
+    uint32_t m1_stop_base_t = 0;
+    double m1_best_cv = 1.0, m1_stop_cv = 0.0;
+    double m1_steady_scale = 0.0;
+    m1_dom_loop_pc_ = INF32;
+    m1_dom_loop_trip_ = 0;
+    m4_atomic_seen_ = false;
+
+    if (c_.steady_early_stop) {
+      m1_skip_reason = detect_comm_sync_reason_internal(false);
+      if (m1_skip_reason.empty()) {
+        if (!events_.empty()) {
+          m1_skip_reason = "external_events";
+        }
+      }
+      if (m1_skip_reason.empty()) {
+        bool all_ctas_resident = true;
+        uint64_t total_ctas = 0, resident_ctas = 0;
+        if (grid_mode_) {
+          for (int x = 0; x < nx; ++x) {
+            total_ctas += ctx_[x].cta_queue.size();
+            resident_ctas += ctx_[x].cta_next;
+            if (ctx_[x].cta_next < ctx_[x].cta_queue.size()) all_ctas_resident = false;
+          }
+        }
+        if (all_ctas_resident) {
+          uint32_t dpc = INF32, dtrip = 0;
+          if (detect_dominant_loop(dpc, dtrip) && dtrip >= 32u) {
+            m1_dom_loop_pc_ = dpc;
+            m1_dom_loop_trip_ = dtrip;
+            m1_active = true;
+            m1_cta_mode = false;
+            m1_total_units = dtrip;
+            m1_warmup = std::max<uint32_t>(8u, std::min<uint32_t>(32u, dtrip / 16u));
+            m1_win_units = std::max<uint32_t>(4u, std::min<uint32_t>(32u, dtrip / 20u));
+          } else if (dtrip > 0u) {
+            m1_skip_reason = "short_loop";
+          } else {
+            m1_skip_reason = "no_dominant_loop";
+          }
+        } else if (total_ctas >= std::max<uint64_t>(12ull, resident_ctas * 4ull)) {
+          m1_active = true;
+          m1_cta_mode = true;
+          m1_total_units = total_ctas;
+          const uint32_t res_u = (uint32_t)std::max<uint64_t>(1ull, resident_ctas);
+          m1_warmup = res_u * 2u;
+          m1_win_units = res_u;
+        } else {
+          m1_skip_reason = "insufficient_ctas";
+        }
+      }
+    }
+
+    struct M1Snap {
+      uint64_t units = 0;
+      uint32_t t = 0;      // exact progress timestamp (BR_LOOP completion cycle)
+      uint32_t win_t = 0;  // actual simulation clock matching insts/stalls/mem counters
+      uint64_t insts = 0, stalls = 0, mem = 0;
+      uint64_t l1_hit = 0, l1_merge = 0, l1_miss = 0, l1_bypass = 0;
+      uint64_t l2_hit = 0, l2_merge = 0, l2_wb = 0, ic_hit = 0, hbm = 0;
+      uint64_t valu = 0, sfu = 0, mfma = 0, salu = 0, smem = 0, lds = 0, vmem = 0, bar = 0;
+      uint64_t flops = 0, mfma_busy = 0, br_taken = 0, reqs = 0, batches = 0, windows = 0;
+    };
+    struct M1WinSample {
+      double ipc = 0.0, stall_frac = 0.0, mem_rate = 0.0, cyc_per_unit = 0.0;
+      uint64_t d_units = 0, d_cyc = 0;
+    };
+    auto m1_take_snap = [&](uint64_t units, uint32_t ut, uint32_t wt) -> M1Snap {
+      M1Snap sn;
+      sn.units = units;
+      sn.t = ut;
+      sn.win_t = wt;
+      for (int x = 0; x < nx; ++x) {
+        const Stats& xs = ctx_[x].S;
+        sn.insts += xs.insts;
+        sn.stalls += xs.stall_vmcnt + xs.stall_vscnt + xs.stall_lgkm + xs.stall_barrier +
+                     xs.stall_dep + xs.stall_waw + xs.stall_pipe + xs.stall_mshr +
+                     xs.stall_vmemq + xs.stall_rf_bank + xs.stall_oc_full + xs.stall_ifetch;
+        sn.l1_hit += xs.l1_hit; sn.l1_merge += xs.l1_merge;
+        sn.l1_miss += xs.l1_miss; sn.l1_bypass += xs.l1_bypass;
+        sn.valu += xs.valu_insts; sn.sfu += xs.sfu_insts; sn.mfma += xs.mfma_insts;
+        sn.salu += xs.salu_insts; sn.smem += xs.smem_insts; sn.lds += xs.lds_insts;
+        sn.vmem += xs.vmem_insts; sn.bar += xs.barrier_insts;
+        sn.flops += xs.total_flops; sn.mfma_busy += xs.mfma_busy_cycles;
+        sn.br_taken += xs.branches_taken;
+      }
+      sn.mem = tot.reqs;
+      sn.l2_hit = tot.l2_hit; sn.l2_merge = tot.l2_merge; sn.l2_wb = tot.l2_wb;
+      sn.ic_hit = tot.ic_hit; sn.hbm = tot.hbm;
+      sn.reqs = tot.reqs; sn.batches = tot.batches; sn.windows = tot.windows;
+      return sn;
+    };
+    auto m1_cv = [](const std::vector<double>& v) -> double {
+      if (v.size() < 2) return 1.0;
+      double sum = 0.0;
+      for (double x : v) sum += x;
+      const double mean = sum / (double)v.size();
+      if (std::fabs(mean) <= 1e-12) return 0.0;
+      double var = 0.0;
+      for (double x : v) { const double d = x - mean; var += d * d; }
+      return std::sqrt(var / (double)v.size()) / std::fabs(mean);
+    };
+    bool m1_have_anchor = false;
+    M1Snap m1_anchor{};
+    std::vector<M1WinSample> m1_wins;
+    M1Snap m1_steady_start{};
+    bool m1_have_steady_start = false;
+    constexpr size_t kM1ReqWins = 3;
+
+    const bool m4_requested = (c_.fast_window_mult > 1.0);
+    const double m4_mult = std::min(2.0, std::max(1.0, c_.fast_window_mult));
+    const bool m4_static_block = m4_requested && (!events_.empty() || detect_static_atomic_or_event_internal());
+    uint64_t m4_fast_windows = 0, m4_exact_windows = 0, m4_fallback_1x_events = 0;
+
     while (alive > 0) {
       // P2/P3-A: apply signal writes and explicit agent/system fences deferred from the previous
       // parallel window, then fire due signal events and resume blocked waves.
@@ -598,6 +793,17 @@ class Sim {
         }
       }
       uint32_t step = W;
+      if (m4_requested) {
+        const bool m4_dyn_block = has_pending_events() || !waiters_.empty() || m4_has_atomics();
+        if (!m4_static_block && !m4_dyn_block) {
+          step = (uint32_t)std::max(1.0, std::round((double)W * m4_mult));
+          ++m4_fast_windows;
+        } else {
+          step = W;
+          ++m4_exact_windows;
+          ++m4_fallback_1x_events;
+        }
+      }
       if (has_pending_events()) {
         step = exact_event_step(cycle, step);
       }
@@ -656,6 +862,97 @@ class Sim {
       ++tot.windows;
       cycle = end;
       alive = count_alive();
+      if (m1_active && alive > 0) {
+        uint64_t cur_units = 0;
+        uint32_t cur_ut = cycle;
+        bool valid_progress = false;
+        if (!m1_cta_mode) {
+          uint64_t min_it = UINT64_MAX;
+          uint32_t slow_t = 0;
+          int active_w = 0;
+          for (int wi = 0; wi < nw_; ++wi) {
+            if (waves_[wi].done) continue;
+            ++active_w;
+            const uint64_t it = waves_[wi].m1_loop_iters;
+            const uint32_t lt = waves_[wi].m1_last_iter_t;
+            if (it < min_it || (it == min_it && lt > slow_t)) {
+              min_it = it;
+              slow_t = lt;
+            }
+          }
+          if (active_w > 0 && min_it != UINT64_MAX && slow_t > 0u) {
+            cur_units = min_it;
+            cur_ut = slow_t;
+            valid_progress = true;
+          }
+        } else {
+          uint64_t done_ctas = 0;
+          for (int x = 0; x < nx; ++x) done_ctas += ctx_[x].S.ctas_completed;
+          if (done_ctas > 0) {
+            cur_units = done_ctas;
+            cur_ut = cycle;
+            valid_progress = true;
+          }
+        }
+        if (valid_progress && cur_units >= m1_warmup) {
+          if (!m1_have_anchor) {
+            m1_anchor = m1_take_snap(cur_units, cur_ut, cycle);
+            m1_steady_start = m1_anchor;
+            m1_have_anchor = true;
+            m1_have_steady_start = true;
+          } else if (cur_units >= m1_anchor.units + m1_win_units && cur_ut > m1_anchor.t && cycle > m1_anchor.win_t) {
+            const M1Snap now_sn = m1_take_snap(cur_units, cur_ut, cycle);
+            const uint64_t du = now_sn.units - m1_anchor.units;
+            const uint64_t dt = (uint64_t)(now_sn.t - m1_anchor.t);
+            const double win_dt = (double)(now_sn.win_t - m1_anchor.win_t);
+            const double d_insts = (double)(now_sn.insts - m1_anchor.insts);
+            const double d_stalls = (double)(now_sn.stalls - m1_anchor.stalls);
+            const double d_mem = (double)(now_sn.mem - m1_anchor.mem);
+            const double denom = win_dt * (double)std::max(1, alive);
+            M1WinSample ws;
+            ws.ipc = d_insts / win_dt;
+            ws.stall_frac = (denom > 0.0) ? (d_stalls / denom) : 0.0;
+            ws.mem_rate = d_mem / win_dt;
+            ws.cyc_per_unit = (double)dt / (double)du;
+            ws.d_units = du;
+            ws.d_cyc = dt;
+            m1_wins.push_back(ws);
+            if (m1_wins.size() > kM1ReqWins) m1_wins.erase(m1_wins.begin());
+            m1_anchor = now_sn;
+            if (m1_wins.size() == kM1ReqWins && m1_have_steady_start) {
+              std::vector<double> ipcs, stalls, mems, cpus;
+              ipcs.reserve(kM1ReqWins); stalls.reserve(kM1ReqWins);
+              mems.reserve(kM1ReqWins); cpus.reserve(kM1ReqWins);
+              uint64_t sum_du = 0, sum_dt = 0;
+              for (const auto& s_w : m1_wins) {
+                ipcs.push_back(s_w.ipc);
+                stalls.push_back(s_w.stall_frac);
+                mems.push_back(s_w.mem_rate);
+                cpus.push_back(s_w.cyc_per_unit);
+                sum_du += s_w.d_units;
+                sum_dt += s_w.d_cyc;
+              }
+              double cv_max = std::max(std::max(m1_cv(ipcs), m1_cv(stalls)),
+                                       std::max(m1_cv(mems), m1_cv(cpus)));
+              if (cv_max < m1_best_cv) m1_best_cv = cv_max;
+              const uint64_t rem_units = (m1_total_units > cur_units) ? (m1_total_units - cur_units) : 0ull;
+              const uint64_t min_rem = std::max<uint64_t>(8ull, m1_total_units / 4ull);
+              if (cv_max < 0.005 && rem_units >= min_rem && rem_units > m1_win_units && sum_du > 0) {
+                const double avg_cpi = (double)sum_dt / (double)sum_du;
+                m1_sampled_units = cur_units;
+                m1_stop_base_t = cur_ut;
+                m1_stop_cv = cv_max;
+                m1_extrap_cyc = (uint64_t)std::llround(avg_cpi * (double)rem_units);
+                m1_saved_cyc = m1_extrap_cyc;
+                const uint64_t steady_u = (cur_units > m1_steady_start.units) ? (cur_units - m1_steady_start.units) : sum_du;
+                m1_steady_scale = (steady_u > 0) ? ((double)rem_units / (double)steady_u) : 0.0;
+                m1_early_stopped = true;
+                break;
+              }
+            }
+          }
+        }
+      }
       if (cycle > 2000000000u) { std::fprintf(stderr, "deadlock?\n"); std::exit(2); }
     }
     double t_drain_ms = 0.0;
@@ -789,6 +1086,99 @@ class Sim {
       timeline_snap_.wake_flows = wake_flows_;
     }
     const uint64_t launch_add = (c_.launch_cyc > 0 && tot.ctas_completed > 0) ? (uint64_t)c_.launch_cyc : 0ull;
+    if (m1_early_stopped) {
+      const uint64_t rem_units = (m1_total_units > m1_sampled_units) ? (m1_total_units - m1_sampled_units) : 0ull;
+      mx = (uint32_t)std::min<uint64_t>((uint64_t)m1_stop_base_t + m1_extrap_cyc, (uint64_t)INF32 - 1u);
+      auto scale_delta = [&](uint64_t& dst, uint64_t base_val) {
+        if (dst > base_val && m1_steady_scale > 0.0) {
+          dst += (uint64_t)std::llround((double)(dst - base_val) * m1_steady_scale);
+        }
+      };
+      scale_delta(tot.insts, m1_steady_start.insts);
+      scale_delta(tot.l1_hit, m1_steady_start.l1_hit);
+      scale_delta(tot.l1_merge, m1_steady_start.l1_merge);
+      scale_delta(tot.l1_miss, m1_steady_start.l1_miss);
+      scale_delta(tot.l1_bypass, m1_steady_start.l1_bypass);
+      scale_delta(tot.l2_hit, m1_steady_start.l2_hit);
+      scale_delta(tot.l2_merge, m1_steady_start.l2_merge);
+      scale_delta(tot.l2_wb, m1_steady_start.l2_wb);
+      scale_delta(tot.ic_hit, m1_steady_start.ic_hit);
+      scale_delta(tot.hbm, m1_steady_start.hbm);
+      scale_delta(tot.valu_insts, m1_steady_start.valu);
+      scale_delta(tot.sfu_insts, m1_steady_start.sfu);
+      scale_delta(tot.mfma_insts, m1_steady_start.mfma);
+      scale_delta(tot.salu_insts, m1_steady_start.salu);
+      scale_delta(tot.smem_insts, m1_steady_start.smem);
+      scale_delta(tot.lds_insts, m1_steady_start.lds);
+      scale_delta(tot.vmem_insts, m1_steady_start.vmem);
+      scale_delta(tot.barrier_insts, m1_steady_start.bar);
+      scale_delta(tot.total_flops, m1_steady_start.flops);
+      scale_delta(tot.mfma_busy_cycles, m1_steady_start.mfma_busy);
+      scale_delta(tot.branches_taken, m1_steady_start.br_taken);
+      scale_delta(tot.reqs, m1_steady_start.reqs);
+      if (m1_cta_mode) tot.ctas_completed = m1_total_units;
+      (void)rem_units;
+    }
+    m1_dom_loop_pc_ = INF32;
+    m1_dom_loop_trip_ = 0;
+
+    if (c_.steady_early_stop) {
+      Layer2Disclosure d;
+      d.policy = "M1";
+      d.source = "hsim_core.steady_state_controller";
+      d.has_m1_metrics = true;
+      if (!m1_skip_reason.empty()) {
+        const bool is_comm = (m1_skip_reason != "short_loop" &&
+                              m1_skip_reason != "no_dominant_loop" &&
+                              m1_skip_reason != "insufficient_ctas");
+        d.code = is_comm ? "l1.accel.m1_skipped_comm_sync" : ("l1.accel.m1_skipped_" + m1_skip_reason);
+        d.kind = "fallback";
+        d.fallback_triggered = true;
+        d.skip_reason = m1_skip_reason;
+        d.summary = "M1 steady-state early stop disabled (" + m1_skip_reason + "); ran full exact";
+      } else if (m1_early_stopped) {
+        d.code = "l1.accel.m1_steady_state_early_stop";
+        d.kind = "approximation";
+        d.sampled_iters = m1_sampled_units;
+        d.total_iters = m1_total_units;
+        d.cv_max = m1_stop_cv;
+        d.extrapolated_cycles = m1_extrap_cyc;
+        d.saved_cycles = m1_saved_cyc;
+        d.summary = "M1 steady-state early stop active: sampled " + std::to_string(m1_sampled_units) +
+                    "/" + std::to_string(m1_total_units) + (m1_cta_mode ? " CTAs" : " iters") +
+                    ", cv_max=" + std::to_string(m1_stop_cv) +
+                    ", extrapolated_cycles=" + std::to_string(m1_extrap_cyc);
+      } else {
+        d.code = "l1.accel.m1_fallback_high_variance";
+        d.kind = "fallback";
+        d.fallback_triggered = true;
+        d.skip_reason = "cv_above_threshold";
+        d.sampled_iters = m1_total_units;
+        d.total_iters = m1_total_units;
+        d.cv_max = m1_best_cv;
+        d.summary = "M1 steady-state CV did not converge below 0.5%; fell back to full exact";
+      }
+      tot.layer2_disclosures.push_back(std::move(d));
+    }
+    if (m4_requested) {
+      Layer2Disclosure d;
+      d.policy = "M4";
+      d.source = "hsim_core.fast_window_controller";
+      d.has_m4_metrics = true;
+      d.fast_window_mult = m4_mult;
+      d.fast_windows = m4_fast_windows;
+      d.exact_windows = m4_exact_windows;
+      d.fallback_to_1x_events = m4_fallback_1x_events;
+      d.fallback_triggered = (m4_fallback_1x_events > 0 || m4_static_block);
+      d.code = d.fallback_triggered ? "l1.accel.m4_fast_window_fallback_1x" : "l1.accel.m4_fast_window";
+      d.kind = (m4_fast_windows > 0) ? "approximation" : "fallback";
+      d.summary = "M4 fast-window mult=" + std::to_string(m4_mult) +
+                  " fast_windows=" + std::to_string(m4_fast_windows) +
+                  " exact_windows=" + std::to_string(m4_exact_windows) +
+                  " fallback_to_1x_events=" + std::to_string(m4_fallback_1x_events);
+      tot.layer2_disclosures.push_back(std::move(d));
+    }
+
     tot.cycles = (uint64_t)mx + launch_add;
     if (c_.cal.pwr.enabled && c_.tdp_watts > 0.0 && tot.cycles > 0) {
       // Evaluate DVFS over active kernel execution cycles (mx) so idle launch_cyc does not dilute MFMA utilization
@@ -1187,6 +1577,24 @@ class Sim {
     };
 
     const uint32_t W = (uint32_t)c_.eff_window();
+    const bool m4_requested = (c_.fast_window_mult > 1.0);
+    const double m4_mult = std::min(2.0, std::max(1.0, c_.fast_window_mult));
+    bool m4_static_block = m4_requested && !events_.empty();
+    if (m4_requested && !m4_static_block) {
+      for (const auto& kd : kernels) {
+        for (const auto& wg : kd.grid) {
+          for (size_t wi = 0; wi < wg.num_waves(); ++wi) {
+            if (detect_static_atomic_or_event_insts(wg.wave_insts(wi))) {
+              m4_static_block = true;
+              break;
+            }
+          }
+          if (m4_static_block) break;
+        }
+        if (m4_static_block) break;
+      }
+    }
+    uint64_t m4_fast_windows = 0, m4_exact_windows = 0, m4_fallback_1x_events = 0;
     Stats tot;
     std::vector<MemReq> nr;
     std::vector<Done> done;
@@ -1236,6 +1644,17 @@ class Sim {
       }
 
       uint32_t step = W;
+      if (m4_requested) {
+        const bool m4_dyn_block = has_pending_events() || !waiters_.empty() || m4_has_atomics();
+        if (!m4_static_block && !m4_dyn_block) {
+          step = (uint32_t)std::max(1.0, std::round((double)W * m4_mult));
+          ++m4_fast_windows;
+        } else {
+          step = W;
+          ++m4_exact_windows;
+          ++m4_fallback_1x_events;
+        }
+      }
       if (nl != INF32 && nl > cycle && (nl - cycle) < step) step = std::max<uint32_t>(1u, nl - cycle);
       if (has_pending_events()) {
         step = exact_event_step(cycle, step, nl);
@@ -1348,6 +1767,35 @@ class Sim {
       tot.dyn_time_ns = (double)mx / f_ghz;
     }
     lockstep_mode_ = false;
+    if (c_.steady_early_stop) {
+      Layer2Disclosure d;
+      d.policy = "M1";
+      d.code = "l1.accel.m1_skipped_comm_sync";
+      d.kind = "fallback";
+      d.fallback_triggered = true;
+      d.skip_reason = (ng > 1) ? "multi_gpu_lockstep" : "lockstep_program";
+      d.source = "hsim_core.steady_state_controller";
+      d.summary = "M1 steady-state early stop disabled in lockstep mode (" + d.skip_reason + ")";
+      tot.layer2_disclosures.push_back(std::move(d));
+    }
+    if (m4_requested) {
+      Layer2Disclosure d;
+      d.policy = "M4";
+      d.source = "hsim_core.fast_window_controller";
+      d.has_m4_metrics = true;
+      d.fast_window_mult = m4_mult;
+      d.fast_windows = m4_fast_windows;
+      d.exact_windows = m4_exact_windows;
+      d.fallback_to_1x_events = m4_fallback_1x_events;
+      d.fallback_triggered = (m4_fallback_1x_events > 0 || m4_static_block);
+      d.code = d.fallback_triggered ? "l1.accel.m4_fast_window_fallback_1x" : "l1.accel.m4_fast_window";
+      d.kind = (m4_fast_windows > 0) ? "approximation" : "fallback";
+      d.summary = "M4 fast-window mult=" + std::to_string(m4_mult) +
+                  " fast_windows=" + std::to_string(m4_fast_windows) +
+                  " exact_windows=" + std::to_string(m4_exact_windows) +
+                  " fallback_to_1x_events=" + std::to_string(m4_fallback_1x_events);
+      tot.layer2_disclosures.push_back(std::move(d));
+    }
     res.wake_flows = wake_flows_;
     res.phases = merge_phases();
     res.total = std::move(tot);
@@ -1915,6 +2363,32 @@ class Sim {
     }
     multi_stream_mode_ = false;
     lockstep_mode_ = false;
+    if (c_.steady_early_stop) {
+      Layer2Disclosure d;
+      d.policy = "M1";
+      d.code = "l1.accel.m1_skipped_comm_sync";
+      d.kind = "fallback";
+      d.fallback_triggered = true;
+      d.skip_reason = "multi_stream";
+      d.source = "hsim_core.steady_state_controller";
+      d.summary = "M1 steady-state early stop disabled in multi-stream program mode";
+      tot.layer2_disclosures.push_back(std::move(d));
+    }
+    if (c_.fast_window_mult > 1.0) {
+      Layer2Disclosure d;
+      d.policy = "M4";
+      d.code = "l1.accel.m4_fast_window_fallback_1x";
+      d.kind = "fallback";
+      d.fallback_triggered = true;
+      d.has_m4_metrics = true;
+      d.fast_window_mult = std::min(2.0, std::max(1.0, c_.fast_window_mult));
+      d.exact_windows = tot.windows;
+      d.fallback_to_1x_events = tot.windows;
+      d.skip_reason = "multi_stream";
+      d.source = "hsim_core.fast_window_controller";
+      d.summary = "M4 fast-window disabled in multi-stream mode (1.0x exact)";
+      tot.layer2_disclosures.push_back(std::move(d));
+    }
     res.wake_flows = wake_flows_;
     res.phases = merge_phases();
     res.total = std::move(tot);
@@ -1989,6 +2463,8 @@ class Sim {
     uint8_t reg_wr_op[kRegs];
     uint64_t reg_mfma_mask[kRegWords];
     uint64_t loop_addr_off = 0;
+    uint64_t m1_loop_iters = 0;
+    uint32_t m1_last_iter_t = 0;
     std::vector<CfgBranchState> br_state;
     uint32_t total_branches = 0;
     std::vector<Group> groups;
@@ -2035,6 +2511,7 @@ class Sim {
       ev_wake_t = 0; ev_deadline = 0; ev_pc = 0; ev_tgt = 0;
       ev_addr = 0; ev_val = 0; ev_op = WAIT_GE; ev_poll = 0;
       finish = 0; wg_idx = wg; loop_addr_off = 0;
+      m1_loop_iters = 0; m1_last_iter_t = 0;
       br_state.clear(); total_branches = 0;
       ibuf_head = 0; ibuf_cnt = 0;
       for (int i = 0; i < kMaxIBuf; ++i) ibuf[i] = IBufSlot{};
@@ -3466,6 +3943,10 @@ default: return STALL_NONE;
             const uint32_t trip = (uint32_t)in.nlines;
             if (trip > 1u && (st->iters + 1u) < trip) {
               taken = true; ++st->iters; W.loop_addr_off += in.addr;
+              if (m1_dom_loop_pc_ != INF32 && cur_pc == m1_dom_loop_pc_) {
+                ++W.m1_loop_iters;
+                W.m1_last_iter_t = t;
+              }
             } else {
               W.loop_addr_off -= (uint64_t)st->iters * in.addr;
               st->iters = 0;
@@ -4569,6 +5050,10 @@ default: return STALL_NONE;
               taken = true;
               ++st->iters;
               W.loop_addr_off += in.addr;
+              if (m1_dom_loop_pc_ != INF32 && cur_pc == m1_dom_loop_pc_) {
+                ++W.m1_loop_iters;
+                W.m1_last_iter_t = t;
+              }
             } else {
               W.loop_addr_off -= (uint64_t)st->iters * in.addr;
               st->iters = 0;
@@ -5543,6 +6028,83 @@ default: return STALL_NONE;
   mutable std::mutex sdma_mu_;  // guards sdma_ (per-GPU engines shared across XCD windows)
   bool coarse_granularity_ = false;
   Stats ev_stats_;
+  // Layer 2 runtime state (strictly inactive unless --steady-early-stop / --fast-window is enabled)
+  uint32_t m1_dom_loop_pc_ = INF32;
+  uint32_t m1_dom_loop_trip_ = 0;
+  bool m4_atomic_seen_ = false;
+
+  std::string detect_comm_sync_reason_internal(bool is_multi_stream) const {
+    if (c_.sim_gpus() > 1) return "multi_gpu";
+    if (is_multi_stream) return "multi_stream";
+    if (grid_mode_) return detect_comm_sync_reason(nullptr, &grid_storage_, c_, is_multi_stream);
+    for (int i = 0; i < nw_; ++i) {
+      if (!waves_[i].tr) continue;
+      for (const auto& in : *waves_[i].tr) {
+        std::string r = detect_inst_comm_sync(in, c_, true);
+        if (!r.empty()) return r;
+      }
+    }
+    return {};
+  }
+
+  bool detect_static_atomic_or_event_internal() const {
+    if (grid_mode_) {
+      for (const auto& wg : grid_storage_) {
+        const size_t nw_g = wg.num_waves();
+        for (size_t wi = 0; wi < nw_g; ++wi) {
+          if (detect_static_atomic_or_event_insts(wg.wave_insts(wi))) return true;
+        }
+      }
+      return false;
+    }
+    for (int i = 0; i < nw_; ++i) {
+      if (waves_[i].tr && detect_static_atomic_or_event_insts(*waves_[i].tr)) return true;
+    }
+    return false;
+  }
+
+  bool m4_has_atomics() const {
+    if (m4_atomic_seen_) return true;
+    for (const auto& x : ctx_) {
+      if (x.S.atomic_insts > 0 || x.S.sdma_atomic_ops > 0 ||
+          x.S.tickets_claimed > 0 || x.S.tiles_claimed > 0) return true;
+    }
+    return false;
+  }
+
+  bool detect_dominant_loop(uint32_t& out_pc, uint32_t& out_trip) const {
+    out_pc = INF32;
+    out_trip = 0;
+    bool first_wave = true;
+    for (int i = 0; i < nw_; ++i) {
+      if (waves_[i].done || !waves_[i].tr) continue;
+      const auto& tr = *waves_[i].tr;
+      uint32_t w_pc = INF32, w_trip = 0;
+      uint32_t w_tgt = INF32;
+      int loop_cnt = 0;
+      for (uint32_t pc = 0; pc < (uint32_t)tr.size(); ++pc) {
+        const Inst& in = tr[pc];
+        if (in.op == OP_CBRANCH && branch_mode(in.aux) == BR_LOOP && in.nlines > 1) {
+          ++loop_cnt;
+          const uint32_t tgt = branch_target(in.aux);
+          if (tgt <= pc && (in.nlines > w_trip || (in.nlines == w_trip && tgt < w_tgt))) {
+            w_pc = pc;
+            w_trip = (uint32_t)in.nlines;
+            w_tgt = tgt;
+          }
+        }
+      }
+      if (loop_cnt == 0 || w_pc == INF32) return false;
+      if (first_wave) {
+        out_pc = w_pc;
+        out_trip = w_trip;
+        first_wave = false;
+      } else if (w_pc != out_pc || w_trip != out_trip) {
+        return false;
+      }
+    }
+    return !first_wave && out_pc != INF32;
+  }
 };
 
 }  // namespace hsim

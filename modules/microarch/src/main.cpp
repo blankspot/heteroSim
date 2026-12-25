@@ -744,11 +744,112 @@ static void write_wake_and_buckets_json(std::ofstream& ofs,
   ofs << "  ]" << (trailing_comma ? "," : "") << "\n";
 }
 
+static void write_layer2_disclosures_json(std::ostream& os,
+                                          const std::vector<Layer2Disclosure>& ds,
+                                          bool indent_key = true) {
+  if (indent_key) os << "  \"layer2_disclosures\": [\n";
+  else os << "[";
+  for (size_t i = 0; i < ds.size(); ++i) {
+    const auto& d = ds[i];
+    if (indent_key) os << "    ";
+    os << "{\"layer\": \"" << json_escape(d.layer)
+       << "\", \"policy\": \"" << json_escape(d.policy)
+       << "\", \"code\": \"" << json_escape(d.code)
+       << "\", \"kind\": \"" << json_escape(d.kind)
+       << "\", \"summary\": \"" << json_escape(d.summary)
+       << "\", \"source\": \"" << json_escape(d.source)
+       << "\", \"error_budget_pct\": " << d.error_budget_pct
+       << ", \"fallback_triggered\": " << (d.fallback_triggered ? "true" : "false");
+    if (!d.skip_reason.empty()) {
+      os << ", \"skip_reason\": \"" << json_escape(d.skip_reason) << "\"";
+    }
+    if (d.has_m1_metrics) {
+      os << ", \"sampled_iters\": " << d.sampled_iters
+         << ", \"total_iters\": " << d.total_iters
+         << ", \"cv_max\": " << d.cv_max
+         << ", \"extrapolated_cycles\": " << d.extrapolated_cycles
+         << ", \"saved_cycles\": " << d.saved_cycles;
+    }
+    if (d.has_m2_metrics) {
+      os << ", \"scale\": " << d.scale
+         << ", \"active_xcds\": " << d.active_xcds
+         << ", \"orig_xcds\": " << d.orig_xcds;
+    }
+    if (d.has_m4_metrics) {
+      os << ", \"fast_window_mult\": " << d.fast_window_mult
+         << ", \"fast_windows\": " << d.fast_windows
+         << ", \"exact_windows\": " << d.exact_windows
+         << ", \"fallback_to_1x_events\": " << d.fallback_to_1x_events;
+    }
+    os << "}";
+    if (i + 1 < ds.size()) os << (indent_key ? ",\n" : ", ");
+    else if (indent_key) os << "\n";
+  }
+  if (indent_key) os << "  ]";
+  else os << "]";
+}
+
+static void print_layer2_disclosures(const std::vector<Layer2Disclosure>& ds) {
+  if (ds.empty()) return;
+  for (const auto& d : ds) {
+    std::printf("  [AccelL2] policy=%s code=%s kind=%s fallback=%d",
+                d.policy.c_str(), d.code.c_str(), d.kind.c_str(),
+                d.fallback_triggered ? 1 : 0);
+    if (!d.skip_reason.empty()) std::printf(" reason=%s", d.skip_reason.c_str());
+    if (d.has_m1_metrics) {
+      std::printf(" sampled_iters=%llu total_iters=%llu cv_max=%.6f extrapolated_cycles=%llu saved_cycles=%llu",
+                  (unsigned long long)d.sampled_iters, (unsigned long long)d.total_iters,
+                  d.cv_max, (unsigned long long)d.extrapolated_cycles, (unsigned long long)d.saved_cycles);
+    }
+    if (d.has_m2_metrics) {
+      std::printf(" scale=%u active_xcds=%u orig_xcds=%u", d.scale, d.active_xcds, d.orig_xcds);
+    }
+    if (d.has_m4_metrics) {
+      std::printf(" fast_window_mult=%.3f fast_windows=%llu exact_windows=%llu fallback_to_1x_events=%llu",
+                  d.fast_window_mult, (unsigned long long)d.fast_windows,
+                  (unsigned long long)d.exact_windows, (unsigned long long)d.fallback_to_1x_events);
+    }
+    std::printf("\n");
+  }
+  std::ostringstream oss;
+  write_layer2_disclosures_json(oss, ds, false);
+  std::printf("  [AccelL2JSON] {\"layer2_disclosures\": %s}\n", oss.str().c_str());
+}
+
+static void scale_stats_for_m2(Stats& s, uint32_t S) {
+  if (S <= 1u) return;
+  const uint64_t m = (uint64_t)S;
+  s.reqs *= m; s.insts *= m;
+  s.l1_hit *= m; s.l1_merge *= m; s.l1_miss *= m; s.l1_bypass *= m;
+  s.l2_hit *= m; s.ic_hit *= m; s.hbm *= m; s.remote *= m;
+  s.l2_merge *= m; s.l2_wb *= m;
+  s.tlb_hit *= m; s.tlb_miss *= m;
+  s.utcl1_hit *= m; s.utcl1_miss *= m;
+  s.nt_reqs *= m; s.iod_local *= m; s.iod_remote *= m;
+  s.smem_conflict_cycles *= m;
+  s.valu_insts *= m; s.sfu_insts *= m; s.mfma_insts *= m;
+  s.salu_insts *= m; s.smem_insts *= m; s.lds_insts *= m; s.lds_atomic_insts *= m;
+  s.vmem_insts *= m; s.atomic_insts *= m; s.barrier_insts *= m;
+  s.total_flops *= m; s.mfma_busy_cycles *= m;
+  s.mfma_fp16_cyc *= m; s.mfma_bf16_cyc *= m; s.mfma_fp8_cyc *= m; s.mfma_fp4_cyc *= m;
+  s.stall_vmcnt *= m; s.stall_vscnt *= m; s.stall_lgkm *= m; s.stall_barrier *= m;
+  s.stall_dep *= m; s.stall_waw *= m; s.stall_pipe *= m; s.stall_mshr *= m;
+  s.stall_vmemq *= m; s.stall_rf_bank *= m; s.stall_oc_full *= m; s.stall_ifetch *= m;
+  s.rf_bank_conflicts *= m; s.wb_bank_conflicts *= m; s.oc_dispatched *= m;
+  s.sqc_hit *= m; s.sqc_miss *= m; s.sqc_pf *= m;
+  s.sl1_hit *= m; s.sl1_miss *= m; s.simt_div_branches *= m;
+  s.branches_taken *= m; s.branches_not_taken *= m;
+  s.dyn_addr_replayed *= m; s.dyn_addr_wraps *= m; s.dyn_addr_unique *= m;
+  s.gather_vmem_insts *= m; s.addrtable_hits *= m;
+  s.ctas_completed *= m;
+}
+
 static bool write_timeline_json(const std::string& out_path,
                                 const Config& c,
                                 const Stats& s,
                                 const TimelineSnapshot& tl,
-                                const FabricFeedbackBackend* fb) {
+                                const FabricFeedbackBackend* fb,
+                                bool emit_l2_disclosures = false) {
   std::ofstream ofs(out_path);
   if (!ofs.is_open()) {
     std::fprintf(stderr, "ERROR: cannot write --timeline-out %s\n", out_path.c_str());
@@ -831,7 +932,11 @@ static bool write_timeline_json(const std::string& out_path,
     ofs << "\n";
   }
   ofs << "  ],\n";
-  write_wake_and_buckets_json(ofs, tl.wake_flows, fb, s.cycles, cyc_to_us, false);
+  write_wake_and_buckets_json(ofs, tl.wake_flows, fb, s.cycles, cyc_to_us, emit_l2_disclosures);
+  if (emit_l2_disclosures) {
+    write_layer2_disclosures_json(ofs, s.layer2_disclosures, true);
+    ofs << "\n";
+  }
   ofs << "}\n";
   return true;
 }
@@ -841,7 +946,8 @@ static bool write_lockstep_json(const std::string& out_path,
                                 const LockstepResult& res,
                                 double host_ms,
                                 const TopologyFabric* topo,
-                                const FabricFeedbackBackend* fb = nullptr) {
+                                const FabricFeedbackBackend* fb = nullptr,
+                                bool emit_l2_disclosures = false) {
   std::ofstream ofs(out_path);
   if (!ofs.is_open()) {
     std::fprintf(stderr, "ERROR: cannot write --lockstep-out %s\n", out_path.c_str());
@@ -980,7 +1086,11 @@ static bool write_lockstep_json(const std::string& out_path,
     if (!first_xc) ofs << "\n";
   }
   ofs << "  ],\n";
-  write_wake_and_buckets_json(ofs, res.wake_flows, fb, res.total.cycles, cyc_to_us, false);
+  write_wake_and_buckets_json(ofs, res.wake_flows, fb, res.total.cycles, cyc_to_us, emit_l2_disclosures);
+  if (emit_l2_disclosures) {
+    write_layer2_disclosures_json(ofs, res.total.layer2_disclosures, true);
+    ofs << "\n";
+  }
   ofs << "}\n";
   return true;
 }
@@ -1632,7 +1742,7 @@ static int run_cli(int argc, char** argv) {
 
   auto is_bool_flag = [](const char* a) {
     return !std::strcmp(a, "--estimate-4060") || !std::strcmp(a, "--no-cal") ||
-           !std::strcmp(a, "--backend-serial") ||
+           !std::strcmp(a, "--backend-serial") || !std::strcmp(a, "--steady-early-stop") ||
            !std::strcmp(a, "--help") || !std::strcmp(a, "-h");
   };
   auto print_help = [&]() {
@@ -1644,6 +1754,9 @@ static int run_cli(int argc, char** argv) {
       "  --arch <preset>           toy|mi300x[-hf|-8g]|mi325x[-hf|-8g]|mi350x[-hf|-8g]|mi355x[-hf|-8g]\n"
       "  --backend <cpu>           Execution backend (default: cpu)\n"
       "  --backend-serial          Disable OpenMP domain-parallel backend (A/B bit-exact reference)\n"
+      "  --steady-early-stop       [L2/M1] Opt-in steady-state loop early stop (hard-skipped on comm/sync)\n"
+      "  --adaptive-xcd-scale <S>  [L2/M2] Opt-in symmetric XCD reduction (S in {1,2,4,8}, default 1)\n"
+      "  --fast-window <mult>      [L2/M4] Opt-in fast backend window multiplier (1.0<=mult<=2.0, default 1.0)\n"
       "  --fidelity <fast|cycle>   Execution fidelity mode (default: fast)\n"
       "  --policy <gto|lrr>        Wavefront scheduling policy (default: gto)\n"
       "  --workload <name>         attn|fmha|mla|gemm|moe|moe-decode|moe-prefill (default: attn)\n"
@@ -1770,6 +1883,7 @@ static int run_cli(int argc, char** argv) {
     std::string k = argv[i];
     if (k == "--estimate-4060" || k == "--no-cal" || k == "--help" || k == "-h") continue;
     if (k == "--backend-serial") { c.backend_serial = true; continue; }
+    if (k == "--steady-early-stop") { c.steady_early_stop = true; continue; }
     if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", k.c_str()); return 1; }
     std::string vs = argv[++i];
     int v = std::atoi(vs.c_str());
@@ -1882,6 +1996,22 @@ static int run_cli(int argc, char** argv) {
     else if (k == "--fabric-dcqcn") fabric_dcqcn = v;
     else if (k == "--fabric-pfc") fabric_pfc = v;
     else if (k == "--qos-vc-isolation") fabric_qos = v;
+    else if (k == "--adaptive-xcd-scale") {
+      if (v != 1 && v != 2 && v != 4 && v != 8) {
+        std::fprintf(stderr, "ERROR: --adaptive-xcd-scale must be one of 1, 2, 4, 8 (got %s)\n", vs.c_str());
+        return 1;
+      }
+      c.adaptive_xcd_scale = (uint32_t)v;
+    }
+    else if (k == "--fast-window") {
+      char* endp = nullptr;
+      const double m = std::strtod(vs.c_str(), &endp);
+      if (endp == vs.c_str() || *endp != '\0' || !std::isfinite(m) || m < 1.0 || m > 2.0) {
+        std::fprintf(stderr, "ERROR: --fast-window must be a finite number in [1.0, 2.0] (got %s)\n", vs.c_str());
+        return 1;
+      }
+      c.fast_window_mult = m;
+    }
     else if (k == "--bench") bench = vs;
     else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); return 1; }
   }
@@ -2042,6 +2172,129 @@ static int run_cli(int argc, char** argv) {
     }
   }
 
+  const bool l2_requested = c.steady_early_stop || c.adaptive_xcd_scale > 1u || c.fast_window_mult > 1.0;
+  // ---- M2 (--adaptive-xcd-scale <S>): prepare reduced symmetric Config & workset when eligible
+  Config c_sim = c;
+  bool m2_active = false;
+  uint32_t m2_scale = 1u;
+  std::string m2_skip_reason;
+  std::vector<Workgroup> m2_grid_tr;
+  std::vector<std::vector<Inst>> m2_static_tr;
+  if (c.adaptive_xcd_scale > 1u) {
+    const uint32_t S = c.adaptive_xcd_scale;
+    const int nx = c.n_xcd();
+    if (!lockstep_kernels.empty()) {
+      m2_skip_reason = (c.sim_gpus() > 1) ? "multi_gpu_lockstep" : "lockstep_program";
+    } else if (multi_grids.size() > 1) {
+      m2_skip_reason = "multi_kernel";
+    } else if (!signal_events_path.empty()) {
+      m2_skip_reason = "external_events";
+    } else {
+      m2_skip_reason = Sim::detect_comm_sync_reason(use_grid ? nullptr : &static_tr,
+                                                    use_grid ? &grid_tr : nullptr, c, false);
+    }
+    if (m2_skip_reason.empty()) {
+      if (nx < (int)S || (nx % (int)S) != 0) {
+        m2_skip_reason = "xcd_not_divisible";
+      } else if (c.hbm_channels < (int)S || (c.hbm_channels % (int)S) != 0) {
+        m2_skip_reason = "hbm_channels_not_divisible";
+      } else if (use_grid) {
+        const int nx_sim = nx / (int)S;
+        if ((int)grid_tr.size() < nx || ((int)grid_tr.size() % nx) != 0) {
+          m2_skip_reason = "grid_not_xcd_symmetric";
+        } else {
+          // Verify XCD CTA count symmetry and uniform wave/inst shape across XCD slots.
+          std::vector<int> xcd_cnt(nx, 0);
+          size_t ref_waves = 0, ref_insts = 0;
+          bool sym_ok = true;
+          int rr = 0;
+          for (size_t i = 0; i < grid_tr.size(); ++i) {
+            const Workgroup& wg = grid_tr[i];
+            int x = (wg.target_xcd >= 0) ? (wg.target_xcd % c.xcd_per_gpu) : (rr++ % nx);
+            ++xcd_cnt[x];
+            if (i == 0) {
+              ref_waves = wg.num_waves();
+              ref_insts = (ref_waves > 0) ? wg.wave_insts(0).size() : 0;
+            } else if (wg.num_waves() != ref_waves ||
+                       (ref_waves > 0 && wg.wave_insts(0).size() != ref_insts)) {
+              sym_ok = false;
+              break;
+            }
+          }
+          if (sym_ok) {
+            for (int x = 1; x < nx; ++x) {
+              if (xcd_cnt[x] != xcd_cnt[0]) { sym_ok = false; break; }
+            }
+          }
+          if (!sym_ok) {
+            m2_skip_reason = "asymmetric_grid";
+          } else {
+            m2_grid_tr.reserve(grid_tr.size() / (size_t)S);
+            int rr2 = 0;
+            for (size_t i = 0; i < grid_tr.size(); ++i) {
+              const Workgroup& wg = grid_tr[i];
+              int x = (wg.target_xcd >= 0) ? (wg.target_xcd % c.xcd_per_gpu) : (rr2++ % nx);
+              if (x < nx_sim) m2_grid_tr.push_back(wg);
+            }
+            if (m2_grid_tr.empty()) m2_skip_reason = "empty_reduced_grid";
+          }
+        }
+      } else {
+        const int keep_waves = (c.xcd_per_gpu / (int)S) * c.cu_per_xcd * c.waves_per_cu;
+        if (keep_waves <= 0 || keep_waves > (int)static_tr.size()) {
+          m2_skip_reason = "insufficient_waves";
+        } else {
+          m2_static_tr.assign(static_tr.begin(), static_tr.begin() + keep_waves);
+        }
+      }
+    }
+    if (m2_skip_reason.empty()) {
+      c_sim.xcd_per_gpu = c.xcd_per_gpu / (int)S;
+      c_sim.hbm_channels = c.hbm_channels / (int)S;
+      if (c_sim.xcd_per_iod > c_sim.xcd_per_gpu) c_sim.xcd_per_iod = c_sim.xcd_per_gpu;
+      if (!c_sim.validate()) {
+        c_sim = c;
+        m2_skip_reason = "invalid_reduced_config";
+      } else {
+        m2_active = true;
+        m2_scale = S;
+      }
+    }
+  }
+
+  auto make_m2_disclosure = [&]() -> Layer2Disclosure {
+    Layer2Disclosure d;
+    d.policy = "M2";
+    d.source = "hsim_core.adaptive_xcd_scaler";
+    d.has_m2_metrics = true;
+    d.scale = m2_active ? m2_scale : c.adaptive_xcd_scale;
+    d.orig_xcds = (uint32_t)c.n_xcd();
+    if (m2_active) {
+      d.code = "l1.accel.m2_adaptive_xcd_scale";
+      d.kind = "approximation";
+      d.active_xcds = (uint32_t)c_sim.n_xcd();
+      d.summary = "M2 adaptive XCD reduction active: simulated " + std::to_string(d.active_xcds) +
+                  "/" + std::to_string(d.orig_xcds) + " XCDs (scale=" + std::to_string(d.scale) +
+                  "x) with proportional L2/IC/HBM";
+    } else {
+      const bool is_comm = (m2_skip_reason != "xcd_not_divisible" &&
+                            m2_skip_reason != "hbm_channels_not_divisible" &&
+                            m2_skip_reason != "grid_not_xcd_symmetric" &&
+                            m2_skip_reason != "asymmetric_grid" &&
+                            m2_skip_reason != "empty_reduced_grid" &&
+                            m2_skip_reason != "insufficient_waves" &&
+                            m2_skip_reason != "multi_kernel");
+      d.code = is_comm ? "l1.accel.m2_skipped_comm_sync" : ("l1.accel.m2_skipped_" + m2_skip_reason);
+      d.kind = "fallback";
+      d.fallback_triggered = true;
+      d.skip_reason = m2_skip_reason;
+      d.active_xcds = d.orig_xcds;
+      d.summary = "M2 adaptive XCD reduction skipped (" + m2_skip_reason + "); ran full " +
+                  std::to_string(d.orig_xcds) + " XCDs";
+    }
+    return d;
+  };
+
   LockstepResult last_lockstep;
   TimelineSnapshot last_timeline;
   double last_lockstep_ms = 0.0;
@@ -2049,8 +2302,9 @@ static int run_cli(int argc, char** argv) {
     Stats last_s;
     if (!lockstep_kernels.empty()) {
       double kms = 0.0;
-      last_lockstep = run_lockstep_grid(c, be, pol, lockstep_kernels, &kms);
+      last_lockstep = run_lockstep_grid(c_sim, be, pol, lockstep_kernels, &kms);
       last_lockstep_ms = kms;
+      if (c.adaptive_xcd_scale > 1u) last_lockstep.total.layer2_disclosures.push_back(make_m2_disclosure());
       last_s = last_lockstep.total;
       std::printf("\n[Lockstep Cross-Layer Multi-GPU Total] gpus=%d | kernels=%zu | total_cycles=%llu (%.2f us @ %.3f GHz) | cross_kernel_L2_hit=%llu | cross_kernel_IC_hit=%llu | host=%.1f ms\n",
                   c.sim_gpus(), lockstep_kernels.size(), (unsigned long long)last_s.cycles,
@@ -2060,6 +2314,7 @@ static int run_cli(int argc, char** argv) {
                   (unsigned long long)last_lockstep.cross_kernel_ic_hits, kms);
       print(be->name(), c, last_s, kms);
       print_p2a(last_s);
+      if (l2_requested) print_layer2_disclosures(last_s.layer2_disclosures);
       return last_s;
     }
     if (multi_grids.size() > 1) {
@@ -2069,10 +2324,13 @@ static int run_cli(int argc, char** argv) {
         if (ki > 0) be->reset_clocks_preserve_tags((uint64_t)last_s.cycles);
         double kms = 0.0;
         // Persistent backend preserves L2, MALL (IC), and HBM row-buffer tags across kernels while resetting clocks
-        Stats ks = run_grid(c, be, pol, multi_grids[ki], &kms);
+        Stats ks = run_grid(c_sim, be, pol, multi_grids[ki], &kms);
+        if (ki + 1 == multi_grids.size() && c.adaptive_xcd_scale > 1u)
+          ks.layer2_disclosures.push_back(make_m2_disclosure());
         std::printf("\n--- Kernel %zu/%zu: %s (persistent L2/MALL) ---\n", ki + 1, multi_grids.size(), trace_paths[ki].c_str());
         print(be->name(), c, ks, kms);
         print_p2a(ks);
+        if (l2_requested) print_layer2_disclosures(ks.layer2_disclosures);
         const double k_f = effective_freq_ghz(c, ks);
         tot_ns += (ks.cycles > 0 && k_f > 0.0) ? ((double)ks.cycles / k_f) : 0.0;
         tot_cyc += ks.cycles;
@@ -2089,10 +2347,18 @@ static int run_cli(int argc, char** argv) {
                   multi_grids.size(), (unsigned long long)tot_cyc, tot_us, eff_f, (unsigned long long)tot_l2_hit, (unsigned long long)tot_ic_hit, (unsigned long long)tot_hbm, tot_ms);
     } else {
       double kms = 0.0;
-      last_s = use_grid ? run_grid(c, be, pol, grid_tr, &kms, &last_timeline)
-                        : run_one(c, be, pol, static_tr, &kms, &last_timeline);
+      if (m2_active) {
+        last_s = use_grid ? run_grid(c_sim, be, pol, m2_grid_tr, &kms, &last_timeline)
+                          : run_one(c_sim, be, pol, m2_static_tr, &kms, &last_timeline);
+        scale_stats_for_m2(last_s, m2_scale);
+      } else {
+        last_s = use_grid ? run_grid(c_sim, be, pol, grid_tr, &kms, &last_timeline)
+                          : run_one(c_sim, be, pol, static_tr, &kms, &last_timeline);
+      }
+      if (c.adaptive_xcd_scale > 1u) last_s.layer2_disclosures.push_back(make_m2_disclosure());
       print(be->name(), c, last_s, kms);
       print_p2a(last_s);
+      if (l2_requested) print_layer2_disclosures(last_s.layer2_disclosures);
     }
     return last_s;
   };
@@ -2159,12 +2425,12 @@ static int run_cli(int argc, char** argv) {
     std::unique_ptr<IMemBackend> be;
     if (fabric_on) {
       auto fb = std::unique_ptr<FabricFeedbackBackend>(new FabricFeedbackBackend(
-          c, make_cpu_backend(c), g_shared_clock, fc));
+          c_sim, make_cpu_backend(c_sim), g_shared_clock, fc));
       if (topo_fabric) fb->set_topology_fabric(topo_fabric.get());
       g_fabric_backend = fb.get();
       be = std::move(fb);
     } else {
-      be = make_cpu_backend(c);
+      be = make_cpu_backend(c_sim);
     }
     cpu_s = run_backend(be.get());
     if (g_fabric_backend) {
@@ -2243,12 +2509,12 @@ static int run_cli(int argc, char** argv) {
       }
     }
     if (!lockstep_out_path.empty() && !lockstep_kernels.empty()) {
-      if (!write_lockstep_json(lockstep_out_path, c, last_lockstep, last_lockstep_ms, topo_fabric.get(), g_fabric_backend))
+      if (!write_lockstep_json(lockstep_out_path, c, last_lockstep, last_lockstep_ms, topo_fabric.get(), g_fabric_backend, l2_requested))
         return 1;
       std::printf("Wrote lockstep report JSON to %s\n", lockstep_out_path.c_str());
     }
     if (!timeline_out_path.empty() && lockstep_kernels.empty()) {
-      if (!write_timeline_json(timeline_out_path, c, cpu_s, last_timeline, g_fabric_backend))
+      if (!write_timeline_json(timeline_out_path, c, cpu_s, last_timeline, g_fabric_backend, l2_requested))
         return 1;
       std::printf("Wrote hardware timeline JSON to %s\n", timeline_out_path.c_str());
     }

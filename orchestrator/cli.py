@@ -123,6 +123,12 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--workload-mode", default=None, choices=["closed-loop", "open-loop"])
     p.add_argument("--qps", type=float, default=None)
     p.add_argument("--seed", type=int, default=None)
+    p.add_argument(
+        "--accel-tier",
+        default="zero_loss",
+        choices=["zero_loss", "near_lossless"],
+        help="Simulation acceleration tier (default: zero_loss; near_lossless enables opt-in <=1%% micro-loss L4 M3 surrogate)",
+    )
     p.add_argument("--out-dir", default="")
 
 
@@ -220,17 +226,64 @@ def _build_cfg_from_args(args):
     return cfg
 
 
+def _merge_surrogate_disclosures_into_e2e(e2e: E2EPipelineReport, out_dir: str) -> None:
+    """Propagate L4 M3 surrogate disclosures emitted in serving results to E2E report."""
+    sv_results = (e2e.serving_report or {}).get("results") or []
+    extra = []
+    for row in sv_results:
+        if isinstance(row, dict) and isinstance(row.get("execution_disclosures"), list):
+            extra.extend(row["execution_disclosures"])
+    if not extra:
+        return
+    from contracts.execution_disclosure import merge_disclosures, summarize_disclosures
+
+    existing = (e2e.execution_disclosures or {}).get("entries") or []
+    merged = merge_disclosures(existing, extra)
+    summary = summarize_disclosures(merged)
+    summary["stages_disclosed"] = sorted(k for k, v in summary["by_stage"].items() if v > 0)
+    if isinstance(e2e.execution_disclosures, dict) and "g3_sensitivity_envelope" in e2e.execution_disclosures:
+        summary["g3_sensitivity_envelope"] = e2e.execution_disclosures["g3_sensitivity_envelope"]
+    e2e.execution_disclosures = summary
+    if out_dir:
+        p_e2e = os.path.join(out_dir, "e2e_report.json")
+        if os.path.isfile(p_e2e):
+            with open(p_e2e, "w", encoding="utf-8") as f:
+                json.dump(e2e.to_dict(), f, indent=2, ensure_ascii=False)
+                f.write("\n")
+
+
 def cmd_run(args) -> int:
     cfg = _build_cfg_from_args(args)
-    orch = HeteroSimOrchestrator(cfg)
-    matrix_path = getattr(args, "workload_matrix_json", "") or ""
-    if matrix_path:
-        with open(matrix_path, "r", encoding="utf-8") as f:
-            raw_matrix = json.load(f)
-        buckets = raw_matrix.get("buckets", raw_matrix) if isinstance(raw_matrix, dict) else raw_matrix
-        e2e = orch.run_matrix(buckets if isinstance(buckets, list) else [], out_dir=cfg.out_dir)
-    else:
-        e2e = orch.run()
+    tier = str(getattr(args, "accel_tier", "zero_loss") or "zero_loss").strip().lower()
+    prev_tier = os.environ.get("HSIM_ACCEL_TIER")
+    prev_en = os.environ.get("HSIM_ENABLE_L4_SURROGATE")
+    try:
+        if tier == "near_lossless":
+            os.environ["HSIM_ACCEL_TIER"] = "near_lossless"
+            os.environ["HSIM_ENABLE_L4_SURROGATE"] = "1"
+        else:
+            os.environ.pop("HSIM_ACCEL_TIER", None)
+            os.environ.pop("HSIM_ENABLE_L4_SURROGATE", None)
+        orch = HeteroSimOrchestrator(cfg)
+        matrix_path = getattr(args, "workload_matrix_json", "") or ""
+        if matrix_path:
+            with open(matrix_path, "r", encoding="utf-8") as f:
+                raw_matrix = json.load(f)
+            buckets = raw_matrix.get("buckets", raw_matrix) if isinstance(raw_matrix, dict) else raw_matrix
+            e2e = orch.run_matrix(buckets if isinstance(buckets, list) else [], out_dir=cfg.out_dir)
+        else:
+            e2e = orch.run()
+        if tier == "near_lossless":
+            _merge_surrogate_disclosures_into_e2e(e2e, cfg.out_dir)
+    finally:
+        if prev_tier is None:
+            os.environ.pop("HSIM_ACCEL_TIER", None)
+        else:
+            os.environ["HSIM_ACCEL_TIER"] = prev_tier
+        if prev_en is None:
+            os.environ.pop("HSIM_ENABLE_L4_SURROGATE", None)
+        else:
+            os.environ["HSIM_ENABLE_L4_SURROGATE"] = prev_en
     sv_rep = ServingMetricsReport.from_dict(e2e.serving_report)
     sv_analysis = analyze_serving_report(sv_rep)
     print(HeteroSimOrchestrator.format_e2e_markdown(e2e, sv_analysis))
@@ -254,8 +307,30 @@ def cmd_compare(args) -> int:
         cfg_a.out_dir = ""
         cfg_b.out_dir = ""
 
-    rep_a = HeteroSimOrchestrator(cfg_a).run()
-    rep_b = HeteroSimOrchestrator(cfg_b).run()
+    tier = str(getattr(args, "accel_tier", "zero_loss") or "zero_loss").strip().lower()
+    prev_tier = os.environ.get("HSIM_ACCEL_TIER")
+    prev_en = os.environ.get("HSIM_ENABLE_L4_SURROGATE")
+    try:
+        if tier == "near_lossless":
+            os.environ["HSIM_ACCEL_TIER"] = "near_lossless"
+            os.environ["HSIM_ENABLE_L4_SURROGATE"] = "1"
+        else:
+            os.environ.pop("HSIM_ACCEL_TIER", None)
+            os.environ.pop("HSIM_ENABLE_L4_SURROGATE", None)
+        rep_a = HeteroSimOrchestrator(cfg_a).run()
+        rep_b = HeteroSimOrchestrator(cfg_b).run()
+        if tier == "near_lossless":
+            _merge_surrogate_disclosures_into_e2e(rep_a, cfg_a.out_dir)
+            _merge_surrogate_disclosures_into_e2e(rep_b, cfg_b.out_dir)
+    finally:
+        if prev_tier is None:
+            os.environ.pop("HSIM_ACCEL_TIER", None)
+        else:
+            os.environ["HSIM_ACCEL_TIER"] = prev_tier
+        if prev_en is None:
+            os.environ.pop("HSIM_ENABLE_L4_SURROGATE", None)
+        else:
+            os.environ["HSIM_ENABLE_L4_SURROGATE"] = prev_en
     comp = compare_pipeline_runs(rep_a, rep_b, label_a=args.label_a, label_b=args.label_b)
     md = format_comparison_markdown(comp)
     print(md)

@@ -232,6 +232,11 @@ class HeteroSimStepOracle:
         topology=None,
         l2_warm_residency: bool = True,
         multi_stream_overlap: bool = True,
+        enable_l4_surrogate: bool | None = None,
+        accel_tier: str | None = None,
+        surrogate_audit_rate: float = 0.05,
+        surrogate_error_budget: float = 0.01,
+        surrogate_seed: int = 42,
     ):
         self.cache = cache
         self.model = model
@@ -261,11 +266,27 @@ class HeteroSimStepOracle:
         self.disclosures = []
         self._disclosure_codes_seen = set()
         self.step_memo = {}
+        self._memo_components = {}
         self._memo_lock = threading.Lock()
         self._memo_inflight = {}
         self.oracle_calls = 0
         self.oracle_hits = 0
         self._backend_resolution_cache = {}
+        self.enable_l4_surrogate = False
+        self.accel_tier = "zero_loss"
+        self.surrogate = None
+        self._surrogate_defaults = (
+            float(surrogate_audit_rate),
+            float(surrogate_error_budget),
+            int(surrogate_seed),
+        )
+        self.configure_surrogate(
+            enabled=enable_l4_surrogate,
+            accel_tier=accel_tier,
+            audit_rate=surrogate_audit_rate,
+            error_budget=surrogate_error_budget,
+            seed=surrogate_seed,
+        )
 
         if "paged_attn" not in self.gpu:
             self.gpu["paged_attn"] = (
@@ -678,8 +699,70 @@ class HeteroSimStepOracle:
             source=source,
         ))
 
+    def configure_surrogate(
+        self,
+        enabled: bool | None = None,
+        accel_tier: str | None = None,
+        audit_rate: float | None = None,
+        error_budget: float | None = None,
+        seed: int | None = None,
+    ) -> None:
+        """Enable or disable the opt-in Layer 4 M3 piecewise surrogate (default OFF / zero_loss)."""
+        def_rate, def_budget, def_seed = self._surrogate_defaults
+        eff_rate = def_rate if audit_rate is None else float(audit_rate)
+        eff_budget = def_budget if error_budget is None else float(error_budget)
+        eff_seed = def_seed if seed is None else int(seed)
+
+        if enabled is not None:
+            on = bool(enabled)
+            tier = "near_lossless" if on else "zero_loss"
+        elif accel_tier is not None:
+            tier_norm = str(accel_tier).strip().lower()
+            if tier_norm not in ("zero_loss", "near_lossless"):
+                raise ValueError(f"Invalid accel_tier {accel_tier!r}; expected 'zero_loss' or 'near_lossless'")
+            on = (tier_norm == "near_lossless")
+            tier = tier_norm
+        else:
+            env_tier = os.environ.get("HSIM_ACCEL_TIER", "").strip().lower()
+            env_en = os.environ.get("HSIM_ENABLE_L4_SURROGATE", "").strip().lower()
+            if env_en in ("1", "true", "yes", "on"):
+                on = True
+                tier = "near_lossless"
+            elif env_tier == "near_lossless":
+                on = True
+                tier = "near_lossless"
+            else:
+                on = False
+                tier = "zero_loss"
+
+        self.enable_l4_surrogate = on
+        self.accel_tier = tier
+        if on:
+            from .step_surrogate import PiecewiseStepSurrogate
+
+            self.surrogate = PiecewiseStepSurrogate(
+                profile=self.profile,
+                exec_graph=self.exec_graph,
+                gpu=self.gpu,
+                model=self.model,
+                topology=self.topology,
+                audit_rate=eff_rate,
+                error_budget=eff_budget,
+                seed=eff_seed,
+            )
+        else:
+            self.surrogate = None
+
+    def get_surrogate_disclosure(self):
+        if self.surrogate is None:
+            return None
+        return self.surrogate.build_disclosure()
+
     def get_execution_disclosures(self):
-        return list(self.disclosures)
+        out = list(self.disclosures)
+        if self.surrogate is not None:
+            out.append(self.surrogate.build_disclosure())
+        return out
 
     def _get_stream_event_graph(self):
         if isinstance(self.exec_graph, dict):
@@ -1885,6 +1968,124 @@ class HeteroSimStepOracle:
                 graph_mode = "piecewise"
                 padded_tokens = raw_tokens
 
+        q_rank_spread = 0
+        if self.dp_size > 1 and (rank_pf or rank_dec):
+            dp_n = max(1, len(rank_pf or rank_dec))
+            rt = [
+                (rank_pf[i] if (rank_pf and i < len(rank_pf)) else 0)
+                + (rank_dec[i] if (rank_dec and i < len(rank_dec)) else 0) * dec_q_len
+                for i in range(dp_n)
+            ]
+            rmax = max(1, max(rt))
+            rmin = min(rt)
+            # Coarse 0..4 bucket of rank imbalance so step_memo retains high hit rate
+            q_rank_spread = int(round(4.0 * (1.0 - float(rmin) / float(rmax))))
+
+        if self.surrogate is not None:
+            features = {
+                "dec_seqs": dec_seqs,
+                "dec_seqs_rank": dec_bs_local,
+                "pf_tokens": pf_tokens,
+                "pf_tok_rank": pf_tok_max_rank if self.dp_size > 1 else pf_tokens,
+                "avg_dec_kv": avg_dec_kv,
+                "avg_pf_kv": avg_pf_kv,
+                "skew_factor": skew_factor,
+                "dec_q_len": dec_q_len,
+                "raw_tokens_rank": raw_tokens_rank,
+                "padded_tokens_rank": padded_tokens_rank,
+                "graph_mode": graph_mode,
+                "use_mtp": use_mtp,
+                "is_pure_decode": is_pure_decode,
+                "is_mixed": is_mixed,
+                "rank_spread": q_rank_spread,
+            }
+            comp_holder = {}
+
+            def _run_exact():
+                return self._eval_step_exact(
+                    dec_seqs=dec_seqs,
+                    dec_seqs_max_rank=dec_seqs_max_rank,
+                    pf_tokens=pf_tokens,
+                    pf_tok_max_rank=pf_tok_max_rank,
+                    avg_dec_kv=avg_dec_kv,
+                    avg_pf_kv=avg_pf_kv,
+                    skew_factor=skew_factor,
+                    is_pure_decode=is_pure_decode,
+                    is_mixed=is_mixed,
+                    dec_bs_local=dec_bs_local,
+                    spec_disabled_by_bs=spec_disabled_by_bs,
+                    use_mtp=use_mtp,
+                    spec_steps=spec_steps,
+                    spec_topk=spec_topk,
+                    dec_q_len=dec_q_len,
+                    raw_tokens_rank=raw_tokens_rank,
+                    graph_mode=graph_mode,
+                    padded_tokens=padded_tokens,
+                    padded_tokens_rank=padded_tokens_rank,
+                    q_rank_spread=q_rank_spread,
+                    comp_out=comp_holder,
+                )
+
+            return self.surrogate.query(
+                features,
+                exact_fn=_run_exact,
+                components_fn=lambda res: comp_holder if comp_holder else res,
+            )
+
+        return self._eval_step_exact(
+            dec_seqs=dec_seqs,
+            dec_seqs_max_rank=dec_seqs_max_rank,
+            pf_tokens=pf_tokens,
+            pf_tok_max_rank=pf_tok_max_rank,
+            avg_dec_kv=avg_dec_kv,
+            avg_pf_kv=avg_pf_kv,
+            skew_factor=skew_factor,
+            is_pure_decode=is_pure_decode,
+            is_mixed=is_mixed,
+            dec_bs_local=dec_bs_local,
+            spec_disabled_by_bs=spec_disabled_by_bs,
+            use_mtp=use_mtp,
+            spec_steps=spec_steps,
+            spec_topk=spec_topk,
+            dec_q_len=dec_q_len,
+            raw_tokens_rank=raw_tokens_rank,
+            graph_mode=graph_mode,
+            padded_tokens=padded_tokens,
+            padded_tokens_rank=padded_tokens_rank,
+            q_rank_spread=q_rank_spread,
+            comp_out=None,
+        )
+
+    def _eval_step_exact(
+        self,
+        *,
+        dec_seqs,
+        dec_seqs_max_rank,
+        pf_tokens,
+        pf_tok_max_rank,
+        avg_dec_kv,
+        avg_pf_kv,
+        skew_factor,
+        is_pure_decode,
+        is_mixed,
+        dec_bs_local,
+        spec_disabled_by_bs,
+        use_mtp,
+        spec_steps,
+        spec_topk,
+        dec_q_len,
+        raw_tokens_rank,
+        graph_mode,
+        padded_tokens,
+        padded_tokens_rank,
+        q_rank_spread,
+        comp_out=None,
+    ):
+        p = self.profile
+        m = self.model
+        g = self.gpu
+        cus = g["cus"]
+        H = m["H"]
         strict_trace = bool(getattr(self.cache, "strict_layer_trace", False))
         if strict_trace:
             def _round_to(x: int, step: int) -> int:
@@ -1944,28 +2145,17 @@ class HeteroSimStepOracle:
                 sf = float(skew_factor)
                 q_skew = 1.05 if sf < 1.12 else (1.15 if sf < 1.22 else (1.25 if sf < 1.35 else 1.45))
 
-        q_rank_spread = 0
-        if self.dp_size > 1 and (rank_pf or rank_dec):
-            dp_n = max(1, len(rank_pf or rank_dec))
-            rt = [
-                (rank_pf[i] if (rank_pf and i < len(rank_pf)) else 0)
-                + (rank_dec[i] if (rank_dec and i < len(rank_dec)) else 0) * dec_q_len
-                for i in range(dp_n)
-            ]
-            rmax = max(1, max(rt))
-            rmin = min(rt)
-            # Coarse 0..4 bucket of rank imbalance so step_memo retains high hit rate
-            q_rank_spread = int(round(4.0 * (1.0 - float(rmin) / float(rmax))))
-
         memo_key = (q_tot, q_tot_rank, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew, q_rank_spread, graph_mode, use_mtp)
         with self._memo_lock:
             if memo_key in self.step_memo:
                 self.oracle_hits += 1
+                if comp_out is not None and memo_key in self._memo_components:
+                    comp_out.update(self._memo_components[memo_key])
                 return self.step_memo[memo_key]
             inflight = self._memo_inflight.get(memo_key)
             if inflight is None:
                 ev = threading.Event()
-                holder = {"val": None, "err": None}
+                holder = {"val": None, "err": None, "comps": None}
                 self._memo_inflight[memo_key] = (ev, holder)
                 self.oracle_calls += 1
                 is_owner = True
@@ -1979,6 +2169,8 @@ class HeteroSimStepOracle:
                 raise holder["err"]
             with self._memo_lock:
                 self.oracle_hits += 1
+            if comp_out is not None and holder.get("comps"):
+                comp_out.update(holder["comps"])
             return holder["val"]
 
         try:
@@ -2192,6 +2384,20 @@ class HeteroSimStepOracle:
                 host_bound = True
 
             tot_ms_saved_us = n_d * d_layer.get("multi_stream_saved_us", 0.0) + n_m * m_layer.get("multi_stream_saved_us", 0.0)
+            comps = None
+            if comp_out is not None or self.surrogate is not None:
+                comps = {
+                    "proj_ms": tot_proj / 1000.0,
+                    "attn_ms": tot_attn / 1000.0,
+                    "ffn_ms": tot_ffn / 1000.0,
+                    "glue_ms": tot_glue / 1000.0,
+                    "comm_ms": tot_comm / 1000.0,
+                    "gpu_ms": gpu_us / 1000.0,
+                    "host_prep_ms": host_prep_us / 1000.0,
+                    "dispatch_ms": dispatch_us / 1000.0,
+                    "dp_sync_ms": dp_sync_us / 1000.0,
+                    "step_ms": step_us / 1000.0,
+                }
             res = {
                 "step_ms": step_us / 1000.0,
                 "gpu_ms": gpu_us / 1000.0,
@@ -2226,7 +2432,12 @@ class HeteroSimStepOracle:
 
         with self._memo_lock:
             self.step_memo[memo_key] = res
+            if comps is not None:
+                self._memo_components[memo_key] = comps
             holder["val"] = res
+            holder["comps"] = comps
             self._memo_inflight.pop(memo_key, None)
             ev.set()
+        if comp_out is not None and comps is not None:
+            comp_out.update(comps)
         return res

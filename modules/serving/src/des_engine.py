@@ -34,11 +34,27 @@ def _percentile(vals, pct):
 
 
 class SingleNodeServingDES:
-    def __init__(self, oracle, model, gpu, profile, parallel="ep8", seed=42, hbm_budget=None, topology=None):
+    def __init__(
+        self,
+        oracle,
+        model,
+        gpu,
+        profile,
+        parallel="ep8",
+        seed=42,
+        hbm_budget=None,
+        topology=None,
+        enable_l4_surrogate=None,
+        accel_tier=None,
+    ):
         self.oracle = oracle
         self.model = model
         self.gpu = gpu
         self.profile = profile
+        if (enable_l4_surrogate is not None or accel_tier is not None) and hasattr(oracle, "configure_surrogate"):
+            oracle.configure_surrogate(enabled=enable_l4_surrogate, accel_tier=accel_tier)
+        self.enable_l4_surrogate = bool(getattr(oracle, "enable_l4_surrogate", False))
+        self.accel_tier = str(getattr(oracle, "accel_tier", "zero_loss"))
         self.topology = topology or getattr(oracle, "topology", None) or resolve_parallel_topology(
             parallel=parallel, num_gpus=int(gpu.get("num_gpus", 8)), profile=profile, model=model
         )
@@ -708,7 +724,7 @@ class SingleNodeServingDES:
             for _ in range(steps_mtp):
                 p_stay *= eff_a
                 exp_mtp += p_stay
-        return {
+        out = {
             "framework": self.profile["framework"],
             "workload_mode": workload_mode,
             "point_label": point_label,
@@ -757,3 +773,6 @@ class SingleNodeServingDES:
             "serving_mode": "cycle",
             "exp_mtp_accepted": round(exp_mtp, 3),
         }
+        if bool(getattr(self.oracle, "enable_l4_surrogate", False)) and hasattr(self.oracle, "get_execution_disclosures"):
+            out["execution_disclosures"] = self.oracle.get_execution_disclosures()
+        return out

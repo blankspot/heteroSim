@@ -197,6 +197,10 @@ struct Config {
   double freq_ghz = 2.1;
   // ---- v2.0 HeteroSim-Cycle (gem5 / GPGPU-Sim parity) knobs (0 = off = exact v1.8 fast mode)
   bool backend_serial = false;  // true = force serial CpuBackend::advance (for A/B bit-exact checks)
+  // ---- Layer 2 opt-in controlled <=1% micro-loss acceleration (ALL default OFF -> 100% bit-exact)
+  bool steady_early_stop = false;    // M1: steady-state loop/window early stop
+  uint32_t adaptive_xcd_scale = 1;   // M2: representative XCD reduction factor (1, 2, 4, 8)
+  double fast_window_mult = 1.0;     // M4: fast window multiplier (1.0 <= mult <= 2.0)
   int cycle_mode = 0;           // 1 = 6-stage cycle-accurate CU pipeline + Operand Collector + RAW/WAW scoreboard
   int rf_banks = 4;             // per-SIMD VGPR/AGPR register file banks (CDNA3/4 = 4 banks)
   int oc_units = 16;            // per-CU Operand Collector units (GPGPU-Sim opndcoll_rfu_t)
@@ -275,6 +279,11 @@ struct Config {
     if (xgmi_en && xgmi_prop_lat <= 0) err("xgmi_prop_lat must be > 0 when xgmi_en=1");
     if (xgmi_en && xgmi_credits > kMaxXgmiCredits) warn("xgmi_credits exceeds kMaxXgmiCredits (512) and will be clamped");
     if (l2_mshr && l2_channels <= 0) warn("l2_mshr=1 with l2_channels=0 (per-set serialization)");
+    if (adaptive_xcd_scale != 1u && adaptive_xcd_scale != 2u &&
+        adaptive_xcd_scale != 4u && adaptive_xcd_scale != 8u)
+      err("adaptive_xcd_scale must be one of 1, 2, 4, 8");
+    if (!(fast_window_mult >= 1.0 && fast_window_mult <= 2.0))
+      err("fast_window_mult must satisfy 1.0 <= mult <= 2.0");
     return ok;
   }
   HSIM_HD uint32_t min_arrival(int s) const {
@@ -347,6 +356,36 @@ struct AddrRegion {
 };
 
 #ifndef __CUDACC__
+struct Layer2Disclosure {
+  std::string layer = "L1";
+  std::string code;
+  std::string kind = "approximation";  // "approximation" | "fallback"
+  std::string policy;                  // "M1" | "M2" | "M4"
+  std::string summary;
+  std::string source;
+  double error_budget_pct = 1.0;
+  std::string skip_reason;
+  bool fallback_triggered = false;
+  // M1 metrics
+  bool has_m1_metrics = false;
+  uint64_t sampled_iters = 0;
+  uint64_t total_iters = 0;
+  double cv_max = 0.0;
+  uint64_t extrapolated_cycles = 0;
+  uint64_t saved_cycles = 0;
+  // M2 metrics
+  bool has_m2_metrics = false;
+  uint32_t scale = 1;
+  uint32_t active_xcds = 0;
+  uint32_t orig_xcds = 0;
+  // M4 metrics
+  bool has_m4_metrics = false;
+  double fast_window_mult = 1.0;
+  uint64_t fast_windows = 0;
+  uint64_t exact_windows = 0;
+  uint64_t fallback_to_1x_events = 0;
+};
+
 struct TraceHeader {
   uint32_t schema_ver = 0;   // 0 = no HEADER line seen; >=1 when present
   uint32_t grid = 0;
