@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -53,6 +54,45 @@ inline void apply_mem_modifier(const std::string& s, uint32_t& stride, uint8_t& 
   else if (s == "sc0") flags |= MEM_SC0;
   else if (s == "sc1") flags |= MEM_SC1;
   else if (s.rfind("stride=", 0) == 0) stride = (uint32_t)parse_i32(s.substr(7));
+}
+
+inline void parse_mem_pattern(const std::string& raw, MemPattern& out_pat, uint8_t& out_k) {
+  out_pat = PAT_COALESCED;
+  out_k = 0;
+  if (raw == "strided") { out_pat = PAT_STRIDED; return; }
+  if (raw == "broadcast") { out_pat = PAT_BROADCAST; return; }
+  if (raw == "gather") { out_pat = PAT_GATHER; out_k = 0; return; }
+  if (raw.rfind("gather(", 0) == 0) {
+    size_t rp = raw.find(')');
+    std::string num = (rp == std::string::npos) ? raw.substr(7) : raw.substr(7, rp - 7);
+    int k = parse_i32(num);
+    out_pat = PAT_GATHER;
+    out_k = (uint8_t)std::max(1, std::min(63, k));
+    return;
+  }
+  if (raw.rfind("gather:", 0) == 0) {
+    int k = parse_i32(raw.substr(7));
+    out_pat = PAT_GATHER;
+    out_k = (uint8_t)std::max(1, std::min(63, k));
+    return;
+  }
+}
+
+inline void parse_header_kv(std::istringstream& iss, TraceHeader& hdr) {
+  if (hdr.schema_ver == 0) hdr.schema_ver = 1;
+  std::string kv;
+  while (iss >> kv) {
+    if (kv.rfind("schema_ver=", 0) == 0) hdr.schema_ver = (uint32_t)std::max(1, parse_i32(kv.substr(11)));
+    else if (kv.rfind("arch=", 0) == 0) hdr.arch = kv.substr(5);
+    else if (kv.rfind("name=", 0) == 0) hdr.name = kv.substr(5);
+    else if (kv.rfind("grid=", 0) == 0) hdr.grid = (uint32_t)std::max(0, parse_i32(kv.substr(5)));
+    else if (kv.rfind("block=", 0) == 0) hdr.block = (uint32_t)std::max(0, parse_i32(kv.substr(6)));
+    else if (kv.rfind("waves_per_wg=", 0) == 0) {
+      int w = std::max(0, parse_i32(kv.substr(13)));
+      if (hdr.block == 0 && w > 0) hdr.block = (uint32_t)(w * 64);
+    } else if (kv.rfind("gpus=", 0) == 0) hdr.gpus = (uint32_t)std::max(0, parse_i32(kv.substr(5)));
+    else if (kv.rfind("k_tile_scale=", 0) == 0) hdr.k_tile_scale = std::max(0.0, std::strtod(kv.substr(13).c_str(), nullptr));
+  }
 }
 
 inline MemDomain parse_mem_domain(const std::string& s) {
@@ -129,7 +169,296 @@ inline uint8_t parse_atomic_dtype(const std::string& s) {
   return ADT_I32;
 }
 
-inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgroup>& grid, int gpu_shift = 40) {
+// ------------------------------------------------------------------ .htrb compact binary codec
+inline bool save_htrb_trace(const std::string& path, const std::vector<Workgroup>& grid,
+                            const TraceHeader* hdr = nullptr) {
+  std::ofstream ofs(path, std::ios::binary);
+  if (!ofs.is_open()) {
+    std::fprintf(stderr, "failed to open .htrb for writing: %s\n", path.c_str());
+    return false;
+  }
+  auto wr_raw = [&](const void* p, size_t n) {
+    if (n > 0) ofs.write(reinterpret_cast<const char*>(p), (std::streamsize)n);
+  };
+  auto wr_u8  = [&](uint8_t v)  { wr_raw(&v, 1); };
+  auto wr_u16 = [&](uint16_t v) { wr_raw(&v, 2); };
+  auto wr_u32 = [&](uint32_t v) { wr_raw(&v, 4); };
+  auto wr_i32 = [&](int32_t v)  { wr_raw(&v, 4); };
+  auto wr_f64 = [&](double v)   { wr_raw(&v, 8); };
+  auto wr_str = [&](const std::string& s) {
+    uint32_t n = (uint32_t)s.size();
+    wr_u32(n);
+    if (n > 0) wr_raw(s.data(), n);
+  };
+  auto wr_addr_table_map = [&](const std::unordered_map<uint32_t, std::vector<uint64_t>>& tbl) {
+    wr_u32((uint32_t)tbl.size());
+    for (const auto& kv : tbl) {
+      wr_u32(kv.first);
+      wr_u32((uint32_t)kv.second.size());
+      if (!kv.second.empty()) wr_raw(kv.second.data(), kv.second.size() * sizeof(uint64_t));
+    }
+  };
+
+  // Deduplicate shared WaveTemplate pointers and OP_PHASE names.
+  std::vector<const WaveTemplate*> tmpls;
+  std::unordered_map<const WaveTemplate*, int32_t> tmpl_id;
+  std::vector<std::string> phase_names;
+  std::unordered_map<uint32_t, uint32_t> phase_to_local;
+  auto reg_phase = [&](uint32_t pid) -> uint32_t {
+    auto it = phase_to_local.find(pid);
+    if (it != phase_to_local.end()) return it->second;
+    uint32_t lid = (uint32_t)phase_names.size();
+    phase_to_local[pid] = lid;
+    phase_names.push_back(phase_name((int)pid));
+    return lid;
+  };
+  auto scan_insts_phases = [&](const std::vector<Inst>& vec) {
+    for (const auto& ins : vec)
+      if (ins.op == OP_PHASE) reg_phase(ins.aux);
+  };
+  for (const auto& wg : grid) {
+    for (const auto& tp : wg.wave_tmpls) {
+      if (tp && tmpl_id.find(tp.get()) == tmpl_id.end()) {
+        tmpl_id[tp.get()] = (int32_t)tmpls.size();
+        tmpls.push_back(tp.get());
+        scan_insts_phases(tp->insts);
+      }
+    }
+    for (const auto& wv : wg.waves) scan_insts_phases(wv);
+  }
+  auto wr_insts = [&](const std::vector<Inst>& vec) {
+    wr_u32((uint32_t)vec.size());
+    if (vec.empty()) return;
+    bool has_phase = false;
+    for (const auto& ins : vec) if (ins.op == OP_PHASE) { has_phase = true; break; }
+    if (!has_phase) {
+      wr_raw(vec.data(), vec.size() * sizeof(Inst));
+    } else {
+      std::vector<Inst> tmp = vec;
+      for (auto& ins : tmp) if (ins.op == OP_PHASE) ins.aux = reg_phase(ins.aux);
+      wr_raw(tmp.data(), tmp.size() * sizeof(Inst));
+    }
+  };
+
+  // Magic + version + flags
+  static constexpr char kMagic[4] = {'H', 'T', 'R', 'B'};
+  wr_raw(kMagic, 4);
+  wr_u16(1u);
+  const uint16_t flags = (hdr && hdr->schema_ver > 0) ? 1u : 0u;
+  wr_u16(flags);
+  if (flags & 1u) {
+    wr_u32(hdr->schema_ver);
+    wr_u32(hdr->grid);
+    wr_u32(hdr->block);
+    wr_u32(hdr->gpus);
+    wr_f64(hdr->k_tile_scale);
+    wr_str(hdr->arch);
+    wr_str(hdr->name);
+    wr_u32((uint32_t)hdr->regions.size());
+    if (!hdr->regions.empty()) wr_raw(hdr->regions.data(), hdr->regions.size() * sizeof(AddrRegion));
+  }
+
+  // Phase string table
+  wr_u32((uint32_t)phase_names.size());
+  for (const auto& pn : phase_names) wr_str(pn);
+
+  // Templates table
+  wr_u32((uint32_t)tmpls.size());
+  for (const WaveTemplate* tp : tmpls) {
+    wr_insts(tp->insts);
+    wr_u32((uint32_t)tp->exts.size());
+    if (!tp->exts.empty()) wr_raw(tp->exts.data(), tp->exts.size() * sizeof(InstExt));
+    wr_u32((uint32_t)tp->addr_grps.size());
+    if (!tp->addr_grps.empty()) wr_raw(tp->addr_grps.data(), tp->addr_grps.size());
+    wr_addr_table_map(tp->addr_tables);
+  }
+
+  // Workgroups
+  wr_u32((uint32_t)grid.size());
+  for (const auto& wg : grid) {
+    wr_i32(wg.target_gpu);
+    wr_i32(wg.target_xcd);
+    wr_i32(wg.vgprs_per_wave);
+    wr_i32(wg.sgprs_per_wave);
+    wr_i32(wg.lds_bytes);
+    wr_i32(wg.granularity_coarse);
+    wr_f64(wg.io_scale);
+    const uint32_t nw = (uint32_t)wg.num_waves();
+    wr_u32(nw);
+    for (uint32_t k = 0; k < nw; ++k) {
+      const bool is_tmpl = (k < wg.wave_tmpls.size() && wg.wave_tmpls[k] != nullptr);
+      wr_u8(is_tmpl ? 1u : 0u);
+      if (is_tmpl) {
+        wr_i32(tmpl_id[wg.wave_tmpls[k].get()]);
+        WaveBinding wb = wg.wave_binding(k);
+        wr_raw(&wb, sizeof(WaveBinding));
+      } else {
+        wr_insts(wg.waves[k]);
+        const std::vector<InstExt> empty_ext;
+        const auto& ext = (k < wg.wave_exts.size()) ? wg.wave_exts[k] : empty_ext;
+        wr_u32((uint32_t)ext.size());
+        if (!ext.empty()) wr_raw(ext.data(), ext.size() * sizeof(InstExt));
+      }
+      const std::vector<uint64_t> empty_va;
+      const auto& vas = (k < wg.wave_addrs.size()) ? wg.wave_addrs[k] : empty_va;
+      wr_u32((uint32_t)vas.size());
+      if (!vas.empty()) wr_raw(vas.data(), vas.size() * sizeof(uint64_t));
+      const std::unordered_map<uint32_t, std::vector<uint64_t>> empty_tbl;
+      const auto& tbl = (k < wg.wave_addr_tables.size()) ? wg.wave_addr_tables[k] : empty_tbl;
+      wr_addr_table_map(tbl);
+    }
+  }
+  ofs.flush();
+  return ofs.good();
+}
+
+inline bool load_htrb_trace(const std::string& path, std::vector<Workgroup>& grid,
+                            TraceHeader* out_header = nullptr) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) {
+    std::fprintf(stderr, "failed to open .htrb trace: %s\n", path.c_str());
+    return false;
+  }
+  grid.clear();
+  auto rd_raw = [&](void* p, size_t n) -> bool {
+    if (n == 0) return true;
+    ifs.read(reinterpret_cast<char*>(p), (std::streamsize)n);
+    return ifs.good();
+  };
+  auto rd_u8  = [&](uint8_t& v)  { return rd_raw(&v, 1); };
+  auto rd_u16 = [&](uint16_t& v) { return rd_raw(&v, 2); };
+  auto rd_u32 = [&](uint32_t& v) { return rd_raw(&v, 4); };
+  auto rd_i32 = [&](int32_t& v)  { return rd_raw(&v, 4); };
+  auto rd_f64 = [&](double& v)   { return rd_raw(&v, 8); };
+  auto rd_str = [&](std::string& s) -> bool {
+    uint32_t n = 0;
+    if (!rd_u32(n)) return false;
+    s.resize(n);
+    return n == 0 || rd_raw(&s[0], n);
+  };
+  auto rd_addr_table_map = [&](std::unordered_map<uint32_t, std::vector<uint64_t>>& tbl) -> bool {
+    uint32_t nt = 0;
+    if (!rd_u32(nt)) return false;
+    tbl.clear();
+    for (uint32_t i = 0; i < nt; ++i) {
+      uint32_t pc = 0, nv = 0;
+      if (!rd_u32(pc) || !rd_u32(nv)) return false;
+      std::vector<uint64_t> v(nv);
+      if (nv > 0 && !rd_raw(v.data(), (size_t)nv * sizeof(uint64_t))) return false;
+      tbl[pc] = std::move(v);
+    }
+    return true;
+  };
+
+  char magic[4] = {};
+  uint16_t ver = 0, flags = 0;
+  if (!rd_raw(magic, 4) || std::memcmp(magic, "HTRB", 4) != 0 || !rd_u16(ver) || !rd_u16(flags)) {
+    std::fprintf(stderr, "invalid .htrb header in %s\n", path.c_str());
+    return false;
+  }
+  if (ver != 1u) {
+    std::fprintf(stderr, "unsupported .htrb version %u in %s\n", (unsigned)ver, path.c_str());
+    return false;
+  }
+  TraceHeader hdr;
+  if (flags & 1u) {
+    uint32_t nr = 0;
+    if (!rd_u32(hdr.schema_ver) || !rd_u32(hdr.grid) || !rd_u32(hdr.block) || !rd_u32(hdr.gpus) ||
+        !rd_f64(hdr.k_tile_scale) || !rd_str(hdr.arch) || !rd_str(hdr.name) || !rd_u32(nr)) return false;
+    hdr.regions.resize(nr);
+    if (nr > 0 && !rd_raw(hdr.regions.data(), (size_t)nr * sizeof(AddrRegion))) return false;
+  }
+  if (out_header) *out_header = hdr;
+
+  uint32_t n_phases = 0;
+  if (!rd_u32(n_phases)) return false;
+  std::vector<uint32_t> phase_map(n_phases, 0u);
+  for (uint32_t i = 0; i < n_phases; ++i) {
+    std::string pn;
+    if (!rd_str(pn)) return false;
+    phase_map[i] = intern_phase(pn);
+  }
+  auto remap_phases = [&](std::vector<Inst>& vec) {
+    for (auto& ins : vec) {
+      if (ins.op == OP_PHASE && ins.aux < phase_map.size()) ins.aux = phase_map[ins.aux];
+    }
+  };
+
+  uint32_t n_tmpls = 0;
+  if (!rd_u32(n_tmpls)) return false;
+  std::vector<std::shared_ptr<WaveTemplate>> tmpls(n_tmpls);
+  for (uint32_t i = 0; i < n_tmpls; ++i) {
+    auto wt = std::make_shared<WaveTemplate>();
+    uint32_t ni = 0, ne = 0, ng = 0;
+    if (!rd_u32(ni)) return false;
+    wt->insts.resize(ni);
+    if (ni > 0 && !rd_raw(wt->insts.data(), (size_t)ni * sizeof(Inst))) return false;
+    remap_phases(wt->insts);
+    if (!rd_u32(ne)) return false;
+    wt->exts.resize(ne);
+    if (ne > 0 && !rd_raw(wt->exts.data(), (size_t)ne * sizeof(InstExt))) return false;
+    if (!rd_u32(ng)) return false;
+    wt->addr_grps.resize(ng);
+    if (ng > 0 && !rd_raw(wt->addr_grps.data(), ng)) return false;
+    if (!rd_addr_table_map(wt->addr_tables)) return false;
+    tmpls[i] = std::move(wt);
+  }
+
+  uint32_t n_wgs = 0;
+  if (!rd_u32(n_wgs)) return false;
+  grid.reserve(n_wgs);
+  for (uint32_t wi = 0; wi < n_wgs; ++wi) {
+    Workgroup wg;
+    uint32_t nw = 0;
+    if (!rd_i32(wg.target_gpu) || !rd_i32(wg.target_xcd) || !rd_i32(wg.vgprs_per_wave) ||
+        !rd_i32(wg.sgprs_per_wave) || !rd_i32(wg.lds_bytes) || !rd_i32(wg.granularity_coarse) ||
+        !rd_f64(wg.io_scale) || !rd_u32(nw)) return false;
+    wg.waves.resize(nw);
+    wg.wave_exts.resize(nw);
+    wg.wave_addrs.resize(nw);
+    wg.wave_addr_tables.resize(nw);
+    bool any_tmpl = false;
+    for (uint32_t k = 0; k < nw; ++k) {
+      uint8_t is_tmpl = 0;
+      if (!rd_u8(is_tmpl)) return false;
+      if (is_tmpl) {
+        if (!any_tmpl) { wg.wave_tmpls.resize(nw); wg.wave_bindings.resize(nw); any_tmpl = true; }
+        int32_t tid = -1;
+        if (!rd_i32(tid) || tid < 0 || (uint32_t)tid >= n_tmpls) return false;
+        wg.wave_tmpls[k] = tmpls[(uint32_t)tid];
+        if (!rd_raw(&wg.wave_bindings[k], sizeof(WaveBinding))) return false;
+      } else {
+        uint32_t ni = 0, ne = 0;
+        if (!rd_u32(ni)) return false;
+        wg.waves[k].resize(ni);
+        if (ni > 0 && !rd_raw(wg.waves[k].data(), (size_t)ni * sizeof(Inst))) return false;
+        remap_phases(wg.waves[k]);
+        if (!rd_u32(ne)) return false;
+        wg.wave_exts[k].resize(ne);
+        if (ne > 0 && !rd_raw(wg.wave_exts[k].data(), (size_t)ne * sizeof(InstExt))) return false;
+      }
+      uint32_t nva = 0;
+      if (!rd_u32(nva)) return false;
+      wg.wave_addrs[k].resize(nva);
+      if (nva > 0 && !rd_raw(wg.wave_addrs[k].data(), (size_t)nva * sizeof(uint64_t))) return false;
+      if (!rd_addr_table_map(wg.wave_addr_tables[k])) return false;
+    }
+    grid.push_back(std::move(wg));
+  }
+  return !grid.empty();
+}
+
+inline bool file_is_htrb(const std::string& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) return false;
+  char magic[4] = {};
+  ifs.read(magic, 4);
+  return ifs.gcount() == 4 && std::memcmp(magic, "HTRB", 4) == 0;
+}
+
+inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgroup>& grid, int gpu_shift = 40,
+                                    TraceHeader* out_header = nullptr) {
+  if (file_is_htrb(path)) return load_htrb_trace(path, grid, out_header);
   std::ifstream ifs(path);
   if (!ifs.is_open()) {
     std::fprintf(stderr, "failed to open trace: %s\n", path.c_str());
@@ -158,7 +487,9 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
   std::vector<InstExt> cur_wave_exts;
   std::vector<uint8_t> cur_wave_grps;
   std::vector<uint64_t> cur_wave_addrs;
+  std::unordered_map<uint32_t, std::vector<uint64_t>> cur_wave_addr_tables;
   std::vector<AddrRegion> regions;
+  TraceHeader hdr;
   std::vector<LoopFrame> loop_stack;
   std::unordered_map<std::string, size_t> labels;
   std::vector<PendingFixup> fixups;
@@ -186,7 +517,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
     if (!(iss >> tok)) continue;
 
     if (tok == "HEADER") {
-      // Optional trace-level metadata line (e.g. `HEADER waves_per_wg=8`)
+      parse_header_kv(iss, hdr);
       continue;
     } else if (tok == "REGION") {
       // REGION <base> <size> [domain=<local|xgmi|rdma|host|sharp>] [gpu=<g>]
@@ -210,6 +541,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
       cur_wave_exts.clear();
       cur_wave_grps.clear();
       cur_wave_addrs.clear();
+      cur_wave_addr_tables.clear();
       loop_stack.clear();
       labels.clear();
       fixups.clear();
@@ -230,6 +562,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
         wt->insts = std::move(cur_wave);
         wt->exts = std::move(cur_wave_exts);
         wt->addr_grps = std::move(cur_wave_grps);
+        wt->addr_tables = std::move(cur_wave_addr_tables);
         templates[cur_template_name] = std::move(wt);
       }
       in_template = false;
@@ -315,6 +648,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
         cur_wg.waves.emplace_back();
         cur_wg.wave_exts.emplace_back();
         cur_wg.wave_addrs.emplace_back();
+        cur_wg.wave_addr_tables.emplace_back();
       }
     } else if (tok == "WG") {
       if (in_wg) {
@@ -336,7 +670,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
       if (in_wg && !cur_wg.empty_waves()) grid.push_back(std::move(cur_wg));
       in_wg = false;
     } else if (tok == "WAVE") {
-      in_wave = true; cur_wave.clear(); cur_wave_exts.clear(); cur_wave_addrs.clear();
+      in_wave = true; cur_wave.clear(); cur_wave_exts.clear(); cur_wave_addrs.clear(); cur_wave_addr_tables.clear();
       loop_stack.clear(); labels.clear(); fixups.clear();
     } else if (tok == "ENDWAVE") {
       if (in_wave) {
@@ -360,6 +694,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           cur_wg.waves.push_back(std::move(cur_wave));
           cur_wg.wave_exts.push_back(std::move(cur_wave_exts));
           cur_wg.wave_addrs.push_back(std::move(cur_wave_addrs));
+          cur_wg.wave_addr_tables.push_back(std::move(cur_wave_addr_tables));
         }
       }
       in_wave = false;
@@ -452,6 +787,23 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
         ins.aux = branch_aux(0, mode);
         fixups.push_back(PendingFixup{cur_wave.size(), a1, mode});
         emit(ins);
+      } else if (tok == "ADDRTABLE") {
+        // ADDRTABLE pc=<hex> [peer=<gpu>] <addr0> <addr1> ...
+        uint32_t tbl_pc = 0;
+        int tbl_peer = -1;
+        std::vector<uint64_t> tbl_addrs;
+        std::string a_tok;
+        while (iss >> a_tok) {
+          if (a_tok.rfind("pc=", 0) == 0) { tbl_pc = (uint32_t)parse_u64(a_tok.substr(3)); continue; }
+          if (a_tok.rfind("peer=", 0) == 0) { tbl_peer = parse_i32(a_tok.substr(5)); continue; }
+          uint64_t a = parse_u64(a_tok);
+          if (tbl_peer >= 0) {
+            const uint64_t va_mask = (gpu_shift >= 64) ? ~0ull : ((1ull << gpu_shift) - 1ull);
+            a = ((uint64_t)(uint32_t)tbl_peer << gpu_shift) | (a & va_mask);
+          }
+          tbl_addrs.push_back(a);
+        }
+        if (!tbl_addrs.empty()) cur_wave_addr_tables[tbl_pc] = std::move(tbl_addrs);
       } else if (tok == "ADDRSTREAM") {
         std::string a_tok;
         int stream_peer = -1;
@@ -503,6 +855,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
       } else if (tok == "LD" || tok == "ATOMIC") {
         ins.op = (tok == "LD") ? OP_LD : OP_ATOMIC;
         uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0; int peer = -1;
+        MemPattern pat = PAT_COALESCED; uint8_t gk = 0;
         bool explicit_vc = false;
         InstExt ext;
         bool need_ext = (tok == "ATOMIC");
@@ -515,6 +868,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4)))); continue; }
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
           else if (extra.rfind("domain=", 0) == 0) { ins.set_domain(parse_mem_domain(extra.substr(7))); continue; }
+          else if (extra.rfind("pattern=", 0) == 0) { parse_mem_pattern(extra.substr(8), pat, gk); continue; }
           else if (extra.rfind("op=", 0) == 0) { ext.atomic_op = parse_atomic_op(extra.substr(3)); need_ext = true; continue; }
           else if (extra.rfind("dtype=", 0) == 0) { ext.atomic_dtype = parse_atomic_dtype(extra.substr(6)); need_ext = true; continue; }
           else if (extra.rfind("scope=", 0) == 0) {
@@ -534,13 +888,14 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
         }
         if (ins.op == OP_ATOMIC && ext.atomic_scope == ASCOPE_SYSTEM) flags |= MEM_SC1;
         if (need_ext) attach_ext(ins, ext);
-        ins.aux = mem_aux(stride, flags);
+        ins.aux = mem_aux(stride, flags, (uint8_t)pat, gk);
         apply_region_and_domain(ins, peer, explicit_vc, regions, gpu_shift);
         apply_peer_inst(ins, peer, gpu_shift);
         emit(ins, grp);
       } else if (tok == "ST") {
         ins.op = OP_ST;
         uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0; int peer = -1;
+        MemPattern pat = PAT_COALESCED; uint8_t gk = 0;
         bool explicit_vc = false;
         InstExt ext;
         bool need_ext = false;
@@ -553,6 +908,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4)))); continue; }
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
           else if (extra.rfind("domain=", 0) == 0) { ins.set_domain(parse_mem_domain(extra.substr(7))); continue; }
+          else if (extra.rfind("pattern=", 0) == 0) { parse_mem_pattern(extra.substr(8), pat, gk); continue; }
           else if (extra.rfind("signal=", 0) == 0) { ext.has_explicit_signal = 1; ext.sdma_signal_val = parse_u64(extra.substr(7)); need_ext = true; continue; }
           else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "bulk") ? 1u : 0u); explicit_vc = true; continue; }
           else if (extra == "glc") { flags |= MEM_SC0; continue; }
@@ -563,13 +919,14 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           else if (reg_idx == 1) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
         }
         if (need_ext) attach_ext(ins, ext);
-        ins.aux = mem_aux(stride, flags);
+        ins.aux = mem_aux(stride, flags, (uint8_t)pat, gk);
         apply_region_and_domain(ins, peer, explicit_vc, regions, gpu_shift);
         apply_peer_inst(ins, peer, gpu_shift);
         emit(ins, grp);
       } else if (tok == "ASYNC") {
         ins.op = OP_CP_ASYNC;
         uint32_t stride = 1; uint8_t flags = MEM_NONE; uint8_t grp = 0; int peer = -1;
+        MemPattern pat = PAT_COALESCED; uint8_t gk = 0;
         bool explicit_vc = false;
         InstExt ext;
         bool need_ext = false;
@@ -581,6 +938,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4)))); continue; }
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
           else if (extra.rfind("domain=", 0) == 0) { ins.set_domain(parse_mem_domain(extra.substr(7))); continue; }
+          else if (extra.rfind("pattern=", 0) == 0) { parse_mem_pattern(extra.substr(8), pat, gk); continue; }
           else if (extra.rfind("signal=", 0) == 0) { ext.has_explicit_signal = 1; ext.sdma_signal_val = parse_u64(extra.substr(7)); need_ext = true; continue; }
           else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "bulk") ? 1u : 0u); explicit_vc = true; continue; }
           else if (extra == "glc") { flags |= MEM_SC0; continue; }
@@ -589,7 +947,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           else if (is_mem_modifier(extra)) apply_mem_modifier(extra, stride, flags);
         }
         if (need_ext) attach_ext(ins, ext);
-        ins.aux = mem_aux(stride, flags);
+        ins.aux = mem_aux(stride, flags, (uint8_t)pat, gk);
         apply_region_and_domain(ins, peer, explicit_vc, regions, gpu_shift);
         apply_peer_inst(ins, peer, gpu_shift);
         emit(ins, grp);
@@ -597,17 +955,19 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
         ins.op = (tok == "LDS_ATOMIC") ? OP_LDS_ATOMIC : OP_LDS;
         uint32_t stride = 1;
         LdsWidth lw = LDS_B32;
+        MemPattern pat = PAT_COALESCED; uint8_t gk = 0;
         if (iss >> a1) stride = (uint32_t)parse_i32(a1);
         int reg_idx = 0;
         std::string extra;
         while (iss >> extra) {
           if (apply_cycle_attr(ins, extra)) continue;
+          if (extra.rfind("pattern=", 0) == 0) { parse_mem_pattern(extra.substr(8), pat, gk); continue; }
           if (extra == "b32" || extra == "b64" || extra == "r128" || extra == "w128") { lw = parse_lds_width(extra); continue; }
           if (reg_idx == 0) { ins.dst = (int16_t)parse_i32(extra); ++reg_idx; }
           else if (reg_idx == 1) { ins.src0 = (int16_t)parse_i32(extra); ++reg_idx; }
           else if (reg_idx == 2) { ins.src1 = (int16_t)parse_i32(extra); ++reg_idx; }
         }
-        ins.aux = lds_aux(stride, lw);
+        ins.aux = lds_aux(stride, lw, (uint8_t)pat, gk);
         emit(ins);
       } else if (tok == "SDMA") {
         // SDMA <src_addr> <dst_addr> <nbytes> [peer=<gpu>] [grp=0..7] [domain=<...>] [signal=<addr>[:<value>]]
@@ -876,33 +1236,220 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
     std::fprintf(stderr, "WARN: %s: unclosed WG at EOF\n", path.c_str());
     if (!cur_wg.empty_waves()) grid.push_back(std::move(cur_wg));
   }
+  hdr.regions = regions;
+  if (out_header) *out_header = hdr;
   return !grid.empty();
 }
 
 // P1-1: in-process parse cache keyed by (path, size, mtime, gpu_shift). Returns a copy of the parsed
 // grid so callers keep full ownership; the cached copy is never mutated. Capped to avoid growth when
 // a manifest references many distinct traces.
-inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid, int gpu_shift = 40) {
+inline bool load_htr_trace(const std::string& path, std::vector<Workgroup>& grid, int gpu_shift = 40,
+                           TraceHeader* out_header = nullptr) {
+  struct CachedTrace { std::vector<Workgroup> grid; TraceHeader hdr; };
   struct stat st {};
-  if (::stat(path.c_str(), &st) != 0) return load_htr_trace_uncached(path, grid, gpu_shift);
+  if (::stat(path.c_str(), &st) != 0) return load_htr_trace_uncached(path, grid, gpu_shift, out_header);
   using Key = std::tuple<std::string, long long, long long, int>;
   static std::mutex mu;
-  static std::map<Key, std::vector<Workgroup>> cache;
+  static std::map<Key, CachedTrace> cache;
   const Key key(path, (long long)st.st_size, (long long)st.st_mtime, gpu_shift);
   {
     std::lock_guard<std::mutex> lk(mu);
     auto it = cache.find(key);
-    if (it != cache.end()) { grid = it->second; return !grid.empty(); }
+    if (it != cache.end()) {
+      grid = it->second.grid;
+      if (out_header) *out_header = it->second.hdr;
+      return !grid.empty();
+    }
   }
   std::vector<Workgroup> parsed;
-  if (!load_htr_trace_uncached(path, parsed, gpu_shift)) { grid.clear(); return false; }
+  TraceHeader hdr;
+  if (!load_htr_trace_uncached(path, parsed, gpu_shift, &hdr)) { grid.clear(); return false; }
   {
     std::lock_guard<std::mutex> lk(mu);
     if (cache.size() >= 32) cache.erase(cache.begin());
-    cache[key] = parsed;
+    cache[key] = CachedTrace{parsed, hdr};
   }
   grid = std::move(parsed);
+  if (out_header) *out_header = hdr;
   return !grid.empty();
+}
+
+// P1 multi-kernel orchestration loader: detects top-level `KERNEL` directive and parses
+// `HEADER / REGION / TEMPLATE / STREAM / KERNEL ... [ENDKERNEL] / EVENT_RECORD / EVENT_WAIT`
+// into a vector of KernelDispatch ready for `Sim::run_lockstep()`.
+// Returns false if the file is a normal single-kernel `.htr` or binary `.htrb`.
+inline bool load_htr_program(const std::string& path, std::vector<KernelDispatch>& out_kernels,
+                             TraceHeader* out_header = nullptr, int gpu_shift = 40) {
+  if (file_is_htrb(path)) return false;
+  std::ifstream probe(path);
+  if (!probe.is_open()) return false;
+  bool has_kernel = false;
+  std::string pline;
+  while (std::getline(probe, pline)) {
+    auto hash = pline.find('#');
+    if (hash != std::string::npos) pline.resize(hash);
+    std::istringstream pss(pline);
+    std::string tok;
+    if ((pss >> tok) && tok == "KERNEL") { has_kernel = true; break; }
+  }
+  if (!has_kernel) return false;
+
+  std::string base_dir;
+  const size_t sl = path.find_last_of("/\\");
+  if (sl != std::string::npos) base_dir = path.substr(0, sl + 1);
+  auto resolve_path = [&](const std::string& p) -> std::string {
+    if (p.empty() || p[0] == '/' || base_dir.empty()) return p;
+    std::ifstream chk(p);
+    if (chk.is_open()) return p;
+    return base_dir + p;
+  };
+
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) return false;
+  out_kernels.clear();
+
+  TraceHeader hdr;
+  std::vector<AddrRegion> regions;
+  std::string cur_stream = "default";
+  std::unordered_map<std::string, std::vector<std::string>> pending_waits;
+  std::unordered_map<std::string, int> last_kernel_on_stream;
+  std::vector<std::string> preamble_lines;  // HEADER/REGION/TEMPLATE shared across inline KERNEL blocks
+  bool in_preamble_tmpl = false;
+  bool in_kernel_block = false;
+  KernelDispatch cur_kd;
+  std::vector<std::string> cur_kernel_lines;
+
+  auto flush_inline_kernel = [&]() -> bool {
+    if (!in_kernel_block) return true;
+    in_kernel_block = false;
+    // Materialize preamble + kernel block into a temp file via unique string path? Avoid disk churn:
+    // write to a uniquely named temporary file in /tmp and parse with load_htr_trace_uncached.
+    static std::atomic<uint64_t> tmp_seq{0};
+    const std::string tmp_path = "/tmp/hsim_prog_k_" + std::to_string((unsigned long long)getpid()) +
+                                 "_" + std::to_string((unsigned long long)tmp_seq.fetch_add(1)) + ".htr";
+    {
+      std::ofstream ofs(tmp_path);
+      if (!ofs.is_open()) return false;
+      for (const auto& l : preamble_lines) ofs << l << "\n";
+      for (const auto& l : cur_kernel_lines) ofs << l << "\n";
+    }
+    const bool ok = load_htr_trace_uncached(tmp_path, cur_kd.grid, gpu_shift);
+    std::remove(tmp_path.c_str());
+    cur_kernel_lines.clear();
+    if (!ok) {
+      std::fprintf(stderr, "ERROR: failed to parse inline KERNEL '%s' in %s\n", cur_kd.name.c_str(), path.c_str());
+      return false;
+    }
+    const int kidx = (int)out_kernels.size();
+    last_kernel_on_stream[cur_kd.stream] = kidx;
+    out_kernels.push_back(std::move(cur_kd));
+    return true;
+  };
+
+  std::string raw;
+  while (std::getline(ifs, raw)) {
+    std::string line = raw;
+    auto hash = line.find('#');
+    if (hash != std::string::npos) line.resize(hash);
+    std::istringstream iss(line);
+    std::string tok;
+    if (!(iss >> tok)) continue;
+
+    if (in_kernel_block) {
+      if (tok == "ENDKERNEL") {
+        if (!flush_inline_kernel()) return false;
+      } else {
+        cur_kernel_lines.push_back(raw);
+      }
+      continue;
+    }
+
+    if (in_preamble_tmpl) {
+      preamble_lines.push_back(raw);
+      if (tok == "ENDTEMPLATE") in_preamble_tmpl = false;
+      continue;
+    }
+
+    if (tok == "HEADER") {
+      parse_header_kv(iss, hdr);
+      preamble_lines.push_back(raw);
+    } else if (tok == "REGION") {
+      AddrRegion reg;
+      std::string a1, a2, kv;
+      if (iss >> a1) reg.base = parse_u64(a1);
+      if (iss >> a2) reg.size = parse_u64(a2);
+      while (iss >> kv) {
+        if (kv.rfind("domain=", 0) == 0) reg.domain = (uint8_t)parse_mem_domain(kv.substr(7));
+        else if (kv.rfind("gpu=", 0) == 0) reg.gpu = (int16_t)parse_i32(kv.substr(4));
+      }
+      if (reg.size > 0) regions.push_back(reg);
+      preamble_lines.push_back(raw);
+    } else if (tok == "TEMPLATE") {
+      in_preamble_tmpl = true;
+      preamble_lines.push_back(raw);
+    } else if (tok == "STREAM") {
+      if (iss >> cur_stream) { /* switch current default stream */ }
+    } else if (tok == "EVENT_WAIT") {
+      std::string ev, kv, st = cur_stream;
+      if (iss >> ev) {
+        while (iss >> kv) {
+          if (kv.rfind("stream=", 0) == 0) st = kv.substr(7);
+        }
+        pending_waits[st].push_back(ev);
+      }
+    } else if (tok == "EVENT_RECORD") {
+      std::string ev, kv, st = cur_stream;
+      if (iss >> ev) {
+        while (iss >> kv) {
+          if (kv.rfind("stream=", 0) == 0) st = kv.substr(7);
+        }
+        auto it = last_kernel_on_stream.find(st);
+        if (it != last_kernel_on_stream.end()) {
+          out_kernels[(size_t)it->second].record_events.push_back(ev);
+        }
+      }
+    } else if (tok == "KERNEL") {
+      KernelDispatch kd;
+      kd.stream = cur_stream;
+      if (!(iss >> kd.name)) kd.name = "kernel_" + std::to_string(out_kernels.size());
+      std::string trace_ref, kv;
+      while (iss >> kv) {
+        if (kv.rfind("stream=", 0) == 0) kd.stream = kv.substr(7);
+        else if (kv.rfind("role=", 0) == 0) kd.role = kv.substr(5);
+        else if (kv.rfind("trace=", 0) == 0) trace_ref = kv.substr(6);
+        else if (kv.rfind("launch_cyc=", 0) == 0) kd.launch_cyc = parse_i32(kv.substr(11));
+        else if (kv.rfind("start_delay=", 0) == 0) kd.start_delay_cyc = (uint32_t)std::max(0, parse_i32(kv.substr(12)));
+        else if (kv.rfind("flush_l1=", 0) == 0) kd.flush_l1 = (parse_i32(kv.substr(9)) != 0);
+        else if (kv.rfind("flush_l2=", 0) == 0) kd.flush_l2 = (parse_i32(kv.substr(9)) != 0);
+        else if (kv.rfind("wait=", 0) == 0) kd.wait_events.push_back(kv.substr(5));
+        else if (kv.rfind("record=", 0) == 0) kd.record_events.push_back(kv.substr(7));
+      }
+      auto wit = pending_waits.find(kd.stream);
+      if (wit != pending_waits.end() && !wit->second.empty()) {
+        for (const auto& ev : wit->second) kd.wait_events.push_back(ev);
+        wit->second.clear();
+      }
+      if (!trace_ref.empty()) {
+        const std::string tpath = resolve_path(trace_ref);
+        if (!load_htr_trace(tpath, kd.grid, gpu_shift)) {
+          std::fprintf(stderr, "ERROR: failed to load trace '%s' for KERNEL '%s'\n", tpath.c_str(), kd.name.c_str());
+          return false;
+        }
+        const int kidx = (int)out_kernels.size();
+        last_kernel_on_stream[kd.stream] = kidx;
+        out_kernels.push_back(std::move(kd));
+      } else {
+        cur_kd = std::move(kd);
+        cur_kernel_lines.clear();
+        in_kernel_block = true;
+      }
+    }
+  }
+  if (in_kernel_block && !flush_inline_kernel()) return false;
+  hdr.regions = regions;
+  if (out_header) *out_header = hdr;
+  return !out_kernels.empty();
 }
 
 // Load external dynamic address trace (--addr-trace <csv>) into Workgroup::wave_addrs.

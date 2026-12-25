@@ -261,6 +261,31 @@ def parse_microarch_output(stdout: str, arch: str, mode: str, elapsed_host_s: fl
         if dm_kv:
             fabric_telemetry["domains"] = dm_kv
 
+    m_hd = re.search(r"\[Header\]\s+(.+)", stdout)
+    if m_hd:
+        hd_kv: Dict[str, object] = {}
+        for k, v in re.findall(r"([a-zA-Z0-9_]+)=([^\s]+)", m_hd.group(1)):
+            if k == "arch" or k == "name":
+                hd_kv[k] = v
+            elif k == "k_tile_scale":
+                try:
+                    hd_kv[k] = float(v)
+                except ValueError:
+                    hd_kv[k] = v
+            else:
+                try:
+                    hd_kv[k] = int(v)
+                except ValueError:
+                    hd_kv[k] = v
+        if hd_kv:
+            fabric_telemetry["header"] = hd_kv
+
+    m_pt = re.search(r"\[Pattern\]\s+(.+)", stdout)
+    if m_pt:
+        pt_kv = {k: int(v) for k, v in re.findall(r"([a-zA-Z0-9_]+)=(\d+)", m_pt.group(1))}
+        if pt_kv:
+            fabric_telemetry["pattern"] = pt_kv
+
     m_fn = re.search(r"\[Fence\]\s+(.+)", stdout)
     if m_fn:
         fn_kv = {k: int(v) for k, v in re.findall(r"([a-zA-Z0-9_]+)=(\d+)", m_fn.group(1))}

@@ -90,6 +90,17 @@ def _parse_inst_line(tok: List[str]) -> Optional[Dict[str, Any]]:
             else:
                 addrs.append(_u64(t))
         return {"op": "ADDRSTREAM", "addrs": addrs, "attrs": attrs}
+    if head == "ADDRTABLE":
+        # ADDRTABLE pc=<hex> [peer=P] addr0 addr1 ...
+        attrs = {}
+        addrs = []
+        for t in tok[1:]:
+            if "=" in t:
+                k, v = t.split("=", 1)
+                attrs[k.strip()] = v.strip()
+            else:
+                addrs.append(_u64(t))
+        return {"op": "ADDRTABLE", "addrs": addrs, "attrs": attrs}
     return None
 
 
@@ -108,6 +119,9 @@ def _expand_wave_ops(
     addr_stream: List[int] = []
     addr_stream_peer: Optional[str] = None
     addr_idx = 0
+    addr_tables: Dict[int, List[int]] = {}
+    addr_table_peers: Dict[int, Optional[str]] = {}
+    addr_table_idx: Dict[int, int] = {}
     off_map = offs or {}
     gpeer_map = grp_peers or {}
     gscale_map = grp_scales or {}
@@ -122,6 +136,13 @@ def _expand_wave_ops(
             addr_stream_peer = (ins.get("attrs") or {}).get("peer")
             addr_idx = 0
             return
+        if op == "ADDRTABLE":
+            ta = ins.get("attrs") or {}
+            pc_key = _u64(ta.get("pc", "0"))
+            addr_tables[pc_key] = list(ins.get("addrs") or [])
+            addr_table_peers[pc_key] = ta.get("peer")
+            addr_table_idx[pc_key] = 0
+            return
         if op == "FENCE":
             expanded.append(dict(ins))
             return
@@ -135,7 +156,39 @@ def _expand_wave_ops(
                 grp_val = None
         region_idx = grp_val if grp_val is not None else ((base_addr >> 32) & 0x7)
         t_off = off_map.get(region_idx, 0)
-        if op in VMEM_OPS and addr_stream and addr_idx < len(addr_stream):
+        eff_nlines = max(1, int(ins.get("nlines", 1)))
+        pat_raw = str(attrs.get("pattern") or "").strip().lower()
+        if pat_raw == "broadcast":
+            eff_nlines = 1
+        elif pat_raw.startswith("gather(") and pat_raw.endswith(")"):
+            try:
+                eff_nlines = max(1, min(63, int(pat_raw[7:-1], 0)))
+            except ValueError:
+                pass
+        elif pat_raw.startswith("gather:"):
+            try:
+                eff_nlines = max(1, min(63, int(pat_raw[7:], 0)))
+            except ValueError:
+                pass
+        pc_key = _u64(attrs["pc"]) if "pc" in attrs else -1
+        if op in VMEM_OPS and pc_key in addr_tables and addr_tables[pc_key]:
+            t_vec = addr_tables[pc_key]
+            t_pos = addr_table_idx.get(pc_key, 0)
+            uniq_lines = set()
+            first_addr = None
+            for _ in range(eff_nlines):
+                cand = t_vec[t_pos % len(t_vec)]
+                t_pos += 1
+                if first_addr is None:
+                    first_addr = cand
+                uniq_lines.add(cand & ~(LINE_BYTES - 1))
+            addr_table_idx[pc_key] = t_pos
+            eff_addr = int(first_addr or base_addr)
+            eff_nlines = max(1, len(uniq_lines))
+            attrs["addrtable_hit"] = "1"
+            if "peer" not in attrs and addr_table_peers.get(pc_key) is not None:
+                attrs["peer"] = str(addr_table_peers[pc_key])
+        elif op in VMEM_OPS and addr_stream and addr_idx < len(addr_stream):
             eff_addr = addr_stream[addr_idx]
             addr_idx += 1
             if "peer" not in attrs and addr_stream_peer is not None:
@@ -158,8 +211,10 @@ def _expand_wave_ops(
                         attrs["peer"] = str(reg["gpu"])
                     break
         rec = dict(ins)
+        if op in ("LD", "ST", "ASYNC", "ATOMIC"):
+            rec["nlines"] = eff_nlines
         if grp_val is not None and grp_val in gscale_map and op in ("LD", "ST", "ASYNC"):
-            rec["nlines"] = max(1, int(round(max(1, int(ins.get("nlines", 1))) * gscale_map[grp_val])))
+            rec["nlines"] = max(1, int(round(max(1, int(rec.get("nlines", 1))) * gscale_map[grp_val])))
         rec["addr"] = eff_addr
         rec["attrs"] = attrs
         expanded.append(rec)
@@ -195,14 +250,17 @@ def _expand_wave_ops(
     return expanded
 
 
-def parse_htr(path: str) -> List[Dict[str, Any]]:
-    """Parse `.htr` traces (including compact `TEMPLATE`/`WAVE_FROM`, `LOOP`, and `ADDRSTREAM`)."""
+def parse_htr(path: str, meta_out: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Parse `.htr` traces (including compact `TEMPLATE`/`WAVE_FROM`, `LOOP`, `ADDRSTREAM`, `ADDRTABLE`, `HEADER`)."""
     workgroups: List[Dict[str, Any]] = []
     templates: Dict[str, List[Dict[str, Any]]] = {}
     cur_template: Optional[List[Dict[str, Any]]] = None
     cur_wg: Optional[Dict[str, Any]] = None
     cur_wave: Optional[List[Dict[str, Any]]] = None
     regions: List[Dict[str, Any]] = []
+    header: Dict[str, Any] = {}
+    streams: List[str] = []
+    kernels: List[Dict[str, Any]] = []
     with open(path, "r", encoding="utf-8") as f:
         for raw in f:
             line = raw.split("#", 1)[0].strip()
@@ -210,7 +268,19 @@ def parse_htr(path: str) -> List[Dict[str, Any]]:
                 continue
             tok = line.split()
             head = tok[0]
-            if head == "REGION" and len(tok) >= 3:
+            if head == "HEADER":
+                header.update(_attrs(tok[1:]))
+            elif head == "STREAM" and len(tok) > 1:
+                if tok[1] not in streams:
+                    streams.append(tok[1])
+            elif head == "KERNEL" and len(tok) > 1:
+                ka = _attrs(tok[2:])
+                kernels.append({"name": tok[1], "attrs": ka})
+                if "stream" in ka and ka["stream"] not in streams:
+                    streams.append(ka["stream"])
+            elif head in ("ENDKERNEL", "EVENT_RECORD", "EVENT_WAIT"):
+                continue
+            elif head == "REGION" and len(tok) >= 3:
                 ra = _attrs(tok[3:])
                 regions.append({
                     "base": _u64(tok[1]),
@@ -295,6 +365,13 @@ def parse_htr(path: str) -> List[Dict[str, Any]]:
                 parsed = _parse_inst_line(tok)
                 if parsed is not None:
                     target.append(parsed)
+    if meta_out is not None:
+        if header:
+            meta_out["header"] = header
+        if streams:
+            meta_out["streams"] = streams
+        if kernels:
+            meta_out["kernels"] = kernels
     return workgroups
 
 
@@ -306,7 +383,8 @@ def htr_to_streams(path: str,
                    include_local: bool = True,
                    max_requests: int = 200000) -> Tuple[MemRequestStream, FabricMessageStream, Dict[str, Any]]:
     """Translate a `.htr` trace into `(MemRequestStream, FabricMessageStream, summary)`."""
-    wgs = parse_htr(path)
+    meta_out: Dict[str, Any] = {}
+    wgs = parse_htr(path, meta_out=meta_out)
     requests: List[MemRequest] = []
     messages: List[FabricMessage] = []
     summary: Dict[str, Any] = {
@@ -315,7 +393,14 @@ def htr_to_streams(path: str,
         "atomics": 0, "system_scope_atomics": 0, "downgraded_atomics": 0,
         "unsupported_if_atomics": 0, "signal_writes": 0, "truncated": False,
         "domains": {},
+        "addrtable_hits": 0,
     }
+    if meta_out.get("header"):
+        summary["header"] = meta_out["header"]
+    if meta_out.get("streams"):
+        summary["streams"] = meta_out["streams"]
+    if meta_out.get("kernels"):
+        summary["kernels"] = meta_out["kernels"]
     _dom_proto = {"rdma": "rdma", "host": "pcie", "sharp": "sharp", "xgmi": "xgmi"}
     rid = 0
     mid = 0
@@ -365,6 +450,8 @@ def htr_to_streams(path: str,
                 remote = (dom in ("rdma", "host", "sharp")) or (dom != "local" and dst != gpu)
                 if dom:
                     summary["domains"][dom] = summary["domains"].get(dom, 0) + 1
+                if a.get("addrtable_hit"):
+                    summary["addrtable_hits"] += 1
                 if remote:
                     summary["remote_ops"] += 1
                 else:

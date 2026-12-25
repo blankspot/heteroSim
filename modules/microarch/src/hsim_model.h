@@ -3,6 +3,7 @@
 #define HSIM_VERSION "2.9"
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #ifndef __CUDACC__
 #include <mutex>
 #include <string>
@@ -33,9 +34,22 @@ enum LdsWidth : uint32_t {
   LDS_R128  = 2u,  // ds_read_b128: 8 CDNA3 non-contiguous 8-lane phase groups (16B/lane)
   LDS_W128  = 3u   // ds_write_b128: 8 contiguous 8-lane phase groups (16B/lane)
 };
-inline uint32_t lds_aux(uint32_t word_stride, LdsWidth w = LDS_B32) {
-  return (word_stride & 0xFFFFu) | ((uint32_t)w << 16);
+enum MemPattern : uint8_t {
+  PAT_COALESCED = 0u,
+  PAT_STRIDED   = 1u,
+  PAT_GATHER    = 2u,
+  PAT_BROADCAST = 3u,
+};
+
+inline uint32_t lds_aux(uint32_t word_stride, LdsWidth w = LDS_B32,
+                        uint8_t pat = PAT_COALESCED, uint8_t gather_k = 0u) {
+  return (word_stride & 0xFFFFu)
+       | (((uint32_t)w & 0x3u) << 16)
+       | (((uint32_t)pat & 0x3u) << 18)
+       | (((uint32_t)gather_k & 0x3Fu) << 20);
 }
+inline MemPattern lds_pattern(uint32_t aux) { return (MemPattern)((aux >> 18) & 0x3u); }
+inline uint8_t lds_gather_k(uint32_t aux) { return (uint8_t)((aux >> 20) & 0x3Fu); }
 
 enum MemFlags : uint8_t {
   MEM_NONE = 0u,
@@ -44,13 +58,19 @@ enum MemFlags : uint8_t {
   MEM_NT   = 1u << 2,  // Non-Temporal: bypass L1 + streaming immediate-evict in L2 & MALL
   MEM_PARTIAL = 1u << 3,  // Partial-line store (strided or masked EXEC): requires L2 RMW
 };
-inline uint32_t mem_aux(uint32_t line_stride = 1u, uint8_t flags = MEM_NONE) {
-  return (line_stride & 0xFFFFu) | ((uint32_t)flags << 24);
+inline uint32_t mem_aux(uint32_t line_stride = 1u, uint8_t flags = MEM_NONE,
+                        uint8_t pat = PAT_COALESCED, uint8_t gather_k = 0u) {
+  return (line_stride & 0xFFFFu)
+       | (((uint32_t)pat & 0x3u) << 16)
+       | (((uint32_t)gather_k & 0x3Fu) << 18)
+       | ((uint32_t)flags << 24);
 }
 inline uint32_t mem_stride(uint32_t aux) {
   uint32_t s = aux & 0xFFFFu;
   return s ? s : 1u;
 }
+inline MemPattern mem_pattern(uint32_t aux) { return (MemPattern)((aux >> 16) & 0x3u); }
+inline uint8_t mem_gather_k(uint32_t aux) { return (uint8_t)((aux >> 18) & 0x3Fu); }
 inline uint8_t mem_flags(uint32_t aux) { return (uint8_t)((aux >> 24) & 0xFFu); }
 
 // ------------------------------------------------------------------ config
@@ -324,6 +344,19 @@ struct AddrRegion {
   int16_t gpu = -1;
 };
 
+#ifndef __CUDACC__
+struct TraceHeader {
+  uint32_t schema_ver = 0;   // 0 = no HEADER line seen; >=1 when present
+  uint32_t grid = 0;
+  uint32_t block = 0;
+  uint32_t gpus = 0;
+  double k_tile_scale = 1.0;
+  std::string arch;
+  std::string name;
+  std::vector<AddrRegion> regions;
+};
+#endif
+
 struct PhaseSpan {
   int gpu = 0;
   int phase_id = 0;
@@ -547,6 +580,8 @@ struct Inst {
   }
 };
 static_assert(sizeof(Inst) <= 48, "Inst must stay compact <= 48B");
+static_assert(std::is_trivially_copyable<Inst>::value, "Inst must be trivially copyable for .htrb");
+static_assert(std::is_trivially_copyable<InstExt>::value, "InstExt must be trivially copyable for .htrb");
 
 // ------------------------------------------------- control <-> data plane
 enum ReqKind : uint8_t { REQ_LD = 0, REQ_ST = 1, REQ_ASYNC = 2, REQ_ATOMIC = 3, REQ_WB = 4 };

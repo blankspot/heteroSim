@@ -485,6 +485,16 @@ static void print_p2a(const Stats& s) {
   if (s.tickets_claimed || s.tiles_claimed)
     std::printf("  [Persistent] tickets=%llu tiles=%llu\n",
                 (unsigned long long)s.tickets_claimed, (unsigned long long)s.tiles_claimed);
+  if (s.gather_vmem_insts || s.addrtable_hits)
+    std::printf("  [Pattern] gather_vmem=%llu addrtable_hits=%llu\n",
+                (unsigned long long)s.gather_vmem_insts, (unsigned long long)s.addrtable_hits);
+}
+
+static void print_trace_header(const TraceHeader& hdr) {
+  if (hdr.schema_ver == 0) return;
+  std::printf("  [Header] schema_ver=%u arch=%s grid=%u block=%u k_tile_scale=%.4f regions=%zu\n",
+              hdr.schema_ver, hdr.arch.empty() ? "unknown" : hdr.arch.c_str(),
+              hdr.grid, hdr.block, hdr.k_tile_scale, hdr.regions.size());
 }
 
 // Parse `--fabric-feedback <bw_gbps>,<latency_us>,<credit_bytes>,<mtu_bytes>` with validation
@@ -629,6 +639,18 @@ static bool load_lockstep_manifest(const std::string& path,
     }
     kd.flush_l1 = hsim_io::jbool(item.get("flush_l1"), true);
     kd.flush_l2 = hsim_io::jbool(item.get("flush_l2"), false);
+    if (const hsim_io::JVal* sv = item.get("stream")) {
+      if (sv->type == hsim_io::JVal::STR && !sv->str.empty()) kd.stream = sv->str;
+      else if (sv->type == hsim_io::JVal::NUM) kd.stream = std::to_string((int)sv->num);
+    }
+    if (const hsim_io::JVal* wev = item.get("wait_events"); wev && wev->type == hsim_io::JVal::ARR) {
+      for (const auto& elem : wev->arr)
+        if (elem.type == hsim_io::JVal::STR && !elem.str.empty()) kd.wait_events.push_back(elem.str);
+    }
+    if (const hsim_io::JVal* rev = item.get("record_events"); rev && rev->type == hsim_io::JVal::ARR) {
+      for (const auto& elem : rev->arr)
+        if (elem.type == hsim_io::JVal::STR && !elem.str.empty()) kd.record_events.push_back(elem.str);
+    }
     const std::string tpath = resolve_path(hsim_io::jstr(item.get("trace"), ""));
     if (tpath.empty()) {
       err = "kernel[" + std::to_string(i) + "] (" + kd.name + ") missing trace path";
@@ -833,6 +855,7 @@ static bool write_lockstep_json(const std::string& out_path,
   ofs << "  \"stall_event\": " << res.total.stall_event << ", \"stall_fence\": " << res.total.stall_fence << ",\n";
   ofs << "  \"cross_kernel_l2_hits\": " << res.cross_kernel_l2_hits << ",\n";
   ofs << "  \"cross_kernel_ic_hits\": " << res.cross_kernel_ic_hits << ",\n";
+  ofs << "  \"concurrent_overlap_cycles\": " << res.concurrent_overlap_cycles << ",\n";
   ofs << "  \"gpu_finish_cycles\": [";
   for (size_t g = 0; g < res.total.gpu_finish.size(); ++g) {
     if (g) ofs << ", ";
@@ -859,6 +882,7 @@ static bool write_lockstep_json(const std::string& out_path,
     ofs << "    {\"index\": " << k
         << ", \"name\": \"" << json_escape(res.kernel_names[k]) << "\""
         << ", \"role\": \"" << json_escape(res.kernel_roles[k]) << "\""
+        << ", \"stream\": \"" << json_escape(k < res.kernel_streams.size() ? res.kernel_streams[k] : std::string("default")) << "\""
         << ", \"co_source\": \"" << json_escape(res.kernel_co_sources[k]) << "\""
         << ", \"binding_mode\": \"" << json_escape(res.kernel_binding_modes[k]) << "\"}";
     if (k + 1 < res.kernel_names.size()) ofs << ",";
@@ -870,6 +894,7 @@ static bool write_lockstep_json(const std::string& out_path,
     const auto& r = res.records[i];
     ofs << "    {\"kernel_idx\": " << r.kernel_idx
         << ", \"gpu_id\": " << r.gpu_id
+        << ", \"stream\": \"" << json_escape(r.stream) << "\""
         << ", \"start_cycle\": " << r.start_cycle
         << ", \"end_cycle\": " << r.end_cycle
         << ", \"start_us\": " << ((double)r.start_cycle * cyc_to_us)
@@ -1572,7 +1597,7 @@ int main(int argc, char** argv) {
   std::string io_stream_path, io_out_path, io_fidelity = "flow";
   long long io_max_packets = -1;
   std::string cosim_stream_path, cosim_out_path, fabric_spec, fabric_topology_path, signal_events_path, routing_plan_path;
-  std::string lockstep_manifest_path, lockstep_out_path, timeline_out_path;
+  std::string lockstep_manifest_path, lockstep_out_path, timeline_out_path, compile_htrb_path;
   int fabric_dcqcn = -1, fabric_pfc = -1, fabric_qos = -1;
   bool xgmi_explicit = false, gpus_explicit = false;
   bool est_4060 = false, no_cal = false;
@@ -1595,7 +1620,8 @@ int main(int argc, char** argv) {
       "  --fidelity <fast|cycle>   Execution fidelity mode (default: fast)\n"
       "  --policy <gto|lrr>        Wavefront scheduling policy (default: gto)\n"
       "  --workload <name>         attn|fmha|mla|gemm|moe|moe-decode|moe-prefill (default: attn)\n"
-      "  --trace <file.htr>        Load static/ISA trace file (comma-separated for multi-kernel)\n"
+      "  --trace <file.htr|.htrb>  Load static/ISA trace file (comma-separated for multi-kernel)\n"
+      "  --compile-htrb <out.htrb> Compile --trace <in.htr> into compact binary .htrb and exit\n"
       "  --addr-trace <file.csv>   Load dynamic rocprofv3 address trace\n"
       "  --bench <name>            chase|stream|tlb|lds|io|xgmi\n"
       "  --io-stream <json>        Run C++ flow/packet IO trace engine (contracts-derived trace)\n"
@@ -1733,6 +1759,7 @@ int main(int argc, char** argv) {
     else if (k == "--ctas") ctas = v;
     else if (k == "--workload") workload = vs;
     else if (k == "--trace") trace_path = vs;
+    else if (k == "--compile-htrb") compile_htrb_path = vs;
     else if (k == "--addr-trace") addr_trace_path = vs;
     else if (k == "--policy") {
       if (vs == "lrr") pol = SchedPolicy::LRR;
@@ -1887,6 +1914,21 @@ int main(int argc, char** argv) {
   std::vector<std::vector<Inst>> static_tr;
   std::vector<Workgroup> grid_tr;
 
+  if (!compile_htrb_path.empty()) {
+    if (trace_path.empty()) {
+      std::fprintf(stderr, "ERROR: --compile-htrb requires --trace <in.htr>\n");
+      return 1;
+    }
+    std::vector<Workgroup> g;
+    TraceHeader hdr;
+    if (!load_htr_trace(trace_path, g, c.gpu_shift, &hdr)) return 1;
+    if (!save_htrb_trace(compile_htrb_path, g, hdr.schema_ver > 0 ? &hdr : nullptr)) return 1;
+    struct stat st {};
+    const size_t sz = (::stat(compile_htrb_path.c_str(), &st) == 0) ? (size_t)st.st_size : 0;
+    std::printf("[HTRB] wrote %s (workgroups=%zu bytes=%zu)\n", compile_htrb_path.c_str(), g.size(), sz);
+    return 0;
+  }
+
   std::vector<std::string> trace_paths;
   std::vector<std::vector<Workgroup>> multi_grids;
   if (!lockstep_manifest_path.empty()) {
@@ -1903,13 +1945,34 @@ int main(int argc, char** argv) {
       pos = comma + 1;
     }
     use_grid = true;
-    for (const auto& tp : trace_paths) {
-      std::vector<Workgroup> g;
-      if (!load_htr_trace(tp, g, c.gpu_shift)) return 1;
-      std::printf("Loaded %zu workgroups from %s\n", g.size(), tp.c_str());
-      multi_grids.push_back(std::move(g));
+    if (trace_paths.size() == 1) {
+      std::vector<KernelDispatch> prog_kernels;
+      TraceHeader prog_hdr;
+      if (load_htr_program(trace_paths[0], prog_kernels, &prog_hdr, c.gpu_shift)) {
+        if (!gpus_explicit && prog_hdr.gpus > 0) c.num_gpu = (int)prog_hdr.gpus;
+        if (c.num_gpu > 1) c.sym = false;
+        lockstep_kernels = std::move(prog_kernels);
+        std::printf("Loaded %zu orchestrated kernels (%d GPUs) from %s\n",
+                    lockstep_kernels.size(), c.sim_gpus(), trace_paths[0].c_str());
+        print_trace_header(prog_hdr);
+      } else {
+        std::vector<Workgroup> g;
+        TraceHeader hdr;
+        if (!load_htr_trace(trace_paths[0], g, c.gpu_shift, &hdr)) return 1;
+        std::printf("Loaded %zu workgroups from %s\n", g.size(), trace_paths[0].c_str());
+        print_trace_header(hdr);
+        grid_tr = std::move(g);
+      }
+    } else {
+      for (const auto& tp : trace_paths) {
+        std::vector<Workgroup> g;
+        TraceHeader hdr;
+        if (!load_htr_trace(tp, g, c.gpu_shift, &hdr)) return 1;
+        std::printf("Loaded %zu workgroups from %s\n", g.size(), tp.c_str());
+        print_trace_header(hdr);
+        multi_grids.push_back(std::move(g));
+      }
     }
-    if (multi_grids.size() == 1) grid_tr = std::move(multi_grids[0]);
   } else if (workload == "attn") {
     static_tr = gen_attention_like(c, kv, 2, remote, mfma);
   } else if (workload == "fmha") {

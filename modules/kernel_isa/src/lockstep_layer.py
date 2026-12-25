@@ -951,6 +951,10 @@ def lift_real_co_for_lockstep(
                 f"# HeteroSim Lockstep Compute Trace: {kernel_name} (co={co_basename}, "
                 f"gpus={R}, binding={binding_mode}, vgprs={vgprs}, lds={lds_bytes})\n"
             )
+            f.write(
+                f"HEADER schema_ver=2 arch={gfx_arch or 'gfx942'} gpus={R} "
+                f"grid={sum(ctas_by_rank)} block={eff_waves * 64} name={kernel_name}\n"
+            )
             f.write("TEMPLATE w_compute\n")
             for idx_op, ins in enumerate(ops):
                 op = ins.get("op", "")
@@ -1368,6 +1372,10 @@ def lift_real_co_for_lockstep(
             f"# HeteroSim Lockstep Comm Trace (Real .co Lifted): {kernel_name} "
             f"(co={co_basename}, gpus={R}, pattern={comm_pattern}, payload={payload_bytes_per_rank}B/rank, "
             f"lines_per_wg_peer={lines_per_wg_peer}, binding={binding_mode}, va={va_bind['source']})\n"
+        )
+        f.write(
+            f"HEADER schema_ver=2 arch={gfx_arch or 'gfx942'} gpus={R} "
+            f"grid={sum(ctas_by_rank)} block={eff_waves * 64} name={kernel_name}\n"
         )
         # Emit two compact templates per rank r: wave 0 (leader: publish + fence + causal signal + barrier + gather/tail)
         # and worker waves (1..W-1: barrier + gather/tail).
@@ -2032,6 +2040,10 @@ def lift_megamoe_v2_fused_stages(
             f"# HeteroSim FlyDSL MegaMoE v2 Persistent Fused ({st}): {kernel_name} "
             f"(gpus={R}, tiles={num_tiles}, prod_wgs={n_prod_wgs}, cons_wgs={n_cons_wgs}, "
             f"io_scale={io_scale_prod:.3f}, k_tile_scale={k_info['k_tile_scale']})\n"
+        )
+        f.write(
+            f"HEADER schema_ver=2 arch={gpu_arch} gpus={R} "
+            f"grid={R * (n_prod_wgs + n_cons_wgs)} block=256 k_tile_scale={k_info['k_tile_scale']} name={kernel_name}\n"
         )
         for r in range(R):
             peers = order_peers_by_xcd_affinity(r, R, src_iod=0, n_iods=4 if _xcds >= 4 else 1)
@@ -3864,6 +3876,7 @@ def run_lockstep_layer_simulation(
     routing_trace_path: str = "",
     full_grid: bool = False,
     megamoe_fused: Any = "auto",
+    emit_htrb: bool = False,
 ) -> Dict[str, Any]:
     """Compile and execute an arbitrary N-GPU cross-layer real `.co` lockstep simulation."""
     R = max(2, int(num_gpus))
@@ -3973,7 +3986,11 @@ def run_lockstep_layer_simulation(
         meta["op_type"] = str(sp.get("op_type") or "")
         meta["loop_iters"] = int(sp.get("loop_iters", 2))
         lifted_meta.append(meta)
-        manifest_kernels.append({
+        trace_ref = htr_path
+        if emit_htrb:
+            from modules.microarch.python.htrb_codec import compile_htr_to_htrb
+            trace_ref = compile_htr_to_htrb(htr_path, bin_path=bin_path or _default_heterosim_bin())
+        mk_entry: Dict[str, Any] = {
             "name": meta["name"],
             "role": meta["role"],
             "co_source": meta["co_source"],
@@ -3985,13 +4002,20 @@ def run_lockstep_layer_simulation(
             "comm_plan_source": str(sp.get("comm_plan_source") or ""),
             "l4_op_name": str(sp.get("l4_op_name") or ""),
             "binding_check": _binding_check_summary(meta.get("binding_check")),
-            "trace": htr_path,
+            "trace": trace_ref,
             "addr_trace": meta.get("addr_trace_path", ""),
             "launch_cyc": int(sp.get("launch_cyc", -1)),
             "start_delay_cyc": int(sp.get("start_delay_cyc", 0)),
             "flush_l1": bool(sp.get("flush_l1", True)),
             "flush_l2": bool(sp.get("flush_l2", False)),
-        })
+        }
+        if sp.get("stream"):
+            mk_entry["stream"] = str(sp["stream"])
+        if sp.get("wait_events"):
+            mk_entry["wait_events"] = [str(x) for x in sp["wait_events"]]
+        if sp.get("record_events"):
+            mk_entry["record_events"] = [str(x) for x in sp["record_events"]]
+        manifest_kernels.append(mk_entry)
 
     manifest_path = os.path.join(out_dir, "lockstep_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:

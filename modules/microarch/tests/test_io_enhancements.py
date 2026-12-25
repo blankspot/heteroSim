@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,9 @@ if REPO_ROOT not in sys.path:
 from contracts import TraceJob, build_scaleup_switch_topology, build_system_topology
 from modules.microarch import MicroarchRunner
 from modules.microarch.python.fabric_topology import build_route_table, write_fabric_topology
+from modules.microarch.python.runner import find_binary
+
+BIN = find_binary("cpu")
 
 
 class TestCppIoEnhancements(unittest.TestCase):
@@ -367,6 +371,198 @@ class TestCppIoEnhancements(unittest.TestCase):
             _, fs, summ = htr_to_streams(os.path.join(td, "d_all.htr"), num_gpus=2)
             self.assertEqual([m.protocol for m in fs.messages], ["xgmi", "pcie", "rdma", "sharp"])
             self.assertEqual(summ["domains"], {"xgmi": 1, "host": 1, "rdma": 1, "sharp": 1})
+
+    def test_p1_compressed_lane_patterns_and_addrtable(self) -> None:
+        from modules.microarch.python.htr_memio_bridge import htr_to_streams
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) VMEM patterns: broadcast (1 line) < coalesced (4 lines) < gather(8) (8 strided lines)
+            htr_bc = (
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                "  LD 0x10000000 4 nt pattern=broadcast\n"
+                "  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
+            )
+            htr_co = (
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                "  LD 0x10000000 4 nt pattern=coalesced\n"
+                "  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
+            )
+            htr_ga = (
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                "  LD 0x10000000 4 nt pattern=gather(8)\n"
+                "  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
+            )
+            mb = self._run_htr(td, "pat_bc.htr", htr_bc, ["--gpus", "1"])
+            mc = self._run_htr(td, "pat_co.htr", htr_co, ["--gpus", "1"])
+            mg = self._run_htr(td, "pat_ga.htr", htr_ga, ["--gpus", "1"])
+            self.assertLess(mb.hbm, mc.hbm)
+            self.assertLess(mc.hbm, mg.hbm)
+            self.assertEqual((mg.fabric_telemetry.get("pattern") or {}).get("gather_vmem"), 1)
+
+            # 2) LDS patterns: broadcast <= gather(8) < gather(4) < gather(1)
+            lds_res = []
+            for label, pat in [("bc", "broadcast"), ("g8", "gather(8)"), ("g4", "gather(4)"), ("g1", "gather(1)")]:
+                htr_lds = (
+                    "WG gpu=0 xcd=0 vgprs=32 lds=4096\nWAVE\n"
+                    + "".join(f"  LDS 1 b32 pattern={pat} {i}\n" for i in range(4))
+                    + "  WAITCNT -1 0\n  EXIT\nENDWAVE\nENDWG\n"
+                )
+                lds_res.append(self._run_htr(td, f"lds_{label}.htr", htr_lds, ["--gpus", "1", "--fidelity", "cycle"]))
+            self.assertLessEqual(lds_res[0].cycles, lds_res[1].cycles)
+            self.assertLess(lds_res[1].cycles, lds_res[2].cycles)
+            self.assertLess(lds_res[2].cycles, lds_res[3].cycles)
+
+            # 3) PC-bound ADDRTABLE: 4 addresses mapping to 2 unique 128B cache lines -> coalesced to 2
+            htr_tbl = (
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                "  ADDRTABLE pc=0x100 0x20000000 0x20000020 0x20001000 0x20001040\n"
+                "  LD 0x10000000 4 nt pc=0x100\n"
+                "  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
+            )
+            mt = self._run_htr(td, "tbl.htr", htr_tbl, ["--gpus", "1"])
+            self.assertEqual(mt.hbm, 2)
+            self.assertEqual((mt.fabric_telemetry.get("pattern") or {}).get("addrtable_hits"), 1)
+            ms, _, summ = htr_to_streams(os.path.join(td, "tbl.htr"), num_gpus=1)
+            self.assertEqual(summ["addrtable_hits"], 1)
+            self.assertEqual(ms.requests[0].bytes, 2 * 128)
+
+    def test_p1_header_and_multistream_event_orchestration(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1) HEADER contract metadata parsed & echoed
+            htr_hdr = (
+                "HEADER schema_ver=2 arch=mi300x-hf grid=4 block=256 k_tile_scale=2.5 name=hdr_test\n"
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                "  LD 0x10000000 2 nt\n  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
+            )
+            mh = self._run_htr(td, "hdr.htr", htr_hdr, ["--gpus", "1"])
+            hd = mh.fabric_telemetry.get("header") or {}
+            self.assertEqual(hd.get("schema_ver"), 2)
+            self.assertEqual(hd.get("arch"), "mi300x-hf")
+            self.assertEqual(hd.get("grid"), 4)
+            self.assertEqual(hd.get("block"), 256)
+            self.assertAlmostEqual(float(hd.get("k_tile_scale", 0.0)), 2.5, places=3)
+
+            # 2) Multi-stream .htr program: k_a (s0) || k_b (s1), then k_c (s1) waits for ev_a
+            def _make_kernel_body(addr_base: str, repeats: int) -> str:
+                return (
+                    f"WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
+                    f"  LOOP {repeats} 0x1000\n"
+                    f"    LD {addr_base} 4 nt\n"
+                    f"    ALU 1 0 0\n"
+                    f"  ENDLOOP\n"
+                    f"  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
+                )
+
+            prog_path = os.path.join(td, "prog.htr")
+            with open(prog_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "HEADER schema_ver=2 arch=mi300x-hf gpus=1 name=ms_prog\n"
+                    "STREAM s0\n"
+                    "KERNEL k_a role=compute\n" + _make_kernel_body("0x10000000", 8) + "ENDKERNEL\n"
+                    "EVENT_RECORD ev_a\n"
+                    "STREAM s1\n"
+                    "KERNEL k_b role=comm\n" + _make_kernel_body("0x20000000", 8) + "ENDKERNEL\n"
+                    "EVENT_WAIT ev_a\n"
+                    "KERNEL k_c role=compute\n" + _make_kernel_body("0x30000000", 4) + "ENDKERNEL\n"
+                )
+            out_json = os.path.join(td, "ms_out.json")
+            cmd = [
+                BIN, "--arch", "mi300x-hf", "--gpus", "1", "--xcds", "1", "--cus", "4",
+                "--trace", prog_path, "--lockstep-out", out_json,
+            ]
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"ms prog failed:\n{proc.stdout}\n{proc.stderr}")
+            with open(out_json, "r", encoding="utf-8") as f:
+                rep = json.load(f)
+            recs = {r["kernel_idx"]: r for r in rep["records"]}
+            self.assertEqual(recs[0]["start_cycle"], 0)
+            self.assertEqual(recs[1]["start_cycle"], 0)
+            self.assertGreater(rep["concurrent_overlap_cycles"], 0)
+            self.assertGreaterEqual(recs[2]["start_cycle"], recs[0]["end_cycle"])
+            serial_sum = sum((r["end_cycle"] - r["start_cycle"]) + r["launch_overhead_cycles"] for r in rep["records"])
+            self.assertLess(rep["total_cycles"], serial_sum)
+
+            # 3) Same orchestration through --lockstep-manifest
+            ka_p = os.path.join(td, "ka.htr")
+            kb_p = os.path.join(td, "kb.htr")
+            kc_p = os.path.join(td, "kc.htr")
+            for pth, ab, rp in [(ka_p, "0x10000000", 6), (kb_p, "0x20000000", 6), (kc_p, "0x30000000", 3)]:
+                with open(pth, "w", encoding="utf-8") as f:
+                    f.write(_make_kernel_body(ab, rp))
+            man_p = os.path.join(td, "man.json")
+            man_out = os.path.join(td, "man_out.json")
+            with open(man_p, "w", encoding="utf-8") as f:
+                json.dump({
+                    "gpus": 1,
+                    "kernels": [
+                        {"name": "k_a", "stream": "s0", "record_events": ["ev_a"], "trace": ka_p},
+                        {"name": "k_b", "stream": "s1", "trace": kb_p},
+                        {"name": "k_c", "stream": "s1", "wait_events": ["ev_a"], "trace": kc_p},
+                    ],
+                }, f)
+            proc2 = subprocess.run([
+                BIN, "--arch", "mi300x-hf", "--gpus", "1", "--xcds", "1", "--cus", "4",
+                "--lockstep-manifest", man_p, "--lockstep-out", man_out,
+            ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            self.assertEqual(proc2.returncode, 0, f"ms manifest failed:\n{proc2.stdout}\n{proc2.stderr}")
+            with open(man_out, "r", encoding="utf-8") as f:
+                mrep = json.load(f)
+            mrecs = {r["kernel_idx"]: r for r in mrep["records"]}
+            self.assertEqual({r["stream"] for r in mrep["records"]}, {"s0", "s1"})
+            self.assertGreater(mrep["concurrent_overlap_cycles"], 0)
+            self.assertGreaterEqual(mrecs[2]["start_cycle"], mrecs[0]["end_cycle"])
+
+    def test_p2_htrb_binary_roundtrip_bit_exact(self) -> None:
+        from modules.microarch.python.htrb_codec import compile_htr_to_htrb, is_htrb
+
+        with tempfile.TemporaryDirectory() as td:
+            htr_txt = (
+                "HEADER schema_ver=2 arch=mi300x-hf grid=2 block=64 k_tile_scale=1.5 name=htrb_rt\n"
+                "REGION 0x30000000 0x1000000 domain=rdma gpu=1\n"
+                "TEMPLATE rt_tpl\n"
+                "  PHASE load_phase\n"
+                "  ADDRTABLE pc=0x200 0x10000000 0x10000040 0x10001000 0x10002000\n"
+                "  LD 0x10000000 4 nt pc=0x200\n"
+                "  LD 0x20000000 2 nt pattern=gather(4)\n"
+                "  ST 0x30000000 2 sc0 grp=0\n"
+                "  SDMA 0x40000000 0x50000000 16384 peer=1 vc=bulk\n"
+                "  SDMA_QUIET\n"
+                "  WAITCNT 0 -1\n"
+                "  EXIT\n"
+                "ENDTEMPLATE\n"
+                "WG gpu=0 xcd=0 vgprs=32 lds=0\n"
+                "  WAVE_FROM rt_tpl peers=1 scales=2.0\n"
+                "ENDWG\n"
+                "WG gpu=1 xcd=0 vgprs=32 lds=0\n"
+                "  WAVE_FROM rt_tpl peers=0 scales=1.0\n"
+                "ENDWG\n"
+            )
+            htr_p = os.path.join(td, "rt.htr")
+            with open(htr_p, "w", encoding="utf-8") as f:
+                f.write(htr_txt)
+            htrb_p = compile_htr_to_htrb(htr_p, bin_path=BIN)
+            self.assertTrue(is_htrb(htrb_p))
+            self.assertGreater(os.path.getsize(htrb_p), 0)
+
+            m_txt = self._run_htr(
+                td, "rt.htr", htr_txt, ["--xcds", "1", "--cus", "4", "--sym", "0", "--gpus", "2"],
+                arch="mi300x-hf", mode="cycle",
+            )
+            cmd_bin = [BIN, "--arch", "mi300x-hf", "--xcds", "1", "--cus", "4", "--sym", "0", "--gpus", "2", "--fidelity", "cycle", "--trace", htrb_p]
+            proc = subprocess.run(cmd_bin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"htrb run failed:\n{proc.stdout}\n{proc.stderr}")
+            from modules.microarch.python.runner import parse_microarch_output
+            m_bin = parse_microarch_output(proc.stdout, "mi300x-hf", "cycle")
+
+            self.assertEqual(m_bin.cycles, m_txt.cycles)
+            self.assertEqual(m_bin.insts, m_txt.insts)
+            self.assertEqual(m_bin.hbm, m_txt.hbm)
+            self.assertEqual(m_bin.remote, m_txt.remote)
+            self.assertEqual(m_bin.l1_hit, m_txt.l1_hit)
+            self.assertEqual(m_bin.l2_hit, m_txt.l2_hit)
+            self.assertEqual(m_bin.fabric_telemetry.get("domains"), m_txt.fabric_telemetry.get("domains"))
+            self.assertEqual(m_bin.fabric_telemetry.get("pattern"), m_txt.fabric_telemetry.get("pattern"))
+            self.assertEqual(m_bin.fabric_telemetry.get("header"), m_txt.fabric_telemetry.get("header"))
 
 
 if __name__ == "__main__":
