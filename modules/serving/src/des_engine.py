@@ -291,6 +291,10 @@ class SingleNodeServingDES:
         host_bound_steps = 0
         spec_disabled_steps = 0
         tbo_active_steps = 0
+        max_active_seqs = 0
+        graph_replay_steps = 0
+        eager_fallback_steps = 0
+        has_graph_launch_stats = False
         eplb_rebalances = 0
         dp_imbalance_sum = 0.0
         total_step_gpu_ms = 0.0
@@ -566,6 +570,8 @@ class SingleNodeServingDES:
                 steady_conc_time_sum += len(running_map) * dt_ms
                 steady_time_sum += dt_ms
             steps += 1
+            if len(running_map) > max_active_seqs:
+                max_active_seqs = len(running_map)
             total_step_gpu_ms += step_info["gpu_ms"]
             total_step_comm_ms += step_info["comm_ms"]
             total_dp_sync_ms += step_info.get("dp_sync_ms", 0.0)
@@ -575,6 +581,12 @@ class SingleNodeServingDES:
                 graph_steps += 1
             elif step_info["graph_mode"] == "piecewise":
                 piecewise_steps += 1
+            if "graph_replay" in step_info or "eager_fallback" in step_info:
+                has_graph_launch_stats = True
+                if step_info.get("graph_replay"):
+                    graph_replay_steps += 1
+                if step_info.get("eager_fallback"):
+                    eager_fallback_steps += 1
             if dec_seqs_step > 0 and pf_tokens_step > 0:
                 mixed_steps += 1
             if step_info["host_bound"]:
@@ -773,6 +785,10 @@ class SingleNodeServingDES:
             "serving_mode": "cycle",
             "exp_mtp_accepted": round(exp_mtp, 3),
         }
+        if has_graph_launch_stats:
+            out["max_active_seqs"] = max_active_seqs
+            out["graph_replay_steps"] = graph_replay_steps
+            out["eager_fallback_steps"] = eager_fallback_steps
         if bool(getattr(self.oracle, "enable_l4_surrogate", False)) and hasattr(self.oracle, "get_execution_disclosures"):
             out["execution_disclosures"] = self.oracle.get_execution_disclosures()
         return out

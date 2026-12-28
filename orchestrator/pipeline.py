@@ -123,16 +123,68 @@ def _hydrate_bundle_from_catalog_v2(bundle: FrameworkBundle, catalog_dir: str) -
                 _fill_missing_dict(tgt["comm_micro_mechanisms"], cmm)
         filled.append("comm_micro_mechanisms")
 
-    # 2. graph_capture_and_jit.capture_buckets
+    # 2. graph_capture_and_jit (full dict, preserving higher-priority live symbolic tracer values)
+    gcj_full: Dict[str, Any] = {}
+    if hasattr(ks, "lookup_graph_capture_and_jit"):
+        raw_gcj = ks.lookup_graph_capture_and_jit()
+        if isinstance(raw_gcj, dict):
+            gcj_full = copy.deepcopy(raw_gcj)
     buckets = ks.lookup_capture_buckets()
-    if buckets:
+    if buckets and (not isinstance(gcj_full.get("capture_buckets"), list) or len(gcj_full["capture_buckets"]) == 0):
+        gcj_full["capture_buckets"] = list(buckets)
+    if gcj_full:
         for tgt in (prof, eg):
-            gcj = tgt.get("graph_capture_and_jit")
-            if not isinstance(gcj, dict):
-                tgt["graph_capture_and_jit"] = {"capture_buckets": list(buckets)}
-            elif not isinstance(gcj.get("capture_buckets"), list) or len(gcj["capture_buckets"]) == 0:
-                gcj["capture_buckets"] = list(buckets)
-        filled.append("graph_capture_and_jit.capture_buckets")
+            if not isinstance(tgt.get("graph_capture_and_jit"), dict):
+                tgt["graph_capture_and_jit"] = copy.deepcopy(gcj_full)
+            else:
+                _fill_missing_dict(tgt["graph_capture_and_jit"], gcj_full)
+        filled.append("graph_capture_and_jit")
+        if buckets:
+            filled.append("graph_capture_and_jit.capture_buckets")
+
+    # 2b. kernel_geometry_v2.summary & persistent_moe_scheduling metadata
+    kg_v2 = ks.catalog_meta.get("kernel_geometry_v2") if isinstance(ks.catalog_meta, dict) else None
+    kg_summary = kg_v2.get("summary") if isinstance(kg_v2, dict) and isinstance(kg_v2.get("summary"), dict) else None
+    if kg_summary:
+        for tgt in (prof, eg):
+            if not isinstance(tgt.get("kernel_geometry_summary"), dict):
+                tgt["kernel_geometry_summary"] = copy.deepcopy(kg_summary)
+            else:
+                _fill_missing_dict(tgt["kernel_geometry_summary"], kg_summary)
+        filled.append("kernel_geometry_summary")
+
+        pms: Dict[str, Any] = {}
+        raw_pms = kg_summary.get("persistent_moe_scheduling")
+        if isinstance(raw_pms, dict):
+            pms = copy.deepcopy(raw_pms)
+        elif isinstance(raw_pms, str) and raw_pms.strip():
+            pms = {"mode": raw_pms.strip().lower()}
+        else:
+            sched_modes = kg_summary.get("scheduling_modes") if isinstance(kg_summary.get("scheduling_modes"), dict) else {}
+            moe_mode = str(kg_summary.get("moe_scheduling_mode") or kg_summary.get("scheduling_mode") or "").strip().lower()
+            has_persistent_tile = int(sched_modes.get("persistent_tile", 0) or 0) > 0 or int(kg_summary.get("persistent_tile_count", 0) or 0) > 0
+            has_persistent_ticket = int(sched_modes.get("persistent_ticket", 0) or 0) > 0 or int(kg_summary.get("persistent_ticket_count", 0) or 0) > 0
+            has_persistent = bool(kg_summary.get("has_persistent_moe")) or has_persistent_tile or has_persistent_ticket or moe_mode in ("persistent_tile", "persistent_ticket")
+            if has_persistent or moe_mode:
+                if moe_mode not in ("persistent_tile", "persistent_ticket"):
+                    if has_persistent_ticket:
+                        moe_mode = "persistent_ticket"
+                    elif has_persistent_tile:
+                        moe_mode = "persistent_tile"
+                pms = {
+                    "mode": moe_mode or "wave_quantized",
+                    "enabled": bool(has_persistent),
+                    "source": "kernel_geometry_v2.summary",
+                }
+                if sched_modes:
+                    pms["scheduling_modes"] = copy.deepcopy(sched_modes)
+        if pms:
+            for tgt in (prof, eg):
+                if not isinstance(tgt.get("persistent_moe_scheduling"), dict):
+                    tgt["persistent_moe_scheduling"] = copy.deepcopy(pms)
+                else:
+                    _fill_missing_dict(tgt["persistent_moe_scheduling"], pms)
+            filled.append("persistent_moe_scheduling")
 
     # 3. stream_event_graph (only when absent/invalid on BOTH eg and prof)
     seg = ks.lookup_stream_event_graph()

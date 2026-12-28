@@ -313,6 +313,181 @@ def format_phase_line(phase_name: str) -> str:
     return f"PHASE {clean}"
 
 
+def resolve_kernel_geometry_attrs(
+    kernel_id: str,
+    *,
+    kernel_store: Any = None,
+    geometry: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve `kernel_geometry_v2` attributes for a kernel from explicit dict or KernelStore."""
+    raw: Optional[Dict[str, Any]] = None
+    source = "none"
+    if isinstance(geometry, dict) and geometry:
+        raw = geometry
+        source = "explicit_geometry"
+    elif kernel_store is not None and hasattr(kernel_store, "lookup_kernel_geometry"):
+        try:
+            hit = kernel_store.lookup_kernel_geometry(str(kernel_id or ""))
+            if isinstance(hit, dict) and hit:
+                raw = hit
+                source = "kernel_store"
+        except Exception:
+            raw = None
+
+    def _opt_int(d: Dict[str, Any], *keys: str) -> Optional[int]:
+        for k in keys:
+            v = d.get(k)
+            if v is None or isinstance(v, bool):
+                continue
+            try:
+                iv = int(v)
+                if iv >= 0:
+                    return iv
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    if raw is None:
+        return {
+            "source": "none",
+            "kernel_id": str(kernel_id or ""),
+            "vgpr_count": None,
+            "sgpr_count": None,
+            "agpr_count": None,
+            "lds_bytes": None,
+            "private_bytes": None,
+            "xcd_swizzle": None,
+            "scheduling_mode": None,
+            "theoretical_waves_per_cu": None,
+            "grid_expr_ast": None,
+        }
+
+    xcd_swz = raw.get("xcd_swizzle")
+    if isinstance(xcd_swz, dict):
+        xcd_swz = dict(xcd_swz)
+    grid_ast = raw.get("grid_expr_ast")
+    if isinstance(grid_ast, dict):
+        grid_ast = dict(grid_ast)
+    tw = raw.get("theoretical_waves_per_cu")
+    if isinstance(tw, bool) or tw is None:
+        tw_out = None
+    else:
+        try:
+            tw_out = int(tw)
+        except (TypeError, ValueError):
+            tw_out = None
+
+    return {
+        "source": source,
+        "kernel_id": str(raw.get("kernel_id") or kernel_id or ""),
+        "vgpr_count": _opt_int(raw, "vgpr_count", "vgprs"),
+        "sgpr_count": _opt_int(raw, "sgpr_count", "sgprs"),
+        "agpr_count": _opt_int(raw, "agpr_count", "agprs"),
+        "lds_bytes": _opt_int(raw, "lds_bytes", "lds"),
+        "private_bytes": _opt_int(raw, "private_bytes", "private_segment_fixed_size"),
+        "xcd_swizzle": xcd_swz,
+        "scheduling_mode": str(raw.get("scheduling_mode")) if raw.get("scheduling_mode") else None,
+        "theoretical_waves_per_cu": tw_out,
+        "grid_expr_ast": grid_ast,
+    }
+
+
+def _map_cta_to_xcd(cta_idx: int, xcds_per_gpu: int, xcd_swizzle: Any = None) -> int:
+    """Map a CTA index to an XCD ID, honoring optional `xcd_swizzle` (`group_m` / `xcd_stripe`)."""
+    nx = max(1, int(xcds_per_gpu))
+    c = max(0, int(cta_idx))
+    if not xcd_swizzle:
+        return c % nx
+    gm = 0
+    xcd_stripe = True
+    if isinstance(xcd_swizzle, dict):
+        try:
+            gm = int(xcd_swizzle.get("group_size_m") or xcd_swizzle.get("group_m") or 0)
+        except (TypeError, ValueError):
+            gm = 0
+        if "xcd_stripe" in xcd_swizzle:
+            xcd_stripe = bool(xcd_swizzle.get("xcd_stripe"))
+    elif isinstance(xcd_swizzle, bool):
+        gm = 0
+    else:
+        try:
+            gm = int(xcd_swizzle)
+        except (TypeError, ValueError):
+            gm = 0
+    if gm > 1 and xcd_stripe:
+        return (c // gm) % nx
+    return c % nx
+
+
+def format_wg_line(
+    gpu: int,
+    xcd: Optional[int] = None,
+    *,
+    cta_idx: int = 0,
+    xcds_per_gpu: int = 8,
+    vgprs: int = 64,
+    sgprs: int = 32,
+    lds: int = 16384,
+    granularity: str = "",
+    io_scale: float = 1.0,
+    kernel_id: str = "",
+    kernel_store: Any = None,
+    geometry: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Format an HTR `WG` line with real register/LDS occupancy and optional `xcd_swizzle`."""
+    g_attrs = (
+        resolve_kernel_geometry_attrs(kernel_id, kernel_store=kernel_store, geometry=geometry)
+        if (geometry is not None or kernel_store is not None)
+        else None
+    )
+    eff_vgprs = int(g_attrs["vgpr_count"]) if (g_attrs and g_attrs["vgpr_count"] is not None) else int(vgprs)
+    eff_sgprs = int(g_attrs["sgpr_count"]) if (g_attrs and g_attrs["sgpr_count"] is not None) else int(sgprs)
+    eff_lds = int(g_attrs["lds_bytes"]) if (g_attrs and g_attrs["lds_bytes"] is not None) else int(lds)
+    if xcd is not None:
+        eff_xcd = int(xcd)
+    else:
+        swz = g_attrs.get("xcd_swizzle") if g_attrs else None
+        eff_xcd = _map_cta_to_xcd(cta_idx, xcds_per_gpu, swz)
+    parts = [
+        "WG",
+        f"gpu={int(gpu)}",
+        f"xcd={eff_xcd}",
+        f"vgprs={max(0, eff_vgprs)}",
+        f"sgprs={max(0, eff_sgprs)}",
+        f"lds={max(0, eff_lds)}",
+    ]
+    gran = str(granularity or "").strip().lower()
+    if gran in ("fine", "coarse"):
+        parts.append(f"granularity={gran}")
+    if float(io_scale or 1.0) > 1.001:
+        parts.append(f"io_scale={float(io_scale):.3f}")
+    return " ".join(parts)
+
+
+def _resolve_memory_pattern_for_kernel(
+    memory_pattern: Optional[Dict[str, Any]],
+    kernel_name: str,
+    co_basename: str = "",
+    *,
+    kernel_store: Any = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Return `(pattern_dict_or_none, source)` checking explicit dict then KernelStore."""
+    if isinstance(memory_pattern, dict):
+        return memory_pattern, "explicit"
+    if kernel_store is not None and hasattr(kernel_store, "lookup_kernel_memory_pattern"):
+        for cand in (kernel_name, co_basename):
+            key = str(cand or "").strip()
+            if not key:
+                continue
+            try:
+                hit = kernel_store.lookup_kernel_memory_pattern(key)
+            except Exception:
+                hit = None
+            if isinstance(hit, dict) and hit:
+                return hit, "kernel_store"
+    return None, "none"
+
+
 def build_multistream_htr_program(
     stream_event_graph: Dict[str, Any],
     kernel_traces: Dict[str, str],
@@ -406,6 +581,150 @@ def build_multistream_htr_program(
                 lines.append(f"EVENT_RECORD {ev} stream={stream}")
 
     return "\n".join(lines) + "\n"
+
+
+def run_multistream_moe_layer_lockstep(
+    stream_event_graph: Dict[str, Any],
+    kernel_traces: Dict[str, str],
+    *,
+    arch: str = "mi300x-hf",
+    gpus: int = 8,
+    launch_cyc: int = 0,
+    memory_regions: Optional[List[Dict[str, Any]]] = None,
+    kernel_store: Any = None,
+    fidelity: str = "cycle",
+    timeout: int = 120,
+    out_dir: str = "",
+    bin_path: str = "",
+    threads: int = 0,
+    name: str = "multistream_moe_layer",
+    fabric_topology_path: str = "",
+) -> Dict[str, Any]:
+    """Build and execute a unified multi-stream MoE HTR program on `heterosim_cpu`.
+
+    Runs `STREAM main`, `STREAM comm`, `STREAM alt_shared` (and optional `STREAM kv_xfer`)
+    with `EVENT_RECORD` / `EVENT_WAIT` barriers and `REGION` headers so shared-expert,
+    routed-MoE, and EP-comm contend on shared CUs, L2, HBM, and xGMI links in C++.
+    """
+    import re as _re
+    import tempfile as _tempfile
+    from modules.microarch.python.runner import run_microarch_cmd
+
+    disclosures: List[Dict[str, Any]] = []
+    region_lines = build_region_headers(
+        memory_regions,
+        kernel_store=kernel_store,
+        disclosures=disclosures,
+    )
+    prog_text = build_multistream_htr_program(
+        stream_event_graph,
+        kernel_traces,
+        arch=arch,
+        gpus=gpus,
+        launch_cyc=launch_cyc,
+        name=name,
+        regions=None,
+        event_style="directives",
+    )
+    if region_lines:
+        p_lines = prog_text.splitlines()
+        insert_idx = 1 if (p_lines and p_lines[0].startswith("HEADER ")) else 0
+        prog_text = "\n".join(p_lines[:insert_idx] + region_lines + p_lines[insert_idx:]) + "\n"
+
+    # Extract streams active in the emitted program.
+    emitted_streams: List[str] = []
+    for ln in prog_text.splitlines():
+        if ln.startswith("STREAM "):
+            st = ln.split(None, 1)[1].strip()
+            if st and st not in emitted_streams:
+                emitted_streams.append(st)
+
+    def _exec_in_dir(work_dir: str) -> Dict[str, Any]:
+        os.makedirs(work_dir, exist_ok=True)
+        prog_path = os.path.join(work_dir, "multistream_moe.htr")
+        out_json_path = os.path.join(work_dir, "multistream_lockstep_out.json")
+        with open(prog_path, "w", encoding="utf-8") as f:
+            f.write(prog_text)
+
+        sim_bin = bin_path or _default_heterosim_bin()
+        cmd = [
+            sim_bin,
+            "--backend", "cpu",
+            "--arch", str(arch or "mi300x-hf"),
+            "--gpus", str(max(1, int(gpus))),
+            "--sym", "0",
+            "--fidelity", "cycle" if str(fidelity).lower() == "cycle" else "fast",
+            "--trace", prog_path,
+            "--lockstep-out", out_json_path,
+        ]
+        if fabric_topology_path and os.path.isfile(fabric_topology_path):
+            cmd += ["--fabric-topology", fabric_topology_path]
+        if int(threads or 0) > 0:
+            cmd += ["--threads", str(int(threads))]
+
+        sub_env = os.environ.copy()
+        sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+        proc = run_microarch_cmd(
+            cmd,
+            env=sub_env,
+            timeout=(int(timeout) if (timeout is not None and int(timeout) > 0) else None),
+        )
+        stdout_txt = proc.stdout or ""
+        stderr_txt = proc.stderr or ""
+
+        total_cycles = 0
+        concurrent_overlap_cycles = 0
+        streams_active = list(emitted_streams)
+        if os.path.isfile(out_json_path):
+            try:
+                with open(out_json_path, "r", encoding="utf-8") as f:
+                    engine_out = json.load(f)
+                total_cycles = int(engine_out.get("total_cycles") or 0)
+                concurrent_overlap_cycles = int(engine_out.get("concurrent_overlap_cycles") or 0)
+                k_streams: List[str] = []
+                for k_row in (engine_out.get("kernels") or []):
+                    if isinstance(k_row, dict):
+                        sn = str(k_row.get("stream") or "").strip()
+                        if sn and sn not in k_streams:
+                            k_streams.append(sn)
+                if k_streams:
+                    streams_active = k_streams
+            except Exception as exc:
+                disclosures.append(execution_disclosure(
+                    "L2",
+                    "l2.multistream_out_parse_error",
+                    "fallback",
+                    f"Failed to parse multi-stream lockstep output JSON: {type(exc).__name__}",
+                    severity="warning",
+                    direction="uncertain",
+                    affects=["multistream_cycles", "concurrent_overlap_cycles"],
+                    source="lockstep_layer.run_multistream_moe_layer_lockstep",
+                ))
+
+        ev_wakes = 0
+        ev_timeouts = 0
+        m_ev = _re.search(r"\[Events\]\s+waits=\d+\s+wakes=(\d+)\s+timeouts=(\d+)", stdout_txt)
+        if m_ev:
+            ev_wakes = int(m_ev.group(1))
+            ev_timeouts = int(m_ev.group(2))
+
+        return {
+            "total_cycles": total_cycles,
+            "concurrent_overlap_cycles": concurrent_overlap_cycles,
+            "ev_timeouts": ev_timeouts,
+            "ev_wakes": ev_wakes,
+            "streams_active": streams_active,
+            "rc": int(proc.returncode),
+            "stdout": stdout_txt,
+            "stderr": stderr_txt,
+            "disclosures": disclosures,
+            "program_htr": prog_text,
+        }
+
+    if out_dir:
+        return _exec_in_dir(out_dir)
+    with _tempfile.TemporaryDirectory(prefix="hsim_multistream_") as td:
+        return _exec_in_dir(td)
 
 
 def _default_heterosim_bin(repo_root: str = "") -> str:
@@ -1454,6 +1773,8 @@ def lift_real_co_for_lockstep(
     kernel_store: Any = None,
     memory_pattern: Optional[Dict[str, Any]] = None,
     addr_tables: Optional[Any] = None,
+    geometry: Optional[Dict[str, Any]] = None,
+    k_tile_scale: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Lift a real AMDGPU `.co` binary into a compact template-instantiated N-GPU `.htr` trace.
 
@@ -1510,6 +1831,36 @@ def lift_real_co_for_lockstep(
     lds_bytes = int(meta.get("lds_bytes", 16384))
     eff_waves = max(1, min(8, int(waves_per_cta)))
 
+    geom_attrs = resolve_kernel_geometry_attrs(
+        kernel_name, kernel_store=kernel_store, geometry=geometry
+    )
+    if geom_attrs["source"] == "none" and has_real_co and co_basename:
+        geom_attrs = resolve_kernel_geometry_attrs(
+            co_basename, kernel_store=kernel_store, geometry=None
+        )
+    if geom_attrs["source"] != "none":
+        if geom_attrs["vgpr_count"] is not None:
+            vgprs = int(geom_attrs["vgpr_count"])
+        if geom_attrs["sgpr_count"] is not None:
+            sgprs = int(geom_attrs["sgpr_count"])
+        if geom_attrs["lds_bytes"] is not None:
+            lds_bytes = int(geom_attrs["lds_bytes"])
+    eff_geom = geom_attrs if geom_attrs["source"] != "none" else None
+    eff_mem_pattern, mem_pattern_source = _resolve_memory_pattern_for_kernel(
+        memory_pattern,
+        kernel_name,
+        co_basename if has_real_co else "",
+        kernel_store=kernel_store,
+    )
+    eff_k_tile_scale: Optional[float] = (
+        float(k_tile_scale)
+        if k_tile_scale is not None
+        else (1.0 if (kernel_store is not None or geometry is not None) else None)
+    )
+    eff_waves_per_wg: Optional[int] = (
+        eff_waves if (kernel_store is not None or geometry is not None or k_tile_scale is not None) else None
+    )
+
     lifted_peer_ops = 0
     lifted_signal_ops = 0
     lifted_spin_waits = 0
@@ -1559,8 +1910,17 @@ def lift_real_co_for_lockstep(
                 f"gpus={R}, binding={binding_mode}, vgprs={vgprs}, lds={lds_bytes})\n"
             )
             f.write(
-                f"HEADER schema_ver=2 arch={gfx_arch or 'gfx942'} gpus={R} "
-                f"grid={sum(ctas_by_rank)} block={eff_waves * 64} name={kernel_name}\n"
+                format_htr_header(
+                    schema_ver=2,
+                    arch=gfx_arch or "gfx942",
+                    gpus=R,
+                    grid=sum(ctas_by_rank),
+                    block=eff_waves * 64,
+                    waves_per_wg=eff_waves_per_wg,
+                    k_tile_scale=eff_k_tile_scale,
+                    name=kernel_name,
+                )
+                + "\n"
             )
             for _rl in _comp_region_lines:
                 f.write(_rl + "\n")
@@ -1576,7 +1936,7 @@ def lift_real_co_for_lockstep(
                     nlines = max(1, int(ins.get("nlines", 1)))
                     mods_list = list(ins.get("mods") or [])
                     mods = " ".join(mods_list)
-                    pat_attr = _mem_pattern_attrs(memory_pattern, op, mods_list) if memory_pattern is not None else ""
+                    pat_attr = _mem_pattern_attrs(eff_mem_pattern, op, mods_list) if eff_mem_pattern is not None else ""
                     pb = _pc_bytes_suffix(ins)
                     if op == "ST":
                         base = output_va_base + (imm & 0xFFFF)
@@ -1616,7 +1976,7 @@ def lift_real_co_for_lockstep(
                             fmt_ins = {**ins, "prob": 0.0}
                         elif ins.get("mode") == "loop" and idx_op in loop_trip_overrides:
                             fmt_ins = {**ins, "trip": loop_trip_overrides[idx_op]}
-                    line = _format_non_mem_inst(fmt_ins, mem_pattern_profile=memory_pattern)
+                    line = _format_non_mem_inst(fmt_ins, mem_pattern_profile=eff_mem_pattern)
                     if line:
                         f.write(line + "\n")
             f.write("ENDTEMPLATE\n")
@@ -1624,8 +1984,18 @@ def lift_real_co_for_lockstep(
             for r in range(R):
                 n_ctas = ctas_by_rank[r]
                 for cta in range(n_ctas):
-                    xcd = cta % max(1, int(xcds_per_gpu))
-                    f.write(f"WG gpu={r} xcd={xcd} vgprs={vgprs} sgprs={sgprs} lds={lds_bytes}\n")
+                    f.write(
+                        format_wg_line(
+                            gpu=r,
+                            cta_idx=cta,
+                            xcds_per_gpu=xcds_per_gpu,
+                            vgprs=vgprs,
+                            sgprs=sgprs,
+                            lds=lds_bytes,
+                            geometry=eff_geom,
+                        )
+                        + "\n"
+                    )
                     for w in range(eff_waves):
                         # Keep input/output offsets deterministic across consecutive kernels for real L2/MALL reuse
                         act_off = ((cta * eff_waves + w) * 4) * LINE_BYTES
@@ -1656,6 +2026,12 @@ def lift_real_co_for_lockstep(
             "uniformized_barrier_cbrs": sorted(barrier_prob_cbrs),
             "region_headers_fallback": bool(_region_disclosures),
             "region_headers_count": len(_comp_region_lines),
+            "vgprs": vgprs,
+            "sgprs": sgprs,
+            "lds_bytes": lds_bytes,
+            "geometry_source": geom_attrs["source"],
+            "memory_pattern_source": mem_pattern_source,
+            **({"geometry_attrs": geom_attrs} if eff_geom is not None else {}),
         }
 
     # ------------------------------------------------------------------
@@ -1940,7 +2316,7 @@ def lift_real_co_for_lockstep(
                     )
                     base = loc_anchor + imm
                     mods = " ".join(mods_list)
-                    pat_attr = _mem_pattern_attrs(memory_pattern, op, mods_list) if memory_pattern is not None else ""
+                    pat_attr = _mem_pattern_attrs(eff_mem_pattern, op, mods_list) if eff_mem_pattern is not None else ""
                     grp = 1 if (is_post and op == "ST") else 0
                     grp_attr = f" grp={grp}" if grp != 0 else ""
                     if op == "ST":
@@ -1969,7 +2345,7 @@ def lift_real_co_for_lockstep(
                         fmt_ins = {**ins, "prob": 0.0}
                     elif ins.get("mode") == "loop" and g_idx in loop_trip_overrides:
                         fmt_ins = {**ins, "trip": loop_trip_overrides[g_idx]}
-                line = _format_non_mem_inst(fmt_ins, mem_pattern_profile=memory_pattern)
+                line = _format_non_mem_inst(fmt_ins, mem_pattern_profile=eff_mem_pattern)
                 if line:
                     f.write(line + "\n")
         if (
@@ -1997,8 +2373,17 @@ def lift_real_co_for_lockstep(
             f"lines_per_wg_peer={lines_per_wg_peer}, binding={binding_mode}, va={va_bind['source']})\n"
         )
         f.write(
-            f"HEADER schema_ver=2 arch={gfx_arch or 'gfx942'} gpus={R} "
-            f"grid={sum(ctas_by_rank)} block={eff_waves * 64} name={kernel_name}\n"
+            format_htr_header(
+                schema_ver=2,
+                arch=gfx_arch or "gfx942",
+                gpus=R,
+                grid=sum(ctas_by_rank),
+                block=eff_waves * 64,
+                waves_per_wg=eff_waves_per_wg,
+                k_tile_scale=eff_k_tile_scale,
+                name=kernel_name,
+            )
+            + "\n"
         )
         for _rl in _comm_region_lines:
             f.write(_rl + "\n")
@@ -2198,10 +2583,25 @@ def lift_real_co_for_lockstep(
 
         for r in range(R):
             for u, xcd, io_sc in wg_schedule:
-                sc_attr = f" io_scale={io_sc:.3f}" if io_sc > 1.001 else ""
+                eff_comm_xcd = (
+                    _map_cta_to_xcd(u, _xcds_eff, eff_geom.get("xcd_swizzle"))
+                    if (eff_geom is not None and eff_geom.get("xcd_swizzle"))
+                    else xcd
+                )
                 f.write(
-                    f"WG gpu={r} xcd={xcd} vgprs={vgprs} sgprs={sgprs} lds={lds_bytes} "
-                    f"granularity=fine{sc_attr}\n"
+                    format_wg_line(
+                        gpu=r,
+                        xcd=eff_comm_xcd,
+                        cta_idx=u,
+                        xcds_per_gpu=_xcds_eff,
+                        vgprs=vgprs,
+                        sgprs=sgprs,
+                        lds=lds_bytes,
+                        granularity="fine",
+                        io_scale=io_sc,
+                        geometry=eff_geom,
+                    )
+                    + "\n"
                 )
                 flag_off = u * LINE_BYTES
                 for w in range(eff_waves):
@@ -2290,6 +2690,12 @@ def lift_real_co_for_lockstep(
         "payload_bytes_per_rank": int(payload_bytes_per_rank),
         "region_headers_fallback": bool(_comm_region_disclosures),
         "region_headers_count": len(_comm_region_lines),
+        "vgprs": vgprs,
+        "sgprs": sgprs,
+        "lds_bytes": lds_bytes,
+        "geometry_source": geom_attrs["source"],
+        "memory_pattern_source": mem_pattern_source,
+        **({"geometry_attrs": geom_attrs} if eff_geom is not None else {}),
         "lines_per_wg_peer": lines_per_wg_peer,
         "comm_pattern": comm_pattern,
         "comm_pattern_family": comm_pattern_family,
@@ -4714,6 +5120,9 @@ def run_lockstep_layer_simulation(
                 full_grid=bool(sp.get("full_grid", full_grid)),
                 memory_regions=sp.get("memory_regions") or memory_regions,
                 kernel_store=sp.get("kernel_store") or kernel_store,
+                memory_pattern=sp.get("memory_pattern"),
+                geometry=sp.get("geometry"),
+                k_tile_scale=sp.get("k_tile_scale"),
             )
         if sp.get("k_tile_scale") is not None and "k_tile_scale" not in meta:
             meta["k_tile_scale"] = float(sp.get("k_tile_scale") or 1.0)

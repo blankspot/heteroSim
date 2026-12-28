@@ -86,6 +86,144 @@ def _packet_framing_overhead_frac(link_kind: str, mtu_bytes: int = 0) -> float:
     return min(0.25, hdr / max(32.0, eff_mtu))
 
 
+def _resolve_comm_policy_from_store(
+    ks: Any,
+    default_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve SDMA and collective protocol thresholds from `KernelStore.lookup_comm_micro_mechanisms()`.
+
+    Reads:
+      - `sdma.enabled_default`
+      - `sdma.min_bytes_threshold`
+      - `sdma.engines_per_gpu`
+      - `collectives.protocol_thresholds.ll_max_bytes`
+      - `collectives.protocol_thresholds.ll128_max_bytes`
+
+    Records structured disclosure(s) whenever any field falls back to defaults.
+    """
+    from contracts import execution_disclosure
+
+    dc = dict(default_cfg or {})
+    defaults = {
+        "sdma_enabled": bool(dc.get("sdma_enabled", False)),
+        "sdma_min_bytes": int(dc.get("sdma_min_bytes", 16384) or 16384),
+        "sdma_engines_per_gpu": int(dc.get("sdma_engines_per_gpu", 16) or 16),
+        "ll_max_bytes": int(dc.get("ll_max_bytes", 65536) or 65536),
+        "ll128_max_bytes": int(dc.get("ll128_max_bytes", 524288) or 524288),
+    }
+
+    cm: Dict[str, Any] = {}
+    if ks is not None and hasattr(ks, "lookup_comm_micro_mechanisms"):
+        try:
+            raw_cm = ks.lookup_comm_micro_mechanisms()
+            if isinstance(raw_cm, dict):
+                cm = raw_cm
+        except Exception:
+            cm = {}
+
+    sdma_sec = cm.get("sdma") if isinstance(cm.get("sdma"), dict) else {}
+    coll_sec = cm.get("collectives") if isinstance(cm.get("collectives"), dict) else {}
+    proto_sec = (
+        coll_sec.get("protocol_thresholds")
+        if isinstance(coll_sec.get("protocol_thresholds"), dict)
+        else {}
+    )
+
+    fallback_fields: List[str] = []
+    if "enabled_default" in sdma_sec and sdma_sec.get("enabled_default") is not None:
+        sdma_enabled = bool(sdma_sec.get("enabled_default"))
+    else:
+        sdma_enabled = defaults["sdma_enabled"]
+        fallback_fields.append("sdma.enabled_default")
+
+    def _pos_int(d: Dict[str, Any], key: str, fallback: int, label: str) -> int:
+        val = d.get(key)
+        if val is None or isinstance(val, bool):
+            fallback_fields.append(label)
+            return fallback
+        try:
+            iv = int(val)
+            if iv > 0:
+                return iv
+        except (TypeError, ValueError):
+            pass
+        fallback_fields.append(label)
+        return fallback
+
+    sdma_min_bytes = _pos_int(sdma_sec, "min_bytes_threshold", defaults["sdma_min_bytes"], "sdma.min_bytes_threshold")
+    sdma_engines_per_gpu = _pos_int(sdma_sec, "engines_per_gpu", defaults["sdma_engines_per_gpu"], "sdma.engines_per_gpu")
+    ll_max_bytes = _pos_int(proto_sec, "ll_max_bytes", defaults["ll_max_bytes"], "collectives.protocol_thresholds.ll_max_bytes")
+    ll128_max_bytes = _pos_int(
+        proto_sec, "ll128_max_bytes", defaults["ll128_max_bytes"], "collectives.protocol_thresholds.ll128_max_bytes"
+    )
+    if ll128_max_bytes < ll_max_bytes:
+        ll128_max_bytes = ll_max_bytes
+
+    disclosures: List[Dict[str, Any]] = []
+    if not fallback_fields:
+        source = "kernel_store"
+    elif len(fallback_fields) == 5:
+        source = "default_fallback"
+        disclosures.append(execution_disclosure(
+            "L2",
+            "l2.comm_policy_default_fallback",
+            "fallback",
+            "KernelStore missing comm_micro_mechanisms; using default SDMA and collective protocol thresholds.",
+            severity="info",
+            direction="uncertain",
+            affects=["sdma_transport_selection", "collective_protocol_tier"],
+            quantification={"fallback_fields": fallback_fields},
+            source="io_oracle_mixin._resolve_comm_policy_from_store",
+        ))
+    else:
+        source = "partial_fallback"
+        disclosures.append(execution_disclosure(
+            "L2",
+            "l2.comm_policy_partial_fallback",
+            "fallback",
+            f"KernelStore missing comm_micro_mechanisms fields {fallback_fields}; using defaults for missing keys.",
+            severity="info",
+            direction="uncertain",
+            affects=["sdma_transport_selection", "collective_protocol_tier"],
+            quantification={"fallback_fields": fallback_fields},
+            source="io_oracle_mixin._resolve_comm_policy_from_store",
+        ))
+
+    return {
+        "sdma_enabled": sdma_enabled,
+        "sdma_min_bytes": sdma_min_bytes,
+        "sdma_engines_per_gpu": sdma_engines_per_gpu,
+        "ll_max_bytes": ll_max_bytes,
+        "ll128_max_bytes": ll128_max_bytes,
+        "source": source,
+        "fallback_fields": fallback_fields,
+        "disclosures": disclosures,
+    }
+
+
+def _select_transport_and_protocol(
+    policy: Dict[str, Any],
+    msg_bytes: int,
+    requested_protocol: str = "auto",
+) -> Tuple[str, str]:
+    """Select `(transport, protocol_tier)` using resolved SDMA and collective thresholds."""
+    b = max(1, int(msg_bytes or 1))
+    use_sdma = bool(policy.get("sdma_enabled", False)) and b >= int(policy.get("sdma_min_bytes", 16384))
+    transport = "sdma" if use_sdma else "lsa"
+    req_p = str(requested_protocol or "auto").lower().strip()
+    if req_p and req_p != "auto":
+        return transport, req_p
+    ll_max = int(policy.get("ll_max_bytes", 65536))
+    ll128_max = int(policy.get("ll128_max_bytes", 524288))
+    if b <= ll_max:
+        proto = "ll"
+    elif b <= ll128_max:
+        proto = "ll128"
+    else:
+        proto = "simple"
+    return transport, proto
+
+
 class L2IoCoSimMixin:
     """Mixin adding die-aware L2-io, L1-memio Co-Sim, and L4 DI helpers to OperatorOracle."""
 
@@ -283,6 +421,8 @@ class L2IoCoSimMixin:
         msg_b: int,
         topk: int,
         meta_dict: Dict[str, Any],
+        *,
+        transport: str = "lsa",
     ) -> Optional[Dict[str, Any]]:
         """Run (or fetch cached) C++ Scale-Up IO microarch simulation (NUNA/SDMA/routing skew/Shadow Sync)."""
         if coll_mode not in ("alltoall", "allreduce"):
@@ -309,9 +449,12 @@ class L2IoCoSimMixin:
         strict_flag = bool(getattr(self, "strict_layer_trace", False))
         eff_sim_scale = "full" if strict_flag else "fast"
         eff_mio_fid = "cycle" if strict_flag else "fast"
+        eff_transport = str(transport or "lsa").lower().strip()
+        if eff_transport not in ("lsa", "sdma"):
+            eff_transport = "lsa"
         m_key = (
             "mio_v2", eff_sim_scale, eff_mio_fid, hw_id, kpath, n_gpu,
-            tok_bucket, hidden_dim, num_experts, topk, routing_dist, eplb_on, mio_dtype,
+            tok_bucket, hidden_dim, num_experts, topk, routing_dist, eplb_on, mio_dtype, eff_transport,
         )
 
         def _compute_mio() -> Dict[str, Any]:
@@ -322,7 +465,7 @@ class L2IoCoSimMixin:
                 "hardware_id": hw_id,
                 "kernel_path": kpath,
                 "phase": phase_regime,
-                "transport": "lsa",
+                "transport": eff_transport,
                 "num_ranks": n_gpu,
                 "num_experts": num_experts,
                 "top_k": max(1, topk),
@@ -527,12 +670,14 @@ class L2IoCoSimMixin:
             co_p = ""
             sym = ""
             mem_pat: Optional[Dict[str, Any]] = None
+            ks_loaded: Any = None
             miss_reason = "image_catalog_dir_unset_or_missing" if not (cat_dir and os.path.isdir(cat_dir)) else "missing_co_in_image_catalog"
             miss_detail = ""
             if cat_dir and os.path.isdir(cat_dir):
                 try:
                     from modules.kernel_isa.src.kernel_store import KernelStore
                     ks = KernelStore.load(cat_dir, include_builtin=False)
+                    ks_loaded = ks
                     sel_op = "" if op_q == "allreduce_rmsnorm" else op_q
                     sel = ks.select_kernel(gfx_arch, role_q, eff_dtype, op_name=sel_op)
                     if sel and sel.entry and sel.entry.has_binary:
@@ -557,6 +702,12 @@ class L2IoCoSimMixin:
                 except Exception:
                     co_p = ""
                     sym = ""
+                    ks_loaded = None
+
+            comm_pol = _resolve_comm_policy_from_store(
+                ks_loaded, default_cfg={"sdma_engines_per_gpu": sdma_eng}
+            )
+            sdma_eng = int(comm_pol["sdma_engines_per_gpu"])
 
             with tempfile.TemporaryDirectory(prefix="hsim_4b4c_") as td:
                 is_fallback = False
@@ -636,6 +787,7 @@ class L2IoCoSimMixin:
                     "vmcnt_pct": round(vmcnt_pct, 2),
                     "beta_serial": round(beta_serial, 4),
                     "launch_resolution": launch_res,
+                    "comm_policy_resolved": comm_pol,
                     **({"memory_pattern": mem_pat} if mem_pat else {}),
                 }
 
@@ -720,6 +872,27 @@ class L2IoCoSimMixin:
             [0, n_gpu - 1] if coll_mode == "sendrecv" else list(range(n_gpu))
         )
         meta_dict = dict(metadata or {})
+        meta_ks = meta_dict.pop("kernel_store", None)
+        if meta_ks is None:
+            _cat_dir_io = str(os.environ.get("HSIM_IMAGE_CATALOG_DIR", "") or "").strip()
+            if _cat_dir_io and os.path.isdir(_cat_dir_io):
+                try:
+                    from modules.kernel_isa.src.kernel_store import KernelStore
+                    meta_ks = KernelStore.load(_cat_dir_io, include_builtin=False)
+                except Exception:
+                    meta_ks = None
+        comm_pol_io = (
+            _resolve_comm_policy_from_store(meta_ks)
+            if meta_ks is not None
+            else None
+        )
+        if comm_pol_io is not None:
+            eff_transport_io, eff_protocol_io = _select_transport_and_protocol(
+                comm_pol_io, msg_b, requested_protocol=str(protocol or "auto")
+            )
+        else:
+            eff_transport_io = "lsa"
+            eff_protocol_io = str(protocol or "auto")
         meta_sig = json.dumps(meta_dict, sort_keys=True, default=str) if meta_dict else ""
         b_key = _bucket_bytes(msg_b)
         arch_key = _normalize_topo_arch(multi_arch)
@@ -727,7 +900,7 @@ class L2IoCoSimMixin:
         cache_key = (
             "io_v2_strict" if strict_flag else "io_v1",
             arch_key, coll_mode, n_gpu, gpn, b_key, eff_algo, eff_fid,
-            tuple(parts), str(protocol), round(float(compute_us or 0.0), 2),
+            tuple(parts), str(eff_protocol_io), str(eff_transport_io), round(float(compute_us or 0.0), 2),
             bool(overlap), int(topk), meta_sig,
         )
 
@@ -744,13 +917,20 @@ class L2IoCoSimMixin:
             msg_b,
             participants=parts,
             algo=eff_algo,
-            protocol=str(protocol or "auto"),
+            protocol=str(eff_protocol_io or "auto"),
             topk=int(topk),
             compute_us=float(compute_us or 0.0),
             overlap=bool(overlap),
             metadata=meta_dict,
         )
         rep_meta = rep.get("metadata", {}) or {}
+        if comm_pol_io is not None:
+            rep_meta = {
+                **rep_meta,
+                "comm_policy_resolved": comm_pol_io,
+                "transport": eff_transport_io,
+                "protocol_tier": eff_protocol_io,
+            }
         makespan_us = float(rep_meta.get("io_makespan_us", rep.get("total_us", 0.0)) or 0.0)
         total_us = float(rep.get("total_us", makespan_us) or makespan_us)
         exposed_us = float(rep.get("exposed_io_us", makespan_us) or 0.0)
@@ -783,7 +963,10 @@ class L2IoCoSimMixin:
         microarch_meta: Optional[Dict[str, Any]] = None
         if fid == "microarch" and n_gpu <= gpn and coll_mode in ("alltoall", "allreduce"):
             try:
-                m_io = self._eval_microarch_io(arch_key, coll_mode, n_gpu, msg_b, int(topk), meta_dict)
+                m_io = self._eval_microarch_io(
+                    arch_key, coll_mode, n_gpu, msg_b, int(topk), meta_dict,
+                    transport=eff_transport_io,
+                )
                 if m_io is not None:
                     phase_tag = str(meta_dict.get("phase") or "dispatch").lower()
                     if coll_mode == "alltoall":
@@ -1053,6 +1236,31 @@ class L2IoCoSimMixin:
                 return b
         return ((tok + 255) // 256) * 256
 
+    def resolve_comm_policy_from_store(
+        self,
+        kernel_store: Any = None,
+        default_cfg: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Resolve SDMA and collective protocol thresholds from KernelStore."""
+        return _resolve_comm_policy_from_store(kernel_store, default_cfg=default_cfg)
+
+    def _collect_kernel_memory_patterns(self, kernel_store: Any, kernel_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        """Look up memory patterns for both compute and comm kernels from KernelStore."""
+        out: Dict[str, Dict[str, Any]] = {}
+        if kernel_store is None or not hasattr(kernel_store, "lookup_kernel_memory_pattern"):
+            return out
+        for kid in kernel_ids:
+            k = str(kid or "").strip()
+            if not k or k in out:
+                continue
+            try:
+                hit = kernel_store.lookup_kernel_memory_pattern(k)
+            except Exception:
+                hit = None
+            if isinstance(hit, dict) and hit:
+                out[k] = hit
+        return out
+
     def eval_lockstep_layer_closed_loop(
         self,
         *,
@@ -1185,11 +1393,24 @@ class L2IoCoSimMixin:
             _ks = None
             _mem_regions = None
             _ls_cat_dir = str(os.environ.get("HSIM_IMAGE_CATALOG_DIR", "") or "").strip()
+            _ls_comm_policy_resolved: Optional[Dict[str, Any]] = None
+            _ls_mem_patterns: Dict[str, Dict[str, Any]] = {}
             if _ls_cat_dir and os.path.isdir(_ls_cat_dir):
                 try:
                     from .kernel_store import KernelStore
                     _ks = KernelStore.load(_ls_cat_dir, include_builtin=False)
                     _mem_regions = _ks.lookup_memory_regions() or None
+                    _ls_comm_policy_resolved = _resolve_comm_policy_from_store(_ks)
+                    _probe_ids = [
+                        str(e.symbol or e.filename)
+                        for e in (getattr(_ks, "entries", None) or [])
+                        if getattr(e, "has_binary", False)
+                        and any(
+                            tag in str(getattr(e, "role", "")).lower()
+                            for tag in ("gemm", "fmoe", "mla", "fmha", "mori", "allreduce", "comm")
+                        )
+                    ][:64]
+                    _ls_mem_patterns = self._collect_kernel_memory_patterns(_ks, _probe_ids)
                 except Exception:
                     _ks = None
                     _mem_regions = None
@@ -1229,6 +1450,10 @@ class L2IoCoSimMixin:
                 )
             rep["scope"] = scope
             rep["closed_loop"] = True
+            if _ls_comm_policy_resolved is not None:
+                rep["comm_policy_resolved"] = _ls_comm_policy_resolved
+            if _ls_mem_patterns:
+                rep["memory_patterns_resolved_count"] = len(_ls_mem_patterns)
             fb = extract_lockstep_layer_feedback(rep)
             max_cap = max(8, int(getattr(self, "_lockstep_cache_max", 128)))
             with self._io_lock:

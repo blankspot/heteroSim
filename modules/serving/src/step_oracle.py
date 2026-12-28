@@ -775,15 +775,193 @@ class HeteroSimStepOracle:
                 return seg
         return None
 
+    def _resolve_gpu_clock_ghz(self) -> float:
+        """Resolve nominal GPU clock in GHz for cycle <-> us conversion."""
+        clk = self.gpu.get("clock_ghz") if isinstance(self.gpu, dict) else None
+        if clk is not None and not isinstance(clk, bool):
+            try:
+                val = float(clk)
+                if val > 0.0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        try:
+            from contracts import GPU_ARCH_SPECS
+            key = str((self.gpu or {}).get("name_key") or "").lower()
+            if key not in GPU_ARCH_SPECS:
+                key = "mi355x" if str((self.gpu or {}).get("gfx_arch", "")) == "gfx950" else "mi300x"
+            spec = GPU_ARCH_SPECS.get(key, {})
+            val = float(spec.get("clock_ghz", 2.10))
+            if val > 0.0:
+                return val
+        except Exception:
+            pass
+        return 2.10
+
+    def _resolve_graph_capture_policy(self):
+        """Resolve graph capture policy & launch overhead cycles from exec_graph/profile.
+
+        Returns a dict with:
+          - capture_mode
+          - capture_buckets (sorted unique positive ints)
+          - pad_strategy
+          - replay_launch_overhead_cyc (int or None)
+          - eager_fallback_launch_overhead_cyc (int or None)
+          - has_graph_capture_spec (bool)
+          - has_explicit_launch_overhead (bool)
+          - source ('exec_graph'|'profile'|'default')
+        Emits disclosure `l4.graph_capture_default_fallback` when `graph_capture_and_jit`
+        is absent from both `exec_graph` and `profile`.
+        """
+        merged = {}
+        sources = []
+        for name, src in (("exec_graph", self.exec_graph), ("profile", self.profile)):
+            if isinstance(src, dict) and isinstance(src.get("graph_capture_and_jit"), dict):
+                sources.append(name)
+                for k, v in src["graph_capture_and_jit"].items():
+                    if k not in merged or merged[k] is None:
+                        if v is not None:
+                            merged[k] = v
+                    elif isinstance(merged[k], list) and len(merged[k]) == 0 and isinstance(v, list) and len(v) > 0:
+                        merged[k] = v
+
+        has_spec = bool(sources)
+        if not has_spec:
+            self._record_disclosure(
+                "l4.graph_capture_default_fallback",
+                "fallback",
+                "缺少 graph_capture_and_jit 元数据，回退到 profile 默认 hip_graph_mode/hip_graph_buckets 且不额外叠加周期级 launch overhead",
+                severity="info",
+                direction="uncertain",
+                affects=["graph_mode", "dispatch_overhead"],
+                quantification={"default_capture_mode": str(self.profile.get("hip_graph_mode", "full_decode_only") or "none").lower()},
+                source="step_oracle._resolve_graph_capture_policy",
+            )
+
+        raw_buckets = merged.get("capture_buckets")
+        buckets = []
+        if isinstance(raw_buckets, (list, tuple)):
+            seen = set()
+            for x in raw_buckets:
+                try:
+                    iv = int(x)
+                except (TypeError, ValueError):
+                    continue
+                if iv > 0 and iv not in seen:
+                    seen.add(iv)
+                    buckets.append(iv)
+            buckets.sort()
+        if not buckets and isinstance(self.profile, dict):
+            seen = set()
+            for x in (self.profile.get("hip_graph_buckets") or []):
+                try:
+                    iv = int(x)
+                except (TypeError, ValueError):
+                    continue
+                if iv > 0 and iv not in seen:
+                    seen.add(iv)
+                    buckets.append(iv)
+            buckets.sort()
+
+        raw_mode = merged.get("capture_mode")
+        if raw_mode is None or str(raw_mode).strip().lower() in ("", "unknown"):
+            capture_mode = str(self.profile.get("hip_graph_mode", "full_decode_only") or "none").lower()
+        else:
+            capture_mode = str(raw_mode).strip().lower()
+
+        raw_pad = merged.get("pad_strategy")
+        if raw_pad is None or str(raw_pad).strip() == "":
+            pad_strategy = "pad_to_next_bucket" if buckets else "none"
+        else:
+            pad_strategy = str(raw_pad).strip().lower()
+
+        def _opt_int(val):
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                iv = int(round(float(val)))
+                return iv if iv >= 0 else None
+            except (TypeError, ValueError):
+                return None
+
+        replay_cyc = _opt_int(merged.get("replay_launch_overhead_cyc"))
+        eager_cyc = _opt_int(merged.get("eager_fallback_launch_overhead_cyc"))
+
+        return {
+            "capture_mode": capture_mode,
+            "capture_buckets": buckets,
+            "pad_strategy": pad_strategy,
+            "replay_launch_overhead_cyc": replay_cyc,
+            "eager_fallback_launch_overhead_cyc": eager_cyc,
+            "has_graph_capture_spec": has_spec,
+            "has_explicit_launch_overhead": (replay_cyc is not None or eager_cyc is not None),
+            "source": sources[0] if sources else "default",
+        }
+
     def _resolve_capture_buckets(self):
+        return self._resolve_graph_capture_policy()["capture_buckets"]
+
+    def _resolve_moe_scheduling_mode(self):
+        """Resolve MoE scheduling mode and bounded excess-straggler mitigation factor.
+
+        Supports `persistent_tile` and `persistent_ticket` (e.g. FlyDSL MegaMoE persistent kernels)
+        read from `persistent_moe_scheduling`, `kernel_geometry_v2.summary`,
+        `kernel_geometry_summary`, or `profile['moe_scheduling_mode']`.
+        Default static `wave_quantized` uses factor `1.0` (no mitigation).
+        """
+        valid_persistent = ("persistent_tile", "persistent_ticket")
+        mode = ""
+
+        def _extract_mode(container):
+            if not isinstance(container, dict):
+                return ""
+            pms = container.get("persistent_moe_scheduling")
+            if isinstance(pms, str) and pms.strip():
+                return pms.strip().lower()
+            if isinstance(pms, dict):
+                m = str(pms.get("mode") or pms.get("scheduling_mode") or "").strip().lower()
+                if m in valid_persistent or m == "wave_quantized":
+                    return m
+                if pms.get("enabled"):
+                    return "persistent_tile"
+            for key in ("kernel_geometry_v2", "kernel_geometry_summary"):
+                obj = container.get(key)
+                if not isinstance(obj, dict):
+                    continue
+                summary = obj.get("summary") if isinstance(obj.get("summary"), dict) else obj
+                m = str(summary.get("moe_scheduling_mode") or summary.get("scheduling_mode") or "").strip().lower()
+                if m in valid_persistent:
+                    return m
+                sm = summary.get("scheduling_modes")
+                if isinstance(sm, dict):
+                    if int(sm.get("persistent_ticket", 0) or 0) > 0:
+                        return "persistent_ticket"
+                    if int(sm.get("persistent_tile", 0) or 0) > 0:
+                        return "persistent_tile"
+                if int(summary.get("persistent_ticket_count", 0) or 0) > 0:
+                    return "persistent_ticket"
+                if int(summary.get("persistent_tile_count", 0) or 0) > 0 or bool(summary.get("has_persistent_moe")):
+                    return "persistent_tile"
+                if m == "wave_quantized":
+                    return m
+            direct = str(container.get("moe_scheduling_mode") or "").strip().lower()
+            if direct in valid_persistent or direct == "wave_quantized":
+                return direct
+            return ""
+
         for src in (self.exec_graph, self.profile):
-            if isinstance(src, dict):
-                gcj = src.get("graph_capture_and_jit")
-                if isinstance(gcj, dict):
-                    cb = gcj.get("capture_buckets")
-                    if isinstance(cb, (list, tuple)) and len(cb) > 0:
-                        return [int(x) for x in cb]
-        return list(self.profile.get("hip_graph_buckets", []) if isinstance(self.profile, dict) else [])
+            mode = _extract_mode(src)
+            if mode:
+                break
+
+        if mode == "persistent_tile":
+            factor = 0.65
+        elif mode == "persistent_ticket":
+            factor = 0.55
+        else:
+            mode = "wave_quantized"
+            factor = 1.0
+        return mode, factor
 
     def _resolve_custom_ar_thresholds(self):
         one_to_two = None
@@ -888,6 +1066,31 @@ class HeteroSimStepOracle:
         exp_c = max(0.0, comb_us * 0.5 - t_routed * 0.5) + comb_us * 0.25
         return min(raw, exp_d + exp_c)
 
+    def _apply_persistent_straggler_mitigation(self, raw_skew: float):
+        """Apply bounded dynamic-load-balancing mitigation under persistent MoE scheduling."""
+        mode, excess_factor = self._resolve_moe_scheduling_mode()
+        sk = float(raw_skew)
+        if mode in ("persistent_tile", "persistent_ticket") and sk > 1.0:
+            bounded_factor = max(0.35, min(1.0, float(excess_factor)))
+            mitigated = max(1.0, 1.0 + (sk - 1.0) * bounded_factor)
+            self._record_disclosure(
+                "l4.moe_persistent_straggler_mitigation",
+                "approximation",
+                f"MoE 使用 {mode} 动态负载均衡调度，对 EP 路由偏斜超出 1.0 的 straggler 尾部按 bounded 系数 {bounded_factor:.2f} 缓解",
+                severity="info",
+                direction="optimistic",
+                affects=["moe_straggler_skew", "moe_ffn_latency"],
+                quantification={
+                    "scheduling_mode": mode,
+                    "excess_tail_factor": bounded_factor,
+                    "sample_raw_skew": round(sk, 4),
+                    "sample_mitigated_skew": round(mitigated, 4),
+                },
+                source="step_oracle._resolve_moe_routing",
+            )
+            return mitigated
+        return sk
+
     def _resolve_moe_routing(self, total_tokens_padded, n_routed, topk, experts_per_gpu, skew_factor):
         """
         Resolve (active_exp_local, eff_tok_per_exp, straggler_skew) on the bottleneck EP rank.
@@ -908,15 +1111,21 @@ class HeteroSimStepOracle:
                 eplb_redundant_experts=eplb_extra,
                 experts_per_gpu_override=int(experts_per_gpu) if not eplb_on else 0,
             )
-            return stats["active_exp_local"], stats["eff_tok_per_exp"], stats["straggler_skew"]
+            raw_skew = float(stats["straggler_skew"])
+            mit_skew = self._apply_persistent_straggler_mitigation(raw_skew)
+            eff_tok = int(stats["eff_tok_per_exp"])
+            if mit_skew < raw_skew and raw_skew > 0.0:
+                eff_tok = max(1, int(math.ceil(eff_tok * (mit_skew / raw_skew))))
+            return stats["active_exp_local"], eff_tok, mit_skew
 
         eff_routed = n_routed + max(0, eplb_extra)
         tot_routed = total_tokens_padded * topk
         avg_tok = tot_routed / float(eff_routed)
         p_act = 1.0 - math.pow(1.0 - topk / float(eff_routed), total_tokens_padded)
         active_exp_local = max(1, int(math.ceil(experts_per_gpu * p_act - 1e-9)))
-        eff_tok = max(1, int(math.ceil((avg_tok / max(p_act, 1e-6)) * float(skew_factor))))
-        return active_exp_local, eff_tok, float(skew_factor)
+        mit_skew = self._apply_persistent_straggler_mitigation(float(skew_factor))
+        eff_tok = max(1, int(math.ceil((avg_tok / max(p_act, 1e-6)) * mit_skew)))
+        return active_exp_local, eff_tok, mit_skew
 
     def _resolve_moe_rank_ratios(self, total_tokens_padded, n_routed, topk, ep_ranks, skew_factor):
         """Return descending per-rank MoE load ratios (len=ep_ranks, max=1.0) for Hybrid-Clock Ledger."""
@@ -1943,15 +2152,16 @@ class HeteroSimStepOracle:
         raw_tokens_rank = (dec_bs_local * dec_q_len + pf_tok_max_rank) if self.dp_size > 1 else raw_tokens
 
         # Determine per-GPU HIP Graph mode & bucket padding (graph capture is per GPU / per DP rank!)
+        gc_policy = self._resolve_graph_capture_policy()
         cfg_gmode = str(p.get("hip_graph_mode", "full_decode_only") or "none").lower()
         no_graph_pad = bool(p.get("disable_cuda_graph_padding", False))
+        buckets = gc_policy["capture_buckets"]
         graph_mode = "eager"
         padded_tokens = raw_tokens
         # Per-rank padded token count (DP>1: HIP Graph bucket per rank; DP=1: same as padded_tokens)
         padded_tokens_rank = raw_tokens_rank
         if cfg_gmode not in ("none", "eager", ""):
             if is_pure_decode:
-                buckets = self._resolve_capture_buckets()
                 if no_graph_pad:
                     pb_rank = raw_tokens_rank if (not buckets or raw_tokens_rank in buckets) else None
                 else:
@@ -2331,6 +2541,44 @@ class HeteroSimStepOracle:
                 per_k_us = p["host_eager_us_per_kernel"]
             dispatch_us = kernels_target * per_k_us
 
+            # Cycle-accurate graph-replay vs eager-fallback launch overhead when graph_capture_and_jit
+            # specifies launch overheads OR when batch tokens exceed max(capture_buckets).
+            gc_policy = self._resolve_graph_capture_policy()
+            gc_buckets = gc_policy["capture_buckets"]
+            gc_max_bucket = max(gc_buckets) if gc_buckets else 0
+            gc_bucket_overflow = bool(gc_buckets and raw_tokens_rank > gc_max_bucket)
+            gc_replay_cyc = gc_policy["replay_launch_overhead_cyc"]
+            gc_eager_cyc = gc_policy["eager_fallback_launch_overhead_cyc"]
+            gpu_clk_ghz = self._resolve_gpu_clock_ghz()
+            launch_overhead_cyc = 0
+            launch_overhead_us = 0.0
+            is_graph_replay = False
+            is_eager_fallback = False
+            apply_gc_launch = gc_policy["has_graph_capture_spec"] and (
+                gc_policy["has_explicit_launch_overhead"] or gc_bucket_overflow
+            )
+            if apply_gc_launch:
+                if graph_mode == "full_graph":
+                    is_graph_replay = True
+                    if gc_replay_cyc is not None:
+                        launch_overhead_cyc = int(gc_replay_cyc)
+                elif graph_mode == "eager":
+                    is_eager_fallback = True
+                    if gc_eager_cyc is not None:
+                        launch_overhead_cyc = int(gc_eager_cyc)
+                    elif gc_bucket_overflow:
+                        launch_overhead_cyc = 6000
+                elif graph_mode == "piecewise":
+                    if gc_bucket_overflow and gc_eager_cyc is not None:
+                        is_eager_fallback = True
+                        launch_overhead_cyc = int(gc_eager_cyc)
+                    elif gc_replay_cyc is not None:
+                        is_graph_replay = True
+                        launch_overhead_cyc = int(gc_replay_cyc)
+                if launch_overhead_cyc > 0:
+                    launch_overhead_us = launch_overhead_cyc / (gpu_clk_ghz * 1000.0)
+                    dispatch_us += launch_overhead_us
+
             # Optional MTP / EAGLE / NEXTN Draft steps
             mtp_draft_us = 0.0
             if use_mtp:
@@ -2423,6 +2671,14 @@ class HeteroSimStepOracle:
                 "lockstep_skew_ms": round(lockstep_skew_us / 1000.0, 4),
                 "lockstep_l2_hit_pct": round(lockstep_l2_hit_pct, 2),
             }
+            if gc_policy["has_graph_capture_spec"]:
+                res["graph_replay"] = is_graph_replay
+                res["eager_fallback"] = is_eager_fallback
+                res["graph_bucket_overflow"] = gc_bucket_overflow
+                res["graph_max_bucket"] = gc_max_bucket
+                res["graph_launch_overhead_cyc"] = launch_overhead_cyc
+                res["graph_launch_overhead_ms"] = launch_overhead_us / 1000.0
+                res["gpu_clock_ghz"] = gpu_clk_ghz
         except BaseException as exc:
             with self._memo_lock:
                 holder["err"] = exc
