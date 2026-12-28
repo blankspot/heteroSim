@@ -535,3 +535,46 @@ flowchart LR
 1. **纯净离线契约检查**：`safe_catalog_unpack.py` + `KernelStore.load(..., include_builtin=False)` + `load_host_launch_specs(..., include_io_ground_truth=False)`；
 2. **跨层守恒与消融自检**：`--zero-io-limit 1` 与 `--force-peer-local 1` 消融、流量字节守恒、多流无死锁（`ev_timeouts == 0`）；
 3. **真机微基准锚定**：在目标硬件具备条件时，按 `docs/IO_CALIBRATION_RUNBOOK.md` B1–B7 流程采集真实带宽/延迟/原子/SHARP 与 `rocprofv3` 动态 VA 轨迹，通过 `tools/calibrate_io.py` 将 `calibration_io.json` 中 `uncalibrated_estimate` 逐步替换为 `microbenchmark`，并量化收敛前后的 P50/P99/TPOT 误差。
+
+---
+
+## 5. 实测提取覆盖与端到端精度验收汇总（Round 3–12）
+
+> [!NOTE]
+> 本节所有数据均来自 Round 3–11 落地代码与 Round 12 端到端验证基准 [`tools/benchmark_e2e_accuracy_speed.py`](../tools/benchmark_e2e_accuracy_speed.py) 的**真实运行测量结果**（离线无 GPU 环境，`import_image/` 与 `runs/image_catalogs/` 原始资产保持只读未改动）。
+
+### 5.1 真实 SGLang 5,285 核 `image_catalog v2` 深度提取实测（Round 9 + Round 12 B1）
+
+验证输入：`runs/image_catalogs/sglang-rocm_v0.5.19-rocm700-mi30x-20260915_gfx942_2ff42d` + `import_image/full_src.tar.gz`，经 `tools/hsim_image_ingest.py --upgrade-catalog` 升级至临时目录后通过 `KernelStore.load(..., include_builtin=False)` 严格纯净加载。
+
+| 契约维度 | 实测统计值（Round 12 B1 / Round 9 复核） | 覆盖与校验结论 |
+| :--- | :--- | :--- |
+| **Schema 与性能** | `schema=hsim.image_catalog.v2`、`upgrade_s=2.440s`（Round 9：`2.68–2.76s`）、`load_s=0.317s`、`image_catalog.json=5.23 MB`、`store_entries=5285`、`geom_1k_lookup_s=0.0052s` | O(1) 分层哈希索引加载与检索；零绝对路径泄露 |
+| **多域 `memory_topology`** | **`7` 个 Region**，覆盖 `['host', 'local', 'rdma', 'xgmi']` 四类内存域 | 通过 `safe_catalog_unpack.py` 完整保留，直接发射 `REGION` 头 |
+| **通信 `comm_micro_mechanisms`** | SDMA 默认 `16` engines；Custom AllReduce `one_to_two_stage_threshold_bytes=524288`（含 QuickReduce 与协议切换阈值） | 消费端 `_resolve_comm_policy_from_store()` 直接读取，不再依赖硬编码 |
+| **多流 `stream_event_graph`** | **`4` 条流**、**`11` 个节点**、**`5` 对并发边**、`dag_acyclic=True`（Kahn 拓扑排序验证）；覆盖 `shared_expert_alt_stream`、`tbo_enabled`、`sbo_enabled`、`pd_kv_layer_push` | 真实镜像流图存在时 `_used_tbo_065_fallback == False`，零 `0.65` 硬编码触发 |
+| **几何 `kernel_geometry_v2`** | **`5408` 条记录**（5,285 核 + 123 调优规则）；`waves_per_cu > 0`: **`4718`**；800 个 `.co` 重扫：`agpr_count > 0`: **`261`**、`private_bytes > 0`: **`197`**；`grid_expr_ast` 校验 **`5408/5408`**；`wave_quantized=4898`、`persistent_tile=295`、`persistent_ticket=215`、`xcd_swizzle=12` | 完整补齐 `agpr_count` 与 `private_bytes` 溢出监控，零 `eval()` |
+| **访存 `memory_patterns`** | **`2472` 条记录**（Round 12 B1：`preshuffle=801`、`gather_or_moe=1633`、`kv_or_mla=119`）；Round 9 细项：`coalesced=836`、`gather(16)=1592`、`gather(8)=40`、`strided=4`、`lds_xor_swizzle=355`、`mla_compressed_kv=47`、`paged_5d_kv=72` | 与 `isa_extractor` 及 L1 `pattern=` / `ADDRTABLE` 语义一致 |
+| **图捕获 `graph_capture_and_jit`** | `capture_mode=piecewise`、**`67` 个 Capture Buckets**（`[1..512]`）、`pad_strategy=pad_to_next_bucket`、`4` 个 `fusion_passes`（3 项启用）、`jit_inventory=160` | 完整保留 JIT 与融合清单，驱动 L4 replay/eager 开销判定 |
+| **边界披露 `extraction_disclosures`** | **`6` 条** `hsim.execution_disclosure.v1` 结构化条目 | 诚实标注动态路由、热降频、拥塞等静态不可见边界 |
+
+### 5.2 端到端物理精度与多卡机制验证汇总（Round 8–12）
+
+| 验证维度 | 入口与用例 | 实测关键指标 | 验收判定 |
+| :--- | :--- | :--- | :--- |
+| **8-GPU 多流 MoE 锁步重叠** | `lockstep_layer.run_multistream_moe_layer_lockstep()`；Round 12 **B3**、`test_multigpu_high_conc_accuracy.py` | 三流 EP8（`['comm', 'alt_shared', 'main']`）：`rc=0`、`total_cycles=6817`、`concurrent_overlap_cycles=1781`、`ev_timeouts=0`（5 域 `REGION` 发射）；<br>另 Round 10 四流冒烟测试（含 `kv_xfer`）：`total_cycles=20745`、`concurrent_overlap_cycles=11942`、`ev_timeouts=0` | **PASS**（真实 C++ 同钟资源争用与重叠，无死锁） |
+| **真实 WG Occupancy 敏感性** | `resolve_kernel_geometry_attrs()` / `format_wg_line()`；`test_multigpu_high_conc_accuracy.py`（160 WGs） | 高驻留配置（`vgprs=64 sgprs=32 lds=16384`，理论 `8.0 waves/CU`）：**`2646` cycles**；<br>低驻留配置（`vgprs=224 sgprs=96 lds=65536`，理论 `2.0 waves/CU`）：**`3184` cycles** | **PASS**（单调性完全符合硬件物理约束） |
+| **`512→513` Capture Bucket 阶跃** | `test_multigpu_high_conc_accuracy.py::test_01`（真实 67 bucket `[1..512]`） | `batch_tokens=32, 512` 走 `full_graph`（`replay_launch_overhead_cyc=800`）；<br>`batch_tokens=513, 1024, 4096` 触发 `graph_bucket_overflow=True` 转 `eager`（`eager_fallback_launch_overhead_cyc=6000`），`dispatch_ms` 呈现精确阶跃；缺失 spec 时触发 `l4.graph_capture_default_fallback` | **PASS**（精确按 bucket 边界切换 launch 开销） |
+| **`persistent_tile` / `persistent_ticket` Straggler 缓解** | `test_multigpu_high_conc_accuracy.py::test_03`（EP8 偏斜路由） | `wave_quantized` 基准：`skew=1.45`（`64.232 ms`）；<br>`persistent_tile`：**`skew=1.2925`**（`64.065 ms`）；<br>`persistent_ticket`：**`skew=1.2475`**；均正确发射 `l4.moe_persistent_straggler_mitigation` 披露 | **PASS**（有界动态负载均衡收敛，透明披露） |
+| **多 GPU NUNA 4-IOD vs 2-IOD 传播修复** | `e5a74c4`、`test_io_modeling_studio.py` | 修复 `FabricFeedbackBackend::advance()` 在 `xgmi_en` 分支漏加 `nuna_total_pen` 问题；回归套件 **`23/23 OK`**（含 `nuna_4iod_vs_2iod_dispersion`） | **PASS**（`check-golden` 7/7 同步保持零变化） |
+| **vLLM 与 CUDA `sm_90`/`sm_100` 跨生态契约** | `0299174`、`2bbe65c`；`test_vllm_and_cuda_catalog_v2.py` | **5/5 OK**：验证 `VllmAdapter`（`CompilationConfig`、Triton MoE JSON、`deepep_low_latency`）与 `CudaBackendAdapter`（`sm_90` Hopper / `sm_100` Blackwell、`cuobjdump`/`nvdisasm` SASS→HTR 翻译）；确认 `safe_catalog_unpack.py` 完整保留 `gpu_backend`、`gpu_backend_spec` 以及 `co/*.htr` / `co/*.htrb` | **PASS**（`include_builtin=False` 纯净加载通过） |
+| **高并发 `C=4096` EP8 DES 验证** | `test_multigpu_high_conc_accuracy.py::test_06` | `peak_rss_mb=36.4–36.5 MB`（`< 2048 MB`）、`max_active_seqs=4096`、`graph_replay_steps=3`、`eager_fallback_steps=1177`、`ttft_p50_ms=78.69`、`itl_mean_ms=10292.63`、`out_tok_s_gpu=33.21`、`moe_straggler_skew=1.1072` | **PASS**（有界内存，指标完整有效） |
+
+### 5.3 后续真机锚定工作项
+
+离线镜像提取与全栈 L1–L4 绑定闭环已完成（Round 3–12 全量回归 `make test-all && make check-order` 100% PASS）。剩余仅取决于真机硬件环境的校准项保持诚实披露（不以合成估算替代实测）：
+
+1. 按 `docs/IO_CALIBRATION_RUNBOOK.md` B1–B7 在目标 MI300X/MI355X 节点采集真实带宽/RTT/原子/SHARP 数值并写入 `calibration_io.json`；
+2. 采集真实 `rocprofv3` 动态 VA 轨迹以替换 Paged KV / MoE Gather 的代表性 `ADDRTABLE`；
+3. 在具备 CUDA GPU 与真实 vLLM 容器镜像的环境上完成端到端实测对比（当前已完成离线 `sm_90`/`sm_100` 合成与契约验收）。
+

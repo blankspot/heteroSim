@@ -335,3 +335,50 @@ flowchart LR
 | 精确 `next_event_horizon` 漏算异步信号触发点 | Layer 1（Z3） | 仅在 `inflight_cnt_ == 0` 时允许跨越完整窗口长度；否则始终以上界 `W` 兜底检查后端 `Done` 回调并保留 deadlock guard（`hsim_core.h:571`）。 |
 | M1 误伤含尾部同步偏斜的混合算子 | Layer 2（M1） | 采用白名单式 op 检测：一旦静态或动态出现 `OP_ATOMIC` / `OP_SDMA*` / `OP_CBRANCH wait=` / 远端域指令立即禁用 M1。 |
 | M3 在未识别拐点附近出现 >1% 偏差 | Layer 2（M3） | 5% 持续随机精确审计自动监控滑动窗口 P95/Max 误差；超 1.0% 立即熔断代理并自动细分该子区间，或一键通过环境变量切换纯 Layer 1 模式。 |
+
+---
+
+## 6. 实测基准与落地验收汇总（Round 0–12）
+
+> [!IMPORTANT]
+> **实测值与工程预估严格区分**：第 4 节表 4.1 给出的是方案设计阶段的**原始工程预估区间**；本节所有表格数据均为代码落地后通过可复现基准脚本 [`tools/benchmark_e2e_accuracy_speed.py`](../tools/benchmark_e2e_accuracy_speed.py) 与对应回归测试套件**实际测得**的精确数字。
+
+> **可复现命令**：`PYTHONPATH=. python3 tools/benchmark_e2e_accuracy_speed.py`（支持 `--quick` 跳过 `C=4096` 与 `--json` 结构化输出；以下 Round 12 端到端基准总墙钟耗时 `7.32s`，退出后残留 `heterosim_cpu --server` 进程数为 `0`）。
+
+### 6.1 第一层：严格零损加速实测汇总（Z1–Z5，Bit-Exact / Golden 不变）
+
+| 优化项 | 落地提交 / 验证入口 | 实测工作负载 | 实测耗时 / 关键指标 | 相对基线加速比 | 精度校验结论 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Z1 常驻 `--server` 进程池** | `4db977e`、`test_server_and_htrb_accel.py`；Round 12 **B2** | 10 个异构算子作业（`mi300x`/`mi355x`、`fast`/`cycle`、单/双 GPU） | Round 1 首次：`cold=397.1ms` → `incl_spawn=277.6ms` / `warm=258.5ms`；<br>Round 12 B2：`cold=314.8ms` → `single_warm=252.9ms` | **1.24x**（B2 实测）<br>Round 1：**1.43x–1.54x** | **Bit-Exact**（`rc`/`stdout`/`stderr`/解析指标零差异，仅归一化 `host <T> ms`） |
+| **Z2 并行后端 + 两级线性桶排序** | `efc4486`、`test_z2_z3_bit_exact.py`；Round 12 **B3** | 2GPU×4XCD×8CTA/XCD 访存密集核（4 wave/WG，含 `peer=` 远端读，`cycles=46606`） | Round 12 B3 引擎耗时（3 次中位数）：`serial_t1=269.00ms`（wall `299.14ms`）→ `par_t2=168.50ms`（wall `205.64ms`）→ `par_t4=100.10ms`（wall `133.47ms`）；<br>Round 2 另测 `large_4g_4x_fast`：`80.8ms → 27.4ms` | **1.60x**（`t=2`）<br>**2.69x**（`t=4`）<br>Round 2 最大：**2.95x** | **Bit-Exact**（`exact=True`；`check-invariance` 8/8、`check-order` 8/8） |
+| **Z3 精确事件地平线 + CU 空闲跳步 + Waiter 倒排索引** | `efc4486`、`2bbe65c`；`test_z2_z3_bit_exact.py`、`test_htrb_v2_and_sdma_det.py` | 阻塞+轮询混合 `CBR wait=` 事件唤醒（`50000` cyc 定时触发）；同卡跨 XCD 并发 `SDMA`/`SDMA_QUIET` | `ev_timeouts=0`、`ev_wakes=2`，`cycles ∈ [50000, 50500)`；跨 XCD `serial_t1 == par_t1 == par_t4 == par_t8` | 与 Z2 叠加消除 64-cyc 空转截断 | **Bit-Exact**（0 差异，无死锁/漏唤醒） |
+| **Z4 `.htrb` v2 64B 对齐 `mmap` 缓存** | `4db977e`、`2bbe65c`；`test_htrb_v2_and_sdma_det.py` | 含 `pattern=` 与 `ADDRTABLE` 的 `.htr` ↔ `.htrb` v1/v2 往返加载基准 | `size_htr=18762B`、`size_v1=30996B`、`size_v2=31344B`；<br>Round 7 `load_s`：`htr=0.0024s`、`v1=0.0012s`、`v2_mmap=0.0017s`、`v2_read=0.0011s` | 加载 **1.41x–2.18x**（小 trace）；消除重复 `.htr` 解析与二次编译进程 | **Bit-Exact**（`.htr == v1 == v2_mmap == v2_read`） |
+| **Z5 Batch RPC + `_lockstep_cache_max` 扩容 (128→4096)** | `bd58d3c`、`test_server_and_htrb_accel.py`；Round 12 **B2** | 10 个异构作业单次 NDJSON `{"batch": [...]}` RPC | Round 11：`cold=318.7ms` → `single_warm=258.5ms` → `batch_warm=250.9ms`；<br>Round 12 B2：`cold=314.8ms` → `single_warm=252.9ms` → `batch_warm=253.2ms` | **1.24x–1.27x** vs cold（**1.00x–1.03x** vs single，消除 9 次 IPC 往返） | **Bit-Exact**（混合合法/非法 `argv` 槽位隔离 `rc=2`） |
+| **Z5 Persistent SQLite WAL L2 缓存** | `bd58d3c`、`test_persistent_cache_and_batch.py`；Round 12 **B5** | 5 个 `.htr` `cycle` 作业，冷未命中 vs 新 `KernelSimCache` 实例 L2 命中 | `miss=283.79ms`（`56.76ms/job`）→ `hit=0.378ms`（`0.076ms/job`），`l2_hits=5`，`db_bytes=119296` | **750.1x**（跨实例/跨进程 L2 命中） | **Bit-Exact**（`bit_exact=True`；默认 OFF，8×40 线程安全） |
+
+### 6.2 第二层：受控 ≤1% 微损加速实测汇总（M1–M4，默认 OFF / Opt-in）
+
+| 策略 | 落地提交 / 验证入口 | 测试场景 | 精确基线 vs 加速结果 | 相对误差 | 加速比 / 关键指标 | 门控与披露状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **M1 稳态循环早停** | `d0b2e48`、`test_layer2_accel_accuracy.py` | 计算核 `LOOP 600`（以及 7 类通信/同步核禁跑用例） | `exact=127674` → `m1=126575`（`sampled=183/600`，`cv_max=0.004854`） | **0.8608%**（≤1.0%） | 窗口数 `482 → 151`（**3.19x**） | `atomic`/`sdma`/`cbr_event`/`dom_xgmi`/`dom_rdma`/`dom_sharp`/`multistream` 全部 **0.00% 跳过**（`l1.accel.m1_skipped_comm_sync`） |
+| **M2 自适应代表性 XCD 缩减** | `d0b2e48`、`test_layer2_accel_accuracy.py` | `fmha`（`S=2`，4→2 XCD） | `exact=27011` → `m2=27163`（缩放后 `insts`/`ctas` 精确对齐） | **0.5627%**（≤1.0%） | 3 次中位数：`206.3ms → 27.8ms`（单次有 OpenMP 抖动） | 含原子/不可整除/多 GPU 自动跳过（**0.00%** 偏差） |
+| **M3 L4 分段代理（C=1024）** | `d0b2e48`、Round 12 **B4** | DeepSeek-R1-671B 8×MI300X EP8，`reqs=1280, isl=128, osl=32, warmup=128` | `base=0.0993s` → `sur=0.0634s`，`hit_rate=81.00%`（`179/221`），`audits=10`，`p95=0.0000%`，`fallbacks=0` | `TTFT P50`: **0.0000%**<br>`TPOT mean`: **0.0090%**<br>`Tput out/tot`: **0.0000% / 0.0000%** | **1.57x**（解析 fast Oracle 上）；Round 6：`1.52x–1.59x`（`TTFT=0.0557%`、`TPOT=0.0173%`） | 已隔离 7 类拐点 + 5% 审计熔断，发射 `l4.accel.m3_piecewise_surrogate` |
+| **M3 L4 分段代理（C=4096）** | Round 12 **B4** | DeepSeek-R1-671B 8×MI300X EP8，`reqs=4352, isl=128, osl=16, warmup=256` | `base=0.0991s` → `sur=0.1073s`，`hit_rate=85.20%`（`259/304`），`audits=10`，`p95=0.0000%`，`fallbacks=0` | `TTFT P50`: **0.0000%**<br>`TPOT mean`: **0.0000%**<br>`Tput out/tot`: **0.0000% / 0.0000%** | **0.92x**（注：仅包裹低成本解析 fast Oracle 时代理建档开销≈单步耗时；见 6.4 差异分析） | 同上；`peak_rss=72.5MB` |
+| **M4 `--fast-window 2.0`** | `d0b2e48`、`test_layer2_accel_accuracy.py` | 计算核 + 事件等待回退核 | `exact=65103` → `m4=65103`；事件核 `fallback_to_1x_events=65`、`fast_windows=0` | **0.0000%**（≤1.0%） | 窗口数 `246 → 123`（**2.00x**） | 遇事件/等待器/原子瞬时切回 `1.0x` |
+
+### 6.3 高并发 DES 峰值 RSS 与 CI 门禁状态
+
+| 指标 / 门禁项 | 实测结果 | 备注 |
+| :--- | :--- | :--- |
+| **`C=4096` 8-GPU EP8 DES 峰值 RSS（Round 10，含 v2 几何与多流）** | **`36.4–36.5 MB`**（远低于 2 GB 上限） | `max_active_seqs=4096`、`graph_replay_steps=3`、`eager_fallback_steps=1177` |
+| **`C=1024` + `C=4096` B4 同进程对比峰值 RSS（Round 12）** | **`72.5 MB`**（远低于 2 GB 上限） | 含 B1–B5 完整内存峰值（`benchmark_e2e_accuracy_speed.py`） |
+| **C++ 构建（`-O3 -std=c++17 -Wall -Wextra -fopenmp` + `HSIM_CHECK_ORDER`）** | **0 warnings / 0 errors** | `heterosim_cpu` 与 `heterosim_cpu_chk` 均通过 |
+| **Layer 1 零损门禁（Round 11 全量回归）** | `check-golden`: **7/7 PASS**；`check-invariance`: **8/8 PASS**；`check-order`: **8/8 PASS** | `OMP_NUM_THREADS=2 make test-all && make check-order` 全绿 |
+| **Python 全栈测试（Round 11）** | `test-microarch` / `test-kernel`（含 `test_io_modeling_studio.py` 23/23）/ `test-framework` / `test-serving` / `test-orchestrator` / `test-layers` **ALL PASS** | `test_server_and_htrb_accel.py` 10/10；`test_persistent_cache_and_batch.py` 10/10 |
+
+### 6.4 实测结果与第 4 节原始工程预估的差异说明
+
+1. **Z1 常驻 `--server` 与 Batch RPC（实测 `1.24x–1.54x` vs 预估 `5x–15x`）**：表 4.1 预估针对“单核执行时间极短且重复调用大配置/大校准文件”的高频 L2 场景；而在 B2 的 10 作业合成基准中，C++ 自身单次仿真的物理计算时间已占大头（每作业 ~25ms），因此冷启动消除表现为稳健的 `1.24x–1.54x`。当叠加 **Z5 SQLite WAL 持久化 L2 缓存**（B5）命中已计算算子时，跨实例加速比实测跃升至 **`750.1x`**。
+2. **M3 分段代理（实测 `0.92x–1.59x` vs 预估 `25x–80x`）**：Round 12 B4 中 L2 基线使用解析 fast Oracle（配合 `step_memo`，`C=4096` 全程 304 次查询仅耗时 `0.0991s`），单步评估开销已低于毫秒级，导致代理模型的分段分桶与审计开销在 `C=4096` 上抵消了收益（`0.92x`）；而在 Full-Cycle C++ 锁步模式（单步评估达数十至数百毫秒）下，81%–85% 代理命中率将直接转化为预期的高倍端到端加速。
+3. **Z4 `.htrb` v2 二进制体积与耗时**：小型合成 trace（18.7 KB 文本）因固定对齐头部与 `InstExt`（80B）展开，`.htrb` v2（31.3 KB）体积略大于文本 `.htr`，但其加载时间稳定在 `1.1–1.7ms` 并支持 `mmap` 零拷贝共享；体积极大时才能体现文本解析与多副本内存节省优势。
+
