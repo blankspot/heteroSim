@@ -32,6 +32,7 @@ from .gpu_registry import (
     resolve_co_path,
 )
 from .io_oracle_mixin import L2IoCoSimMixin
+from .persistent_cache import build_oracle_key_parts, file_content_sig
 from .resource_planner import plan_simulation_resources
 from .op_catalog import estimate_operator_work, get_backend_traits, infer_role, normalize_arch, normalize_backend, resolve_operator_backend
 
@@ -139,6 +140,7 @@ class KernelSimCache(L2IoCoSimMixin):
         lockstep_model_spec=None,
         lockstep_comm_policy=None,
         lockstep_comm_hints=None,
+        persistent_cache=None,
     ):
         self.strict_layer_trace = bool(strict_layer_trace)
         self._init_io_cosim(
@@ -162,6 +164,7 @@ class KernelSimCache(L2IoCoSimMixin):
             lockstep_fidelity="cycle" if str(fidelity or "fast").lower() == "cycle" else "fast",
             lockstep_comm_policy=lockstep_comm_policy,
             lockstep_comm_hints=lockstep_comm_hints,
+            persistent_cache=persistent_cache,
         )
         self.repo_root = repo_root or REPO_ROOT
         self.backend = backend
@@ -293,7 +296,36 @@ class KernelSimCache(L2IoCoSimMixin):
         with self._lock:
             self._save_cache_locked()
 
-    def _singleflight_eval(self, key, compute_fn):
+    def _derive_topo_sig(self, arch: str = "", topo_path: str = "") -> str:
+        parts = []
+        if arch:
+            parts.append(f"arch:{arch}")
+        parts.append(f"ft:{1 if self.fabric_topology else 0}")
+        topo = getattr(self, "_system_topology", None)
+        if topo is not None:
+            parts.append(
+                f"sys:{getattr(topo, 'name', '')}|g={getattr(topo, 'gpus', 0)}"
+                f"|gpn={getattr(topo, 'gpus_per_node', 0)}|ga={getattr(topo, 'gpu_arch', '')}"
+            )
+        if topo_path:
+            tp_sig = file_content_sig(topo_path)
+            parts.append(f"tp:{tp_sig or os.path.basename(topo_path)}")
+        return "|".join(parts)
+
+    def _build_pc_key_parts(self, key, *, topo_sig: str = "") -> dict:
+        eff_topo_sig = topo_sig if topo_sig else self._derive_topo_sig()
+        return build_oracle_key_parts(
+            bin_path=str(getattr(self, "bin_path", "") or ""),
+            cal_file=str(getattr(self, "cal_file", "") or ""),
+            no_cal=bool(getattr(self, "no_cal", False)),
+            arch_override_json=str(getattr(self, "arch_override_json", "") or ""),
+            addrstream_path=str(getattr(self, "addrstream_path", "") or ""),
+            cal_sig_extra=str(getattr(self, "_cal_sig", "") or ""),
+            topo_sig=eff_topo_sig,
+            job_key=list(key) if isinstance(key, tuple) else key,
+        )
+
+    def _singleflight_eval(self, key, compute_fn, *, pc_namespace: str = "cycle_oracle", pc_topo_sig: str = ""):
         """Deduplicate concurrent requests for the same uncached key without holding `_lock` during execution."""
         with self._lock:
             if key in self.cache:
@@ -317,6 +349,21 @@ class KernelSimCache(L2IoCoSimMixin):
                 self.cache_hits += 1
             return holder["val"]
 
+        pc = self._get_persistent_cache()
+        pc_key_parts = None
+        if pc is not None and getattr(pc, "enabled", False):
+            pc_key_parts = self._build_pc_key_parts(key, topo_sig=pc_topo_sig)
+            pc_hit = pc.get(pc_namespace, pc_key_parts)
+            if pc_hit is not None:
+                with self._lock:
+                    self.cache[key] = pc_hit
+                    self.cache_hits += 1
+                    holder["val"] = pc_hit
+                    self._inflight.pop(key, None)
+                    ev.set()
+                    self._save_cache_locked()
+                return pc_hit
+
         try:
             val = compute_fn()
         except BaseException as exc:
@@ -332,6 +379,8 @@ class KernelSimCache(L2IoCoSimMixin):
             self._inflight.pop(key, None)
             ev.set()
             self._save_cache_locked()
+        if pc is not None and getattr(pc, "enabled", False) and pc_key_parts is not None:
+            pc.put(pc_namespace, pc_key_parts, val)
         return val
 
     def _parse_sim_output(self, out: str) -> dict:
@@ -415,6 +464,55 @@ class KernelSimCache(L2IoCoSimMixin):
             self._fabric_topo_paths[key] = path
         return path
 
+    def _build_htr_cmd(
+        self,
+        arch: str,
+        htr_path: str,
+        *,
+        bin_path: str,
+        topo_path: str = "",
+        threads_override: int | None = None,
+        cache_htrb: bool | None = None,
+        extra_args=None,
+    ) -> list[str]:
+        eff_threads = max(1, int(threads_override)) if threads_override else self.threads
+        trace_arg = htr_path
+        should_htrb = cache_htrb
+        if should_htrb is None and "," not in str(htr_path) and str(htr_path).endswith(".htr"):
+            try:
+                in_tmp = os.path.abspath(htr_path).startswith(os.path.abspath(self.tmp_dir) + os.sep)
+                should_htrb = (not in_tmp) and os.path.getsize(htr_path) >= 262144
+            except OSError:
+                should_htrb = False
+        if should_htrb and os.environ.get("HSIM_DISABLE_HTRB") != "1":
+            from modules.microarch.python.htrb_codec import get_or_compile_htrb
+            trace_arg = get_or_compile_htrb(htr_path, sim_bin=bin_path)
+        cmd = [
+            bin_path,
+            "--arch", arch,
+            "--backend", self.backend,
+            "--threads", str(eff_threads),
+            "--fidelity", self.fidelity,
+            "--launch-cyc", "0",
+            "--trace", trace_arg,
+        ]
+        if topo_path:
+            cmd += ["--fabric-topology", topo_path]
+        if self.no_cal:
+            cmd.append("--no-cal")
+        elif self.cal_file:
+            cmd += ["--cal-file", self.cal_file]
+        if self.arch_override_json and os.path.isfile(self.arch_override_json):
+            cmd += ["--arch-override-json", self.arch_override_json]
+        if self.addrstream_path and os.path.isfile(self.addrstream_path):
+            cmd += ["--addr-trace", self.addrstream_path]
+        if getattr(self, "strict_layer_trace", False):
+            n_iods = "2" if ("355" in str(arch).lower() or "350" in str(arch).lower() or "950" in str(arch).lower()) else "4"
+            cmd += ["--nuna-iods", n_iods, "--nuna-port-hash", "1", "--nuna-nps", "1", "--remote-lat-stats", "1"]
+        if extra_args:
+            cmd += [str(x) for x in extra_args]
+        return cmd
+
     def run_htr(
         self,
         arch: str,
@@ -433,40 +531,14 @@ class KernelSimCache(L2IoCoSimMixin):
 
         def _exec_htr() -> dict:
             bin_path = self._ensure_bin()
-            eff_threads = max(1, int(threads_override)) if threads_override else self.threads
-            trace_arg = htr_path
-            should_htrb = cache_htrb
-            if should_htrb is None and "," not in str(htr_path) and str(htr_path).endswith(".htr"):
-                try:
-                    in_tmp = os.path.abspath(htr_path).startswith(os.path.abspath(self.tmp_dir) + os.sep)
-                    should_htrb = (not in_tmp) and os.path.getsize(htr_path) >= 262144
-                except OSError:
-                    should_htrb = False
-            if should_htrb and os.environ.get("HSIM_DISABLE_HTRB") != "1":
-                from modules.microarch.python.htrb_codec import get_or_compile_htrb
-                trace_arg = get_or_compile_htrb(htr_path, sim_bin=bin_path)
-            cmd = [
-                bin_path,
-                "--arch", arch,
-                "--backend", self.backend,
-                "--threads", str(eff_threads),
-                "--fidelity", self.fidelity,
-                "--launch-cyc", "0",
-                "--trace", trace_arg,
-            ]
-            if topo_path:
-                cmd += ["--fabric-topology", topo_path]
-            if self.no_cal:
-                cmd.append("--no-cal")
-            elif self.cal_file:
-                cmd += ["--cal-file", self.cal_file]
-            if self.arch_override_json and os.path.isfile(self.arch_override_json):
-                cmd += ["--arch-override-json", self.arch_override_json]
-            if self.addrstream_path and os.path.isfile(self.addrstream_path):
-                cmd += ["--addr-trace", self.addrstream_path]
-            if getattr(self, "strict_layer_trace", False):
-                n_iods = "2" if ("355" in str(arch).lower() or "350" in str(arch).lower() or "950" in str(arch).lower()) else "4"
-                cmd += ["--nuna-iods", n_iods, "--nuna-port-hash", "1", "--nuna-nps", "1", "--remote-lat-stats", "1"]
+            cmd = self._build_htr_cmd(
+                arch,
+                htr_path,
+                bin_path=bin_path,
+                topo_path=topo_path,
+                threads_override=threads_override,
+                cache_htrb=cache_htrb,
+            )
             is_multi_gpu = ("-8g" in str(arch or "").lower())
             sem = self._small_pair_sem if use_small_pair_sem else (self._comm_sim_sem if is_multi_gpu else self._sim_sem)
             from modules.microarch.python.runner import run_microarch_cmd
@@ -483,8 +555,135 @@ class KernelSimCache(L2IoCoSimMixin):
             return res
 
         if cache_key is not None:
-            return self._singleflight_eval(cache_key, _exec_htr)
+            return self._singleflight_eval(
+                cache_key,
+                _exec_htr,
+                pc_namespace="cycle_htr",
+                pc_topo_sig=self._derive_topo_sig(arch=arch, topo_path=topo_path),
+            )
         return _exec_htr()
+
+    def eval_htr_batch(
+        self,
+        jobs,
+        *,
+        threads_override: int | None = None,
+        fabric_topology: bool | None = None,
+        cache_htrb: bool | None = None,
+    ) -> list[dict]:
+        """Evaluate multiple `.htr` trace jobs via batch RPC when available.
+
+        Each item in `jobs` is a dict containing:
+          - `arch` (str): microarch preset
+          - `htr_path` (str): path to `.htr` / `.htrb` trace
+          - optional `cache_key`, `threads_override`, `fabric_topology`, `cache_htrb`, `extra_args`
+
+        Uses in-memory cache and optional persistent L2 cache before issuing a single
+        `runner.run_microarch_batch()` call for all unique uncached jobs. Gracefully
+        falls back to `runner.run_microarch_cmd()` when batch RPC is unavailable.
+        """
+        job_list = list(jobs or [])
+        if not job_list:
+            return []
+
+        bin_path = self._ensure_bin()
+        pc = self._get_persistent_cache()
+        pc_enabled = bool(pc is not None and getattr(pc, "enabled", False))
+        results: list[dict | None] = [None] * len(job_list)
+        # Map cache_key -> index in pending_cmds for in-batch deduplication.
+        pending_by_key: dict = {}
+        pending_slots: list[tuple[list[int], str, list[str], object, str, object]] = []
+
+        for idx, job in enumerate(job_list):
+            arch = str(job["arch"])
+            htr_path = str(job["htr_path"])
+            raw_key = job.get("cache_key")
+            j_topo_opt = job.get("fabric_topology", fabric_topology)
+            use_topo = self.fabric_topology if j_topo_opt is None else bool(j_topo_opt)
+            topo_path = self._fabric_topology_path(arch, _preset_gpus(arch)) if use_topo else ""
+            cache_key = (tuple(raw_key) + ("fabric_topology_v1",)) if (raw_key is not None and topo_path) else raw_key
+            topo_sig = self._derive_topo_sig(arch=arch, topo_path=topo_path)
+
+            if cache_key is not None:
+                with self._lock:
+                    cached = self.cache.get(cache_key)
+                    if cached is not None:
+                        self.cache_hits += 1
+                        results[idx] = cached
+                        continue
+                pc_key_parts = self._build_pc_key_parts(cache_key, topo_sig=topo_sig) if pc_enabled else None
+                if pc_enabled and pc_key_parts is not None:
+                    pc_hit = pc.get("cycle_htr", pc_key_parts)
+                    if pc_hit is not None:
+                        with self._lock:
+                            self.cache[cache_key] = pc_hit
+                            self.cache_hits += 1
+                        results[idx] = pc_hit
+                        continue
+                if cache_key in pending_by_key:
+                    p_idx = pending_by_key[cache_key]
+                    pending_slots[p_idx][0].append(idx)
+                    with self._lock:
+                        self.cache_hits += 1
+                    continue
+            else:
+                pc_key_parts = None
+
+            cmd = self._build_htr_cmd(
+                arch,
+                htr_path,
+                bin_path=bin_path,
+                topo_path=topo_path,
+                threads_override=job.get("threads_override", threads_override),
+                cache_htrb=job.get("cache_htrb", cache_htrb),
+                extra_args=job.get("extra_args"),
+            )
+            p_idx = len(pending_slots)
+            pending_slots.append(([idx], arch, cmd, cache_key, topo_sig, pc_key_parts))
+            if cache_key is not None:
+                pending_by_key[cache_key] = p_idx
+
+        if pending_slots:
+            from modules.microarch.python import runner as runner_mod
+
+            sub_env = os.environ.copy()
+            sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+            cmds = [slot[2] for slot in pending_slots]
+            batch_fn = getattr(runner_mod, "run_microarch_batch", None)
+            with self._sim_sem:
+                if callable(batch_fn):
+                    procs = batch_fn(cmds, env=sub_env)
+                else:
+                    procs = [runner_mod.run_microarch_cmd(c, env=sub_env) for c in cmds]
+            if len(procs) != len(pending_slots):
+                raise RuntimeError(
+                    f"Microarch batch returned {len(procs)} results for {len(pending_slots)} jobs"
+                )
+            new_cached = False
+            pc_writes = []
+            for slot, p in zip(pending_slots, procs):
+                indices, _arch, cmd, cache_key, _topo_sig, pc_key_parts = slot
+                if p.returncode != 0:
+                    raise RuntimeError(
+                        f"Microarch execution failed (rc={p.returncode}, cmd={' '.join(cmd)}): {p.stderr}\n{p.stdout}"
+                    )
+                res = self._parse_sim_output(p.stdout)
+                for out_idx in indices:
+                    results[out_idx] = res
+                with self._lock:
+                    self.sim_calls += 1
+                    if cache_key is not None:
+                        self.cache[cache_key] = res
+                        new_cached = True
+                if pc_enabled and pc_key_parts is not None:
+                    pc_writes.append((pc_key_parts, res))
+            if new_cached:
+                with self._lock:
+                    self._save_cache_locked()
+            for pc_key_parts, res in pc_writes:
+                pc.put("cycle_htr", pc_key_parts, res)
+
+        return [r for r in results if r is not None]
 
     def _run_co_exact(
         self,

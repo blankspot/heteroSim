@@ -2711,14 +2711,147 @@ struct SrvJsonParser {
   }
 };
 
+struct BatchItem {
+  bool valid = false;
+  std::vector<std::string> argv;
+  std::string error;
+};
+
+static bool parse_batch_item(SrvJsonParser& p, BatchItem& item, std::string& syntax_err) {
+  item = BatchItem{};
+  p.skip_ws();
+  if (p.i >= p.s.size()) { syntax_err = "unexpected end of JSON in 'batch'"; return false; }
+  if (p.s[p.i] != '{') {
+    if (!p.skip_value(syntax_err, 1)) return false;
+    item.valid = false;
+    item.error = "ERROR: batch item must be a JSON object with 'argv'\n";
+    return true;
+  }
+  ++p.i;
+  p.skip_ws();
+  if (p.i < p.s.size() && p.s[p.i] == '}') {
+    ++p.i;
+    item.valid = false;
+    item.error = "ERROR: batch item missing 'argv'\n";
+    return true;
+  }
+  bool has_argv = false;
+  bool argv_invalid = false;
+  bool has_cmd = false;
+  std::string item_err;
+  while (p.i < p.s.size()) {
+    std::string key;
+    bool has_nul = false;
+    if (!p.parse_string(key, has_nul, syntax_err)) return false;
+    p.skip_ws();
+    if (p.i >= p.s.size() || p.s[p.i] != ':') {
+      syntax_err = "expected ':' after JSON key in batch item";
+      return false;
+    }
+    ++p.i;
+    p.skip_ws();
+    if (key == "argv") {
+      has_argv = true;
+      if (p.i >= p.s.size()) { syntax_err = "unexpected end of JSON in 'argv'"; return false; }
+      if (p.s[p.i] != '[') {
+        if (!p.skip_value(syntax_err, 1)) return false;
+        argv_invalid = true;
+        if (item_err.empty()) item_err = "ERROR: batch item 'argv' must be an array of strings\n";
+      } else {
+        ++p.i;
+        item.argv.clear();
+        p.skip_ws();
+        if (p.i < p.s.size() && p.s[p.i] == ']') {
+          ++p.i;
+        } else {
+          while (true) {
+            p.skip_ws();
+            if (p.i >= p.s.size()) { syntax_err = "unterminated JSON array in batch item"; return false; }
+            if (p.s[p.i] == '"') {
+              std::string elem;
+              bool elem_nul = false;
+              if (!p.parse_string(elem, elem_nul, syntax_err)) return false;
+              if (elem_nul) {
+                argv_invalid = true;
+                if (item_err.empty()) item_err = "ERROR: NUL byte is not allowed in 'argv' element\n";
+              } else if (!argv_invalid) {
+                item.argv.push_back(std::move(elem));
+              }
+            } else {
+              if (!p.skip_value(syntax_err, 2)) return false;
+              argv_invalid = true;
+              if (item_err.empty()) item_err = "ERROR: batch item 'argv' elements must be strings\n";
+            }
+            p.skip_ws();
+            if (p.i >= p.s.size()) { syntax_err = "unterminated JSON array in batch item"; return false; }
+            if (p.s[p.i] == ']') { ++p.i; break; }
+            if (p.s[p.i] != ',') { syntax_err = "expected ',' or ']' in batch item 'argv'"; return false; }
+            ++p.i;
+          }
+        }
+      }
+    } else if (key == "cmd") {
+      has_cmd = true;
+      if (!p.skip_value(syntax_err, 1)) return false;
+      if (item_err.empty()) item_err = "ERROR: 'cmd' is not allowed inside a batch item\n";
+    } else {
+      if (!p.skip_value(syntax_err, 1)) return false;
+    }
+    p.skip_ws();
+    if (p.i >= p.s.size()) { syntax_err = "unterminated JSON object in batch item"; return false; }
+    if (p.s[p.i] == '}') {
+      ++p.i;
+      break;
+    }
+    if (p.s[p.i] != ',') { syntax_err = "expected ',' or '}' in batch item"; return false; }
+    ++p.i;
+  }
+  if (!has_argv) {
+    item.valid = false;
+    item.error = !item_err.empty() ? item_err : "ERROR: batch item missing 'argv'\n";
+  } else if (has_cmd || argv_invalid) {
+    item.valid = false;
+    item.argv.clear();
+    item.error = !item_err.empty() ? item_err : "ERROR: invalid batch item\n";
+  } else {
+    item.valid = true;
+  }
+  return true;
+}
+
+static bool parse_batch_array(SrvJsonParser& p, std::vector<BatchItem>& out, std::string& err) {
+  p.skip_ws();
+  if (p.i >= p.s.size() || p.s[p.i] != '[') { err = "expected JSON array for 'batch'"; return false; }
+  ++p.i;
+  out.clear();
+  p.skip_ws();
+  if (p.i < p.s.size() && p.s[p.i] == ']') { ++p.i; return true; }
+  while (p.i < p.s.size()) {
+    BatchItem item;
+    if (!parse_batch_item(p, item, err)) return false;
+    out.push_back(std::move(item));
+    p.skip_ws();
+    if (p.i >= p.s.size()) { err = "unterminated JSON array for 'batch'"; return false; }
+    if (p.s[p.i] == ']') { ++p.i; return true; }
+    if (p.s[p.i] != ',') { err = "expected ',' or ']' in 'batch' array"; return false; }
+    ++p.i;
+  }
+  err = "unterminated JSON array for 'batch'";
+  return false;
+}
+
 static bool parse_server_request(const std::string& line,
                                  bool& is_quit,
                                  bool& has_argv,
                                  std::vector<std::string>& argv_out,
+                                 bool& has_batch,
+                                 std::vector<BatchItem>& batch_out,
                                  std::string& err) {
   is_quit = false;
   has_argv = false;
+  has_batch = false;
   argv_out.clear();
+  batch_out.clear();
   SrvJsonParser p{line, 0};
   p.skip_ws();
   if (p.i >= line.size() || line[p.i] != '{') {
@@ -2728,7 +2861,7 @@ static bool parse_server_request(const std::string& line,
   ++p.i;
   p.skip_ws();
   if (p.i < line.size() && line[p.i] == '}') {
-    err = "request object missing 'argv' or 'cmd'";
+    err = "request object missing 'argv', 'batch', or 'cmd'";
     return false;
   }
   while (p.i < line.size()) {
@@ -2744,6 +2877,9 @@ static bool parse_server_request(const std::string& line,
     if (key == "argv") {
       if (!p.parse_string_array(argv_out, err)) return false;
       has_argv = true;
+    } else if (key == "batch") {
+      if (!parse_batch_array(p, batch_out, err)) return false;
+      has_batch = true;
     } else if (key == "cmd") {
       std::string cmd;
       bool cmd_nul = false;
@@ -2759,8 +2895,12 @@ static bool parse_server_request(const std::string& line,
       ++p.i;
       p.skip_ws();
       if (p.i != line.size()) { err = "trailing characters after JSON object"; return false; }
-      if (!is_quit && !has_argv) {
-        err = "request object missing 'argv' or 'cmd'";
+      if (has_batch && (has_argv || is_quit)) {
+        err = "cannot combine 'batch' with 'argv' or 'cmd'";
+        return false;
+      }
+      if (!is_quit && !has_argv && !has_batch) {
+        err = "request object missing 'argv', 'batch', or 'cmd'";
         return false;
       }
       return true;
@@ -2787,16 +2927,21 @@ static bool write_all_fd(int fd, const char* data, size_t len) {
   return true;
 }
 
+static void append_server_result_json(std::string& dst, int rc, const std::string& out_s, const std::string& err_s) {
+  dst += "{\"rc\":";
+  dst += std::to_string(rc);
+  dst += ",\"stdout\":\"";
+  dst += json_escape(out_s);
+  dst += "\",\"stderr\":\"";
+  dst += json_escape(err_s);
+  dst += "\"}";
+}
+
 static void send_server_response(int orig_out_fd, int rc, const std::string& out_s, const std::string& err_s) {
   std::string resp;
   resp.reserve(out_s.size() + err_s.size() + 64);
-  resp += "{\"rc\":";
-  resp += std::to_string(rc);
-  resp += ",\"stdout\":\"";
-  resp += json_escape(out_s);
-  resp += "\",\"stderr\":\"";
-  resp += json_escape(err_s);
-  resp += "\"}\n";
+  append_server_result_json(resp, rc, out_s, err_s);
+  resp.push_back('\n');
   (void)write_all_fd(orig_out_fd, resp.data(), resp.size());
 }
 
@@ -2818,6 +2963,116 @@ static std::string read_all_tmpfile(FILE* f) {
   return res;
 }
 
+struct ServerItemGuard {
+  int orig_out;
+  int orig_err;
+#ifdef _OPENMP
+  int default_omp_threads;
+#endif
+  FILE* cap_out = nullptr;
+  FILE* cap_err = nullptr;
+  bool redirected = false;
+  CliGlobalGuard cli_guard;
+
+  ServerItemGuard(int out_fd, int err_fd, int omp_threads)
+      : orig_out(out_fd), orig_err(err_fd)
+#ifdef _OPENMP
+        , default_omp_threads(omp_threads)
+#endif
+  {
+#ifndef _OPENMP
+    (void)omp_threads;
+#else
+    if (default_omp_threads > 0) omp_set_num_threads(default_omp_threads);
+#endif
+  }
+
+  bool open_and_redirect() {
+    cap_out = std::tmpfile();
+    cap_err = std::tmpfile();
+    if (!cap_out || !cap_err) return false;
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::clearerr(stdout);
+    std::clearerr(stderr);
+    const int rc1 = ::dup2(::fileno(cap_out), STDOUT_FILENO);
+    const int rc2 = ::dup2(::fileno(cap_err), STDERR_FILENO);
+    redirected = (rc1 >= 0 && rc2 >= 0);
+    if (!redirected) {
+      if (rc1 >= 0) (void)::dup2(orig_out, STDOUT_FILENO);
+      if (rc2 >= 0) (void)::dup2(orig_err, STDERR_FILENO);
+    }
+    return redirected;
+  }
+
+  void restore() {
+    if (!redirected) return;
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    (void)::dup2(orig_out, STDOUT_FILENO);
+    (void)::dup2(orig_err, STDERR_FILENO);
+    std::clearerr(stdout);
+    std::clearerr(stderr);
+    redirected = false;
+  }
+
+  ~ServerItemGuard() {
+    restore();
+    if (cap_out) std::fclose(cap_out);
+    if (cap_err) std::fclose(cap_err);
+#ifdef _OPENMP
+    if (default_omp_threads > 0) omp_set_num_threads(default_omp_threads);
+#endif
+  }
+};
+
+static void exec_server_item(const std::string& prog_name,
+                             int orig_out,
+                             int orig_err,
+                             int default_omp_threads,
+                             const std::vector<std::string>& req_args,
+                             int& rc_out,
+                             std::string& out_s,
+                             std::string& err_s) {
+  out_s.clear();
+  err_s.clear();
+  for (const auto& a : req_args) {
+    if (a == "--server") {
+      rc_out = 2;
+      err_s = "ERROR: --server is not allowed inside a server request\n";
+      return;
+    }
+  }
+
+  ServerItemGuard guard(orig_out, orig_err, default_omp_threads);
+  if (!guard.open_and_redirect()) {
+    rc_out = 2;
+    err_s = (!guard.cap_out || !guard.cap_err)
+                ? "ERROR: failed to create capture tmpfile\n"
+                : "ERROR: failed to redirect stdout/stderr\n";
+    return;
+  }
+
+  std::vector<std::string> full_args;
+  full_args.reserve(req_args.size() + 1);
+  full_args.push_back(prog_name);
+  for (const auto& a : req_args) full_args.push_back(a);
+  std::vector<char*> c_argv;
+  c_argv.reserve(full_args.size() + 1);
+  for (auto& a : full_args) c_argv.push_back(const_cast<char*>(a.c_str()));
+  c_argv.push_back(nullptr);
+
+  rc_out = run_cli((int)full_args.size(), c_argv.data());
+  guard.restore();
+
+  out_s = read_all_tmpfile(guard.cap_out);
+  err_s = read_all_tmpfile(guard.cap_err);
+}
+
 static int run_server(const char* argv0) {
   const int orig_out = ::dup(STDOUT_FILENO);
   const int orig_err = ::dup(STDERR_FILENO);
@@ -2829,6 +3084,8 @@ static int run_server(const char* argv0) {
   }
 #ifdef _OPENMP
   const int default_omp_threads = omp_get_max_threads();
+#else
+  const int default_omp_threads = 0;
 #endif
   const std::string prog_name = (argv0 && argv0[0]) ? argv0 : "heterosim_cpu";
   char* line_buf = nullptr;
@@ -2846,76 +3103,43 @@ static int run_server(const char* argv0) {
 
     bool is_quit = false;
     bool has_argv = false;
+    bool has_batch = false;
     std::vector<std::string> req_args;
+    std::vector<BatchItem> batch_items;
     std::string perr;
-    if (!parse_server_request(line, is_quit, has_argv, req_args, perr)) {
+    if (!parse_server_request(line, is_quit, has_argv, req_args, has_batch, batch_items, perr)) {
       send_server_response(orig_out, 2, "", "ERROR: invalid request JSON: " + perr + "\n");
       continue;
     }
     if (is_quit) break;
 
-    bool recursive_server = false;
-    for (const auto& a : req_args) {
-      if (a == "--server") { recursive_server = true; break; }
-    }
-    if (recursive_server) {
-      send_server_response(orig_out, 2, "", "ERROR: --server is not allowed inside a server request\n");
+    if (has_batch) {
+      std::string resp;
+      resp.reserve(batch_items.size() * 256 + 32);
+      resp += "{\"results\":[";
+      for (size_t idx = 0; idx < batch_items.size(); ++idx) {
+        if (idx > 0) resp.push_back(',');
+        int rc = 2;
+        std::string out_s;
+        std::string err_s;
+        if (!batch_items[idx].valid) {
+          err_s = batch_items[idx].error;
+        } else {
+          exec_server_item(prog_name, orig_out, orig_err, default_omp_threads,
+                           batch_items[idx].argv, rc, out_s, err_s);
+        }
+        append_server_result_json(resp, rc, out_s, err_s);
+      }
+      resp += "]}\n";
+      (void)write_all_fd(orig_out, resp.data(), resp.size());
       continue;
     }
 
-    FILE* cap_out = std::tmpfile();
-    FILE* cap_err = std::tmpfile();
-    if (!cap_out || !cap_err) {
-      if (cap_out) std::fclose(cap_out);
-      if (cap_err) std::fclose(cap_err);
-      send_server_response(orig_out, 2, "", "ERROR: failed to create capture tmpfile\n");
-      continue;
-    }
-
-    std::vector<std::string> full_args;
-    full_args.reserve(req_args.size() + 1);
-    full_args.push_back(prog_name);
-    for (auto& a : req_args) full_args.push_back(std::move(a));
-    std::vector<char*> c_argv;
-    c_argv.reserve(full_args.size() + 1);
-    for (auto& a : full_args) c_argv.push_back(const_cast<char*>(a.c_str()));
-    c_argv.push_back(nullptr);
-
-#ifdef _OPENMP
-    if (default_omp_threads > 0) omp_set_num_threads(default_omp_threads);
-#endif
-    reset_cli_globals();
-
-    std::cout.flush();
-    std::cerr.flush();
-    std::fflush(stdout);
-    std::fflush(stderr);
-    std::clearerr(stdout);
-    std::clearerr(stderr);
-
-    const int rc_dup1 = ::dup2(::fileno(cap_out), STDOUT_FILENO);
-    const int rc_dup2 = ::dup2(::fileno(cap_err), STDERR_FILENO);
     int rc = 2;
-    if (rc_dup1 >= 0 && rc_dup2 >= 0) {
-      rc = run_cli((int)full_args.size(), c_argv.data());
-    }
-
-    std::cout.flush();
-    std::cerr.flush();
-    std::fflush(stdout);
-    std::fflush(stderr);
-    (void)::dup2(orig_out, STDOUT_FILENO);
-    (void)::dup2(orig_err, STDERR_FILENO);
-    std::clearerr(stdout);
-    std::clearerr(stderr);
-
-    const std::string out_s = read_all_tmpfile(cap_out);
-    const std::string err_s = (rc_dup1 >= 0 && rc_dup2 >= 0)
-                                  ? read_all_tmpfile(cap_err)
-                                  : std::string("ERROR: failed to redirect stdout/stderr\n");
-    std::fclose(cap_out);
-    std::fclose(cap_err);
-
+    std::string out_s;
+    std::string err_s;
+    exec_server_item(prog_name, orig_out, orig_err, default_omp_threads,
+                     req_args, rc, out_s, err_s);
     send_server_response(orig_out, rc, out_s, err_s);
   }
 

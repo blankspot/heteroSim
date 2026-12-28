@@ -250,6 +250,7 @@ class L2IoCoSimMixin:
         lockstep_fidelity: str = "fast",
         lockstep_comm_policy: Optional[Dict[str, Any]] = None,
         lockstep_comm_hints: Optional[Dict[str, Any]] = None,
+        persistent_cache: Any = None,
     ) -> None:
         m = str(io_mode or "scalar").lower().strip()
         if m not in ("scalar", "flow", "packet", "microarch"):
@@ -330,6 +331,7 @@ class L2IoCoSimMixin:
         self._comm_window_surface_cache: Dict[Tuple[Any, ...], Any] = {}
         self._comm_window_reports: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._last_comm_window_error: str = ""
+        self._persistent_cache: Any = persistent_cache
 
         self.io_comm_calls = 0
         self.io_comm_hits = 0
@@ -1261,6 +1263,48 @@ class L2IoCoSimMixin:
                 out[k] = hit
         return out
 
+    def _get_persistent_cache(self) -> Any:
+        explicit = getattr(self, "_persistent_cache", None)
+        if explicit is not None:
+            return explicit
+        if not os.environ.get("HSIM_PERSISTENT_CACHE_DIR", "").strip():
+            return None
+        from .persistent_cache import get_default_persistent_cache
+
+        return get_default_persistent_cache()
+
+    def _build_lockstep_pc_key(
+        self,
+        *,
+        arch_key: str,
+        eff_gpus: int,
+        eff_gpn: int,
+        cache_key: Tuple[Any, ...],
+        cal_file: str = "",
+        no_cal: bool = False,
+        addr_trace: str = "",
+    ) -> Dict[str, Any]:
+        from .persistent_cache import build_oracle_key_parts
+
+        topo = getattr(self, "_system_topology", None)
+        if topo is not None:
+            topo_sig = (
+                f"{getattr(topo, 'name', '')}|g={getattr(topo, 'gpus', eff_gpus)}"
+                f"|gpn={getattr(topo, 'gpus_per_node', eff_gpn)}"
+                f"|arch={getattr(topo, 'gpu_arch', arch_key)}"
+            )
+        else:
+            topo_sig = f"{arch_key}|g={eff_gpus}|gpn={eff_gpn}"
+        return build_oracle_key_parts(
+            bin_path=str(getattr(self, "bin_path", "") or ""),
+            cal_file=str(cal_file or ""),
+            no_cal=bool(no_cal),
+            arch_override_json=str(getattr(self, "arch_override_json", "") or ""),
+            addrstream_path=str(addr_trace or getattr(self, "addrstream_path", "") or ""),
+            topo_sig=topo_sig,
+            job_key=list(cache_key),
+        )
+
     def eval_lockstep_layer_closed_loop(
         self,
         *,
@@ -1353,6 +1397,31 @@ class L2IoCoSimMixin:
             return None
 
         try:
+            pc = self._get_persistent_cache()
+            pc_key_parts: Optional[Dict[str, Any]] = None
+            if pc is not None and getattr(pc, "enabled", False):
+                pc_key_parts = self._build_lockstep_pc_key(
+                    arch_key=arch_key,
+                    eff_gpus=eff_gpus,
+                    eff_gpn=eff_gpn,
+                    cache_key=cache_key,
+                    cal_file=cal_file,
+                    no_cal=no_cal,
+                    addr_trace=addr_tr,
+                )
+                pc_hit = pc.get("lockstep_4e", pc_key_parts)
+                if isinstance(pc_hit, dict):
+                    max_cap = max(8, int(getattr(self, "_lockstep_cache_max", 128)))
+                    with self._io_lock:
+                        self.lockstep_hits += 1
+                        self._lockstep_neg_cache.pop(cache_key, None)
+                        self._lockstep_cache[cache_key] = pc_hit
+                        self._lockstep_cache.move_to_end(cache_key)
+                        while len(self._lockstep_cache) > max_cap:
+                            evicted_k, _ = self._lockstep_cache.popitem(last=False)
+                            self._lockstep_reports.pop(evicted_k, None)
+                    return dict(pc_hit)
+
             import sys as _sys
             import json as _json
             import tempfile as _tempfile
@@ -1474,6 +1543,8 @@ class L2IoCoSimMixin:
                     or (ph == cur_primary.get("phase") and tok_bucket >= int(cur_primary.get("batch_tokens", 0) or 0))
                 ):
                     self._primary_lockstep_report = rep
+            if pc is not None and getattr(pc, "enabled", False) and pc_key_parts is not None:
+                pc.put("lockstep_4e", pc_key_parts, fb)
             return dict(fb)
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"

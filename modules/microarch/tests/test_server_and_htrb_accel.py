@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -322,6 +323,185 @@ class TestServerAndHtrbAccel(unittest.TestCase):
         self.assertEqual(pool.max_per_key, 2)
         self.assertEqual(pool.max_total, 3)
         pool.shutdown()
+
+    def test_08_batch_rpc_10_jobs_bit_exact_and_benchmark(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            jobs = _build_heterogeneous_jobs(td)
+            cmds = [cmd for _name, cmd, _arch, _mode in jobs]
+            self.assertEqual(len(cmds), 10)
+
+            cold_env = os.environ.copy()
+            cold_env["OMP_WAIT_POLICY"] = "PASSIVE"
+            cold_env["HSIM_DISABLE_SERVER"] = "1"
+
+            srv_env = os.environ.copy()
+            srv_env["OMP_WAIT_POLICY"] = "PASSIVE"
+            srv_env.pop("HSIM_DISABLE_SERVER", None)
+
+            t_cold_0 = time.perf_counter()
+            cold_results = [runner.run_microarch_cmd(cmd, env=cold_env) for cmd in cmds]
+            t_cold = time.perf_counter() - t_cold_0
+
+            runner._SERVER_POOL.reset_for_reuse()
+            t_srv_0 = time.perf_counter()
+            srv_results = [runner.run_microarch_cmd(cmd, env=srv_env) for cmd in cmds]
+            t_srv = time.perf_counter() - t_srv_0
+
+            t_srv_warm_0 = time.perf_counter()
+            srv_warm_results = [runner.run_microarch_cmd(cmd, env=srv_env) for cmd in cmds]
+            t_srv_warm = time.perf_counter() - t_srv_warm_0
+
+            runner._SERVER_POOL.reset_for_reuse()
+            real_req_batch = runner._ServerWorker.request_batch
+            with mock.patch.object(runner._ServerWorker, "request_batch", autospec=True, side_effect=real_req_batch) as spy_batch:
+                t_bat_0 = time.perf_counter()
+                bat_results = runner.run_microarch_batch(cmds, env=srv_env)
+                t_bat = time.perf_counter() - t_bat_0
+                self.assertEqual(spy_batch.call_count, 1)
+
+                t_bat_warm_0 = time.perf_counter()
+                bat_warm_results = runner.run_microarch_batch(cmds, env=srv_env)
+                t_bat_warm = time.perf_counter() - t_bat_warm_0
+                self.assertEqual(spy_batch.call_count, 2)
+
+            self.assertEqual(len(bat_results), len(jobs))
+            self.assertEqual(len(bat_warm_results), len(jobs))
+            for (name, _cmd, arch, mode), p_c, p_s, p_sw, p_b, p_bw in zip(
+                jobs, cold_results, srv_results, srv_warm_results, bat_results, bat_warm_results
+            ):
+                for label, proc in (
+                    ("cold", p_c),
+                    ("single", p_s),
+                    ("single_warm", p_sw),
+                    ("batch", p_b),
+                    ("batch_warm", p_bw),
+                ):
+                    self.assertEqual(proc.returncode, 0, f"{name} ({label}) failed: {proc.stderr}\n{proc.stdout}")
+                norm_c_out = _strip_host_timing(p_c.stdout)
+                norm_c_err = _strip_host_timing(p_c.stderr)
+                self.assertEqual(_strip_host_timing(p_s.stdout), norm_c_out, f"single stdout mismatch on {name}")
+                self.assertEqual(_strip_host_timing(p_b.stdout), norm_c_out, f"batch stdout mismatch on {name}")
+                self.assertEqual(_strip_host_timing(p_bw.stdout), norm_c_out, f"batch_warm stdout mismatch on {name}")
+                self.assertEqual(_strip_host_timing(p_s.stderr), norm_c_err, f"single stderr mismatch on {name}")
+                self.assertEqual(_strip_host_timing(p_b.stderr), norm_c_err, f"batch stderr mismatch on {name}")
+
+                m_c = runner.parse_microarch_output(p_c.stdout, arch, mode)
+                m_s = runner.parse_microarch_output(p_s.stdout, arch, mode)
+                m_b = runner.parse_microarch_output(p_b.stdout, arch, mode)
+                for field in (
+                    "cycles", "wall_us", "insts", "ctas", "reqs", "ipc",
+                    "l1_hit", "l1_merge", "l1_miss", "l1_bypass",
+                    "l2_hit", "l2_merge", "l2_wb", "ic_hit", "hbm", "remote",
+                    "simt_div", "oc_dispatched", "rf_rd_bank_conflicts", "rf_wb_bank_conflicts",
+                    "power_w", "stalls", "inst_mix", "fabric_telemetry",
+                ):
+                    self.assertEqual(getattr(m_b, field), getattr(m_c, field), f"{name}.{field} batch vs cold mismatch")
+                    self.assertEqual(getattr(m_b, field), getattr(m_s, field), f"{name}.{field} batch vs single mismatch")
+
+            print(
+                f"\n[BENCH R11 BATCH-RPC] 10 heterogeneous jobs: "
+                f"cold={t_cold*1000:.1f}ms | "
+                f"single={t_srv*1000:.1f}ms (warm {t_srv_warm*1000:.1f}ms, {t_cold/t_srv_warm:.2f}x) | "
+                f"batch={t_bat*1000:.1f}ms (warm {t_bat_warm*1000:.1f}ms, {t_cold/t_bat_warm:.2f}x vs cold, {t_srv_warm/t_bat_warm:.2f}x vs single)"
+            )
+
+    def test_09_batch_rpc_mixed_valid_invalid_and_raw_isolation(self) -> None:
+        cold_env = os.environ.copy()
+        cold_env["OMP_WAIT_POLICY"] = "PASSIVE"
+        cold_env["HSIM_DISABLE_SERVER"] = "1"
+
+        srv_env = os.environ.copy()
+        srv_env["OMP_WAIT_POLICY"] = "PASSIVE"
+        srv_env.pop("HSIM_DISABLE_SERVER", None)
+
+        good_a = [BIN, "--backend", "cpu", "--arch", "mi300x", "--threads", "1", "--fidelity", "cycle", "--workload", "gemm", "--xcds", "1", "--cus", "2", "--no-cal"]
+        bad_cli = [BIN, "--definitely-invalid-flag-xyz", "--trace", "/nonexistent/file.htr"]
+        good_b = [BIN, "--backend", "cpu", "--arch", "mi355x", "--threads", "1", "--fidelity", "fast", "--workload", "attn", "--xcds", "1", "--cus", "2", "--no-cal"]
+
+        cold_a = runner.run_microarch_cmd(good_a, env=cold_env)
+        cold_b = runner.run_microarch_cmd(good_b, env=cold_env)
+        self.assertEqual(cold_a.returncode, 0)
+        self.assertEqual(cold_b.returncode, 0)
+
+        bat = runner.run_microarch_batch([good_a, bad_cli, good_b, good_a], env=srv_env)
+        self.assertEqual(len(bat), 4)
+        self.assertEqual(bat[0].returncode, 0)
+        self.assertNotEqual(bat[1].returncode, 0)
+        self.assertEqual(bat[2].returncode, 0)
+        self.assertEqual(bat[3].returncode, 0)
+        self.assertEqual(_strip_host_timing(bat[0].stdout), _strip_host_timing(cold_a.stdout))
+        self.assertEqual(_strip_host_timing(bat[2].stdout), _strip_host_timing(cold_b.stdout))
+        self.assertEqual(_strip_host_timing(bat[3].stdout), _strip_host_timing(cold_a.stdout))
+
+        # Raw NDJSON protocol edge cases: nested --server, non-object, empty obj, non-string argv, cmd inside batch
+        worker = runner._ServerWorker(BIN, ("raw",), srv_env, os.getcwd())
+        try:
+            empty_resp = worker._send_and_recv({"batch": []}, timeout=30.0, timeout_cmd=[BIN])
+            self.assertEqual(empty_resp, {"results": []})
+
+            mixed_payload = {
+                "batch": [
+                    {"argv": good_a[1:]},
+                    {"argv": ["--server"]},
+                    123,
+                    {},
+                    {"argv": [42]},
+                    {"argv": ["a\x00b"]},
+                    {"cmd": "quit"},
+                    {"argv": good_b[1:]},
+                ]
+            }
+            resp = worker._send_and_recv(mixed_payload, timeout=30.0, timeout_cmd=[BIN])
+            results = resp["results"]
+            self.assertEqual(len(results), 8)
+            self.assertEqual(results[0]["rc"], 0)
+            self.assertEqual(_strip_host_timing(results[0]["stdout"]), _strip_host_timing(cold_a.stdout))
+            for slot in (1, 2, 3, 4, 5, 6):
+                self.assertEqual(results[slot]["rc"], 2, f"slot {slot} should be rejected with rc=2: {results[slot]}")
+            self.assertEqual(results[7]["rc"], 0)
+            self.assertEqual(_strip_host_timing(results[7]["stdout"]), _strip_host_timing(cold_b.stdout))
+        finally:
+            worker.close(graceful=True)
+
+    def test_10_batch_rpc_fallbacks(self) -> None:
+        self.assertEqual(runner.run_microarch_batch([]), [])
+
+        good = [BIN, "--backend", "cpu", "--arch", "mi300x", "--threads", "1", "--fidelity", "fast", "--workload", "gemm", "--xcds", "1", "--cus", "2", "--no-cal"]
+        ref = runner.run_microarch_cmd(good)
+        self.assertEqual(ref.returncode, 0)
+        ref_out = _strip_host_timing(ref.stdout)
+
+        # 1) HSIM_DISABLE_SERVER=1 falls back without using request_batch
+        with mock.patch.dict(os.environ, {"HSIM_DISABLE_SERVER": "1"}, clear=False):
+            with mock.patch.object(runner._ServerWorker, "request_batch", side_effect=AssertionError("must not call batch RPC")):
+                res = runner.run_microarch_batch([good, good])
+        self.assertEqual(len(res), 2)
+        self.assertEqual([r.returncode for r in res], [0, 0])
+        self.assertEqual(_strip_host_timing(res[0].stdout), ref_out)
+        self.assertEqual(_strip_host_timing(res[1].stdout), ref_out)
+
+        # 2) Heterogeneous binaries fall back to per-command run_microarch_cmd
+        with tempfile.TemporaryDirectory() as td:
+            bin_copy = os.path.join(td, "heterosim_cpu_alt")
+            shutil.copy2(BIN, bin_copy)
+            os.chmod(bin_copy, 0o755)
+            good_alt = [bin_copy] + good[1:]
+            env = os.environ.copy()
+            env.pop("HSIM_DISABLE_SERVER", None)
+            with mock.patch.object(runner._ServerWorker, "request_batch", side_effect=AssertionError("must not batch heterogeneous binaries")):
+                res_het = runner.run_microarch_batch([good, good_alt], env=env)
+            self.assertEqual([r.returncode for r in res_het], [0, 0])
+            self.assertEqual(_strip_host_timing(res_het[0].stdout), ref_out)
+            self.assertEqual(_strip_host_timing(res_het[1].stdout), ref_out)
+
+        # 3) Server pipe crash during request_batch falls back cleanly
+        env = os.environ.copy()
+        env.pop("HSIM_DISABLE_SERVER", None)
+        with mock.patch.object(runner._ServerWorker, "request_batch", side_effect=BrokenPipeError("simulated crash")):
+            res_fb = runner.run_microarch_batch([good, good], env=env)
+        self.assertEqual([r.returncode for r in res_fb], [0, 0])
+        self.assertEqual(_strip_host_timing(res_fb[0].stdout), ref_out)
+        self.assertEqual(_strip_host_timing(res_fb[1].stdout), ref_out)
 
 
 if __name__ == "__main__":

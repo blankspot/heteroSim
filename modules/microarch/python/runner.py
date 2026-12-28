@@ -454,10 +454,10 @@ class _ServerWorker:
     def is_alive(self) -> bool:
         return self.proc.poll() is None
 
-    def request(self, argv: List[str], timeout: Optional[float] = None) -> dict:
+    def _send_and_recv(self, payload_obj: dict, timeout: Optional[float], timeout_cmd: List[str]) -> dict:
         if self.proc.stdin is None or self.proc.stdout is None:
             raise BrokenPipeError("server pipes closed")
-        payload = (json.dumps({"argv": [str(a) for a in argv]}) + "\n").encode("utf-8")
+        payload = (json.dumps(payload_obj) + "\n").encode("utf-8")
         self.proc.stdin.write(payload)
         self.proc.stdin.flush()
 
@@ -472,10 +472,10 @@ class _ServerWorker:
             if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
-                    raise subprocess.TimeoutExpired(cmd=[self.bin_path] + list(argv), timeout=timeout)
+                    raise subprocess.TimeoutExpired(cmd=timeout_cmd, timeout=timeout)
                 rlist, _, _ = select.select([fd], [], [], rem)
                 if not rlist:
-                    raise subprocess.TimeoutExpired(cmd=[self.bin_path] + list(argv), timeout=timeout)
+                    raise subprocess.TimeoutExpired(cmd=timeout_cmd, timeout=timeout)
             chunk = os.read(fd, 65536)
             if not chunk:
                 raise EOFError("server stdout EOF")
@@ -484,10 +484,33 @@ class _ServerWorker:
         if not raw_line:
             raise ValueError("empty server response line")
         resp = json.loads(raw_line.decode("utf-8"))
-        if not isinstance(resp, dict) or "rc" not in resp:
+        if not isinstance(resp, dict):
+            raise ValueError(f"invalid server response: {resp!r}")
+        return resp
+
+    def request(self, argv: List[str], timeout: Optional[float] = None) -> dict:
+        arg_list = [str(a) for a in argv]
+        resp = self._send_and_recv({"argv": arg_list}, timeout=timeout, timeout_cmd=[self.bin_path] + arg_list)
+        if "rc" not in resp:
             raise ValueError(f"invalid server response: {resp!r}")
         self.requests += 1
         return resp
+
+    def request_batch(self, argvs: List[List[str]], timeout: Optional[float] = None) -> List[dict]:
+        items = [{"argv": [str(a) for a in argv]} for argv in argvs]
+        resp = self._send_and_recv({"batch": items}, timeout=timeout, timeout_cmd=[self.bin_path, "<batch>"])
+        results = resp.get("results")
+        if not isinstance(results, list) or len(results) != len(argvs):
+            raise ValueError(f"invalid batch server response: {resp!r}")
+        for r in results:
+            if not isinstance(r, dict) or "rc" not in r:
+                raise ValueError(f"invalid batch slot response: {r!r}")
+            out = r.get("stdout", "")
+            err = r.get("stderr", "")
+            if not isinstance(out, str) or not isinstance(err, str):
+                raise ValueError("server stdout/stderr must be strings")
+        self.requests += len(argvs)
+        return results
 
     def close(self, graceful: bool = True) -> None:
         stdin = self.proc.stdin
@@ -700,6 +723,78 @@ class MicroarchServerPool:
             if healthy:
                 self._release(worker, healthy=True)
 
+    def _fallback_single(
+        self,
+        cmd_list: List[str],
+        env: Optional[Dict[str, str]] = None,
+        cwd: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> subprocess.CompletedProcess:
+        if self is _SERVER_POOL:
+            return run_microarch_cmd(cmd_list, env=env, timeout=timeout, cwd=cwd)
+        return self.run_cmd(cmd_list, env=env, timeout=timeout, cwd=cwd)
+
+    def run_batch(
+        self,
+        cmds: List[List[str]],
+        env: Optional[Dict[str, str]] = None,
+        cwd: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> List[subprocess.CompletedProcess]:
+        cmd_lists = [[str(c) for c in cmd] for cmd in cmds]
+        if not cmd_lists:
+            return []
+        for cmd_list in cmd_lists:
+            if not cmd_list:
+                raise ValueError("each cmd in cmds must be non-empty")
+
+        env_check = os.environ if env is None else env
+        disable_server = (
+            os.environ.get("HSIM_DISABLE_SERVER") == "1"
+            or env_check.get("HSIM_DISABLE_SERVER") == "1"
+            or any("--server" in c[1:] for c in cmd_lists)
+        )
+        if disable_server:
+            return [self._fallback_single(c, env=env, cwd=cwd, timeout=timeout) for c in cmd_lists]
+
+        if len(cmd_lists) == 1:
+            return [self.run_cmd(cmd_lists[0], env=env, timeout=timeout, cwd=cwd)]
+
+        cwd_abs = os.path.abspath(cwd) if cwd else os.getcwd()
+        first_key = self._make_key(cmd_lists[0][0], cwd_abs, env)
+        if first_key is None:
+            return [self._fallback_single(c, env=env, cwd=cwd, timeout=timeout) for c in cmd_lists]
+        for cmd_list in cmd_lists[1:]:
+            if self._make_key(cmd_list[0], cwd_abs, env) != first_key:
+                return [self._fallback_single(c, env=env, cwd=cwd, timeout=timeout) for c in cmd_lists]
+
+        worker = self._acquire(cmd_lists[0][0], first_key, cwd_abs, env)
+        if worker is None:
+            return [self._fallback_single(c, env=env, cwd=cwd, timeout=timeout) for c in cmd_lists]
+
+        healthy = False
+        try:
+            results = worker.request_batch([c[1:] for c in cmd_lists], timeout=timeout)
+            healthy = True
+            return [
+                subprocess.CompletedProcess(
+                    args=cmd_lists[i],
+                    returncode=int(r["rc"]),
+                    stdout=r.get("stdout", ""),
+                    stderr=r.get("stderr", ""),
+                )
+                for i, r in enumerate(results)
+            ]
+        except subprocess.TimeoutExpired:
+            self._release(worker, healthy=False)
+            raise
+        except (BrokenPipeError, EOFError, OSError, ValueError, TypeError, json.JSONDecodeError):
+            self._release(worker, healthy=False)
+            return [self._fallback_single(c, env=env, cwd=cwd, timeout=timeout) for c in cmd_lists]
+        finally:
+            if healthy:
+                self._release(worker, healthy=True)
+
     def shutdown(self) -> None:
         workers: List[_ServerWorker] = []
         with self._lock:
@@ -734,6 +829,16 @@ def run_microarch_cmd(
 ) -> subprocess.CompletedProcess:
     """Execute a `heterosim_cpu` command via persistent `--server` pool, with cold fallback."""
     return _SERVER_POOL.run_cmd(cmd, env=env, timeout=timeout, cwd=cwd)
+
+
+def run_microarch_batch(
+    cmds,
+    env: Optional[Dict[str, str]] = None,
+    cwd: Optional[str] = None,
+    timeout: Optional[float] = None,
+) -> List[subprocess.CompletedProcess]:
+    """Execute multiple `heterosim_cpu` commands in one batch RPC when sharing a pool key."""
+    return _SERVER_POOL.run_batch(cmds, env=env, cwd=cwd, timeout=timeout)
 
 
 atexit.register(shutdown_server_pool)
