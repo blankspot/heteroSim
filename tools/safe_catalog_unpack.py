@@ -322,7 +322,9 @@ def _normalize_entries(raw_entries: List[Dict[str, Any]], catalog_dir: str, cata
         for num_k in (
             "lds_bytes",
             "vgpr_count",
+            "agpr_count",
             "sgpr_count",
+            "private_bytes",
             "wave_size",
             "max_flat_workgroup_size",
             "kernarg_segment_size",

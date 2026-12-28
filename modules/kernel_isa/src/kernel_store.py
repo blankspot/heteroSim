@@ -368,6 +368,67 @@ def _ensure_v2_catalog_defaults(meta: Dict[str, Any]) -> Tuple[Dict[str, Any], L
     return out, compat_disclosures
 
 
+def _strip_kernel_suffix(name: str) -> str:
+    """Strip common binary/container extensions for fallback kernel_id matching."""
+    base = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    if not base:
+        return ""
+    if "::" in base:
+        base = base.split("::", 1)[0].strip()
+    return re.sub(r"\.(?:co|hsaco|htrb?|cubin|ptx)$", "", base, flags=re.IGNORECASE)
+
+
+def _index_section_entries(entries: List[Any]) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """Build tiered O(1) lookup dictionaries over a catalog section's entries[] list."""
+    exact_map: Dict[str, Dict[str, Any]] = {}
+    lower_map: Dict[str, Dict[str, Any]] = {}
+    base_lower_map: Dict[str, Dict[str, Any]] = {}
+    stem_lower_map: Dict[str, Dict[str, Any]] = {}
+
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        kid = str(item.get("kernel_id") or "").strip()
+        if not kid:
+            continue
+        exact_map.setdefault(kid, item)
+        low = kid.lower()
+        lower_map.setdefault(low, item)
+        base_low = os.path.basename(kid.replace("\\", "/")).strip().lower()
+        if base_low:
+            base_lower_map.setdefault(base_low, item)
+        stem_low = _strip_kernel_suffix(kid).lower()
+        if stem_low:
+            stem_lower_map.setdefault(stem_low, item)
+
+    return {
+        "exact": exact_map,
+        "lower": lower_map,
+        "base_lower": base_lower_map,
+        "stem_lower": stem_lower_map,
+    }
+
+
+def _lookup_indexed_entry(idx: Dict[str, Dict[str, Dict[str, Any]]], kernel_id: str) -> Optional[Dict[str, Any]]:
+    """Look up a kernel entry across exact, case-insensitive, basename, and stripped-suffix tiers."""
+    target = str(kernel_id or "").strip()
+    if not target:
+        return None
+    hit = idx["exact"].get(target)
+    if hit is None:
+        low = target.lower()
+        hit = idx["lower"].get(low)
+    if hit is None:
+        base_low = os.path.basename(target.replace("\\", "/")).strip().lower()
+        if base_low:
+            hit = idx["base_lower"].get(base_low)
+    if hit is None:
+        stem_low = _strip_kernel_suffix(target).lower()
+        if stem_low:
+            hit = idx["stem_lower"].get(stem_low)
+    return copy.deepcopy(hit) if hit is not None else None
+
+
 class KernelStore:
     """In-memory queryable store merging built-in .co assets and uploaded Image Catalog packs."""
 
@@ -380,6 +441,23 @@ class KernelStore:
         self.entries: List[KernelStoreEntry] = list(entries or [])
         self.catalog_meta: Dict[str, Any] = dict(catalog_meta or {})
         self.compat_disclosures: List[Dict[str, Any]] = list(compat_disclosures or [])
+        self._section_index_cache: Dict[str, Tuple[int, int, Dict[str, Dict[str, Dict[str, Any]]]]] = {}
+
+    def _get_section_index(self, section_name: str) -> Optional[Dict[str, Dict[str, Dict[str, Any]]]]:
+        sec = self.catalog_meta.get(section_name)
+        if not isinstance(sec, dict):
+            return None
+        entries = sec.get("entries")
+        if not isinstance(entries, list):
+            return None
+        ent_id = id(entries)
+        ent_len = len(entries)
+        cached = self._section_index_cache.get(section_name)
+        if cached is not None and cached[0] == ent_id and cached[1] == ent_len:
+            return cached[2]
+        idx = _index_section_entries(entries)
+        self._section_index_cache[section_name] = (ent_id, ent_len, idx)
+        return idx
 
     @property
     def catalog_schema(self) -> str:
@@ -413,25 +491,26 @@ class KernelStore:
             return {}
         return copy.deepcopy(seg)
 
+    def lookup_kernel_geometry(self, kernel_id: str) -> Optional[Dict[str, Any]]:
+        """Look up kernel_geometry_v2.entries[] by kernel_id using lazy O(1) index (exact, basename, suffix fallback)."""
+        idx = self._get_section_index("kernel_geometry_v2")
+        if idx is None:
+            return None
+        return _lookup_indexed_entry(idx, kernel_id)
+
     def lookup_kernel_memory_pattern(self, kernel_id: str) -> Optional[Dict[str, Any]]:
-        """Look up memory_patterns.entries[] by kernel_id (exact match, then filename/id fallback)."""
-        target = str(kernel_id or "").strip()
-        if not target:
+        """Look up memory_patterns.entries[] by kernel_id using lazy O(1) index (exact, basename, suffix fallback)."""
+        idx = self._get_section_index("memory_patterns")
+        if idx is None:
             return None
-        mp = self.catalog_meta.get("memory_patterns")
-        if not isinstance(mp, dict):
-            return None
-        entries = mp.get("entries")
-        if not isinstance(entries, list):
-            return None
-        for item in entries:
-            if isinstance(item, dict) and str(item.get("kernel_id") or "") == target:
-                return copy.deepcopy(item)
-        low = target.lower()
-        for item in entries:
-            if isinstance(item, dict) and str(item.get("kernel_id") or "").lower() == low:
-                return copy.deepcopy(item)
-        return None
+        return _lookup_indexed_entry(idx, kernel_id)
+
+    def lookup_graph_capture_and_jit(self) -> Dict[str, Any]:
+        """Return the full graph_capture_and_jit dict from the loaded catalog (empty dict if absent)."""
+        gcj = self.catalog_meta.get("graph_capture_and_jit")
+        if not isinstance(gcj, dict):
+            return {}
+        return copy.deepcopy(gcj)
 
     def lookup_capture_buckets(self) -> List[int]:
         """Return graph_capture_and_jit.capture_buckets as sorted unique positive ints."""

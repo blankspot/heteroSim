@@ -1235,6 +1235,7 @@ def inspect_amdgpu_co_bytes(raw_bytes):
         "vgpr_count": 0,
         "agpr_count": 0,
         "sgpr_count": 0,
+        "private_bytes": 0,
         "wave_size": 64,
         "max_flat_workgroup_size": 0,
         "reqd_workgroup_size": [],
@@ -1329,6 +1330,7 @@ def inspect_amdgpu_co_bytes(raw_bytes):
                                 "agpr_count": int(k.get(".agpr_count", 0) or 0),
                                 "sgpr_count": int(k.get(".sgpr_count", 0) or 0),
                                 "lds_bytes": int(k.get(".group_segment_fixed_size", 0) or 0),
+                                "private_bytes": int(k.get(".private_segment_fixed_size", 0) or 0),
                                 "wave_size": wsize,
                                 "max_flat_workgroup_size": max_wg,
                                 "reqd_workgroup_size": reqd_list,
@@ -1361,6 +1363,7 @@ def inspect_amdgpu_co_bytes(raw_bytes):
                                     "agpr_count": 0,
                                     "sgpr_count": 0,
                                     "lds_bytes": 0,
+                                    "private_bytes": 0,
                                     "wave_size": 64,
                                     "max_flat_workgroup_size": 0,
                                     "reqd_workgroup_size": [],
@@ -1376,6 +1379,7 @@ def inspect_amdgpu_co_bytes(raw_bytes):
         info["agpr_count"] = max(k["agpr_count"] for k in kernels)
         info["sgpr_count"] = max(k["sgpr_count"] for k in kernels)
         info["lds_bytes"] = max(k["lds_bytes"] for k in kernels)
+        info["private_bytes"] = max(k.get("private_bytes", 0) for k in kernels)
         info["wave_size"] = kernels[0].get("wave_size", 64) or 64
         info["max_flat_workgroup_size"] = max(k.get("max_flat_workgroup_size", 0) for k in kernels)
         info["kernarg_segment_size"] = max(k.get("kernarg_segment_size", 0) for k in kernels)
@@ -3180,8 +3184,11 @@ def derive_parallel_binding(*args: Any, **kwargs: Any) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 _CATALOG_V2_HELPER_PY = r'''
 import ast as _v2_ast
+from collections import deque as _v2_deque
+import math as _v2_math
 import os as _v2_os
 import re as _v2_re
+import tarfile as _v2_tarfile
 
 _V2_SCAN_EXTS = (".py", ".h", ".hpp", ".cuh", ".hip", ".cu", ".cc", ".cpp")
 _V2_SKIP_DIRS = ("__pycache__", ".git", "node_modules", "tests", "test", "docs", "benchmarks")
@@ -3760,6 +3767,1283 @@ def build_extraction_disclosures(source="image_ingest", extra_entries=None):
         "count": len(entries),
         "entries": entries,
     }
+
+
+# ---------------------------------------------------------------------------
+# P1/P2 image_catalog v2 extractors (stdlib-only, zero eval(), zero GPU):
+#   - extract_kernel_geometry_v2
+#   - extract_memory_patterns
+#   - extract_graph_capture_and_jit
+#   - extract_stream_event_graph
+# ---------------------------------------------------------------------------
+
+_V2_ARCH_OCC_LIMITS = {
+    "gfx942": {
+        "lds_per_cu": 65536,
+        "vgpr_per_simd": 512,
+        "sgpr_per_simd": 800,
+        "barriers_per_cu": 16,
+        "simds_per_cu": 4,
+        "max_waves_per_cu": 32,
+        "max_waves_per_simd": 8,
+        "vgpr_granule": 8,
+        "sgpr_granule": 16,
+        "lds_granule": 512,
+    },
+    "gfx950": {
+        "lds_per_cu": 163840,
+        "vgpr_per_simd": 512,
+        "sgpr_per_simd": 800,
+        "barriers_per_cu": 16,
+        "simds_per_cu": 4,
+        "max_waves_per_cu": 32,
+        "max_waves_per_simd": 8,
+        "vgpr_granule": 8,
+        "sgpr_granule": 16,
+        "lds_granule": 512,
+    },
+}
+
+
+def _v2_align_up(val, granule):
+    v = max(0, int(val or 0))
+    if v <= 0 or granule <= 1:
+        return v
+    return ((v + granule - 1) // granule) * granule
+
+
+def _v2_theoretical_waves_per_cu(
+    arch,
+    vgpr_count=0,
+    sgpr_count=0,
+    agpr_count=0,
+    lds_bytes=0,
+    wavefront_size=64,
+    max_flat_workgroup_size=256,
+):
+    """Pure-stdlib occupancy calculator matching modules/kernel_isa/src/hsaco_meta.py."""
+    arch_key = str(arch or "gfx942").lower().strip()
+    hw = _V2_ARCH_OCC_LIMITS.get(arch_key) or _V2_ARCH_OCC_LIMITS["gfx942"]
+
+    wf_size = max(1, int(wavefront_size or 64))
+    wg_size = max(1, int(max_flat_workgroup_size or 256))
+    waves_per_wg = max(1, int(_v2_math.ceil(wg_size / float(wf_size))))
+
+    simds = hw["simds_per_cu"]
+    max_waves_cu = hw["max_waves_per_cu"]
+    max_waves_simd = hw["max_waves_per_simd"]
+    barriers = hw["barriers_per_cu"]
+    lds_cap = hw["lds_per_cu"]
+    vgpr_cap = hw["vgpr_per_simd"]
+    sgpr_cap = hw["sgpr_per_simd"]
+
+    max_waves_by_wg_limit = min(max_waves_cu, barriers * waves_per_wg)
+
+    lds_b = max(0, int(lds_bytes or 0))
+    if lds_b > 0:
+        lds_alloc = _v2_align_up(lds_b, hw["lds_granule"])
+        max_wg_by_lds = lds_cap // lds_alloc if lds_alloc > 0 else max_waves_cu
+        max_waves_by_lds = min(max_waves_cu, max_wg_by_lds * waves_per_wg)
+    else:
+        max_waves_by_lds = max_waves_cu
+
+    eff_vgpr = max(0, int(vgpr_count or 0)) + max(0, int(agpr_count or 0))
+    if eff_vgpr > 0:
+        vgpr_alloc = _v2_align_up(eff_vgpr, hw["vgpr_granule"])
+        waves_simd_vgpr = min(max_waves_simd, vgpr_cap // vgpr_alloc) if vgpr_alloc > 0 else max_waves_simd
+        max_waves_by_vgpr = waves_simd_vgpr * simds
+    else:
+        max_waves_by_vgpr = max_waves_cu
+
+    sgpr_n = max(0, int(sgpr_count or 0))
+    if sgpr_n > 0:
+        sgpr_alloc = _v2_align_up(sgpr_n, hw["sgpr_granule"])
+        waves_simd_sgpr = min(max_waves_simd, sgpr_cap // sgpr_alloc) if sgpr_alloc > 0 else max_waves_simd
+        max_waves_by_sgpr = waves_simd_sgpr * simds
+    else:
+        max_waves_by_sgpr = max_waves_cu
+
+    raw_limits = {
+        "lds": max_waves_by_lds,
+        "vgpr": max_waves_by_vgpr,
+        "sgpr": max_waves_by_sgpr,
+        "wg_limit": max_waves_by_wg_limit,
+    }
+    raw_min = min(raw_limits.values())
+    max_wgs = raw_min // waves_per_wg
+    active_waves = max_wgs * waves_per_wg
+
+    limiting_factor = "wg_limit"
+    for key in ("lds", "vgpr", "sgpr", "wg_limit"):
+        if raw_limits[key] == raw_min:
+            limiting_factor = key
+            break
+
+    return int(active_waves), limiting_factor
+
+
+def _v2_norm_rel_tar_path(name):
+    norm = str(name or "").replace("\\", "/").lstrip("./")
+    for pfx in ("sglang/srt/", "python/sglang/srt/", "sglang_srt/", "srt/"):
+        idx = norm.find(pfx)
+        if idx != -1:
+            return norm[idx + len(pfx):]
+    return norm
+
+
+def _v2_read_source_targets(src_or_roots, target_suffixes, max_file_bytes=2 * 1024 * 1024):
+    """Safely read target Python source files from directory(s) or a .tar.gz/.tgz/.tar archive."""
+    if not src_or_roots:
+        return {}
+    sources = src_or_roots if isinstance(src_or_roots, (list, tuple)) else [src_or_roots]
+    suffixes = tuple(str(s).replace("\\", "/").lstrip("/").lower() for s in target_suffixes)
+    out = {}
+
+    def _matches(rel_p):
+        rl = rel_p.lower()
+        for sfx in suffixes:
+            if rl == sfx or rl.endswith("/" + sfx):
+                return sfx
+        return ""
+
+    for src in sources:
+        if not src:
+            continue
+        s_str = str(src)
+        if _v2_os.path.isfile(s_str) and s_str.lower().endswith((".tar.gz", ".tgz", ".tar")):
+            try:
+                with _v2_tarfile.open(s_str, "r:*") as tf:
+                    for m in tf.getmembers():
+                        if not m.isfile() or m.issym() or m.islnk():
+                            continue
+                        if m.size <= 0 or m.size > max_file_bytes:
+                            continue
+                        norm = _v2_norm_rel_tar_path(m.name)
+                        if ".." in norm.split("/"):
+                            continue
+                        hit = _matches(norm)
+                        if not hit:
+                            continue
+                        # Prefer more specific relative key; skip vendor backend overrides
+                        if "hardware_backend/" in norm.lower():
+                            continue
+                        if hit in out and "/" not in hit and "/" in norm:
+                            continue
+                        if norm in out:
+                            continue
+                        fh = tf.extractfile(m)
+                        if fh is None:
+                            continue
+                        try:
+                            out[norm] = fh.read().decode("utf-8", errors="ignore")
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        elif _v2_os.path.isdir(s_str):
+            root_real = _v2_os.path.realpath(s_str)
+            for dp, dns, fns in _v2_os.walk(root_real):
+                dns[:] = sorted(d for d in dns if d not in _V2_SKIP_DIRS and not d.startswith("."))
+                if "hardware_backend" in dp.replace(_v2_os.sep, "/").split("/"):
+                    continue
+                for fn in sorted(fns):
+                    if not fn.lower().endswith(".py"):
+                        continue
+                    fp = _v2_os.path.join(dp, fn)
+                    rel = _v2_norm_rel_tar_path(_v2_os.path.relpath(fp, root_real))
+                    hit = _matches(rel)
+                    if not hit or rel in out:
+                        continue
+                    try:
+                        if _v2_os.path.getsize(fp) > max_file_bytes:
+                            continue
+                        with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                            out[rel] = f.read()
+                    except OSError:
+                        pass
+    return out
+
+
+def _v2_scan_disagg_and_jit(src_or_roots, jit_limit=160):
+    """Lightweight bounded scan for disaggregation/ stream signals and @triton.jit / load_inline."""
+    sources = src_or_roots if isinstance(src_or_roots, (list, tuple)) else [src_or_roots]
+    disagg_info = {
+        "files_scanned": 0,
+        "kv_xfer_hits": 0,
+        "layer_push_hits": 0,
+        "stream_hits": 0,
+        "sample_files": [],
+    }
+    jit_items = []
+    seen_jit = set()
+    triton_def_re = _v2_re.compile(r"@(?:triton|tl)\.jit[^\n]*\n\s*def\s+([A-Za-z_][A-Za-z0-9_]*)")
+    load_inline_re = _v2_re.compile(r"\bload_inline\s*\(")
+    skip_vendor = ("hardware_backend/npu/", "hardware_backend/musa/", "hardware_backend/xpu/", "hardware_backend/ascend/", "tests/", "test/")
+
+    def _inspect_text(rel, txt):
+        rl = rel.lower()
+        if any(sv in rl for sv in skip_vendor):
+            return
+        if "disaggregation/" in rl:
+            disagg_info["files_scanned"] += 1
+            tl = txt.lower()
+            has_kv = ("kv_xfer" in tl or "kv_transfer" in tl or "transfer_kv" in tl or "push_kv" in tl or "send_kv" in tl)
+            has_lp = ("layer_push" in tl or "kv_layer_push" in tl or "layer_by_layer" in tl or "per_layer" in tl)
+            has_st = ("cuda.stream" in tl or "stream(" in tl or "alt_stream" in tl or "transfer_stream" in tl)
+            if has_kv:
+                disagg_info["kv_xfer_hits"] += 1
+            if has_lp:
+                disagg_info["layer_push_hits"] += 1
+            if has_st:
+                disagg_info["stream_hits"] += 1
+            if (has_kv or has_lp) and len(disagg_info["sample_files"]) < 8:
+                disagg_info["sample_files"].append(rel)
+        if len(jit_items) < jit_limit:
+            if "@triton.jit" in txt or "@tl.jit" in txt:
+                for m in triton_def_re.finditer(txt):
+                    fn_name = m.group(1)
+                    key = (rel, fn_name, "triton.jit")
+                    if key not in seen_jit:
+                        seen_jit.add(key)
+                        ln = txt.count("\n", 0, m.start()) + 1
+                        jit_items.append({"kind": "triton.jit", "name": fn_name, "file": rel, "line": ln})
+                        if len(jit_items) >= jit_limit:
+                            break
+            if len(jit_items) < jit_limit and "load_inline(" in txt:
+                m_li = load_inline_re.search(txt)
+                if m_li:
+                    key = (rel, "load_inline", 0)
+                    if key not in seen_jit:
+                        seen_jit.add(key)
+                        ln = txt.count("\n", 0, m_li.start()) + 1
+                        jit_items.append({"kind": "load_inline", "name": "load_inline", "file": rel, "line": ln})
+
+    for src in sources:
+        if not src:
+            continue
+        s_str = str(src)
+        if _v2_os.path.isfile(s_str) and s_str.lower().endswith((".tar.gz", ".tgz", ".tar")):
+            try:
+                with _v2_tarfile.open(s_str, "r:*") as tf:
+                    for m in tf.getmembers():
+                        if not m.isfile() or m.issym() or m.islnk() or m.size <= 0 or m.size > 384 * 1024:
+                            continue
+                        norm = _v2_norm_rel_tar_path(m.name)
+                        if not norm.lower().endswith(".py"):
+                            continue
+                        if ".." in norm.split("/"):
+                            continue
+                        fh = tf.extractfile(m)
+                        if fh is None:
+                            continue
+                        try:
+                            txt = fh.read().decode("utf-8", errors="ignore")
+                        except Exception:
+                            continue
+                        _inspect_text(norm, txt)
+            except Exception:
+                pass
+        elif _v2_os.path.isdir(s_str):
+            root_real = _v2_os.path.realpath(s_str)
+            seen_f = 0
+            for dp, dns, fns in _v2_os.walk(root_real):
+                dns[:] = sorted(d for d in dns if d not in _V2_SKIP_DIRS and not d.startswith("."))
+                for fn in sorted(fns):
+                    if not fn.lower().endswith(".py"):
+                        continue
+                    fp = _v2_os.path.join(dp, fn)
+                    seen_f += 1
+                    if seen_f > 2500:
+                        break
+                    try:
+                        if _v2_os.path.getsize(fp) > 384 * 1024:
+                            continue
+                        with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                            txt = f.read()
+                    except OSError:
+                        continue
+                    rel = _v2_norm_rel_tar_path(_v2_os.path.relpath(fp, root_real))
+                    _inspect_text(rel, txt)
+    return disagg_info, jit_items
+
+
+def _v2_scan_swizzle_hints(search_roots):
+    """Detect default GROUP_SIZE_M / xcd_stripe / persistent kernel hints from source roots."""
+    hints = {
+        "group_size_m": 0,
+        "xcd_stripe": False,
+        "persistent_ticket": False,
+        "persistent_tile": False,
+    }
+    if not search_roots:
+        return hints
+    sources = search_roots if isinstance(search_roots, (list, tuple)) else [search_roots]
+    for fp, _root in _v2_iter_source_files(sources, max_files=240):
+        low_fn = _v2_os.path.basename(fp).lower()
+        if not any(k in low_fn for k in ("gemm", "moe", "fmoe", "triton", "flydsl", "mla", "attn", "swizzle")):
+            continue
+        try:
+            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+        except OSError:
+            continue
+        if not hints["group_size_m"]:
+            m_gm = _v2_re.search(r"\bGROUP_SIZE_M\b\s*[:=]\s*(\d+)", txt)
+            if m_gm:
+                gv = int(m_gm.group(1))
+                if 1 <= gv <= 64:
+                    hints["group_size_m"] = gv
+        tl = txt.lower()
+        if "xcd_stripe" in tl or "chiplet_transform" in tl or "swizzle_xcd" in tl or "pid_xcd" in tl:
+            hints["xcd_stripe"] = True
+        if "claim_ticket" in tl or "persistent_ticket" in tl or "atomic_ticket" in tl:
+            hints["persistent_ticket"] = True
+        if "persistent" in tl and ("tile_id" in tl or "num_sms" in tl or "num_cus" in tl or "while (" in tl):
+            hints["persistent_tile"] = True
+    return hints
+
+
+def _v2_detect_xcd_swizzle(kernel_name, role, swizzle_hints):
+    kl = str(kernel_name or "").lower()
+    rl = str(role or "").lower()
+    is_gemm_like = rl.startswith(("gemm_", "fmoe_", "fmha_")) or any(t in kl for t in ("gemm", "fmoe", "ck2stages", "mfma"))
+    m_gm = _v2_re.search(r"(?:group_?m|gm)[_]?(\d+)", kl)
+    gm = int(m_gm.group(1)) if m_gm and 1 <= int(m_gm.group(1)) <= 64 else 0
+    has_swizzle_tok = any(t in kl for t in ("swizzle", "nswizzle", "chiplet", "xcd"))
+    if has_swizzle_tok and "nswizzle0" not in kl:
+        return {
+            "kind": "group_m",
+            "group_size_m": gm or int(swizzle_hints.get("group_size_m") or 8),
+            "xcd_stripe": True,
+        }
+    if is_gemm_like and swizzle_hints.get("xcd_stripe"):
+        return {
+            "kind": "group_m",
+            "group_size_m": int(swizzle_hints.get("group_size_m") or 8),
+            "xcd_stripe": True,
+        }
+    if gm > 0 and is_gemm_like:
+        return {"kind": "group_m", "group_size_m": gm, "xcd_stripe": False}
+    return None
+
+
+def _v2_detect_scheduling_mode(kernel_name, role, split_k=False, swizzle_hints=None):
+    kl = str(kernel_name or "").lower()
+    rl = str(role or "").lower()
+    if any(t in kl for t in ("ticket", "megamoe", "streamk", "stream_k")):
+        return "persistent_ticket"
+    if any(t in kl for t in ("persistent", "allreduce_1stage", "allreduce_2stage", "mori_dispatch", "mori_combine")) or rl in ("mori_comm", "comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt"):
+        return "persistent_tile"
+    if split_k:
+        return "wave_quantized"
+    if swizzle_hints and swizzle_hints.get("persistent_tile") and rl.startswith("fmoe_"):
+        return "persistent_tile"
+    return "wave_quantized"
+
+
+def _v2_build_grid_expr_ast(role, tile_m, tile_n, tile_k, split_k):
+    rl = str(role or "").lower()
+    tm = int(tile_m or 0)
+    tn = int(tile_n or 0)
+    tk = int(tile_k or 0)
+    if rl in ("comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt"):
+        return {"kind": "const", "value": [36, 1, 1]}
+    if rl == "mori_comm":
+        return {"kind": "const", "value": [64, 1, 1]}
+    if rl in ("mla_decode", "mla_decode_mtp", "paged_attn"):
+        if tm > 0 and tn > 0:
+            return {"kind": "cdiv_3d", "m": "M", "n": "N", "k": "K", "tile_m": tm, "tile_n": tn, "tile_k": tk or 1}
+        return {"kind": "cdiv_3d", "m": "B", "n": "H", "k": "S", "tile_m": 1, "tile_n": 1, "tile_k": 1}
+    if rl.startswith(("gemm_", "fmoe_")) or (tm > 0 and tn > 0):
+        node = {
+            "kind": "cdiv_2d",
+            "tile_m": tm if tm > 0 else 64,
+            "tile_n": tn if tn > 0 else 128,
+        }
+        if split_k:
+            node["split_k"] = 2
+        return node
+    if rl == "fmha_prefill":
+        return {"kind": "cdiv_3d", "m": "M", "n": "H", "k": "B", "tile_m": tm if tm > 0 else 128, "tile_n": 1, "tile_k": 1}
+    return {"kind": "cdiv_1d", "n": "N", "tile": tm if tm > 0 else 128}
+
+
+def _v2_infer_tile_from_name(name):
+    m = _v2_re.search(r"(\d{2,3})x(\d{2,3})(?:x(\d{2,3}))?", str(name or ""))
+    if not m:
+        return 0, 0, 0
+    tm = int(m.group(1))
+    tn = int(m.group(2))
+    tk = int(m.group(3)) if m.group(3) else 0
+    if tm in (16, 32, 48, 64, 96, 128, 160, 192, 224, 256) and tn in (16, 32, 48, 64, 96, 128, 160, 192, 224, 256):
+        return tm, tn, tk
+    return 0, 0, 0
+
+
+def extract_kernel_geometry_v2(entries, arch="gfx942", host_launch_specs=None, search_roots=None):
+    """Build compact kernel_geometry_v2 entries for all kernels + unique tuning rules."""
+    arch_default = str(arch or "gfx942").lower().strip()
+    swizzle_hints = _v2_scan_swizzle_hints(search_roots)
+    out = []
+    covered_names = set()
+    lim_counts = {}
+    sched_counts = {}
+
+    for idx, e in enumerate(entries or []):
+        if not isinstance(e, dict):
+            continue
+        k_arch = str(e.get("arch") or arch_default).lower().strip()
+        role = str(e.get("role") or "other")
+        sym = str(e.get("symbol") or "")
+        fn = str(e.get("filename") or "")
+        kid = str(e.get("id") or sym or fn or f"kernel_{idx}")
+        vgpr = int(e.get("vgpr_count") or 0)
+        sgpr = int(e.get("sgpr_count") or 0)
+        agpr = int(e.get("agpr_count") or 0)
+        lds = int(e.get("lds_bytes") or 0)
+        priv = int(e.get("private_bytes") or 0)
+        wf = int(e.get("wave_size") or 64) or 64
+        max_wg = int(e.get("max_flat_workgroup_size") or 0)
+        tm = int(e.get("tile_m") or 0)
+        tn = int(e.get("tile_n") or 0)
+        tk = int(e.get("tile_k") or 0)
+        if tm == 0 or tn == 0:
+            im, in_, ik = _v2_infer_tile_from_name(sym or fn)
+            tm = tm or im
+            tn = tn or in_
+            tk = tk or ik
+        split_k = bool(e.get("split_k", False))
+        eff_wg = max_wg if max_wg > 0 else 256
+        theo_waves, lim = _v2_theoretical_waves_per_cu(
+            k_arch,
+            vgpr_count=vgpr,
+            sgpr_count=sgpr,
+            agpr_count=agpr,
+            lds_bytes=lds,
+            wavefront_size=wf,
+            max_flat_workgroup_size=eff_wg,
+        )
+        has_co_meta = bool(e.get("has_binary") or vgpr > 0 or sgpr > 0 or lds > 0)
+        geom_src = "exact_arch_co" if has_co_meta else ("exact_arch_tuning" if (tm > 0 and tn > 0) else "model_default")
+        sched = _v2_detect_scheduling_mode(sym or fn, role, split_k=split_k, swizzle_hints=swizzle_hints)
+        swz = _v2_detect_xcd_swizzle(sym or fn, role, swizzle_hints)
+        g_ast = _v2_build_grid_expr_ast(role, tm, tn, tk, split_k)
+
+        rec = {
+            "kernel_id": kid,
+            "arch": k_arch,
+            "vgpr_count": vgpr,
+            "sgpr_count": sgpr,
+            "agpr_count": agpr,
+            "lds_bytes": lds,
+            "private_bytes": priv,
+            "wavefront_size": wf,
+            "max_flat_workgroup_size": eff_wg,
+            "theoretical_waves_per_cu": theo_waves,
+            "limiting_factor": lim,
+            "scheduling_mode": sched,
+            "grid_expr_ast": g_ast,
+            "source": geom_src,
+        }
+        if swz is not None:
+            rec["xcd_swizzle"] = swz
+        if tm > 0:
+            rec["tile_m"] = tm
+        if tn > 0:
+            rec["tile_n"] = tn
+        if tk > 0:
+            rec["tile_k"] = tk
+
+        out.append(rec)
+        if sym:
+            covered_names.add(sym)
+        if fn:
+            covered_names.add(fn)
+        lim_counts[lim] = lim_counts.get(lim, 0) + 1
+        sched_counts[sched] = sched_counts.get(sched, 0) + 1
+
+    # Merge unique tuning rules from host_launch_specs (AITER GEMM / FMoE CSVs)
+    tuning_added = 0
+    compute_specs = (host_launch_specs or {}).get("compute") or {}
+    for spec_key, role_hint in (("aiter_gemm", "gemm_fp8"), ("aiter_fmoe", "fmoe_fp8")):
+        rules = (compute_specs.get(spec_key) or {}).get("rules") or []
+        seen_rule_k = set()
+        for r in rules:
+            if not isinstance(r, dict):
+                continue
+            kname = str(r.get("kernel_name") or "").strip()
+            if not kname or kname in covered_names or kname in seen_rule_k:
+                continue
+            seen_rule_k.add(kname)
+            tm, tn, tk = _v2_infer_tile_from_name(kname)
+            bm = int(r.get("block_m") or 0)
+            if bm > 0:
+                tm = bm
+            split_k = int(r.get("splitk") or r.get("ksplit") or 0) > 1
+            cu_num = int(r.get("cu_num") or 0)
+            exact_cu = (arch_default == "gfx942" and cu_num in (256, 304)) or (arch_default == "gfx950" and cu_num in (256, 304, 320))
+            t_src = "exact_arch_tuning" if exact_cu else "extrapolated_arch_tuning"
+            sched = _v2_detect_scheduling_mode(kname, role_hint, split_k=split_k, swizzle_hints=swizzle_hints)
+            swz = _v2_detect_xcd_swizzle(kname, role_hint, swizzle_hints)
+            g_ast = _v2_build_grid_expr_ast(role_hint, tm, tn, tk, split_k)
+            rec = {
+                "kernel_id": kname,
+                "arch": arch_default,
+                "vgpr_count": 0,
+                "sgpr_count": 0,
+                "agpr_count": 0,
+                "lds_bytes": 0,
+                "private_bytes": 0,
+                "wavefront_size": 64,
+                "max_flat_workgroup_size": 256,
+                "theoretical_waves_per_cu": 32,
+                "limiting_factor": "wg_limit",
+                "scheduling_mode": sched,
+                "grid_expr_ast": g_ast,
+                "source": t_src,
+            }
+            if swz is not None:
+                rec["xcd_swizzle"] = swz
+            if tm > 0:
+                rec["tile_m"] = tm
+            if tn > 0:
+                rec["tile_n"] = tn
+            if tk > 0:
+                rec["tile_k"] = tk
+            out.append(rec)
+            tuning_added += 1
+            lim_counts["wg_limit"] = lim_counts.get("wg_limit", 0) + 1
+            sched_counts[sched] = sched_counts.get(sched, 0) + 1
+
+    return {
+        "source_precedence": [
+            "exact_arch_co",
+            "exact_arch_tuning",
+            "grid_lambda_ast",
+            "extrapolated_arch_tuning",
+            "model_default",
+        ],
+        "count": len(out),
+        "tuning_rules_added": tuning_added,
+        "summary": {
+            "total_entries": len(out),
+            "limiting_factors": lim_counts,
+            "scheduling_modes": sched_counts,
+            "xcd_swizzle_entries": sum(1 for x in out if "xcd_swizzle" in x),
+            "agpr_nonzero_entries": sum(1 for x in out if x.get("agpr_count", 0) > 0),
+            "private_bytes_nonzero_entries": sum(1 for x in out if x.get("private_bytes", 0) > 0),
+        },
+        "entries": out,
+    }
+
+
+def _v2_infer_single_memory_pattern(entry):
+    """Pure-stdlib analog of isa_extractor.infer_memory_pattern_profile for catalog entries."""
+    role = str(entry.get("role") or "other")
+    fn = str(entry.get("filename") or "")
+    sym = str(entry.get("symbol") or "")
+    kid = str(entry.get("id") or sym or fn or "unknown")
+    klow = f"{role} {fn} {sym}".lower()
+    lds_bytes = int(entry.get("lds_bytes") or 0)
+    has_co = bool(entry.get("has_binary"))
+
+    weight_preshuffle = any(
+        tok in klow
+        for tok in ("preshuffle", "bpreshuffle", "b_preshuffle", "w_shuffle", "shuffled_weight", "shuffle_weight", "n_16_k_32")
+    )
+
+    if any(tok in klow for tok in ("mla_compressed", "compressed_kv", "kv_lora", "qk_rope", "absorbed_mla", "decode_mla", "mla_decode", "mla")):
+        kv_layout = "mla_compressed_kv"
+    elif any(tok in klow for tok in ("paged_5d", "paged_kv", "5d_kv", "paged_attention", "paged_attn", "block_table", "paged")):
+        kv_layout = "paged_5d_kv"
+    else:
+        kv_layout = None
+
+    explicit_unswizzled = any(tok in klow for tok in ("unswizzle", "unswizzled", "no_swizzle", "without_swizzle"))
+    lds_xor_swizzle = (
+        not explicit_unswizzled
+        and lds_bytes > 0
+        and any(tok in klow for tok in ("xor_swizzle", "swizzle", "fmha", "ck_tile", "mfma"))
+        and "nswizzle0" not in klow
+    )
+
+    if lds_bytes >= 16384 or any(tok in klow for tok in ("b128", "r128", "mfma", "fmha", "gemm_fp8", "gemm_bf16")):
+        lds_width = "r128"
+    elif lds_bytes >= 4096 or "b64" in klow:
+        lds_width = "b64"
+    else:
+        lds_width = "b32"
+
+    if lds_xor_swizzle:
+        lds_pattern = "coalesced"
+    elif explicit_unswizzled or any(tok in klow for tok in ("transpose", "bank_conflict", "strided")):
+        lds_pattern = "strided"
+    else:
+        lds_pattern = "coalesced"
+
+    is_moe_gather = any(
+        tok in klow
+        for tok in ("moe_align", "permute", "unpermute", "topk_ids", "token_gather", "fmoe", "moe_s1", "stage1", "ep_dispatch", "ep_combine")
+    )
+    if is_moe_gather:
+        global_load_pattern = "gather(16)"
+    elif kv_layout == "paged_5d_kv":
+        global_load_pattern = "gather(16)"
+    elif kv_layout == "mla_compressed_kv":
+        global_load_pattern = "gather(8)"
+    elif weight_preshuffle:
+        global_load_pattern = "coalesced"
+    elif any(tok in klow for tok in ("broadcast", "bias_only", "scale_load")):
+        global_load_pattern = "broadcast"
+    elif any(tok in klow for tok in ("strided", "transpose")):
+        global_load_pattern = "strided"
+    else:
+        global_load_pattern = "coalesced"
+
+    if any(tok in klow for tok in ("ep_dispatch", "ep_combine", "unpermute", "scatter", "moe_s2")):
+        global_store_pattern = "gather(16)"
+    elif any(tok in klow for tok in ("strided", "transpose")):
+        global_store_pattern = "strided"
+    else:
+        global_store_pattern = "coalesced"
+
+    load_stride_lines = 2 if global_load_pattern == "strided" else 1
+    store_stride_lines = 2 if global_store_pattern == "strided" else 1
+
+    non_trivial = (
+        global_load_pattern != "coalesced"
+        or global_store_pattern != "coalesced"
+        or lds_xor_swizzle
+        or weight_preshuffle
+        or kv_layout is not None
+        or load_stride_lines > 1
+        or store_stride_lines > 1
+        or lds_pattern != "coalesced"
+    )
+    rec = {
+        "kernel_id": kid,
+        "role": role,
+        "global_load_pattern": global_load_pattern,
+        "global_store_pattern": global_store_pattern,
+        "load_stride_lines": load_stride_lines,
+        "store_stride_lines": store_stride_lines,
+        "lds_width": lds_width,
+        "lds_pattern": lds_pattern,
+        "lds_xor_swizzle": lds_xor_swizzle,
+        "weight_preshuffle": weight_preshuffle,
+        "confidence": "source_verified" if (has_co and weight_preshuffle) else "disasm_heuristic",
+    }
+    if kv_layout is not None:
+        rec["kv_layout"] = kv_layout
+    return rec, non_trivial
+
+
+def extract_memory_patterns(entries, search_roots=None):
+    """Build memory_patterns section aligned with isa_extractor.infer_memory_pattern_profile."""
+    out = []
+    seen_roles = set()
+    by_load = {}
+    by_store = {}
+    by_kv = {}
+    by_role = {}
+    xor_cnt = 0
+    preshuffle_cnt = 0
+    sv_cnt = 0
+    dh_cnt = 0
+
+    for e in (entries or []):
+        if not isinstance(e, dict):
+            continue
+        rec, non_trivial = _v2_infer_single_memory_pattern(e)
+        role = rec["role"]
+        # Emit all non-trivial kernels + first representative entry per role
+        if non_trivial or role not in seen_roles:
+            seen_roles.add(role)
+            out.append(rec)
+            lp = rec["global_load_pattern"]
+            sp = rec["global_store_pattern"]
+            by_load[lp] = by_load.get(lp, 0) + 1
+            by_store[sp] = by_store.get(sp, 0) + 1
+            by_role[role] = by_role.get(role, 0) + 1
+            kv = rec.get("kv_layout")
+            if kv:
+                by_kv[kv] = by_kv.get(kv, 0) + 1
+            if rec["lds_xor_swizzle"]:
+                xor_cnt += 1
+            if rec["weight_preshuffle"]:
+                preshuffle_cnt += 1
+            if rec["confidence"] == "source_verified":
+                sv_cnt += 1
+            else:
+                dh_cnt += 1
+
+    return {
+        "schema": "hsim.memory_patterns.v1",
+        "count": len(out),
+        "summary": {
+            "total_indexed_kernels": len(entries or []),
+            "emitted_entries": len(out),
+            "roles_covered": len(by_role),
+            "by_load_pattern": by_load,
+            "by_store_pattern": by_store,
+            "by_kv_layout": by_kv,
+            "by_role": by_role,
+            "lds_xor_swizzle_count": xor_cnt,
+            "weight_preshuffle_count": preshuffle_cnt,
+            "source_verified_count": sv_cnt,
+            "disasm_heuristic_count": dh_cnt,
+        },
+        "entries": out,
+    }
+
+
+def _v2_safe_eval_int_or_list_ast(node, env, max_len=4096):
+    """Safely evaluate integer / list-of-int AST literals without eval()."""
+    if isinstance(node, _v2_ast.Constant):
+        if isinstance(node.value, bool):
+            return None
+        if isinstance(node.value, int):
+            return int(node.value)
+        return None
+    if isinstance(node, _v2_ast.Name):
+        return env.get(node.id)
+    if isinstance(node, _v2_ast.UnaryOp) and isinstance(node.op, _v2_ast.USub):
+        v = _v2_safe_eval_int_or_list_ast(node.operand, env, max_len=max_len)
+        return -v if isinstance(v, int) else None
+    if isinstance(node, _v2_ast.UnaryOp) and isinstance(node.op, _v2_ast.UAdd):
+        v = _v2_safe_eval_int_or_list_ast(node.operand, env, max_len=max_len)
+        return v if isinstance(v, int) else None
+    if isinstance(node, (_v2_ast.List, _v2_ast.Tuple)):
+        out = []
+        for el in node.elts:
+            v = _v2_safe_eval_int_or_list_ast(el, env, max_len=max_len)
+            if not isinstance(v, int):
+                return None
+            out.append(v)
+            if len(out) > max_len:
+                return None
+        return out
+    if isinstance(node, _v2_ast.BinOp):
+        lv = _v2_safe_eval_int_or_list_ast(node.left, env, max_len=max_len)
+        rv = _v2_safe_eval_int_or_list_ast(node.right, env, max_len=max_len)
+        if isinstance(node.op, _v2_ast.Add):
+            if isinstance(lv, int) and isinstance(rv, int):
+                return lv + rv
+            if isinstance(lv, list) and isinstance(rv, list) and len(lv) + len(rv) <= max_len:
+                return lv + rv
+        elif isinstance(node.op, _v2_ast.Sub) and isinstance(lv, int) and isinstance(rv, int):
+            return lv - rv
+        elif isinstance(node.op, _v2_ast.Mult) and isinstance(lv, int) and isinstance(rv, int):
+            return lv * rv
+        elif isinstance(node.op, _v2_ast.FloorDiv) and isinstance(lv, int) and isinstance(rv, int) and rv != 0:
+            return lv // rv
+        return None
+    if isinstance(node, _v2_ast.Call) and isinstance(node.func, _v2_ast.Name):
+        fn = node.func.id
+        if fn == "list" and len(node.args) == 1:
+            return _v2_safe_eval_int_or_list_ast(node.args[0], env, max_len=max_len)
+        if fn == "range" and 1 <= len(node.args) <= 3:
+            rargs = []
+            for a in node.args:
+                av = _v2_safe_eval_int_or_list_ast(a, env, max_len=max_len)
+                if not isinstance(av, int):
+                    return None
+                rargs.append(av)
+            try:
+                r = range(*rargs)
+            except ValueError:
+                return None
+            if len(r) > max_len:
+                return None
+            return list(r)
+        if fn == "sorted" and len(node.args) == 1:
+            sv = _v2_safe_eval_int_or_list_ast(node.args[0], env, max_len=max_len)
+            return sorted(sv) if isinstance(sv, list) else None
+    return None
+
+
+def extract_graph_capture_and_jit(sglang_src):
+    """Extract HIP/CUDA graph capture buckets, fusion passes, and JIT inventory (zero eval())."""
+    default_fusions = {
+        "fused_qkv_a_proj_with_mqa": False,
+        "fused_decode_mla": False,
+        "fused_mla_rope": False,
+        "aiter_allreduce_fusion": False,
+    }
+    target_files = (
+        "cuda_graph_runner.py",
+        "model_executor/cuda_graph_runner.py",
+        "model_executor/runner/base_cuda_graph_runner.py",
+        "model_executor/runner/decode_cuda_graph_runner.py",
+        "arg_groups/cuda_graph_hook.py",
+        "arg_groups/fields/exec_.py",
+        "server_args.py",
+        "models/deepseek_v2.py",
+        "models/deepseek_common/attention_forward_methods/forward_mla_fused_rope_rocm.py",
+    )
+    texts = _v2_read_source_targets(sglang_src, target_files)
+    if not texts:
+        return {
+            "capture_mode": "unknown",
+            "capture_buckets": [],
+            "pad_strategy": "none",
+            "replay_launch_overhead_cyc": None,
+            "eager_fallback_launch_overhead_cyc": None,
+            "fusion_passes": dict(default_fusions),
+            "jit_inventory": [],
+            "source_available": False,
+            "source_files": [],
+        }
+
+    bucket_var_tokens = (
+        "capture_bs",
+        "cuda_graph_bs",
+        "batch_sizes_to_capture",
+        "cudagraph_capture_sizes",
+        "capture_sizes",
+        "default_bs",
+    )
+    capture_buckets = []
+    capture_mode = ""
+    pad_strategy = ""
+    fusions = dict(default_fusions)
+    jit_inventory = []
+    seen_jit = set()
+
+    for rel, code in sorted(texts.items()):
+        if "fused_qkv_a_proj_with_mqa" in code:
+            fusions["fused_qkv_a_proj_with_mqa"] = True
+        if "SGLANG_ROCM_FUSED_DECODE_MLA" in code or "fused_decode_mla" in code:
+            fusions["fused_decode_mla"] = True
+        if "SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION" in code or "forward_absorb_fused_mla_rope" in code:
+            fusions["fused_mla_rope"] = True
+        if _v2_re.search(r"enable_aiter_allreduce_fusion\s*(?::\s*[^=]+)?=\s*True", code):
+            fusions["aiter_allreduce_fusion"] = True
+
+        low = code.lower()
+        if not pad_strategy:
+            if "pad_to_next_bucket" in low or "bisect_left" in low or "cuda_graph_bs" in low or "capture_bs" in low:
+                pad_strategy = "pad_to_next_bucket"
+            elif "pad_to_multiple" in low:
+                pad_strategy = "pad_to_multiple"
+
+        try:
+            tree = _v2_ast.parse(code, filename=rel)
+        except SyntaxError:
+            continue
+
+        env = {}
+        ast_capture_mode = ""
+        fn_body_ids = set()
+        for n_fn in _v2_ast.walk(tree):
+            if isinstance(n_fn, _v2_ast.FunctionDef):
+                for ch in _v2_ast.walk(n_fn):
+                    if ch is not n_fn:
+                        fn_body_ids.add(id(ch))
+
+        for node in _v2_ast.walk(tree):
+            target_name = ""
+            value_node = None
+            if isinstance(node, _v2_ast.Assign) and len(node.targets) == 1:
+                tgt = node.targets[0]
+                if isinstance(tgt, _v2_ast.Name):
+                    target_name = tgt.id
+                    value_node = node.value
+                elif isinstance(tgt, _v2_ast.Attribute):
+                    target_name = tgt.attr
+                    value_node = node.value
+            elif isinstance(node, _v2_ast.AnnAssign) and node.value is not None:
+                tgt = node.target
+                if isinstance(tgt, _v2_ast.Name):
+                    target_name = tgt.id
+                    value_node = node.value
+                elif isinstance(tgt, _v2_ast.Attribute):
+                    target_name = tgt.attr
+                    value_node = node.value
+            elif isinstance(node, _v2_ast.AugAssign) and isinstance(node.op, _v2_ast.Add) and id(node) not in fn_body_ids:
+                tgt = node.target
+                nm = tgt.id if isinstance(tgt, _v2_ast.Name) else (tgt.attr if isinstance(tgt, _v2_ast.Attribute) else "")
+                if nm and nm in env:
+                    rhs = _v2_safe_eval_int_or_list_ast(node.value, env)
+                    if isinstance(env[nm], list) and isinstance(rhs, list):
+                        merged = env[nm] + rhs
+                        if len(merged) <= 4096:
+                            env[nm] = merged
+                            if any(tok in nm.lower() for tok in bucket_var_tokens):
+                                capture_buckets.extend(x for x in merged if x > 0)
+
+            if target_name and value_node is not None and id(node) not in fn_body_ids:
+                val = _v2_safe_eval_int_or_list_ast(value_node, env)
+                if val is not None:
+                    env[target_name] = val
+                    if isinstance(val, list) and any(tok in target_name.lower() for tok in bucket_var_tokens):
+                        is_dense = len(val) > 32 and val == list(range(val[0], val[0] + len(val)))
+                        if not is_dense:
+                            capture_buckets.extend(x for x in val if x > 0)
+                if not ast_capture_mode and "capture_mode" in target_name.lower():
+                    if isinstance(value_node, _v2_ast.Constant) and isinstance(value_node.value, str):
+                        cand = value_node.value.strip().lower()
+                        if cand in ("full_decode_only", "piecewise", "breakable", "none", "full"):
+                            ast_capture_mode = cand
+            elif target_name and value_node is not None and "capture_mode" in target_name.lower() and not ast_capture_mode:
+                if isinstance(value_node, _v2_ast.Constant) and isinstance(value_node.value, str):
+                    cand = value_node.value.strip().lower()
+                    if cand in ("full_decode_only", "piecewise", "breakable", "none", "full"):
+                        ast_capture_mode = cand
+
+            if isinstance(node, _v2_ast.FunctionDef):
+                fn_low = node.name.lower()
+                if any(tok in fn_low for tok in ("capture_bs", "batch_sizes_to_capture", "decode_cuda_graph_batch_sizes")):
+                    fn_env = dict(env)
+                    defaults = node.args.defaults
+                    args_tail = node.args.args[-len(defaults):] if defaults else []
+                    for default_arg, arg_node in zip(defaults, args_tail):
+                        dv = _v2_safe_eval_int_or_list_ast(default_arg, fn_env)
+                        if dv is not None:
+                            fn_env[arg_node.arg] = dv
+                    fn_env.setdefault("max_bs", 512)
+                    for stmt in _v2_ast.walk(node):
+                        if isinstance(stmt, _v2_ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], _v2_ast.Name):
+                            nm = stmt.targets[0].id
+                            is_unpadded_range = (
+                                isinstance(stmt.value, _v2_ast.Call)
+                                and isinstance(stmt.value.func, _v2_ast.Name)
+                                and stmt.value.func.id == "list"
+                                and len(stmt.value.args) == 1
+                                and isinstance(stmt.value.args[0], _v2_ast.Call)
+                                and isinstance(stmt.value.args[0].func, _v2_ast.Name)
+                                and stmt.value.args[0].func.id == "range"
+                                and len(stmt.value.args[0].args) == 2
+                            )
+                            sv = None if is_unpadded_range else _v2_safe_eval_int_or_list_ast(stmt.value, fn_env)
+                            if sv is not None:
+                                fn_env[nm] = sv
+                                if isinstance(sv, list) and any(tok in nm.lower() for tok in bucket_var_tokens):
+                                    is_dense = len(sv) > 32 and sv == list(range(sv[0], sv[0] + len(sv)))
+                                    if not is_dense and "spec" not in _v2_ast.dump(stmt.value).lower():
+                                        capture_buckets.extend(x for x in sv if x > 0)
+                        elif isinstance(stmt, _v2_ast.AugAssign) and isinstance(stmt.op, _v2_ast.Add) and isinstance(stmt.target, _v2_ast.Name):
+                            rhs = _v2_safe_eval_int_or_list_ast(stmt.value, fn_env)
+                            lhs = fn_env.get(stmt.target.id)
+                            if isinstance(lhs, list) and isinstance(rhs, list):
+                                fn_env[stmt.target.id] = lhs + rhs
+                        elif isinstance(stmt, _v2_ast.Return) and stmt.value is not None:
+                            rv = _v2_safe_eval_int_or_list_ast(stmt.value, fn_env)
+                            if isinstance(rv, list) and rv:
+                                is_dense = len(rv) > 32 and rv == list(range(rv[0], rv[0] + len(rv)))
+                                if not is_dense:
+                                    capture_buckets.extend(x for x in rv if x > 0)
+
+                for dec in node.decorator_list:
+                    dec_txt = ""
+                    if isinstance(dec, _v2_ast.Attribute):
+                        dec_txt = f"{getattr(dec.value, 'id', '')}.{dec.attr}"
+                    elif isinstance(dec, _v2_ast.Call) and isinstance(dec.func, _v2_ast.Attribute):
+                        dec_txt = f"{getattr(dec.func.value, 'id', '')}.{dec.func.attr}"
+                    elif isinstance(dec, _v2_ast.Name):
+                        dec_txt = dec.id
+                    if dec_txt in ("triton.jit", "tl.jit", "torch.compile", "jit"):
+                        key = (rel, node.name, dec_txt)
+                        if key not in seen_jit:
+                            seen_jit.add(key)
+                            jit_inventory.append({
+                                "kind": dec_txt,
+                                "name": node.name,
+                                "file": rel,
+                                "line": int(getattr(node, "lineno", 0)),
+                            })
+
+            if isinstance(node, _v2_ast.Call):
+                call_txt = ""
+                if isinstance(node.func, _v2_ast.Attribute):
+                    call_txt = f"{getattr(node.func.value, 'id', '')}.{node.func.attr}"
+                elif isinstance(node.func, _v2_ast.Name):
+                    call_txt = node.func.id
+                if call_txt in ("torch.compile", "load_inline"):
+                    ln = int(getattr(node, "lineno", 0))
+                    key = (rel, call_txt, ln)
+                    if key not in seen_jit:
+                        seen_jit.add(key)
+                        jit_inventory.append({
+                            "kind": call_txt,
+                            "name": call_txt,
+                            "file": rel,
+                            "line": ln,
+                        })
+
+        if ast_capture_mode and not capture_mode:
+            capture_mode = ast_capture_mode
+        elif not capture_mode:
+            if "full_decode_only" in code:
+                capture_mode = "full_decode_only"
+            elif "piecewise" in code and "cuda_graph_hook" in rel:
+                capture_mode = "piecewise"
+            elif "breakable" in code and "cuda_graph" in rel and "not implemented" not in low:
+                capture_mode = "breakable"
+
+    # Enrich jit_inventory with bounded @triton.jit / load_inline scan across sglang_srt/
+    _disagg_unused, extra_jit = _v2_scan_disagg_and_jit(sglang_src, jit_limit=160)
+    for item in extra_jit:
+        key = (item["file"], item["name"], item["kind"])
+        if key not in seen_jit:
+            seen_jit.add(key)
+            jit_inventory.append(item)
+            if len(jit_inventory) >= 200:
+                break
+
+    buckets = sorted({int(b) for b in capture_buckets if isinstance(b, int) and b > 0})
+    if not capture_mode:
+        capture_mode = "full_decode_only" if buckets else "unknown"
+    if not pad_strategy:
+        pad_strategy = "pad_to_next_bucket" if buckets else "none"
+
+    return {
+        "capture_mode": capture_mode,
+        "capture_buckets": buckets,
+        "pad_strategy": pad_strategy,
+        "replay_launch_overhead_cyc": None,
+        "eager_fallback_launch_overhead_cyc": None,
+        "fusion_passes": fusions,
+        "jit_inventory": jit_inventory,
+        "source_available": True,
+        "source_files": sorted(texts.keys()),
+    }
+
+
+def _v2_kahn_dag_acyclic(nodes):
+    """Verify DAG acyclicity over program-order stream edges and event wait/record edges using Kahn topo-sort."""
+    n = len(nodes)
+    if n <= 1:
+        return True
+    id_to_idx = {}
+    rec_owner = {}
+    last_on_stream = {}
+    adj = [[] for _ in range(n)]
+    indeg = [0] * n
+    edges_seen = set()
+
+    def _add_edge(u, v):
+        if u == v or (u, v) in edges_seen:
+            return
+        edges_seen.add((u, v))
+        adj[u].append(v)
+        indeg[v] += 1
+
+    for i, node in enumerate(nodes):
+        kid = str(node.get("kernel_id") or f"n{i}")
+        id_to_idx[kid] = i
+        stream = str(node.get("stream") or "main")
+        if stream in last_on_stream:
+            _add_edge(last_on_stream[stream], i)
+        last_on_stream[stream] = i
+        for ev in (node.get("record_events") or []):
+            evs = str(ev)
+            if evs not in rec_owner:
+                rec_owner[evs] = i
+
+    for i, node in enumerate(nodes):
+        for ev in (node.get("wait_events") or []):
+            evs = str(ev)
+            if evs in rec_owner:
+                _add_edge(rec_owner[evs], i)
+
+    q = _v2_deque(i for i in range(n) if indeg[i] == 0)
+    visited = 0
+    while q:
+        u = q.popleft()
+        visited += 1
+        for v in adj[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                q.append(v)
+    return visited == n
+
+
+def extract_stream_event_graph(sglang_src, comm_inventory=None):
+    """Statically extract hsim.stream_event_graph.v1 DAG from SGLang dirs or tarballs."""
+    target_files = (
+        "layers/moe/token_dispatcher/moriep.py",
+        "models/deepseek_v2.py",
+        "batch_overlap/two_batch_overlap.py",
+        "batch_overlap/single_batch_overlap.py",
+    )
+    texts = _v2_read_source_targets(sglang_src, target_files)
+    disagg_info, _jit_unused = _v2_scan_disagg_and_jit(sglang_src, jit_limit=0)
+
+    evidence = {}
+    alt_stream_hits = 0
+    comm_stream_hits = 0
+    tbo_hits = 0
+    sbo_hits = 0
+    event_sync_hits = 0
+
+    for rel, code in sorted(texts.items()):
+        c_alt = len(_v2_re.findall(r"\balt_stream\b", code))
+        c_comm = len(_v2_re.findall(r"\b_?comm_stream\b", code))
+        c_tbo = len(_v2_re.findall(r"\b(?:tbo|two_batch_overlap)\b", code, _v2_re.I))
+        c_sbo = len(_v2_re.findall(r"\b(?:sbo|single_batch_overlap)\b", code, _v2_re.I))
+        c_ev = len(_v2_re.findall(r"\b(?:wait_event|record_event|wait_stream)\b", code))
+        alt_stream_hits += c_alt
+        comm_stream_hits += c_comm
+        tbo_hits += c_tbo
+        sbo_hits += c_sbo
+        event_sync_hits += c_ev
+        evidence[rel] = {
+            "alt_stream": c_alt,
+            "comm_stream": c_comm,
+            "tbo": c_tbo,
+            "sbo": c_sbo,
+            "event_sync": c_ev,
+        }
+
+    shared_expert_alt_stream = alt_stream_hits > 0
+    comm_stream_present = comm_stream_hits > 0 or bool(
+        isinstance(comm_inventory, dict)
+        and any(
+            isinstance(c, dict) and str(c.get("form") or "absent") != "absent"
+            for c in (comm_inventory.get("components") or [])
+        )
+    )
+    tbo_enabled = tbo_hits > 0
+    sbo_enabled = sbo_hits > 0
+    pd_kv_layer_push = bool(disagg_info["layer_push_hits"] > 0 or (disagg_info["kv_xfer_hits"] > 0 and disagg_info["stream_hits"] > 0))
+
+    if not texts and disagg_info["files_scanned"] == 0:
+        return {
+            "schema": "hsim.stream_event_graph.v1",
+            "source": "static_source_unavailable",
+            "streams": [{"name": "main", "priority": 0}],
+            "nodes": [
+                {
+                    "kernel_id": "qkv_mla_attn",
+                    "stream": "main",
+                    "role": "compute",
+                    "wait_events": [],
+                    "record_events": [],
+                    "vc": "lat",
+                },
+                {
+                    "kernel_id": "moe_fmoe",
+                    "stream": "main",
+                    "role": "compute",
+                    "wait_events": [],
+                    "record_events": [],
+                    "vc": "lat",
+                },
+            ],
+            "overlap_summary": {
+                "shared_expert_alt_stream": False,
+                "tbo_enabled": False,
+                "sbo_enabled": False,
+                "pd_kv_layer_push": False,
+            },
+            "concurrent_pairs": [],
+            "dag_acyclic": True,
+            "static_evidence": {"files": {}, "disaggregation": disagg_info},
+        }
+
+    stream_priorities = {"main": 0}
+    if comm_stream_present or shared_expert_alt_stream or tbo_enabled or sbo_enabled:
+        stream_priorities["comm"] = -1
+    if shared_expert_alt_stream:
+        stream_priorities["alt_shared"] = 0
+    if pd_kv_layer_push:
+        stream_priorities["kv_xfer"] = 1
+
+    nodes = []
+    concurrent_pairs = []
+
+    if tbo_enabled:
+        tbo_nodes = [
+            {"kernel_id": "tbo_mb0_qkv_attn", "stream": "main", "role": "compute", "wait_events": [], "record_events": ["ev_tbo_mb0_attn_done"], "vc": "lat", "launch_context": "tbo_microbatch_0"},
+            {"kernel_id": "tbo_mb0_dispatch", "stream": "comm", "role": "comm", "wait_events": ["ev_tbo_mb0_attn_done"], "record_events": ["ev_tbo_mb0_disp_done"], "vc": "lat", "launch_context": "tbo_microbatch_0"},
+            {"kernel_id": "tbo_mb1_qkv_attn", "stream": "main", "role": "compute", "wait_events": [], "record_events": ["ev_tbo_mb1_attn_done"], "vc": "lat", "launch_context": "tbo_microbatch_1"},
+            {"kernel_id": "tbo_mb0_fmoe", "stream": "main", "role": "compute", "wait_events": ["ev_tbo_mb0_disp_done"], "record_events": ["ev_tbo_mb0_moe_done"], "vc": "lat", "launch_context": "tbo_microbatch_0"},
+            {"kernel_id": "tbo_mb1_dispatch", "stream": "comm", "role": "comm", "wait_events": ["ev_tbo_mb1_attn_done"], "record_events": ["ev_tbo_mb1_disp_done"], "vc": "lat", "launch_context": "tbo_microbatch_1"},
+            {"kernel_id": "tbo_mb0_combine", "stream": "comm", "role": "comm", "wait_events": ["ev_tbo_mb0_moe_done"], "record_events": ["ev_tbo_mb0_comb_done"], "vc": "lat", "launch_context": "tbo_microbatch_0"},
+            {"kernel_id": "tbo_mb1_fmoe", "stream": "main", "role": "compute", "wait_events": ["ev_tbo_mb1_disp_done"], "record_events": ["ev_tbo_mb1_moe_done"], "vc": "lat", "launch_context": "tbo_microbatch_1"},
+            {"kernel_id": "tbo_mb1_combine", "stream": "comm", "role": "comm", "wait_events": ["ev_tbo_mb1_moe_done"], "record_events": ["ev_tbo_mb1_comb_done"], "vc": "lat", "launch_context": "tbo_microbatch_1"},
+        ]
+        if shared_expert_alt_stream:
+            tbo_nodes[0]["record_events"].append("ev_shared_start")
+            tbo_nodes.append({"kernel_id": "shared_expert_mlp", "stream": "alt_shared", "role": "compute", "wait_events": ["ev_shared_start"], "record_events": ["ev_shared_done"], "vc": "lat", "launch_context": "alt_shared"})
+            concurrent_pairs.append({"a": "shared_expert_mlp", "stream_a": "alt_shared", "b": "tbo_mb0_dispatch", "stream_b": "comm", "reason": "shared_expert_alt_stream"})
+        if pd_kv_layer_push:
+            tbo_nodes[0]["record_events"].append("ev_kv_ready_L")
+            tbo_nodes.append({"kernel_id": "kv_push_sdma", "stream": "kv_xfer", "role": "comm", "wait_events": ["ev_kv_ready_L"], "record_events": ["ev_kv_done_L"], "vc": "bulk", "launch_context": "pd_kv_xfer"})
+            concurrent_pairs.append({"a": "kv_push_sdma", "stream_a": "kv_xfer", "b": "tbo_mb0_fmoe", "stream_b": "main", "reason": "pd_kv_layer_push"})
+        end_waits = ["ev_tbo_mb0_comb_done", "ev_tbo_mb1_comb_done"]
+        if shared_expert_alt_stream:
+            end_waits.append("ev_shared_done")
+        tbo_nodes.append({"kernel_id": "residual_add_norm", "stream": "main", "role": "compute", "wait_events": end_waits, "record_events": [], "vc": "lat", "launch_context": ""})
+        nodes = tbo_nodes
+        concurrent_pairs.extend([
+            {"a": "tbo_mb1_qkv_attn", "stream_a": "main", "b": "tbo_mb0_dispatch", "stream_b": "comm", "reason": "tbo_two_batch_overlap"},
+            {"a": "tbo_mb0_fmoe", "stream_a": "main", "b": "tbo_mb1_dispatch", "stream_b": "comm", "reason": "tbo_two_batch_overlap"},
+            {"a": "tbo_mb1_fmoe", "stream_a": "main", "b": "tbo_mb0_combine", "stream_b": "comm", "reason": "tbo_two_batch_overlap"},
+        ])
+    else:
+        attn_node = {"kernel_id": "qkv_mla_attn", "stream": "main", "role": "compute", "wait_events": [], "record_events": [], "vc": "lat"}
+        router_node = {"kernel_id": "router_topk", "stream": "main", "role": "compute", "wait_events": [], "record_events": [], "vc": "lat"}
+        nodes.append(attn_node)
+        if pd_kv_layer_push:
+            attn_node["record_events"].append("ev_kv_ready_L")
+            nodes.append({"kernel_id": "kv_push_sdma", "stream": "kv_xfer", "role": "comm", "wait_events": ["ev_kv_ready_L"], "record_events": ["ev_kv_done_L"], "vc": "bulk", "launch_context": "pd_kv_xfer"})
+        nodes.append(router_node)
+        use_comm = comm_stream_present or shared_expert_alt_stream or sbo_enabled
+        if use_comm:
+            router_node["record_events"].append("ev_route_done")
+        if shared_expert_alt_stream:
+            router_node["record_events"].append("ev_shared_start")
+        if use_comm:
+            nodes.append({"kernel_id": "moe_dispatch", "stream": "comm", "role": "comm", "wait_events": ["ev_route_done"], "record_events": ["ev_disp_done"], "vc": "lat"})
+        if shared_expert_alt_stream:
+            nodes.append({"kernel_id": "shared_expert_mlp", "stream": "alt_shared", "role": "compute", "wait_events": ["ev_shared_start"], "record_events": ["ev_shared_done"], "vc": "lat"})
+        nodes.append({"kernel_id": "moe_fmoe", "stream": "main", "role": "compute", "wait_events": ["ev_disp_done"] if use_comm else [], "record_events": ["ev_moe_done"] if use_comm else [], "vc": "lat"})
+        res_waits = []
+        if use_comm:
+            nodes.append({"kernel_id": "moe_combine", "stream": "comm", "role": "comm", "wait_events": ["ev_moe_done"], "record_events": ["ev_comb_done"], "vc": "lat"})
+            res_waits.append("ev_comb_done")
+        if shared_expert_alt_stream:
+            res_waits.append("ev_shared_done")
+        nodes.append({"kernel_id": "residual_add_norm", "stream": "main", "role": "compute", "wait_events": res_waits, "record_events": [], "vc": "lat"})
+        if shared_expert_alt_stream:
+            if use_comm:
+                concurrent_pairs.append({"a": "shared_expert_mlp", "stream_a": "alt_shared", "b": "moe_dispatch", "stream_b": "comm", "reason": "shared_expert_alt_stream"})
+            concurrent_pairs.append({"a": "shared_expert_mlp", "stream_a": "alt_shared", "b": "moe_fmoe", "stream_b": "main", "reason": "shared_expert_alt_stream"})
+            if use_comm:
+                concurrent_pairs.append({"a": "shared_expert_mlp", "stream_a": "alt_shared", "b": "moe_combine", "stream_b": "comm", "reason": "shared_expert_alt_stream"})
+        if pd_kv_layer_push:
+            concurrent_pairs.append({"a": "kv_push_sdma", "stream_a": "kv_xfer", "b": "router_topk", "stream_b": "main", "reason": "pd_kv_layer_push"})
+            concurrent_pairs.append({"a": "kv_push_sdma", "stream_a": "kv_xfer", "b": "moe_fmoe", "stream_b": "main", "reason": "pd_kv_layer_push"})
+
+    is_acyclic = _v2_kahn_dag_acyclic(nodes)
+    streams = [{"name": s_name, "priority": int(prio)} for s_name, prio in stream_priorities.items()]
+    return {
+        "schema": "hsim.stream_event_graph.v1",
+        "source": "static_source_stream_scan",
+        "streams": streams,
+        "nodes": nodes,
+        "overlap_summary": {
+            "shared_expert_alt_stream": bool(shared_expert_alt_stream),
+            "tbo_enabled": bool(tbo_enabled),
+            "sbo_enabled": bool(sbo_enabled),
+            "pd_kv_layer_push": bool(pd_kv_layer_push),
+        },
+        "concurrent_pairs": concurrent_pairs,
+        "dag_acyclic": bool(is_acyclic),
+        "static_evidence": {
+            "files": evidence,
+            "disaggregation": disagg_info,
+            "totals": {
+                "alt_stream": alt_stream_hits,
+                "comm_stream": comm_stream_hits,
+                "tbo": tbo_hits,
+                "sbo": sbo_hits,
+                "event_sync": event_sync_hits,
+            },
+        },
+    }
 '''
 
 _CATALOG_V2_NS: Dict[str, Any] = {}
@@ -3776,6 +5060,22 @@ def extract_comm_micro_mechanisms(*args: Any, **kwargs: Any) -> Dict[str, Any]:
 
 def build_extraction_disclosures(*args: Any, **kwargs: Any) -> Dict[str, Any]:
     return _CATALOG_V2_NS["build_extraction_disclosures"](*args, **kwargs)
+
+
+def extract_kernel_geometry_v2(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    return _CATALOG_V2_NS["extract_kernel_geometry_v2"](*args, **kwargs)
+
+
+def extract_memory_patterns(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    return _CATALOG_V2_NS["extract_memory_patterns"](*args, **kwargs)
+
+
+def extract_graph_capture_and_jit(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    return _CATALOG_V2_NS["extract_graph_capture_and_jit"](*args, **kwargs)
+
+
+def extract_stream_event_graph(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    return _CATALOG_V2_NS["extract_stream_event_graph"](*args, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -4820,6 +6120,7 @@ def _inspect_elf_dwarf_and_meta(raw_bytes):
         "vgpr_count": int(einfo.get("vgpr_count", 0)),
         "agpr_count": int(einfo.get("agpr_count", 0)),
         "sgpr_count": int(einfo.get("sgpr_count", 0)),
+        "private_bytes": int(einfo.get("private_bytes", 0)),
         "wave_size": int(einfo.get("wave_size", 64) or 64),
         "max_flat_workgroup_size": int(einfo.get("max_flat_workgroup_size", 0)),
         "reqd_workgroup_size": list(einfo.get("reqd_workgroup_size") or []),
@@ -5882,7 +7183,9 @@ elif _need_disp or _need_comb:
                     "has_dwarf": bool(_einfo.get("has_dwarf")),
                     "lds_bytes": int(_einfo.get("lds_bytes", 0)),
                     "vgpr_count": int(_einfo.get("vgpr_count", 0)),
+                    "agpr_count": int(_einfo.get("agpr_count", 0)),
                     "sgpr_count": int(_einfo.get("sgpr_count", 0)),
+                    "private_bytes": int(_einfo.get("private_bytes", 0)),
                     "wave_size": int(_einfo.get("wave_size", 64) or 64),
                     "max_flat_workgroup_size": int(_einfo.get("max_flat_workgroup_size", 0)),
                     "reqd_workgroup_size": list(_einfo.get("reqd_workgroup_size") or []),
@@ -6137,7 +7440,9 @@ print(json.dumps(results))
                             "has_dwarf": bool(_feinfo.get("has_dwarf")),
                             "lds_bytes": int(_feinfo.get("lds_bytes", 0)),
                             "vgpr_count": int(_feinfo.get("vgpr_count", 0)),
+                            "agpr_count": int(_feinfo.get("agpr_count", 0)),
                             "sgpr_count": int(_feinfo.get("sgpr_count", 0)),
+                            "private_bytes": int(_feinfo.get("private_bytes", 0)),
                             "wave_size": int(_feinfo.get("wave_size", 64) or 64),
                             "max_flat_workgroup_size": int(_feinfo.get("max_flat_workgroup_size", 0)),
                             "reqd_workgroup_size": list(_feinfo.get("reqd_workgroup_size") or []),
@@ -6296,7 +7601,9 @@ if PACK_MODE in ("curated", "full") and ENABLE_TRITON_AOT:
                             "has_dwarf": bool(_teinfo.get("has_dwarf")),
                             "lds_bytes": int(_teinfo.get("lds_bytes", 0)),
                             "vgpr_count": int(_teinfo.get("vgpr_count", 0)),
+                            "agpr_count": int(_teinfo.get("agpr_count", 0)),
                             "sgpr_count": int(_teinfo.get("sgpr_count", 0)),
+                            "private_bytes": int(_teinfo.get("private_bytes", 0)),
                             "wave_size": int(_teinfo.get("wave_size", 64) or 64),
                             "max_flat_workgroup_size": int(_teinfo.get("max_flat_workgroup_size", 0)),
                             "reqd_workgroup_size": list(_teinfo.get("reqd_workgroup_size") or []),
@@ -6412,7 +7719,9 @@ if PACK_MODE in ("curated", "full") and co_candidates:
             e["has_dwarf"] = elf_meta["has_dwarf"]
             e["lds_bytes"] = elf_meta["lds_bytes"]
             e["vgpr_count"] = elf_meta["vgpr_count"]
+            e["agpr_count"] = elf_meta["agpr_count"]
             e["sgpr_count"] = elf_meta["sgpr_count"]
+            e["private_bytes"] = elf_meta["private_bytes"]
             e["wave_size"] = elf_meta["wave_size"]
             e["max_flat_workgroup_size"] = elf_meta["max_flat_workgroup_size"]
             e["reqd_workgroup_size"] = elf_meta["reqd_workgroup_size"]
@@ -6451,7 +7760,9 @@ if PACK_MODE in ("curated", "full") and co_candidates:
                     "has_dwarf": elf_meta["has_dwarf"],
                     "lds_bytes": elf_meta["lds_bytes"],
                     "vgpr_count": elf_meta["vgpr_count"],
+                    "agpr_count": elf_meta["agpr_count"],
                     "sgpr_count": elf_meta["sgpr_count"],
+                    "private_bytes": elf_meta["private_bytes"],
                     "wave_size": elf_meta["wave_size"],
                     "max_flat_workgroup_size": elf_meta["max_flat_workgroup_size"],
                     "reqd_workgroup_size": elf_meta["reqd_workgroup_size"],
@@ -6597,6 +7908,16 @@ comm_micro_mechanisms = extract_comm_micro_mechanisms(
     env_dict=dict(os.environ),
 )
 extraction_disclosures = build_extraction_disclosures(source="image_ingest")
+_v2_src_roots = [sgl_dir] if sgl_dir else list(host_spec_roots)
+stream_event_graph = extract_stream_event_graph(_v2_src_roots, comm_inventory=comm_inventory)
+kernel_geometry_v2 = extract_kernel_geometry_v2(
+    entries,
+    arch=TARGET_ARCH,
+    host_launch_specs=host_launch_specs,
+    search_roots=host_spec_roots,
+)
+memory_patterns = extract_memory_patterns(entries, search_roots=host_spec_roots)
+graph_capture_and_jit = extract_graph_capture_and_jit(_v2_src_roots)
 
 catalog_meta = {
     "schema": CATALOG_SCHEMA,
@@ -6617,13 +7938,10 @@ catalog_meta = {
     "server_args_defaults": server_args_defaults,
     "memory_topology": memory_topology,
     "comm_micro_mechanisms": comm_micro_mechanisms,
-    "stream_event_graph": {},
-    "kernel_geometry_v2": {
-        "source_precedence": ["exact_arch_co", "exact_arch_tuning", "grid_lambda_ast", "extrapolated_arch_tuning", "model_default"],
-        "entries": [],
-    },
-    "memory_patterns": {"entries": []},
-    "graph_capture_and_jit": {"capture_buckets": []},
+    "stream_event_graph": stream_event_graph,
+    "kernel_geometry_v2": kernel_geometry_v2,
+    "memory_patterns": memory_patterns,
+    "graph_capture_and_jit": graph_capture_and_jit,
     "comm_inventory": comm_inventory,
     "host_launch_specs": host_launch_specs,
     "parallel_binding": derive_parallel_binding(
@@ -6642,6 +7960,10 @@ catalog_meta = {
         "dwarf_enabled_co": sum(1 for e in entries if e.get("has_dwarf")),
         "gemm_tuned_rules": len(host_launch_specs["compute"]["aiter_gemm"]["rules"]),
         "fmoe_tuned_rules": len(host_launch_specs["compute"]["aiter_fmoe"]["rules"]),
+        "kernel_geometry_v2_count": int(kernel_geometry_v2.get("count") or 0),
+        "memory_patterns_count": int(memory_patterns.get("count") or 0),
+        "capture_buckets_count": len(graph_capture_and_jit.get("capture_buckets") or []),
+        "stream_event_nodes_count": len(stream_event_graph.get("nodes") or []),
     },
 }
 
@@ -7653,7 +8975,9 @@ def _scan_local_rootfs(
                 "has_dwarf": bool(einfo.get("has_dwarf")),
                 "lds_bytes": int(einfo.get("lds_bytes", 0)),
                 "vgpr_count": int(einfo.get("vgpr_count", 0)),
+                "agpr_count": int(einfo.get("agpr_count", 0)),
                 "sgpr_count": int(einfo.get("sgpr_count", 0)),
+                "private_bytes": int(einfo.get("private_bytes", 0)),
                 "wave_size": int(einfo.get("wave_size", 64) or 64),
                 "max_flat_workgroup_size": int(einfo.get("max_flat_workgroup_size", 0)),
                 "reqd_workgroup_size": list(einfo.get("reqd_workgroup_size") or []),
@@ -7799,6 +9123,29 @@ def _scan_local_rootfs(
         env_dict={},
     )
     extraction_disclosures = build_extraction_disclosures(source="image_ingest_rootfs")
+    # Locate SGLang/vLLM source dirs before running stream/graph extraction
+    sgl_dir_rf = ""
+    vllm_dir_rf = ""
+    for dp, dns, fns in os.walk(rootfs):
+        base_dp = os.path.basename(dp)
+        if not sgl_dir_rf and base_dp == "sglang" and os.path.isdir(os.path.join(dp, "srt")):
+            sgl_dir_rf = dp
+        elif not sgl_dir_rf and base_dp == "srt" and os.path.isdir(os.path.join(dp, "models")):
+            sgl_dir_rf = os.path.dirname(dp)
+        if not vllm_dir_rf and base_dp == "vllm" and "engine" in dns:
+            vllm_dir_rf = dp
+        if sgl_dir_rf and vllm_dir_rf:
+            break
+    _rf_src_roots = [sgl_dir_rf] if sgl_dir_rf else [rootfs]
+    stream_event_graph = extract_stream_event_graph(_rf_src_roots, comm_inventory=comm_inventory)
+    kernel_geometry_v2 = extract_kernel_geometry_v2(
+        entries,
+        arch=arch,
+        host_launch_specs=host_launch_specs,
+        search_roots=[rootfs],
+    )
+    memory_patterns = extract_memory_patterns(entries, search_roots=[rootfs])
+    graph_capture_and_jit = extract_graph_capture_and_jit(_rf_src_roots)
     cat = {
         "schema": CATALOG_SCHEMA,
         "compat_schemas": list(CATALOG_COMPAT_SCHEMAS),
@@ -7815,13 +9162,10 @@ def _scan_local_rootfs(
         "created_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "memory_topology": memory_topology,
         "comm_micro_mechanisms": comm_micro_mechanisms,
-        "stream_event_graph": {},
-        "kernel_geometry_v2": {
-            "source_precedence": ["exact_arch_co", "exact_arch_tuning", "grid_lambda_ast", "extrapolated_arch_tuning", "model_default"],
-            "entries": [],
-        },
-        "memory_patterns": {"entries": []},
-        "graph_capture_and_jit": {"capture_buckets": []},
+        "stream_event_graph": stream_event_graph,
+        "kernel_geometry_v2": kernel_geometry_v2,
+        "memory_patterns": memory_patterns,
+        "graph_capture_and_jit": graph_capture_and_jit,
         "comm_inventory": comm_inventory,
         "host_launch_specs": host_launch_specs,
         "parallel_binding": derive_parallel_binding(
@@ -7839,21 +9183,13 @@ def _scan_local_rootfs(
             "dwarf_enabled_co": sum(1 for e in entries if e.get("has_dwarf")),
             "gemm_tuned_rules": len(host_launch_specs["compute"]["aiter_gemm"]["rules"]),
             "fmoe_tuned_rules": len(host_launch_specs["compute"]["aiter_fmoe"]["rules"]),
+            "kernel_geometry_v2_count": int(kernel_geometry_v2.get("count") or 0),
+            "memory_patterns_count": int(memory_patterns.get("count") or 0),
+            "capture_buckets_count": len(graph_capture_and_jit.get("capture_buckets") or []),
+            "stream_event_nodes_count": len(stream_event_graph.get("nodes") or []),
         },
     }
     # Embedded L3/L4 dry-run pack from local rootfs (detect sglang/srt or vllm)
-    sgl_dir_rf = ""
-    vllm_dir_rf = ""
-    for dp, dns, fns in os.walk(rootfs):
-        base_dp = os.path.basename(dp)
-        if not sgl_dir_rf and base_dp == "sglang" and os.path.isdir(os.path.join(dp, "srt")):
-            sgl_dir_rf = dp
-        elif not sgl_dir_rf and base_dp == "srt" and os.path.isdir(os.path.join(dp, "models")):
-            sgl_dir_rf = os.path.dirname(dp)
-        if not vllm_dir_rf and base_dp == "vllm" and "engine" in dns:
-            vllm_dir_rf = dp
-        if sgl_dir_rf and vllm_dir_rf:
-            break
     fw_rf = "sglang" if sgl_dir_rf else ("vllm" if vllm_dir_rf else "sglang")
     cat["framework"] = fw_rf
     dr_files, dr_summary = extract_embedded_dryrun_pack(
@@ -8042,9 +9378,211 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def cmd_upgrade_catalog(
+    catalog_dir: str,
+    sglang_src: str = "",
+    out_dir: str = "",
+    in_place: bool = False,
+) -> int:
+    """Upgrade an existing v1/v2 catalog directory to populate ALL 6 image_catalog v2 domains."""
+    src_abs = os.path.abspath(catalog_dir)
+    cat_path = os.path.join(src_abs, "image_catalog.json")
+    ks_path = os.path.join(src_abs, "kernel_store.json")
+    if not os.path.isdir(src_abs) or not os.path.isfile(cat_path) or not os.path.isfile(ks_path):
+        print(f"Error: catalog directory must contain image_catalog.json and kernel_store.json: {catalog_dir}", file=sys.stderr)
+        return 2
+
+    if not in_place and not out_dir:
+        print("Error: specify either --out-dir <dir> or --in-place when using --upgrade-catalog.", file=sys.stderr)
+        return 2
+
+    dst_abs = src_abs if in_place else os.path.abspath(out_dir)
+    if not in_place and os.path.realpath(dst_abs) == os.path.realpath(src_abs):
+        print("Error: --out-dir matches source catalog dir; pass --in-place to mutate in place.", file=sys.stderr)
+        return 2
+
+    t0 = time.time()
+    with open(cat_path, "r", encoding="utf-8") as f:
+        cat = json.load(f)
+    with open(ks_path, "r", encoding="utf-8") as f:
+        ks = json.load(f)
+
+    entries = list(ks.get("entries") or [])
+    arch = str(cat.get("gfx_arch") or "gfx942").lower().strip()
+    host_launch_specs = cat.get("host_launch_specs") if isinstance(cat.get("host_launch_specs"), dict) else {}
+    comm_inventory = cat.get("comm_inventory") if isinstance(cat.get("comm_inventory"), dict) else {}
+    model_spec = cat.get("model_spec") if isinstance(cat.get("model_spec"), dict) else None
+
+    # Auto-discover dryrun/sglang_srt_src.tar.gz inside source catalog if --sglang-src omitted
+    resolved_src = str(sglang_src or "").strip()
+    if not resolved_src:
+        cand_tar = os.path.join(src_abs, "dryrun", "sglang_srt_src.tar.gz")
+        if os.path.isfile(cand_tar):
+            resolved_src = cand_tar
+    src_roots_dir: List[str] = [resolved_src] if (resolved_src and os.path.isdir(resolved_src)) else []
+
+    # Prepare destination directory (copy co/, dryrun/, registry when writing to --out-dir)
+    if not in_place:
+        os.makedirs(dst_abs, exist_ok=True)
+        for sub in ("co", "dryrun"):
+            s_sub = os.path.join(src_abs, sub)
+            d_sub = os.path.join(dst_abs, sub)
+            if os.path.isdir(s_sub):
+                if os.path.exists(d_sub):
+                    shutil.rmtree(d_sub)
+                shutil.copytree(s_sub, d_sub)
+        reg_src = os.path.join(src_abs, "sglang_kernels_registry.json")
+        if os.path.isfile(reg_src):
+            shutil.copy2(reg_src, os.path.join(dst_abs, "sglang_kernels_registry.json"))
+
+    # Rescan packed .co binaries (read-only) to backfill agpr_count & private_bytes
+    co_cache: Dict[str, Dict[str, Any]] = {}
+    agpr_nonzero = 0
+    priv_nonzero = 0
+    rescanned_cos = 0
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        rel_p = str(e.get("rel_path") or "").replace("\\", "/").lstrip("/")
+        if e.get("has_binary") and rel_p:
+            if rel_p not in co_cache:
+                co_fp = os.path.join(src_abs, *rel_p.split("/"))
+                if os.path.isfile(co_fp) and os.path.getsize(co_fp) <= 64 * 1024 * 1024:
+                    try:
+                        with open(co_fp, "rb") as _cf:
+                            co_cache[rel_p] = inspect_amdgpu_co_bytes(_cf.read())
+                        rescanned_cos += 1
+                    except OSError:
+                        co_cache[rel_p] = {}
+                else:
+                    co_cache[rel_p] = {}
+            info = co_cache[rel_p]
+            if info.get("is_amdgpu"):
+                for k_field in ("agpr_count", "private_bytes"):
+                    if info.get(k_field) is not None:
+                        e[k_field] = int(info.get(k_field, 0) or 0)
+                for k_field in ("vgpr_count", "sgpr_count", "lds_bytes", "max_flat_workgroup_size", "kernarg_segment_size", "waves_per_block"):
+                    if not e.get(k_field) and info.get(k_field):
+                        e[k_field] = int(info[k_field])
+        if int(e.get("agpr_count") or 0) > 0:
+            agpr_nonzero += 1
+        if int(e.get("private_bytes") or 0) > 0:
+            priv_nonzero += 1
+
+    # Extract all 6 v2 domains + extraction_disclosures
+    env_snap_in = {}
+    memory_topology = extract_memory_topology(
+        src_roots_dir,
+        model_spec=model_spec,
+        host_launch_specs=host_launch_specs,
+        comm_inventory=comm_inventory,
+        env_dict=env_snap_in,
+    )
+    comm_micro_mechanisms = extract_comm_micro_mechanisms(
+        src_roots_dir,
+        host_launch_specs=host_launch_specs,
+        comm_inventory=comm_inventory,
+        env_dict=env_snap_in,
+    )
+    stream_event_graph = extract_stream_event_graph(resolved_src, comm_inventory=comm_inventory)
+    kernel_geometry_v2 = extract_kernel_geometry_v2(
+        entries,
+        arch=arch,
+        host_launch_specs=host_launch_specs,
+        search_roots=src_roots_dir,
+    )
+    memory_patterns = extract_memory_patterns(entries, search_roots=src_roots_dir)
+    graph_capture_and_jit = extract_graph_capture_and_jit(resolved_src)
+    extraction_disclosures = build_extraction_disclosures(source="upgrade_catalog")
+
+    cat["schema"] = CATALOG_SCHEMA
+    cat["compat_schemas"] = ["hsim.image_catalog.v1"]
+    cat["extractor_version"] = SCRIPT_VERSION
+    cat["upgraded_at"] = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cat["memory_topology"] = memory_topology
+    cat["comm_micro_mechanisms"] = comm_micro_mechanisms
+    cat["stream_event_graph"] = stream_event_graph
+    cat["kernel_geometry_v2"] = kernel_geometry_v2
+    cat["memory_patterns"] = memory_patterns
+    cat["graph_capture_and_jit"] = graph_capture_and_jit
+    cat["extraction_disclosures"] = extraction_disclosures
+
+    stats = dict(cat.get("stats") or {})
+    stats.update({
+        "total_indexed_kernels": len(entries),
+        "kernel_geometry_v2_count": int(kernel_geometry_v2.get("count") or 0),
+        "memory_patterns_count": int(memory_patterns.get("count") or 0),
+        "capture_buckets_count": len(graph_capture_and_jit.get("capture_buckets") or []),
+        "jit_inventory_count": len(graph_capture_and_jit.get("jit_inventory") or []),
+        "stream_event_nodes_count": len(stream_event_graph.get("nodes") or []),
+        "stream_event_dag_acyclic": bool(stream_event_graph.get("dag_acyclic")),
+        "memory_topology_regions": len(memory_topology.get("regions") or []),
+        "extraction_disclosures_count": int(extraction_disclosures.get("count") or 0),
+        "rescanned_co_binaries": rescanned_cos,
+        "agpr_nonzero_entries": agpr_nonzero,
+        "private_bytes_nonzero_entries": priv_nonzero,
+        "v2_domains_populated": 6,
+    })
+    cat["stats"] = stats
+
+    ks["entries"] = entries
+    with open(os.path.join(dst_abs, "kernel_store.json"), "w", encoding="utf-8") as f:
+        json.dump(ks, f, indent=2, ensure_ascii=False)
+    with open(os.path.join(dst_abs, "image_catalog.json"), "w", encoding="utf-8") as f:
+        json.dump(cat, f, indent=2, ensure_ascii=False)
+
+    cat_json_mb = os.path.getsize(os.path.join(dst_abs, "image_catalog.json")) / (1024.0 * 1024.0)
+    elapsed_s = round(time.time() - t0, 2)
+    summary = {
+        "schema": cat["schema"],
+        "catalog_id": cat.get("catalog_id", ""),
+        "out_dir_basename": os.path.basename(dst_abs),
+        "elapsed_s": elapsed_s,
+        "image_catalog_mb": round(cat_json_mb, 2),
+        "memory_topology_regions": len(memory_topology.get("regions") or []),
+        "comm_sdma_engines": int((comm_micro_mechanisms.get("sdma") or {}).get("engines_per_gpu") or 0),
+        "comm_ar_2stage_bytes": int((comm_micro_mechanisms.get("custom_all_reduce") or {}).get("one_to_two_stage_threshold_bytes") or 0),
+        "stream_event_streams": len(stream_event_graph.get("streams") or []),
+        "stream_event_nodes": len(stream_event_graph.get("nodes") or []),
+        "stream_event_concurrent_pairs": len(stream_event_graph.get("concurrent_pairs") or []),
+        "stream_event_dag_acyclic": bool(stream_event_graph.get("dag_acyclic")),
+        "stream_event_overlap": stream_event_graph.get("overlap_summary") or {},
+        "kernel_geometry_v2_count": int(kernel_geometry_v2.get("count") or 0),
+        "kernel_geometry_v2_tuning_added": int(kernel_geometry_v2.get("tuning_rules_added") or 0),
+        "memory_patterns_count": int(memory_patterns.get("count") or 0),
+        "capture_mode": graph_capture_and_jit.get("capture_mode"),
+        "capture_buckets_count": len(graph_capture_and_jit.get("capture_buckets") or []),
+        "fusion_passes": graph_capture_and_jit.get("fusion_passes") or {},
+        "jit_inventory_count": len(graph_capture_and_jit.get("jit_inventory") or []),
+        "extraction_disclosures_count": int(extraction_disclosures.get("count") or 0),
+        "rescanned_co_binaries": rescanned_cos,
+        "agpr_nonzero_entries": agpr_nonzero,
+        "private_bytes_nonzero_entries": priv_nonzero,
+    }
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if any(a == "--upgrade-catalog" or a.startswith("--upgrade-catalog=") for a in raw_argv):
+        up = argparse.ArgumentParser(
+            prog="hsim_image_ingest.py --upgrade-catalog",
+            description="Upgrade an existing v1/v2 image catalog directory to populate all 6 image_catalog v2 domains.",
+        )
+        up.add_argument("--upgrade-catalog", required=True, help="Existing catalog directory (image_catalog.json + kernel_store.json + co/ + dryrun/)")
+        up.add_argument("--sglang-src", default="", help="Optional SGLang source dir or tarball (.tar.gz); auto-discovers dryrun/sglang_srt_src.tar.gz if omitted")
+        up.add_argument("--out-dir", default="", help="Destination directory for upgraded catalog (required unless --in-place)")
+        up.add_argument("--in-place", action="store_true", help="Mutate the source catalog directory in place")
+        uargs = up.parse_args(raw_argv)
+        return cmd_upgrade_catalog(
+            catalog_dir=uargs.upgrade_catalog,
+            sglang_src=uargs.sglang_src,
+            out_dir=uargs.out_dir,
+            in_place=bool(uargs.in_place),
+        )
     ap = build_parser()
-    args = ap.parse_args(argv)
+    args = ap.parse_args(raw_argv)
     return int(args.func(args))
 
 
