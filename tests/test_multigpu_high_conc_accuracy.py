@@ -616,6 +616,176 @@ class TestMultigpuHighConcAccuracy(unittest.TestCase):
                 f"moe_straggler_skew={row['moe_straggler_skew']}"
             )
 
+    def test_07_real_catalog_e2e_precision_regression(self) -> None:
+        """Round 13 E2E regression on real SGLang v0.5.19 catalog + full_src.tar.gz."""
+        import subprocess
+        import sys
+
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        cat_src = os.path.join(
+            repo_root,
+            "runs",
+            "image_catalogs",
+            "sglang-rocm_v0.5.19-rocm700-mi30x-20260915_gfx942_2ff42d",
+        )
+        sgl_src = os.path.join(repo_root, "import_image", "full_src.tar.gz")
+        ingest_script = os.path.join(repo_root, "tools", "hsim_image_ingest.py")
+        if not (os.path.isdir(cat_src) and os.path.isfile(sgl_src) and os.path.isfile(ingest_script)):
+            self.skipTest("Local real SGLang catalog or full_src.tar.gz fixture not present")
+
+        with tempfile.TemporaryDirectory(prefix="hsim_r13_real_e2e_") as td:
+            cat_v2_dir = os.path.join(td, "catalog_v2")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    ingest_script,
+                    "--upgrade-catalog",
+                    cat_src,
+                    "--sglang-src",
+                    sgl_src,
+                    "--out-dir",
+                    cat_v2_dir,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"upgrade failed:\n{proc.stderr[-500:]}")
+
+            old_cat = os.environ.pop("HSIM_IMAGE_CATALOG_DIR", None)
+            try:
+                bundle = build_framework_bundle(
+                    model="deepseek-r1-671b",
+                    gpu="mi300x",
+                    parallel="ep8",
+                    mode="cycle",
+                    sglang_src=sgl_src,
+                    l4_context={"batch_tokens": 1024, "capture": True},
+                )
+            finally:
+                if old_cat is not None:
+                    os.environ["HSIM_IMAGE_CATALOG_DIR"] = old_cat
+
+            _hydrate_bundle_from_catalog_v2(bundle, cat_v2_dir)
+
+            # 1. execution_disclosures is a valid hsim.execution_disclosure.v1 dict with consistent counts
+            ed = bundle.provenance.get("execution_disclosures")
+            self.assertIsInstance(ed, dict)
+            self.assertEqual(ed.get("schema"), "hsim.execution_disclosure.v1")
+            entries = ed.get("entries")
+            self.assertIsInstance(entries, list)
+            self.assertEqual(ed.get("count"), len(entries))
+            self.assertGreater(ed.get("count"), 0)
+            for key in ("by_stage", "by_kind", "by_severity", "by_direction"):
+                self.assertIsInstance(ed.get(key), dict)
+                self.assertEqual(sum(ed[key].values()), ed["count"], f"{key} sum mismatch")
+            self.assertEqual(bundle.execution_disclosures["count"], ed["count"])
+
+            # 2. Standard AITER FMoE EP8 must NOT falsely enable persistent_ticket scheduling
+            pms = bundle.framework_profile.get("persistent_moe_scheduling")
+            self.assertIsInstance(pms, dict)
+            self.assertFalse(pms.get("enabled"), f"Unexpected persistent MoE enabled: {pms}")
+            self.assertEqual(pms.get("mode"), "wave_quantized")
+
+            # 3. Real stream_event_graph detects shared_expert_alt_stream with alt_shared stream + edges
+            seg = bundle.execution_graph.get("stream_event_graph")
+            self.assertIsInstance(seg, dict)
+            self.assertTrue(seg.get("dag_acyclic"))
+            self.assertTrue((seg.get("overlap_summary") or {}).get("shared_expert_alt_stream"))
+            stream_names = {
+                s["name"] if isinstance(s, dict) else str(s)
+                for s in (seg.get("streams") or [])
+            }
+            self.assertIn("alt_shared", stream_names)
+            nodes_by_id = {n.get("kernel_id"): n for n in (seg.get("nodes") or []) if isinstance(n, dict)}
+            self.assertIn("shared_expert_mlp", nodes_by_id)
+            self.assertEqual(nodes_by_id["shared_expert_mlp"].get("stream"), "alt_shared")
+            self.assertIn("ev_shared_start", nodes_by_id["shared_expert_mlp"].get("wait_events") or [])
+            self.assertIn("ev_shared_done", nodes_by_id["shared_expert_mlp"].get("record_events") or [])
+
+            # 4. 67 capture buckets loaded; step oracle switches 512 -> 513/1024 cleanly; no 0.65 fallback
+            gcj = bundle.framework_profile.get("graph_capture_and_jit") or {}
+            buckets = gcj.get("capture_buckets") or []
+            self.assertEqual(len(buckets), 67)
+
+            gpu_cfg = get_gpu_config("mi300x", eff_gpus=8)
+            oracle_l2 = create_operator_oracle(mode="fast", microarch_mode="fast")
+            so = HeteroSimStepOracle(
+                oracle_l2,
+                bundle.model_spec,
+                gpu_cfg,
+                bundle.framework_profile,
+                parallel="ep8",
+                exec_graph=bundle.execution_graph,
+                multi_stream_overlap=True,
+            )
+            r512 = so.eval_step(512 * 8, 512, 0, 0, 256.0, 0.0, skew_factor=1.6)
+            r513 = so.eval_step(513 * 8, 513, 0, 0, 256.0, 0.0, skew_factor=1.6)
+            r1024 = so.eval_step(1024 * 8, 1024, 0, 0, 256.0, 0.0, skew_factor=1.6)
+            self.assertFalse(so._used_tbo_065_fallback)
+            self.assertEqual(r512["graph_mode"], "full_graph")
+            self.assertTrue(r512["graph_replay"])
+            self.assertFalse(r512["eager_fallback"])
+            for r_eager in (r513, r1024):
+                self.assertEqual(r_eager["graph_mode"], "eager")
+                self.assertFalse(r_eager["graph_replay"])
+                self.assertTrue(r_eager["eager_fallback"])
+                self.assertTrue(r_eager["graph_bucket_overflow"])
+            self.assertGreater(r1024["graph_launch_overhead_cyc"], r512["graph_launch_overhead_cyc"])
+            disc_codes = {d.get("code") for d in so.get_execution_disclosures()}
+            self.assertNotIn("l4.moe_persistent_straggler_mitigation", disc_codes)
+            self.assertNotIn("l4.tbo_heuristic_overlap_065", disc_codes)
+
+            # 5. Explicit FlyDSL MegaMoE DOES enable persistent_moe_scheduling
+            old_cat = os.environ.pop("HSIM_IMAGE_CATALOG_DIR", None)
+            try:
+                bundle_mm = build_framework_bundle(
+                    model="deepseek-r1-671b",
+                    gpu="mi300x",
+                    parallel="ep8",
+                    mode="cycle",
+                    sglang_src=sgl_src,
+                    l4_context={"batch_tokens": 1024, "capture": True, "moe_a2a_backend": "megamoe"},
+                )
+            finally:
+                if old_cat is not None:
+                    os.environ["HSIM_IMAGE_CATALOG_DIR"] = old_cat
+            _hydrate_bundle_from_catalog_v2(bundle_mm, cat_v2_dir)
+            pms_mm = bundle_mm.framework_profile.get("persistent_moe_scheduling") or {}
+            self.assertTrue(pms_mm.get("enabled"), f"Expected MegaMoE persistent scheduling enabled: {pms_mm}")
+            self.assertIn(pms_mm.get("mode"), ("persistent_tile", "persistent_ticket"))
+            so_mm = HeteroSimStepOracle(
+                oracle_l2,
+                bundle_mm.model_spec,
+                gpu_cfg,
+                bundle_mm.framework_profile,
+                parallel="ep8",
+                exec_graph=bundle_mm.execution_graph,
+                multi_stream_overlap=True,
+            )
+            r_mm = so_mm.eval_step(512 * 8, 512, 0, 0, 256.0, 0.0, skew_factor=1.6)
+            self.assertLess(r_mm["moe_straggler_skew"], r512["moe_straggler_skew"])
+            mm_discs = {d.get("code") for d in so_mm.get_execution_disclosures()}
+            self.assertIn("l4.moe_persistent_straggler_mitigation", mm_discs)
+
+            # 6. Explicit shared_experts_fusion=True or shared_expert_alt_stream=False stays disabled
+            old_cat = os.environ.pop("HSIM_IMAGE_CATALOG_DIR", None)
+            try:
+                bundle_fused = build_framework_bundle(
+                    model="deepseek-r1-671b",
+                    gpu="mi300x",
+                    parallel="ep8",
+                    mode="cycle",
+                    sglang_src=sgl_src,
+                    l4_context={"batch_tokens": 32, "capture": True, "shared_experts_fusion": True},
+                )
+            finally:
+                if old_cat is not None:
+                    os.environ["HSIM_IMAGE_CATALOG_DIR"] = old_cat
+            _hydrate_bundle_from_catalog_v2(bundle_fused, cat_v2_dir)
+            fused_ov = (bundle_fused.execution_graph.get("stream_event_graph") or {}).get("overlap_summary") or {}
+            self.assertFalse(fused_ov.get("shared_expert_alt_stream"))
+
 
 if __name__ == "__main__":
     unittest.main()

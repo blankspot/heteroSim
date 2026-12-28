@@ -81,6 +81,189 @@ def _has_valid_stream_event_graph(seg: Any) -> bool:
     )
 
 
+def _normalize_disclosure_group(obj: Any) -> List[Dict[str, Any]]:
+    """Normalize a disclosure container (summary dict, single entry dict, or iterable) into a list."""
+    if not obj:
+        return []
+    if isinstance(obj, dict):
+        if isinstance(obj.get("entries"), list):
+            return [e for e in obj["entries"] if isinstance(e, dict)]
+        if obj.get("code") or obj.get("stage"):
+            return [obj]
+        return []
+    if isinstance(obj, (list, tuple)):
+        return [e for e in obj if isinstance(e, dict)]
+    return []
+
+
+def _resolve_active_persistent_moe_scheduling(
+    bundle: FrameworkBundle,
+    ks: Any,
+    kg_summary: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Determine persistent MoE scheduling strictly from active MoE backend / matched MoE kernels.
+
+    Avoids false positives when an image-wide `kernel_geometry_v2.summary.scheduling_modes`
+    contains unrelated persistent GEMM/utility kernels while the active EP8 path executes
+    non-persistent AITER FMoE (`wave_quantized`).
+    """
+    prof = bundle.framework_profile if isinstance(getattr(bundle, "framework_profile", None), dict) else {}
+    eg = bundle.execution_graph if isinstance(getattr(bundle, "execution_graph", None), dict) else {}
+    prov = bundle.provenance if isinstance(getattr(bundle, "provenance", None), dict) else {}
+    parsed_ov = prov.get("parsed_launch_overrides") if isinstance(prov.get("parsed_launch_overrides"), dict) else {}
+    sym_l4 = (
+        (((eg.get("image_graph") or {}).get("symbolic_trace") or {}).get("l4_inputs") or {})
+        if isinstance(eg.get("image_graph"), dict)
+        else {}
+    )
+    sched_modes = kg_summary.get("scheduling_modes") if isinstance(kg_summary.get("scheduling_modes"), dict) else {}
+    valid_persistent = ("persistent_tile", "persistent_ticket")
+    persistent_backend_tokens = ("megamoe", "flydsl_megamoe", "flydsl")
+
+    def _with_sched_modes(payload: Dict[str, Any]) -> Dict[str, Any]:
+        if sched_modes:
+            payload["scheduling_modes"] = copy.deepcopy(sched_modes)
+        return payload
+
+    # Collect active MoE ops and candidate bound kernel IDs
+    moe_ops: List[Dict[str, Any]] = []
+    for k in ("moe_layer_ops", "prefill_moe_layer_ops", "ops"):
+        seq = eg.get(k)
+        if not isinstance(seq, list):
+            continue
+        for op in seq:
+            if not isinstance(op, dict):
+                continue
+            ot = str(op.get("op_type") or "").strip().lower()
+            nm = str(op.get("name") or "").strip().lower()
+            role = str(op.get("co_role") or "").strip().lower()
+            if (
+                ot in ("fmoe", "fmoe_s2", "moe", "moe_gemm", "comm_ep_dispatch", "comm_ep_combine")
+                or "fmoe" in nm
+                or "moe" in nm
+                or "megamoe" in nm
+                or "fmoe" in role
+                or "megamoe" in role
+            ):
+                moe_ops.append(op)
+
+    # 1. Inspect active matched MoE kernel IDs via ks.lookup_kernel_geometry()
+    matched_modes: List[str] = []
+    matched_kernels: List[str] = []
+    seen_kids = set()
+    if hasattr(ks, "lookup_kernel_geometry"):
+        for op in moe_ops:
+            for key in ("bound_co", "bound_prefill_co", "kernel_id", "kernel_symbol", "symbol"):
+                raw_kid = op.get(key)
+                if not raw_kid:
+                    continue
+                kid = str(raw_kid).strip()
+                if not kid or kid in seen_kids:
+                    continue
+                seen_kids.add(kid)
+                geom = ks.lookup_kernel_geometry(kid)
+                if isinstance(geom, dict):
+                    sm = str(geom.get("scheduling_mode") or "").strip().lower()
+                    if sm:
+                        matched_modes.append(sm)
+                        matched_kernels.append(kid)
+
+    if any(m in valid_persistent for m in matched_modes):
+        chosen = "persistent_ticket" if "persistent_ticket" in matched_modes else "persistent_tile"
+        return _with_sched_modes({
+            "mode": chosen,
+            "enabled": True,
+            "source": "active_moe_kernel_match",
+            "matched_kernels": matched_kernels,
+        })
+
+    # 2. Check active MoE / comm backend configuration (e.g. megamoe / flydsl_megamoe)
+    backend_vals: List[str] = []
+    for src in (prof, eg, parsed_ov, sym_l4):
+        if not isinstance(src, dict):
+            continue
+        for bk in ("moe_a2a_backend", "moe_backend", "comm_backend"):
+            val = str(src.get(bk) or "").strip().lower()
+            if val:
+                backend_vals.append(val)
+    for op in moe_ops:
+        params = op.get("params") if isinstance(op.get("params"), dict) else {}
+        for bk in ("backend", "moe_a2a_backend", "moe_backend"):
+            val = str(params.get(bk) or "").strip().lower()
+            if val:
+                backend_vals.append(val)
+        for fk in ("name", "co_role"):
+            val = str(op.get(fk) or "").strip().lower()
+            if val and any(tok in val for tok in ("megamoe", "flydsl_megamoe")):
+                backend_vals.append(val)
+
+    is_persistent_backend = any(
+        val in persistent_backend_tokens or "megamoe" in val or "flydsl_megamoe" in val
+        for val in backend_vals
+    )
+    if is_persistent_backend:
+        if any("ticket" in val for val in backend_vals):
+            chosen = "persistent_ticket"
+        elif any("tile" in val for val in backend_vals):
+            chosen = "persistent_tile"
+        else:
+            chosen = "persistent_ticket"
+        return _with_sched_modes({
+            "mode": chosen,
+            "enabled": True,
+            "source": "active_moe_backend",
+        })
+
+    # If active MoE kernels matched and none are persistent, explicitly keep wave_quantized
+    if matched_modes:
+        return _with_sched_modes({
+            "mode": "wave_quantized",
+            "enabled": False,
+            "source": "active_moe_kernel_match",
+            "matched_kernels": matched_kernels,
+        })
+
+    # 3. Respect explicit persistent_moe_scheduling declared in kg_summary
+    raw_pms = kg_summary.get("persistent_moe_scheduling")
+    if isinstance(raw_pms, dict):
+        pms_out = copy.deepcopy(raw_pms)
+        mode_str = str(pms_out.get("mode") or pms_out.get("scheduling_mode") or "").strip().lower()
+        if "enabled" not in pms_out:
+            pms_out["enabled"] = bool(mode_str in valid_persistent)
+        if not mode_str:
+            pms_out["mode"] = "persistent_tile" if pms_out.get("enabled") else "wave_quantized"
+        return pms_out
+    if isinstance(raw_pms, str) and raw_pms.strip():
+        mode_str = raw_pms.strip().lower()
+        return _with_sched_modes({
+            "mode": mode_str,
+            "enabled": bool(mode_str in valid_persistent),
+            "source": "kernel_geometry_v2.summary",
+        })
+
+    # 4. Respect explicit summary-level moe_scheduling_mode / scheduling_mode (synthetic/scoped catalogs)
+    explicit_mode = str(kg_summary.get("moe_scheduling_mode") or kg_summary.get("scheduling_mode") or "").strip().lower()
+    if explicit_mode in valid_persistent:
+        return _with_sched_modes({
+            "mode": explicit_mode,
+            "enabled": True,
+            "source": "kernel_geometry_v2.summary",
+        })
+    if explicit_mode == "wave_quantized":
+        return _with_sched_modes({
+            "mode": "wave_quantized",
+            "enabled": False,
+            "source": "kernel_geometry_v2.summary",
+        })
+
+    # 5. Default: do NOT enable persistent scheduling from image-wide scheduling_modes counts alone
+    return _with_sched_modes({
+        "mode": "wave_quantized",
+        "enabled": False,
+        "source": "active_moe_kernel_match",
+    })
+
+
 def _hydrate_bundle_from_catalog_v2(bundle: FrameworkBundle, catalog_dir: str) -> Dict[str, Any]:
     """Hydrate missing/default v2 catalog metadata onto FrameworkBundle without overwriting live tracer data.
 
@@ -142,7 +325,7 @@ def _hydrate_bundle_from_catalog_v2(bundle: FrameworkBundle, catalog_dir: str) -
         if buckets:
             filled.append("graph_capture_and_jit.capture_buckets")
 
-    # 2b. kernel_geometry_v2.summary & persistent_moe_scheduling metadata
+    # 2b. kernel_geometry_v2.summary & active-kernel-matched persistent_moe_scheduling
     kg_v2 = ks.catalog_meta.get("kernel_geometry_v2") if isinstance(ks.catalog_meta, dict) else None
     kg_summary = kg_v2.get("summary") if isinstance(kg_v2, dict) and isinstance(kg_v2.get("summary"), dict) else None
     if kg_summary:
@@ -153,31 +336,7 @@ def _hydrate_bundle_from_catalog_v2(bundle: FrameworkBundle, catalog_dir: str) -
                 _fill_missing_dict(tgt["kernel_geometry_summary"], kg_summary)
         filled.append("kernel_geometry_summary")
 
-        pms: Dict[str, Any] = {}
-        raw_pms = kg_summary.get("persistent_moe_scheduling")
-        if isinstance(raw_pms, dict):
-            pms = copy.deepcopy(raw_pms)
-        elif isinstance(raw_pms, str) and raw_pms.strip():
-            pms = {"mode": raw_pms.strip().lower()}
-        else:
-            sched_modes = kg_summary.get("scheduling_modes") if isinstance(kg_summary.get("scheduling_modes"), dict) else {}
-            moe_mode = str(kg_summary.get("moe_scheduling_mode") or kg_summary.get("scheduling_mode") or "").strip().lower()
-            has_persistent_tile = int(sched_modes.get("persistent_tile", 0) or 0) > 0 or int(kg_summary.get("persistent_tile_count", 0) or 0) > 0
-            has_persistent_ticket = int(sched_modes.get("persistent_ticket", 0) or 0) > 0 or int(kg_summary.get("persistent_ticket_count", 0) or 0) > 0
-            has_persistent = bool(kg_summary.get("has_persistent_moe")) or has_persistent_tile or has_persistent_ticket or moe_mode in ("persistent_tile", "persistent_ticket")
-            if has_persistent or moe_mode:
-                if moe_mode not in ("persistent_tile", "persistent_ticket"):
-                    if has_persistent_ticket:
-                        moe_mode = "persistent_ticket"
-                    elif has_persistent_tile:
-                        moe_mode = "persistent_tile"
-                pms = {
-                    "mode": moe_mode or "wave_quantized",
-                    "enabled": bool(has_persistent),
-                    "source": "kernel_geometry_v2.summary",
-                }
-                if sched_modes:
-                    pms["scheduling_modes"] = copy.deepcopy(sched_modes)
+        pms = _resolve_active_persistent_moe_scheduling(bundle, ks, kg_summary)
         if pms:
             for tgt in (prof, eg):
                 if not isinstance(tgt.get("persistent_moe_scheduling"), dict):
@@ -186,15 +345,57 @@ def _hydrate_bundle_from_catalog_v2(bundle: FrameworkBundle, catalog_dir: str) -
                     _fill_missing_dict(tgt["persistent_moe_scheduling"], pms)
             filled.append("persistent_moe_scheduling")
 
-    # 3. stream_event_graph (only when absent/invalid on BOTH eg and prof)
+    # 3. stream_event_graph (copy only when absent/invalid on BOTH eg and prof;
+    #    if a live graph has fewer streams, fill missing overlap_summary flags without
+    #    clobbering explicit user overrides)
     seg = ks.lookup_stream_event_graph()
     if _has_valid_stream_event_graph(seg):
-        if not _has_valid_stream_event_graph(eg.get("stream_event_graph")) and not _has_valid_stream_event_graph(
-            prof.get("stream_event_graph")
-        ):
+        eg_valid = _has_valid_stream_event_graph(eg.get("stream_event_graph"))
+        prof_valid = _has_valid_stream_event_graph(prof.get("stream_event_graph"))
+        if not eg_valid and not prof_valid:
             eg["stream_event_graph"] = copy.deepcopy(seg)
             prof["stream_event_graph"] = copy.deepcopy(seg)
             filled.append("stream_event_graph")
+        else:
+            cat_streams = seg.get("streams") or []
+            cat_ov = seg.get("overlap_summary") if isinstance(seg.get("overlap_summary"), dict) else {}
+            if cat_ov:
+                explicit_ov = set()
+                sym_l4 = (
+                    (((eg.get("image_graph") or {}).get("symbolic_trace") or {}).get("l4_inputs") or {})
+                    if isinstance(eg.get("image_graph"), dict)
+                    else {}
+                )
+                for ek in (sym_l4.get("explicit_overlap_overrides") or []):
+                    explicit_ov.add(str(ek))
+                parsed_ov = (
+                    bundle.provenance.get("parsed_launch_overrides")
+                    if isinstance(bundle.provenance.get("parsed_launch_overrides"), dict)
+                    else {}
+                )
+                for ok in ("shared_expert_alt_stream", "tbo_enabled", "sbo_enabled", "pd_kv_layer_push"):
+                    if (ok in prof and prof[ok] is not None) or (ok in parsed_ov and parsed_ov[ok] is not None):
+                        explicit_ov.add(ok)
+                ov_updated = False
+                seen_ids = set()
+                for tgt in (eg, prof):
+                    live_seg = tgt.get("stream_event_graph")
+                    if not _has_valid_stream_event_graph(live_seg) or id(live_seg) in seen_ids:
+                        continue
+                    seen_ids.add(id(live_seg))
+                    if len(live_seg.get("streams") or []) < len(cat_streams):
+                        live_ov = live_seg.get("overlap_summary")
+                        if not isinstance(live_ov, dict):
+                            live_ov = {}
+                            live_seg["overlap_summary"] = live_ov
+                        for ok, ov in cat_ov.items():
+                            if ok in explicit_ov:
+                                continue
+                            if ok not in live_ov or live_ov[ok] is None:
+                                live_ov[ok] = copy.deepcopy(ov)
+                                ov_updated = True
+                if ov_updated:
+                    filled.append("stream_event_graph.overlap_summary")
 
     # 4. memory_topology.regions
     regions = ks.lookup_memory_regions()
@@ -210,16 +411,21 @@ def _hydrate_bundle_from_catalog_v2(bundle: FrameworkBundle, catalog_dir: str) -
     # 5. Deduplicate & merge catalog compat_disclosures / extraction_disclosures
     raw_ext = (ks.catalog_meta.get("extraction_disclosures") if isinstance(ks.catalog_meta, dict) else None) or {}
     merged_list = merge_disclosures(
-        bundle.provenance.get("execution_disclosures") or {},
-        getattr(bundle, "execution_disclosures", None) or {},
-        ks.compat_disclosures or [],
-        raw_ext,
+        _normalize_disclosure_group(bundle.provenance.get("execution_disclosures")),
+        _normalize_disclosure_group(getattr(bundle, "execution_disclosures", None)),
+        _normalize_disclosure_group(ks.compat_disclosures),
+        _normalize_disclosure_group(raw_ext),
     )
     if merged_list:
         merged_summary = summarize_disclosures(merged_list)
         bundle.provenance["execution_disclosures"] = merged_summary
         bundle.execution_disclosures = merged_summary
         filled.append("execution_disclosures")
+    elif not isinstance(bundle.provenance.get("execution_disclosures"), dict):
+        empty_summary = summarize_disclosures([])
+        bundle.provenance["execution_disclosures"] = empty_summary
+        if hasattr(bundle, "execution_disclosures"):
+            bundle.execution_disclosures = empty_summary
 
     summary["hydrated"] = bool(filled)
     summary["fields_filled"] = filled

@@ -258,6 +258,55 @@ class TestZ2Z3BitExact(unittest.TestCase):
                 self.assertGreaterEqual(gs["cycles"], 50000)
                 self.assertLess(gs["cycles"], 50500)
 
+    def test_auto_omp_default_threads_bit_exact(self) -> None:
+        env_auto = os.environ.copy()
+        env_auto.pop("OMP_NUM_THREADS", None)
+        env_explicit = env_auto.copy()
+        env_explicit["OMP_NUM_THREADS"] = "2"
+
+        cases = [
+            ("fmha_1xcd", [
+                "--arch", "mi300x-hf", "--xcds", "1", "--cus", "4",
+                "--workload", "fmha", "--kv", "8", "--ctas", "16",
+            ]),
+            ("moe_2xcd", [
+                "--arch", "mi300x-hf", "--xcds", "2", "--cus", "4",
+                "--workload", "moe-decode", "--experts", "8", "--tokens", "8", "--topk", "2",
+            ]),
+            ("moe_4xcd", [
+                "--arch", "mi300x-hf", "--xcds", "4", "--cus", "4",
+                "--workload", "moe-decode", "--experts", "8", "--tokens", "8", "--topk", "2",
+            ]),
+            ("fmha_4g_2xcd_8dom", [
+                "--arch", "mi300x-hf", "--gpus", "4", "--xcds", "2", "--cus", "2",
+                "--workload", "fmha", "--kv", "8", "--ctas", "8",
+            ]),
+        ]
+        for name, base_args in cases:
+            ser_raw = subprocess.run(
+                [BIN, "--backend", "cpu"] + base_args + ["--backend-serial", "--threads", "1"],
+                capture_output=True, text=True, check=True, env=env_auto,
+            ).stdout
+            t1_raw = subprocess.run(
+                [BIN, "--backend", "cpu"] + base_args + ["--threads", "1"],
+                capture_output=True, text=True, check=True, env=env_auto,
+            ).stdout
+            auto_raw = subprocess.run(
+                [BIN, "--backend", "cpu"] + base_args,
+                capture_output=True, text=True, check=True, env=env_auto,
+            ).stdout
+            env2_raw = subprocess.run(
+                [BIN, "--backend", "cpu"] + base_args,
+                capture_output=True, text=True, check=True, env=env_explicit,
+            ).stdout
+            ref_norm = normalize_stdout(ser_raw)
+            ref_sum = parse_summary(ser_raw)
+            self.assertEqual(parse_summary(auto_raw), ref_sum, f"{name}: auto vs serial summary mismatch")
+            self.assertEqual(normalize_stdout(auto_raw), ref_norm, f"{name}: auto vs serial stdout mismatch")
+            self.assertEqual(parse_summary(auto_raw), parse_summary(t1_raw), f"{name}: auto vs t1 summary mismatch")
+            self.assertEqual(normalize_stdout(auto_raw), normalize_stdout(t1_raw), f"{name}: auto vs t1 stdout mismatch")
+            self.assertEqual(normalize_stdout(env2_raw), ref_norm, f"{name}: OMP_NUM_THREADS=2 stdout mismatch")
+
     def test_z2_speedup_benchmark(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bench_htr = os.path.join(td, "bench_large.htr")

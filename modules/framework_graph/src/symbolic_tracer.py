@@ -2785,6 +2785,16 @@ def write_symbolic_trace_csv(raw_rows: Sequence[Dict[str, Any]], out_path: str) 
     return out_path
 
 
+def _detect_source_shared_expert_alt_stream(src_path: str) -> bool:
+    """Detect whether SGLang `models/deepseek_v2.py` supports overlapping shared experts on `alt_stream`."""
+    try:
+        with _SourceLoader(src_path, {}) as loader:
+            ds_text = loader.read_text("models/deepseek_v2.py")
+    except Exception:
+        return False
+    return "alt_stream" in ds_text and "torch.cuda.stream(self.alt_stream)" in ds_text
+
+
 def build_symbolic_execution_graph(
     src_path: str,
     *,
@@ -2808,13 +2818,14 @@ def build_symbolic_execution_graph(
 
     prof = dict(profile or {})
     rt = dict(runtime_probe or {})
+    l4_ctx = dict(l4_context or {})
     topo = _resolve_topology(model_spec, prof, parallel, topology)
     params = resolve_l4_symbolic_params(
         model_spec=model_spec,
         topology=topo,
         profile=prof,
         runtime_probe=rt,
-        l4_context=l4_context,
+        l4_context=l4_ctx,
         gfx_arch=gfx_arch,
     )
     trace = run_sglang_deepseek_symbolic_trace(src_path, params)
@@ -2822,9 +2833,37 @@ def build_symbolic_execution_graph(
     dense_ops, moe_ops = translate_symbolic_rows_to_ops(
         raw_rows, params=params, model_spec=model_spec, topology=topo
     )
+
+    # Detect real `alt_stream` support for stream_event_graph WITHOUT altering the 55-op CSV trace.
+    has_explicit_alt_override = (
+        ("shared_expert_alt_stream" in l4_ctx and l4_ctx["shared_expert_alt_stream"] is not None)
+        or ("shared_expert_alt_stream" in prof and prof["shared_expert_alt_stream"] is not None)
+    )
+    shared_experts_fused = _as_bool(
+        l4_ctx.get("shared_experts_fusion", prof.get("shared_experts_fusion", False)),
+        False,
+    )
+    has_shared_experts_model = int((params.get("cfg") or {}).get("n_shared_experts") or 0) > 0
+    has_shared_experts_in_trace = any("shared_experts" in str(r.get("module") or "").lower() for r in raw_rows)
+    if has_explicit_alt_override:
+        eff_shared_alt_stream = bool(params.get("shared_expert_alt_stream", False))
+    elif shared_experts_fused:
+        eff_shared_alt_stream = False
+    elif has_shared_experts_model and has_shared_experts_in_trace and _detect_source_shared_expert_alt_stream(src_path):
+        eff_shared_alt_stream = True
+    else:
+        eff_shared_alt_stream = bool(params.get("shared_expert_alt_stream", False))
+
+    explicit_overlap_overrides = [
+        k for k in ("shared_expert_alt_stream", "tbo_enabled", "sbo_enabled", "pd_kv_layer_push")
+        if (k in l4_ctx and l4_ctx[k] is not None) or (k in prof and prof[k] is not None)
+    ]
+    if shared_experts_fused and "shared_expert_alt_stream" not in explicit_overlap_overrides:
+        explicit_overlap_overrides.append("shared_expert_alt_stream")
+
     stream_event_graph = build_stream_event_graph(
         raw_rows,
-        shared_expert_alt_stream=bool(params.get("shared_expert_alt_stream", False)),
+        shared_expert_alt_stream=eff_shared_alt_stream,
         tbo_enabled=bool(params.get("tbo_enabled", False)),
         sbo_enabled=bool(params.get("sbo_enabled", False)),
         pd_kv_layer_push=bool(params.get("pd_kv_layer_push", False)),
@@ -2871,6 +2910,7 @@ def build_symbolic_execution_graph(
         "moe_a2a_backend_inferred": params["moe_a2a_backend_inferred"],
         "fused_decode_mla": params["fused_decode_mla"],
         "gfx_arch": params["gfx_arch"],
+        "explicit_overlap_overrides": explicit_overlap_overrides,
     }
     graph: Dict[str, Any] = {
         "schema_version": "1.3",

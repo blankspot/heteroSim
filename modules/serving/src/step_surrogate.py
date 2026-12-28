@@ -36,7 +36,51 @@ _COMPONENT_KEYS = (
     "dp_sync_ms",
     "step_ms",
 )
+_N_COMPS = len(_COMPONENT_KEYS)
+_IDX_PROJ = 0
+_IDX_ATTN = 1
+_IDX_FFN = 2
+_IDX_GLUE = 3
+_IDX_COMM = 4
+_IDX_GPU = 5
+_IDX_HOST_PREP = 6
+_IDX_DISPATCH = 7
+_IDX_DP_SYNC = 8
+_IDX_STEP = 9
 _CONTINUOUS_KEYS = ("dec_seqs_rank", "pf_tok_rank", "avg_dec_kv", "avg_pf_kv", "skew_num")
+_bisect_left = bisect.bisect_left
+_EPS_EXACT = 1e-9
+_IDW_EPS = 1e-12
+
+
+def _build_exact_out(
+    result: Dict[str, Any], comps: Tuple[float, ...]
+) -> Tuple[Dict[str, Any], Tuple[Tuple[str, int], ...]]:
+    out = result.copy()
+    present: List[Tuple[str, int]] = []
+    for idx, k in enumerate(_COMPONENT_KEYS):
+        if k in out:
+            v = comps[idx]
+            if idx == _IDX_STEP or idx == _IDX_GPU:
+                if v < 0.0:
+                    v = 0.0
+            out[k] = v
+            present.append((k, idx))
+    return out, tuple(present)
+
+
+def _write_pred_to_template(
+    template: Dict[str, Any],
+    present_keys: Tuple[Tuple[str, int], ...],
+    comps: Tuple[float, ...],
+) -> Dict[str, Any]:
+    out = template.copy()
+    for k, idx in present_keys:
+        v = comps[idx]
+        if (idx == _IDX_STEP or idx == _IDX_GPU) and v < 0.0:
+            v = 0.0
+        out[k] = v
+    return out
 
 
 def _percentile(vals: Sequence[float], pct: float) -> float:
@@ -183,41 +227,186 @@ def extract_discontinuity_knots(
     }
 
 
-@dataclass
+@dataclass(slots=True)
 class _Anchor:
     coords: Tuple[float, ...]
-    components: Dict[str, float]
+    components: Tuple[float, ...]
     result: Dict[str, Any]
+    exact_out: Dict[str, Any]
+    present_keys: Tuple[Tuple[str, int], ...]
+    c0: float
+    c1: float
+    c2: float
+    c3: float
+    c4: float
 
 
-@dataclass
 class _SmoothCell:
-    key: Tuple[Any, ...]
-    anchors: List[_Anchor] = field(default_factory=list)
-    lo: List[float] = field(default_factory=list)
-    hi: List[float] = field(default_factory=list)
-    recent_errors: deque = field(default_factory=lambda: deque(maxlen=20))
-    tripped: bool = False
-    trip_reason: str = ""
-    hits: int = 0
-    audits: int = 0
+    __slots__ = (
+        "key",
+        "anchors",
+        "exact_map",
+        "rows_1d",
+        "rows_2d",
+        "lo",
+        "hi",
+        "lo0", "lo1", "lo2", "lo3", "lo4",
+        "hi0", "hi1", "hi2", "hi3", "hi4",
+        "varying_axis",
+        "var_ax_a",
+        "var_ax_b",
+        "recent_errors",
+        "tripped",
+        "trip_reason",
+        "hits",
+        "audits",
+    )
 
-    def add_anchor(self, coords: Tuple[float, ...], components: Dict[str, float], result: Dict[str, Any]) -> None:
-        # Update existing exact-coordinate anchor if present so audited corrections take effect.
-        for idx, existing in enumerate(self.anchors):
-            if all(abs(existing.coords[i] - coords[i]) <= 1e-9 for i in range(len(coords))):
-                self.anchors[idx] = _Anchor(coords=coords, components=components, result=result)
-                return
-        self.anchors.append(_Anchor(coords=coords, components=components, result=result))
-        if not self.lo:
-            self.lo = list(coords)
-            self.hi = list(coords)
+    def __init__(self, key: Tuple[Any, ...], recent_errors: deque) -> None:
+        self.key = key
+        self.anchors: List[_Anchor] = []
+        self.exact_map: Dict[Tuple[float, ...], _Anchor] = {}
+        self.rows_1d: List[Tuple[float, Tuple[float, ...], _Anchor]] = []
+        self.rows_2d: List[Tuple[float, float, int, Tuple[float, ...], _Anchor]] = []
+        self.lo: List[float] = []
+        self.hi: List[float] = []
+        self.lo0 = self.lo1 = self.lo2 = self.lo3 = self.lo4 = 0.0
+        self.hi0 = self.hi1 = self.hi2 = self.hi3 = self.hi4 = 0.0
+        self.varying_axis: int = -1  # -1: none, 0..4: single varying axis, -2: 2D/multi-axis
+        self.var_ax_a: int = -1
+        self.var_ax_b: int = -1
+        self.recent_errors = recent_errors
+        self.tripped = False
+        self.trip_reason = ""
+        self.hits = 0
+        self.audits = 0
+
+    def _rebuild_fast_rows(self) -> None:
+        lo0, lo1, lo2, lo3, lo4 = self.lo0, self.lo1, self.lo2, self.lo3, self.lo4
+        hi0, hi1, hi2, hi3, hi4 = self.hi0, self.hi1, self.hi2, self.hi3, self.hi4
+        v_axes: List[int] = []
+        if hi0 - lo0 > _EPS_EXACT: v_axes.append(0)
+        if hi1 - lo1 > _EPS_EXACT: v_axes.append(1)
+        if hi2 - lo2 > _EPS_EXACT: v_axes.append(2)
+        if hi3 - lo3 > _EPS_EXACT: v_axes.append(3)
+        if hi4 - lo4 > _EPS_EXACT: v_axes.append(4)
+        nv = len(v_axes)
+        if nv == 0:
+            self.varying_axis = -1
+            self.var_ax_a = -1
+            self.var_ax_b = -1
+            self.rows_1d = []
+            self.rows_2d = []
+        elif nv == 1:
+            ax = v_axes[0]
+            self.varying_axis = ax
+            self.var_ax_a = ax
+            self.var_ax_b = -1
+            self.rows_1d = [(anc.coords[ax], anc.components, anc) for anc in self.anchors]
+            self.rows_2d = []
+        elif nv == 2:
+            a, b = v_axes[0], v_axes[1]
+            self.varying_axis = -2
+            self.var_ax_a = a
+            self.var_ax_b = b
+            self.rows_1d = []
+            self.rows_2d = [
+                (anc.coords[a], anc.coords[b], idx, anc.components, anc)
+                for idx, anc in enumerate(self.anchors)
+            ]
         else:
-            for i, val in enumerate(coords):
-                if val < self.lo[i]:
-                    self.lo[i] = val
-                if val > self.hi[i]:
-                    self.hi[i] = val
+            self.varying_axis = -2
+            self.var_ax_a = -1
+            self.var_ax_b = -1
+            self.rows_1d = []
+            self.rows_2d = []
+
+    def add_anchor(
+        self,
+        coords: Tuple[float, ...],
+        components: Tuple[float, ...],
+        result: Dict[str, Any],
+    ) -> None:
+        c0, c1, c2, c3, c4 = coords
+        exact_out, present_keys = _build_exact_out(result, components)
+        new_anc = _Anchor(
+            coords=coords,
+            components=components,
+            result=result,
+            exact_out=exact_out,
+            present_keys=present_keys,
+            c0=c0, c1=c1, c2=c2, c3=c3, c4=c4,
+        )
+        # Fast O(1) update on exact coordinate match.
+        if coords in self.exact_map:
+            old_anc = self.exact_map[coords]
+            self.exact_map[coords] = new_anc
+            anchors = self.anchors
+            for idx in range(len(anchors)):
+                if anchors[idx] is old_anc:
+                    anchors[idx] = new_anc
+                    self._rebuild_fast_rows()
+                    return
+        # Check near-exact coordinate match so audited corrections take effect.
+        anchors = self.anchors
+        for idx, existing in enumerate(anchors):
+            if (
+                abs(existing.c0 - c0) <= _EPS_EXACT
+                and abs(existing.c1 - c1) <= _EPS_EXACT
+                and abs(existing.c2 - c2) <= _EPS_EXACT
+                and abs(existing.c3 - c3) <= _EPS_EXACT
+                and abs(existing.c4 - c4) <= _EPS_EXACT
+            ):
+                self.exact_map.pop(existing.coords, None)
+                self.exact_map[coords] = new_anc
+                anchors[idx] = new_anc
+                self._rebuild_fast_rows()
+                return
+
+        anchors.append(new_anc)
+        self.exact_map[coords] = new_anc
+        if not self.lo:
+            self.lo = [c0, c1, c2, c3, c4]
+            self.hi = [c0, c1, c2, c3, c4]
+            self.lo0 = self.hi0 = c0
+            self.lo1 = self.hi1 = c1
+            self.lo2 = self.hi2 = c2
+            self.lo3 = self.hi3 = c3
+            self.lo4 = self.hi4 = c4
+            self.varying_axis = -1
+            self.var_ax_a = -1
+            self.var_ax_b = -1
+        else:
+            prev_lo0, prev_lo1, prev_lo2, prev_lo3, prev_lo4 = self.lo0, self.lo1, self.lo2, self.lo3, self.lo4
+            prev_hi0, prev_hi1, prev_hi2, prev_hi3, prev_hi4 = self.hi0, self.hi1, self.hi2, self.hi3, self.hi4
+            if c0 < self.lo0: self.lo0 = c0
+            elif c0 > self.hi0: self.hi0 = c0
+            if c1 < self.lo1: self.lo1 = c1
+            elif c1 > self.hi1: self.hi1 = c1
+            if c2 < self.lo2: self.lo2 = c2
+            elif c2 > self.hi2: self.hi2 = c2
+            if c3 < self.lo3: self.lo3 = c3
+            elif c3 > self.hi3: self.hi3 = c3
+            if c4 < self.lo4: self.lo4 = c4
+            elif c4 > self.hi4: self.hi4 = c4
+            lo_hi_changed = (
+                self.lo0 != prev_lo0 or self.hi0 != prev_hi0
+                or self.lo1 != prev_lo1 or self.hi1 != prev_hi1
+                or self.lo2 != prev_lo2 or self.hi2 != prev_hi2
+                or self.lo3 != prev_lo3 or self.hi3 != prev_hi3
+                or self.lo4 != prev_lo4 or self.hi4 != prev_hi4
+            )
+            if lo_hi_changed:
+                self.lo[0], self.hi[0] = self.lo0, self.hi0
+                self.lo[1], self.hi[1] = self.lo1, self.hi1
+                self.lo[2], self.hi[2] = self.lo2, self.hi2
+                self.lo[3], self.hi[3] = self.lo3, self.hi3
+                self.lo[4], self.hi[4] = self.lo4, self.hi4
+                self._rebuild_fast_rows()
+            elif self.varying_axis >= 0:
+                self.rows_1d.append((coords[self.varying_axis], components, new_anc))
+            elif self.var_ax_b >= 0:
+                self.rows_2d.append((coords[self.var_ax_a], coords[self.var_ax_b], len(anchors) - 1, components, new_anc))
 
 
 class PiecewiseStepSurrogate:
@@ -265,6 +454,27 @@ class PiecewiseStepSurrogate:
         )
         self.knot_count = int(self.knots["knot_count"])
 
+        # Precompute hot-path knot constants to avoid repeated dict lookups per query.
+        self._buckets: Tuple[int, ...] = self.knots["hip_graph_buckets"]
+        self._buckets_set = frozenset(self._buckets)
+        self._n_buckets = len(self._buckets)
+        self._max_bucket = self._buckets[-1]
+        self._tbo_on_cfg = bool(self.knots["tbo_enabled"])
+        self._dbo_on_cfg = bool(self.knots["dbo_enabled"])
+        self._tbo_min_bs = int(self.knots["tbo_min_batch_size"])
+        self._dbo_tok_thresh = int(self.knots["dbo_decode_token_threshold"])
+        self._hidden_dim = int(self.knots["hidden_dim"])
+        self._one_to_two_thresh = int(self.knots["one_to_two_stage_threshold_bytes"])
+        self._qr_thresh = int(self.knots["quick_reduce_threshold_bytes"])
+        self._spec_disable_bs = int(self.knots["spec_disable_by_batch_size"])
+        self._oneshot_thresholds: Tuple[int, ...] = self.knots["oneshot_p2p_thresholds_bytes"]
+        self._cus = int(self.knots["cu_wave_step"])
+        self._head_groups = int(self.knots["head_groups"])
+        self._gemm_bm = int(self.knots["gemm_bm"])
+        self._gemm_n_blocks = max(1, (self._hidden_dim + 127) // 128)
+        self._max_bucket_neg = -(self._n_buckets + 1)
+        self._dbo_mode = self._dbo_on_cfg and not self._tbo_on_cfg
+
         self.audit_rate = max(0.0, min(1.0, float(audit_rate)))
         self.error_budget = max(1e-6, float(error_budget))
         self.audit_window = max(1, int(audit_window))
@@ -293,246 +503,494 @@ class PiecewiseStepSurrogate:
         Queries on opposite sides of any discontinuity knot are guaranteed to map to
         different keys and can never share anchors or interpolate across boundaries.
         """
-        dec_seqs = max(0, int(features.get("dec_seqs", 0) or 0))
-        dec_seqs_rank = max(0, int(features.get("dec_seqs_rank", dec_seqs) or 0))
-        pf_tokens = max(0, int(features.get("pf_tokens", 0) or 0))
-        pf_tok_rank = max(0, int(features.get("pf_tok_rank", pf_tokens) or 0))
-        dec_q_len = max(1, int(features.get("dec_q_len", 1) or 1))
-        raw_tokens_rank = int(
-            features.get("raw_tokens_rank", dec_seqs_rank * dec_q_len + pf_tok_rank) or 0
-        )
-        padded_tokens_rank = int(features.get("padded_tokens_rank", raw_tokens_rank) or 0)
-        graph_mode = str(features.get("graph_mode", "eager") or "eager").lower()
-        use_mtp = bool(features.get("use_mtp", False))
-        skew_explicit = features.get("skew_factor") is not None
-        rank_spread = int(features.get("rank_spread", 0) or 0)
+        fget = features.get
+        dec_seqs = fget("dec_seqs") or 0
+        if dec_seqs < 0: dec_seqs = 0
+        dec_seqs_rank = fget("dec_seqs_rank")
+        if dec_seqs_rank is None:
+            dec_seqs_rank = dec_seqs
+        elif dec_seqs_rank < 0:
+            dec_seqs_rank = 0
+        pf_tokens = fget("pf_tokens") or 0
+        if pf_tokens < 0: pf_tokens = 0
+        pf_tok_rank = fget("pf_tok_rank")
+        if pf_tok_rank is None:
+            pf_tok_rank = pf_tokens
+        elif pf_tok_rank < 0:
+            pf_tok_rank = 0
+        dec_q_len = fget("dec_q_len") or 1
+        if dec_q_len < 1: dec_q_len = 1
 
-        is_pure_decode = bool(features.get("is_pure_decode", dec_seqs > 0 and pf_tokens == 0))
-        is_mixed = bool(features.get("is_mixed", dec_seqs > 0 and pf_tokens > 0))
-        phase = "decode" if is_pure_decode else ("mixed" if is_mixed else "prefill")
-        skew_tag = "xs" if skew_explicit else "as"
-        mode = f"{phase}:{graph_mode}:{skew_tag}:r{rank_spread}"
+        raw_tokens_rank = fget("raw_tokens_rank")
+        if raw_tokens_rank is None:
+            raw_tokens_rank = dec_seqs_rank * dec_q_len + pf_tok_rank
+        padded_tokens_rank = fget("padded_tokens_rank")
+        if padded_tokens_rank is None:
+            padded_tokens_rank = raw_tokens_rank
+
+        graph_mode_raw = fget("graph_mode")
+        if graph_mode_raw is None or graph_mode_raw == "":
+            graph_mode = "eager"
+        elif graph_mode_raw == "full_graph" or graph_mode_raw == "piecewise" or graph_mode_raw == "eager":
+            graph_mode = graph_mode_raw
+        else:
+            graph_mode = str(graph_mode_raw).lower()
+
+        use_mtp = bool(fget("use_mtp", False))
+        skew_explicit = fget("skew_factor") is not None
+        rank_spread = int(fget("rank_spread") or 0)
+
+        is_pure_decode = fget("is_pure_decode")
+        if is_pure_decode is None:
+            is_pure_decode = dec_seqs > 0 and pf_tokens == 0
+        if is_pure_decode:
+            phase = 0
+        else:
+            is_mixed = fget("is_mixed")
+            if is_mixed is None:
+                is_mixed = dec_seqs > 0 and pf_tokens > 0
+            phase = 1 if is_mixed else 2
+        mode = (phase, graph_mode, skew_explicit, rank_spread)
 
         # 1. HIP Graph / Capture Bucket knot isolation
-        buckets: Tuple[int, ...] = self.knots["hip_graph_buckets"]
-        if graph_mode in ("full_graph", "piecewise") and padded_tokens_rank > 0:
-            if padded_tokens_rank in buckets:
+        buckets = self._buckets
+        if (graph_mode == "full_graph" or graph_mode == "piecewise") and padded_tokens_rank > 0:
+            if padded_tokens_rank in self._buckets_set:
                 bucket_id = int(padded_tokens_rank)
+            elif raw_tokens_rank > self._max_bucket:
+                bucket_id = -1
             else:
-                bucket_id = int(bisect.bisect_left(buckets, max(1, raw_tokens_rank)))
-                # Distinguish above-max-bucket eager/unpadded queries using negative sentinel
-                if raw_tokens_rank > buckets[-1]:
-                    bucket_id = -1
+                bucket_id = _bisect_left(buckets, raw_tokens_rank if raw_tokens_rank > 1 else 1)
         else:
-            # Even in eager mode, partition by capture bucket interval so opposite sides never mix
             if raw_tokens_rank <= 0:
                 bucket_id = 0
-            elif raw_tokens_rank > buckets[-1]:
-                bucket_id = -(len(buckets) + 1)
+            elif raw_tokens_rank > self._max_bucket:
+                bucket_id = self._max_bucket_neg
             else:
-                idx = bisect.bisect_left(buckets, raw_tokens_rank)
-                bucket_id = -(idx + 1)
+                bucket_id = -(_bisect_left(buckets, raw_tokens_rank) + 1)
 
         # 2. TBO / DBO activation threshold knot isolation
-        tbo_on_cfg = bool(self.knots["tbo_enabled"])
-        dbo_on_cfg = bool(self.knots["dbo_enabled"])
-        tbo_min_bs = int(self.knots["tbo_min_batch_size"])
-        dbo_tok_thresh = int(self.knots["dbo_decode_token_threshold"])
-        if dbo_on_cfg and not tbo_on_cfg:
-            tbo_on = bool(raw_tokens_rank >= dbo_tok_thresh)
-        elif tbo_min_bs > 0:
-            tbo_on = bool((dec_seqs_rank + (1 if pf_tok_rank > 0 else 0)) >= tbo_min_bs)
+        if self._dbo_mode:
+            tbo_on = raw_tokens_rank >= self._dbo_tok_thresh
+        elif self._tbo_min_bs > 0:
+            tbo_on = (dec_seqs_rank + (1 if pf_tok_rank > 0 else 0)) >= self._tbo_min_bs
         else:
             tbo_on = False
 
         # 3. QuickReduce & One-to-Two stage byte threshold knot isolation
-        hidden_dim = int(self.knots["hidden_dim"])
-        if "comm_bytes" in features and features["comm_bytes"] is not None:
-            ar_bytes = max(0, int(features["comm_bytes"]))
+        hidden_dim = self._hidden_dim
+        cb = fget("comm_bytes")
+        if cb is not None:
+            ar_bytes = cb if cb > 0 else 0
         else:
-            ar_bytes = max(0, int(max(1, padded_tokens_rank) * hidden_dim * 2))
-        one_to_two_thresh = int(self.knots["one_to_two_stage_threshold_bytes"])
-        qr_thresh = int(self.knots["quick_reduce_threshold_bytes"])
-        qr_on = (1 if ar_bytes >= one_to_two_thresh else 0) | (2 if ar_bytes >= qr_thresh else 0)
+            pt = padded_tokens_rank if padded_tokens_rank > 1 else 1
+            ar_bytes = pt * hidden_dim * 2
+        qr_on = (1 if ar_bytes >= self._one_to_two_thresh else 0) | (2 if ar_bytes >= self._qr_thresh else 0)
 
         # 4. Speculative decoding disable_by_batch_size knot isolation
-        spec_disable_bs = int(self.knots["spec_disable_by_batch_size"])
-        over_spec_disable = bool(spec_disable_bs > 0 and dec_seqs_rank > spec_disable_bs)
+        spec_disable_bs = self._spec_disable_bs
+        over_spec_disable = spec_disable_bs > 0 and dec_seqs_rank > spec_disable_bs
         spec_on = (1 if use_mtp else 0) | (2 if over_spec_disable else 0)
 
         # 5. OneShot P2P byte/CU threshold buckets (e.g. 256 KiB / 512 KiB)
-        oneshot_thresholds: Tuple[int, ...] = self.knots["oneshot_p2p_thresholds_bytes"]
         # Use bisect_left so value == threshold stays in lower `<=` bucket, matching cycle_oracle.py
-        oneshot_bucket = int(bisect.bisect_left(oneshot_thresholds, ar_bytes))
+        oneshot_bucket = _bisect_left(self._oneshot_thresholds, ar_bytes)
 
         # 6. CU wave quantization step tier (both attention & GEMM/FFN CTA wave boundaries)
-        cus = int(self.knots["cu_wave_step"])
-        head_groups = int(self.knots["head_groups"])
-        gemm_bm = int(self.knots["gemm_bm"])
+        cus = self._cus
         if dec_seqs_rank > 0:
-            q_tile_mult = max(1, int(math.ceil(dec_q_len / 4.0)))
-            est_attn_ctas = max(1, dec_seqs_rank * q_tile_mult * head_groups)
+            q_tile_mult = (dec_q_len + 3) // 4
+            est_attn_ctas = dec_seqs_rank * q_tile_mult * self._head_groups
+            if est_attn_ctas < 1: est_attn_ctas = 1
         elif pf_tok_rank > 0:
-            est_attn_ctas = max(1, int(math.ceil(pf_tok_rank / 128.0)) * head_groups)
+            est_attn_ctas = ((pf_tok_rank + 127) // 128) * self._head_groups
+            if est_attn_ctas < 1: est_attn_ctas = 1
         else:
             est_attn_ctas = 1
-        attn_wave = int((est_attn_ctas - 1) // cus)
-        est_gemm_ctas = max(1, int(math.ceil(max(1, raw_tokens_rank) / float(gemm_bm))) * max(1, int(math.ceil(hidden_dim / 128.0))))
-        gemm_wave = int((est_gemm_ctas - 1) // cus)
+        attn_wave = (est_attn_ctas - 1) // cus
+        rt = raw_tokens_rank if raw_tokens_rank > 1 else 1
+        gemm_bm = self._gemm_bm
+        est_gemm_ctas = ((rt + gemm_bm - 1) // gemm_bm) * self._gemm_n_blocks
+        gemm_wave = (est_gemm_ctas - 1) // cus
         wave_tier = attn_wave * 1024 + gemm_wave
 
         return (mode, bucket_id, tbo_on, qr_on, spec_on, oneshot_bucket, wave_tier)
 
     @staticmethod
-    def _feature_coords(features: Dict[str, Any]) -> Tuple[float, ...]:
-        dec_seqs_rank = float(max(0, int(features.get("dec_seqs_rank", features.get("dec_seqs", 0)) or 0)))
-        pf_tok_rank = float(max(0, int(features.get("pf_tok_rank", features.get("pf_tokens", 0)) or 0)))
-        avg_dec_kv = float(max(0.0, float(features.get("avg_dec_kv", 0.0) or 0.0)))
-        avg_pf_kv = float(max(0.0, float(features.get("avg_pf_kv", 0.0) or 0.0)))
-        skew_raw = features.get("skew_factor")
-        skew_num = 0.0 if skew_raw is None else float(skew_raw)
-        return (dec_seqs_rank, pf_tok_rank, avg_dec_kv, avg_pf_kv, skew_num)
+    def _feature_coords(features: Dict[str, Any]) -> Tuple[float, float, float, float, float]:
+        fget = features.get
+        dsr = fget("dec_seqs_rank")
+        if dsr is None:
+            dsr = fget("dec_seqs") or 0
+        ptr = fget("pf_tok_rank")
+        if ptr is None:
+            ptr = fget("pf_tokens") or 0
+        adk = fget("avg_dec_kv") or 0.0
+        apk = fget("avg_pf_kv") or 0.0
+        sk = fget("skew_factor")
+        return (
+            float(dsr) if dsr > 0 else 0.0,
+            float(ptr) if ptr > 0 else 0.0,
+            float(adk) if adk > 0.0 else 0.0,
+            float(apk) if apk > 0.0 else 0.0,
+            0.0 if sk is None else float(sk),
+        )
 
     @staticmethod
-    def _extract_components(result: Dict[str, Any]) -> Dict[str, float]:
-        comps: Dict[str, float] = {}
-        for k in _COMPONENT_KEYS:
-            val = result.get(k, 0.0)
-            comps[k] = float(val) if val is not None else 0.0
-        # Ensure gpu_ms and step_ms are populated consistently even for minimal stub dicts.
-        if comps["gpu_ms"] == 0.0:
-            sum_parts = comps["proj_ms"] + comps["attn_ms"] + comps["ffn_ms"] + comps["glue_ms"] + comps["comm_ms"]
+    def _extract_components(result: Dict[str, Any]) -> Tuple[float, ...]:
+        rget = result.get
+        p = float(rget("proj_ms") or 0.0)
+        a = float(rget("attn_ms") or 0.0)
+        f = float(rget("ffn_ms") or 0.0)
+        gl = float(rget("glue_ms") or 0.0)
+        cm = float(rget("comm_ms") or 0.0)
+        gp = float(rget("gpu_ms") or 0.0)
+        hp = float(rget("host_prep_ms") or 0.0)
+        dp = float(rget("dispatch_ms") or 0.0)
+        ds = float(rget("dp_sync_ms") or 0.0)
+        st = float(rget("step_ms") or 0.0)
+        if gp == 0.0:
+            sum_parts = p + a + f + gl + cm
             if sum_parts > 0.0:
-                comps["gpu_ms"] = sum_parts
-        if comps["step_ms"] == 0.0 and comps["gpu_ms"] > 0.0:
-            comps["step_ms"] = comps["gpu_ms"]
-        return comps
+                gp = sum_parts
+        if st == 0.0 and gp > 0.0:
+            st = gp
+        return (p, a, f, gl, cm, gp, hp, dp, ds, st)
 
     @staticmethod
     def _rel_diff(a: float, b: float) -> float:
-        denom = max(abs(a), abs(b), 1e-9)
+        denom = abs(a)
+        ab = abs(b)
+        if ab > denom:
+            denom = ab
+        if denom < 1e-9:
+            denom = 1e-9
         return abs(a - b) / denom
 
     def _predict_from_cell(
-        self, cell: _SmoothCell, coords: Tuple[float, ...]
-    ) -> Tuple[Optional[Dict[str, float]], Optional[Dict[str, Any]], bool]:
-        """Return `(predicted_components, template_result, exact_anchor_match)`.
+        self, cell: _SmoothCell, coords: Tuple[float, float, float, float, float]
+    ) -> Tuple[Optional[Tuple[float, ...]], Optional[_Anchor], bool]:
+        """Return `(predicted_components_tuple, template_anchor, exact_anchor_match)`.
 
         Returns `(None, None, False)` when query is outside interpolation radius or would
         extrapolate beyond `max_extrap_radius`.
         """
         anchors = cell.anchors
-        if not anchors:
+        n_anchors = len(anchors)
+        if n_anchors == 0:
             return None, None, False
 
-        ndim = len(coords)
-        best_dist = float("inf")
-        dists: List[Tuple[float, _Anchor]] = []
+        # O(1) fast path: exact coordinate match
+        ex = cell.exact_map.get(coords)
+        if ex is not None:
+            return ex.components, ex, True
 
-        for anc in anchors:
-            # L_inf relative distance guarantees strict bounding along every active axis
+        q0, q1, q2, q3, q4 = coords
+        max_interp = self.max_interp_radius
+        max_extrap = self.max_extrap_radius
+
+        # Fast single-anchor path
+        if n_anchors == 1:
+            anc = anchors[0]
+            max_single = self.max_single_anchor_radius
             d_inf = 0.0
-            d_l2_sq = 0.0
-            for i in range(ndim):
-                q_i = coords[i]
-                a_i = anc.coords[i]
-                if q_i == 0.0 and a_i == 0.0:
-                    continue
-                rd = self._rel_diff(q_i, a_i)
-                if rd > d_inf:
-                    d_inf = rd
-                d_l2_sq += rd * rd
-            if d_inf <= 1e-9:
-                return dict(anc.components), anc.result, True
-            if d_inf < best_dist:
-                best_dist = d_inf
-            dists.append((math.sqrt(d_l2_sq), anc))
-
-        # Single-anchor cell: allow only tightly local neighborhood; otherwise acquire exact anchor.
-        if len(anchors) == 1:
-            if best_dist <= self.max_single_anchor_radius:
-                anc = anchors[0]
-                return dict(anc.components), anc.result, False
+            a0, a1, a2, a3, a4 = anc.c0, anc.c1, anc.c2, anc.c3, anc.c4
+            if q0 != a0:
+                den = q0 if q0 >= a0 else a0
+                if den < 1e-9: den = 1e-9
+                rd = (q0 - a0 if q0 > a0 else a0 - q0) / den
+                if rd > d_inf: d_inf = rd
+            if q1 != a1:
+                den = q1 if q1 >= a1 else a1
+                if den < 1e-9: den = 1e-9
+                rd = (q1 - a1 if q1 > a1 else a1 - q1) / den
+                if rd > d_inf: d_inf = rd
+            if q2 != a2:
+                den = q2 if q2 >= a2 else a2
+                if den < 1e-9: den = 1e-9
+                rd = (q2 - a2 if q2 > a2 else a2 - q2) / den
+                if rd > d_inf: d_inf = rd
+            if q3 != a3:
+                den = q3 if q3 >= a3 else a3
+                if den < 1e-9: den = 1e-9
+                rd = (q3 - a3 if q3 > a3 else a3 - q3) / den
+                if rd > d_inf: d_inf = rd
+            if q4 != a4:
+                aq = q4 if q4 >= 0.0 else -q4
+                aa = a4 if a4 >= 0.0 else -a4
+                den = aq if aq >= aa else aa
+                if den < 1e-9: den = 1e-9
+                rd = (q4 - a4 if q4 > a4 else a4 - q4) / den
+                if rd > d_inf: d_inf = rd
+            if d_inf <= _EPS_EXACT:
+                return anc.components, anc, True
+            if d_inf <= max_single:
+                return anc.components, anc, False
             return None, None, False
 
-        # Reject out-of-range extrapolation beyond configured radius
-        for i in range(ndim):
-            q_i = coords[i]
-            lo_i = cell.lo[i]
-            hi_i = cell.hi[i]
-            if q_i < lo_i:
-                overshoot = self._rel_diff(q_i, lo_i)
-                if overshoot > self.max_extrap_radius:
+        # O(1) out-of-range extrapolation rejection before scanning anchors
+        lo0, lo1, lo2, lo3, lo4 = cell.lo0, cell.lo1, cell.lo2, cell.lo3, cell.lo4
+        hi0, hi1, hi2, hi3, hi4 = cell.hi0, cell.hi1, cell.hi2, cell.hi3, cell.hi4
+        if q0 < lo0:
+            den = lo0 if lo0 > 1e-9 else 1e-9
+            ov = (lo0 - q0) / den
+            if ov > _EPS_EXACT and ov > max_extrap: return None, None, False
+        elif q0 > hi0:
+            den = q0 if q0 > 1e-9 else 1e-9
+            ov = (q0 - hi0) / den
+            if ov > _EPS_EXACT and ov > max_extrap: return None, None, False
+        if q1 < lo1:
+            den = lo1 if lo1 > 1e-9 else 1e-9
+            ov = (lo1 - q1) / den
+            if ov > _EPS_EXACT and ov > max_extrap: return None, None, False
+        elif q1 > hi1:
+            den = q1 if q1 > 1e-9 else 1e-9
+            ov = (q1 - hi1) / den
+            if ov > _EPS_EXACT and ov > max_extrap: return None, None, False
+        if q2 < lo2:
+            den = lo2 if lo2 > 1e-9 else 1e-9
+            ov = (lo2 - q2) / den
+            if ov > _EPS_EXACT and ov > max_extrap: return None, None, False
+        elif q2 > hi2:
+            den = q2 if q2 > 1e-9 else 1e-9
+            ov = (q2 - hi2) / den
+            if ov > _EPS_EXACT and ov > max_extrap: return None, None, False
+        if q3 < lo3:
+            den = lo3 if lo3 > 1e-9 else 1e-9
+            ov = (lo3 - q3) / den
+            if ov > _EPS_EXACT and ov > max_extrap: return None, None, False
+        elif q3 > hi3:
+            den = q3 if q3 > 1e-9 else 1e-9
+            ov = (q3 - hi3) / den
+            if ov > _EPS_EXACT and ov > max_extrap: return None, None, False
+        if q4 < lo4:
+            aq = -q4 if q4 < 0.0 else q4
+            al = -lo4 if lo4 < 0.0 else lo4
+            den = aq if aq >= al else al
+            if den < 1e-9: den = 1e-9
+            ov = (lo4 - q4) / den
+            if ov > _EPS_EXACT and ov > max_extrap: return None, None, False
+        elif q4 > hi4:
+            aq = -q4 if q4 < 0.0 else q4
+            ah = -hi4 if hi4 < 0.0 else hi4
+            den = aq if aq >= ah else ah
+            if den < 1e-9: den = 1e-9
+            ov = (q4 - hi4) / den
+            if ov > _EPS_EXACT and ov > max_extrap: return None, None, False
+
+        # Ultra-fast 1D piecewise linear interpolation when only 1 axis varies
+        ax = cell.varying_axis
+        if ax >= 0:
+            aligned = (
+                (ax == 0 or abs(q0 - lo0) <= _EPS_EXACT)
+                and (ax == 1 or abs(q1 - lo1) <= _EPS_EXACT)
+                and (ax == 2 or abs(q2 - lo2) <= _EPS_EXACT)
+                and (ax == 3 or abs(q3 - lo3) <= _EPS_EXACT)
+                and (ax == 4 or abs(q4 - lo4) <= _EPS_EXACT)
+            )
+            if aligned:
+                qv = coords[ax]
+                aq = -qv if qv < 0.0 else qv
+                lo_anc: Optional[_Anchor] = None
+                hi_anc: Optional[_Anchor] = None
+                lo_c: Optional[Tuple[float, ...]] = None
+                hi_c: Optional[Tuple[float, ...]] = None
+                lo_v = 0.0
+                hi_v = 0.0
+                best_rd = float("inf")
+                for av, comps, anc in cell.rows_1d:
+                    if av == qv:
+                        return comps, anc, True
+                    aa = -av if av < 0.0 else av
+                    den = aq if aq >= aa else aa
+                    if den < 1e-9: den = 1e-9
+                    rd = (qv - av if qv > av else av - qv) / den
+                    if rd <= _EPS_EXACT:
+                        return comps, anc, True
+                    if rd < best_rd:
+                        best_rd = rd
+                    if av < qv:
+                        if lo_anc is None or av > lo_v:
+                            lo_anc = anc
+                            lo_c = comps
+                            lo_v = av
+                    else:
+                        if hi_anc is None or av < hi_v:
+                            hi_anc = anc
+                            hi_c = comps
+                            hi_v = av
+                if best_rd > max_interp:
                     return None, None, False
-            elif q_i > hi_i:
-                overshoot = self._rel_diff(q_i, hi_i)
-                if overshoot > self.max_extrap_radius:
-                    return None, None, False
+                if lo_anc is not None and hi_anc is not None and lo_c is not None and hi_c is not None and hi_v > lo_v:
+                    alpha = (qv - lo_v) / (hi_v - lo_v)
+                    oma = 1.0 - alpha
+                    pred = (
+                        oma * lo_c[0] + alpha * hi_c[0],
+                        oma * lo_c[1] + alpha * hi_c[1],
+                        oma * lo_c[2] + alpha * hi_c[2],
+                        oma * lo_c[3] + alpha * hi_c[3],
+                        oma * lo_c[4] + alpha * hi_c[4],
+                        oma * lo_c[5] + alpha * hi_c[5],
+                        oma * lo_c[6] + alpha * hi_c[6],
+                        oma * lo_c[7] + alpha * hi_c[7],
+                        oma * lo_c[8] + alpha * hi_c[8],
+                        oma * lo_c[9] + alpha * hi_c[9],
+                    )
+                    tpl_anc = lo_anc if alpha <= 0.5 else hi_anc
+                    return pred, tpl_anc, False
 
-        # Reject queries too far from any exact anchor
-        if best_dist > self.max_interp_radius:
-            return None, None, False
-
-        # Fast path: exact 1D piecewise linear interpolation when only 1 axis varies
-        varying_axes = [i for i in range(ndim) if abs(cell.hi[i] - cell.lo[i]) > 1e-9]
-        if len(varying_axes) == 1:
-            ax = varying_axes[0]
-            qv = coords[ax]
-            lo_anc: Optional[_Anchor] = None
-            hi_anc: Optional[_Anchor] = None
-            for anc in anchors:
-                av = anc.coords[ax]
-                if av <= qv and (lo_anc is None or av > lo_anc.coords[ax]):
-                    lo_anc = anc
-                if av >= qv and (hi_anc is None or av < hi_anc.coords[ax]):
-                    hi_anc = anc
-            if lo_anc is not None and hi_anc is not None and hi_anc.coords[ax] > lo_anc.coords[ax]:
-                alpha = (qv - lo_anc.coords[ax]) / (hi_anc.coords[ax] - lo_anc.coords[ax])
-                pred = {
-                    k: (1.0 - alpha) * lo_anc.components[k] + alpha * hi_anc.components[k]
-                    for k in _COMPONENT_KEYS
-                }
-                tpl = lo_anc.result if alpha <= 0.5 else hi_anc.result
-                return pred, tpl, False
-
-        # Multi-dimensional smooth cell: bounded IDW strictly over anchors within max_interp_radius
-        eligible = []
-        for d_l2, anc in dists:
-            d_inf = 0.0
-            for i in range(ndim):
-                q_i = coords[i]
-                a_i = anc.coords[i]
-                if q_i == 0.0 and a_i == 0.0:
-                    continue
-                rd = self._rel_diff(q_i, a_i)
-                if rd > d_inf:
+        # Fast 2D bounded IDW path when exactly 2 axes vary (common decode/prefill cell)
+        ax_a = cell.var_ax_a
+        ax_b = cell.var_ax_b
+        eligible: List[Tuple[float, int, Tuple[float, ...], _Anchor]] = []
+        if ax_b >= 0 and (
+            (ax_a == 0 or ax_b == 0 or abs(q0 - lo0) <= _EPS_EXACT)
+            and (ax_a == 1 or ax_b == 1 or abs(q1 - lo1) <= _EPS_EXACT)
+            and (ax_a == 2 or ax_b == 2 or abs(q2 - lo2) <= _EPS_EXACT)
+            and (ax_a == 3 or ax_b == 3 or abs(q3 - lo3) <= _EPS_EXACT)
+            and (ax_a == 4 or ax_b == 4 or abs(q4 - lo4) <= _EPS_EXACT)
+        ):
+            qa = coords[ax_a]
+            qb = coords[ax_b]
+            aqa = -qa if qa < 0.0 else qa
+            aqb = -qb if qb < 0.0 else qb
+            for va, vb, tie_id, comps, anc in cell.rows_2d:
+                if qa == va:
+                    da = 0.0
+                else:
+                    ava = -va if va < 0.0 else va
+                    den = aqa if aqa >= ava else ava
+                    if den < 1e-9: den = 1e-9
+                    da = (qa - va if qa > va else va - qa) / den
+                    if da > max_interp:
+                        continue
+                if qb == vb:
+                    db = 0.0
+                else:
+                    avb = -vb if vb < 0.0 else vb
+                    den = aqb if aqb >= avb else avb
+                    if den < 1e-9: den = 1e-9
+                    db = (qb - vb if qb > vb else vb - qb) / den
+                    if db > max_interp:
+                        continue
+                if da <= _EPS_EXACT and db <= _EPS_EXACT:
+                    return comps, anc, True
+                eligible.append((da * da + db * db, tie_id, comps, anc))
+        else:
+            # General multi-dimensional smooth cell: single-pass L_inf filter + bounded IDW
+            for tie_id, anc in enumerate(anchors):
+                d_l2_sq = 0.0
+                a0 = anc.c0
+                if q0 != a0:
+                    den = q0 if q0 >= a0 else a0
+                    if den < 1e-9: den = 1e-9
+                    rd = (q0 - a0 if q0 > a0 else a0 - q0) / den
+                    if rd > max_interp: continue
                     d_inf = rd
-            if d_inf <= self.max_interp_radius:
-                eligible.append((d_l2, anc))
+                    d_l2_sq = rd * rd
+                else:
+                    d_inf = 0.0
+                a1 = anc.c1
+                if q1 != a1:
+                    den = q1 if q1 >= a1 else a1
+                    if den < 1e-9: den = 1e-9
+                    rd = (q1 - a1 if q1 > a1 else a1 - q1) / den
+                    if rd > max_interp: continue
+                    if rd > d_inf: d_inf = rd
+                    d_l2_sq += rd * rd
+                a2 = anc.c2
+                if q2 != a2:
+                    den = q2 if q2 >= a2 else a2
+                    if den < 1e-9: den = 1e-9
+                    rd = (q2 - a2 if q2 > a2 else a2 - q2) / den
+                    if rd > max_interp: continue
+                    if rd > d_inf: d_inf = rd
+                    d_l2_sq += rd * rd
+                a3 = anc.c3
+                if q3 != a3:
+                    den = q3 if q3 >= a3 else a3
+                    if den < 1e-9: den = 1e-9
+                    rd = (q3 - a3 if q3 > a3 else a3 - q3) / den
+                    if rd > max_interp: continue
+                    if rd > d_inf: d_inf = rd
+                    d_l2_sq += rd * rd
+                a4 = anc.c4
+                if q4 != a4:
+                    aq = q4 if q4 >= 0.0 else -q4
+                    aa = a4 if a4 >= 0.0 else -a4
+                    den = aq if aq >= aa else aa
+                    if den < 1e-9: den = 1e-9
+                    rd = (q4 - a4 if q4 > a4 else a4 - q4) / den
+                    if rd > max_interp: continue
+                    if rd > d_inf: d_inf = rd
+                    d_l2_sq += rd * rd
+                if d_inf <= _EPS_EXACT:
+                    return anc.components, anc, True
+                eligible.append((d_l2_sq, tie_id, anc.components, anc))
+
         if not eligible:
             return None, None, False
-        eligible.sort(key=lambda pair: pair[0])
-        chosen = eligible[: self.max_neighbors]
-        eps = 1e-12
-        weights = [1.0 / (d * d + eps) for d, _ in chosen]
-        w_sum = sum(weights)
-        pred = {}
-        for k in _COMPONENT_KEYS:
-            pred[k] = sum(w * anc.components[k] for w, (_, anc) in zip(weights, chosen)) / w_sum
-        return pred, chosen[0][1].result, False
+
+        n_el = len(eligible)
+        if n_el == 1:
+            return eligible[0][2], eligible[0][3], False
+
+        if n_el > 2:
+            eligible.sort()
+        elif eligible[1][0] < eligible[0][0]:
+            eligible[0], eligible[1] = eligible[1], eligible[0]
+
+        max_nb = self.max_neighbors
+        chosen = eligible[:max_nb] if n_el > max_nb else eligible
+
+        s0 = s1 = s2 = s3 = s4 = s5 = s6 = s7 = s8 = s9 = 0.0
+        w_sum = 0.0
+        for d_l2_sq, _tid, c, _anc in chosen:
+            w = 1.0 / (d_l2_sq + _IDW_EPS)
+            w_sum += w
+            s0 += w * c[0]
+            s1 += w * c[1]
+            s2 += w * c[2]
+            s3 += w * c[3]
+            s4 += w * c[4]
+            s5 += w * c[5]
+            s6 += w * c[6]
+            s7 += w * c[7]
+            s8 += w * c[8]
+            s9 += w * c[9]
+        inv_w = 1.0 / w_sum
+        pred = (
+            s0 * inv_w,
+            s1 * inv_w,
+            s2 * inv_w,
+            s3 * inv_w,
+            s4 * inv_w,
+            s5 * inv_w,
+            s6 * inv_w,
+            s7 * inv_w,
+            s8 * inv_w,
+            s9 * inv_w,
+        )
+        return pred, chosen[0][3], False
 
     @staticmethod
-    def _assemble_prediction(template: Dict[str, Any], pred_components: Dict[str, float]) -> Dict[str, Any]:
-        out = dict(template)
-        # Update only keys that already existed in the exact result (preserving caller schema).
-        for k in _COMPONENT_KEYS:
-            if k in out:
-                out[k] = float(pred_components[k])
-        # Always keep step_ms and gpu_ms synchronized if present.
-        if "step_ms" in out:
-            out["step_ms"] = max(0.0, float(pred_components["step_ms"]))
-        if "gpu_ms" in out:
-            out["gpu_ms"] = max(0.0, float(pred_components["gpu_ms"]))
+    def _assemble_prediction(template: Dict[str, Any], pred_components: Any) -> Dict[str, Any]:
+        out = template.copy()
+        if isinstance(pred_components, tuple):
+            for idx, k in enumerate(_COMPONENT_KEYS):
+                if k in out:
+                    v = pred_components[idx]
+                    if (idx == _IDX_STEP or idx == _IDX_GPU) and v < 0.0:
+                        v = 0.0
+                    out[k] = v
+        else:
+            for k in _COMPONENT_KEYS:
+                if k in out:
+                    out[k] = float(pred_components[k])
+            if "step_ms" in out:
+                out["step_ms"] = max(0.0, float(pred_components["step_ms"]))
+            if "gpu_ms" in out:
+                out["gpu_ms"] = max(0.0, float(pred_components["gpu_ms"]))
         return out
 
     def query(
@@ -551,18 +1009,24 @@ class PiecewiseStepSurrogate:
             if cell is None:
                 cell = _SmoothCell(key=key, recent_errors=deque(maxlen=self.audit_window))
                 self._cells[key] = cell
-
-            if not cell.tripped:
-                pred_comps, template, _is_exact_match = self._predict_from_cell(cell, coords)
+                pred_comps = None
+                tpl_anc = None
+                is_exact_match = False
+            elif not cell.tripped:
+                pred_comps, tpl_anc, is_exact_match = self._predict_from_cell(cell, coords)
             else:
-                pred_comps, template = None, None
+                pred_comps = None
+                tpl_anc = None
+                is_exact_match = False
 
-            if pred_comps is not None and template is not None:
+            if pred_comps is not None and tpl_anc is not None:
                 self.surrogate_hits += 1
                 cell.hits += 1
                 do_audit = self.audit_rate > 0.0 and (self._audit_rng.random() < self.audit_rate)
                 if not do_audit:
-                    return self._assemble_prediction(template, pred_comps)
+                    if is_exact_match:
+                        return tpl_anc.exact_out.copy()
+                    return _write_pred_to_template(tpl_anc.result, tpl_anc.present_keys, pred_comps)
                 # Audited surrogate hit: fall through outside lock to run exact_fn.
                 self.audit_count += 1
                 cell.audits += 1
@@ -578,10 +1042,10 @@ class PiecewiseStepSurrogate:
         exact_comps = self._extract_components(raw_comps)
 
         with self._lock:
-            cell.add_anchor(coords, exact_comps, dict(exact_res))
+            cell.add_anchor(coords, exact_comps, exact_res.copy())
             if is_audit and pred_comps is not None:
-                exact_step = exact_comps["step_ms"]
-                pred_step = float(pred_comps["step_ms"])
+                exact_step = exact_comps[_IDX_STEP]
+                pred_step = pred_comps[_IDX_STEP]
                 if abs(exact_step) > 1e-12:
                     rel_err = abs(pred_step - exact_step) / abs(exact_step)
                 else:

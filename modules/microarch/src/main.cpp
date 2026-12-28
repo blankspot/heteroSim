@@ -1724,8 +1724,30 @@ struct CliGlobalGuard {
   ~CliGlobalGuard() { reset_cli_globals(); }
 };
 
+#ifdef _OPENMP
+static int compute_auto_omp_threads(const Config& cfg, int max_threads) {
+  const int domains = std::max(1, cfg.sim_gpus() * cfg.xcd_per_gpu);
+  return std::min(std::max(1, max_threads), std::max(1, std::min(8, domains)));
+}
+
+struct OmpThreadsGuard {
+  int restore_to;
+  explicit OmpThreadsGuard(int n) : restore_to(n) {}
+  ~OmpThreadsGuard() {
+    if (restore_to > 0) omp_set_num_threads(restore_to);
+  }
+};
+#endif
+
 static int run_cli(int argc, char** argv) {
   CliGlobalGuard cli_guard;
+#ifdef _OPENMP
+  static const int k_initial_omp_threads = omp_get_max_threads();
+  const int default_omp_threads = k_initial_omp_threads;
+  OmpThreadsGuard omp_guard(default_omp_threads);
+  const char* env_omp_threads = std::getenv("OMP_NUM_THREADS");
+  const bool omp_env_explicit = (env_omp_threads != nullptr && env_omp_threads[0] != '\0');
+#endif
   Config c;
   int kv = 16, remote = 4, threads = 0, mfma = -1, ctas = 0;
   std::string backend = "cpu", bench, workload = "attn", trace_path, addr_trace_path, cal_file, arch_override_json;
@@ -2040,6 +2062,11 @@ static int run_cli(int argc, char** argv) {
     c.sym = false;  // lockstep multi-GPU always simulates every GPU explicitly
   }
   if (!c.validate()) return 1;
+#ifdef _OPENMP
+  if (threads == 0 && !omp_env_explicit) {
+    omp_set_num_threads(compute_auto_omp_threads(c, default_omp_threads));
+  }
+#endif
   if (c.nps_mode > c.n_iod() && c.n_iod() > 1) {
     std::fprintf(stderr, "warning: --nps %d exceeds arch IOD count (%d); applying per-IOD NPS%d locality\n",
                  c.nps_mode, c.n_iod(), c.n_iod());
@@ -2298,6 +2325,11 @@ static int run_cli(int argc, char** argv) {
   LockstepResult last_lockstep;
   TimelineSnapshot last_timeline;
   double last_lockstep_ms = 0.0;
+#ifdef _OPENMP
+  if (threads == 0 && !omp_env_explicit) {
+    omp_set_num_threads(compute_auto_omp_threads(c_sim, default_omp_threads));
+  }
+#endif
   auto run_backend = [&](IMemBackend* be) -> Stats {
     Stats last_s;
     if (!lockstep_kernels.empty()) {

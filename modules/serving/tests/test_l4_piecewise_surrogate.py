@@ -459,6 +459,150 @@ class TestPiecewiseStepSurrogate(unittest.TestCase):
         self.assertLessEqual(tpot_err, 1.0, f"TPOT error {tpot_err:.4f}% > 1.0%")
         self.assertLessEqual(tput_out_err, 1.0, f"Output throughput error {tput_out_err:.4f}% > 1.0%")
         self.assertLessEqual(tput_tot_err, 1.0, f"Total throughput error {tput_tot_err:.4f}% > 1.0%")
+        self.assertGreaterEqual(q["hit_rate_pct"], 75.0, f"Hit rate {q['hit_rate_pct']}% < 75.0%")
+
+    def test_4096_concurrency_des_accuracy_disclosure_and_hot_path_speed(self):
+        bundle = build_framework_bundle(
+            mode="fast",
+            profile="inferencex_dsr1_mi300x_sglang_v0519",
+            model="deepseek-r1-671b",
+            gpu="mi300x",
+            parallel="ep8",
+        )
+        prof = dict(bundle.framework_profile)
+        prof["max_running_requests"] = 4096
+        prof["hip_graph_buckets"] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+
+        oracle_base = create_operator_oracle(mode="fast")
+        oracle_sur = create_operator_oracle(mode="fast")
+        oracle_base.strict_layer_trace = True
+        oracle_sur.strict_layer_trace = True
+
+        gpu_base = oracle_base.get_gpu_config(bundle.gpu, eff_gpus=8)
+        gpu_sur = oracle_sur.get_gpu_config(bundle.gpu, eff_gpus=8)
+        gpu_base["num_gpus"] = 8
+        gpu_sur["num_gpus"] = 8
+
+        so_base = HeteroSimStepOracle(
+            oracle_base, bundle.model_spec, gpu_base, prof, parallel="ep8", mtp_k=0,
+            enable_l4_surrogate=False,
+        )
+        so_sur = HeteroSimStepOracle(
+            oracle_sur, bundle.model_spec, gpu_sur, prof, parallel="ep8", mtp_k=0,
+            enable_l4_surrogate=True,
+            surrogate_audit_rate=0.05,
+            surrogate_error_budget=0.01,
+            surrogate_seed=42,
+        )
+        hbm_4096 = {
+            "dp_ranks": 1,
+            "max_tokens_per_gpu": 4096 * 144 * 2,
+            "total_cluster_kv_tokens": 4096 * 144 * 2,
+        }
+
+        des_base = SingleNodeServingDES(
+            so_base, bundle.model_spec, gpu_base, prof, parallel="ep8", seed=42, hbm_budget=hbm_4096
+        )
+        des_sur = SingleNodeServingDES(
+            so_sur, bundle.model_spec, gpu_sur, prof, parallel="ep8", seed=42, hbm_budget=hbm_4096
+        )
+
+        # Time exact oracle calls vs surrogate queries inside the real C=4096 run.
+        orig_q = so_sur.surrogate.query
+        t_q = [0.0]
+        t_ex = [0.0]
+        n_q = [0]
+        n_ex = [0]
+
+        def _timed_q(features, exact_fn, components_fn=None):
+            n_q[0] += 1
+
+            def _timed_ex():
+                n_ex[0] += 1
+                te0 = time.perf_counter()
+                r = exact_fn()
+                t_ex[0] += time.perf_counter() - te0
+                return r
+
+            tq0 = time.perf_counter()
+            r = orig_q(features, _timed_ex, components_fn=components_fn)
+            t_q[0] += time.perf_counter() - tq0
+            return r
+
+        so_sur.surrogate.query = _timed_q
+
+        t0 = time.perf_counter()
+        res_base = des_base.run(
+            mode="closed-loop", concurrency=4096, num_requests=4352, isl=128, osl=16, warmup_reqs=256,
+        )
+        t_base = time.perf_counter() - t0
+
+        t1 = time.perf_counter()
+        res_sur = des_sur.run(
+            mode="closed-loop", concurrency=4096, num_requests=4352, isl=128, osl=16, warmup_reqs=256,
+        )
+        t_sur = time.perf_counter() - t1
+
+        ttft_err = _rel_err_pct(res_sur["ttft_p50_ms"], res_base["ttft_p50_ms"])
+        tpot_err = _rel_err_pct(res_sur["itl_mean_ms"], res_base["itl_mean_ms"])
+        tput_out_err = _rel_err_pct(res_sur["out_tok_s_gpu"], res_base["out_tok_s_gpu"])
+        tput_tot_err = _rel_err_pct(res_sur["tot_tok_s_gpu"], res_base["tot_tok_s_gpu"])
+
+        self.assertIn("execution_disclosures", res_sur)
+        m3_entries = [
+            d for d in res_sur["execution_disclosures"]
+            if d.get("code") == CODE_L4_M3_PIECEWISE_SURROGATE
+        ]
+        self.assertEqual(len(m3_entries), 1)
+        q = m3_entries[0]["quantification"]
+
+        avg_sur_us = ((t_q[0] - t_ex[0]) / max(1, n_q[0])) * 1e6
+        avg_exact_us = (t_ex[0] / max(1, n_ex[0])) * 1e6
+
+        # Isolated 2D (20-anchor) surrogate query latency check
+        sur_iso = PiecewiseStepSurrogate(
+            profile=prof, gpu=gpu_sur, model=bundle.model_spec, audit_rate=0.0, seed=42,
+        )
+        stub = _make_stub_result(7.5)
+        for i in range(20):
+            sur_iso.query({
+                "dec_seqs": 0, "dec_seqs_rank": 0,
+                "pf_tokens": 2000 + i * 20, "pf_tok_rank": 2000 + i * 20,
+                "avg_dec_kv": 0.0, "avg_pf_kv": 128.0 + (i % 5) * 4.0,
+                "dec_q_len": 1, "raw_tokens_rank": 2000 + i * 20, "padded_tokens_rank": 4096,
+                "graph_mode": "eager", "use_mtp": False,
+                "is_pure_decode": False, "is_mixed": False,
+            }, lambda: stub)
+        qf = {
+            "dec_seqs": 0, "dec_seqs_rank": 0,
+            "pf_tokens": 2190, "pf_tok_rank": 2190,
+            "avg_dec_kv": 0.0, "avg_pf_kv": 134.0,
+            "dec_q_len": 1, "raw_tokens_rank": 2190, "padded_tokens_rank": 4096,
+            "graph_mode": "eager", "use_mtp": False,
+            "is_pure_decode": False, "is_mixed": False,
+        }
+        iso_n = 5000
+        ti0 = time.perf_counter()
+        for _ in range(iso_n):
+            sur_iso.query(qf, lambda: stub)
+        iso_us = ((time.perf_counter() - ti0) / iso_n) * 1e6
+
+        print(
+            f"[M3 4096-conc DES] ttft_err={ttft_err:.4f}% tpot_err={tpot_err:.4f}% "
+            f"out_tput_err={tput_out_err:.4f}% tot_tput_err={tput_tot_err:.4f}% | "
+            f"hit_rate={q['hit_rate_pct']:.2f}% ({q['surrogate_hits']}/{q['total_queries']}) "
+            f"audits={q['audit_count']} fallbacks={q['auto_fallback_count']} | "
+            f"avg_sur={avg_sur_us:.2f}us/q avg_exact={avg_exact_us:.2f}us/call iso_2d={iso_us:.2f}us/q | "
+            f"base={t_base:.4f}s sur={t_sur:.4f}s ({t_base / max(1e-9, t_sur):.2f}x)"
+        )
+
+        self.assertLessEqual(ttft_err, 1.0, f"TTFT error {ttft_err:.4f}% > 1.0%")
+        self.assertLessEqual(tpot_err, 1.0, f"TPOT error {tpot_err:.4f}% > 1.0%")
+        self.assertLessEqual(tput_out_err, 1.0, f"Output throughput error {tput_out_err:.4f}% > 1.0%")
+        self.assertLessEqual(tput_tot_err, 1.0, f"Total throughput error {tput_tot_err:.4f}% > 1.0%")
+        self.assertGreaterEqual(q["hit_rate_pct"], 75.0, f"Hit rate {q['hit_rate_pct']}% < 75.0%")
+        self.assertLess(avg_sur_us, avg_exact_us, f"Surrogate overhead {avg_sur_us:.2f}us >= exact {avg_exact_us:.2f}us")
+        self.assertLess(iso_us, 15.0, f"Isolated 2D surrogate query {iso_us:.2f}us/q >= 15.0us/q")
 
     def test_cli_accel_tier_argument(self):
         # Verify --accel-tier defaults to zero_loss and accepts near_lossless
