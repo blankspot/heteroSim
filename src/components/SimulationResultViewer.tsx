@@ -20,9 +20,17 @@ import {
   Download,
   FileSearch,
   FileText,
+  Info,
+  ShieldAlert,
   XCircle,
 } from 'lucide-react';
-import type { ArtifactEntry, CatalogResponse, SimulationRunPayload } from '../types';
+import type {
+  ArtifactEntry,
+  CatalogResponse,
+  ExecutionDisclosureEntry,
+  ExecutionDisclosuresPayload,
+  SimulationRunPayload,
+} from '../types';
 import {
   computeHbmBreakdown,
   formatCompactTokens,
@@ -59,6 +67,200 @@ function formatBytes(bytes: number | undefined): string {
   return `${bytes} B`;
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function extractDisclosuresArray(raw: unknown): ExecutionDisclosureEntry[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.filter((item): item is ExecutionDisclosureEntry => Boolean(asRecord(item)));
+  }
+  const obj = asRecord(raw);
+  if (!obj) return [];
+  const entries = obj.entries;
+  if (Array.isArray(entries)) {
+    return entries.filter((item): item is ExecutionDisclosureEntry => Boolean(asRecord(item)));
+  }
+  return [];
+}
+
+function dedupeDisclosures(sources: unknown[]): ExecutionDisclosureEntry[] {
+  const seen = new Set<string>();
+  const out: ExecutionDisclosureEntry[] = [];
+  for (const src of sources) {
+    for (const raw of extractDisclosuresArray(src)) {
+      const stage = String(raw.stage ?? 'L4');
+      const code = String(raw.code ?? '');
+      const severity = String(raw.severity ?? 'info').toLowerCase();
+      const summary = String(raw.summary ?? '');
+      const detail = String(raw.detail ?? '');
+      const key = `${stage}|${code}|${severity}|${summary}|${detail}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        ...raw,
+        stage,
+        code,
+        severity,
+        summary: summary || undefined,
+        detail,
+      });
+    }
+  }
+  const sevRank: Record<string, number> = { critical: 0, major: 1, info: 2 };
+  const stageRank: Record<string, number> = { L4: 0, L3: 1, L2: 2, L1: 3 };
+  out.sort((a, b) => {
+    const sA = sevRank[String(a.severity).toLowerCase()] ?? 3;
+    const sB = sevRank[String(b.severity).toLowerCase()] ?? 3;
+    if (sA !== sB) return sA - sB;
+    const tA = stageRank[String(a.stage).toUpperCase()] ?? 9;
+    const tB = stageRank[String(b.stage).toUpperCase()] ?? 9;
+    if (tA !== tB) return tA - tB;
+    return String(a.code).localeCompare(String(b.code));
+  });
+  return out;
+}
+
+function formatQuantificationKv(key: string, value: unknown): string {
+  if (value == null) return '—';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return '—';
+    if (key === 'hit_rate' && value >= 0 && value <= 1) {
+      return `${(value * 100).toFixed(1)}%`;
+    }
+    if (key.endsWith('_pct')) return `${value.toFixed(2)}%`;
+    if (Number.isInteger(value)) return String(value);
+    return value.toFixed(Math.abs(value) >= 10 ? 2 : 3);
+  }
+  if (typeof value === 'string') return value.length > 36 ? `${value.slice(0, 33)}...` : value;
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized.length > 36 ? `${serialized.slice(0, 33)}...` : serialized;
+  } catch {
+    return String(value);
+  }
+}
+
+interface V2HydrationInfo {
+  streamEventGraph: {
+    present: boolean;
+    streamsCount: number;
+    nodesCount: number;
+    dagAcyclic: boolean | null;
+    sharedExpertAltStream: boolean | null;
+    fallback065: boolean;
+  } | null;
+  graphCaptureAndJit: {
+    present: boolean;
+    captureMode: string | null;
+    bucketsCount: number;
+    bucketsMax: number | null;
+    jitCount: number;
+  } | null;
+  persistentMoeScheduling: {
+    present: boolean;
+    mode: string;
+    enabled: boolean;
+    source: string | null;
+  } | null;
+}
+
+function extractV2HydrationInfo(
+  bundleRaw: unknown,
+  disclosures: ExecutionDisclosureEntry[]
+): V2HydrationInfo {
+  const bundle = asRecord(bundleRaw);
+  const execGraph = asRecord(bundle?.execution_graph);
+  const fwProfile = asRecord(bundle?.framework_profile);
+  const fwFeatures = asRecord(bundle?.framework_features);
+  const has065Disclosure = disclosures.some((d) => {
+    const code = String(d.code ?? '').toLowerCase();
+    return code.includes('065') || code.includes('heuristic_overlap');
+  });
+
+  // 1. stream_event_graph
+  const seg =
+    asRecord(execGraph?.stream_event_graph) ??
+    asRecord(fwProfile?.stream_event_graph) ??
+    asRecord(fwFeatures?.stream_event_graph);
+  let streamEventGraph: V2HydrationInfo['streamEventGraph'] = null;
+  if (seg || has065Disclosure) {
+    const streamsVal = seg?.streams;
+    const streamsCount = Array.isArray(streamsVal)
+      ? streamsVal.length
+      : typeof streamsVal === 'number'
+        ? streamsVal
+        : 0;
+    const nodesVal = seg?.nodes;
+    const nodesCount = Array.isArray(nodesVal)
+      ? nodesVal.length
+      : typeof nodesVal === 'number'
+        ? nodesVal
+        : 0;
+    const ov = asRecord(seg?.overlap_summary);
+    const altStreamRaw = ov?.shared_expert_alt_stream ?? seg?.shared_expert_alt_stream;
+    const sharedExpertAltStream = typeof altStreamRaw === 'boolean' ? altStreamRaw : null;
+    const dagAcyclic = typeof seg?.dag_acyclic === 'boolean' ? seg.dag_acyclic : null;
+    const validSeg = Boolean(seg && (streamsCount > 0 || nodesCount > 0));
+    streamEventGraph = {
+      present: validSeg,
+      streamsCount,
+      nodesCount,
+      dagAcyclic,
+      sharedExpertAltStream,
+      fallback065: has065Disclosure || !validSeg,
+    };
+  }
+
+  // 2. graph_capture_and_jit
+  const gcj =
+    asRecord(execGraph?.graph_capture_and_jit) ??
+    asRecord(fwProfile?.graph_capture_and_jit) ??
+    asRecord(fwFeatures?.graph_capture_and_jit);
+  let graphCaptureAndJit: V2HydrationInfo['graphCaptureAndJit'] = null;
+  if (gcj) {
+    const rawBuckets = Array.isArray(gcj.capture_buckets) ? gcj.capture_buckets : [];
+    const numBuckets = rawBuckets
+      .map((b) => (typeof b === 'number' ? b : Number(b)))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    const bucketsMax = numBuckets.length > 0 ? Math.max(...numBuckets) : null;
+    const jitInv = Array.isArray(gcj.jit_inventory) ? gcj.jit_inventory : [];
+    graphCaptureAndJit = {
+      present: true,
+      captureMode: typeof gcj.capture_mode === 'string' ? gcj.capture_mode : null,
+      bucketsCount: rawBuckets.length,
+      bucketsMax,
+      jitCount: jitInv.length,
+    };
+  }
+
+  // 3. persistent_moe_scheduling
+  const pms =
+    asRecord(execGraph?.persistent_moe_scheduling) ??
+    asRecord(fwProfile?.persistent_moe_scheduling) ??
+    asRecord(fwFeatures?.persistent_moe_scheduling);
+  let persistentMoeScheduling: V2HydrationInfo['persistentMoeScheduling'] = null;
+  if (pms) {
+    const mode = String(pms.mode ?? pms.scheduling_mode ?? 'wave_quantized');
+    const enabled =
+      typeof pms.enabled === 'boolean'
+        ? pms.enabled
+        : mode === 'persistent_tile' || mode === 'persistent_ticket';
+    persistentMoeScheduling = {
+      present: true,
+      mode,
+      enabled,
+      source: typeof pms.source === 'string' ? pms.source : null,
+    };
+  }
+
+  return { streamEventGraph, graphCaptureAndJit, persistentMoeScheduling };
+}
+
 export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
   runPayload,
   headerAction,
@@ -77,19 +279,33 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
   const [trendMode, setTrendMode] = useState<'perf' | 'latency'>('perf');
   const [selectedBucketFilter, setSelectedBucketFilter] = useState<string>('all');
   const [showSweepTable, setShowSweepTable] = useState(true);
+  const [showDisclosuresCard, setShowDisclosuresCard] = useState(true);
   const [showRefTable, setShowRefTable] = useState(false);
   const [showServingDetails, setShowServingDetails] = useState(false);
   const [showMarkdownPreview, setShowMarkdownPreview] = useState(false);
   const [inspectArtifact, setInspectArtifact] = useState<ArtifactEntry | null>(null);
 
   const [sweepSort, setSweepSort] = useState<
-    SortState<'bucket' | 'point' | 'ttft50' | 'ttft99' | 'itl' | 'inter' | 'tot' | 'comm' | 'slo'> | null
+    SortState<
+      | 'bucket'
+      | 'point'
+      | 'ttft50'
+      | 'ttft99'
+      | 'itl'
+      | 'inter'
+      | 'tot'
+      | 'comm'
+      | 'maxSeq'
+      | 'replay'
+      | 'eagerFb'
+      | 'slo'
+    > | null
   >(null);
   const [refSort, setRefSort] = useState<
     SortState<'conc' | 'refInter' | 'simInter' | 'interErr' | 'refTot' | 'simTot' | 'totErr'> | null
   >(null);
   const [l4Sort, setL4Sort] = useState<
-    SortState<'point' | 'graph' | 'mixed' | 'host' | 'kv' | 'preempt'> | null
+    SortState<'point' | 'graph' | 'mixed' | 'host' | 'kv' | 'preempt' | 'maxSeq' | 'replay' | 'eagerFb'> | null
   >(null);
 
   useEffect(() => {
@@ -130,6 +346,9 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
       inter: (r) => r.interactivity,
       tot: (r) => r.tot_tok_s_gpu,
       comm: (r) => r.avg_comm_share_pct,
+      maxSeq: (r) => r.max_active_seqs ?? -1,
+      replay: (r) => r.graph_replay_steps ?? -1,
+      eagerFb: (r) => r.eager_fallback_steps ?? -1,
       slo: (r) => (r.slo_pass ? 1 : 0),
     });
   }, [filteredResults, sweepSort]);
@@ -155,8 +374,66 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
       host: (r) => r.host_bound_pct,
       kv: (r) => r.peak_kv_pct,
       preempt: (r) => r.preemptions,
+      maxSeq: (r) => r.max_active_seqs ?? -1,
+      replay: (r) => r.graph_replay_steps ?? -1,
+      eagerFb: (r) => r.eager_fallback_steps ?? -1,
     });
   }, [allResults, l4Sort]);
+
+  const hasStepGraphStats = useMemo(
+    () =>
+      allResults.some(
+        (r) =>
+          r.max_active_seqs != null ||
+          r.graph_replay_steps != null ||
+          r.eager_fallback_steps != null
+      ),
+    [allResults]
+  );
+
+  const reportRecord = report as unknown as Record<string, unknown>;
+  const effectiveBundle =
+    asRecord(reportRecord.framework_bundle) ?? asRecord(runPayload.framework_bundle);
+
+  const disclosures = useMemo(() => {
+    const bundleProv = asRecord(effectiveBundle?.provenance);
+    return dedupeDisclosures([
+      report.execution_disclosures,
+      bundleProv?.execution_disclosures,
+      effectiveBundle?.execution_disclosures,
+    ]);
+  }, [report.execution_disclosures, effectiveBundle]);
+
+  const disclosureCounts = useMemo(() => {
+    let critical = 0;
+    let major = 0;
+    let info = 0;
+    for (const d of disclosures) {
+      const s = String(d.severity).toLowerCase();
+      if (s === 'critical') critical += 1;
+      else if (s === 'major') major += 1;
+      else info += 1;
+    }
+    return { critical, major, info, total: disclosures.length };
+  }, [disclosures]);
+
+  const v2Hydration = useMemo(
+    () => extractV2HydrationInfo(effectiveBundle, disclosures),
+    [effectiveBundle, disclosures]
+  );
+
+  const maxCaptureBucket = v2Hydration.graphCaptureAndJit?.bucketsMax ?? 512;
+  const hasExplicitDisclosuresField =
+    report.execution_disclosures != null ||
+    asRecord(effectiveBundle?.provenance)?.execution_disclosures != null;
+  const hasAnyV2Hydration = Boolean(
+    v2Hydration.streamEventGraph ||
+      v2Hydration.graphCaptureAndJit ||
+      v2Hydration.persistentMoeScheduling
+  );
+  const showAuditDisclosureSection =
+    hasExplicitDisclosuresField || disclosures.length > 0 || hasAnyV2Hydration;
+  const disclosureMetaObj = asRecord(report.execution_disclosures) as ExecutionDisclosuresPayload | null;
 
   const hasRefPoints = Boolean(
     !isCustomResult &&
@@ -532,6 +809,13 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                       <SortableTh label="Inter" sortKey="inter" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
                       <SortableTh label="Tot/GPU" sortKey="tot" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
                       <SortableTh label="Comm%" sortKey="comm" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                      {hasStepGraphStats && (
+                        <>
+                          <SortableTh label="MaxSeq" sortKey="maxSeq" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                          <SortableTh label="Replay" sortKey="replay" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                          <SortableTh label="EagerFB" sortKey="eagerFb" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
+                        </>
+                      )}
                       {sloEnabled && (
                         <SortableTh label="SLO" sortKey="slo" sort={sweepSort} onSort={(k, d) => setSweepSort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-2 px-2 whitespace-nowrap" />
                       )}
@@ -559,6 +843,51 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                           {formatFixed(r.tot_tok_s_gpu, 1)}
                         </td>
                         <td className="py-2 px-2 text-right whitespace-nowrap">{formatFixed(r.avg_comm_share_pct, 1)}%</td>
+                        {hasStepGraphStats && (() => {
+                          const eagerFb = r.eager_fallback_steps ?? 0;
+                          const aboveBucket =
+                            eagerFb > 0 &&
+                            ((r.max_active_seqs ?? 0) > maxCaptureBucket ||
+                              (r.concurrency ?? 0) >= 1024);
+                          return (
+                            <>
+                              <td className="py-2 px-2 text-right text-slate-700 whitespace-nowrap">
+                                {r.max_active_seqs != null ? r.max_active_seqs : '—'}
+                              </td>
+                              <td className="py-2 px-2 text-right text-slate-700 whitespace-nowrap">
+                                {r.graph_replay_steps != null ? r.graph_replay_steps : '—'}
+                              </td>
+                              <td
+                                className="py-2 px-2 text-right whitespace-nowrap"
+                                title={
+                                  aboveBucket
+                                    ? `并发超过最大捕获桶 (${maxCaptureBucket})，已触发 ${eagerFb} 步 eager fallback`
+                                    : eagerFb > 0
+                                      ? `触发 ${eagerFb} 步 eager fallback`
+                                      : undefined
+                                }
+                              >
+                                {r.eager_fallback_steps != null ? (
+                                  eagerFb > 0 ? (
+                                    <span
+                                      className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                        aboveBucket
+                                          ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                          : 'bg-amber-50 text-amber-800 border-amber-200'
+                                      }`}
+                                    >
+                                      {eagerFb}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-400">0</span>
+                                  )
+                                ) : (
+                                  '—'
+                                )}
+                              </td>
+                            </>
+                          );
+                        })()}
                         {sloEnabled && (
                           <td className="py-2 px-2 text-right whitespace-nowrap" title={(r.slo_violations ?? []).join('; ')}>
                             {r.slo_pass ? (
@@ -581,6 +910,217 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
               </div>
             )}
           </section>
+
+          {/* Accuracy Audit & Transparent Disclosures (Disclosures & v2 Hydration) */}
+          {showAuditDisclosureSection && (
+            <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <button
+                type="button"
+                aria-expanded={showDisclosuresCard}
+                onClick={() => setShowDisclosuresCard((v) => !v)}
+                className="w-full px-5 py-3.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors"
+              >
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
+                    <ShieldAlert className="w-4 h-4 text-slate-700 shrink-0" />
+                    {'精度审计与透明披露（Disclosures & v2 水合状态）'}
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[10px] font-mono tabular-nums">
+                    {disclosureCounts.critical > 0 && (
+                      <span className="px-1.5 py-0.5 rounded border bg-rose-50 text-rose-800 border-rose-200 font-semibold">
+                        critical {disclosureCounts.critical}
+                      </span>
+                    )}
+                    {disclosureCounts.major > 0 && (
+                      <span className="px-1.5 py-0.5 rounded border bg-amber-50 text-amber-800 border-amber-200 font-semibold">
+                        major {disclosureCounts.major}
+                      </span>
+                    )}
+                    {disclosureCounts.info > 0 && (
+                      <span className="px-1.5 py-0.5 rounded border bg-slate-100 text-slate-700 border-slate-200">
+                        info {disclosureCounts.info}
+                      </span>
+                    )}
+                    {disclosureCounts.total === 0 && (
+                      <span className="px-1.5 py-0.5 rounded border bg-emerald-50 text-emerald-800 border-emerald-200 font-medium">
+                        0 项披露 · 严格零损
+                      </span>
+                    )}
+                    {disclosureMetaObj?.schema && (
+                      <span className="text-slate-400">{disclosureMetaObj.schema}</span>
+                    )}
+                  </div>
+                </div>
+                <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 shrink-0">
+                  <span>{showDisclosuresCard ? '收起' : '展开'}</span>
+                  {showDisclosuresCard ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                </span>
+              </button>
+
+              {showDisclosuresCard && (
+                <div className="px-5 py-4 border-t border-slate-200 space-y-3">
+                  {/* Active image_catalog v2 hydration pills */}
+                  {hasAnyV2Hydration && (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                      <span className="font-sans text-[11px] font-medium text-slate-500 mr-0.5">
+                        v2 水合:
+                      </span>
+                      {v2Hydration.streamEventGraph && (
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border ${
+                            v2Hydration.streamEventGraph.fallback065
+                              ? 'bg-amber-50 text-amber-900 border-amber-200'
+                              : 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                          }`}
+                        >
+                          <span className="font-semibold">stream_event_graph</span>
+                          <span>
+                            {v2Hydration.streamEventGraph.present
+                              ? `streams=${v2Hydration.streamEventGraph.streamsCount}`
+                              : 'fallback 0.65'}
+                          </span>
+                          {v2Hydration.streamEventGraph.dagAcyclic != null && (
+                            <span
+                              className={
+                                v2Hydration.streamEventGraph.dagAcyclic
+                                  ? 'text-emerald-700'
+                                  : 'text-rose-700 font-semibold'
+                              }
+                            >
+                              {v2Hydration.streamEventGraph.dagAcyclic ? 'dag_acyclic=true' : 'dag_acyclic=false'}
+                            </span>
+                          )}
+                          {v2Hydration.streamEventGraph.sharedExpertAltStream != null && (
+                            <span>
+                              alt_stream={String(v2Hydration.streamEventGraph.sharedExpertAltStream)}
+                            </span>
+                          )}
+                          {v2Hydration.streamEventGraph.fallback065 && (
+                            <span className="font-sans text-[10px] font-semibold text-amber-800">
+                              (启发式 0.65 回退)
+                            </span>
+                          )}
+                        </span>
+                      )}
+
+                      {v2Hydration.graphCaptureAndJit && (
+                        <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded border bg-slate-50 text-slate-800 border-slate-200">
+                          <span className="font-semibold">graph_capture_and_jit</span>
+                          <span>
+                            mode={v2Hydration.graphCaptureAndJit.captureMode ?? '—'}
+                          </span>
+                          <span>
+                            buckets={v2Hydration.graphCaptureAndJit.bucketsCount}
+                            {v2Hydration.graphCaptureAndJit.bucketsMax != null
+                              ? ` (max=${v2Hydration.graphCaptureAndJit.bucketsMax})`
+                              : ''}
+                          </span>
+                        </span>
+                      )}
+
+                      {v2Hydration.persistentMoeScheduling && (
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border ${
+                            v2Hydration.persistentMoeScheduling.enabled
+                              ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                              : 'bg-slate-50 text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          <span className="font-semibold">persistent_moe_scheduling</span>
+                          <span>mode={v2Hydration.persistentMoeScheduling.mode}</span>
+                          <span>
+                            enabled={String(v2Hydration.persistentMoeScheduling.enabled)}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Deduplicated execution_disclosures list */}
+                  {disclosures.length > 0 ? (
+                    <div className="divide-y divide-slate-100 border border-slate-200 rounded-md max-h-72 overflow-y-auto">
+                      {disclosures.map((d, idx) => {
+                        const sev = String(d.severity).toLowerCase();
+                        const badgeClass =
+                          sev === 'critical'
+                            ? 'bg-rose-50 text-rose-800 border-rose-200'
+                            : sev === 'major'
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-slate-100 text-slate-700 border-slate-200';
+                        const quantEntries = d.quantification
+                          ? Object.entries(d.quantification).slice(0, 8)
+                          : [];
+                        const headingText = d.summary || d.detail;
+                        const extraDetail = d.summary && d.detail && d.detail !== d.summary ? d.detail : null;
+                        return (
+                          <div
+                            key={`${d.stage}-${d.code}-${idx}`}
+                            className="p-3 hover:bg-slate-50/70 space-y-1.5"
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                              <span
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded border uppercase ${badgeClass}`}
+                              >
+                                {sev === 'critical' ? (
+                                  <XCircle className="w-3 h-3" />
+                                ) : sev === 'major' ? (
+                                  <AlertTriangle className="w-3 h-3" />
+                                ) : (
+                                  <Info className="w-3 h-3" />
+                                )}
+                                {sev}
+                              </span>
+                              <span className="px-1.5 py-0.5 text-[10px] rounded bg-slate-900 text-white font-semibold">
+                                {d.stage}
+                              </span>
+                              <span className="font-semibold text-slate-900 break-all">
+                                {d.code}
+                              </span>
+                              {d.direction && (
+                                <span className="text-[10px] text-slate-500">
+                                  ({d.direction})
+                                </span>
+                              )}
+                            </div>
+                            {headingText && (
+                              <div className="text-xs text-slate-800 leading-relaxed">
+                                {headingText}
+                              </div>
+                            )}
+                            {extraDetail && (
+                              <div className="text-[11px] text-slate-500 leading-relaxed">
+                                {extraDetail}
+                              </div>
+                            )}
+                            {quantEntries.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 pt-0.5 font-mono text-[10px] tabular-nums">
+                                {quantEntries.map(([k, v]) => (
+                                  <span
+                                    key={k}
+                                    className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200"
+                                  >
+                                    <span className="text-slate-500">{k}=</span>
+                                    <span className="font-semibold text-slate-900">
+                                      {formatQuantificationKv(k, v)}
+                                    </span>
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="text-xs text-emerald-700 bg-emerald-50/50 border border-emerald-200 rounded-md px-3 py-2 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>{'当前运行无近似回退或边界限制披露项。'}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
 
           {/* HBM & KV Cache Budget */}
           {hbmSegments.length > 0 && report.serving_report.hbm_budget && (
@@ -732,7 +1272,14 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                         <SortableTh label="Mixed%" sortKey="mixed" sort={l4Sort} onSort={(k, d) => setL4Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-2" />
                         <SortableTh label="Host%" sortKey="host" sort={l4Sort} onSort={(k, d) => setL4Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-2" />
                         <SortableTh label="Peak KV%" sortKey="kv" sort={l4Sort} onSort={(k, d) => setL4Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-2" />
-                        <SortableTh label="Preempt" sortKey="preempt" sort={l4Sort} onSort={(k, d) => setL4Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 pl-2" />
+                        <SortableTh label="Preempt" sortKey="preempt" sort={l4Sort} onSort={(k, d) => setL4Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-2" />
+                        {hasStepGraphStats && (
+                          <>
+                            <SortableTh label="MaxSeq" sortKey="maxSeq" sort={l4Sort} onSort={(k, d) => setL4Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-2" />
+                            <SortableTh label="Replay" sortKey="replay" sort={l4Sort} onSort={(k, d) => setL4Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 px-2" />
+                            <SortableTh label="EagerFB" sortKey="eagerFb" sort={l4Sort} onSort={(k, d) => setL4Sort((p) => toggleSort(p, k, d))} defaultDir="desc" align="right" className="py-1.5 pl-2" />
+                          </>
+                        )}
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
@@ -745,7 +1292,22 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                           <td className="py-1.5 px-2 text-right">{formatFixed(r.mixed_step_pct, 1)}%</td>
                           <td className="py-1.5 px-2 text-right">{formatFixed(r.host_bound_pct, 1)}%</td>
                           <td className="py-1.5 px-2 text-right">{formatFixed(r.peak_kv_pct, 1)}%</td>
-                          <td className="py-1.5 pl-2 text-right">{r.preemptions}</td>
+                          <td className={`py-1.5 ${hasStepGraphStats ? 'px-2' : 'pl-2'} text-right`}>{r.preemptions}</td>
+                          {hasStepGraphStats && (
+                            <>
+                              <td className="py-1.5 px-2 text-right">{r.max_active_seqs ?? '—'}</td>
+                              <td className="py-1.5 px-2 text-right">{r.graph_replay_steps ?? '—'}</td>
+                              <td
+                                className={`py-1.5 pl-2 text-right ${
+                                  (r.eager_fallback_steps ?? 0) > 0
+                                    ? 'text-amber-700 font-semibold'
+                                    : 'text-slate-500'
+                                }`}
+                              >
+                                {r.eager_fallback_steps ?? '—'}
+                              </td>
+                            </>
+                          )}
                         </tr>
                       ))}
                     </tbody>

@@ -275,4 +275,96 @@ test('cliCodec round-trips negative toggles, auto warmup, full-grid, gpus-per-no
   assert.equal(parsed.unknownTokens.length, 0);
 });
 
+test('cliCodec round-trips HEAD 3d18e8e accel-tier, sglang-src, and Layer 2/Z2 flags', async () => {
+  const { formatL1Cli, parseL1Cli, formatL3Cli } = await import('./cliCodec.ts');
+  const base = makeBaseConfig();
+  const cfg: SimulationRequest = {
+    ...base,
+    accel_tier: 'near_lossless',
+    sglang_src: 'runs/dryrun/sglang_srt_src.tar.gz',
+    backend_serial: true,
+    steady_early_stop: true,
+    adaptive_xcd_scale: 4,
+    fast_window_mult: 1.5,
+  };
+
+  const cli = formatOrchestratorCli(cfg);
+  assert.match(cli, /--accel-tier near_lossless/);
+  assert.match(cli, /--sglang-src runs\/dryrun\/sglang_srt_src\.tar\.gz/);
+  assert.match(cli, /--backend-serial/);
+  assert.match(cli, /--steady-early-stop/);
+  assert.match(cli, /--adaptive-xcd-scale 4/);
+  assert.match(cli, /--fast-window 1\.5/);
+
+  const parsed = parseOrchestratorCli(cli, base, [base.profile]);
+  assert.equal(parsed.config.accel_tier, 'near_lossless');
+  assert.equal(parsed.config.sglang_src, 'runs/dryrun/sglang_srt_src.tar.gz');
+  assert.equal(parsed.config.backend_serial, true);
+  assert.equal(parsed.config.steady_early_stop, true);
+  assert.equal(parsed.config.adaptive_xcd_scale, 4);
+  assert.equal(parsed.config.fast_window_mult, 1.5);
+  assert.equal(parsed.unknownTokens.length, 0);
+
+  // Default zero_loss omits --accel-tier from serialized CLI
+  const defaultCli = formatOrchestratorCli({ ...base, accel_tier: 'zero_loss' });
+  assert.doesNotMatch(defaultCli, /--accel-tier/);
+  const parsedZero = parseOrchestratorCli(`${defaultCli} --accel-tier zero_loss`, cfg, [base.profile]);
+  assert.equal(parsedZero.config.accel_tier, 'zero_loss');
+
+  // L1 CLI round-trip
+  const l1Base = {
+    mode: 'cycle' as const,
+    arch: 'mi300x-8g',
+    workload: 'moe-decode',
+    trace: '',
+    backend: 'cpu' as const,
+    threads: 0,
+    cal_file: '',
+    no_cal: false,
+    compare_modes: false,
+  };
+  const l1Cfg = {
+    ...l1Base,
+    backend_serial: true,
+    steady_early_stop: true,
+    adaptive_xcd_scale: 2 as const,
+    fast_window_mult: 1.25,
+  };
+  const l1Cli = formatL1Cli(l1Cfg);
+  assert.match(l1Cli, /--extra/);
+  assert.match(l1Cli, /--backend-serial/);
+  assert.match(l1Cli, /--steady-early-stop/);
+  assert.match(l1Cli, /--adaptive-xcd-scale 2/);
+  assert.match(l1Cli, /--fast-window 1\.25/);
+
+  const l1Parsed = parseL1Cli(l1Cli, l1Base);
+  assert.equal(l1Parsed.config.backend_serial, true);
+  assert.equal(l1Parsed.config.steady_early_stop, true);
+  assert.equal(l1Parsed.config.adaptive_xcd_scale, 2);
+  assert.equal(l1Parsed.config.fast_window_mult, 1.25);
+  assert.equal(l1Parsed.unknownTokens.length, 0);
+
+  // L3 CLI emits --sglang-src when provided
+  const l3Cli = formatL3Cli({
+    input_source: 'public',
+    mode: 'cycle',
+    profile: base.profile,
+    model: base.model,
+    gpu: base.gpu,
+    parallel: base.parallel,
+    precision: 'auto',
+    kv_dtype: 'auto',
+    launch_cmd: '',
+    from_docker: '',
+    from_rootfs: '',
+    rocprofv3_csv: '',
+    sglang_src: 'runs/sglang_srt_src.tar.gz',
+    enable_pytorch_dryrun: false,
+    manifest_path: '',
+    compare_modes: false,
+  });
+  assert.match(l3Cli, /--sglang-src runs\/sglang_srt_src\.tar\.gz/);
+});
+
+
 

@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Check, Copy, Database, Download } from 'lucide-react';
-import type { KernelStoreAudit } from '../types';
+import type { ImageCatalogV2Summary, KernelStoreAudit } from '../types';
 import { sortRows, toggleSort, type SortState } from '../utils/tableSort';
 import { SortableTh } from './SortableTh';
 
@@ -9,14 +9,84 @@ const DEFAULT_ROCM_IMAGE = 'lmsysorg/sglang-rocm:v0.5.19-rocm700-mi30x-20260915'
 interface KernelStoreAuditCardProps {
   audit: KernelStoreAudit;
   modelName?: string;
+  v2Summary?: ImageCatalogV2Summary;
+  schema?: string;
 }
 
 export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
   audit,
   modelName = 'deepseek-r1-671b',
+  v2Summary,
+  schema,
 }) => {
   const [sort, setSort] = useState<SortState | null>({ key: 'match_tier', dir: 'asc' });
   const [copiedCmd, setCopiedCmd] = useState(false);
+
+  const effectiveSchema = schema ?? v2Summary?.schema;
+  const isV2Schema =
+    typeof effectiveSchema === 'string' &&
+    (effectiveSchema.includes('.v2') || effectiveSchema.toLowerCase() === 'v2');
+
+  const v2Domains = useMemo(() => {
+    if (!v2Summary) return [];
+    const mem = v2Summary.memory_topology;
+    const comm = v2Summary.comm_micro_mechanisms;
+    const seg = v2Summary.stream_event_graph;
+    const geom = v2Summary.kernel_geometry_v2;
+    const pat = v2Summary.memory_patterns;
+    const gcj = v2Summary.graph_capture_and_jit;
+    return [
+      {
+        key: 'memory_topology',
+        label: 'Memory Regions',
+        present: mem.present,
+        value: `${mem.regions_count}`,
+        detail: mem.domains.length > 0 ? mem.domains.slice(0, 3).join('/') : '—',
+      },
+      {
+        key: 'comm_micro_mechanisms',
+        label: 'Comm/SDMA',
+        present: comm.present,
+        value:
+          comm.sdma_engines_per_gpu != null
+            ? `${comm.sdma_engines_per_gpu} eng`
+            : comm.sdma_enabled_default
+              ? 'SDMA'
+              : comm.present
+                ? 'Active'
+                : '—',
+        detail: comm.sdma_enabled_default ? 'SDMA default' : comm.sharp_supported ? 'SHARP' : '—',
+      },
+      {
+        key: 'stream_event_graph',
+        label: 'Stream DAG',
+        present: seg.present,
+        value: `${seg.streams_count}s · ${seg.nodes_count}n`,
+        detail: seg.present ? (seg.dag_acyclic ? 'acyclic' : 'cyclic!') : '—',
+      },
+      {
+        key: 'kernel_geometry_v2',
+        label: 'Geometry',
+        present: geom.present,
+        value: `${geom.count}`,
+        detail: `agpr>0: ${geom.agpr_nonzero_entries}`,
+      },
+      {
+        key: 'memory_patterns',
+        label: 'Mem Patterns',
+        present: pat.present,
+        value: `${pat.count}`,
+        detail: `roles: ${pat.roles_covered}`,
+      },
+      {
+        key: 'graph_capture_and_jit',
+        label: 'Capture Buckets',
+        present: gcj.present,
+        value: `${gcj.capture_buckets_count}`,
+        detail: gcj.capture_mode ?? (gcj.capture_buckets_max != null ? `max=${gcj.capture_buckets_max}` : '—'),
+      },
+    ];
+  }, [v2Summary]);
 
   const effectiveImageRef = useMemo(() => {
     if (
@@ -80,9 +150,26 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
     <section className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h3 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+          <h3 className="text-xs font-semibold text-slate-900 flex flex-wrap items-center gap-1.5">
             <Database className="w-3.5 h-3.5 text-rose-700" />
             算子库 (.co) 覆盖率与二次提取补齐审计
+            {effectiveSchema && (
+              <span
+                className={`px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border ${
+                  isV2Schema
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}
+                title={effectiveSchema}
+              >
+                {isV2Schema ? 'v2' : 'v1'}
+              </span>
+            )}
+            {v2Summary?.gpu_backend && (
+              <span className="px-1.5 py-0.5 text-[10px] font-mono font-medium rounded border bg-slate-50 text-slate-700 border-slate-200">
+                {v2Summary.gpu_backend}
+              </span>
+            )}
           </h3>
           <p className="text-[11px] font-mono text-slate-500 mt-0.5">
             资产目录: <strong className="text-slate-800">{audit.catalog_id}</strong> ({audit.arch}) ·{' '}
@@ -135,6 +222,42 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
           <div className="text-[10px] text-rose-700">使用解析/合成回退</div>
         </div>
       </div>
+
+      {/* Optional image_catalog v2 6-domain coverage strip */}
+      {v2Summary && v2Domains.length > 0 && (
+        <div className="space-y-1.5 pt-0.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-500">
+            <span className="font-sans font-medium text-slate-700">
+              image_catalog v2 覆盖域（{v2Summary.domains_populated}/6）
+            </span>
+            {v2Summary.extraction_disclosures.present && v2Summary.extraction_disclosures.count > 0 && (
+              <span className="text-amber-700">
+                extraction_disclosures: {v2Summary.extraction_disclosures.count}
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 font-mono tabular-nums">
+            {v2Domains.map((dom) => (
+              <div
+                key={dom.key}
+                className={`px-2 py-1.5 rounded border text-[10px] ${
+                  dom.present
+                    ? 'bg-emerald-50/50 border-emerald-200 text-emerald-900'
+                    : 'bg-slate-50 border-slate-200 text-slate-500'
+                }`}
+              >
+                <div className="font-sans font-medium truncate" title={dom.label}>
+                  {dom.label}
+                </div>
+                <div className="text-[11px] font-semibold mt-0.5 truncate">{dom.value}</div>
+                <div className="text-[9px] opacity-80 truncate" title={dom.detail}>
+                  {dom.detail}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Missing / Backfill Candidates Table */}
       {sortedMissing.length > 0 && (

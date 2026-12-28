@@ -13,6 +13,7 @@ import type {
   CustomProfileOverrides,
   FrameworkBundleOpPreview,
   FrameworkBundlePreview,
+  ImageCatalogV2Summary,
   IoFabricConfig,
   JobProgress,
   LaunchGeometry,
@@ -1634,7 +1635,11 @@ async function createServer() {
     const fromRootfs = sanitizeSafeText(body.from_rootfs, 256);
     const rocprofv3Csv = sanitizeSafeText(body.rocprofv3_csv, 256);
     const dryrunPackDir = sanitizeSafeText(body.dryrun_pack_dir, 256);
+    const sglangSrc = sanitizeSafeText(body.sglang_src, 512);
     const enablePytorchDryrun = Boolean(body.enable_pytorch_dryrun);
+    const accelTier: SimulationRequest['accel_tier'] =
+      body.accel_tier === 'near_lossless' ? 'near_lossless' : 'zero_loss';
+    const persistentCacheEnabled = body.persistent_cache_enabled === true;
     const imageCatalogResolved = resolveSafeImageCatalogDir(body.image_catalog_id);
     const manifestPath = sanitizeSafeText(body.manifest_path, 256);
     const cacheJsonOverride = sanitizeSafeText(body.cache_json, 256);
@@ -1802,6 +1807,11 @@ async function createServer() {
           childEnv.HSIM_IMAGE_CATALOG_DIR = imageCatalogResolved.absDir;
         }
       }
+      if (persistentCacheEnabled) {
+        const persistCacheDir = path.join(REPO_ROOT, 'runs', '.hsim_persistent_cache');
+        await fs.mkdir(persistCacheDir, { recursive: true });
+        childEnv.HSIM_PERSISTENT_CACHE_DIR = persistCacheDir;
+      }
 
       const effectiveCacheJson = cacheJsonOverride
         ? resolveSafeArtifactPath(cacheJsonOverride) ?? WEB_ORACLE_CACHE_JSON
@@ -1879,6 +1889,11 @@ async function createServer() {
           const safePack = resolveSafeArtifactPath(dryrunPackDir);
           if (safePack) args.push('--dryrun-pack-dir', safePack);
         }
+        if (sglangSrc) {
+          const safeSglang = resolveSafeArtifactPath(sglangSrc);
+          if (safeSglang) args.push('--sglang-src', safeSglang);
+        }
+        args.push('--accel-tier', accelTier);
         args.push(enablePytorchDryrun ? '--enable-pytorch-dryrun' : '--no-pytorch-dryrun');
         if (manifestPath) {
           const safeMan = resolveSafeArtifactPath(manifestPath);
@@ -2825,6 +2840,12 @@ async function createServer() {
     const coarseGranularity = Boolean(body.coarse_granularity);
     const sdmaDoorbell = sanitizeInt(body.sdma_doorbell, 0, 10000, 0);
     const runHtrMemio = Boolean(body.run_htr_memio);
+    const backendSerial = Boolean(body.backend_serial);
+    const steadyEarlyStop = Boolean(body.steady_early_stop);
+    const rawXcdScale = Number(body.adaptive_xcd_scale);
+    const adaptiveXcdScale: 1 | 2 | 4 | 8 =
+      rawXcdScale === 2 || rawXcdScale === 4 || rawXcdScale === 8 ? rawXcdScale : 1;
+    const fastWindowMult = sanitizeFloat(body.fast_window_mult, 1.0, 2.0, 1.0);
     const isAsync = req.query.async === '1' || body.async === true;
 
     const executeL1 = async (ctx: {
@@ -2903,6 +2924,10 @@ async function createServer() {
       if (atomicIfExec > 0) extraFlags.push('--atomic-if-exec', String(atomicIfExec));
       if (coarseGranularity) extraFlags.push('--coarse-granularity', '1');
       if (sdmaDoorbell > 0) extraFlags.push('--sdma-doorbell', String(sdmaDoorbell));
+      if (backendSerial) extraFlags.push('--backend-serial');
+      if (steadyEarlyStop) extraFlags.push('--steady-early-stop');
+      if (adaptiveXcdScale !== 1) extraFlags.push('--adaptive-xcd-scale', String(adaptiveXcdScale));
+      if (fastWindowMult > 1.0) extraFlags.push('--fast-window', String(Number(fastWindowMult.toFixed(3))));
       if (extraFlags.length > 0) {
         args.push('--extra', ...extraFlags);
       }
@@ -3542,6 +3567,7 @@ async function createServer() {
     const fromDocker = sanitizeSafeText(body.from_docker, 256);
     const fromRootfs = sanitizeSafeText(body.from_rootfs, 256);
     const rocprofv3Csv = sanitizeSafeText(body.rocprofv3_csv, 256);
+    const sglangSrc = sanitizeSafeText(body.sglang_src, 512);
     const enablePytorchDryrun = Boolean(body.enable_pytorch_dryrun);
     const manifestPath = sanitizeSafeText(body.manifest_path, 256);
     const compareModes = Boolean(body.compare_modes);
@@ -3592,6 +3618,10 @@ async function createServer() {
       if (rocprofv3Csv) {
         const safeCsv = resolveSafeArtifactPath(rocprofv3Csv);
         if (safeCsv) args.push('--rocprofv3-csv', safeCsv);
+      }
+      if (sglangSrc) {
+        const safeSglang = resolveSafeArtifactPath(sglangSrc);
+        if (safeSglang) args.push('--sglang-src', safeSglang);
       }
       if (enablePytorchDryrun) args.push('--enable-pytorch-dryrun');
       if (manifestPath) {
@@ -3808,6 +3838,10 @@ async function createServer() {
     const prefixHitRate = sanitizeFloat(body.prefix_hit_rate, 0.0, 0.95, 0.0);
     const threads = sanitizeInt(body.threads, 0, 128, 0);
     const workers = sanitizeInt(body.workers, 0, 64, 0);
+    const accelTier: SimulationRequest['accel_tier'] =
+      body.accel_tier === 'near_lossless' ? 'near_lossless' : 'zero_loss';
+    const sglangSrc = sanitizeSafeText(body.sglang_src, 512);
+    const persistentCacheEnabled = body.persistent_cache_enabled === true;
     const modesA = sanitizeModes(body.modes_a, {
       framework_graph: 'fast',
       kernel_isa: 'fast',
@@ -3871,6 +3905,8 @@ async function createServer() {
           String(threads),
           '--workers',
           String(workers),
+          '--accel-tier',
+          accelTier,
           '--concurrencies',
           ...concurrencies.map(String),
           '--modes-a',
@@ -3884,14 +3920,26 @@ async function createServer() {
           '--out-dir',
           tmpDir,
         ];
+        if (sglangSrc) {
+          const safeSglang = resolveSafeArtifactPath(sglangSrc);
+          if (safeSglang) args.push('--sglang-src', safeSglang);
+        }
         if (usesCycleKernel) {
           args.push('--cache-json', WEB_ORACLE_CACHE_JSON);
+        }
+
+        const compareEnv: Record<string, string> = {};
+        if (persistentCacheEnabled) {
+          const persistCacheDir = path.join(REPO_ROOT, 'runs', '.hsim_persistent_cache');
+          await fs.mkdir(persistCacheDir, { recursive: true });
+          compareEnv.HSIM_PERSISTENT_CACHE_DIR = persistCacheDir;
         }
 
         await runPythonStreamed(args, {
           timeoutMs: usesCycleKernel ? 1_200_000 : 300_000,
           signal: ctx.signal,
           onProgress: ctx.onProgress,
+          extraEnv: Object.keys(compareEnv).length > 0 ? compareEnv : undefined,
         });
         const compRaw = await fs.readFile(path.join(tmpDir, 'comparison.json'), 'utf-8');
         const mdRaw = await fs.readFile(path.join(tmpDir, 'comparison.md'), 'utf-8').catch(() => '');
@@ -4272,6 +4320,250 @@ async function createServer() {
     }
   });
 
+  function summarizeCatalogV2(parsed: Record<string, unknown>): ImageCatalogV2Summary {
+    const asObj = (v: unknown): Record<string, unknown> =>
+      v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+    const asArr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+    const asNum = (v: unknown): number => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : 0;
+    };
+
+    const memTopo = asObj(parsed.memory_topology);
+    const regions = asArr(memTopo.regions);
+    const domainSet = new Set<string>();
+    for (const r of regions) {
+      const dom = asObj(r).domain;
+      if (typeof dom === 'string' && dom.trim()) domainSet.add(dom.trim());
+    }
+    const hasMemTopo = regions.length > 0 || Object.keys(memTopo).length > 0;
+
+    const comm = asObj(parsed.comm_micro_mechanisms);
+    const sdma = asObj(comm.sdma);
+    const customAr = asObj(comm.custom_all_reduce);
+    const collectives = asObj(comm.collectives);
+    const protoThresh = asObj(collectives.protocol_thresholds);
+    const hasComm = Object.keys(comm).length > 0;
+
+    const seg = asObj(parsed.stream_event_graph);
+    const segStreams = asArr(seg.streams);
+    const segNodes = asArr(seg.nodes);
+    const segPairs = asArr(seg.concurrent_pairs);
+    const segOverlap = asObj(seg.overlap_summary);
+    const hasSeg = Object.keys(seg).length > 0;
+
+    const geom = asObj(parsed.kernel_geometry_v2);
+    const geomSummary = asObj(geom.summary);
+    const geomEntries = asArr(geom.entries);
+    const geomCount = asNum(geom.count || geomSummary.total_entries || geomEntries.length);
+    const schedModes: Record<string, number> = {};
+    const limFactors: Record<string, number> = {};
+    let wavesNonzero = 0;
+    let agprNonzero = asNum(geomSummary.agpr_nonzero_entries);
+    let privNonzero = asNum(geomSummary.private_bytes_nonzero_entries);
+    let swizzleCount = asNum(geomSummary.xcd_swizzle_entries);
+    if (geomSummary.scheduling_modes && typeof geomSummary.scheduling_modes === 'object') {
+      for (const [k, v] of Object.entries(asObj(geomSummary.scheduling_modes))) {
+        schedModes[k] = asNum(v);
+      }
+    }
+    if (geomSummary.limiting_factors && typeof geomSummary.limiting_factors === 'object') {
+      for (const [k, v] of Object.entries(asObj(geomSummary.limiting_factors))) {
+        limFactors[k] = asNum(v);
+      }
+    }
+    if (geomEntries.length > 0) {
+      let computedAgpr = 0;
+      let computedPriv = 0;
+      let computedSwizzle = 0;
+      const computeSched = Object.keys(schedModes).length === 0;
+      const computeLim = Object.keys(limFactors).length === 0;
+      for (const rawEntry of geomEntries) {
+        const e = asObj(rawEntry);
+        if (asNum(e.theoretical_waves_per_cu ?? e.waves_per_cu ?? e.waves_per_block) > 0) wavesNonzero += 1;
+        if (asNum(e.agpr_count) > 0) computedAgpr += 1;
+        if (asNum(e.private_bytes) > 0) computedPriv += 1;
+        if (e.xcd_swizzle !== undefined && e.xcd_swizzle !== null) computedSwizzle += 1;
+        if (computeSched && typeof e.scheduling_mode === 'string' && e.scheduling_mode) {
+          schedModes[e.scheduling_mode] = (schedModes[e.scheduling_mode] ?? 0) + 1;
+        }
+        if (computeLim && typeof e.limiting_factor === 'string' && e.limiting_factor) {
+          limFactors[e.limiting_factor] = (limFactors[e.limiting_factor] ?? 0) + 1;
+        }
+      }
+      if (!geomSummary.agpr_nonzero_entries) agprNonzero = computedAgpr;
+      if (!geomSummary.private_bytes_nonzero_entries) privNonzero = computedPriv;
+      if (!geomSummary.xcd_swizzle_entries) swizzleCount = computedSwizzle;
+    }
+    const hasGeom = geomCount > 0 || Object.keys(geom).length > 0;
+
+    const mp = asObj(parsed.memory_patterns);
+    const mpSummary = asObj(mp.summary);
+    const mpEntries = asArr(mp.entries);
+    const mpCount = asNum(mp.count || mpSummary.emitted_entries || mpEntries.length);
+    let preshuffleCount = asNum(mpSummary.weight_preshuffle_count);
+    let xorSwizzleCount = asNum(mpSummary.lds_xor_swizzle_count);
+    let gatherOrMoeCount = 0;
+    let kvOrMlaCount = 0;
+    const byRole = asObj(mpSummary.by_role);
+    for (const [role, cnt] of Object.entries(byRole)) {
+      const rl = role.toLowerCase();
+      if (rl.includes('moe') || rl.includes('fmoe') || rl.includes('gather') || rl.includes('router')) {
+        gatherOrMoeCount += asNum(cnt);
+      }
+      if (rl.includes('kv') || rl.includes('mla') || rl.includes('attn') || rl.includes('attention')) {
+        kvOrMlaCount += asNum(cnt);
+      }
+    }
+    if (mpEntries.length > 0) {
+      let computedPreshuffle = 0;
+      let computedXor = 0;
+      let computedGather = 0;
+      let computedKv = 0;
+      for (const rawEntry of mpEntries) {
+        const e = asObj(rawEntry);
+        if (e.weight_preshuffle) computedPreshuffle += 1;
+        if (e.lds_xor_swizzle) computedXor += 1;
+        const rl = String(e.role ?? '').toLowerCase();
+        const lp = String(e.global_load_pattern ?? '').toLowerCase();
+        if (lp.includes('gather') || rl.includes('moe') || rl.includes('fmoe') || rl.includes('gather')) {
+          computedGather += 1;
+        }
+        if (e.kv_layout != null || rl.includes('kv') || rl.includes('mla') || rl.includes('attn')) {
+          computedKv += 1;
+        }
+      }
+      if (!mpSummary.weight_preshuffle_count) preshuffleCount = computedPreshuffle;
+      if (!mpSummary.lds_xor_swizzle_count) xorSwizzleCount = computedXor;
+      if (Object.keys(byRole).length === 0) {
+        gatherOrMoeCount = computedGather;
+        kvOrMlaCount = computedKv;
+      }
+    }
+    const hasMp = mpCount > 0 || Object.keys(mp).length > 0;
+
+    const gcj = asObj(parsed.graph_capture_and_jit);
+    const buckets = asArr(gcj.capture_buckets);
+    const bucketNums = buckets.map((b) => asNum(b)).filter((n) => n > 0);
+    const jitInv = asArr(gcj.jit_inventory);
+    const hasGcj = Object.keys(gcj).length > 0;
+
+    const extDisc = asObj(parsed.extraction_disclosures);
+    const extEntries = asArr(extDisc.entries);
+    const extCount = asNum(extDisc.count || extEntries.length);
+
+    const domainsPopulated = [hasMemTopo, hasComm, hasSeg, hasGeom, hasMp, hasGcj].filter(Boolean).length;
+
+    return {
+      schema: typeof parsed.schema === 'string' ? parsed.schema : undefined,
+      gpu_backend: typeof parsed.gpu_backend === 'string' ? parsed.gpu_backend : undefined,
+      memory_topology: {
+        present: hasMemTopo,
+        regions_count: regions.length,
+        domains: Array.from(domainSet).sort(),
+      },
+      comm_micro_mechanisms: {
+        present: hasComm,
+        sdma_enabled_default: typeof sdma.enabled_default === 'boolean' ? sdma.enabled_default : undefined,
+        sdma_engines_per_gpu: sdma.engines_per_gpu !== undefined ? asNum(sdma.engines_per_gpu) : undefined,
+        sdma_min_bytes_threshold: sdma.min_bytes_threshold !== undefined ? asNum(sdma.min_bytes_threshold) : undefined,
+        ar_one_to_two_stage_threshold_bytes:
+          customAr.one_to_two_stage_threshold_bytes !== undefined
+            ? asNum(customAr.one_to_two_stage_threshold_bytes)
+            : undefined,
+        ar_quick_reduce_threshold_bytes:
+          customAr.quick_reduce_threshold_bytes !== undefined
+            ? asNum(customAr.quick_reduce_threshold_bytes)
+            : undefined,
+        ar_quick_reduce_modes: Array.isArray(customAr.quick_reduce_modes)
+          ? customAr.quick_reduce_modes.map(String)
+          : undefined,
+        sharp_supported: typeof collectives.sharp_supported === 'boolean' ? collectives.sharp_supported : undefined,
+        ll_max_bytes: protoThresh.ll_max_bytes !== undefined ? asNum(protoThresh.ll_max_bytes) : undefined,
+        ll128_max_bytes: protoThresh.ll128_max_bytes !== undefined ? asNum(protoThresh.ll128_max_bytes) : undefined,
+      },
+      stream_event_graph: {
+        present: hasSeg,
+        streams_count: segStreams.length,
+        stream_names: segStreams
+          .map((s) => (typeof s === 'string' ? s : String(asObj(s).name ?? '')))
+          .filter(Boolean),
+        nodes_count: segNodes.length,
+        concurrent_pairs_count: segPairs.length,
+        dag_acyclic: Boolean(seg.dag_acyclic),
+        overlap_summary: {
+          shared_expert_alt_stream:
+            typeof segOverlap.shared_expert_alt_stream === 'boolean'
+              ? segOverlap.shared_expert_alt_stream
+              : undefined,
+          tbo_enabled: typeof segOverlap.tbo_enabled === 'boolean' ? segOverlap.tbo_enabled : undefined,
+          sbo_enabled: typeof segOverlap.sbo_enabled === 'boolean' ? segOverlap.sbo_enabled : undefined,
+          pd_kv_layer_push:
+            typeof segOverlap.pd_kv_layer_push === 'boolean' ? segOverlap.pd_kv_layer_push : undefined,
+        },
+      },
+      kernel_geometry_v2: {
+        present: hasGeom,
+        count: geomCount,
+        waves_nonzero_entries: wavesNonzero,
+        agpr_nonzero_entries: agprNonzero,
+        private_bytes_nonzero_entries: privNonzero,
+        xcd_swizzle_entries: swizzleCount,
+        scheduling_modes: schedModes,
+        limiting_factors: limFactors,
+      },
+      memory_patterns: {
+        present: hasMp,
+        count: mpCount,
+        weight_preshuffle_count: preshuffleCount,
+        gather_or_moe_count: gatherOrMoeCount,
+        kv_or_mla_count: kvOrMlaCount,
+        lds_xor_swizzle_count: xorSwizzleCount,
+        roles_covered: asNum(mpSummary.roles_covered || Object.keys(byRole).length),
+      },
+      graph_capture_and_jit: {
+        present: hasGcj,
+        capture_mode: typeof gcj.capture_mode === 'string' ? gcj.capture_mode : null,
+        capture_buckets_count: buckets.length,
+        capture_buckets_max: bucketNums.length > 0 ? Math.max(...bucketNums) : null,
+        jit_inventory_count: jitInv.length,
+        pad_strategy: typeof gcj.pad_strategy === 'string' ? gcj.pad_strategy : null,
+        fusion_passes:
+          gcj.fusion_passes && typeof gcj.fusion_passes === 'object' ? asObj(gcj.fusion_passes) : undefined,
+      },
+      extraction_disclosures: {
+        present: extCount > 0 || Object.keys(extDisc).length > 0,
+        count: extCount,
+      },
+      domains_populated: domainsPopulated,
+    };
+  }
+
+  function compactCatalogPayload(
+    parsed: Record<string, unknown>,
+    catalogId: string,
+    isBuiltin: boolean
+  ): Record<string, unknown> {
+    const v2Summary = summarizeCatalogV2(parsed);
+    const out: Record<string, unknown> = {
+      ...parsed,
+      catalog_id: catalogId,
+      is_builtin: isBuiltin,
+      v2_summary: v2Summary,
+    };
+    if (parsed.kernel_geometry_v2 && typeof parsed.kernel_geometry_v2 === 'object' && !Array.isArray(parsed.kernel_geometry_v2)) {
+      const geomCopy = { ...(parsed.kernel_geometry_v2 as Record<string, unknown>) };
+      delete geomCopy.entries;
+      out.kernel_geometry_v2 = geomCopy;
+    }
+    if (parsed.memory_patterns && typeof parsed.memory_patterns === 'object' && !Array.isArray(parsed.memory_patterns)) {
+      const mpCopy = { ...(parsed.memory_patterns as Record<string, unknown>) };
+      delete mpCopy.entries;
+      out.memory_patterns = mpCopy;
+    }
+    return out;
+  }
+
   app.get('/api/image-catalogs', async (_req, res) => {
     try {
       await fs.mkdir(IMAGE_CATALOGS_ROOT, { recursive: true });
@@ -4282,11 +4574,7 @@ async function createServer() {
         const catPath = path.join(IMAGE_CATALOGS_ROOT, ent.name, 'image_catalog.json');
         try {
           const parsed = JSON.parse(await fs.readFile(catPath, 'utf-8')) as Record<string, unknown>;
-          uploaded.push({
-            ...parsed,
-            catalog_id: ent.name,
-            is_builtin: false,
-          });
+          uploaded.push(compactCatalogPayload(parsed, ent.name, false));
         } catch {
           // ignore incomplete catalog dirs
         }
@@ -4394,7 +4682,9 @@ async function createServer() {
     const mergeIntoRaw = String(req.query.merge_into_catalog_id ?? req.headers['x-merge-catalog-id'] ?? '').trim();
 
     if (!origFilename || !/\.(tar\.gz|tgz|tar|zip|json)$/i.test(origFilename)) {
-      res.status(400).json({ error: 'Unsupported file type. Upload .tar.gz, .tgz, .zip, or .json.' });
+      res.status(400).json({
+        error: 'Unsupported top-level file type. Upload .tar.gz, .tgz, .tar, .zip, or .json (place .htr/.htrb inside an archive).',
+      });
       return;
     }
     if (mergeIntoRaw && !SAFE_CATALOG_ID_RE.test(mergeIntoRaw)) {
@@ -4463,7 +4753,9 @@ async function createServer() {
       const mergeIntoRaw = typeof body.merge_into_catalog_id === 'string' ? body.merge_into_catalog_id.trim() : '';
 
       if (!origFilename || !/\.(tar\.gz|tgz|tar|zip|json)$/i.test(origFilename)) {
-        res.status(400).json({ error: 'Unsupported file type. Upload .tar.gz, .tgz, .zip, or .json.' });
+        res.status(400).json({
+          error: 'Unsupported top-level file type. Upload .tar.gz, .tgz, .tar, .zip, or .json (place .htr/.htrb inside an archive).',
+        });
         return;
       }
       if (!base64Raw) {
@@ -4543,7 +4835,9 @@ print(json.dumps({"entries": entries}))
       return;
     }
     try {
-      const cat = JSON.parse(await fs.readFile(path.join(resolved.absDir, 'image_catalog.json'), 'utf-8'));
+      const cat = JSON.parse(
+        await fs.readFile(path.join(resolved.absDir, 'image_catalog.json'), 'utf-8')
+      ) as Record<string, unknown>;
       const ks = JSON.parse(await fs.readFile(path.join(resolved.absDir, 'kernel_store.json'), 'utf-8')) as {
         entries?: Array<Record<string, unknown>>;
       };
@@ -4552,9 +4846,66 @@ print(json.dumps({"entries": entries}))
         delete copy.abs_path;
         return copy;
       });
-      res.json({ catalog: { ...cat, catalog_id: resolved.catalogId, is_builtin: false }, entries: safeEntries });
+      res.json({ catalog: compactCatalogPayload(cat, resolved.catalogId, false), entries: safeEntries });
     } catch {
       res.status(404).json({ error: `Image catalog '${resolved.catalogId}' not found.` });
+    }
+  });
+
+  app.post('/api/image-catalogs/:id/upgrade-v2', async (req, res) => {
+    const resolved = resolveSafeImageCatalogDir(req.params.id);
+    if (!resolved) {
+      res.status(400).json({ error: 'Invalid or non-upgradeable catalog id.' });
+      return;
+    }
+    const catPath = path.join(resolved.absDir, 'image_catalog.json');
+    const exists = await fs
+      .stat(catPath)
+      .then((s) => s.isFile())
+      .catch(() => false);
+    if (!exists) {
+      res.status(404).json({ error: `Image catalog '${resolved.catalogId}' not found.` });
+      return;
+    }
+
+    const rawSrc = typeof req.body?.sglang_src === 'string' ? req.body.sglang_src.trim() : '';
+    let safeSrc = '';
+    if (rawSrc) {
+      const resolvedSrc = resolveSafeArtifactPath(rawSrc);
+      if (!resolvedSrc) {
+        res.status(400).json({ error: 'Invalid sglang_src path outside allowed workspace directories.' });
+        return;
+      }
+      safeSrc = resolvedSrc;
+    }
+
+    try {
+      const args = [
+        'tools/hsim_image_ingest.py',
+        '--upgrade-catalog',
+        resolved.absDir,
+        '--in-place',
+      ];
+      if (safeSrc) {
+        args.push('--sglang-src', safeSrc);
+      }
+      const { stdout } = await runPython(args, 300_000);
+      cachedCatalog = null;
+      let upgradeSummary: Record<string, unknown> | null = null;
+      try {
+        upgradeSummary = JSON.parse(stdout.trim()) as Record<string, unknown>;
+      } catch {
+        upgradeSummary = null;
+      }
+      const upgraded = JSON.parse(await fs.readFile(catPath, 'utf-8')) as Record<string, unknown>;
+      res.json({
+        ok: true,
+        catalog: compactCatalogPayload(upgraded, resolved.catalogId, false),
+        upgrade_summary: upgradeSummary,
+      });
+    } catch (err) {
+      const formatted = formatPythonError(err, 'Failed to upgrade image catalog to v2');
+      res.status(formatted.status).json({ error: formatted.error, details: formatted.details });
     }
   });
 

@@ -1,4 +1,5 @@
 import type {
+  AccelTier,
   L1MicroarchRequest,
   L2KernelRequest,
   L3FrameworkRequest,
@@ -140,8 +141,14 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
   if (cfg.rocprofv3_csv.trim()) {
     parts.push(`--rocprofv3-csv ${shellQuote(cfg.rocprofv3_csv.trim())}`);
   }
+  if (cfg.sglang_src?.trim()) {
+    parts.push(`--sglang-src ${shellQuote(cfg.sglang_src.trim())}`);
+  }
   if (cfg.dryrun_pack_dir?.trim()) {
     parts.push(`--dryrun-pack-dir ${shellQuote(cfg.dryrun_pack_dir.trim())}`);
+  }
+  if (cfg.accel_tier === 'near_lossless') {
+    parts.push('--accel-tier near_lossless');
   }
   if (cfg.enable_pytorch_dryrun) {
     parts.push('--enable-pytorch-dryrun');
@@ -259,6 +266,18 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
   }
   if (cfg.workers > 0) {
     parts.push(`--workers ${cfg.workers}`);
+  }
+  if (cfg.backend_serial) {
+    parts.push('--backend-serial');
+  }
+  if (cfg.steady_early_stop) {
+    parts.push('--steady-early-stop');
+  }
+  if (cfg.adaptive_xcd_scale && cfg.adaptive_xcd_scale !== 1) {
+    parts.push(`--adaptive-xcd-scale ${cfg.adaptive_xcd_scale}`);
+  }
+  if (cfg.fast_window_mult !== undefined && cfg.fast_window_mult > 1.0) {
+    parts.push(`--fast-window ${Number(cfg.fast_window_mult.toFixed(3))}`);
   }
 
   return parts.join(' ');
@@ -458,6 +477,18 @@ export function parseOrchestratorCli(
     }
     if (flag === '--no-full-grid') {
       next.lockstep_full_grid = false;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--backend-serial') {
+      next.backend_serial = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--steady-early-stop') {
+      next.steady_early_stop = true;
       appliedFlags.push(flag);
       i += 1;
       continue;
@@ -770,6 +801,34 @@ export function parseOrchestratorCli(
         next.rocprofv3_csv = val;
         appliedFlags.push(flag);
         break;
+      case '--sglang-src':
+        next.sglang_src = val;
+        appliedFlags.push(flag);
+        break;
+      case '--accel-tier': {
+        const t = val.toLowerCase() as AccelTier;
+        if (t === 'zero_loss' || t === 'near_lossless') {
+          next.accel_tier = t;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--adaptive-xcd-scale': {
+        const n = Number.parseInt(val, 10);
+        if (n === 1 || n === 2 || n === 4 || n === 8) {
+          next.adaptive_xcd_scale = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--fast-window': {
+        const n = Number.parseFloat(val);
+        if (Number.isFinite(n) && n >= 1.0 && n <= 2.0) {
+          next.fast_window_mult = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
       case '--dryrun-pack-dir':
         next.dryrun_pack_dir = val;
         appliedFlags.push(flag);
@@ -919,8 +978,199 @@ export function formatL1Cli(req: L1MicroarchRequest): string {
   if (req.atomic_if_exec && req.atomic_if_exec > 0) extras.push(`--atomic-if-exec ${req.atomic_if_exec}`);
   if (req.coarse_granularity) extras.push('--coarse-granularity 1');
   if (req.sdma_doorbell && req.sdma_doorbell > 0) extras.push(`--sdma-doorbell ${req.sdma_doorbell}`);
+  if (req.backend_serial) extras.push('--backend-serial');
+  if (req.steady_early_stop) extras.push('--steady-early-stop');
+  if (req.adaptive_xcd_scale && req.adaptive_xcd_scale !== 1) {
+    extras.push(`--adaptive-xcd-scale ${req.adaptive_xcd_scale}`);
+  }
+  if (req.fast_window_mult !== undefined && req.fast_window_mult > 1.0) {
+    extras.push(`--fast-window ${Number(req.fast_window_mult.toFixed(3))}`);
+  }
   if (extras.length > 0) parts.push('--extra', ...extras);
   return parts.join(' ');
+}
+
+export interface ParsedL1CliResult {
+  config: L1MicroarchRequest;
+  appliedFlags: string[];
+  unknownTokens: string[];
+}
+
+/**
+ * Parse a `python3 -m modules.microarch.python.cli ...` string onto a base L1MicroarchRequest.
+ */
+export function parseL1Cli(rawCli: string, base: L1MicroarchRequest): ParsedL1CliResult {
+  const tokens = tokenizeCli(rawCli.trim());
+  const next: L1MicroarchRequest = { ...base };
+  const appliedFlags: string[] = [];
+  const unknownTokens: string[] = [];
+
+  let i = 0;
+  while (i < tokens.length && !tokens[i].startsWith('--')) {
+    if (tokens[i] === '-m') {
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+
+  const readVal = (idx: number): [string | null, number] => {
+    const tok = tokens[idx];
+    const eq = tok.indexOf('=');
+    if (eq > 0) return [tok.slice(eq + 1), idx + 1];
+    if (idx + 1 < tokens.length && !tokens[idx + 1].startsWith('--')) {
+      return [tokens[idx + 1], idx + 2];
+    }
+    return [null, idx + 1];
+  };
+
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    const flag = tok.includes('=') ? tok.slice(0, tok.indexOf('=')) : tok;
+
+    if (flag === '--extra' || flag === '--analyze') {
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--no-cal') {
+      next.no_cal = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--compare-modes') {
+      next.compare_modes = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--backend-serial') {
+      next.backend_serial = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--steady-early-stop') {
+      next.steady_early_stop = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+
+    const [val, nextIdx] = readVal(i);
+    i = nextIdx;
+    if (val === null) {
+      unknownTokens.push(tok);
+      continue;
+    }
+
+    switch (flag) {
+      case '--mode':
+        if (val === 'fast' || val === 'cycle') {
+          next.mode = val;
+          appliedFlags.push(flag);
+        }
+        break;
+      case '--arch':
+        next.arch = val;
+        appliedFlags.push(flag);
+        break;
+      case '--workload':
+        next.workload = val;
+        appliedFlags.push(flag);
+        break;
+      case '--trace':
+        next.trace = val;
+        appliedFlags.push(flag);
+        break;
+      case '--threads': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 0) {
+          next.threads = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--cal-file':
+        next.cal_file = val;
+        appliedFlags.push(flag);
+        break;
+      case '--fabric-topology-arch':
+        next.fabric_topology_enabled = true;
+        next.fabric_topology_arch = val;
+        appliedFlags.push(flag);
+        break;
+      case '--fabric-topology-gpus': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 2) {
+          next.fabric_topology_enabled = true;
+          next.fabric_topology_gpus = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--fabric-dcqcn':
+        next.fabric_dcqcn = val === '1' || val.toLowerCase() === 'true';
+        appliedFlags.push(flag);
+        break;
+      case '--fabric-pfc':
+        next.fabric_pfc = val === '1' || val.toLowerCase() === 'true';
+        appliedFlags.push(flag);
+        break;
+      case '--atomic-if-exec': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 0) {
+          next.atomic_if_exec = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--coarse-granularity':
+        next.coarse_granularity = val === '1' || val.toLowerCase() === 'true';
+        appliedFlags.push(flag);
+        break;
+      case '--sdma-doorbell': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 0) {
+          next.sdma_doorbell = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--htr-memio-out':
+        next.run_htr_memio = true;
+        appliedFlags.push(flag);
+        break;
+      case '--adaptive-xcd-scale': {
+        const n = Number.parseInt(val, 10);
+        if (n === 1 || n === 2 || n === 4 || n === 8) {
+          next.adaptive_xcd_scale = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--fast-window': {
+        const n = Number.parseFloat(val);
+        if (Number.isFinite(n) && n >= 1.0 && n <= 2.0) {
+          next.fast_window_mult = n;
+          appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--backend':
+        if (val === 'cpu') {
+          next.backend = 'cpu';
+          appliedFlags.push(flag);
+        }
+        break;
+      default:
+        unknownTokens.push(`${flag} ${val}`);
+        break;
+    }
+  }
+
+  return { config: next, appliedFlags, unknownTokens };
 }
 
 export function formatL2Cli(req: L2KernelRequest): string {
@@ -979,6 +1229,7 @@ export function formatL3Cli(req: L3FrameworkRequest): string {
   if (req.from_docker.trim()) parts.push(`--from-docker ${shellQuote(req.from_docker.trim())}`);
   if (req.from_rootfs.trim()) parts.push(`--from-rootfs ${shellQuote(req.from_rootfs.trim())}`);
   if (req.rocprofv3_csv.trim()) parts.push(`--rocprofv3-csv ${shellQuote(req.rocprofv3_csv.trim())}`);
+  if (req.sglang_src?.trim()) parts.push(`--sglang-src ${shellQuote(req.sglang_src.trim())}`);
   if (req.enable_pytorch_dryrun) parts.push('--enable-pytorch-dryrun');
   if (req.manifest_path.trim()) parts.push(`--manifest ${shellQuote(req.manifest_path.trim())}`);
   if (req.compare_modes) parts.push('--compare-modes');

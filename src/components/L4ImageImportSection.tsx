@@ -1,17 +1,24 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   Download,
+  Loader2,
   RefreshCw,
   Upload,
   Wrench,
 } from 'lucide-react';
-import type { ImageCatalogSummary, ImagePreflightReport, SimulationRequest } from '../types';
+import type {
+  ImageCatalogSummary,
+  ImageCatalogV2Summary,
+  ImagePreflightReport,
+  SimulationRequest,
+} from '../types';
 import { triggerBlobDownload } from '../utils/download';
 import { DEFAULT_ROCM_IMAGE_REF } from '../utils/imagePreflight';
 import {
@@ -60,7 +67,11 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [uploadMsg, setUploadMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [upgradingV2, setUpgradingV2] = useState(false);
+  const [upgradeMsg, setUpgradeMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [showTier1Cmd, setShowTier1Cmd] = useState(false);
+  const [tier1Framework, setTier1Framework] = useState<'auto' | 'sglang' | 'vllm'>('auto');
+  const [tier1GpuBackend, setTier1GpuBackend] = useState<'auto' | 'amdgcn' | 'cuda'>('auto');
   const [showTier2Wizard, setShowTier2Wizard] = useState(false);
   const [copiedTier1, setCopiedTier1] = useState(false);
   const [copiedTier2, setCopiedTier2] = useState(false);
@@ -88,9 +99,60 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
 
   const userCatalogs = imageCatalogs.filter((c) => !c.is_builtin);
   const activeCatalog = userCatalogs.find((c) => c.catalog_id === activeCatalogId) ?? null;
+  const activeIsV2 = activeCatalog?.schema === 'hsim.image_catalog.v2';
+  const activeV2Summary: ImageCatalogV2Summary | null = activeCatalog?.v2_summary ?? null;
   const effArch = targetArch.toLowerCase().includes('950') || targetArch.toLowerCase().includes('355') || targetArch.toLowerCase().includes('350')
     ? 'gfx950'
     : 'gfx942';
+
+  useEffect(() => {
+    setUpgradeMsg(null);
+  }, [activeCatalogId]);
+
+  const handleUpgradeToV2 = async () => {
+    if (!activeCatalog || upgradingV2 || disabled) return;
+    setUpgradingV2(true);
+    setUpgradeMsg(null);
+    try {
+      const bodyPayload: Record<string, string> = {};
+      if (config.sglang_src?.trim()) {
+        bodyPayload.sglang_src = config.sglang_src.trim();
+      }
+      const resp = await fetch(
+        `/api/image-catalogs/${encodeURIComponent(activeCatalog.catalog_id)}/upgrade-v2`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload),
+        }
+      );
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg =
+          typeof data?.error === 'string'
+            ? data.error
+            : `升级至 v2 失败 (HTTP ${resp.status})`;
+        setUpgradeMsg({ ok: false, text: msg });
+        return;
+      }
+      const domains = data?.catalog?.v2_summary?.domains_populated;
+      setUpgradeMsg({
+        ok: true,
+        text: `已将「${activeCatalog.catalog_id}」升级至 hsim.image_catalog.v2${
+          typeof domains === 'number' ? `（已填充 ${domains}/6 个语义域）` : ''
+        }。`,
+      });
+      onRefreshCatalogs();
+      onRefreshPreflight();
+    } catch (err) {
+      setUpgradeMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : '升级至 v2 失败',
+      });
+    } finally {
+      setUpgradingV2(false);
+    }
+  };
   // L4 workload is the default parameter source for the extractor; manual CLI flags win.
   const l4Workload = Object.fromEntries(
     Object.entries({
@@ -115,7 +177,17 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
       'application/json;charset=utf-8'
     );
   };
-  const tier1Cmd = `python3 hsim_image_ingest.py image-ingest --image ${DEFAULT_ROCM_IMAGE_REF} --from-l4 l4_workload.json --arch ${effArch} --pack-mode curated --max-co-mb 512 --out sglang_${effArch}_catalog.tar.gz`;
+  const tier1Flags = [
+    `--image ${DEFAULT_ROCM_IMAGE_REF}`,
+    `--from-l4 l4_workload.json`,
+    `--arch ${effArch}`,
+    tier1Framework !== 'auto' ? `--framework ${tier1Framework}` : '',
+    tier1GpuBackend !== 'auto' ? `--gpu-backend ${tier1GpuBackend}` : '',
+    `--pack-mode curated`,
+    `--max-co-mb 512`,
+    `--out ${tier1Framework === 'auto' ? 'sglang' : tier1Framework}_${effArch}_catalog.tar.gz`,
+  ].filter(Boolean);
+  const tier1Cmd = `python3 hsim_image_ingest.py image-ingest ${tier1Flags.join(' ')}`;
 
   const uploadArchive = async (file: File, mergeTargetId?: string) => {
     setUploading(true);
@@ -173,7 +245,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
           <input
             ref={tier1FileRef}
             type="file"
-            accept=".tar.gz,.tgz,.zip,.json,.co,.hsaco"
+            accept=".tar.gz,.tgz,.zip,.json,.co,.hsaco,.htr,.htrb"
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -237,17 +309,45 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
             </option>
             {userCatalogs.map((c) => (
               <option key={c.catalog_id} value={c.catalog_id}>
-                {c.catalog_id} · {c.gfx_arch} · {c.stats?.packed_co_binaries ?? 0} .co ({c.image_ref})
+                [{c.schema === 'hsim.image_catalog.v2' ? 'v2' : 'v1'}] {c.catalog_id} · {c.gfx_arch} · {c.stats?.packed_co_binaries ?? 0} .co ({c.image_ref})
               </option>
             ))}
           </select>
         </div>
 
-        <div className="md:col-span-4 flex items-center justify-between md:justify-end gap-2 text-[11px] text-slate-600">
+        <div className="md:col-span-4 flex flex-wrap items-center justify-between md:justify-end gap-1.5 text-[11px] text-slate-600">
           {activeCatalog ? (
-            <span className="font-mono tabular-nums truncate">
-              {activeCatalog.framework} · {activeCatalog.gfx_arch} · {activeCatalog.stats?.packed_co_binaries ?? 0} .co
-            </span>
+            <>
+              <span
+                data-testid="l4-catalog-schema-badge"
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold border shrink-0 ${
+                  activeIsV2
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}
+              >
+                {activeIsV2 ? 'v2' : 'v1'}
+              </span>
+              {!activeIsV2 && (
+                <button
+                  type="button"
+                  data-testid="l4-upgrade-v2-btn"
+                  disabled={upgradingV2 || disabled}
+                  onClick={() => void handleUpgradeToV2()}
+                  className="h-6 px-2 inline-flex items-center gap-1 text-[10px] font-medium text-amber-950 bg-amber-100 hover:bg-amber-200 disabled:opacity-50 border border-amber-300 rounded whitespace-nowrap shrink-0"
+                >
+                  {upgradingV2 ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <ArrowUpCircle className="w-3 h-3" />
+                  )}
+                  {upgradingV2 ? '升级中...' : '升级至 v2'}
+                </button>
+              )}
+              <span className="font-mono tabular-nums truncate">
+                {activeCatalog.framework} · {activeCatalog.gfx_arch} · {activeCatalog.stats?.packed_co_binaries ?? 0} .co
+              </span>
+            </>
           ) : (
             <span className="text-amber-700 font-medium">
               {'未导入镜像'}
@@ -267,9 +367,140 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
         </div>
       </div>
 
+      {/* Upgrade-to-v2 feedback banner */}
+      {upgradeMsg && (
+        <div
+          data-testid="l4-upgrade-v2-msg"
+          className={`text-xs px-3 py-2 rounded-md border ${
+            upgradeMsg.ok
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-rose-50 border-rose-200 text-rose-900'
+          }`}
+        >
+          {upgradeMsg.text}
+        </div>
+      )}
+
+      {/* 6-Domain image_catalog v2 Coverage Strip */}
+      {activeCatalog && activeV2Summary && (
+        <div
+          data-testid="l4-v2-coverage-strip"
+          className="p-2.5 bg-white border border-slate-200 rounded-md space-y-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="font-semibold text-slate-800">
+              {'image_catalog v2 六域覆盖摘要'}
+            </span>
+            <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+              {activeV2Summary.domains_populated}/6 域已填充
+              {activeV2Summary.gpu_backend ? ` · ${activeV2Summary.gpu_backend}` : ''}
+              {activeV2Summary.extraction_disclosures?.count
+                ? ` · ${activeV2Summary.extraction_disclosures.count} disclosures`
+                : ''}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 text-[10px]">
+            {[
+              {
+                label: 'Memory Regions',
+                present: activeV2Summary.memory_topology.present,
+                detail: `${activeV2Summary.memory_topology.regions_count} regions`,
+              },
+              {
+                label: 'Comm/SDMA',
+                present: activeV2Summary.comm_micro_mechanisms.present,
+                detail: activeV2Summary.comm_micro_mechanisms.present
+                  ? activeV2Summary.comm_micro_mechanisms.sdma_enabled_default
+                    ? `SDMA×${activeV2Summary.comm_micro_mechanisms.sdma_engines_per_gpu ?? '?'}`
+                    : activeV2Summary.comm_micro_mechanisms.sharp_supported
+                      ? 'SHARP'
+                      : 'ready'
+                  : 'missing',
+              },
+              {
+                label: 'Stream DAG',
+                present: activeV2Summary.stream_event_graph.present,
+                detail: activeV2Summary.stream_event_graph.present
+                  ? `${activeV2Summary.stream_event_graph.streams_count}s/${activeV2Summary.stream_event_graph.nodes_count}n${
+                      activeV2Summary.stream_event_graph.dag_acyclic ? ' ✓' : ' !'
+                    }`
+                  : 'missing',
+              },
+              {
+                label: 'Geometry',
+                present: activeV2Summary.kernel_geometry_v2.present,
+                detail: `${activeV2Summary.kernel_geometry_v2.count} ops`,
+              },
+              {
+                label: 'Mem Patterns',
+                present: activeV2Summary.memory_patterns.present,
+                detail: `${activeV2Summary.memory_patterns.count} ops`,
+              },
+              {
+                label: 'Capture Buckets',
+                present: activeV2Summary.graph_capture_and_jit.present,
+                detail: activeV2Summary.graph_capture_and_jit.present
+                  ? `${activeV2Summary.graph_capture_and_jit.capture_buckets_count}${
+                      activeV2Summary.graph_capture_and_jit.capture_buckets_max
+                        ? ` (≤${activeV2Summary.graph_capture_and_jit.capture_buckets_max})`
+                        : ''
+                    }`
+                  : 'missing',
+              },
+            ].map((d) => (
+              <div
+                key={d.label}
+                className={`px-2 py-1.5 rounded border font-mono ${
+                  d.present
+                    ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                    : 'bg-slate-50 border-slate-200 text-slate-400'
+                }`}
+              >
+                <div className="font-sans font-medium truncate text-[10px]">
+                  {d.label}
+                </div>
+                <div className="tabular-nums truncate mt-0.5">{d.detail}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Tier-1 CLI helper */}
       {showTier1Cmd && (
-        <div className="space-y-1.5">
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-700">
+            <label className="inline-flex items-center gap-1.5">
+              <span className="font-mono text-[10px] text-slate-500">--framework</span>
+              <select
+                data-testid="l4-tier1-framework-select"
+                value={tier1Framework}
+                onChange={(e) =>
+                  setTier1Framework(e.target.value as 'auto' | 'sglang' | 'vllm')
+                }
+                className="h-7 px-2 text-xs font-mono bg-white border border-slate-300 rounded text-slate-900"
+              >
+                <option value="auto">auto</option>
+                <option value="sglang">sglang</option>
+                <option value="vllm">vllm</option>
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <span className="font-mono text-[10px] text-slate-500">--gpu-backend</span>
+              <select
+                data-testid="l4-tier1-gpu-backend-select"
+                value={tier1GpuBackend}
+                onChange={(e) =>
+                  setTier1GpuBackend(e.target.value as 'auto' | 'amdgcn' | 'cuda')
+                }
+                className="h-7 px-2 text-xs font-mono bg-white border border-slate-300 rounded text-slate-900"
+              >
+                <option value="auto">auto</option>
+                <option value="amdgcn">amdgcn</option>
+                <option value="cuda">cuda</option>
+              </select>
+            </label>
+          </div>
           <div className="p-2.5 bg-slate-900 text-slate-100 rounded-md flex items-center justify-between gap-2 text-[11px] font-mono">
             <code className="overflow-x-auto whitespace-nowrap">{tier1Cmd}</code>
             <button
@@ -286,7 +517,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
             </button>
           </div>
           <p className="text-[10px] text-slate-500">
-            {'请先导出 l4_workload.json。L4 负载为默认参数来源；命令行手动参数（如 --parallel tp8）优先级最高。'}
+            {'请先导出 l4_workload.json。L4 负载为默认参数来源；命令行手动参数（如 --parallel tp8）优先级最高。归档包（.tar.gz/.tgz/.zip）内可包含 .htr/.htrb 二进制 trace。'}
           </p>
         </div>
       )}
@@ -513,7 +744,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
                 <input
                   ref={tier2FileRef}
                   type="file"
-                  accept=".tar.gz,.tgz,.zip,.json,.co,.hsaco"
+                  accept=".tar.gz,.tgz,.zip,.json,.co,.hsaco,.htr,.htrb"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];

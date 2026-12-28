@@ -1,4 +1,100 @@
 export type LayerMode = 'fast' | 'cycle';
+export type AccelTier = 'zero_loss' | 'near_lossless';
+
+export interface ExecutionDisclosureEntry {
+  schema?: string;
+  stage: 'L4' | 'L3' | 'L2' | 'L1' | string;
+  code: string;
+  kind?: string;
+  severity: 'critical' | 'major' | 'info' | string;
+  direction?: 'optimistic' | 'pessimistic' | 'uncertain' | string;
+  detail: string;
+  summary?: string;
+  affects?: string[];
+  quantification?: Record<string, unknown>;
+  source?: string;
+}
+
+export interface ExecutionDisclosuresPayload {
+  schema?: string;
+  count: number;
+  stages_disclosed?: string[];
+  by_stage?: Record<string, number>;
+  by_kind?: Record<string, number>;
+  by_severity?: Record<string, number>;
+  by_direction?: Record<string, number>;
+  g3_sensitivity_envelope?: Record<string, unknown>;
+  entries: ExecutionDisclosureEntry[];
+}
+
+export interface ImageCatalogV2Summary {
+  schema?: string;
+  gpu_backend?: string;
+  memory_topology: {
+    present: boolean;
+    regions_count: number;
+    domains: string[];
+  };
+  comm_micro_mechanisms: {
+    present: boolean;
+    sdma_enabled_default?: boolean;
+    sdma_engines_per_gpu?: number;
+    sdma_min_bytes_threshold?: number;
+    ar_one_to_two_stage_threshold_bytes?: number;
+    ar_quick_reduce_threshold_bytes?: number;
+    ar_quick_reduce_modes?: string[];
+    sharp_supported?: boolean;
+    ll_max_bytes?: number;
+    ll128_max_bytes?: number;
+  };
+  stream_event_graph: {
+    present: boolean;
+    streams_count: number;
+    stream_names: string[];
+    nodes_count: number;
+    concurrent_pairs_count: number;
+    dag_acyclic: boolean;
+    overlap_summary: {
+      shared_expert_alt_stream?: boolean;
+      tbo_enabled?: boolean;
+      sbo_enabled?: boolean;
+      pd_kv_layer_push?: boolean;
+    };
+  };
+  kernel_geometry_v2: {
+    present: boolean;
+    count: number;
+    waves_nonzero_entries: number;
+    agpr_nonzero_entries: number;
+    private_bytes_nonzero_entries: number;
+    xcd_swizzle_entries: number;
+    scheduling_modes: Record<string, number>;
+    limiting_factors: Record<string, number>;
+  };
+  memory_patterns: {
+    present: boolean;
+    count: number;
+    weight_preshuffle_count: number;
+    gather_or_moe_count: number;
+    kv_or_mla_count: number;
+    lds_xor_swizzle_count: number;
+    roles_covered: number;
+  };
+  graph_capture_and_jit: {
+    present: boolean;
+    capture_mode: string | null;
+    capture_buckets_count: number;
+    capture_buckets_max: number | null;
+    jit_inventory_count: number;
+    pad_strategy: string | null;
+    fusion_passes?: Record<string, unknown>;
+  };
+  extraction_disclosures: {
+    present: boolean;
+    count: number;
+  };
+  domains_populated: number;
+}
 
 export interface ModuleModes {
   framework_graph: LayerMode;
@@ -149,6 +245,9 @@ export interface SweepPoint {
   recomputed_tokens: number;
   prefix_eviction_misses?: number;
   peak_kv_pct: number;
+  max_active_seqs?: number;
+  graph_replay_steps?: number;
+  eager_fallback_steps?: number;
   dp_imbalance_ratio: number;
   avg_comm_share_pct: number;
   serving_mode: string;
@@ -487,6 +586,7 @@ export interface E2EPipelineReport {
   };
   total_elapsed_s: number;
   schema_version?: string;
+  execution_disclosures?: ExecutionDisclosuresPayload | ExecutionDisclosureEntry[];
 }
 
 export type InputSourceMode = 'public' | 'custom';
@@ -838,6 +938,7 @@ export interface SimulationRequest {
   from_docker: string;
   from_rootfs: string;
   rocprofv3_csv: string;
+  sglang_src?: string;
   dryrun_pack_dir?: string;
   enable_pytorch_dryrun: boolean;
 
@@ -870,6 +971,12 @@ export interface SimulationRequest {
   no_cal: boolean;
   threads: number;
   workers: number;
+  accel_tier?: AccelTier;
+  persistent_cache_enabled?: boolean;
+  backend_serial?: boolean;
+  steady_early_stop?: boolean;
+  adaptive_xcd_scale?: 1 | 2 | 4 | 8;
+  fast_window_mult?: number;
 
   // L4 Serving Workload & PD Disaggregation (R-07)
   workload_mode: WorkloadMode;
@@ -1375,6 +1482,11 @@ export interface L1MicroarchRequest {
   coarse_granularity?: boolean;
   sdma_doorbell?: number;
   run_htr_memio?: boolean;
+  // Z2/Z3 reference & Layer 2 opt-in controllers (default OFF)
+  backend_serial?: boolean;
+  steady_early_stop?: boolean;
+  adaptive_xcd_scale?: 1 | 2 | 4 | 8;
+  fast_window_mult?: number;
 }
 
 export interface L1FabricLinkTelemetry {
@@ -1734,6 +1846,7 @@ export interface L3FrameworkRequest {
   from_docker: string;
   from_rootfs: string;
   rocprofv3_csv: string;
+  sglang_src?: string;
   enable_pytorch_dryrun: boolean;
   manifest_path: string;
   compare_modes: boolean;
@@ -1799,6 +1912,9 @@ export interface CompareRequest {
   prefix_hit_rate?: number;
   threads?: number;
   workers?: number;
+  accel_tier?: AccelTier;
+  sglang_src?: string;
+  persistent_cache_enabled?: boolean;
   modes_a: ModuleModes;
   modes_b: ModuleModes;
   label_a: string;
@@ -2264,6 +2380,8 @@ export interface KernelStoreEntryDto {
 
 export interface ImageCatalogSummary {
   schema?: string;
+  compat_schemas?: string[];
+  gpu_backend?: string;
   pack_kind?: string;
   catalog_id: string;
   image_ref: string;
@@ -2278,6 +2396,7 @@ export interface ImageCatalogSummary {
   server_args_count?: number;
   is_builtin?: boolean;
   extractor_version?: string;
+  v2_summary?: ImageCatalogV2Summary;
   model_spec?: Record<string, unknown> | null;
   l4_workload?: Record<string, unknown> | null;
   parallel_binding?: {

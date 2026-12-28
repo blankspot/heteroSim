@@ -348,8 +348,15 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (blocking || loading) return;
-    onRun(config);
+    onRun({
+      ...config,
+      accel_tier: config.accel_tier ?? 'zero_loss',
+      sglang_src: config.sglang_src ?? '',
+      persistent_cache_enabled: config.persistent_cache_enabled ?? false,
+    });
   };
+
+  const activeAccelTier = config.accel_tier ?? 'zero_loss';
 
   const issueCountForTab = (tab: ConfigLayerTab) =>
     issues.filter(
@@ -368,8 +375,18 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
       {/* Panel Header */}
       <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+          <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2 flex-wrap">
             <span>{'4 层参数配置控制台 (L4–L1)'}</span>
+            <span
+              data-testid="config-header-accel-tier-badge"
+              className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold border ${
+                activeAccelTier === 'near_lossless'
+                  ? 'bg-amber-50 text-amber-800 border-amber-300'
+                  : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              }`}
+            >
+              {activeAccelTier}
+            </span>
             {loading && (
               <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700">
                 <Lock className="w-3 h-3" />
@@ -1166,6 +1183,20 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 </div>
               </div>
               <div className="grid grid-cols-1 gap-2.5 pt-2 border-t border-slate-100">
+                <div>
+                  <label htmlFor="l3-sglang-src" className="block text-xs font-medium text-slate-700 mb-1">
+                    SGLang 源码路径 (<code className="font-mono text-[11px]">--sglang-src</code>)
+                  </label>
+                  <input
+                    id="l3-sglang-src"
+                    data-testid="l3-sglang-src-input"
+                    type="text"
+                    value={config.sglang_src ?? ''}
+                    onChange={(e) => onConfigChange({ ...config, sglang_src: e.target.value })}
+                    placeholder="可选：SGLang srt 源码包 (.tar.gz) 或目录，启用 L3 符号执行与多流追踪"
+                    className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  />
+                </div>
                 <div>
                   <label htmlFor="l3-dryrun-pack" className="block text-xs font-medium text-slate-700 mb-1">
                     Offline Dry-Run Pack Dir (<code className="font-mono text-[11px]">--dryrun-pack-dir</code>)
