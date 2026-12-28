@@ -186,14 +186,12 @@ struct Config {
   int remote_lat_stats = 0;     // 1 = record remote request latency distribution P50/P99/Max
   int zero_io_limit = 0;        // 1 = extreme self-check: zero fabric/HBM/IC delay
   int force_peer_local = 0;     // 1 = ablation self-check: rewrite peer accesses to local GPU
-  // ---- P0-3 explicit transport domain timing (used when --fabric-topology is absent for rdma, or always for host/sharp)
+  // ---- P0-3 explicit transport domain timing (used when --fabric-topology is absent for rdma, or always for host)
   int fabric_topo_en = 0;       // 1 when TopologyFabric route table handles inter-node RDMA
   int rdma_lat = 4200;          // ~2.0 us one-way inter-node RDMA fabric latency @ 2.1 GHz
   int rdma_line_cyc = 6;        // serialized line occupancy per 128B RDMA transfer
   int host_pcie_lat = 1800;     // ~860 ns one-way PCIe Gen5 host pinned latency @ 2.1 GHz
   int host_pcie_line_cyc = 5;   // serialized line occupancy per 128B PCIe Gen5 transfer
-  int sharp_lat = 1400;         // ~670 ns one-way switch in-network SHARP reduction latency
-  int sharp_line_cyc = 3;       // serialized line occupancy per 128B SHARP reduction
   double freq_ghz = 2.1;
   // ---- v2.0 HeteroSim-Cycle (gem5 / GPGPU-Sim parity) knobs (0 = off = exact v1.8 fast mode)
   bool backend_serial = false;  // true = force serial CpuBackend::advance (for A/B bit-exact checks)
@@ -335,7 +333,7 @@ enum ExecFlags : uint8_t {
   EXEC_DIV = 1u << 0,      // divergent branch
   EXEC_RECONV = 1u << 1,   // reconverge point
   EXEC_VC_BULK = 1u << 2,  // 0 = VC_LATENCY (decode/sync), 1 = VC_BULK (SDMA/KV)
-  EXEC_DOM_SHIFT = 3u,     // bits 3..5 encode explicit MemDomain (0..5)
+  EXEC_DOM_SHIFT = 3u,     // bits 3..5 encode explicit MemDomain (0..4)
   EXEC_DOM_MASK = 0x7u << 3u,
 };
 
@@ -345,7 +343,6 @@ enum MemDomain : uint8_t {
   DOM_XGMI = 2,
   DOM_RDMA = 3,
   DOM_HOST = 4,
-  DOM_SHARP = 5,
 };
 
 struct AddrRegion {
@@ -732,7 +729,7 @@ HSIM_HD inline uint32_t gpu_of_cu(const Config& c, uint32_t cu) { return cu / (u
 HSIM_HD inline uint32_t home_gpu(const Config& c, uint64_t a) { return (uint32_t)((a >> c.gpu_shift) % (uint64_t)c.num_gpu); }
 HSIM_HD inline bool is_remote(const Config& c, const MemReq& r) {
   if (r.domain == DOM_LOCAL) return false;
-  if (r.domain == DOM_RDMA || r.domain == DOM_HOST || r.domain == DOM_SHARP) return true;
+  if (r.domain == DOM_RDMA || r.domain == DOM_HOST) return true;
   return home_gpu(c, r.addr) != gpu_of_cu(c, r.cu);
 }
 
@@ -740,11 +737,6 @@ HSIM_HD inline bool domain_link_override(const Config& c, uint8_t dom, uint32_t&
   if (dom == DOM_HOST) {
     prop_lat = (uint32_t)(c.host_pcie_lat > 0 ? c.host_pcie_lat : c.link_lat);
     burst = (uint32_t)(c.host_pcie_line_cyc > 0 ? c.host_pcie_line_cyc : c.link_burst);
-    return true;
-  }
-  if (dom == DOM_SHARP) {
-    prop_lat = (uint32_t)(c.sharp_lat > 0 ? c.sharp_lat : c.link_lat);
-    burst = (uint32_t)(c.sharp_line_cyc > 0 ? c.sharp_line_cyc : c.link_burst);
     return true;
   }
   if (dom == DOM_RDMA && !c.fabric_topo_en) {
@@ -1416,7 +1408,7 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
         break;
       }
       case ST_XGMI_REQ: {
-        // Explicit non-xGMI transport domain override (HOST/SHARP always; RDMA when TopologyFabric is absent).
+        // Explicit non-xGMI transport domain override (HOST always; RDMA when TopologyFabric is absent).
         uint32_t d_lat = 0u, d_burst = 0u;
         if (domain_link_override(c, r.domain, d_lat, d_burst)) {
           const bool scale_io = (r.kind != REQ_ATOMIC && r.io_scale_x16 > 16u);

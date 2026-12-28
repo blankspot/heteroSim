@@ -412,9 +412,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
                 detail: activeV2Summary.comm_micro_mechanisms.present
                   ? activeV2Summary.comm_micro_mechanisms.sdma_enabled_default
                     ? `SDMA×${activeV2Summary.comm_micro_mechanisms.sdma_engines_per_gpu ?? '?'}`
-                    : activeV2Summary.comm_micro_mechanisms.sharp_supported
-                      ? 'SHARP'
-                      : 'ready'
+                    : 'ready'
                   : 'missing',
               },
               {

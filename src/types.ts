@@ -43,7 +43,6 @@ export interface ImageCatalogV2Summary {
     ar_one_to_two_stage_threshold_bytes?: number;
     ar_quick_reduce_threshold_bytes?: number;
     ar_quick_reduce_modes?: string[];
-    sharp_supported?: boolean;
     ll_max_bytes?: number;
     ll128_max_bytes?: number;
   };
@@ -638,7 +637,6 @@ export type CollectiveAlgoOption =
   | 'ring'
   | 'tree'
   | 'halving_doubling'
-  | 'nvls_sharp'
   | 'alltoall_direct'
   | 'hierarchical';
 
@@ -711,8 +709,6 @@ export interface IoFabricConfig {
   dcqcn_enabled: boolean;
   pfc_enabled: boolean;
   ecn_max_prob: number;
-  in_network_reduction: boolean;
-  sharp_reduce_gbps: number;
   collective_algo: CollectiveAlgoOption;
   io_fidelity: 'flow' | 'packet';
   comm_compute_overlap: boolean;
@@ -1161,8 +1157,6 @@ export interface LockstepLayerSummary {
   unified_stage4e_comm?: boolean;
   xcd_io?: CommWindowV3XcdIo | null;
   warp_phases?: CommWindowV3WarpPhase[];
-  comm_window_v3_active?: boolean;
-  comm_window_v3?: CommWindowV3Report | null;
 }
 
 export interface CommWindowV3Anchor {
@@ -1387,13 +1381,9 @@ export interface LockstepLayerReport {
     mean_heuristic_l2_stripped_us?: number;
     mean_cross_kernel_hit_pct?: number;
     unified_stage4e_comm?: boolean;
-    comm_window_v3_active?: boolean;
-    comm_window_surface_builds?: number;
-    comm_window_surface_hits?: number;
   };
   xcd_io?: CommWindowV3XcdIo | null;
   warp_phases?: CommWindowV3WarpPhase[];
-  comm_window_v3?: CommWindowV3Report | null;
 }
 
 export interface MicroscopeReport {

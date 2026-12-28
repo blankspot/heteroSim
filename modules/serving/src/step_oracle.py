@@ -2461,7 +2461,6 @@ class HeteroSimStepOracle:
             # handles XCD->IOD queueing, MORI WarpSpec, MegaMoE fused FFN+Comm, L2/MALL residency,
             # multi-node topology, and --lockstep-full-grid with zero double-counting).
             lockstep_applied = False
-            comm_window_v3_applied = False
             lockstep_delta_us = 0.0
             lockstep_skew_us = 0.0
             lockstep_l2_hit_pct = 0.0
@@ -2495,7 +2494,6 @@ class HeteroSimStepOracle:
                         n_d=n_d,
                         n_m=n_m,
                         feedback=fb_4e,
-                        comm_window_active=False,
                     )
                     if adj_4e.get("applied"):
                         tot_proj = float(adj_4e["tot_proj"])
@@ -2665,7 +2663,6 @@ class HeteroSimStepOracle:
                 "l2_warm_saved_ms": round(tot_l2_saved_us / 1000.0, 4),
                 "multi_stream_saved_ms": round(tot_ms_saved_us / 1000.0, 4),
                 "lockstep_applied": lockstep_applied,
-                "comm_window_v3_applied": comm_window_v3_applied,
                 "lockstep_fallback_reason": lockstep_fallback_reason,
                 "lockstep_delta_ms": round(lockstep_delta_us / 1000.0, 4),
                 "lockstep_skew_ms": round(lockstep_skew_us / 1000.0, 4),

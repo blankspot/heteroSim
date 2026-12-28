@@ -40,7 +40,7 @@ def main(argv=None) -> int:
     ap.add_argument("--oracle-mode", default="cycle", choices=["cycle", "fast"], help="Layer 2 operator oracle mode")
     ap.add_argument("--microarch-mode", default="cycle", choices=["cycle", "fast"], help="Layer 1 microarch mode (when oracle-mode=cycle)")
     ap.add_argument("--io-mode", default="microarch", choices=["microarch", "scalar"], help="Collective IO fidelity (microarch|scalar)")
-    ap.add_argument("--io-algo", default="auto", help="Collective algorithm (auto, ring, tree, rhd, oneshot, twoshot, hierarchical, sharp, autotune)")
+    ap.add_argument("--io-algo", default="auto", help="Collective algorithm (auto, ring, tree, rhd, oneshot, twoshot, hierarchical, autotune)")
     ap.add_argument("--enable-cosim", action="store_true", help="Enable L1 compute+IO co-simulation overlap")
     ap.add_argument("--fabric-topology", action="store_true", help="Enable multi-hop fabric topology routing in L1-memio")
     ap.add_argument("--all-loops", action="store_true", help="Expand all loops in L2 cycle CFG extraction")

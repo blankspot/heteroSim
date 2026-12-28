@@ -107,7 +107,6 @@ def _empty_report(topology: SystemTopology, fidelity: str, compute_us: float, ov
             **meta, "io_makespan_us": 0.0, "num_flows": 0, "overlap": bool(overlap),
             "phase_completion_us": {}, "flow_summary": [], "topology": topology.name,
             "engine": "python", "cpp_fallback_reason": "",
-            "sharp": {"enabled": False, "reduce_links": 0},
         },
     )
     rep.validate()
@@ -190,7 +189,7 @@ class L2IoEngine:
         gpn = max(1, int(self.topology.gpus_per_node or 8))
         multi = len({int(p) // gpn for p in parts}) > 1
         if coll == "allreduce":
-            cands = ["hierarchical", "sharp", "rhd", "ring"] if multi else ["twoshot", "ring", "rhd", "tree", "oneshot"]
+            cands = ["hierarchical", "rhd", "ring"] if multi else ["twoshot", "ring", "rhd", "tree", "oneshot"]
         elif coll == "alltoall":
             cands = ["hierarchical", "direct"] if multi else ["direct"]
         elif coll in ("allgather", "reducescatter"):
@@ -442,8 +441,7 @@ class L2IoEngine:
                 k: v for k, v in comm_op.metadata.items()
                 if k in (
                     "dedup_gamma", "f_intra", "f_inter", "kv_chunk_bytes",
-                    "inter_algo", "in_network_reduction", "rhd_mode", "n_rails",
-                    "sharp_slots", "sharp_single_leaf",
+                    "inter_algo", "rhd_mode", "n_rails",
                 )
             },
             "topology": self.topology.name,
@@ -545,20 +543,6 @@ class L2IoEngine:
             row["utilization_pct"] = round(min(100.0, 100.0 * float(row.get("busy_us", 0.0)) / max(1e-9, io_total)), 2)
             link_metrics.append(row)
         link_metrics.sort(key=lambda x: (-float(x.get("busy_us", 0.0)), x["link_id"]))
-        sharp_links = [lm for lm in link_metrics if lm.get("kind") == "switch_reduce"]
-        _sharp_cfg = ((self.topology.metadata or {}).get("io_calibration", {}) or {}).get("sharp", {}) or {}
-        sharp_summary = {
-            "enabled": bool(sharp_links),
-            "switch_reduce_gbps": float(_sharp_cfg.get("reduce_gbps", 800.0) or 800.0),
-            "units_per_switch": max(1, int(_sharp_cfg.get("units_per_switch", 8) or 8)),
-            "buffer_bytes": int(_sharp_cfg.get("buffer_bytes", 4 * 1024 * 1024) or (4 * 1024 * 1024)),
-            "reduce_latency_us": float(_sharp_cfg.get("latency_us", 0.7) or 0.7),
-            "reduce_links": len(sharp_links),
-            "total_reduce_bytes": int(sum(lm.get("tx_bytes", 0) for lm in sharp_links)),
-            "reduce_credit_stalls": int(sum(lm.get("credit_stalls", 0) for lm in sharp_links)),
-            "reduce_queue_delay_sum_us": round(float(sum(lm.get("avg_queue_delay_us", 0.0) * max(1, lm.get("num_flows", 0)) for lm in sharp_links)), 6),
-            "max_utilization_pct": round(max((lm.get("utilization_pct", 0.0) for lm in sharp_links), default=0.0), 2),
-        }
         die_metrics = sorted(
             die_acc.values(),
             key=lambda x: (-(x["tx_bytes"] + x["rx_bytes"] + x["hbm_bytes"] + x["l2_bytes"]), x["die_id"]),
@@ -589,7 +573,6 @@ class L2IoEngine:
                 "overlap": bool(overlap),
                 "num_packets": int(packets_total),
                 "in_network_reduce_msgs": int(in_network_msgs_total),
-                "sharp": sharp_summary,
                 "packet_mode_fallback": bool(fallback_any),
                 "phase_completion_us": phase_done,
                 "flow_summary": flow_summary,
@@ -663,14 +646,6 @@ def format_io_report_markdown(res: Dict[str, Any], title: str = "L2-io / L1-memi
             lines.append(f"- **Autotune Warnings**: `{at['errors']}`")
         if at.get("cache_write_error"):
             lines.append(f"- **Autotune Cache Warning**: `{at['cache_write_error']}`")
-    sh = meta.get("sharp") or {}
-    if isinstance(sh, dict) and sh.get("enabled"):
-        lines.append(
-            f"- **SHARP Switch-Reduce**: `{sh.get('reduce_links', 0)}` unit links "
-            f"(`{sh.get('units_per_switch', 0)}` units/switch @ `{sh.get('switch_reduce_gbps', 0.0):.1f} GB/s`), "
-            f"bytes `{sh.get('total_reduce_bytes', 0)}`, credit stalls `{sh.get('reduce_credit_stalls', 0)}`, "
-            f"max util `{sh.get('max_utilization_pct', 0.0):.1f}%`"
-        )
     if meta.get("packet_mode_fallback"):
         lines.append("- **Packet fallback**: at least one phase exceeded `max_packets` and ran the flow-level model (see metadata.packet_mode_fallback_info per phase)")
     dc = meta.get("dcqcn") or {}

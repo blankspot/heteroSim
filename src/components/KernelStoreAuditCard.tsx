@@ -55,7 +55,7 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
               : comm.present
                 ? 'Active'
                 : '—',
-        detail: comm.sdma_enabled_default ? 'SDMA default' : comm.sharp_supported ? 'SHARP' : '—',
+        detail: comm.sdma_enabled_default ? 'SDMA default' : '—',
       },
       {
         key: 'stream_event_graph',

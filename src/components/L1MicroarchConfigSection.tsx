@@ -884,37 +884,6 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                 </select>
               </div>
             </div>
-
-            <div className="grid grid-cols-2 gap-2 items-center">
-              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={io.in_network_reduction}
-                  onChange={(e) =>
-                    updateIo({
-                      in_network_reduction: e.target.checked,
-                      sharp_reduce_gbps: e.target.checked
-                        ? Math.max(io.sharp_reduce_gbps || 0, Math.round(suAggUnidirGbs))
-                        : 0,
-                    })
-                  }
-                  className="rounded border-slate-300"
-                />
-                SHARP In-Network Reduction
-              </label>
-              <div>
-                <label htmlFor="io-sharp-bw" className="block text-[11px] text-slate-600 mb-0.5">SHARP BW (GB/s)</label>
-                <input
-                  id="io-sharp-bw"
-                  type="number"
-                  step={50}
-                  disabled={!io.in_network_reduction}
-                  value={io.sharp_reduce_gbps}
-                  onChange={(e) => updateIo({ sharp_reduce_gbps: safeFloat(e.target.value, 0) })}
-                  className="w-full h-8 px-2 text-xs font-mono bg-white disabled:bg-slate-50 border border-slate-300 rounded-md tabular-nums"
-                />
-              </div>
-            </div>
           </div>
 
           {/* Scale-Out & Collective Engine */}

@@ -45,7 +45,7 @@ def main(argv=None) -> int:
                     choices=["allreduce", "alltoall", "allgather", "reducescatter", "sendrecv", "broadcast", "barrier", "pd_kv_transfer"])
     ap.add_argument("--bytes", dest="msg_bytes", default="16M", help="Per-GPU payload size (K/M/G suffix supported)")
     ap.add_argument("--algo", default="auto",
-                    help="auto|autotune|oneshot|twoshot|ring|tree|rhd|hierarchical|sharp|direct|pairwise|flat")
+                    help="auto|autotune|oneshot|twoshot|ring|tree|rhd|hierarchical|direct|pairwise|flat")
     ap.add_argument("--autotune", action="store_true",
                     help="Runtime topology-aware algorithm selection (evaluates candidate algorithms for --objective)")
     ap.add_argument("--protocol", default="auto", choices=["auto", "xgmi", "rdma", "hybrid"])

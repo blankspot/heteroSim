@@ -27,6 +27,31 @@ from contracts import MicroarchMetrics, TraceJob, validate_mode
 MODULE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO_ROOT = os.path.dirname(os.path.dirname(MODULE_DIR))
 
+# Default per-operator / lockstep microarch simulation timeout (seconds).
+DEFAULT_OPERATOR_SIM_TIMEOUT_S = 7200
+
+
+class SimulationTimeoutError(RuntimeError):
+    """Raised when an L1/L2 operator or Stage 4e lockstep simulation exceeds timeout.
+
+    Callers MUST treat this as fatal and fail fast (no fallback, no negative cache retry).
+    """
+
+
+def resolve_operator_timeout_s(explicit_timeout: int | float | None = None, env_var: str = "HSIM_OP_TIMEOUT_S") -> int:
+    """Resolve effective operator simulation timeout in seconds (default 7200s)."""
+    env_val = os.environ.get(env_var, "").strip()
+    if env_val.isdigit() and int(env_val) > 0:
+        return int(env_val)
+    if env_var != "HSIM_OP_TIMEOUT_S":
+        common_val = os.environ.get("HSIM_OP_TIMEOUT_S", "").strip()
+        if common_val.isdigit() and int(common_val) > 0:
+            return int(common_val)
+    if explicit_timeout is not None and float(explicit_timeout) > 0:
+        return int(explicit_timeout)
+    return DEFAULT_OPERATOR_SIM_TIMEOUT_S
+
+
 # P0-4: content-addressed result cache. Threads never change simulated results (verified bit-exact
 # across 1/4/8 threads), so `--threads` is normalized in the key; every other token that names an
 # existing file contributes a content signature, so different traces/binaries/calibration never alias.

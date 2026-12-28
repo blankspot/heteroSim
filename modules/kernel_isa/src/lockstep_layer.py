@@ -148,7 +148,7 @@ def build_region_headers(
             "image_catalog 未提供 memory_topology.regions[]，回退到 canonical flat-VA REGION 默认域映射 (WEIGHT/ACT=local, SYMM/FLAG=xgmi)",
             severity="info",
             direction="uncertain",
-            affects=["memory_domain_attribution", "rdma_host_sharp_routing"],
+            affects=["memory_domain_attribution", "rdma_host_routing"],
             quantification={"region_count": len(lines)},
             source="lockstep_layer.build_region_headers",
         ))
@@ -1775,6 +1775,7 @@ def lift_real_co_for_lockstep(
     addr_tables: Optional[Any] = None,
     geometry: Optional[Dict[str, Any]] = None,
     k_tile_scale: Optional[float] = None,
+    cta_scale: float = 1.0,
 ) -> Dict[str, Any]:
     """Lift a real AMDGPU `.co` binary into a compact template-instantiated N-GPU `.htr` trace.
 
@@ -1996,10 +1997,13 @@ def lift_real_co_for_lockstep(
                         )
                         + "\n"
                     )
+                    eff_cta_scale = max(1.0, float(cta_scale or 1.0))
+                    virt_cta = int(round(cta * eff_cta_scale))
                     for w in range(eff_waves):
-                        # Keep input/output offsets deterministic across consecutive kernels for real L2/MALL reuse
-                        act_off = ((cta * eff_waves + w) * 4) * LINE_BYTES
-                        wt_off = ((cta * eff_waves + w) * 16) * LINE_BYTES
+                        # Scale virtual CTA index by cta_scale to preserve full L2/MALL working-set span
+                        # while keeping WG io_scale=1.0 so compute/memory ratio is undistorted.
+                        act_off = ((virt_cta * eff_waves + w) * 4) * LINE_BYTES
+                        wt_off = ((virt_cta * eff_waves + w) * 16) * LINE_BYTES
                         f.write(
                             f"  WAVE_FROM w_compute peer={r} off0=0x{act_off:x} "
                             f"off1=0x{act_off:x} off2=0x{wt_off:x}\n"
@@ -2020,6 +2024,7 @@ def lift_real_co_for_lockstep(
             "lifted_local_mem_ops": lifted_local_mem_ops,
             "per_rank_ctas": ctas_by_rank,
             "waves_per_cta": eff_waves,
+            "cta_scale": round(max(1.0, float(cta_scale or 1.0)), 4),
             "payload_bytes_per_rank": int(payload_bytes_per_rank),
             "normalized_loop_cbrs": normalized_loop_cbrs,
             "max_nested_loop_iters": DEFAULT_MAX_NESTED_LOOP_ITERS,
@@ -3596,6 +3601,23 @@ def resolve_lockstep_layer_plan(
     return [{"index": idx, "kind": _kind_for(idx)} for idx in indices]
 
 
+def _scale_compute_ctas_proportional(
+    raw_ctas: Sequence[int],
+    cap: int,
+) -> Tuple[List[int], float]:
+    """Scale per-rank compute CTAs uniformly so max(rank) <= cap while preserving skew ratio."""
+    raw = [max(1, int(v)) for v in raw_ctas]
+    if not raw:
+        return [], 1.0
+    mx = max(raw)
+    eff_cap = int(cap or 0)
+    if eff_cap <= 0 or mx <= eff_cap:
+        return raw, 1.0
+    cta_scale = float(mx) / float(eff_cap)
+    sim = [max(1, int(round(float(v) / cta_scale))) for v in raw]
+    return sim, cta_scale
+
+
 def build_default_layer_kernels(
     *,
     num_gpus: int,
@@ -3654,14 +3676,34 @@ def build_default_layer_kernels(
         ar_msg_bytes = msg_bytes
     ar_pattern = "allreduce_1stage" if ar_msg_bytes <= 512 * 1024 else "allreduce_2stage"
 
-    # Derive full-payload CTA counts per rank from problem geometry (optionally capped only if caller sets max_ctas_per_rank > 0)
+    # Derive full-payload CTA counts per rank from problem geometry.
+    # For compute kernels in non-full-grid mode, scale ALL ranks proportionally against
+    # eff_compute_cap (default max(64, xcds*8) CTAs/rank) so MoE skew ratio is preserved
+    # and L2/MALL working set + arrival skew are conserved without exploding to 10^5+ WGs.
+    # Comm kernels are NOT capped here unless caller explicitly sets max_ctas_per_rank > 0;
+    # they already use per-XCD representative CTAs + wire-conserving io_scale.
+    _eff_xcds_calc = _arch_to_microarch_preset(gpu_arch)[2]
+    eff_compute_cap = (
+        0
+        if full_grid
+        else (int(max_ctas_per_rank) if int(max_ctas_per_rank) > 0 else max(64, int(_eff_xcds_calc) * 8))
+    )
+
     def _clamp(v: int) -> int:
         v = max(1, int(v))
         return min(v, int(max_ctas_per_rank)) if int(max_ctas_per_rank) > 0 else v
 
-    base_gemm_ctas = _clamp(max(2, (batch_tokens * max(1, hidden_dim // 1024)) // max(1, R * 2)))
-    dense_ffn_ctas = _clamp(max(2, int(round(base_gemm_ctas * 1.5))))
-    base_mla_ctas = _clamp(max(2, (batch_tokens * 2) // max(1, R)))
+    def _scale_comp(raw_ctas: Sequence[int]) -> Tuple[List[int], float, List[int]]:
+        raw_list = [max(1, int(v)) for v in raw_ctas]
+        sim_list, sc = _scale_compute_ctas_proportional(raw_list, eff_compute_cap)
+        return sim_list, sc, raw_list
+
+    raw_base_gemm_ctas = max(2, (batch_tokens * max(1, hidden_dim // 1024)) // max(1, R * 2))
+    raw_dense_ffn_ctas = max(2, int(round(raw_base_gemm_ctas * 1.5)))
+    raw_base_mla_ctas = max(2, (batch_tokens * 2) // max(1, R))
+    base_gemm_ctas = _clamp(raw_base_gemm_ctas)
+    dense_ffn_ctas = _clamp(raw_dense_ffn_ctas)
+    base_mla_ctas = _clamp(raw_base_mla_ctas)
     base_comm_ctas = _clamp(max(2, int(math.ceil(msg_bytes / float(32 * 1024)))))
 
     # Resolve real per-rank MoE routing distribution & `R x R` peer traffic matrix.
@@ -3675,10 +3717,14 @@ def build_default_layer_kernels(
         routing_matrix=routing_matrix,
         routing_trace_path=routing_trace_path,
     )
-    moe_ctas_by_rank: List[int] = [
-        _clamp(max(1, int(round(base_gemm_ctas * float(_rt["per_rank_ratios"][r])))))
+    raw_moe_ctas_by_rank: List[int] = [
+        max(1, int(round(raw_base_gemm_ctas * float(_rt["per_rank_ratios"][r]))))
         for r in range(R)
     ]
+    moe_ctas_by_rank, moe_cta_scale, _ = _scale_comp(raw_moe_ctas_by_rank)
+    gemm_ctas_by_rank, gemm_cta_scale, raw_gemm_ctas_by_rank = _scale_comp([raw_base_gemm_ctas] * R)
+    dense_ffn_ctas_by_rank, dense_ffn_cta_scale, raw_dense_ffn_ctas_by_rank = _scale_comp([raw_dense_ffn_ctas] * R)
+    mla_ctas_by_rank, mla_cta_scale, raw_mla_ctas_by_rank = _scale_comp([raw_base_mla_ctas] * R)
     traffic_mat: List[List[float]] = list(_rt["src_dst_matrix"])
     _use_megamoe_fused = resolve_megamoe_fused_mode(gpu_arch, megamoe_fused, comm_backend)
     _k_info_hidden = compute_k_tile_sampling(hidden_dim, dtype)
@@ -3873,22 +3919,30 @@ def build_default_layer_kernels(
             co_source = "synthetic_fallback_no_image_kernel_for_role"
         if ot in ("fmoe", "fmoe_s2"):
             ctas = list(moe_ctas_by_rank)
+            full_ctas = list(raw_moe_ctas_by_rank)
+            c_scale = moe_cta_scale
             l_iter = loop_iters
             payload = msg_bytes * max(1, int(top_k))
         elif ot in ("mla_attn", "mla_absorb"):
-            ctas = [base_mla_ctas] * R
+            ctas = list(mla_ctas_by_rank)
+            full_ctas = list(raw_mla_ctas_by_rank)
+            c_scale = mla_cta_scale
             l_iter = loop_iters
             payload = msg_bytes
         elif ot in ("gemm", "bmm"):
-            ctas = [base_gemm_ctas] * R
+            ctas = list(gemm_ctas_by_rank)
+            full_ctas = list(raw_gemm_ctas_by_rank)
+            c_scale = gemm_cta_scale
             l_iter = loop_iters
             payload = msg_bytes
         elif ot == "topk":
-            ctas = [max(2, min(base_comm_ctas, max(2, int(batch_tokens) // 8)))] * R
+            raw_topk = max(2, min(max(2, int(math.ceil(msg_bytes / float(32 * 1024)))), max(2, int(batch_tokens) // 8)))
+            ctas, c_scale, full_ctas = _scale_comp([raw_topk] * R)
             l_iter = 1
             payload = msg_bytes
         else:
-            ctas = [base_comm_ctas] * R
+            raw_glue = max(2, int(math.ceil(msg_bytes / float(32 * 1024))))
+            ctas, c_scale, full_ctas = _scale_comp([raw_glue] * R)
             l_iter = 1
             payload = msg_bytes
         return {
@@ -3901,6 +3955,8 @@ def build_default_layer_kernels(
             "co_role": co_role,
             "op_type": ot,
             "per_rank_ctas": ctas,
+            "full_per_rank_ctas": full_ctas,
+            "cta_scale": round(c_scale, 4),
             "waves_per_cta": 2 if ot in ("gemm", "bmm", "mla_attn", "mla_absorb", "fmoe", "fmoe_s2") else 1,
             "loop_iters": l_iter,
             "input_va_base": in_v,
@@ -3951,7 +4007,9 @@ def build_default_layer_kernels(
             "layer_idx": l_idx,
             "layer_kind": l_kind,
             "co_path": gemm_co,
-            "per_rank_ctas": [base_gemm_ctas] * R,
+            "per_rank_ctas": list(gemm_ctas_by_rank),
+            "full_per_rank_ctas": list(raw_gemm_ctas_by_rank),
+            "cta_scale": round(gemm_cta_scale, 4),
             "waves_per_cta": 2,
             "loop_iters": loop_iters,
             "input_va_base": in0,
@@ -3967,7 +4025,9 @@ def build_default_layer_kernels(
             "layer_idx": l_idx,
             "layer_kind": l_kind,
             "co_path": mla_co,
-            "per_rank_ctas": [base_mla_ctas] * R,
+            "per_rank_ctas": list(mla_ctas_by_rank),
+            "full_per_rank_ctas": list(raw_mla_ctas_by_rank),
+            "cta_scale": round(mla_cta_scale, 4),
             "waves_per_cta": 2,
             "loop_iters": loop_iters,
             "input_va_base": in1,
@@ -4001,7 +4061,9 @@ def build_default_layer_kernels(
                     "layer_idx": l_idx,
                     "layer_kind": "dense",
                     "co_path": gemm_co,
-                    "per_rank_ctas": [dense_ffn_ctas] * R,
+                    "per_rank_ctas": list(dense_ffn_ctas_by_rank),
+                    "full_per_rank_ctas": list(raw_dense_ffn_ctas_by_rank),
+                    "cta_scale": round(dense_ffn_cta_scale, 4),
                     "waves_per_cta": 2,
                     "loop_iters": loop_iters,
                     "input_va_base": in3,
@@ -4015,7 +4077,9 @@ def build_default_layer_kernels(
                     "layer_idx": l_idx,
                     "layer_kind": "moe",
                     "co_path": moe_co,
-                    "per_rank_ctas": moe_ctas_by_rank,
+                    "per_rank_ctas": list(moe_ctas_by_rank),
+                    "full_per_rank_ctas": list(raw_moe_ctas_by_rank),
+                    "cta_scale": round(moe_cta_scale, 4),
                     "waves_per_cta": 2,
                     "loop_iters": loop_iters,
                     "input_va_base": in3,
@@ -4058,7 +4122,9 @@ def build_default_layer_kernels(
                 "layer_idx": l_idx,
                 "layer_kind": "dense",
                 "co_path": gemm_co,
-                "per_rank_ctas": [dense_ffn_ctas] * R,
+                "per_rank_ctas": list(dense_ffn_ctas_by_rank),
+                "full_per_rank_ctas": list(raw_dense_ffn_ctas_by_rank),
+                "cta_scale": round(dense_ffn_cta_scale, 4),
                 "waves_per_cta": 2,
                 "loop_iters": loop_iters,
                 "input_va_base": in3,
@@ -4135,7 +4201,9 @@ def build_default_layer_kernels(
                 "layer_idx": l_idx,
                 "layer_kind": "moe",
                 "co_path": moe_co,
-                "per_rank_ctas": moe_ctas_by_rank,
+                "per_rank_ctas": list(moe_ctas_by_rank),
+                "full_per_rank_ctas": list(raw_moe_ctas_by_rank),
+                "cta_scale": round(moe_cta_scale, 4),
                 "waves_per_cta": 2,
                 "loop_iters": loop_iters,
                 "k_tile_scale": _k_tile_scale_hidden,
@@ -4770,7 +4838,7 @@ def _lockstep_execution_disclosures(
             "image_catalog 未提供 memory_topology.regions[]，回退到 canonical flat-VA REGION 默认域映射 (WEIGHT/ACT=local, SYMM/FLAG=xgmi)",
             severity="info",
             direction="uncertain",
-            affects=["memory_domain_attribution", "rdma_host_sharp_routing"],
+            affects=["memory_domain_attribution", "rdma_host_routing"],
             quantification={
                 "kernels_with_default_regions": sum(
                     1 for lm in lifted_meta
@@ -4873,6 +4941,7 @@ def summarize_lockstep_engine_output(
             "comm_pattern_family": str(lm.get("comm_pattern_family", "") or ""),
             "megamoe_fused": bool(lm.get("megamoe_fused", False)),
             "k_tile_scale": float(lm.get("k_tile_scale", 1.0) or 1.0),
+            "cta_scale": float(lm.get("cta_scale", 1.0) or 1.0),
             "warp_specialization": lm.get("warp_specialization"),
             "binding_check": _binding_check_summary(lm.get("binding_check")),
         })
@@ -4986,7 +5055,7 @@ def run_lockstep_layer_simulation(
     xcds_override: int = 0,
     cus_override: int = 0,
     max_ctas_per_rank: int = 0,
-    timeout_sec: int = 3600,
+    timeout_sec: int = 7200,
     layers_spec: str = "representative",
     num_layers: int = 61,
     dense_layers: Optional[int] = None,
@@ -5054,6 +5123,16 @@ def run_lockstep_layer_simulation(
         quick_reduce_threshold_bytes=quick_reduce_threshold_bytes,
     )
 
+    # Exact single-GPU collapse for pure-compute lockstep runs (0 comm / megamoe_fused kernels):
+    # with zero inter-GPU traffic or synchronization, simulating 1 GPU produces bit-identical
+    # L2/MALL cache residency at R x speedup.
+    has_any_comm = any(
+        str(sp.get("role", "compute")).lower() in ("comm", "megamoe_fused")
+        for sp in specs
+    )
+    pure_compute_collapse = (not has_any_comm) and (not full_grid) and (R > 1)
+    sim_R = 1 if pure_compute_collapse else R
+
     routes_path = os.path.join(out_dir, f"lockstep_fabric_routes_{topo_arch_slug}_g{R}_n{eff_gpn}.json")
     topo_info = write_lockstep_fabric_routes(
         routes_path,
@@ -5070,12 +5149,15 @@ def run_lockstep_layer_simulation(
         kname = str(sp.get("name", f"kernel_{idx}"))
         role = str(sp.get("role", "compute"))
         htr_path = os.path.join(out_dir, f"k{idx:03d}_{kname}.htr")
+        sp_ctas_raw = list(sp.get("per_rank_ctas") or [2] * R)
+        sp_ctas = [sp_ctas_raw[0]] if pure_compute_collapse else sp_ctas_raw
+        sp_cta_scale = float(sp.get("cta_scale", 1.0) or 1.0)
         if role == "megamoe_fused":
             meta = lift_megamoe_v2_fused_stages(
                 stage=str(sp.get("megamoe_stage") or ("stage2" if "stage2" in kname else "stage1")),
                 out_htr_path=htr_path,
                 kernel_name=kname,
-                num_gpus=R,
+                num_gpus=sim_R,
                 batch_tokens=int(batch_tokens),
                 hidden_dim=int(hidden_dim),
                 top_k=int(top_k),
@@ -5085,7 +5167,7 @@ def run_lockstep_layer_simulation(
                 co_dir=str(co_dir),
                 peer_traffic_matrix=sp.get("peer_traffic_matrix"),
                 comm_stage_id=int(sp.get("comm_stage_id", idx)),
-                gpus_per_node=min(int(gpus_per_node), R),
+                gpus_per_node=min(int(gpus_per_node), sim_R),
                 full_grid=bool(sp.get("full_grid", full_grid)),
                 memory_regions=sp.get("memory_regions") or memory_regions,
                 kernel_store=sp.get("kernel_store") or kernel_store,
@@ -5096,8 +5178,8 @@ def run_lockstep_layer_simulation(
                 out_htr_path=htr_path,
                 kernel_name=kname,
                 role=role,
-                num_gpus=R,
-                per_rank_ctas=sp.get("per_rank_ctas") or [2] * R,
+                num_gpus=sim_R,
+                per_rank_ctas=sp_ctas,
                 waves_per_cta=int(sp.get("waves_per_cta", 2)),
                 xcds_per_gpu=eff_xcds,
                 loop_iters=int(sp.get("loop_iters", 2)),
@@ -5116,16 +5198,18 @@ def run_lockstep_layer_simulation(
                 gfx_arch=("gfx950" if ("355" in gpu_arch.lower() or "350" in gpu_arch.lower() or "gfx950" in gpu_arch.lower()) else "gfx942"),
                 tuning_rows=sp.get("tuning_rows"),
                 template_policy=str(sp.get("template_policy") or "parametric_real_co"),
-                gpus_per_node=min(int(gpus_per_node), R),
+                gpus_per_node=min(int(gpus_per_node), sim_R),
                 full_grid=bool(sp.get("full_grid", full_grid)),
                 memory_regions=sp.get("memory_regions") or memory_regions,
                 kernel_store=sp.get("kernel_store") or kernel_store,
                 memory_pattern=sp.get("memory_pattern"),
                 geometry=sp.get("geometry"),
                 k_tile_scale=sp.get("k_tile_scale"),
+                cta_scale=sp_cta_scale,
             )
         if sp.get("k_tile_scale") is not None and "k_tile_scale" not in meta:
             meta["k_tile_scale"] = float(sp.get("k_tile_scale") or 1.0)
+        meta["cta_scale"] = float(meta.get("cta_scale", sp_cta_scale) or 1.0)
         meta["layer_idx"] = int(sp.get("layer_idx", 0))
         meta["layer_kind"] = str(sp.get("layer_kind", "moe"))
         meta["co_source_spec"] = str(sp.get("co_source") or meta.get("co_source") or "")
@@ -5165,7 +5249,7 @@ def run_lockstep_layer_simulation(
 
     manifest_path = os.path.join(out_dir, "lockstep_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump({"gpus": R, "kernels": manifest_kernels}, f, indent=2)
+        json.dump({"gpus": sim_R, "kernels": manifest_kernels}, f, indent=2)
 
     engine_out_path = os.path.join(out_dir, "lockstep_engine_out.json")
     sim_bin = bin_path or _default_heterosim_bin()
@@ -5173,13 +5257,14 @@ def run_lockstep_layer_simulation(
         sim_bin,
         "--backend", "cpu",
         "--arch", arch_preset,
-        "--gpus", str(R),
+        "--gpus", str(sim_R),
         "--sym", "0",
         "--fidelity", "cycle" if str(fidelity).lower() == "cycle" else "fast",
         "--lockstep-manifest", manifest_path,
         "--lockstep-out", engine_out_path,
-        "--fabric-topology", routes_path,
     ]
+    if not pure_compute_collapse:
+        cmd += ["--fabric-topology", routes_path]
     n_iods = _arch_n_iods(gpu_arch)
     if int(xcds_override or 0) > 0:
         cmd += ["--xcds", str(int(xcds_override))]
@@ -5194,19 +5279,25 @@ def run_lockstep_layer_simulation(
     elif cal_file and os.path.isfile(cal_file):
         cmd += ["--cal-file", cal_file]
 
-    eff_timeout = int(timeout_sec or 0)
-    _env_to = os.environ.get("HSIM_LOCKSTEP_TIMEOUT_S", "").strip()
-    if _env_to.isdigit() and int(_env_to) > 0:
-        eff_timeout = int(_env_to)
-
-    from modules.microarch.python.runner import run_microarch_cmd
+    from modules.microarch.python.runner import (
+        SimulationTimeoutError,
+        resolve_operator_timeout_s,
+        run_microarch_cmd,
+    )
+    eff_timeout = resolve_operator_timeout_s(timeout_sec, env_var="HSIM_LOCKSTEP_TIMEOUT_S")
     sub_env = os.environ.copy()
     sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
-    proc = run_microarch_cmd(
-        cmd,
-        env=sub_env,
-        timeout=(eff_timeout if eff_timeout > 0 else None),
-    )
+    try:
+        proc = run_microarch_cmd(
+            cmd,
+            env=sub_env,
+            timeout=(eff_timeout if eff_timeout > 0 else None),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SimulationTimeoutError(
+            f"Stage 4e lockstep simulation timed out after {eff_timeout}s "
+            f"(gpus={sim_R}/{R}, phase={phase}, batch_tokens={batch_tokens}, kernels={len(specs)})"
+        ) from exc
     if proc.returncode != 0 or not os.path.isfile(engine_out_path):
         raise RuntimeError(
             f"heterosim_cpu lockstep failed (rc={proc.returncode}): "
@@ -5239,6 +5330,24 @@ def run_lockstep_layer_simulation(
     except Exception as exc:
         report["comm_blocking_timeline"] = None
         report["comm_blocking_timeline_error"] = str(exc)
+    if pure_compute_collapse:
+        report["num_gpus"] = R
+        report["sim_gpus"] = 1
+        disc = report.get("disclosures")
+        if isinstance(disc, dict):
+            existing = list(disc.get("entries") or [])
+            existing.append(execution_disclosure(
+                "L2",
+                "l2.lockstep.pure_compute_single_gpu_collapse",
+                "approximation",
+                f"当前阶段锁步清单无任何 comm/megamoe_fused 算子，已自动按 1 GPU 等价仿真（原 {R} GPUs），L2/MALL 命中率完全一致",
+                severity="info",
+                direction="uncertain",
+                affects=["runtime_speedup", "l2_mall_hit_rate"],
+                quantification={"logical_gpus": R, "sim_gpus": 1, "speedup_factor": R},
+                source="lockstep_layer.run_lockstep_layer_simulation",
+            ))
+            report["disclosures"] = summarize_disclosures(existing)
     report["manifest_path"] = manifest_path
     report["tbo_dual_stream"] = bool(tbo_dual_stream)
     report["report_path"] = os.path.join(out_dir, "lockstep_layer_report.json")
@@ -5288,26 +5397,32 @@ def extract_lockstep_layer_feedback(report: Dict[str, Any]) -> Dict[str, Any]:
         l2_h = 0
         ic_h = 0
         hbm_c = 0
+        last_compute_cta_scale = 1.0
         for ke in klist:
             role = str(ke.get("role", "compute")).lower()
             max_d = max(0.0, float(ke.get("max_dur_us", 0.0) or 0.0))
             med_d = max(0.0, float(ke.get("median_dur_us", max_d) or 0.0))
             arr_s = max(0.0, float(ke.get("arrival_skew_us", 0.0) or 0.0))
             k_sc = max(1.0, float(ke.get("k_tile_scale", 1.0) or 1.0))
+            c_sc = max(1.0, float(ke.get("cta_scale", 1.0) or 1.0))
             if bool(ke.get("megamoe_fused", False)) or role == "megamoe_fused":
                 has_fused_mm = True
                 fused_ffn_comm_us += max_d * k_sc
-                comm_arr_skew += arr_s
+                comm_arr_skew += arr_s * last_compute_cta_scale
                 comm_fin_tail += max(0.0, max_d - med_d)
                 comm_max_dur += max_d
                 comm_med_dur += med_d
+                last_compute_cta_scale = 1.0
             elif role == "comm":
-                comm_arr_skew += arr_s
+                comm_arr_skew += arr_s * last_compute_cta_scale
                 comm_fin_tail += max(0.0, max_d - med_d)
                 comm_max_dur += max_d
                 comm_med_dur += med_d
+                last_compute_cta_scale = 1.0
             else:
                 comp_max_dur += max_d
+                if c_sc > last_compute_cta_scale:
+                    last_compute_cta_scale = c_sc
             l2_h += int(ke.get("l2_hit", 0) or 0)
             ic_h += int(ke.get("ic_hit", 0) or 0)
             hbm_c += int(ke.get("hbm", 0) or 0)
@@ -5370,7 +5485,6 @@ def apply_lockstep_closed_loop_to_step(
     n_d: int,
     n_m: int,
     feedback: Dict[str, Any],
-    comm_window_active: bool = False,
     l2_discount_coeff: float = 0.18,
     l2_discount_cap: float = 0.25,
 ) -> Dict[str, Any]:
@@ -5522,14 +5636,14 @@ def apply_lockstep_closed_loop_to_step(
             direct_comm_total = n_k * float(k_fb.get("mean_comm_max_dur_us", 0.0) or 0.0)
 
         # 3. Direction B unified Stage 4e direct comm mode (when StepOracle skipped duplicate strict comm)
-        if k_comm_skipped and k_has_collective and direct_comm_total > 0.0 and not comm_window_active:
+        if k_comm_skipped and k_has_collective and direct_comm_total > 0.0:
             skew_added = max(0.0, raw_skew_total * tbo_scale)
             lockstep_skew_added += skew_added
             measured_comm = max(0.0, direct_comm_total * tbo_scale)
             tot_comm += measured_comm + n_k * k_uncovered
             uncovered_comm_preserved_us += n_k * k_uncovered
             comm_source = "stage4e_direct_measured"
-        elif k_comm > 0.0 and not comm_window_active:
+        elif k_comm > 0.0:
             skew_added = max(0.0, raw_skew_total * tbo_scale)
             lockstep_skew_added += skew_added
             tot_comm += n_k * k_comm + skew_added

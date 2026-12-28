@@ -241,8 +241,6 @@ test('cliCodec round-trips negative toggles, auto warmup, full-grid, gpus-per-no
       dcqcn_enabled: true,
       pfc_enabled: true,
       ecn_max_prob: 0.5,
-      in_network_reduction: false,
-      sharp_reduce_gbps: 800,
       collective_algo: 'auto',
       io_fidelity: 'flow',
       comm_compute_overlap: true,

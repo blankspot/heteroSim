@@ -41,7 +41,6 @@ def _write_v2_high_conc_catalog(
         {"region_id": "symm_heap_xgmi", "base": 0x200000000, "size": 0x100000000, "domain": "xgmi"},
         {"region_id": "rdma_buf", "base": 0x300000000, "size": 0x080000000, "domain": "rdma"},
         {"region_id": "host_stage", "base": 0x400000000, "size": 0x040000000, "domain": "host"},
-        {"region_id": "sharp_coll", "base": 0x500000000, "size": 0x020000000, "domain": "sharp"},
     ]
     gcj = {
         "capture_mode": "full_decode_only",
@@ -464,7 +463,7 @@ class TestMultigpuHighConcAccuracy(unittest.TestCase):
             self.assertGreater(int(res["total_cycles"]), 0)
             prog = res.get("program_htr", "")
             self.assertIn("REGION ", prog)
-            for dom in ("local", "xgmi", "rdma", "host", "sharp"):
+            for dom in ("local", "xgmi", "rdma", "host"):
                 self.assertIn(f"domain={dom}", prog)
             print(
                 f"\n[r10_ms_lockstep_ep8] rc={res['rc']} total_cycles={res['total_cycles']} "

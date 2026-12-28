@@ -296,7 +296,7 @@ class Layer2AccelAccuracyTest(unittest.TestCase):
         write_comm_event_wait_trace(p_ev, p_sig)
         cases.append(("cbr_event", ["--trace", str(p_ev), "--signal-events", str(p_sig)], []))
 
-        for dom in ("xgmi", "rdma", "sharp"):
+        for dom in ("xgmi", "rdma"):
             p_dom = self.tmp / f"comm_{dom}.htr"
             write_comm_domain_trace(p_dom, dom)
             cases.append((f"dom_{dom}", ["--trace", str(p_dom)], []))

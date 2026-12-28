@@ -295,7 +295,21 @@ def run_serving_simulation(
             else:
                 n_req = max(conc * 4, min(conc * 5, 128))
 
-            res = eng.run(
+            def _des_progress_cb(frac: float, cur_steps: int) -> None:
+                f_clamped = max(0.0, min(0.99, float(frac)))
+                pt_pct = round(12.0 + 83.0 * f_clamped, 1)
+                ov_pct = round(15.0 + 73.0 * ((completed_counter[0] + f_clamped) / float(total_points)), 1)
+                _emit_serving_progress(
+                    graph_region=f"{graph_desc} · 步数 {int(cur_steps)}",
+                    point_index=pt_idx,
+                    total_points=total_points,
+                    completed_points=completed_counter[0],
+                    point_config=pt_cfg,
+                    point_pct=pt_pct,
+                    overall_pct=ov_pct,
+                )
+
+            run_kwargs = dict(
                 mode=workload.workload_mode,
                 concurrency=conc,
                 qps=workload.qps,
@@ -306,6 +320,9 @@ def run_serving_simulation(
                 warmup_reqs=workload.warmup_reqs,
                 workload_dist=workload.workload_dist,
             )
+            if m == "cycle":
+                run_kwargs["progress_cb"] = _des_progress_cb
+            res = eng.run(**run_kwargs)
             res["output_tok_s"] = round(res["out_tok_s_gpu"] * eff_gpus, 3)
             res["serving_mode"] = m
             res["deployment_mode"] = "colocated"

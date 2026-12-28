@@ -188,7 +188,7 @@ def suggest_wave_binding_groups(args: List[Dict[str, Any]]) -> Dict[str, int]:
             slot = 7
         elif role == "ring_buffer" or any(tok in low for tok in ("ring", "fifo", "queue", "head", "tail", "mailbox", "proxy")):
             slot = 5
-        elif any(tok in low for tok in ("host", "pinned", "rdma", "nic", "roce", "staging", "offload", "pcie", "sharp")) or re.search(r"(?:^|_)mr(?:_|$)", low):
+        elif any(tok in low for tok in ("host", "pinned", "rdma", "nic", "roce", "staging", "offload", "pcie")) or re.search(r"(?:^|_)mr(?:_|$)", low):
             slot = 6
         elif any(tok in low for tok in ("scale", "zp", "zero_point", "smooth_scale", "a_scale", "b_scale", "w_scale", "q_scale")):
             slot = 4

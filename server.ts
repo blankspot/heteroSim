@@ -434,16 +434,6 @@ async function writeCustomIoCalJson(
         pfc_enable: ioFabric.pfc_enabled ? 1 : 0,
         shared_buffer_pool_bytes: Math.max(1024 * 1024, Math.round((ioFabric.scale_out_buffer_mb || 64) * 1024 * 1024)),
       },
-      sharp: {
-        ...(baseDefaults.sharp ?? {}),
-        reduce_gbps: Number(
-          Math.max(50, ioFabric.in_network_reduction ? ioFabric.sharp_reduce_gbps || 800 : 800).toFixed(1)
-        ),
-        units_per_switch: Number(baseDefaults.sharp?.units_per_switch ?? 8),
-        buffer_bytes: Number(baseDefaults.sharp?.buffer_bytes ?? 4194304),
-        latency_us: Number(baseDefaults.sharp?.latency_us ?? 0.7),
-        mtu_bytes: Number(baseDefaults.sharp?.mtu_bytes ?? 65536),
-      },
     },
     arch: {
       ...baseArchMap,
@@ -467,8 +457,6 @@ function mapCollectiveAlgoForIoCli(algo: string | undefined): string {
       return 'tree';
     case 'halving_doubling':
       return 'rhd';
-    case 'nvls_sharp':
-      return 'sharp';
     case 'alltoall_direct':
       return 'direct';
     case 'hierarchical':
@@ -785,6 +773,13 @@ function formatPythonError(
     .map((l) => l.trim())
     .filter(Boolean);
   const lastLine = lines.length > 0 ? lines[lines.length - 1] : fallback;
+  if (/SimulationTimeoutError|TimeoutExpired|timed out after \d+s/i.test(lastLine)) {
+    return {
+      status: 504,
+      error: lastLine.replace(/^(SimulationTimeoutError|RuntimeError):\s*/i, ''),
+      details: lines.length > 1 ? raw : undefined,
+    };
+  }
   const isUserConfigError =
     /^(ValueError|KeyError):/i.test(lastLine) ||
     /HBM OOM/i.test(lastLine) ||
@@ -1005,7 +1000,7 @@ function serializeJob(job: InternalJob) {
   const pointElapsedS =
     job.status === 'completed'
       ? (job.progress.point_elapsed_s ?? totalElapsedS)
-      : Math.max(0, (endTs - job.pointStartedAt) / 1000);
+      : Math.min(totalElapsedS, Math.max(0, (endTs - job.pointStartedAt) / 1000));
   const eta = computeProgressEta({
     totalElapsedS,
     pointElapsedS,
@@ -1087,7 +1082,7 @@ function startBackgroundJob<T>(
 
     if (
       typeof patch.point_index === 'number' &&
-      patch.point_index !== job.progress.point_index &&
+      patch.point_index > (job.progress.point_index ?? 0) &&
       (patch.point_pct ?? 0) < 100
     ) {
       job.pointStartedAt = nowTs;
@@ -1653,7 +1648,6 @@ async function createServer() {
       'oneshot',
       'twoshot',
       'hierarchical',
-      'sharp',
       'autotune',
     ]);
     const ioAlgo = ALLOWED_IO_ALGOS.has(String(body.io_algo)) ? String(body.io_algo) : 'auto';
@@ -4478,7 +4472,6 @@ async function createServer() {
         ar_quick_reduce_modes: Array.isArray(customAr.quick_reduce_modes)
           ? customAr.quick_reduce_modes.map(String)
           : undefined,
-        sharp_supported: typeof collectives.sharp_supported === 'boolean' ? collectives.sharp_supported : undefined,
         ll_max_bytes: protoThresh.ll_max_bytes !== undefined ? asNum(protoThresh.ll_max_bytes) : undefined,
         ll128_max_bytes: protoThresh.ll128_max_bytes !== undefined ? asNum(protoThresh.ll128_max_bytes) : undefined,
       },

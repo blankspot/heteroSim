@@ -349,12 +349,10 @@ class TestCppIoEnhancements(unittest.TestCase):
                 "REGION 0x10000000 0x100000 domain=xgmi gpu=1\n"
                 "REGION 0x20000000 0x100000 domain=host gpu=0\n"
                 "REGION 0x30000000 0x100000 domain=rdma gpu=1\n"
-                "REGION 0x40000000 0x100000 domain=sharp gpu=1\n"
                 "WG gpu=0 xcd=0 vgprs=32 lds=0\nWAVE\n"
                 "  LD 0x10000000 1 sc0\n"
                 "  LD 0x20000000 1 sc0\n"
                 "  LD 0x30000000 1 sc0\n"
-                "  LD 0x40000000 1 sc0\n"
                 "  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
             )
             mx = self._run_htr(td, "d_xgmi.htr", htr_xgmi, ["--gpus", "2"])
@@ -367,10 +365,9 @@ class TestCppIoEnhancements(unittest.TestCase):
             self.assertEqual(dm.get("xgmi"), 1)
             self.assertEqual(dm.get("host"), 1)
             self.assertEqual(dm.get("rdma"), 1)
-            self.assertEqual(dm.get("sharp"), 1)
             _, fs, summ = htr_to_streams(os.path.join(td, "d_all.htr"), num_gpus=2)
-            self.assertEqual([m.protocol for m in fs.messages], ["xgmi", "pcie", "rdma", "sharp"])
-            self.assertEqual(summ["domains"], {"xgmi": 1, "host": 1, "rdma": 1, "sharp": 1})
+            self.assertEqual([m.protocol for m in fs.messages], ["xgmi", "pcie", "rdma"])
+            self.assertEqual(summ["domains"], {"xgmi": 1, "host": 1, "rdma": 1})
 
     def test_p1_compressed_lane_patterns_and_addrtable(self) -> None:
         from modules.microarch.python.htr_memio_bridge import htr_to_streams

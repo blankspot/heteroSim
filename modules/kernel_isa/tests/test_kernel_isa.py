@@ -653,7 +653,7 @@ def test_io_followup_coherence_dcqcn_collectives_calibration_and_cpp():
     ]), fidelity="flow")
     assert plain["metadata"]["coherence"]["enabled"] is False and plain["metadata"]["coherence"]["coherence_penalty_us"] == 0.0
 
-    # ---- #3 collective detail: ring/tree/RHD step phases, SHARP, multi-rail stripes ----
+    # ---- #3 collective detail: ring/tree/RHD step phases, multi-rail stripes ----
     e8 = L2IoEngine(arch="mi355x", gpus=8, gpus_per_node=8)
     r_ring = e8.evaluate("allreduce", 16 * 1024 * 1024, algo="ring")
     assert len(r_ring["phases_us"]) == 14 and r_ring["metadata"]["phase_names"][0].endswith("rs_step0")
@@ -666,18 +666,6 @@ def test_io_followup_coherence_dcqcn_collectives_calibration_and_cpp():
     e64 = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8)
     r_hier = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="hierarchical")
     assert r_hier["metadata"]["plan_metadata"]["inter_algo"] == "rhd" and len(r_hier["phases_us"]) == 8
-    r_sharp = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="sharp")
-    assert r_sharp["metadata"]["plan_metadata"]["in_network_reduction"] == "sharp"
-    assert r_sharp["metadata"]["in_network_reduce_msgs"] > 0
-    assert r_sharp["total_us"] < r_hier["total_us"], f"SHARP should beat inter-node RHD: {r_sharp['total_us']} vs {r_hier['total_us']}"
-    assert any(lm["kind"] == "rdma" for lm in r_sharp["link_metrics"] if lm["tx_bytes"] > 0)
-    assert len(r_sharp["phases_us"]) == 4  # intra RS, sharp leaf reduce, sharp leaf broadcast, intra AG
-
-    e128 = L2IoEngine(arch="mi355x", gpus=128, nodes=16, gpus_per_node=8)
-    r_sharp128 = e128.evaluate("allreduce", 16 * 1024 * 1024, algo="sharp")
-    names128 = r_sharp128["metadata"]["phase_names"]
-    assert any("leaf_to_spine" in n for n in names128) and any("spine_broadcast" in n for n in names128)
-    assert len(r_sharp128["phases_us"]) == 6 and r_sharp128["metadata"]["in_network_reduce_msgs"] > 0
 
     # multi-rail fine-grained striping (4 x 800G NICs per GPU)
     op_plan, plan64 = plan_collective(e64.topology, "allreduce", 16 * 1024 * 1024, algo="hierarchical")
@@ -744,12 +732,12 @@ def test_io_followup_coherence_dcqcn_collectives_calibration_and_cpp():
         auto = simulate_memio(t8, fabric_stream=quiet, fidelity="packet", backend="auto", dcqcn=True)
         assert auto["metadata"]["engine"] == "cpp"
     print("PASS [io_followup]: calibration_io provenance/override, directory/snoop coherence + remote atomics, "
-          "ring/tree/RHD/SHARP phases + multi-rail striping, DCQCN rate control"
+          "ring/tree/RHD phases + multi-rail striping, DCQCN rate control"
           + (", C++ IO engine parity" if cpp_bin else ", C++ engine skipped on this platform"))
 
 
 def test_io_followup_round2_coherence_cosim_autotune_dcqcn_calibration():
-    """Round 2: co-sim timeline, MESI/MOESI+atomics, autotune/SHARP/rail failure, DCQCN/PFC details, calibration import."""
+    """Round 2: co-sim timeline, MESI/MOESI+atomics, autotune/rail failure, DCQCN/PFC details, calibration import."""
     import copy
     import json
     import os
@@ -900,28 +888,17 @@ def test_io_followup_round2_coherence_cosim_autotune_dcqcn_calibration():
     assert big["coherence_penalty_us"] < linear_bound * 0.5, (big["coherence_penalty_us"], linear_bound)
     assert abs(big["coherence_penalty_us"] - small["coherence_penalty_us"] * (4096 + (32768 - 4096) / 16.0) / 4096.0) < 0.05
 
-    # ---- #3 autotune, SHARP switch reduction units, adaptive rail/failure degradation ----
+    # ---- #3 autotune, adaptive rail/failure degradation ----
     e64 = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8)
     r_auto = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune")
     at = r_auto["metadata"]["autotune"]
     assert at["enabled"] and at["selected"] == r_auto["metadata"]["algo"]
-    assert len(at["candidates"]) >= 4
+    assert len(at["candidates"]) >= 3
     assert at["best_us"] <= min(c["total_us"] for c in at["candidates"]) + 1e-9
     assert all(c["algo"] == at["selected"] and abs(c["total_us"] - at["best_us"]) < 1e-9 for c in at["candidates"] if c["algo"] == at["selected"])
     e8 = L2IoEngine(arch="mi355x", gpus=8, gpus_per_node=8)
     r_auto8 = e8.evaluate("allreduce", 16 * 1024 * 1024, autotune=True)
     assert r_auto8["metadata"]["autotune"]["selected"] in ("twoshot", "ring", "rhd", "tree", "oneshot")
-
-    r_sharp = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="sharp")
-    sh = r_sharp["metadata"]["sharp"]
-    assert sh["enabled"] and sh["reduce_links"] == 8 and sh["total_reduce_bytes"] > 0
-    assert sh["units_per_switch"] == 8 and sh["switch_reduce_gbps"] == 800.0 and sh["buffer_bytes"] == 4 * 1024 * 1024
-    topo_sq = build_system_topology("mi355x", gpus=64, nodes=8, gpus_per_node=8)
-    topo_sq.metadata["io_calibration"] = copy.deepcopy(topo_sq.metadata["io_calibration"])
-    topo_sq.metadata["io_calibration"]["sharp"].update({"units_per_switch": 1, "buffer_bytes": 256 * 1024, "reduce_gbps": 400.0})
-    r_sq = L2IoEngine(topology=topo_sq).evaluate("allreduce", 16 * 1024 * 1024, algo="sharp")
-    assert r_sq["metadata"]["sharp"]["reduce_links"] == 1
-    assert r_sq["total_us"] > r_sharp["total_us"] and r_sq["metadata"]["sharp"]["reduce_credit_stalls"] > 0
 
     # adaptive rail degradation on link failure
     t4 = build_system_topology("mi355x", gpus=64, nodes=8, gpus_per_node=8, nics_per_gpu=4)
@@ -1003,7 +980,7 @@ def test_io_followup_round2_coherence_cosim_autotune_dcqcn_calibration():
         base_cal = json.load(f)
     meas = {
         "sdf_bandwidth_gbps": 2600.0, "pcie_wire_eff": 0.90, "nic_wire_eff": 0.86,
-        "nic_hop_lat_us": 1.05, "switch_lat_us": 0.62, "sharp.reduce_gbps": 900.0,
+        "nic_hop_lat_us": 1.05, "switch_lat_us": 0.62,
         "coherence.dir_lookup_lat_us": 0.027, "coherence.atomic_remote_lat_us": 0.60,
     }
     cal2 = apply_measurements(base_cal, meas, "mi355x", host="unit-test-mi355x", measured_at="2026-12-16T00:00:00Z",
@@ -1011,10 +988,8 @@ def test_io_followup_round2_coherence_cosim_autotune_dcqcn_calibration():
     assert cal2["provenance"]["switch_lat_us"]["status"] == "microbenchmark"
     assert cal2["provenance"]["switch_lat_us"]["host"] == "unit-test-mi355x"
     assert cal2["provenance"]["coherence"]["status"] == "microbenchmark"
-    assert cal2["provenance"]["sharp"]["status"] == "microbenchmark"
     assert cal2["arch"]["mi355x"]["switch_lat_us"] == 0.62 and cal2["arch"]["mi355x"]["sdf_bandwidth_gbps"] == 2600.0
     assert cal2["defaults"]["coherence"]["dir_lookup_lat_us"] == 0.027
-    assert cal2["defaults"]["sharp"]["reduce_gbps"] == 900.0
     with tempfile.TemporaryDirectory() as td:
         cal_path = os.path.join(td, "calibration_io_measured.json")
         with open(cal_path, "w", encoding="utf-8") as f:
@@ -1035,13 +1010,13 @@ def test_io_followup_round2_coherence_cosim_autotune_dcqcn_calibration():
         except ValueError:
             pass
     print("PASS [io_followup_round2]: joint compute/comm co-sim (+C++ parity), MESI/MOESI + sharding/probe-filter/overflow/"
-          "atomic ordering/contention/rollback/pipelining, autotune + SHARP reduction units/buffer + adaptive rail failure, "
+          "atomic ordering/contention/rollback/pipelining, autotune + adaptive rail failure, "
           "probabilistic ECN + dynamic alpha + CNP suppression + PFC frames/watchdog, microbenchmark calibration import + Axis2/7 regression")
 
 
 def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqcn_pfc():
     """Round 3: cycle-clock scoreboard co-sim + packet feedback, directory HW queues / multi-level
-    ProFO / SC-TSO-RCpc checks, multi-objective autotune + cache + SHARP calibration, QCN state
+    ProFO / SC-TSO-RCpc checks, multi-objective autotune + cache + energy calibration, QCN state
     machine / PFC priority + deadlock + switch shared buffer (Python/C++ parity)."""
     import copy
     import json
@@ -1058,7 +1033,7 @@ def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqc
     from modules.kernel_isa import L2IoEngine
     from modules.kernel_isa.src.l2_io import engine as l2_engine_mod
     from tools.calibrate_io import (
-        apply_measurements, axis2_axis7_io_regression, sharp_microbenchmark_template,
+        apply_measurements, axis2_axis7_io_regression,
     )
 
     cpp_bin = find_cpp_io_binary()
@@ -1228,21 +1203,18 @@ def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqc
         t8, mem_stream=MemRequestStream(requests=bad_reqs, metadata={"coherence_protocol": "mesi", "memory_model": "sc"}),
         fidelity="flow"), strict=True)
 
-    # ---- #3 multi-objective autotune + cache + SHARP / energy calibration ----
+    # ---- #3 multi-objective autotune + cache + energy calibration ----
     e64 = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8)
     l2_engine_mod._AUTOTUNE_CACHE.clear()
     r_lat = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="latency")
     at_lat = r_lat["metadata"]["autotune"]
-    assert at_lat["objective"] == "latency" and at_lat["selected"] == "sharp"
+    assert at_lat["objective"] == "latency" and at_lat["selected"] in ("hierarchical", "rhd", "ring")
     assert at_lat["cache_hit"] is False and at_lat["autotune_fidelity"] == "flow"
     for c in at_lat["candidates"]:
         assert c["energy_uj"] > 0.0 and c["throughput_gbps"] > 0.0
         assert c["latency_p99_us"] >= c["latency_p50_us"] >= 0.0
     assert set(at_lat["pareto_frontier"]) <= {c["algo"] for c in at_lat["candidates"]}
-    # Pareto trade-off: sharp wins makespan & energy (halved RDMA hops via in-network reduce),
-    # hierarchical sits in the middle on p99 vs makespan, and ring wins tail latency (p99).
-    assert "sharp" in at_lat["pareto_frontier"] and "hierarchical" in at_lat["pareto_frontier"]
-    assert "ring" in at_lat["pareto_frontier"] and "rhd" not in at_lat["pareto_frontier"]
+    assert "hierarchical" in at_lat["pareto_frontier"]
     r_lat2 = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="latency")
     assert r_lat2["metadata"]["autotune"]["cache_hit"] is True
     assert r_lat2["metadata"]["autotune"]["selected"] == at_lat["selected"]
@@ -1253,7 +1225,7 @@ def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqc
     assert at_en["selected"] == min(at_en["candidates"], key=lambda c: c["energy_uj"])["algo"]
     r_tail = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="tail")
     at_tail = r_tail["metadata"]["autotune"]
-    assert at_tail["objective"] == "tail" and at_tail["selected"] != at_lat["selected"]
+    assert at_tail["objective"] == "tail"
     assert at_tail["selected"] == min(at_tail["candidates"], key=lambda c: c["latency_p99_us"])["algo"]
     r_bal = e64.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="balanced",
                          weights={"latency": 0.4, "tail": 0.2, "energy": 0.3, "throughput": 0.1})
@@ -1287,50 +1259,33 @@ def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqc
     assert at_s["selected"] in {c["algo"] for c in shortlisted}
     assert r_short["fidelity"] == "flow"  # final run re-evaluated at requested fidelity
 
-    # SHARP fabric microbenchmark calibration + validation + energy model override
+    # Energy model calibration + validation
     base_cal_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
                                  "modules", "microarch", "config", "calibration_io.json")
     with open(base_cal_path, "r", encoding="utf-8") as f:
         base_cal = json.load(f)
-    sharp_tpl = sharp_microbenchmark_template("mi355x")
-    assert "sharp.reduce_gbps" in sharp_tpl["measurements"] and "sharp.units_per_switch" in sharp_tpl["measurements"]
-    meas = {
-        "sharp.reduce_gbps": 950.5, "sharp.buffer_bytes": 8388608, "sharp.latency_us": 0.55,
-        "sharp.units_per_switch": 4, "sharp.mtu_bytes": 32768, "energy.pj_per_byte.rdma": 3.5,
-    }
-    cal_sharp = apply_measurements(base_cal, meas, "mi355x", host="unit-fabric", measured_at="2026-12-16T01:00:00Z",
-                                   commands=["sharp-microbench"])
-    assert cal_sharp["provenance"]["sharp"]["status"] == "microbenchmark"
-    assert cal_sharp["provenance"]["energy"]["status"] == "microbenchmark"
-    assert cal_sharp["defaults"]["sharp"]["reduce_gbps"] == 950.5
-    assert cal_sharp["defaults"]["sharp"]["buffer_bytes"] == 8388608 and isinstance(cal_sharp["defaults"]["sharp"]["buffer_bytes"], int)
-    assert cal_sharp["defaults"]["sharp"]["units_per_switch"] == 4
-    assert cal_sharp["defaults"]["energy"]["pj_per_byte"]["rdma"] == 3.5
-    for bad in ({"sharp.units_per_switch": 2.5}, {"energy.pj_per_byte.not_a_link": 1.0}):
-        try:
-            apply_measurements(base_cal, bad, "mi355x")
-            raise AssertionError(f"invalid measurement must be rejected: {bad}")
-        except ValueError:
-            pass
+    meas = {"energy.pj_per_byte.rdma": 3.5}
+    cal_en = apply_measurements(base_cal, meas, "mi355x", host="unit-fabric", measured_at="2026-12-16T01:00:00Z",
+                                commands=["energy-microbench"])
+    assert cal_en["provenance"]["energy"]["status"] == "microbenchmark"
+    assert cal_en["defaults"]["energy"]["pj_per_byte"]["rdma"] == 3.5
+    try:
+        apply_measurements(base_cal, {"energy.pj_per_byte.not_a_link": 1.0}, "mi355x")
+        raise AssertionError("invalid measurement must be rejected")
+    except ValueError:
+        pass
     with tempfile.TemporaryDirectory() as td:
-        cal_path = os.path.join(td, "cal_sharp.json")
+        cal_path = os.path.join(td, "cal_en.json")
         with open(cal_path, "w", encoding="utf-8") as f:
-            json.dump(cal_sharp, f)
-        e_sharp = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8, io_cal_path=cal_path)
-        r_sh = e_sharp.evaluate("allreduce", 16 * 1024 * 1024, algo="sharp")
-        sh = r_sh["metadata"]["sharp"]
-        assert sh["switch_reduce_gbps"] == 950.5 and sh["units_per_switch"] == 4
-        assert sh["buffer_bytes"] == 8388608 and sh["reduce_latency_us"] == 0.55
-        r_auto_cal = e_sharp.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="energy",
-                                      use_autotune_cache=False)
+            json.dump(cal_en, f)
+        e_cal = L2IoEngine(arch="mi355x", gpus=64, nodes=8, gpus_per_node=8, io_cal_path=cal_path)
+        r_auto_cal = e_cal.evaluate("allreduce", 16 * 1024 * 1024, algo="autotune", objective="energy",
+                                    use_autotune_cache=False)
         en_rows = {c["algo"]: c["energy_uj"] for c in r_auto_cal["metadata"]["autotune"]["candidates"]}
         en_default = {c["algo"]: c["energy_uj"] for c in at_en["candidates"]}
-        assert en_rows["sharp"] != en_default["sharp"]
+        assert en_rows["hierarchical"] != en_default["hierarchical"]
         reg = axis2_axis7_io_regression(cal_path)
-        assert reg["axis7_io"]["sharp_reduce_gbps"] == 950.5
-        assert reg["axis7_io"]["sharp_units_per_switch"] == 4
-        assert reg["axis7_io"]["sharp_provenance_status"] == "microbenchmark"
-        assert reg["axis7_io"]["sharp_allreduce_16mb_us"] > 0.0
+        assert reg["axis7_io"]["hierarchical_allreduce_16mb_us"] > 0.0
 
     # ---- #4 DCQCN QCN state machine + PFC priority/deadlock + switch shared buffer ----
     t16 = build_system_topology("mi355x", gpus=16, nodes=2, gpus_per_node=8)
@@ -1405,7 +1360,7 @@ def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqc
     print("PASS [io_followup_round3]: cycle-clock scoreboard co-sim (+wait_flows/C++ parity) + packet/credit fixed-point "
           "feedback + shared-clock FabricFeedback kernel test; directory HW queue/backpressure + multi-level probe "
           "filter + SC/TSO/RCpc checks; multi-objective autotune (latency/tail/energy/balanced, Pareto, shortlist_packet, "
-          "persistent cache) + SHARP/energy microbenchmark calibration; QCN state machine + PFC priority/deadlock/switch "
+          "persistent cache) + energy microbenchmark calibration; QCN state machine + PFC priority/deadlock/switch "
           "shared buffer with C++ parity")
 
 

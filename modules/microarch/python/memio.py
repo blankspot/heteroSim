@@ -232,13 +232,6 @@ def _build_flows(
     l2_lat_us = 65.0 / (clock * 1000.0)  # 65 clk @ clock
     hbm_bw_per_iod = hbm_peak * hbm_eff / float(iod_per_gpu)
 
-    sharp_cfg = ((topology.metadata or {}).get("io_calibration", {}) or {}).get("sharp", {}) or {}
-    sharp_bw = float(sharp_cfg.get("reduce_gbps", 800.0) or 800.0)
-    sharp_buf = int(sharp_cfg.get("buffer_bytes", 4 * 1024 * 1024) or (4 * 1024 * 1024))
-    sharp_lat = float(sharp_cfg.get("latency_us", 0.7) or 0.7)
-    sharp_mtu = max(256, int(sharp_cfg.get("mtu_bytes", 65536) or 65536))
-    sharp_units = max(1, int(sharp_cfg.get("units_per_switch", 8) or 8))
-
     if fabric_stream is not None:
         for m in fabric_stream.messages:
             if m.size_bytes <= 0:
@@ -256,25 +249,8 @@ def _build_flows(
                 continue
             extra_us = 0.0
             if m.metadata.get("in_network_reduce"):
-                src_is_switch = rc.die_kind.get(m.src_die) == "switch"
-                dst_is_switch = rc.die_kind.get(m.dst_die) == "switch"
-                switch_die = m.src_die if src_is_switch else (m.dst_die if dst_is_switch else "")
-                if switch_die:
-                    # Shared switch reduction units: bandwidth/buffer/latency per reduction engine;
-                    # slots/tenants map onto units so >units_per_switch concurrent reducers contend.
-                    unit = int(m.metadata.get("slot", m.phase)) % sharp_units
-                    virt = _virt_edge(
-                        f"virt:switch_reduce:{switch_die}:u{unit}", "switch_reduce", switch_die, switch_die,
-                        sharp_bw, sharp_lat, mtu_bytes=sharp_mtu, credit_bytes=sharp_buf,
-                        die_id=switch_die, gpu_index=-1, buffer_bytes=sharp_buf, reduce_unit=unit,
-                    )
-                    if src_is_switch:
-                        edges = [virt] + edges
-                    else:
-                        edges = edges + [virt]
-                else:
-                    arch = (topology.metadata or {}).get("arch_spec", {}) or {}
-                    extra_us += float(arch.get("switch_lat_us", 0.7) or 0.7)
+                arch = (topology.metadata or {}).get("arch_spec", {}) or {}
+                extra_us += float(arch.get("switch_lat_us", 0.7) or 0.7)
             flows.append({
                 "flow_id": f"msg:{m.msg_id}", "kind": "fabric", "msg_kind": m.kind,
                 "size_bytes": int(m.size_bytes), "ready_us": float(m.ready_us),
@@ -1996,24 +1972,6 @@ def simulate_memio(
             "buffer_bytes": int(st.edge.get("buffer_bytes", 0) or 0),
         })
     link_metrics.sort(key=lambda x: (-x["busy_us"], x["link_id"]))
-    sharp_links = [lm for lm in link_metrics if lm.get("kind") == "switch_reduce"]
-    _sharp_cfg = ((topology.metadata or {}).get("io_calibration", {}) or {}).get("sharp", {}) or {}
-    sharp_bw = float(_sharp_cfg.get("reduce_gbps", 800.0) or 800.0)
-    sharp_buf = int(_sharp_cfg.get("buffer_bytes", 4 * 1024 * 1024) or (4 * 1024 * 1024))
-    sharp_lat = float(_sharp_cfg.get("latency_us", 0.7) or 0.7)
-    sharp_units = max(1, int(_sharp_cfg.get("units_per_switch", 8) or 8))
-    sharp_summary = {
-        "enabled": bool(sharp_links),
-        "switch_reduce_gbps": sharp_bw,
-        "units_per_switch": sharp_units,
-        "buffer_bytes": sharp_buf,
-        "reduce_latency_us": sharp_lat,
-        "reduce_links": len(sharp_links),
-        "total_reduce_bytes": int(sum(lm["tx_bytes"] for lm in sharp_links)),
-        "reduce_credit_stalls": int(sum(lm["credit_stalls"] for lm in sharp_links)),
-        "reduce_queue_delay_sum_us": round(float(sum(lm["avg_queue_delay_us"] * max(1, lm["num_flows"]) for lm in sharp_links)), 6),
-        "max_utilization_pct": round(max((lm["utilization_pct"] for lm in sharp_links), default=0.0), 2),
-    }
     bottlenecks = [
         f"{lm['link_id']} ({lm['kind']}) util={lm['utilization_pct']:.1f}% "
         f"avg_q={lm['avg_queue_delay_us']:.2f}us credit_stalls={lm['credit_stalls']} ecn={lm['ecn_marks']}"
@@ -2093,7 +2051,6 @@ def simulate_memio(
             "num_messages": len(fabric_stream.messages) if fabric_stream else 0,
             "num_mem_requests": len(mem_stream.requests) if mem_stream else 0,
             "in_network_reduce_msgs": int(sum(1 for f in flows if f.get("in_network_reduce"))),
-            "sharp": sharp_summary,
             "num_packets": int(sim["num_packets"]),
             "overlap": bool(overlap),
             "packet_mode_fallback": bool(sim.get("packet_mode_fallback")),

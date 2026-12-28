@@ -23,7 +23,6 @@ def _write_v2_catalog(cat_dir: str) -> dict:
         {"region_id": "symm_heap_xgmi", "base": 0x200000000, "size": 0x100000000, "domain": "xgmi"},
         {"region_id": "rdma_buf", "base": 0x300000000, "size": 0x080000000, "domain": "rdma"},
         {"region_id": "host_stage", "base": 0x400000000, "size": 0x040000000, "domain": "host"},
-        {"region_id": "sharp_coll", "base": 0x500000000, "size": 0x020000000, "domain": "sharp"},
     ]
     capture_buckets = [1, 2, 4, 8, 12, 24, 48, 96, 192, 384, 768, 1024]
     comm_micro_mechanisms = {
@@ -212,7 +211,7 @@ class TestMultigpuV2E2EAccuracy(unittest.TestCase):
             region_lines = build_region_headers(kernel_store=ks)
             self.assertEqual(len(region_lines), 5)
             joined_regions = "\n".join(region_lines)
-            for dom in ("local", "xgmi", "rdma", "host", "sharp"):
+            for dom in ("local", "xgmi", "rdma", "host"):
                 self.assertIn(f"domain={dom}", joined_regions)
 
             mem_pat = ks.lookup_kernel_memory_pattern("test_ep8_gemm.co")
@@ -234,7 +233,7 @@ class TestMultigpuV2E2EAccuracy(unittest.TestCase):
             )
             with open(out_htr, "r", encoding="utf-8") as f:
                 htr_text = f.read()
-            for dom in ("local", "xgmi", "rdma", "host", "sharp"):
+            for dom in ("local", "xgmi", "rdma", "host"):
                 self.assertIn(f"domain={dom}", htr_text)
             self.assertIn("pattern=strided", htr_text)
             self.assertIn("stride=4", htr_text)

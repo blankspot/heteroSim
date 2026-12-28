@@ -72,7 +72,7 @@ _STATIC_BOUNDARY_SPECS: Tuple[Tuple[str, str, str, str, str, str, List[str]], ..
         "major",
         "uncertain",
         "Closed NIC/switch firmware behaviors (ACK coalescing, adaptive routing, buffer thresholds) are not recoverable from container images.",
-        ["rdma", "sharp", "collective_tail_latency"],
+        ["rdma", "collective_tail_latency"],
     ),
     (
         "L2",
@@ -536,7 +536,6 @@ class SGLangAdapter(BaseFrameworkAdapter):
                 },
                 "collectives": {
                     "rccl_mscclpp_present": False,
-                    "sharp_supported": False,
                     "protocol_thresholds": {"ll_max_bytes": 65536, "ll128_max_bytes": 524288},
                     "env_snapshot": {},
                 },
@@ -928,7 +927,6 @@ class VllmAdapter(BaseFrameworkAdapter):
             },
             "collectives": {
                 "rccl_mscclpp_present": False,
-                "sharp_supported": False,
                 "protocol_thresholds": {"ll_max_bytes": 65536, "ll128_max_bytes": 524288},
                 "env_snapshot": {},
             },

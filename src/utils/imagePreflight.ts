@@ -329,40 +329,73 @@ export interface EtaEstimationResult {
   totalEtaS: number | null;
 }
 
+function round1(val: number): number {
+  return Math.round(val * 10) / 10;
+}
+
+function estimateWarmAvgPointDurationS(validDurs: number[]): number | null {
+  if (validDurs.length === 0) return null;
+  if (validDurs.length === 1) return validDurs[0];
+  // When Point 1 paid cold-start .co/lockstep cache compilation, exclude it if it is
+  // dramatically slower than the median of subsequent warm points.
+  const tail = validDurs.slice(1).sort((a, b) => a - b);
+  const tailMed = tail[Math.floor(tail.length / 2)];
+  const sample = validDurs[0] > tailMed * 2.0 ? validDurs.slice(1) : validDurs;
+  // Mild recency weighting so later points track current sweep cost closely.
+  let wSum = 0;
+  let vSum = 0;
+  for (let i = 0; i < sample.length; i += 1) {
+    const w = 1 + i * 0.25;
+    wSum += w;
+    vSum += sample[i] * w;
+  }
+  return wSum > 0 ? vSum / wSum : null;
+}
+
 export function computeProgressEta(input: EtaEstimationInput): EtaEstimationResult {
-  const totalElapsedS = Math.max(0, Math.round(input.totalElapsedS * 10) / 10);
-  const pointElapsedS = Math.max(0, Math.round(input.pointElapsedS * 10) / 10);
+  const totalElapsedS = Math.max(0, round1(input.totalElapsedS));
+  const pointElapsedS = Math.max(0, Math.min(totalElapsedS, round1(input.pointElapsedS)));
   const totalPoints = Math.max(1, Math.round(input.totalPoints || 1));
   const completedPoints = Math.max(0, Math.min(totalPoints, Math.round(input.completedPoints || 0)));
   const pointPct = Math.max(0, Math.min(100, input.pointPct || 0));
-  const overallPct = Math.max(0, Math.min(100, Math.round((input.overallPct || 0) * 10) / 10));
+  const overallPct = Math.max(0, Math.min(100, round1(input.overallPct || 0)));
 
   const validDurs = input.completedPointDurationsS.filter((d) => Number.isFinite(d) && d > 0.05);
-  const avgPointDurS =
-    validDurs.length > 0 ? validDurs.reduce((a, b) => a + b, 0) / validDurs.length : null;
+  const warmAvgPointDurS = estimateWarmAvgPointDurationS(validDurs);
 
   let pointEtaS: number | null = null;
-  if (pointPct >= 99.5) {
+  if (pointPct >= 99.5 || completedPoints >= totalPoints) {
     pointEtaS = 0;
-  } else if (avgPointDurS !== null) {
-    pointEtaS = Math.max(0.5, Math.round(Math.max(avgPointDurS - pointElapsedS, avgPointDurS * (1 - pointPct / 100) * 0.5) * 10) / 10);
-  } else if (pointPct >= 10 && pointElapsedS >= 0.5) {
+  } else if (warmAvgPointDurS !== null) {
+    let estRem: number;
+    if (pointElapsedS < warmAvgPointDurS) {
+      estRem = warmAvgPointDurS - pointElapsedS;
+    } else if (pointPct >= 25) {
+      estRem = pointElapsedS * ((100 - pointPct) / pointPct);
+    } else {
+      estRem = Math.max(1.0, warmAvgPointDurS * Math.max(0.15, (100 - pointPct) / 100));
+    }
+    pointEtaS = Math.max(0.5, round1(estRem));
+  } else if (pointPct >= 20 && pointElapsedS >= 1.0) {
+    // Only extrapolate before any completed point once real intra-point progress has passed start.
     const estPointTotal = pointElapsedS / (pointPct / 100);
-    pointEtaS = Math.max(0.5, Math.round((estPointTotal - pointElapsedS) * 10) / 10);
+    pointEtaS = Math.max(0.5, round1(estPointTotal - pointElapsedS));
   }
 
   let totalEtaS: number | null = null;
   if (overallPct >= 99.5) {
     totalEtaS = 0;
-  } else if (avgPointDurS !== null && completedPoints > 0) {
-    const remainingFullPoints = Math.max(0, totalPoints - completedPoints - (pointPct > 0 && pointPct < 100 ? 1 : 0));
-    const currentRem = pointEtaS ?? avgPointDurS;
-    // Add modest tail allowance (~10%) for Stage 3.5 microscope / finalize
-    const tailS = overallPct < 88 ? Math.max(1.5, avgPointDurS * 0.25) : Math.max(0.5, (100 - overallPct) * 0.15);
-    totalEtaS = Math.max(0.5, Math.round((currentRem + remainingFullPoints * avgPointDurS + tailS) * 10) / 10);
-  } else if (overallPct >= 8 && totalElapsedS >= 0.8) {
-    const estTotal = totalElapsedS / (overallPct / 100);
-    totalEtaS = Math.max(0.5, Math.round((estTotal - totalElapsedS) * 10) / 10);
+  } else if (pointEtaS !== null) {
+    const inProgressSlot = pointPct < 99.5 && completedPoints < totalPoints ? 1 : 0;
+    const remainingOtherPoints = Math.max(0, totalPoints - completedPoints - inProgressSlot);
+    const perFuturePointS = warmAvgPointDurS ?? Math.max(1.0, (pointElapsedS + pointEtaS) * 0.5);
+    const tailS =
+      overallPct < 88
+        ? Math.max(1.0, Math.min(30, perFuturePointS * 0.15))
+        : Math.max(0, (100 - overallPct) * 0.15);
+    const rawTotal = pointEtaS + remainingOtherPoints * perFuturePointS + tailS;
+    // Hard invariant: total remaining ETA can never be less than current point remaining ETA.
+    totalEtaS = Math.max(pointEtaS, round1(rawTotal));
   }
 
   return {

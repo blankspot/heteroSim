@@ -132,7 +132,7 @@ class TestStepOracleDirectionBLockstep(unittest.TestCase):
                 avg_dec_kv=512, avg_pf_kv=0,
             )
             self.assertTrue(res["lockstep_applied"], f"with_graph={with_graph}")
-            self.assertFalse(res["comm_window_v3_applied"])
+            self.assertTrue(res["lockstep_applied"])
             self.assertEqual(res["lockstep_fallback_reason"], "")
             self.assertEqual(cache.stage4e_calls, 1)
             self.assertEqual(

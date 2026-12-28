@@ -355,7 +355,6 @@ def _write_regions_catalog(cat_dir: str) -> None:
         {"region_id": "symm_heap_xgmi", "base": 0x200000000, "size": 0x100000000, "domain": "xgmi"},
         {"region_id": "rdma_buf", "base": 0x300000000, "size": 0x080000000, "domain": "rdma"},
         {"region_id": "host_stage", "base": 0x400000000, "size": 0x040000000, "domain": "host"},
-        {"region_id": "sharp_coll", "base": 0x500000000, "size": 0x020000000, "domain": "sharp"},
     ]
     os.makedirs(cat_dir, exist_ok=True)
     with open(os.path.join(cat_dir, "image_catalog.json"), "w", encoding="utf-8") as f:

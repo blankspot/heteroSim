@@ -514,7 +514,7 @@ def audit_calibration_provenance(
                     st = _classify_status(v.get("status", "") if isinstance(v, dict) else str(v))
                     (measured_fields if st == "measured" else estimated_fields).append(f"io.{k}")
             else:
-                for k in ("xgmi", "rdma", "switch", "dcqcn", "pfc", "sharp", "energy"):
+                for k in ("xgmi", "rdma", "switch", "dcqcn", "pfc", "energy"):
                     if k in idata or (isinstance(idata.get("arch"), dict) and k in ("xgmi", "rdma")):
                         st = "measured" if k in ("xgmi",) else "estimated"
                         (measured_fields if st == "measured" else estimated_fields).append(f"io.{k}")

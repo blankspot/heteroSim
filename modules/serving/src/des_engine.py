@@ -14,6 +14,7 @@ from __future__ import annotations
 import heapq
 import math
 import random
+import time
 from array import array
 
 from contracts import (
@@ -164,7 +165,8 @@ class SingleNodeServingDES:
         waiting.insert(0, req)
 
     def run(self, mode="closed-loop", concurrency=16, qps=2.0, num_requests=48,
-            isl=8192, osl=1024, prefix_hit_rate=0.0, warmup_reqs=None, workload_dist="inferencex"):
+            isl=8192, osl=1024, prefix_hit_rate=0.0, warmup_reqs=None, workload_dist="inferencex",
+            progress_cb=None):
         """
         Run single-node serving DES and return detailed framework-level metrics.
         """
@@ -314,6 +316,8 @@ class SingleNodeServingDES:
         total_recomputed_tokens = 0
         no_progress_steps = 0
         max_no_progress_steps = 100
+        _last_prog_ts = time.monotonic()
+        _last_prog_frac = 0.0
 
         while len(completed) < num_requests:
             # 1. Admit newly arrived requests up to t_now and assign DP rank via dp_lb_policy
@@ -670,6 +674,17 @@ class SingleNodeServingDES:
                     )
                 ):
                     win_end_ms = t_now
+
+            if progress_cb is not None and num_requests > 0:
+                _frac = min(1.0, float(len(completed)) / float(num_requests))
+                _now_mono = time.monotonic()
+                if (_frac - _last_prog_frac >= 0.05 or _now_mono - _last_prog_ts >= 0.5) and _frac < 1.0:
+                    _last_prog_ts = _now_mono
+                    _last_prog_frac = _frac
+                    try:
+                        progress_cb(_frac, steps)
+                    except Exception:
+                        pass
 
         # Finalize true steady-state window metrics
         if win_start_ms is None:

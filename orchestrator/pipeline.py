@@ -1240,7 +1240,7 @@ class HeteroSimOrchestrator:
                     "mean_step_delta_pct": ls_tel.get("mean_step_delta_pct"),
                     "mean_heuristic_l2_stripped_us": ls_tel.get("mean_heuristic_l2_stripped_us"),
                 },
-                source="io_oracle_mixin.py / comm_window.py piecewise linear bucket interpolation",
+                source="io_oracle_mixin.py piecewise linear bucket interpolation",
             ))
         elif cfg.l2_warm_residency:
             entries.append(execution_disclosure(
@@ -1505,6 +1505,7 @@ class HeteroSimOrchestrator:
         _emit_stage_progress(
             stage_label,
             overall_pct=90.0,
+            kernel="Stage 3.5 Microscope",
             graph_region="微观显微镜（4b/4c/4d 通信阻塞排队与 4e 跨层锁步汇总）与 Perfetto 导出",
         )
         t_ms = time.perf_counter()
@@ -1631,14 +1632,12 @@ class HeteroSimOrchestrator:
                     if (bool(getattr(cfg, "strict_layer_trace", False)) and ls_closed_loop)
                     else ("closed_loop_4e_lockstep" if ls_closed_loop else "sidecar_lockstep_only")
                 )
-                cw_v3 = ls_rep.get("comm_window_v3")
                 kernel_summary["lockstep_layer"] = {
                     "disclosures": ls_rep.get("disclosures") or {},
                     "template_payload_summary": ls_rep.get("template_payload_summary") or {},
                     "token_clamps": list(ls_rep.get("token_clamps") or []),
                     "closed_loop": bool(ls_closed_loop),
                     "unified_stage4e_comm": True,
-                    "comm_window_v3_active": bool(cw_v3),
                     "feedback_mode": fb_mode,
                     "num_gpus": int(ls_rep.get("num_gpus", 0)),
                     "num_nodes": int(ls_rep.get("num_nodes", 1)),
@@ -1663,9 +1662,13 @@ class HeteroSimOrchestrator:
                     "mean_l2_saved_us": float(ls_tel.get("mean_l2_saved_us", 0.0) or 0.0),
                     **({"xcd_io": ls_rep["xcd_io"]} if isinstance(ls_rep.get("xcd_io"), dict) else {}),
                     **({"warp_phases": ls_rep["warp_phases"]} if isinstance(ls_rep.get("warp_phases"), list) else {}),
-                    **({"comm_window_v3": cw_v3} if isinstance(cw_v3, dict) else {}),
                 }
         except Exception as exc:
+            import subprocess as _subprocess
+            from modules.microarch.python.runner import SimulationTimeoutError
+
+            if isinstance(exc, (SimulationTimeoutError, _subprocess.TimeoutExpired)):
+                raise
             kernel_summary["microscope_error"] = f"{type(exc).__name__}: {exc}"
         timings["microscope"] = round(time.perf_counter() - t_ms, 6)
 

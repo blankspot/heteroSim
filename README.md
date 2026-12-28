@@ -9,27 +9,27 @@
 | 层级 | 目录 | 核心职责 | 文档 |
 | :--- | :--- | :--- | :--- |
 | **契约层** | `contracts/` | `DieSpec` / `LinkSpec` / `SystemTopology`、`OperatorOracle`、`FrameworkBundle`、`IoPerfReport` 及 `build_scaleup_switch_topology` | [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| **Layer 1** | `modules/microarch/` | C++17/OpenMP 微架构仿真引擎 `heterosim_cpu`、因果同步/Fence/Persistent 领取/4 阶段 SDMA/QoS VC/NUNA 多 IOD 路由、L1-compute / L1-memio / L1-cosim | [DESIGN](modules/microarch/docs/DESIGN.md) · [USAGE](modules/microarch/docs/USAGE.md) |
-| **Layer 2** | `modules/kernel_isa/` | AMDGPU `.co` / HSACO 元数据与 DWARF 锚点抽取、算子成本 Oracle（fast/cycle）、L2-io 集合通信、MORI/FlyDSL MegaMoE 抽取与 S4–S7 IO Modeling Studio | [DESIGN](modules/kernel_isa/docs/DESIGN.md) · [USAGE](modules/kernel_isa/docs/USAGE.md) |
-| **Layer 3** | `modules/framework_graph/` | 无 GPU 推理框架（SGLang/vLLM/AITER/MoRI）AST/CLI/Dry-Run 提取、HBM/KV 预算建模与算子 DAG 构建 | [DESIGN](modules/framework_graph/docs/DESIGN.md) · [USAGE](modules/framework_graph/docs/USAGE.md) |
-| **Layer 4** | `modules/serving/` | 单节点/多节点 PD 分离服务调度、KV 块池、DES (`cycle`) 与稳态平均场 (`fast`) 仿真及 8 轴对齐基准 | [DESIGN](modules/serving/docs/DESIGN.md) · [USAGE](modules/serving/docs/USAGE.md) |
-| **调度层** | `orchestrator/` | 端到端混合模式编排、跨模式对比（`compare`）、8 轴对齐回归（`benchmark`）与单进程矩阵扫描 | [ORCHESTRATOR_USAGE.md](docs/ORCHESTRATOR_USAGE.md) |
+| **Layer 1** | `modules/microarch/` | C++17/OpenMP 微架构仿真引擎 `heterosim_cpu`、HTR v2 / `.htrb` v2 零拷贝、因果同步/Fence/Persistent 领取/4 阶段 SDMA/QoS VC/NUNA、L1-compute / L1-memio / L1-cosim | [README](modules/microarch/docs/README.md) |
+| **Layer 2** | `modules/kernel_isa/` | AMDGPU `.co` / HSACO 元数据与 DWARF 锚点抽取、算子成本 Oracle（fast/cycle）、Stage 4e 锁步、L2-io 集合通信、KernelStore 与 Scale-Up IO Modeling Studio | [README](modules/kernel_isa/docs/README.md) |
+| **Layer 3** | `modules/framework_graph/` | 无 GPU 推理框架（SGLang/vLLM/AITER/MoRI）符号执行 / AST / CLI / Dry-Run 提取、HBM/KV 预算建模与算子 DAG 构建 | [README](modules/framework_graph/docs/README.md) |
+| **Layer 4** | `modules/serving/` | 单节点/多节点 PD 分离服务调度、KV 块池、DES (`cycle`) 与稳态平均场 (`fast`) 仿真、可选 M3 分段代理及 8 轴对齐基准 | [README](modules/serving/docs/README.md) |
+| **调度层** | `orchestrator/` | 端到端混合模式编排、跨模式对比（`compare`）、8 轴对齐回归（`benchmark`）与 Microscope | [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 
 ---
 
 ## 2. 快速开始
 
 ```bash
-# 1) 编译 C++ 微架构引擎（同时同步根目录 ./heterosim_cpu 与 modules/microarch/heterosim_cpu）
+# 1) 编译 C++ 微架构引擎（同步根目录 ./heterosim_cpu 与 modules/microarch/heterosim_cpu）
 make heterosim_cpu
 
-# 2) 运行全栈回归测试（Golden 7/7 + 窗口不变性 + 4 层单测 + IO 增强/标定/提取测试 + 分层护栏）
+# 2) 运行全栈回归测试（Golden 7/7 + 窗口不变性 + 4 层单测 + 分层护栏）
 make test-all
 
-# 3) 端到端推理仿真（orchestrator：内置预设为 full-fast / full-cycle）
+# 3) 端到端推理仿真（内置预设：full-fast / full-cycle）
 python3 -m orchestrator run --preset full-fast --serving-mode cycle --model deepseek-r1-671b --gpu mi300x --parallel ep8 --concurrencies 9 17 28 --out-dir runs/demo
 
-# 4) Scale-Up 指令级 IO Co-Sim Studio（支持 --engine analytic|microarch 与 --action run|verify|perfetto|astrasim3|inventory）
+# 4) Scale-Up 指令级 IO Co-Sim Studio（--engine analytic|microarch；--action run|verify|perfetto|astrasim3|inventory）
 python3 -m modules.kernel_isa.src.io_modeling_studio --action verify --engine microarch
 
 # 5) 真机微基准模板、VA 拟合与 ATT 解析 CLI
@@ -50,37 +50,36 @@ npm run dev
 | `make heterosim_cpu` / `cpu` | 构建 `modules/microarch/heterosim_cpu` 并同步复制到根目录 `./heterosim_cpu` |
 | `make check-golden` / `check-invariance` | 7 组黄金基线精确校验 / 8 组窗口与线程不变性校验 |
 | `make check-order` / `asan` / `ubsan` | 因果序检查构建 / ASan / UBSan 内存安全检查 |
-| `make test-microarch` | 运行 `test_microarch.py` 与 `test_io_enhancements.py` |
-| `make test-kernel` | 运行 `test_kernel_isa.py`、`test_kernel_store.py` 与 `test_io_modeling_studio.py` |
+| `make test-microarch` | 运行 Layer 1 单元测试与 IO/加速/一致性回归 |
+| `make test-kernel` | 运行 Layer 2 单元测试、KernelStore 与 Studio 测试 |
 | `make test-framework` / `test-serving` / `test-orchestrator` | 各层独立单元与集成测试 |
-| `make test-layers` | 运行 `tests/test_layer_coverage.py`（含 `R-01..R-10` 与 AST 跨层导入护栏） |
+| `make test-layers` | 运行 `tests/test_layer_coverage.py`（跨层契约与 AST 导入护栏） |
 | `make test-frontend` | 若存在 `node_modules`，执行 `npm run lint && npm test` |
 | `make test-all` | 一键执行上述除前端外的全部构建检查与测试 |
 
 ---
 
-## 4. `tools/` 工具分类表
-
-### 独立工具脚本（5 个）
+## 4. `tools/` 工具列表（7 个脚本）
 
 | 脚本 | 职责 |
 | :--- | :--- |
-| `tools/calibrate_io.py` | 导入微基准至 `calibration_io.json`；支持 `--template`、`--sharp-template`、`--scaleup-template`、`--validate-scaleup`、`--fit-va`、`--parse-att`、`--regress-axis2-axis7` |
-| `tools/io_suite.py` | 统一 IO 验证与 DSE 入口（`m0 \| validate \| dse \| all`）：输出 `docs/IO_VALIDATION_AND_DSE.md` 与 `modules/kernel_isa/config/io_validation_and_dse.json` |
+| `tools/calibrate_io.py` | 导入微基准至 `calibration_io.json`；支持 `--template`、`--scaleup-template`、`--validate-scaleup`、`--fit-va`、`--parse-att`、`--regress-axis2-axis7` |
+| `tools/io_suite.py` | 统一 IO 验证与 DSE 入口（`m0 \| validate \| dse \| all`）：输出 `runs/io_validation_and_dse.md` 与 `modules/kernel_isa/config/io_validation_and_dse.json` |
 | `tools/dryrun_pack.py` | 无 GPU 打包框架 Profile、执行图、SGLang registry 盘点与全执行路径 ISA 采集 |
 | `tools/hsim_image_ingest.py` | 零依赖离线 Docker 镜像 Tier-1 核能力库提取（`image-ingest`）与 Tier-2 缺失算子回填（`model-bind`） |
+| `tools/ingest_adapters.py` | 离线镜像提取跨框架适配器 |
 | `tools/safe_catalog_unpack.py` | Web 工作台上传离线 Catalog 包的安全解包与校验工具 |
+| `tools/benchmark_e2e_accuracy_speed.py` | 端到端精度与速度基准脚本 |
 
-> 根目录保留符号链接 `regress.sh -> modules/microarch/tests/regress.sh`；旧版 `tools/` 转发 shim 与 `run_inferencex_mi300x_steady.sh` 已归档清理，请直接通过 `python3 -m orchestrator` 与 `python3 -m modules.*` 调用。
+> 根目录保留符号链接 `regress.sh -> modules/microarch/tests/regress.sh`。
 
 ---
 
-## 5. 文档索引（`docs/`）
+## 5. 文档索引
 
-- [ARCHITECTURE.md](docs/ARCHITECTURE.md)：四层总体架构、IO v0.2 增强及全仓代码↔工具↔文档映射总表
-- [ARCHITECTURE_REVIEW.md](docs/ARCHITECTURE_REVIEW.md)：架构审视与 `R-01..R-10` 闭环记录（可视化版：`docs/ARCHITECTURE_REVIEW.html`）
-- [ORCHESTRATOR_USAGE.md](docs/ORCHESTRATOR_USAGE.md)：`orchestrator` CLI、预设矩阵、8 轴对齐与离线 KernelStore 联调
-- [IO_NETWORK_DESIGN.md](docs/IO_NETWORK_DESIGN.md)：L1/L2 Compute/IO 拆分与五轮网络仿真设计
-- [IO_CALIBRATION_RUNBOOK.md](docs/IO_CALIBRATION_RUNBOOK.md)：`calibration_io.json` 真机标定操作手册（含 B1–B7 微基准、VA 拟合、ATT 解析、GDA/NIC 与 CPU Proxy 扩展接口）
-- [IO_VALIDATION_AND_DSE.md](docs/IO_VALIDATION_AND_DSE.md)：统一 IO 报告（Part I M0 盘点 · Part II M5/M6 真实 C++ 验证 · Part III Scale-Up DSE；数据：`modules/kernel_isa/config/io_validation_and_dse.json`）
-- [SIMULATOR_ALIGNMENT_GUIDE.md](docs/SIMULATOR_ALIGNMENT_GUIDE.md)：仿真器物理对齐指南
+- **项目总文档**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（架构、8-GPU Full-Cycle 机制、镜像提取、IO/通信、分层加速、CLI/Orchestrator、IO 标定手册与 8 轴对齐调参指南）
+- **模块文档**（每模块一份）：
+  - [modules/microarch/docs/README.md](modules/microarch/docs/README.md)
+  - [modules/kernel_isa/docs/README.md](modules/kernel_isa/docs/README.md)
+  - [modules/framework_graph/docs/README.md](modules/framework_graph/docs/README.md)
+  - [modules/serving/docs/README.md](modules/serving/docs/README.md)

@@ -113,10 +113,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
     return rootReport;
   }, [rootReport, selectedPhaseKey]);
 
-  const activeCommWindow: CommWindowV3Report | null = useMemo(
-    () => activeReport?.comm_window_v3 ?? rootReport?.comm_window_v3 ?? commWindowReport ?? null,
-    [activeReport, rootReport, commWindowReport]
-  );
+  const activeCommWindow: CommWindowV3Report | null = commWindowReport ?? null;
 
   const kpi = useMemo(
     () => (activeReport ? summarizeLockstepMetrics(activeReport) : null),

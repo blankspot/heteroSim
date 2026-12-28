@@ -945,6 +945,11 @@ def run_microscope_suite(
                         comm_hints=_ls_hints or None,
                     )
                 except Exception as exc:
+                    import subprocess as _subprocess
+                    from modules.microarch.python.runner import SimulationTimeoutError
+
+                    if isinstance(exc, (SimulationTimeoutError, _subprocess.TimeoutExpired)):
+                        raise
                     errors.append(f"4e_lockstep: {type(exc).__name__}: {exc}")
 
     if strict_layer_trace and ls_closed_loop:

@@ -771,13 +771,11 @@ def test_layer_tools():
 
     rc, txt = _capture(cal_mod.main, ["--template", "--template-arch", "mi300x"])
     assert rc == 0 and json.loads(txt)["arch"] == "mi300x"
-    rc, txt = _capture(cal_mod.main, ["--sharp-template"])
-    assert rc == 0 and "sharp.reduce_gbps" in json.loads(txt)["measurements"]
     with tempfile.TemporaryDirectory() as td:
         meas = os.path.join(td, "meas.json")
         with open(meas, "w", encoding="utf-8") as f:
             json.dump({"arch": "mi355x", "host": "unit", "measurements": {
-                "switch_lat_us": 0.66, "sharp.reduce_gbps": 900.0, "energy.pj_per_byte.rdma": 3.2,
+                "switch_lat_us": 0.66, "energy.pj_per_byte.rdma": 3.2,
             }}, f)
         out = os.path.join(td, "cal.json")
         rc, txt = _capture(cal_mod.main, ["--measurements", meas, "--out", out])
@@ -805,7 +803,7 @@ def test_layer_tools():
     rc, txt = _capture(cal_mod.main, ["--regress-axis2-axis7", "--no-io-cal"])
     assert rc == 0 and "axis2_io" in json.loads(txt)
 
-    print("PASS [layer_tools]: calibrate_io CLI (template/sharp/dry-run/out/errors/regression)")
+    print("PASS [layer_tools]: calibrate_io CLI (template/dry-run/out/errors/regression)")
 
 
 def test_layer_frontend_server_guards():

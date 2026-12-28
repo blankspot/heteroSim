@@ -1469,7 +1469,117 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
         self.assertLessEqual(len(o._lockstep_cache), 8)
         summ = o.lockstep_telemetry_summary()
         self.assertTrue(summ.get("unified_stage4e_comm"))
-        self.assertFalse(summ.get("comm_window_v3_active"))
+
+    def test_proportional_compute_cta_scaling_and_skew_restore(self) -> None:
+        from modules.kernel_isa.src.lockstep_layer import (
+            _scale_compute_ctas_proportional,
+            build_default_layer_kernels,
+            extract_lockstep_layer_feedback,
+        )
+
+        # Proportional scaling keeps skew ratio intact
+        raw = [1000, 1500, 2000, 3000, 1000, 1200, 1800, 4000]
+        sim, scale = _scale_compute_ctas_proportional(raw, 64)
+        self.assertEqual(max(sim), 64)
+        self.assertAlmostEqual(scale, 4000.0 / 64.0, places=4)
+        self.assertAlmostEqual(max(sim) / float(min(sim)), 4.0, delta=0.1)
+
+        # Non-full-grid prefill tok=8192 caps compute CTAs to 64/rank while preserving skew
+        specs = build_default_layer_kernels(
+            num_gpus=8, batch_tokens=8192, hidden_dim=7168, phase="prefill",
+            gpu_arch="mi300x", full_grid=False, max_ctas_per_rank=0, skew_factor=1.6,
+        )
+        moe_sp = [s for s in specs if s.get("name", "").endswith("moe_grouped_gemm")]
+        self.assertTrue(moe_sp)
+        self.assertLessEqual(max(moe_sp[0]["per_rank_ctas"]), 64)
+        self.assertGreater(float(moe_sp[0].get("cta_scale", 1.0)), 1.0)
+        self.assertGreater(max(moe_sp[0]["per_rank_ctas"]), min(moe_sp[0]["per_rank_ctas"]))
+
+        # extract_lockstep_layer_feedback restores arrival_skew_us by preceding compute cta_scale
+        mock_rep = {
+            "phase": "prefill",
+            "layers_spec": "representative",
+            "num_gpus": 8,
+            "total_us": 100.0,
+            "cross_kernel_cache_hit_rate_pct": 50.0,
+            "kernels": [
+                {
+                    "layer_idx": 3, "layer_kind": "moe", "role": "compute",
+                    "max_dur_us": 20.0, "median_dur_us": 15.0, "arrival_skew_us": 0.0,
+                    "cta_scale": 10.0, "l2_hit": 50, "ic_hit": 50, "hbm": 100,
+                },
+                {
+                    "layer_idx": 3, "layer_kind": "moe", "role": "comm",
+                    "max_dur_us": 30.0, "median_dur_us": 28.0, "arrival_skew_us": 2.5,
+                    "cta_scale": 1.0, "l2_hit": 20, "ic_hit": 10, "hbm": 70,
+                },
+            ],
+        }
+        fb = extract_lockstep_layer_feedback(mock_rep)
+        self.assertAlmostEqual(fb["by_kind"]["moe"]["mean_comm_arrival_skew_us"], 25.0, places=3)
+        self.assertAlmostEqual(fb["by_kind"]["moe"]["mean_comm_max_dur_us"], 30.0, places=3)
+
+    def test_pure_compute_single_gpu_collapse_and_timeout_fail_fast(self) -> None:
+        import inspect
+        import io as _io
+        from contextlib import redirect_stderr
+        from unittest.mock import patch
+        from modules.kernel_isa.src.lockstep_layer import run_lockstep_layer_simulation
+        from modules.microarch.python.runner import SimulationTimeoutError
+        from modules.kernel_isa.src.io_oracle_mixin import L2IoCoSimMixin
+
+        # Default lockstep timeout must be 7200s
+        sig = inspect.signature(run_lockstep_layer_simulation)
+        self.assertEqual(sig.parameters["timeout_sec"].default, 7200)
+
+        # Pure-compute specs (0 comm kernels) collapse to 1 GPU when not full_grid
+        with tempfile.TemporaryDirectory() as td:
+            specs = [
+                {
+                    "name": "pure_comp_0", "role": "compute", "layer_idx": 0, "layer_kind": "dense",
+                    "co_path": "", "per_rank_ctas": [2] * 8, "waves_per_cta": 1, "loop_iters": 1,
+                },
+                {
+                    "name": "pure_comp_1", "role": "compute", "layer_idx": 0, "layer_kind": "dense",
+                    "co_path": "", "per_rank_ctas": [2] * 8, "waves_per_cta": 1, "loop_iters": 1,
+                },
+            ]
+            rep = run_lockstep_layer_simulation(
+                out_dir=td, num_gpus=8, gpu_arch="mi300x", kernel_specs=specs,
+                fidelity="fast", full_grid=False,
+            )
+            self.assertEqual(rep["num_gpus"], 8)
+            self.assertEqual(rep.get("sim_gpus"), 1)
+            entries = (rep.get("disclosures") or {}).get("entries") or []
+            self.assertTrue(any(e.get("code") == "l2.lockstep.pure_compute_single_gpu_collapse" for e in entries))
+
+        # SimulationTimeoutError must fail fast (NOT be swallowed into negative cache)
+        class _DummyOracle(L2IoCoSimMixin):
+            def __init__(self) -> None:
+                self._init_io_cosim(
+                    lockstep_layer=True,
+                    lockstep_scope="decode",
+                    lockstep_full_grid=False,
+                )
+                self.threads = 1
+                self.bin_path = ""
+                self.cal_file = ""
+                self.no_cal = True
+
+        o = _DummyOracle()
+        err_buf = _io.StringIO()
+        with patch.dict(os.environ, {"HETEROSIM_PROGRESS": "1"}):
+            with patch(
+                "modules.kernel_isa.src.lockstep_layer.run_lockstep_layer_simulation",
+                side_effect=SimulationTimeoutError("timed out after 7200s"),
+            ):
+                with redirect_stderr(err_buf):
+                    with self.assertRaises(SimulationTimeoutError):
+                        o.eval_lockstep_layer_closed_loop(
+                            gpu_arch="mi300x", num_gpus=8, phase="decode", batch_tokens=32,
+                        )
+        self.assertEqual(len(o._lockstep_neg_cache), 0)
+        self.assertIn("Stage 4e Lockstep (8G decode tok=32)", err_buf.getvalue())
 
 
 if __name__ == "__main__":

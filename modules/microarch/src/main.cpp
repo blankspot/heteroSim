@@ -465,12 +465,11 @@ static void print_p2a(const Stats& s) {
                 (unsigned long long)s.sdma_ops, (unsigned long long)s.sdma_bytes,
                 (unsigned long long)s.sdma_src_read_lines,
                 (unsigned long long)s.sdma_stall_cycles);
-  if (s.dom_xgmi_reqs || s.dom_rdma_reqs || s.dom_host_reqs || s.dom_sharp_reqs)
-    std::printf("  [Domains] xgmi=%llu rdma=%llu host=%llu sharp=%llu | rdma_bytes=%llu host_bytes=%llu sharp_bytes=%llu\n",
+  if (s.dom_xgmi_reqs || s.dom_rdma_reqs || s.dom_host_reqs)
+    std::printf("  [Domains] xgmi=%llu rdma=%llu host=%llu | rdma_bytes=%llu host_bytes=%llu\n",
                 (unsigned long long)s.dom_xgmi_reqs, (unsigned long long)s.dom_rdma_reqs,
-                (unsigned long long)s.dom_host_reqs, (unsigned long long)s.dom_sharp_reqs,
-                (unsigned long long)s.dom_rdma_bytes, (unsigned long long)s.dom_host_bytes,
-                (unsigned long long)s.dom_sharp_bytes);
+                (unsigned long long)s.dom_host_reqs,
+                (unsigned long long)s.dom_rdma_bytes, (unsigned long long)s.dom_host_bytes);
   if (s.sdma_ctrl_cycles || s.sdma_sched_cycles || s.sdma_copy_cycles || s.sdma_sync_cycles ||
       s.sdma_bcst_ops || s.sdma_atomic_ops)
     std::printf("  [SDMAStages] ctrl=%llu sched=%llu copy=%llu sync=%llu | bcst=%llu atomic=%llu\n",

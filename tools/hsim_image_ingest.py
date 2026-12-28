@@ -3319,8 +3319,6 @@ def _v2_scan_text_signals(search_roots):
         "mori_shmem_gb": 0.0,
         "rdma_source": "",
         "host_source": "",
-        "sharp_source": "",
-        "sharp_detected": False,
         "sdma_source": "",
         "sdma_enabled_default": None,
         "sdma_min_bytes": 0,
@@ -3381,11 +3379,6 @@ def _v2_scan_text_signals(search_roots):
 
         if not signals["host_source"] and any(k in low for k in ("hiphostmalloc", "cudahostalloc", "cpu_offload", "host_pinned", "pinned_memory")):
             signals["host_source"] = rel_src
-
-        if not signals["sharp_detected"] and any(k in low for k in ("nccl_sharp", "sharp_en", "collnet", "nvls")):
-            if not _v2_re.search(r"nccl_sharp_disable\s*=\s*['\"]?1", low):
-                signals["sharp_detected"] = True
-                signals["sharp_source"] = rel_src
 
         # SDMA micro-mechanisms
         if any(k in low for k in ("enable_sdma", "hsa_enable_sdma", "sdma_put", "sdma_bcst", "sdma_atomic", "hipmemcpypeerasync")):
@@ -3494,9 +3487,6 @@ def extract_memory_topology(search_roots, model_spec=None, host_launch_specs=Non
     else:
         symm_size_bytes = 0x0400000000
 
-    env_sharp_disabled = str((env_dict or {}).get("NCCL_SHARP_DISABLE") or "").strip() == "1"
-    sharp_supported = bool(sig.get("sharp_detected")) and not env_sharp_disabled
-
     kv_region = {
         "region_id": "kv_pool_paged",
         "base": "0x0400000000",
@@ -3587,19 +3577,6 @@ def extract_memory_topology(search_roots, model_spec=None, host_launch_specs=Non
             "source": "canonical_layout",
         },
     ]
-    if sharp_supported:
-        regions.append({
-            "region_id": "sharp_collective_pool",
-            "base": "0x0FD0000000",
-            "size": "0x0010000000",
-            "domain": "sharp",
-            "gpu": -1,
-            "align_bytes": 4096,
-            "aligned_across_ranks": True,
-            "grp_slot": 6,
-            "vc_default": "lat",
-            "source": sig["sharp_source"] or "image_sharp_scan",
-        })
 
     return {
         "gpu_shift": 40,
@@ -3634,9 +3611,6 @@ def extract_comm_micro_mechanisms(search_roots, host_launch_specs=None, comm_inv
     else:
         sdma_enabled = False
 
-    env_sharp_disabled = str(env_in.get("NCCL_SHARP_DISABLE") or "").strip() == "1"
-    sharp_supported = bool(sig.get("sharp_detected")) and not env_sharp_disabled
-
     one_to_two_thresh = int(ar_io.get("two_stage_threshold_bytes") or sig["ar_two_stage_threshold"] or 524288)
     qr_thresh = int(sig["ar_quick_reduce_threshold"] or 1048576)
     qr_modes = list(sig["ar_quick_reduce_modes"])
@@ -3666,7 +3640,6 @@ def extract_comm_micro_mechanisms(search_roots, host_launch_specs=None, comm_inv
         },
         "collectives": {
             "rccl_mscclpp_present": bool(comp_rccl or sig["rccl_mscclpp_present"]),
-            "sharp_supported": sharp_supported,
             "protocol_thresholds": {
                 "ll_max_bytes": int(sig["ll_max_bytes"] or 65536),
                 "ll128_max_bytes": int(sig["ll128_max_bytes"] or 524288),
@@ -3724,7 +3697,7 @@ def build_extraction_disclosures(source="image_ingest", extra_entries=None):
             "severity": "major",
             "direction": "uncertain",
             "detail": "Closed NIC/switch firmware behaviors (ACK coalescing, adaptive routing, buffer thresholds) are not recoverable from container images.",
-            "affects": ["rdma", "sharp", "collective_tail_latency"],
+            "affects": ["rdma", "collective_tail_latency"],
             "quantification": {},
             "source": str(source),
         },

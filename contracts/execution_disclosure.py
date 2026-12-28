@@ -244,7 +244,7 @@ def build_static_boundary_disclosures(
             CODE_NIC_SWITCH_FIRMWARE_OPAQUE,
             "approximation",
             "Closed NIC/switch firmware behaviors (ACK coalescing, adaptive routing, buffer thresholds) are not recoverable from container images.",
-            affects=["rdma", "sharp", "collective_tail_latency"],
+            affects=["rdma", "collective_tail_latency"],
             source=source,
             severity="major",
             direction="uncertain",

@@ -155,24 +155,24 @@ class TestHtrbV2AndSdmaDet(unittest.TestCase):
             htrb_v2 = os.path.join(td, "rich_v2.htrb")
             _write_rich_htr_for_htrb(htr, repeat_wgs=16)
 
-            # Compile v1 (compat) and v2 (default)
-            env_v1 = os.environ.copy()
-            env_v1["HSIM_DISABLE_SERVER"] = "1"
-            env_v1["HSIM_HTRB_VER"] = "1"
-            p1 = runner.run_microarch_cmd([BIN, "--trace", htr, "--compile-htrb", htrb_v1], env=env_v1)
-            self.assertEqual(p1.returncode, 0, p1.stderr)
-
+            # Compile v2 (only supported format)
             env_v2 = os.environ.copy()
             env_v2["HSIM_DISABLE_SERVER"] = "1"
-            env_v2.pop("HSIM_HTRB_VER", None)
             p2 = runner.run_microarch_cmd([BIN, "--trace", htr, "--compile-htrb", htrb_v2], env=env_v2)
             self.assertEqual(p2.returncode, 0, p2.stderr)
 
-            # Verify magic, versions, header size, and 64B section alignment
-            self.assertTrue(htrb_codec.is_htrb(htrb_v1))
+            # Verify magic, version=2, header size, and 64B section alignment
             self.assertTrue(htrb_codec.is_htrb(htrb_v2))
-            self.assertEqual(htrb_codec.htrb_version(htrb_v1), 1)
             self.assertEqual(htrb_codec.htrb_version(htrb_v2), 2)
+
+            # Forged v1 header must be rejected by both Python codec and C++ engine
+            with open(htrb_v1, "wb") as f:
+                f.write(b"HTRB" + struct.pack("<HH", 1, 0) + b"\x00" * 64)
+            self.assertFalse(htrb_codec.is_htrb(htrb_v1))
+            self.assertEqual(htrb_codec.htrb_version(htrb_v1), 1)
+            p_rej = runner.run_microarch_cmd([BIN, "--backend", "cpu", "--arch", "mi300x", "--trace", htrb_v1], env=env_v2)
+            self.assertNotEqual(p_rej.returncode, 0)
+            self.assertIn("only v2 is supported", p_rej.stderr)
 
             v2_size = os.path.getsize(htrb_v2)
             self.assertGreaterEqual(v2_size, 4096, "v2 test file should exceed mmap threshold (4096B)")
@@ -197,37 +197,34 @@ class TestHtrbV2AndSdmaDet(unittest.TestCase):
             self.assertLessEqual(ext_off, meta_off)
             self.assertEqual(file_bytes, v2_size)
 
-            # Verify bit-exact parity: .htr == .htrb v1 == .htrb v2 (mmap) == .htrb v2 (read fallback)
+            # Verify bit-exact parity: .htr == .htrb v2 (mmap) == .htrb v2 (read fallback)
             base_cmd = [
                 BIN, "--backend", "cpu", "--arch", "mi300x", "--threads", "2",
                 "--fidelity", "cycle", "--xcds", "4", "--cus", "4",
                 "--gpus", "2", "--sym", "0", "--no-cal",
             ]
             out_htr, t_htr = _run_cold(base_cmd + ["--trace", htr])
-            out_v1, t_v1 = _run_cold(base_cmd + ["--trace", htrb_v1])
             out_v2_mmap, t_v2_mmap = _run_cold(base_cmd + ["--trace", htrb_v2])
             out_v2_read, t_v2_read = _run_cold(
                 base_cmd + ["--trace", htrb_v2],
                 extra_env={"HSIM_HTRB_NO_MMAP": "1"},
             )
             ref = _strip_host_timing(out_htr, htr)
-            self.assertEqual(_strip_host_timing(out_v1, htrb_v1), ref)
             self.assertEqual(_strip_host_timing(out_v2_mmap, htrb_v2), ref)
             self.assertEqual(_strip_host_timing(out_v2_read, htrb_v2), ref)
 
             # Verify compile-only timing (isolates loader overhead)
             dummy_out = os.path.join(td, "recomp.htrb")
             _, lt_htr = _run_cold([BIN, "--trace", htr, "--compile-htrb", dummy_out])
-            _, lt_v1 = _run_cold([BIN, "--trace", htrb_v1, "--compile-htrb", dummy_out])
             _, lt_v2_mmap = _run_cold([BIN, "--trace", htrb_v2, "--compile-htrb", dummy_out])
             _, lt_v2_read = _run_cold(
                 [BIN, "--trace", htrb_v2, "--compile-htrb", dummy_out],
                 extra_env={"HSIM_HTRB_NO_MMAP": "1"},
             )
             print(
-                f"[htrb_v2_bench] size_htr={os.path.getsize(htr)}B size_v1={os.path.getsize(htrb_v1)}B "
-                f"size_v2={v2_size}B | sim_s: htr={t_htr:.4f} v1={t_v1:.4f} v2_mmap={t_v2_mmap:.4f} v2_read={t_v2_read:.4f} "
-                f"| load_s: htr={lt_htr:.4f} v1={lt_v1:.4f} v2_mmap={lt_v2_mmap:.4f} v2_read={lt_v2_read:.4f}"
+                f"[htrb_v2_bench] size_htr={os.path.getsize(htr)}B size_v2={v2_size}B "
+                f"| sim_s: htr={t_htr:.4f} v2_mmap={t_v2_mmap:.4f} v2_read={t_v2_read:.4f} "
+                f"| load_s: htr={lt_htr:.4f} v2_mmap={lt_v2_mmap:.4f} v2_read={lt_v2_read:.4f}"
             )
 
     def test_03_waiter_indexing_mixed_blocking_and_polled_det(self) -> None:

@@ -490,8 +490,6 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
   const kernelStoreAudit = runPayload.layer_compute_probe?.l2_summary?.kernel_store_audit ?? null;
   const assetCoverage = ks?.asset_coverage ?? null;
   const lockstepReport = runPayload.microscope_report?.lockstep_layer ?? null;
-  const commWindowV3 =
-    lockstepReport?.comm_window_v3 ?? ks?.lockstep_layer?.comm_window_v3 ?? null;
   const fallbackStage4d = runPayload.microscope_report?.points?.[0]?.stage_4d ?? null;
   const missingOps =
     runPayload.microscope_report?.missing_operators ?? ks?.missing_operators ?? [];
@@ -1449,10 +1447,9 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
             </section>
           )}
 
-          {/* Multi-GPU Cross-Layer Lockstep Gantt, Comm Blocking Swimlane & Comm-Window v3 */}
+          {/* Multi-GPU Cross-Layer Lockstep Gantt & Comm Blocking Swimlane */}
           <LockstepTimelinePanel
             report={lockstepReport}
-            commWindowReport={commWindowV3}
             defaultModelId={report.serving_report?.model || 'deepseek-r1-671b'}
             defaultGpuArch={report.framework_summary?.gpu ?? 'mi300x'}
             defaultNumGpus={ks.effective_gpus ?? 8}

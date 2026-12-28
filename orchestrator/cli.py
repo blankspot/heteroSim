@@ -67,7 +67,7 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--cache-json", default=None)
     p.add_argument("--gpus-per-node", type=int, default=None, help="GPUs per node domain (0=auto from HW/IO spec or 8)")
     p.add_argument("--io-mode", default=None, choices=["microarch", "scalar"], help="L2-IO / L1-memio / Scale-Up IO microarch collective fidelity (microarch | scalar)")
-    p.add_argument("--io-algo", default=None, help="Collective algorithm (auto, ring, tree, rhd, oneshot, twoshot, hierarchical, sharp, autotune)")
+    p.add_argument("--io-algo", default=None, help="Collective algorithm (auto, ring, tree, rhd, oneshot, twoshot, hierarchical, autotune)")
     cosim_grp = p.add_mutually_exclusive_group()
     cosim_grp.add_argument("--enable-cosim", dest="enable_cosim", action="store_true", default=None, help="Enable L1 compute+IO co-simulation overlap (R-01)")
     cosim_grp.add_argument("--no-enable-cosim", dest="enable_cosim", action="store_false", help="Disable L1 compute+IO co-simulation overlap")

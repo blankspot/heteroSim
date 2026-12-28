@@ -22,18 +22,12 @@ _HTRB_CACHE_LOCK = threading.Lock()
 
 
 def is_htrb(path: str) -> bool:
-    """Return True if `path` exists and begins with the 4-byte `HTRB` magic."""
-    if not path or not os.path.isfile(path):
-        return False
-    try:
-        with open(path, "rb") as f:
-            return f.read(4) == HTRB_MAGIC
-    except OSError:
-        return False
+    """Return True if `path` exists and is a valid v2 `.htrb` binary trace."""
+    return htrb_version(path) == HTRB_SCHEMA_VER
 
 
 def htrb_version(path: str) -> Optional[int]:
-    """Return the uint16 format version of an `.htrb` file (1 or 2), or None if invalid."""
+    """Return the uint16 format version of an `.htrb` file, or None if invalid."""
     if not path or not os.path.isfile(path):
         return None
     try:
@@ -83,10 +77,8 @@ def get_or_compile_htrb(
     if not os.path.isfile(src):
         raise FileNotFoundError(f"trace not found: {src}")
 
-    target_ver = os.environ.get("HSIM_HTRB_VER", "").strip()
-    cache_ver = "1" if target_ver == "1" else str(HTRB_SCHEMA_VER)
     h = hashlib.sha256()
-    h.update(f"htrb_schema:{cache_ver}\0".encode("utf-8"))
+    h.update(f"htrb_schema:{HTRB_SCHEMA_VER}\0".encode("utf-8"))
     with open(src, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)

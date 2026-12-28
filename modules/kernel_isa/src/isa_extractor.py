@@ -2579,6 +2579,12 @@ def emit_htr(out_path, meta, ops, gpus=1, ctas_per_gpu=64, waves_per_cta=4, rocp
 
     with open(out_path, "w") as f:
         f.write(f"# HeteroSim-GPU v1.7 Native ISA/CFG Trace: {meta['kernel_name']} (vgprs={vgprs}, lds={lds}B)\n")
+        _hdr_kname = re.sub(r"\s+", "_", str(meta.get("kernel_name") or "kernel"))
+        f.write(
+            f"HEADER schema_ver=2 arch=gfx942 gpus={int(gpus)} "
+            f"grid={int(gpus) * max(1, int(ctas_per_gpu))} block={max(1, int(waves_per_cta)) * 64} "
+            f"waves_per_wg={max(1, int(waves_per_cta))} name={_hdr_kname}\n"
+        )
         if use_compact:
             gx = grid_dim[0] if grid_dim[0] > 0 else max(1, ctas_per_gpu)
             gy = max(1, grid_dim[1])

@@ -496,28 +496,6 @@ export function validateHardwareAndIoFeasibility(
       });
     }
 
-    if (io.in_network_reduction && (!Number.isFinite(io.sharp_reduce_gbps) || io.sharp_reduce_gbps <= 0)) {
-      issues.push({
-        id: 'phys-io-sharp-bw-zero',
-        severity: 'error',
-        category: 'conflict',
-        layer: 'l1',
-        title: 'In-network reduction (SHARP) enabled with 0 GB/s reduction rate',
-        detail: 'Set SHARP reduction throughput > 0 GB/s or disable in-network reduction.',
-      });
-    }
-
-    if (io.collective_algo === 'nvls_sharp' && !io.in_network_reduction) {
-      issues.push({
-        id: 'conflict-nvls-without-sharp',
-        severity: 'error',
-        category: 'conflict',
-        layer: 'l1',
-        title: 'NVLS/SHARP collective algorithm requires in-network reduction',
-        detail: 'Collective algorithm is set to "nvls_sharp", but in_network_reduction is disabled. Enable SHARP in-network reduction or switch algorithm to auto/ring/tree.',
-      });
-    }
-
     if (io.io_fidelity === 'packet' && topo.gpus > 32) {
       issues.push({
         id: 'sim-limit-packet-large-cluster',

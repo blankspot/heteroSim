@@ -274,8 +274,6 @@ test('validateSimulationConfig detects impossible IO fabric parameters and proto
       scale_up_link_lat_ns: 10, // below SerDes floor
       scale_up_credit_kb: 0, // deadlock on credit-based flow control
       scale_up_packet_loss_rate: 0.12, // > 5% unstable
-      collective_algo: 'nvls_sharp',
-      in_network_reduction: false,
     },
   };
   const issues = validateSimulationConfig(badIo, MOCK_CATALOG);
@@ -284,7 +282,6 @@ test('validateSimulationConfig detects impossible IO fabric parameters and proto
   assert.ok(issues.some((i) => i.id === 'phys-io-su-lat'));
   assert.ok(issues.some((i) => i.id === 'phys-io-credit-zero'));
   assert.ok(issues.some((i) => i.id === 'sim-limit-su-loss-severe'));
-  assert.ok(issues.some((i) => i.id === 'conflict-nvls-without-sharp'));
 });
 
 test('validateSimulationConfig respects model native weight_bytes_per_param (e.g. kimi-k2.5 INT4 on 4x MI350X)', () => {
@@ -336,11 +333,8 @@ test('parseOrchestratorCli syncs gpu_preset_id, workload_buckets, qps_points, an
   });
 });
 
-test('buildIoConfigForGpu preserves NVLS SHARP bandwidth and validation catches cus < xcds & allows kv_high_watermark=0.5', async () => {
-  const { buildIoConfigForGpu, getGpuPresetSpec } = await import('./hwPresets');
-  assert.equal(buildIoConfigForGpu('h100_sxm').sharp_reduce_gbps, 450);
-  assert.equal(buildIoConfigForGpu('b200_sxm').sharp_reduce_gbps, 900);
-  assert.equal(buildIoConfigForGpu('mi300x').in_network_reduction, false);
+test('validation catches cus < xcds & allows kv_high_watermark=0.5', async () => {
+  const { getGpuPresetSpec } = await import('./hwPresets');
 
   const badCusLtXcds: SimulationRequest = {
     ...BASE_SIM,

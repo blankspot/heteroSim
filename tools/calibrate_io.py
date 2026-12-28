@@ -2,7 +2,7 @@
 """tools/calibrate_io.py — import hardware microbenchmark measurements into calibration_io.json.
 
 The tool is intentionally measurement-source driven: run the microbenchmarks in
-`docs/IO_CALIBRATION_RUNBOOK.md` on the target MI300X/MI355X + NIC/switch platform, save
+`docs/ARCHITECTURE.md` on the target MI300X/MI355X + NIC/switch platform, save
 their results as a measurements JSON (or use `--template`), then import them.  Every
 updated parameter receives provenance status `microbenchmark` plus host/date/command.
 """
@@ -24,7 +24,7 @@ from contracts.topology import IO_CAL_OVERRIDABLE_KEYS  # noqa: E402
 
 DEFAULT_CAL = os.path.join(REPO_ROOT, "modules", "microarch", "config", "calibration_io.json")
 ARCH_KEYS = set(IO_CAL_OVERRIDABLE_KEYS)
-DEFAULTS_SECTIONS = ("coherence", "dcqcn", "sharp", "energy")
+DEFAULTS_SECTIONS = ("coherence", "dcqcn", "energy")
 
 
 def measurement_template(arch: str = "mi355x") -> Dict[str, Any]:
@@ -39,7 +39,6 @@ def measurement_template(arch: str = "mi355x") -> Dict[str, Any]:
             "switch_lat_us": "empty-message RDMA RTT minus NIC/PCIe/wire latency",
             "nic_hop_lat_us": "small-message RDMA RTT/2 across two nodes",
             "coherence.*": "pointer-chase / atomic / coherence microbenchmarks",
-            "sharp.*": "in-network reduction throughput/buffer microbenchmark (if supported)",
         },
         "commands": [
             "rocm-bandwidth-test --source 0 --destination 1 --bidirectional",
@@ -59,43 +58,8 @@ def measurement_template(arch: str = "mi355x") -> Dict[str, Any]:
             "coherence.dirty_recall_lat_us": 0.550,
             "coherence.atomic_local_lat_us": 0.120,
             "coherence.atomic_remote_lat_us": 0.650,
-            "sharp.reduce_gbps": 800.0,
-            "sharp.buffer_bytes": 4194304,
-            "sharp.latency_us": 0.7,
-            "sharp.units_per_switch": 8,
-            "sharp.mtu_bytes": 65536,
         },
     }
-
-
-def sharp_microbenchmark_template(arch: str = "mi355x") -> Dict[str, Any]:
-    """Measurement template targeting SHARP / in-network reduction fabric parameters."""
-    return {
-        "arch": arch,
-        "host": "<hostname / switch-fabric testbed>",
-        "measured_at": datetime.now(timezone.utc).isoformat(),
-        "method": {
-            "sharp.reduce_gbps": "SHARP/switch-reduction collective bandwidth (e.g. perftest sharp allreduce 4-64MB)",
-            "sharp.buffer_bytes": "sweep message/buffer until reduction throughput saturates; record per-unit buffer",
-            "sharp.latency_us": "empty/small-message reduction latency minus NIC/wire one-way latency",
-            "sharp.units_per_switch": "number of concurrent reduction engines per switch port group (vendor spec / concurrency sweep)",
-            "sharp.mtu_bytes": "reduction-unit packet/frame size from capture or vendor datasheet",
-        },
-        "commands": [
-            "ib_write_bw -d <mlx5_x> -s 65536 -q 8 <peer>",
-            "perftest sharp / switch-reduce microbenchmark over 2..N nodes (see docs/IO_CALIBRATION_RUNBOOK.md)",
-        ],
-        "measurements": {
-            "sharp.reduce_gbps": 800.0,
-            "sharp.buffer_bytes": 4194304,
-            "sharp.latency_us": 0.7,
-            "sharp.units_per_switch": 8,
-            "sharp.mtu_bytes": 65536,
-        },
-    }
-
-
-SHARP_INT_KEYS = {"sharp.units_per_switch", "sharp.buffer_bytes", "sharp.mtu_bytes"}
 
 
 def _validate_positive(key: str, val: Any) -> float:
@@ -156,10 +120,6 @@ def apply_measurements(
                     out["defaults"][section][sub] = 1 if bool(raw_val) else 0
                 else:
                     v = _validate_positive(key, raw_val)
-                    if key in SHARP_INT_KEYS:
-                        if abs(v - round(v)) > 1e-9:
-                            raise ValueError(f"measurement {key!r} must be an integer, got {raw_val!r}")
-                        v = int(round(v))
                     out["defaults"][section][sub] = v
                 pkey = section
         else:
@@ -213,7 +173,7 @@ def axis2_axis7_io_regression(cal_path: Optional[str] = None, no_io_cal: bool = 
 
     - Axis 2: MI300X 8-GPU single-node GLM-style topology crossover proxy: TP AllReduce
       (twoshot) vs DP/EP direct AllToAll under the selected IO calibration.
-    - Axis 7: MI355X 72-GPU PD-disaggregated KV transfer & SHARP AllReduce over scale-out fabric.
+    - Axis 7: MI355X 72-GPU PD-disaggregated KV transfer & hierarchical AllReduce over scale-out fabric.
     """
     from modules.kernel_isa import L2IoEngine
     e2 = L2IoEngine(arch="mi300x", gpus=8, nodes=1, gpus_per_node=8, io_cal_path=cal_path, no_io_cal=no_io_cal)
@@ -222,9 +182,7 @@ def axis2_axis7_io_regression(cal_path: Optional[str] = None, no_io_cal: bool = 
     e7 = L2IoEngine(arch="mi355x", gpus=72, nodes=9, gpus_per_node=8, io_cal_path=cal_path, no_io_cal=no_io_cal)
     kv = e7.evaluate("pd_kv_transfer", 32 * 1024 * 1024, participants=[0, 71],
                      metadata={"pairs": [[0, 71]]}, protocol="rdma")
-    sharp = e7.evaluate("allreduce", 16 * 1024 * 1024, algo="sharp")
-    sharp_meta = sharp.get("metadata", {}).get("sharp", {})
-    sharp_prov = (e7.topology.metadata.get("io_calibration", {}).get("provenance", {}) or {}).get("sharp", {})
+    hier = e7.evaluate("allreduce", 16 * 1024 * 1024, algo="hierarchical")
     return {
         "axis2_io": {
             "arch": "mi300x", "gpus": 8,
@@ -240,10 +198,7 @@ def axis2_axis7_io_regression(cal_path: Optional[str] = None, no_io_cal: bool = 
             "latency_p99_us": round(float(kv.get("latency_p99_us", 0.0)), 3),
             "bottleneck": (kv.get("bottlenecks") or [""])[0],
             "calibration": e7.topology.metadata.get("io_calibration", {}).get("sha256", ""),
-            "sharp_allreduce_16mb_us": round(float(sharp["total_us"]), 3),
-            "sharp_reduce_gbps": float(sharp_meta.get("switch_reduce_gbps", 0.0)),
-            "sharp_units_per_switch": int(sharp_meta.get("units_per_switch", 0)),
-            "sharp_provenance_status": str(sharp_prov.get("status", "unknown")),
+            "hierarchical_allreduce_16mb_us": round(float(hier["total_us"]), 3),
         },
     }
 
@@ -258,7 +213,6 @@ def main(argv=None) -> int:
     ap.add_argument("--status", default="microbenchmark")
     ap.add_argument("--template", action="store_true", help="Print a measurements template JSON and exit")
     ap.add_argument("--template-arch", default="mi355x")
-    ap.add_argument("--sharp-template", action="store_true", help="Print SHARP fabric microbenchmark template JSON and exit")
     ap.add_argument("--scaleup-template", action="store_true", help="Print B1-B7 scale-up IO microbenchmark template JSON and exit")
     ap.add_argument("--validate-scaleup", default="", help="Validate a B1-B7 scale-up IO benchmark JSON file and exit")
     ap.add_argument("--fit-va", default="", help="Fit S4 VA parameters from an omniprobe/rocprofv3 address CSV and exit")
@@ -270,9 +224,6 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.template:
         print(json.dumps(measurement_template(args.template_arch), indent=2, ensure_ascii=False))
-        return 0
-    if args.sharp_template:
-        print(json.dumps(sharp_microbenchmark_template(args.template_arch), indent=2, ensure_ascii=False))
         return 0
     if args.scaleup_template:
         from modules.kernel_isa.src.io_calibration_interfaces import scaleup_b1_b7_template
@@ -298,7 +249,7 @@ def main(argv=None) -> int:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
     if not args.measurements:
-        ap.error("--measurements is required unless --template/--sharp-template/--scaleup-template/--validate-scaleup/--fit-va/--parse-att/--regress-axis2-axis7 is used")
+        ap.error("--measurements is required unless --template/--scaleup-template/--validate-scaleup/--fit-va/--parse-att/--regress-axis2-axis7 is used")
     if not args.out and not args.dry_run:
         ap.error("--out is required (or pass --dry-run)")
     with open(args.base, "r", encoding="utf-8") as f:

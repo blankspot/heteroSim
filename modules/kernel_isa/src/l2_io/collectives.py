@@ -4,7 +4,7 @@ modules/kernel_isa/src/l2_io/collectives.py — L2-io collective / protocol plan
 Turns a semantic `CommOp` into a phase-ordered `FabricMessage` plan over the shared
 `SystemTopology`.  This module owns *what* each GPU sends to whom, algorithm choice
 (one-shot / two-shot full-mesh / ring / tree / recursive-halving-doubling / hierarchical
-xGMI+RDMA / SHARP-like in-network reduction), chunking, per-chunk multi-rail hints and
+xGMI+RDMA), chunking, per-chunk multi-rail hints and
 multi-node token-dedup factor; it never decides link-level timing (that is L1-memio).
 
 Algorithms implemented:
@@ -12,8 +12,7 @@ Algorithms implemented:
                     ring (N-1 sequential ring steps for RS and AG),
                     tree (reduce-up / broadcast-down binomial tree),
                     rhd (recursive halving-doubling, log2(N) RS + AG steps),
-                    hierarchical (intra-node xGMI RS/AG + inter-node RHD or ring steps),
-                    sharp (intra-node RS + NIC/leaf/spine in-network reduction + intra AG)
+                    hierarchical (intra-node xGMI RS/AG + inter-node RHD or ring steps)
   - alltoall      : direct single-node; hierarchical DeepEP/MoRI-style dispatch/combine
                     with expected node-level token dedup gamma
   - allgather     : pairwise or ring-step shard gather
@@ -252,104 +251,7 @@ def plan_collective(
                 resolved_algo = "hierarchical"
             if resolved_algo in ("hierarchical", "hierarchical_rhd", "rhd_hierarchical"):
                 resolved_algo = "hierarchical"
-            if resolved_algo == "sharp":
-                # ---- SHARP-like in-network reduction -------------------------
-                k_max = max(len(g) for g in node_groups) if node_groups else 1
-                shard = max(1, S // max(1, k_max))
-                ph0 = _phase("intra_reduce_scatter")
-                for G in node_groups:
-                    for a in G:
-                        for b in G:
-                            if a != b:
-                                _add(ph0, a, b, shard, "xgmi")
-                n_nodes = len(node_groups)
-                # Per-slot messages: each GPU slot across nodes is reduced in the fabric.
-                slot_leaf: Dict[Tuple[int, int], str] = {}
-                for slot in range(k_max):
-                    for ni, G in enumerate(node_groups):
-                        if slot >= len(G):
-                            continue
-                        g = G[slot]
-                        rail = slot % n_rails
-                        g_node = int(g) // gpn
-                        leaf_l = min(leaves_per_rail - 1, g_node // 8)
-                        leaf_id = f"leaf-r{rail}-l{leaf_l}"
-                        slot_leaf[(slot, g)] = leaf_id
-                if single_leaf:
-                    ph_up = _phase("sharp_leaf_reduce")
-                    for slot in range(k_max):
-                        for ni, G in enumerate(node_groups):
-                            if slot >= len(G):
-                                continue
-                            g = G[slot]
-                            leaf_id = slot_leaf[(slot, g)]
-                            _add(ph_up, g, g, shard, "rdma", src_die=topology.gpu_iod_die(g),
-                                 dst_die=leaf_id, in_network_reduce=True,
-                                 msg_meta={"algo_detail": "sharp", "slot": slot, "stage": "leaf_reduce"})
-                    ph_dn = _phase("sharp_leaf_broadcast")
-                    for slot in range(k_max):
-                        for ni, G in enumerate(node_groups):
-                            if slot >= len(G):
-                                continue
-                            g = G[slot]
-                            leaf_id = slot_leaf[(slot, g)]
-                            _add(ph_dn, g, g, shard, "rdma", src_die=leaf_id,
-                                 dst_die=topology.gpu_iod_die(g), in_network_reduce=False,
-                                 msg_meta={"algo_detail": "sharp", "slot": slot, "stage": "leaf_broadcast"})
-                else:
-                    ph_up = _phase("sharp_leaf_reduce")
-                    for slot in range(k_max):
-                        for ni, G in enumerate(node_groups):
-                            if slot >= len(G):
-                                continue
-                            g = G[slot]
-                            leaf_id = slot_leaf[(slot, g)]
-                            _add(ph_up, g, g, shard, "rdma", src_die=topology.gpu_iod_die(g),
-                                 dst_die=leaf_id, in_network_reduce=True,
-                                 msg_meta={"algo_detail": "sharp", "slot": slot, "stage": "leaf_reduce"})
-                    # Unique leaves per rail; reduce at spine then broadcast down.
-                    leaves_by_rail: Dict[int, List[str]] = defaultdict(list)
-                    for (slot, g), leaf_id in sorted(slot_leaf.items()):
-                        r = slot % n_rails
-                        if leaf_id not in leaves_by_rail[r]:
-                            leaves_by_rail[r].append(leaf_id)
-                    ph_l2s = _phase("sharp_leaf_to_spine_reduce")
-                    ph_s2l = _phase("sharp_spine_broadcast")
-                    for slot in range(k_max):
-                        rail = slot % n_rails
-                        leaves = leaves_by_rail.get(rail, [])
-                        if len(leaves) < 2:
-                            continue
-                        spine_id = f"spine-r{rail}-s0"
-                        rep_gpu = next((G[slot] for G in node_groups if slot < len(G)), parts[0])
-                        for leaf_id in leaves:
-                            _add(ph_l2s, rep_gpu, rep_gpu, shard, "rdma", src_die=leaf_id,
-                                 dst_die=spine_id, in_network_reduce=True,
-                                 msg_meta={"algo_detail": "sharp", "slot": slot, "stage": "leaf_to_spine"})
-                            _add(ph_s2l, rep_gpu, rep_gpu, shard, "rdma", src_die=spine_id,
-                                 dst_die=leaf_id, in_network_reduce=False,
-                                 msg_meta={"algo_detail": "sharp", "slot": slot, "stage": "spine_broadcast"})
-                    ph_dn = _phase("sharp_leaf_broadcast")
-                    for slot in range(k_max):
-                        for ni, G in enumerate(node_groups):
-                            if slot >= len(G):
-                                continue
-                            g = G[slot]
-                            leaf_id = slot_leaf[(slot, g)]
-                            _add(ph_dn, g, g, shard, "rdma", src_die=leaf_id,
-                                 dst_die=topology.gpu_iod_die(g),
-                                 msg_meta={"algo_detail": "sharp", "slot": slot, "stage": "leaf_broadcast"})
-                ph3 = _phase("intra_allgather")
-                for G in node_groups:
-                    for a in G:
-                        for b in G:
-                            if a != b:
-                                _add(ph3, a, b, shard, "xgmi")
-                meta_in["in_network_reduction"] = "sharp"
-                meta_in["sharp_slots"] = k_max
-                meta_in["sharp_single_leaf"] = bool(single_leaf)
-                meta_in["inter_algo"] = "sharp"
-            elif resolved_algo == "hierarchical":
+            if resolved_algo == "hierarchical":
                 k_max = max(len(g) for g in node_groups) if node_groups else 1
                 shard = max(1, S // max(1, k_max))
                 ph0 = _phase("intra_reduce_scatter")

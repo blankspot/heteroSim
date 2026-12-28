@@ -44,7 +44,7 @@ def test_cycle_and_fast_serving_consistency():
     assert comp["inter_mape_pct"] < 10.0, f"cycle vs fast interactivity MAPE too high: {comp['inter_mape_pct']}%"
     assert comp["tot_mape_pct"] < 15.0, f"cycle vs fast total-tok/s MAPE too high: {comp['tot_mape_pct']}%"
 
-    # Verify dual-mode return schema parity (DESIGN.md Checklist #2)
+    # Verify dual-mode return schema parity (modules/serving/docs/README.md Checklist #2)
     cyc_keys = set(rep_cycle.results[0].keys())
     fast_keys = set(rep_fast.results[0].keys())
     assert cyc_keys == fast_keys, f"Dual-mode metric schema drift: cycle-only={cyc_keys - fast_keys}, fast-only={fast_keys - cyc_keys}"

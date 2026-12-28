@@ -460,11 +460,10 @@ class CalibratedAnalyticCache(L2IoCoSimMixin):
                         _su_links = max(1.0, float(_io.get("scale_up_links_per_gpu", 7.0)))
                         _su_bw_link = max(1.0, float(_io.get("scale_up_bw_per_link_gbs", _spec["xgmi_raw_gbs"])))
                         _su_topo = str(_io.get("scale_up_topology") or "full_mesh").strip().lower()
-                        _sharp_boost = 1.45 if bool(_io.get("in_network_reduction", False)) else 1.0
                         _su_lat_ns = float(_io.get("scale_up_link_lat_ns", 450.0)) + float(_io.get("scale_up_switch_lat_ns", 0.0))
                         _su_base_prop = max(0.05, _su_lat_ns / 1000.0)
                         _su_retrans = (_su_loss / max(1e-6, 1.0 - _su_loss)) * (_su_retry + 2.0 * _su_base_prop) if _su_loss > 0.0 else 0.0
-                        _spec["xgmi_raw_gbs"] = _su_bw_link * _sharp_boost * max(0.05, 1.0 - _su_loss)
+                        _spec["xgmi_raw_gbs"] = _su_bw_link * max(0.05, 1.0 - _su_loss)
                         _spec["xgmi_links_per_gpu"] = _su_links
                         _spec["scale_up_topology"] = _su_topo
                         _spec["xgmi_wire_eff"] = max(0.1, min(0.995, float(_io.get("scale_up_wire_eff", _spec["xgmi_wire_eff"]))))

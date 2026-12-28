@@ -6,7 +6,7 @@ Consolidates the former `io_m0_inventory.py`, `io_m6_validation_report.py`, and
 `io_dse_report.py` into one clean CLI emitting:
   - `modules/kernel_isa/config/io_image_ground_truth.json` (updated by `m0` / `--refresh-m0`)
   - `modules/kernel_isa/config/io_validation_and_dse.json` (single machine-readable artifact)
-  - `docs/IO_VALIDATION_AND_DSE.md` (single unified 3-part report: M0 + M5/M6 + DSE)
+  - `runs/io_validation_and_dse.md` (single unified 3-part report: M0 + M5/M6 + DSE)
 
 Subcommands:
   python3 tools/io_suite.py m0 [--image <tag>]      # Docker container M0 + FlyDSL/MORI/DWARF extraction
@@ -52,7 +52,7 @@ from modules.kernel_isa.src.io_modeling_studio import (
 from modules.microarch import MicroarchRunner
 
 OUT_JSON = os.path.join(REPO_ROOT, "modules", "kernel_isa", "config", "io_validation_and_dse.json")
-OUT_MD = os.path.join(REPO_ROOT, "docs", "IO_VALIDATION_AND_DSE.md")
+OUT_MD = os.path.join(REPO_ROOT, "runs", "io_validation_and_dse.md")
 
 
 # ---------------------------------------------------------------------------
@@ -357,7 +357,7 @@ def render_unified_markdown(bundle: Dict[str, Any]) -> str:
         "",
         f"> 生成时间：`{bundle['generated_at']}`  ",
         f"> 数据状态：`status = uncalibrated_estimate`（机器数据：`modules/kernel_isa/config/io_validation_and_dse.json`）  ",
-        "> **边界声明**：在未导入目标平台真实 B1–B7 微基准前（见 [IO_CALIBRATION_RUNBOOK.md](IO_CALIBRATION_RUNBOOK.md)），本报告仅用于**相对加速比、瓶颈排序与方向性趋势验证**，不承诺真机绝对微秒精度。",
+        "> **边界声明**：在未导入目标平台真实 B1–B7 微基准前（见 [ARCHITECTURE.md](../docs/ARCHITECTURE.md)），本报告仅用于**相对加速比、瓶颈排序与方向性趋势验证**，不承诺真机绝对微秒精度。",
         "",
         "---",
         "",
@@ -508,6 +508,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     with open(OUT_JSON, "w", encoding="utf-8") as f:
         json.dump(bundle, f, indent=2, ensure_ascii=False)
         f.write("\n")
+    os.makedirs(os.path.dirname(OUT_MD), exist_ok=True)
     with open(OUT_MD, "w", encoding="utf-8") as f:
         f.write(render_unified_markdown(bundle))
     print(json.dumps({

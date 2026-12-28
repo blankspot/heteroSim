@@ -401,7 +401,7 @@ def htr_to_streams(path: str,
         summary["streams"] = meta_out["streams"]
     if meta_out.get("kernels"):
         summary["kernels"] = meta_out["kernels"]
-    _dom_proto = {"rdma": "rdma", "host": "pcie", "sharp": "sharp", "xgmi": "xgmi"}
+    _dom_proto = {"rdma": "rdma", "host": "pcie", "xgmi": "xgmi"}
     rid = 0
     mid = 0
     for wi, wg in enumerate(wgs):
@@ -424,7 +424,7 @@ def htr_to_streams(path: str,
                     summary["sdma_ops"] += 1
                     if dom:
                         summary["domains"][dom] = summary["domains"].get(dom, 0) + 1
-                    if dst != gpu or dom in ("rdma", "host", "sharp"):
+                    if dst != gpu or dom in ("rdma", "host"):
                         messages.append(FabricMessage(
                             msg_id=f"sdma{wi}_{wv}_{mid}", comm_id="htr", src_gpu=gpu, dst_gpu=dst,
                             size_bytes=int(round(int(ins["bytes"]) * io_scale)), protocol=eff_proto, kind="data",
@@ -447,7 +447,7 @@ def htr_to_streams(path: str,
                 nlines = max(1, int(ins["nlines"]))
                 stride = int(str(a.get("stride", 1)), 0)
                 nbytes = int(round(nlines * LINE_BYTES * io_scale))
-                remote = (dom in ("rdma", "host", "sharp")) or (dom != "local" and dst != gpu)
+                remote = (dom in ("rdma", "host")) or (dom != "local" and dst != gpu)
                 if dom:
                     summary["domains"][dom] = summary["domains"].get(dom, 0) + 1
                 if a.get("addrtable_hit"):

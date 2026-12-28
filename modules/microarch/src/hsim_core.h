@@ -105,8 +105,8 @@ struct Stats {
   uint64_t ev_waits = 0, ev_wakes = 0, ev_timeouts = 0, ev_polls = 0, signal_writes = 0;
   uint64_t sdma_ops = 0, sdma_bytes = 0, sdma_stall_cycles = 0;
   uint64_t sdma_src_read_lines = 0, sdma_src_read_reqs = 0;
-  uint64_t dom_xgmi_reqs = 0, dom_rdma_reqs = 0, dom_host_reqs = 0, dom_sharp_reqs = 0;
-  uint64_t dom_rdma_bytes = 0, dom_host_bytes = 0, dom_sharp_bytes = 0;
+  uint64_t dom_xgmi_reqs = 0, dom_rdma_reqs = 0, dom_host_reqs = 0;
+  uint64_t dom_rdma_bytes = 0, dom_host_bytes = 0;
   uint64_t sdma_ctrl_cycles = 0, sdma_sched_cycles = 0, sdma_copy_cycles = 0, sdma_sync_cycles = 0;
   uint64_t sdma_bcst_ops = 0, sdma_atomic_ops = 0;
   uint64_t atomic_if_reqs = 0, atomic_downgraded = 0, atomic_unsupported = 0;
@@ -202,7 +202,6 @@ struct Stats {
     chk_u("dom_xgmi_reqs", dom_xgmi_reqs, o.dom_xgmi_reqs);
     chk_u("dom_rdma_reqs", dom_rdma_reqs, o.dom_rdma_reqs);
     chk_u("dom_host_reqs", dom_host_reqs, o.dom_host_reqs);
-    chk_u("dom_sharp_reqs", dom_sharp_reqs, o.dom_sharp_reqs);
     chk_u("stall_fence", stall_fence, o.stall_fence);
     chk_u("tickets_claimed", tickets_claimed, o.tickets_claimed);
     chk_u("tiles_claimed", tiles_claimed, o.tiles_claimed);
@@ -402,7 +401,6 @@ class Sim {
     const MemDomain dom = in.domain();
     if (dom == DOM_XGMI)  return "dom_xgmi";
     if (dom == DOM_RDMA)  return "dom_rdma";
-    if (dom == DOM_SHARP) return "dom_sharp";
     if (check_remote_addr && c.num_gpu > 1 && dom != DOM_LOCAL &&
         (in.op == OP_LD || in.op == OP_ST || in.op == OP_CP_ASYNC)) {
       if (home_gpu(c, in.addr) != 0) return "remote_peer_addr";
@@ -1025,10 +1023,8 @@ class Sim {
       tot.dom_xgmi_reqs += x.S.dom_xgmi_reqs;
       tot.dom_rdma_reqs += x.S.dom_rdma_reqs;
       tot.dom_host_reqs += x.S.dom_host_reqs;
-      tot.dom_sharp_reqs += x.S.dom_sharp_reqs;
       tot.dom_rdma_bytes += x.S.dom_rdma_bytes;
       tot.dom_host_bytes += x.S.dom_host_bytes;
-      tot.dom_sharp_bytes += x.S.dom_sharp_bytes;
       tot.sdma_stall_cycles += x.S.sdma_stall_cycles;
       tot.sdma_ctrl_cycles += x.S.sdma_ctrl_cycles;
       tot.sdma_sched_cycles += x.S.sdma_sched_cycles;
@@ -1726,9 +1722,8 @@ class Sim {
       tot.sdma_src_read_lines += x.S.sdma_src_read_lines;
       tot.sdma_src_read_reqs += x.S.sdma_src_read_reqs;
       tot.dom_xgmi_reqs += x.S.dom_xgmi_reqs; tot.dom_rdma_reqs += x.S.dom_rdma_reqs;
-      tot.dom_host_reqs += x.S.dom_host_reqs; tot.dom_sharp_reqs += x.S.dom_sharp_reqs;
+      tot.dom_host_reqs += x.S.dom_host_reqs;
       tot.dom_rdma_bytes += x.S.dom_rdma_bytes; tot.dom_host_bytes += x.S.dom_host_bytes;
-      tot.dom_sharp_bytes += x.S.dom_sharp_bytes;
       tot.sdma_stall_cycles += x.S.sdma_stall_cycles;
       tot.sdma_ctrl_cycles += x.S.sdma_ctrl_cycles; tot.sdma_sched_cycles += x.S.sdma_sched_cycles;
       tot.sdma_copy_cycles += x.S.sdma_copy_cycles; tot.sdma_sync_cycles += x.S.sdma_sync_cycles;
@@ -2300,9 +2295,8 @@ class Sim {
       tot.sdma_src_read_lines += x.S.sdma_src_read_lines;
       tot.sdma_src_read_reqs += x.S.sdma_src_read_reqs;
       tot.dom_xgmi_reqs += x.S.dom_xgmi_reqs; tot.dom_rdma_reqs += x.S.dom_rdma_reqs;
-      tot.dom_host_reqs += x.S.dom_host_reqs; tot.dom_sharp_reqs += x.S.dom_sharp_reqs;
+      tot.dom_host_reqs += x.S.dom_host_reqs;
       tot.dom_rdma_bytes += x.S.dom_rdma_bytes; tot.dom_host_bytes += x.S.dom_host_bytes;
-      tot.dom_sharp_bytes += x.S.dom_sharp_bytes;
       tot.sdma_stall_cycles += x.S.sdma_stall_cycles;
       tot.sdma_ctrl_cycles += x.S.sdma_ctrl_cycles; tot.sdma_sched_cycles += x.S.sdma_sched_cycles;
       tot.sdma_copy_cycles += x.S.sdma_copy_cycles; tot.sdma_sync_cycles += x.S.sdma_sync_cycles;
@@ -3664,7 +3658,7 @@ default: return STALL_NONE;
         const uint8_t flags = mem_flags(in.aux);
         const MemDomain dom = in.domain();
         const bool bypass_l1 = (flags & (MEM_SC0 | MEM_SC1 | MEM_NT)) != 0 ||
-                               dom == DOM_RDMA || dom == DOM_HOST || dom == DOM_SHARP;
+                               dom == DOM_RDMA || dom == DOM_HOST;
         const int ta_cpl = (c_.l1_cpl > 0) ? c_.l1_cpl : 1;
         const int rcpl = (c_.l1_vgpr_cpl > 0 && in.dst >= 0) ? c_.l1_vgpr_cpl : ta_cpl;
         vmem_free_[cu] = t + (uint32_t)(nl * ta_cpl);
@@ -4855,7 +4849,7 @@ default: return STALL_NONE;
         const uint8_t flags = mem_flags(in.aux);
         const MemDomain dom = in.domain();
         const bool bypass_l1 = (flags & (MEM_SC0 | MEM_SC1 | MEM_NT)) != 0 ||
-                               dom == DOM_RDMA || dom == DOM_HOST || dom == DOM_SHARP;
+                               dom == DOM_RDMA || dom == DOM_HOST;
         const int rcpl = (c_.l1_vgpr_cpl > 0 && in.dst >= 0) ? c_.l1_vgpr_cpl : c_.l1_cpl;
         if (c_.l1_cpl) vmem_free_[cu] = t + (uint32_t)(nl * c_.l1_cpl);
         if (c_.l1_vgpr_cpl > 0 && in.dst >= 0) vgpr_wb_free_[cu] = umax(vgpr_wb_free_[cu], t) + (uint32_t)(nl * c_.l1_vgpr_cpl);
@@ -5248,7 +5242,6 @@ default: return STALL_NONE;
     if (dom == DOM_XGMI) { ++X.S.dom_xgmi_reqs; }
     else if (dom == DOM_RDMA) { ++X.S.dom_rdma_reqs; X.S.dom_rdma_bytes += bytes; }
     else if (dom == DOM_HOST) { ++X.S.dom_host_reqs; X.S.dom_host_bytes += bytes; }
-    else if (dom == DOM_SHARP) { ++X.S.dom_sharp_reqs; X.S.dom_sharp_bytes += bytes; }
   }
 
   // P0-1: inject fire-and-forget local L2/HBM reads for SDMA <src_addr> so concurrent compute

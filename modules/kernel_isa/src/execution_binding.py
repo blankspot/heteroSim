@@ -172,7 +172,7 @@ _ATOMIC_DTYPE_ALIASES: Dict[str, str] = {
     "f16x2": "f16x2", "fp16x2": "f16x2", "half2": "f16x2", "pk_f16": "f16x2",
     "bf16x2": "bf16x2", "bfloat16x2": "bf16x2", "pk_bf16": "bf16x2",
 }
-VALID_MEM_DOMAINS = frozenset({"local", "xgmi", "rdma", "host", "sharp"})
+VALID_MEM_DOMAINS = frozenset({"local", "xgmi", "rdma", "host"})
 
 
 def atomic_if_supported(op: str, dtype: str, arch: str = "gfx942") -> Dict[str, Any]:

@@ -215,6 +215,8 @@ class KernelSimCache(L2IoCoSimMixin):
         self._lockstep_sem = threading.Semaphore(1)
         self._small_pair_sem = threading.Semaphore(max(2, self.max_concurrent_sims))
         self._inflight = {}
+        from modules.microarch.python.runner import resolve_operator_timeout_s
+        self.op_timeout_sec = resolve_operator_timeout_s()
         self._progress_enabled = (os.environ.get("HETEROSIM_PROGRESS") == "1")
         self.cache = {}
         self.sim_calls = 0
@@ -541,11 +543,23 @@ class KernelSimCache(L2IoCoSimMixin):
             )
             is_multi_gpu = ("-8g" in str(arch or "").lower())
             sem = self._small_pair_sem if use_small_pair_sem else (self._comm_sim_sem if is_multi_gpu else self._sim_sem)
-            from modules.microarch.python.runner import run_microarch_cmd
+            from modules.microarch.python.runner import (
+                SimulationTimeoutError,
+                resolve_operator_timeout_s,
+                run_microarch_cmd,
+            )
+            import subprocess as _subprocess
             sub_env = os.environ.copy()
             sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+            eff_to = resolve_operator_timeout_s(getattr(self, "op_timeout_sec", 7200))
             with sem:
-                p = run_microarch_cmd(cmd, env=sub_env)
+                try:
+                    p = run_microarch_cmd(cmd, env=sub_env, timeout=eff_to)
+                except _subprocess.TimeoutExpired as exc:
+                    label = progress_label or os.path.basename(htr_path)
+                    raise SimulationTimeoutError(
+                        f"Operator simulation timed out after {eff_to}s: {label} (cmd={' '.join(cmd[:6])}...)"
+                    ) from exc
             if p.returncode != 0:
                 raise RuntimeError(f"Microarch execution failed (rc={p.returncode}, cmd={' '.join(cmd)}): {p.stderr}\n{p.stdout}")
             res = self._parse_sim_output(p.stdout)
@@ -645,16 +659,23 @@ class KernelSimCache(L2IoCoSimMixin):
 
         if pending_slots:
             from modules.microarch.python import runner as runner_mod
+            import subprocess as _subprocess
 
             sub_env = os.environ.copy()
             sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
             cmds = [slot[2] for slot in pending_slots]
             batch_fn = getattr(runner_mod, "run_microarch_batch", None)
+            eff_to = runner_mod.resolve_operator_timeout_s(getattr(self, "op_timeout_sec", 7200))
             with self._sim_sem:
-                if callable(batch_fn):
-                    procs = batch_fn(cmds, env=sub_env)
-                else:
-                    procs = [runner_mod.run_microarch_cmd(c, env=sub_env) for c in cmds]
+                try:
+                    if callable(batch_fn):
+                        procs = batch_fn(cmds, env=sub_env, timeout=eff_to)
+                    else:
+                        procs = [runner_mod.run_microarch_cmd(c, env=sub_env, timeout=eff_to) for c in cmds]
+                except _subprocess.TimeoutExpired as exc:
+                    raise runner_mod.SimulationTimeoutError(
+                        f"Operator batch simulation timed out after {eff_to}s ({len(cmds)} jobs)"
+                    ) from exc
             if len(procs) != len(pending_slots):
                 raise RuntimeError(
                     f"Microarch batch returned {len(procs)} results for {len(pending_slots)} jobs"

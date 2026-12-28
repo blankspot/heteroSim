@@ -47,12 +47,6 @@
       "status": "uncalibrated_estimate",
       "notes": "DCQCN alpha/gamma/CNP/PFC defaults from protocol specification and initial estimates; tune via ECN-marked incast microbenchmarks."
     },
-    "sharp": {
-      "unit": "GB/s, bytes, us",
-      "source": "in-network reduction unit throughput/buffer/latency initial architecture estimate",
-      "status": "uncalibrated_estimate",
-      "notes": "Measure SHARP/switch reduction throughput and buffer via in-network reduction microbenchmark on target fabric."
-    },
     "energy": {
       "unit": "pJ per byte",
       "source": "per-link-kind energy-per-bit initial architecture estimates (xGMI/RDMA/PCIe/switch/HBM/L2)",
@@ -119,13 +113,6 @@
       "pfc_deadlock_detect": 1,
       "pfc_headroom_bytes": 0,
       "shared_buffer_pool_bytes": 67108864
-    },
-    "sharp": {
-      "reduce_gbps": 800.0,
-      "units_per_switch": 8,
-      "buffer_bytes": 4194304,
-      "latency_us": 0.7,
-      "mtu_bytes": 65536
     },
     "energy": {
       "pj_per_byte": {

@@ -338,8 +338,6 @@ export const IO_SCALE_UP_PRESETS: IoLinkPreset[] = [
       scale_up_flow_control: 'cbfc_llr',
       scale_up_packet_loss_rate: 0,
       scale_up_retry_lat_us: 1.2,
-      in_network_reduction: false,
-      sharp_reduce_gbps: 0,
     },
   },
   {
@@ -363,8 +361,6 @@ export const IO_SCALE_UP_PRESETS: IoLinkPreset[] = [
       scale_up_flow_control: 'cbfc_llr',
       scale_up_packet_loss_rate: 0,
       scale_up_retry_lat_us: 1.1,
-      in_network_reduction: false,
-      sharp_reduce_gbps: 0,
     },
   },
   {
@@ -372,7 +368,7 @@ export const IO_SCALE_UP_PRESETS: IoLinkPreset[] = [
     label: 'NVIDIA NVLink 4 + NVSwitch 3 (H100)',
     domain: 'scale_up',
     technology: 'NVLink4',
-    description: '18 links × 25 GB/s/dir (450 GB/s unidir / 900 GB/s bidir), 256B flit, NVSwitch SHARP',
+    description: '18 links × 25 GB/s/dir (450 GB/s unidir / 900 GB/s bidir), 256B flit',
     defaults: {
       scale_up_preset: 'nvlink4',
       scale_up_tech: 'NVLink4',
@@ -388,8 +384,6 @@ export const IO_SCALE_UP_PRESETS: IoLinkPreset[] = [
       scale_up_flow_control: 'cbfc_llr',
       scale_up_packet_loss_rate: 0,
       scale_up_retry_lat_us: 0.8,
-      in_network_reduction: true,
-      sharp_reduce_gbps: 450,
     },
   },
   {
@@ -397,7 +391,7 @@ export const IO_SCALE_UP_PRESETS: IoLinkPreset[] = [
     label: 'NVIDIA NVLink 5 + NVSwitch 4 (B200 / NVL72)',
     domain: 'scale_up',
     technology: 'NVLink5',
-    description: '18 links × 50 GB/s/dir (900 GB/s unidir / 1.8 TB/s bidir), 256B flit, SHARP v4',
+    description: '18 links × 50 GB/s/dir (900 GB/s unidir / 1.8 TB/s bidir), 256B flit',
     defaults: {
       scale_up_preset: 'nvlink5',
       scale_up_tech: 'NVLink5',
@@ -413,8 +407,6 @@ export const IO_SCALE_UP_PRESETS: IoLinkPreset[] = [
       scale_up_flow_control: 'cbfc_llr',
       scale_up_packet_loss_rate: 0,
       scale_up_retry_lat_us: 0.7,
-      in_network_reduction: true,
-      sharp_reduce_gbps: 900,
     },
   },
   {
@@ -438,8 +430,6 @@ export const IO_SCALE_UP_PRESETS: IoLinkPreset[] = [
       scale_up_flow_control: 'cbfc_llr',
       scale_up_packet_loss_rate: 0,
       scale_up_retry_lat_us: 0.9,
-      in_network_reduction: false,
-      sharp_reduce_gbps: 0,
     },
   },
   {
@@ -463,8 +453,6 @@ export const IO_SCALE_UP_PRESETS: IoLinkPreset[] = [
       scale_up_flow_control: 'cbfc_pfc_ecn',
       scale_up_packet_loss_rate: 0,
       scale_up_retry_lat_us: 2.5,
-      in_network_reduction: false,
-      sharp_reduce_gbps: 0,
     },
   },
   {
@@ -488,8 +476,6 @@ export const IO_SCALE_UP_PRESETS: IoLinkPreset[] = [
       scale_up_flow_control: 'credit_based',
       scale_up_packet_loss_rate: 0,
       scale_up_retry_lat_us: 2.0,
-      in_network_reduction: false,
-      sharp_reduce_gbps: 0,
     },
   },
   {
@@ -513,8 +499,6 @@ export const IO_SCALE_UP_PRESETS: IoLinkPreset[] = [
       scale_up_flow_control: 'cbfc_llr',
       scale_up_packet_loss_rate: 0,
       scale_up_retry_lat_us: 1.5,
-      in_network_reduction: false,
-      sharp_reduce_gbps: 0,
     },
   },
   {
@@ -582,7 +566,7 @@ export const IO_SCALE_OUT_PRESETS: IoLinkPreset[] = [
     label: 'InfiniBand NDR 400G (50 GB/s/NIC · Credit Lossless)',
     domain: 'scale_out',
     technology: 'IB-NDR-400G',
-    description: 'NDR 400G ConnectX-7, 4KB MTU (90% eff), 1.1us NIC + 0.6us Quantum-2 switch, SHARP',
+    description: 'NDR 400G ConnectX-7, 4KB MTU (90% eff), 1.1us NIC + 0.6us Quantum-2 switch',
     defaults: {
       scale_out_preset: 'ib_ndr_400g',
       scale_out_tech: 'IB-NDR-400G',
@@ -598,8 +582,6 @@ export const IO_SCALE_OUT_PRESETS: IoLinkPreset[] = [
       pfc_enabled: false,
       ecn_max_prob: 0.2,
       scale_out_packet_loss_rate: 0,
-      in_network_reduction: true,
-      sharp_reduce_gbps: 400,
     },
   },
   {
@@ -607,7 +589,7 @@ export const IO_SCALE_OUT_PRESETS: IoLinkPreset[] = [
     label: 'InfiniBand XDR 800G (100 GB/s/NIC · Quantum-X800)',
     domain: 'scale_out',
     technology: 'IB-XDR-800G',
-    description: 'XDR 800G ConnectX-8, 4KB MTU (92% eff), 0.95us NIC + 0.55us Quantum-X800, SHARP v4',
+    description: 'XDR 800G ConnectX-8, 4KB MTU (92% eff), 0.95us NIC + 0.55us Quantum-X800',
     defaults: {
       scale_out_preset: 'ib_xdr_800g',
       scale_out_tech: 'IB-XDR-800G',
@@ -623,8 +605,6 @@ export const IO_SCALE_OUT_PRESETS: IoLinkPreset[] = [
       pfc_enabled: false,
       ecn_max_prob: 0.2,
       scale_out_packet_loss_rate: 0,
-      in_network_reduction: true,
-      sharp_reduce_gbps: 800,
     },
   },
   {
@@ -682,8 +662,6 @@ export const DEFAULT_IO_FABRIC: IoFabricConfig = {
   dcqcn_enabled: true,
   pfc_enabled: true,
   ecn_max_prob: 0.5,
-  in_network_reduction: false,
-  sharp_reduce_gbps: 0,
   collective_algo: 'auto',
   io_fidelity: 'flow',
   comm_compute_overlap: true,
@@ -709,8 +687,7 @@ export function buildIoConfigForGpu(gpuPresetId: string): IoFabricConfig {
     IO_SCALE_UP_PRESETS.find((p) => p.id === gpu.default_scale_up_preset)?.defaults ?? {};
   const so =
     IO_SCALE_OUT_PRESETS.find((p) => p.id === gpu.default_scale_out_preset)?.defaults ?? {};
-  // Apply scale-out before scale-up so scale-up in-network reduction (NVLS SHARP 450/900 GB/s
-  // or xGMI in_network_reduction=false) is not clobbered by scale-out IB presets.
+  // Apply scale-out before scale-up so scale-up fabric settings are not clobbered by scale-out presets.
   return {
     ...DEFAULT_IO_FABRIC,
     ...so,

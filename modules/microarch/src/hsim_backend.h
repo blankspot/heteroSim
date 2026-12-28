@@ -679,9 +679,9 @@ class FabricFeedbackBackend : public IMemBackend {
       if (it == req_info_.end()) continue;
       const ReqInfo info = it->second;
       req_info_.erase(it);
-      // Host PCIe & Switch SHARP domains (and self-addressed domain overrides) are priced directly
+      // Host PCIe domain (and self-addressed domain overrides) are priced directly
       // inside CpuBackend; skip GPU-to-GPU TopologyFabric submission to avoid double charging.
-      if (info.domain == DOM_HOST || info.domain == DOM_SHARP || info.src == info.dst) continue;
+      if (info.domain == DOM_HOST || info.src == info.dst) continue;
       uint64_t fd = 0ull;
       const uint64_t submit_t = info.issue_t > 0 ? info.issue_t : (clock_ ? clock_->now() : (uint64_t)B);
       const uint64_t prev_tx = topo_ ? topo_->tx_bytes() : fabric_.tx_bytes();
