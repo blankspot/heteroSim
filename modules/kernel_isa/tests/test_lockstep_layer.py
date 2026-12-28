@@ -588,6 +588,8 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
             meta = lift_real_co_for_lockstep(
                 co_path=co, out_htr_path=out, kernel_name="mori_dispatch", role="comm",
                 num_gpus=8, per_rank_ctas=[2] * 8, gfx_arch="gfx942", strict_binding=True,
+                # This test asserts the Low-Latency variant's 8 spin CBRs (3 folded waits, 5 loops).
+                explicit_symbol="EpDispatchIntraNodeLLKernel_bf16",
             )
             chk = meta["binding_check"]
             self.assertEqual(chk["plan_id"], "whole_binary_cfg_v1")
@@ -963,6 +965,11 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
                     co_path=co, out_htr_path=out, kernel_name=fn, role="comm",
                     num_gpus=8, per_rank_ctas=[2] * 8, waves_per_cta=4,
                     gfx_arch="gfx942", strict_binding=True,
+                    explicit_symbol=(
+                        "EpDispatchIntraNodeLLKernel_bf16"
+                        if fn == "mori_ep_intranode_dispatch_gfx942_jit.co"
+                        else ""
+                    ),
                 )
                 chk = meta["binding_check"]
                 self.assertEqual(chk["plan_id"], "whole_binary_cfg_v1", fn)
@@ -1025,6 +1032,8 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
             meta = lift_real_co_for_lockstep(
                 co_path=co, out_htr_path=out, kernel_name="mori_d", role="comm",
                 num_gpus=8, per_rank_ctas=[2] * 8, gfx_arch="gfx942", strict_binding=True,
+                # This test asserts the Low-Latency variant's 5 unmatched data_copy_loop spins.
+                explicit_symbol="EpDispatchIntraNodeLLKernel_bf16",
             )
             chk = meta["binding_check"]
             cls_map = chk["sync_structure"]["unmatched_spin_classifications"]
@@ -1580,6 +1589,55 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
                         )
         self.assertEqual(len(o._lockstep_neg_cache), 0)
         self.assertIn("Stage 4e Lockstep (8G decode tok=32)", err_buf.getvalue())
+
+    def test_infer_lockstep_kernel_filter_multi_kernel_cos(self) -> None:
+        from modules.kernel_isa.src.lockstep_layer import _infer_lockstep_kernel_filter
+
+        self.assertEqual(
+            _infer_lockstep_kernel_filter(
+                "/tmp/mori_ep_intranode_combine_gfx942_jit.co",
+                kernel_name="mori_ep_combine_a2a",
+                role="comm",
+                comm_policy={"mori_quant": "bf16"},
+            ),
+            "EpCombineIntraNodeKernel_bf16_p2p",
+        )
+        self.assertEqual(
+            _infer_lockstep_kernel_filter(
+                "/tmp/mori_ep_intranode_combine_gfx942_jit.co",
+                kernel_name="mori_ep_combine_a2a",
+                role="comm",
+                comm_policy={"mori_quant": "fp8-blockwise"},
+            ),
+            "EpCombineIntraNodeKernel_bf16_nop2p_fp8_blockwise",
+        )
+        self.assertEqual(
+            _infer_lockstep_kernel_filter(
+                "/tmp/mori_ep_intranode_dispatch_gfx942_jit.co",
+                kernel_name="mori_ep_dispatch_a2a",
+                role="comm",
+                dtype="fp8",
+            ),
+            "EpDispatchIntraNodeKernel_fp8_fnuz",
+        )
+        self.assertEqual(
+            _infer_lockstep_kernel_filter(
+                "/tmp/librccl_gfx942_fb.co",
+                kernel_name="dense_dp_allgather",
+                role="comm",
+                comm_pattern="allgather",
+            ),
+            "AllGather",
+        )
+        self.assertEqual(
+            _infer_lockstep_kernel_filter(
+                "/tmp/librccl_gfx942_fb.co",
+                kernel_name="dense_tp_reduce_scatter",
+                role="comm",
+                comm_pattern="reduce_scatter",
+            ),
+            "ReduceScatter",
+        )
 
 
 if __name__ == "__main__":

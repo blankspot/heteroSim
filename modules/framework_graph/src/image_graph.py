@@ -238,6 +238,7 @@ class _GraphCtx:
         self.n_heads = int(model_spec.get("n_heads") or 0)
         self.attn_tp = max(1, int(topology.get("attn_tp_size") or 1))
         self.ep = max(1, int(topology.get("ep_size") or 1))
+        self.dp_size = max(1, int(topology.get("dp_size") or 1))
         self.moe_tp = max(1, int(topology.get("moe_tp_size") or 1))
         self.tp_size = max(1, int(topology.get("tp_size") or topology.get("attn_tp_size") or 1))
         self.is_ep_moe = bool(topology.get("is_ep_moe", self.ep > 1))
@@ -308,6 +309,13 @@ class _GraphCtx:
             v = str(src.get("moe_a2a_backend") or "").strip().lower()
             if v and v not in ("none",):
                 return v
+        # When EP > 1 and backend field is unset/"none", honor boolean flags set by profile/CLI (matching symbolic_tracer)
+        if self.ep > 1:
+            for src in (self.profile, self.sa):
+                if src.get("use_mori"):
+                    return "mori"
+                if src.get("use_deepep"):
+                    return "deepep"
         return "none"
 
 
@@ -1004,12 +1012,30 @@ def _layer_ops(ctx: _GraphCtx, plans: Dict[str, Any], *, kind: str, phase: str) 
 
     # 4. MLP / MoE
     if kind == "dense":
+        # Under DP-Attention + EP (dp_size > 1 and ep_size > 1), dense MLP gathers tokens across DP ranks
+        # before MLP compute and reduce-scatters back to TP/DP shards afterwards.
+        if ctx.dp_size > 1 and ctx.ep > 1:
+            ag_src = ctx.ref("LayerCommunicator.prepare_mlp", "dp_allgather", 0)
+            ops.append({
+                "name": "dense_dp_allgather", "op_type": "comm_dp_allgather", "parallel_scope": "dp_cluster",
+                "co_role": "allgather", "params": {"bytes_per_tok": ctx.H * 2, "ngpu": ctx.dp_size},
+                "image_source": ag_src,
+            })
+            refs.append({"op": "dense_dp_allgather", **ag_src})
         m_ops, m_refs = _mlp_ops(ctx, plans, shared=False)
         if not m_ops:
             return [], refs, decisions + [{"branch": "dense_mlp", "error": "DeepseekV2MLP.forward_source_plan_missing"}]
         ops.extend(m_ops)
         refs.extend(m_refs)
-        if ctx.attn_tp > 1:
+        if ctx.dp_size > 1 and ctx.ep > 1:
+            rs_src = ctx.ref("DeepseekV2MLP.forward", "tp_reduce_scatter", 0)
+            ops.append({
+                "name": "dense_tp_reduce_scatter", "op_type": "comm_tp_reduce_scatter", "parallel_scope": "tp_rank",
+                "co_role": "reduce_scatter", "params": {"bytes_per_tok": ctx.H * 2, "ngpu": ctx.dp_size},
+                "image_source": rs_src,
+            })
+            refs.append({"op": "dense_tp_reduce_scatter", **rs_src})
+        elif ctx.attn_tp > 1:
             ar_ref = _first_call(plans, ["DeepseekV2MLP.forward", "DeepseekV2DecoderLayer.forward"],
                                  ("tensor_model_parallel_all_reduce", "reduce", "down_proj"))
             src = ctx.ref(ar_ref["key"], ar_ref["call"], ar_ref["line"]) if ar_ref else ctx.ref(
@@ -1119,6 +1145,8 @@ def _mtp_draft_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[str
             {"bytes_per_tok": ctx.H * 2, "tag": "mtp_decoder"},
             "DeepseekModelNextN.forward", dec_hit, "self.decoder",
         )
+        ops[-1]["is_composite_layer"] = True
+        ops[-1]["reuses_layer_kind"] = "moe"
     sh_hit = _find(nextn_calls, ("shared_head", "head")) or _find(head_calls, ("lm_head", "logits_processor", "model"))
     if sh_hit or head_calls:
         _add(

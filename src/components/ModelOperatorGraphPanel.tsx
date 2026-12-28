@@ -97,18 +97,37 @@ function shortCoName(pathOrName: string | undefined): string {
   return parts[parts.length - 1] || pathOrName;
 }
 
+function hasDispatchCombineConflict(nodeName: string, candName: string): boolean {
+  const n = nodeName.toLowerCase();
+  const c = candName.toLowerCase();
+  if (n.includes('dispatch') && c.includes('combine') && !c.includes('dispatch')) return true;
+  if (n.includes('combine') && c.includes('dispatch') && !c.includes('combine')) return true;
+  return false;
+}
+
 function matchStage4cForNode(
   node: PyTorchDagNode,
   rawOp: FrameworkBundleOpPreview | undefined,
   stage4c: MicroscopeStage4cItem[]
 ): MicroscopeStage4cItem | null {
   if (!stage4c.length) return null;
+  const nLow = node.name.toLowerCase();
   const role = (rawOp?.co_role || node.refs.l2Role || '').toLowerCase();
   const co = shortCoName(node.refs.cfgCoFile).toLowerCase();
   return (
-    stage4c.find((c) => role && (c.role || '').toLowerCase() === role) ??
-    stage4c.find((c) => (c.op || '').toLowerCase() === node.name.toLowerCase()) ??
-    stage4c.find((c) => co !== '—' && (c.htr_path || '').toLowerCase().includes(co.replace(/\.co$/, ''))) ??
+    stage4c.find((c) => (c.op || '').toLowerCase() === nLow) ??
+    stage4c.find(
+      (c) =>
+        co !== '—' &&
+        (c.htr_path || '').toLowerCase().includes(co.replace(/\.co$/, '')) &&
+        !hasDispatchCombineConflict(nLow, `${c.op || ''} ${c.htr_path || ''}`)
+    ) ??
+    stage4c.find(
+      (c) =>
+        role &&
+        (c.role || '').toLowerCase() === role &&
+        !hasDispatchCombineConflict(nLow, `${c.op || ''} ${c.htr_path || ''}`)
+    ) ??
     null
   );
 }
@@ -119,12 +138,23 @@ function matchStage4bForNode(
   stage4b: MicroscopeStage4bItem[]
 ): MicroscopeStage4bItem | null {
   if (!stage4b.length) return null;
+  const nLow = node.name.toLowerCase();
   const role = (rawOp?.co_role || node.refs.l2Role || '').toLowerCase();
   const co = shortCoName(node.refs.cfgCoFile).toLowerCase();
   return (
-    stage4b.find((b) => role && (b.role || '').toLowerCase() === role) ??
-    stage4b.find((b) => (b.op || '').toLowerCase() === node.name.toLowerCase()) ??
-    stage4b.find((b) => co !== '—' && shortCoName(b.co_file).toLowerCase() === co) ??
+    stage4b.find((b) => (b.op || '').toLowerCase() === nLow) ??
+    stage4b.find(
+      (b) =>
+        co !== '—' &&
+        shortCoName(b.co_file).toLowerCase() === co &&
+        !hasDispatchCombineConflict(nLow, `${b.op || ''} ${b.co_file || ''}`)
+    ) ??
+    stage4b.find(
+      (b) =>
+        role &&
+        (b.role || '').toLowerCase() === role &&
+        !hasDispatchCombineConflict(nLow, `${b.op || ''} ${b.co_file || ''}`)
+    ) ??
     null
   );
 }
@@ -137,15 +167,36 @@ function matchLockstepKernelForNode(
 ) {
   const kernels = lockstepReport?.kernels ?? [];
   if (!kernels.length) return null;
+  const nLow = node.name.toLowerCase();
   const co = shortCoName(node.refs.cfgCoFile).toLowerCase();
   const wantKind = layerKind === 'dense' ? 'dense' : 'moe';
   const sameKind = kernels.filter((k) => !k.layer_kind || k.layer_kind === wantKind);
   const pool = sameKind.length > 0 ? sameKind : kernels;
   const role = (rawOp?.co_role || node.refs.l2Role || '').toLowerCase();
   return (
-    pool.find((k) => co !== '—' && shortCoName(k.co_source).toLowerCase() === co) ??
-    pool.find((k) => role && k.name.toLowerCase().includes(role)) ??
-    (node.category === 'comm' ? pool.find((k) => k.role === 'comm') : undefined) ??
+    pool.find((k) => {
+      const kl = k.name.toLowerCase();
+      return kl === nLow || kl.endsWith(`_${nLow}`);
+    }) ??
+    pool.find(
+      (k) =>
+        co !== '—' &&
+        shortCoName(k.co_source).toLowerCase() === co &&
+        !hasDispatchCombineConflict(nLow, `${k.name} ${k.co_source || ''}`)
+    ) ??
+    pool.find(
+      (k) =>
+        role &&
+        k.name.toLowerCase().includes(role) &&
+        !hasDispatchCombineConflict(nLow, `${k.name} ${k.co_source || ''}`)
+    ) ??
+    (node.category === 'comm'
+      ? pool.find(
+          (k) =>
+            k.role === 'comm' &&
+            !hasDispatchCombineConflict(nLow, `${k.name} ${k.co_source || ''}`)
+        )
+      : undefined) ??
     null
   );
 }
@@ -231,9 +282,10 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
       lockstepReport?.kernels?.length
   );
 
+  const kernelStoreMatches = layerComputeProbe?.l2_summary?.kernel_store_audit?.matches;
   const dagLayout = useMemo(
-    () => computePyTorchDagLayout(activeOps, l2OpsAll, layerIoProbe, hasL1, phase),
-    [activeOps, l2OpsAll, layerIoProbe, hasL1, phase]
+    () => computePyTorchDagLayout(activeOps, l2OpsAll, layerIoProbe, hasL1, phase, kernelStoreMatches),
+    [activeOps, l2OpsAll, layerIoProbe, hasL1, phase, kernelStoreMatches]
   );
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);

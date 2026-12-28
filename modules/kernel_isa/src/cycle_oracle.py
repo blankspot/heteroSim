@@ -717,9 +717,11 @@ class KernelSimCache(L2IoCoSimMixin):
         grid_dim=None,
         threads_override: int | None = None,
         use_small_pair_sem: bool = False,
+        kernel_filter: str = "",
     ):
         gdim_key = _normalize_gdim_key(sharing_mode, grid_dim)
-        key = ("co_exact_v3", arch, co_name, sim_ctas, waves, sim_loops, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
+        kf = str(kernel_filter or "").strip()
+        key = ("co_exact_v3", arch, co_name, sim_ctas, waves, sim_loops, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig, kf)
 
         def _compute():
             co_path = resolve_co_path(co_name, co_dir=self.co_dir, repo_root=self.repo_root)
@@ -738,7 +740,25 @@ class KernelSimCache(L2IoCoSimMixin):
                     branch_prob=-1.0,
                     primary_loop_only=(not self.all_loops),
                     cal_file=cal_for_ext,
+                    kernel_filter=kf,
                 )
+                # Guard against 0-VGPR stub .co binaries (e.g. empty _gfx950 stubs in gfx942 fatbins)
+                if int(meta.get("vgprs", 0) or 0) <= 0 and len(ops) <= 2:
+                    builtin_dir = default_co_dir()
+                    if os.path.abspath(os.path.dirname(co_path)) != os.path.abspath(builtin_dir):
+                        fallback_co = resolve_co_path(co_name, co_dir=builtin_dir, repo_root=self.repo_root)
+                        if fallback_co and os.path.isfile(fallback_co) and os.path.abspath(fallback_co) != os.path.abspath(co_path):
+                            meta, ops, summary = parse_co_file_cached(
+                                fallback_co,
+                                loop_iters=int(sim_loops),
+                                is_allreduce=is_ar,
+                                cfg_mode=True,
+                                branch_prob=-1.0,
+                                primary_loop_only=(not self.all_loops),
+                                cal_file=cal_for_ext,
+                                kernel_filter=kf,
+                            )
+                            co_path = fallback_co
             gdim_tuple = (
                 int(grid_dim[0]) if (grid_dim and len(grid_dim) > 0) else 0,
                 max(1, int(grid_dim[1])) if (grid_dim and len(grid_dim) > 1) else 1,
@@ -796,11 +816,12 @@ class KernelSimCache(L2IoCoSimMixin):
         meta = op_meta or {}
         op_type = str(meta.get("op_type", "")).lower()
         bn = os.path.basename(str(co_name or "")).lower()
+        is_mla = (op_type == "mla_decode" or "mla" in bn)
         is_gemm_or_fmoe = (
             op_type in ("gemm", "fmoe", "fmoe_s1", "fmoe_s2")
             or any(tag in bn for tag in ("gemm", "fmoe", "f8_block_scale"))
         )
-        if not is_gemm_or_fmoe:
+        if not is_gemm_or_fmoe and not is_mla:
             return float(loop_iters)
         co_path = resolve_co_path(co_name, co_dir=self.co_dir, repo_root=self.repo_root)
         if not os.path.exists(co_path):
@@ -811,6 +832,24 @@ class KernelSimCache(L2IoCoSimMixin):
         except Exception:
             return float(loop_iters)
         if geom.get("cfg_loops", 0) <= 0 or geom.get("prim_mfma_flops_per_wave", 0) <= 0:
+            return float(loop_iters)
+
+        # MLA Decode FLOP-conservation unroll correction (prevents 2x overcount on qseqlen2/4 kernels)
+        if is_mla and not is_gemm_or_fmoe:
+            m_qh = re.search(r"qh(\d+)", bn)
+            qh = float(int(m_qh.group(1))) if m_qh else 16.0
+            m_qs = re.search(r"qseqlen(\d+)", bn)
+            q_seqlen_co = float(int(m_qs.group(1))) if m_qs else 1.0
+            kv_lora = float(meta.get("kv_lora") or 512.0)
+            qk_rope = float(meta.get("qk_rope") or 64.0)
+            kv_len = float(meta.get("kv_len") or 0.0)
+            wg_flops_per_iter = float(max(1, int(waves))) * float(geom["prim_mfma_flops_per_wave"])
+            flops_per_kv_tok = 2.0 * qh * q_seqlen_co * (kv_lora + qk_rope + kv_lora)
+            if flops_per_kv_tok > 0.0 and kv_len > 0.0:
+                kv_per_iter = wg_flops_per_iter / flops_per_kv_tok
+                if kv_per_iter > 0.0:
+                    logical_kv = float(loop_iters) * 64.0
+                    return max(1.0, logical_kv / kv_per_iter)
             return float(loop_iters)
 
         # Infer kernel native output tile (BM, BN) from filename first (ground truth of the compiled .co),
@@ -867,12 +906,13 @@ class KernelSimCache(L2IoCoSimMixin):
         except Exception:
             return False
 
-    def _run_co_wave(self, arch, co_name, sim_ctas, waves, loop_iters, sharing_mode="private", grid_dim=None):
+    def _run_co_wave(self, arch, co_name, sim_ctas, waves, loop_iters, sharing_mode="private", grid_dim=None, kernel_filter=""):
         eff_iters = max(0.25, float(loop_iters))
+        kf = str(kernel_filter or "").strip()
         with self._lock:
             is_zero_loop = (co_name in self._zero_loop_cos)
         if is_zero_loop:
-            r0 = self._run_co_exact(arch, co_name, sim_ctas, waves, 1, sharing_mode=sharing_mode, grid_dim=grid_dim)
+            r0 = self._run_co_exact(arch, co_name, sim_ctas, waves, 1, sharing_mode=sharing_mode, grid_dim=grid_dim, kernel_filter=kf)
             baked = self._infer_unrolled_iters(co_name, r0.get("mfma_static", 64))
             scale = eff_iters / baked
             return r0["us"] * scale, r0["freq_ghz"], int(r0.get("cycles", 0) * scale)
@@ -886,7 +926,7 @@ class KernelSimCache(L2IoCoSimMixin):
             n_int = int(round(eff_iters))
             r = self._run_co_exact(
                 arch, co_name, sim_ctas, waves, n_int,
-                sharing_mode=sharing_mode, grid_dim=grid_dim,
+                sharing_mode=sharing_mode, grid_dim=grid_dim, kernel_filter=kf,
             )
             if r.get("cfg_loops", 1) == 0:
                 with self._lock:
@@ -897,8 +937,8 @@ class KernelSimCache(L2IoCoSimMixin):
             return r["us"], r["freq_ghz"], r.get("cycles", 0)
         l1, l2 = (4, 8) if strict_trace else (2, 4)
         gdim_key = _normalize_gdim_key(sharing_mode, grid_dim)
-        k1 = ("co_exact_v3", arch, co_name, sim_ctas, waves, l1, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
-        k2 = ("co_exact_v3", arch, co_name, sim_ctas, waves, l2, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
+        k1 = ("co_exact_v3", arch, co_name, sim_ctas, waves, l1, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig, kf)
+        k2 = ("co_exact_v3", arch, co_name, sim_ctas, waves, l2, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig, kf)
         with self._lock:
             both_uncached = (k1 not in self.cache) and (k2 not in self.cache)
 
@@ -929,11 +969,13 @@ class KernelSimCache(L2IoCoSimMixin):
                     self._run_co_exact, arch, co_name, sim_ctas, waves, l1,
                     sharing_mode=sharing_mode, grid_dim=grid_dim,
                     threads_override=th_pair, use_small_pair_sem=use_small_pair,
+                    kernel_filter=kf,
                 )
                 f2 = pool.submit(
                     self._run_co_exact, arch, co_name, sim_ctas, waves, l2,
                     sharing_mode=sharing_mode, grid_dim=grid_dim,
                     threads_override=th_pair, use_small_pair_sem=use_small_pair,
+                    kernel_filter=kf,
                 )
                 r1 = f1.result()
                 r2 = f2.result()
@@ -945,7 +987,7 @@ class KernelSimCache(L2IoCoSimMixin):
         else:
             r1 = self._run_co_exact(
                 arch, co_name, sim_ctas, waves, l1,
-                sharing_mode=sharing_mode, grid_dim=grid_dim,
+                sharing_mode=sharing_mode, grid_dim=grid_dim, kernel_filter=kf,
             )
             if r1.get("cfg_loops", 1) == 0:
                 with self._lock:
@@ -954,18 +996,18 @@ class KernelSimCache(L2IoCoSimMixin):
                 return r1["us"] * (eff_iters / baked), r1["freq_ghz"], int(r1.get("cycles", 0) * eff_iters / baked)
             r2 = self._run_co_exact(
                 arch, co_name, sim_ctas, waves, l2,
-                sharing_mode=sharing_mode, grid_dim=grid_dim,
+                sharing_mode=sharing_mode, grid_dim=grid_dim, kernel_filter=kf,
             )
         if r2["us"] < r1["us"]:
             # Retry with warmer steady-state pair to eliminate cold-cache/DVFS window transient
             l1, l2 = (6, 12) if strict_trace else (3, 6)
             r1 = self._run_co_exact(
                 arch, co_name, sim_ctas, waves, l1,
-                sharing_mode=sharing_mode, grid_dim=grid_dim,
+                sharing_mode=sharing_mode, grid_dim=grid_dim, kernel_filter=kf,
             )
             r2 = self._run_co_exact(
                 arch, co_name, sim_ctas, waves, l2,
-                sharing_mode=sharing_mode, grid_dim=grid_dim,
+                sharing_mode=sharing_mode, grid_dim=grid_dim, kernel_filter=kf,
             )
         if r2["us"] < r1["us"]:
             msg = (
@@ -1003,6 +1045,7 @@ class KernelSimCache(L2IoCoSimMixin):
     ):
         ctas = max(1, int(ctas))
         eff_iters = self._resolve_effective_loop_iters(co_name, waves, max(1, int(loop_iters)), op_meta=op_meta)
+        kf = str((op_meta or {}).get("co_symbol") or "").strip()
         cap = max(1, int(scale_ctas_cap))
         full_waves = ctas // cap
         tail_ctas = ctas % cap
@@ -1012,14 +1055,14 @@ class KernelSimCache(L2IoCoSimMixin):
         if full_waves > 0:
             fw_us, freq_ghz, fw_cyc = self._run_co_wave(
                 arch, co_name, cap, waves, eff_iters,
-                sharing_mode=sharing_mode, grid_dim=grid_dim,
+                sharing_mode=sharing_mode, grid_dim=grid_dim, kernel_filter=kf,
             )
             total_us += full_waves * fw_us
             total_cycles += full_waves * fw_cyc
         if tail_ctas > 0:
             tw_us, freq_ghz, tw_cyc = self._run_co_wave(
                 arch, co_name, tail_ctas, waves, eff_iters,
-                sharing_mode=sharing_mode, grid_dim=grid_dim,
+                sharing_mode=sharing_mode, grid_dim=grid_dim, kernel_filter=kf,
             )
             total_us += tw_us
             total_cycles += tw_cyc
@@ -1048,8 +1091,9 @@ class KernelSimCache(L2IoCoSimMixin):
         mem_budget = float(getattr(getattr(self, "resource_plan", None), "mem_budget_gb", 4.0) or 4.0)
         mla_loop_cap = (32 if mem_budget < 3.5 else 64) if getattr(self, "strict_layer_trace", False) else 4
         sim_loops = min(max(1, int(kv_iters)), mla_loop_cap)
+        kf = str((op_meta or {}).get("co_symbol") or "").strip()
         gdim_key = _normalize_gdim_key("mla-stage1", grid_dim)
-        key = ("mla_pers", arch, co_name, sim_ctas, waves, sim_loops, reduce_bytes, gdim_key, cus, self.fidelity, self.no_cal, self.all_loops, self._cal_sig)
+        key = ("mla_pers", arch, co_name, sim_ctas, waves, sim_loops, reduce_bytes, gdim_key, cus, self.fidelity, self.no_cal, self.all_loops, self._cal_sig, kf)
 
         def _compute_pers():
             co_path = resolve_co_path(co_name, co_dir=self.co_dir, repo_root=self.repo_root)
@@ -1068,6 +1112,7 @@ class KernelSimCache(L2IoCoSimMixin):
                     branch_prob=-1.0,
                     primary_loop_only=(not self.all_loops),
                     cal_file=cal_for_ext,
+                    kernel_filter=kf,
                 )
             gdim_tuple = (
                 int(grid_dim[0]) if (grid_dim and len(grid_dim) > 0) else 0,

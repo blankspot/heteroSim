@@ -986,31 +986,101 @@ def _read_elf_text_and_funcs(co_path):
     return text_addr, text_bytes, funcs
 
 
+_STUB_OR_UTILITY_SYM_TOKENS = (
+    "flush_icache",
+    "flush_cache",
+    "__ockl_",
+    "__assert_fail",
+    "_zn14__hip_bfloat16",
+    "_znk14__hip_bfloat16",
+    "__hip_cuid_",
+)
+
+
+def is_stub_co_metadata(entries):
+    """Return True when metadata exists and every kernel in the .co is a 0-VGPR stub or utility symbol."""
+    if not entries:
+        return False
+    for e in entries:
+        kn = str(e.get("kernel_name") or "").lower()
+        if any(tok in kn for tok in _STUB_OR_UTILITY_SYM_TOKENS):
+            continue
+        if int(e.get("vgprs", 0) or 0) > 0:
+            return False
+    return True
+
+
 def _select_target_kernel(co_path, entries, funcs, kernel_filter=""):
     """Select one target kernel (metadata + optional .text slice) for single- or multi-kernel .co files."""
     default_meta = {"kernel_name": os.path.basename(co_path), "vgprs": 64, "agprs": 0, "lds_bytes": 0}
     stem = os.path.splitext(os.path.basename(co_path))[0].lower()
     stem_tokens = [t for t in re.split(r"[^a-z0-9]+", stem) if len(t) >= 2]
+    meta_by_name = {str(e.get("kernel_name") or ""): e for e in (entries or []) if e.get("kernel_name")}
+    has_real_vgpr_kernel = any(
+        int(e.get("vgprs", 0) or 0) > 0
+        and not any(tok in str(e.get("kernel_name") or "").lower() for tok in _STUB_OR_UTILITY_SYM_TOKENS)
+        for e in (entries or [])
+    )
 
     def _name_score(name):
         nl = name.lower()
+        is_util = any(tok in nl for tok in _STUB_OR_UTILITY_SYM_TOKENS)
+        ent = meta_by_name.get(name)
+        is_zero_vgpr = bool(ent is not None and int(ent.get("vgprs", 0) or 0) <= 0 and has_real_vgpr_kernel)
         if kernel_filter:
             kf = kernel_filter.lower()
             if nl == kf:
-                return 20000
+                return 20000 - (5000 if is_zero_vgpr else 0)
             if kf in nl:
-                return 10000
-        # Prefer exact stem containment, then token overlap, and avoid auxiliary "_split_format" when stem lacks it
+                base = 10000
+                if is_util:
+                    base -= 4000
+                if is_zero_vgpr:
+                    base -= 5000
+                # Prefer exact/canonical variants when filter is a family token (e.g. "AllGather", "ReduceScatter")
+                if "ring_simple" in nl or "tree_simple" in nl:
+                    base += 120
+                if "bf16" in nl and "allreduce" in nl:
+                    base += 60
+                if "fp8_blockwise" in nl and "blockwise" not in kf and "blockwise" not in stem:
+                    base -= 500
+                return base
+        # Prefer exact stem containment, then token overlap, and avoid auxiliary/stub/unrolled variants
         score = 0
+        if is_util:
+            score -= 2000
+        if is_zero_vgpr:
+            score -= 1500
         if stem in nl:
             score += 500
         score += sum(10 for t in stem_tokens if t in nl)
         if "split_format" in nl and "split_format" not in stem:
             score -= 50
+        # Avoid picking giant 486KB fp8_blockwise combine kernel over bf16_p2p by byte-size tie-break
+        if "fp8_blockwise" in nl and "blockwise" not in stem:
+            score -= 500
+        if "epcombineintranodekernel" in nl:
+            if "bf16_p2p" in nl:
+                score += 100
+            elif "bf16_nop2p" in nl and "fp8_blockwise" not in nl:
+                score += 50
+        elif "epdispatchintranodekernel" in nl:
+            if "fp8_fnuz" in nl:
+                score += 50
+            elif "bf16" in nl:
+                score += 30
+        elif "nccldevfunc_" in nl or "allgather6" in nl:
+            if "ring_simple" in nl:
+                score += 80
+            elif "tree_simple" in nl:
+                score += 60
+            elif "allgather6" in nl:
+                score += 40
         return score
 
     chosen_func = None
     if funcs:
+        # When no filter is given and a real kernel matches positively, avoid giant size winning unrelated ties
         chosen_func = max(funcs, key=lambda fn: (_name_score(fn[0]), fn[2]))
 
     chosen_meta = None

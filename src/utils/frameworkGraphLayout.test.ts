@@ -207,3 +207,126 @@ test('buildModelArchitectureDiagram constructs Dense + MoE + MTP stages with acc
   assert.equal(arch.stages[2].repeatCount, 58);
   assert.ok(arch.stages[3].subBlocks.some((b) => b.id === 'mtp_head'));
 });
+
+test('computePyTorchDagLayout separates dispatch vs combine and refuses borrowing mismatched .co onto missing_co ops', () => {
+  const ops: FrameworkBundleOpPreview[] = [
+    {
+      op_id: 'moe_d',
+      name: 'mori_ep_dispatch_a2a',
+      op_type: 'comm_ep_dispatch',
+      co_role: 'mori_comm',
+      graph_capture: 'piecewise_graph',
+      stream: 'comm_sdma',
+      deps: [],
+    },
+    {
+      op_id: 'moe_c',
+      name: 'mori_ep_combine_a2a',
+      op_type: 'comm_ep_combine',
+      co_role: 'mori_comm',
+      graph_capture: 'piecewise_graph',
+      stream: 'comm_sdma',
+      deps: ['moe_d'],
+    },
+    {
+      op_id: 'moe_glue_miss',
+      name: 'torch_cat',
+      op_type: 'glue',
+      co_role: 'glue_stream',
+      graph_capture: 'piecewise_graph',
+      stream: 'compute_main',
+      deps: ['moe_c'],
+    },
+  ];
+  const l2: LayerOperatorTelemetry[] = [
+    {
+      name: 'mori_ep_dispatch_a2a_decode',
+      phase: 'decode',
+      op_type: 'comm',
+      role: 'mori_ep_dispatch_a2a',
+      co_kernel: 'mori_ep_intranode_dispatch_gfx942_jit.co',
+      co_symbol: 'EpDispatchIntraNodeKernel_bf16',
+      latency_us: 28.4,
+      cycles: 59640,
+      flops_gflop: 0,
+      hbm_bytes_mb: 16,
+      arithmetic_intensity: 0,
+      achieved_tflops: 0,
+      achieved_hbm_gbs: 560,
+      compute_util_pct: 0,
+      hbm_util_pct: 12,
+      l2_hit_pct: 0,
+      mall_hit_pct: 0,
+      active_waves_per_cu: 4,
+      bottleneck: 'comm',
+    },
+    {
+      name: 'mori_ep_combine_a2a_decode',
+      phase: 'decode',
+      op_type: 'comm',
+      role: 'mori_ep_combine_a2a',
+      co_kernel: 'mori_ep_intranode_combine_gfx942_jit.co',
+      co_symbol: 'EpCombineIntraNodeKernel_bf16_p2p',
+      latency_us: 31.9,
+      cycles: 66990,
+      flops_gflop: 0,
+      hbm_bytes_mb: 16,
+      arithmetic_intensity: 0,
+      achieved_tflops: 0,
+      achieved_hbm_gbs: 500,
+      compute_util_pct: 0,
+      hbm_util_pct: 10,
+      l2_hit_pct: 0,
+      mall_hit_pct: 0,
+      active_waves_per_cu: 4,
+      bottleneck: 'comm',
+    },
+    {
+      name: 'glue_rmsnorm_decode',
+      phase: 'decode',
+      op_type: 'glue',
+      role: 'glue_rmsnorm',
+      co_kernel: 'rmsnorm_bf16.co',
+      latency_us: 4.1,
+      cycles: 8610,
+      flops_gflop: 0.1,
+      hbm_bytes_mb: 2,
+      arithmetic_intensity: 50,
+      achieved_tflops: 20,
+      achieved_hbm_gbs: 480,
+      compute_util_pct: 5,
+      hbm_util_pct: 9,
+      l2_hit_pct: 30,
+      mall_hit_pct: 40,
+      active_waves_per_cu: 2,
+      bottleneck: 'hbm',
+    },
+  ];
+  const ksMatches = [
+    {
+      op_name: 'torch_cat',
+      role: 'glue_stream',
+      arch: 'gfx942',
+      precision: 'fp8',
+      match_tier: 'missing_co' as const,
+      score: 0,
+      co_filename: '',
+      co_path: '',
+      co_symbol: '',
+      source: '',
+      catalog_id: '',
+      has_binary: false,
+      tile: [0, 0, 0] as [number, number, number],
+      reason: 'not found',
+    },
+  ];
+  const layout = computePyTorchDagLayout(ops, l2, null, true, 'decode', ksMatches);
+  const disp = layout.nodes.find((n) => n.id === 'moe_d')!;
+  const comb = layout.nodes.find((n) => n.id === 'moe_c')!;
+  const miss = layout.nodes.find((n) => n.id === 'moe_glue_miss')!;
+  assert.equal(disp.refs.cfgCoFile, 'mori_ep_intranode_dispatch_gfx942_jit.co');
+  assert.equal(disp.refs.l2LatencyUs, 28.4);
+  assert.equal(comb.refs.cfgCoFile, 'mori_ep_intranode_combine_gfx942_jit.co');
+  assert.equal(comb.refs.l2LatencyUs, 31.9);
+  assert.equal(miss.refs.cfgCoFile, undefined);
+});

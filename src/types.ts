@@ -2475,6 +2475,7 @@ export interface KernelLookupResultDto {
   score: number;
   co_filename: string;
   co_path?: string;
+  co_symbol?: string;
   source: string;
   catalog_id: string;
   has_binary: boolean;

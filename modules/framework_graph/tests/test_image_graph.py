@@ -263,6 +263,31 @@ class TestImageGraph(unittest.TestCase):
         self.assertIn("prefill_dense_layer_ops", ev)
         self.assertEqual(ev.get("image_graph", {}).get("source_files"), ["models/deepseek_v2.py"])
 
+    def test_dp_ep_comm_ops_use_mori_fallback_and_mtp_composite_flag(self) -> None:
+        plans = _plans_for_tests()
+        plans["DeepseekModelNextN.forward"] = [_c("self.enorm", 1), _c("self.eh_proj", 2), _c("self.decoder", 3), _c("self.shared_head", 4)]
+        g = build_image_execution_graph(
+            model_spec=_MODEL,
+            profile={"framework": "sglang", "use_aiter": True, "fused_decode_mla": True, "moe_a2a_backend": "none", "use_mori": True},
+            runtime_probe=_RT,
+            deepseek_exec_info={"schema": "hsim.deepseek_exec_info.v1", "call_plans": plans, "call_plan_files": {}, "source_files": ["models/deepseek_v2.py"]},
+            parallel="dp8ep8",
+            gfx_arch="gfx942",
+        )
+        self.assertIsNotNone(g)
+        pf_moe = [o["name"] for o in g["prefill_moe_layer_ops"]]
+        self.assertIn("mori_ep_dispatch_a2a", pf_moe)
+        self.assertIn("mori_ep_combine_a2a", pf_moe)
+        dec_dense = [o["name"] for o in g["dense_layer_ops"]]
+        pf_dense = [o["name"] for o in g["prefill_dense_layer_ops"]]
+        self.assertIn("dense_dp_allgather", dec_dense)
+        self.assertIn("dense_tp_reduce_scatter", dec_dense)
+        self.assertIn("dense_dp_allgather", pf_dense)
+        self.assertIn("dense_tp_reduce_scatter", pf_dense)
+        mtp_proxy = next(o for o in g["mtp_draft_ops"] if o["name"] == "mtp_decoder_layer_proxy")
+        self.assertTrue(mtp_proxy.get("is_composite_layer"))
+        self.assertEqual(mtp_proxy.get("reuses_layer_kind"), "moe")
+
 
 if __name__ == "__main__":
     unittest.main()

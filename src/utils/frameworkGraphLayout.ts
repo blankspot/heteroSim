@@ -1,6 +1,7 @@
 import type {
   FrameworkBundleOpPreview,
   HbmBudget,
+  KernelLookupResultDto,
   LaunchGeometry,
   LayerIoProbeResult,
   LayerOperatorTelemetry,
@@ -157,7 +158,8 @@ export function matchFineGrainedRefs(
   l2Ops: readonly LayerOperatorTelemetry[],
   ioProbe?: LayerIoProbeResult | null,
   hasL1?: boolean,
-  phase: 'decode' | 'prefill' = 'decode'
+  phase: 'decode' | 'prefill' = 'decode',
+  kernelStoreMatches?: readonly KernelLookupResultDto[]
 ): FineGrainedRef {
   const phaseOps = l2Ops.filter((o) => o.phase === phase);
   const pool = phaseOps.length > 0 ? phaseOps : l2Ops;
@@ -165,17 +167,29 @@ export function matchFineGrainedRefs(
   const oname = (op.name || '').toLowerCase();
   const orole = (op.co_role || '').toLowerCase();
 
+  const ksMatch = kernelStoreMatches?.find(
+    (m) => (m.op_name || '').toLowerCase() === oname
+  );
+
   let matched: LayerOperatorTelemetry | undefined;
 
-  // 1. Direct l3_op_id match
+  // 1. Direct l3_op_id or exact op-name match
   if (op.op_id) {
     matched = pool.find((o) => o.l3_op_id && o.l3_op_id === op.op_id);
   }
-  // 1.5 Direct co_role match
-  if (!matched && orole) {
+  if (!matched && oname) {
+    matched = pool.find(
+      (o) =>
+        (o.name || '').toLowerCase() === oname ||
+        (o.name || '').toLowerCase() === `${oname}_${phase}` ||
+        (o.role || '').toLowerCase() === oname
+    );
+  }
+  // 1.5 Direct co_role match (skip generic shared roles like mori_comm when op_name distinguishes dispatch vs combine)
+  if (!matched && orole && orole !== 'mori_comm') {
     matched = pool.find((o) => (o.role || '').toLowerCase() === orole);
   }
-  // 2. Semantic operator mapping
+  // 2. Semantic operator mapping (strictly differentiate dispatch vs combine, allgather vs reduce_scatter)
   if (!matched) {
     if (otype === 'mla_attn' || otype === 'gqa_attn') {
       matched = pool.find((o) => o.op_type === 'attn' || o.name.includes('mla') || o.name.includes('attn'));
@@ -183,8 +197,16 @@ export function matchFineGrainedRefs(
       matched = pool.find((o) => o.name.includes('stage2') || o.role === 'fmoe_s2') ?? pool.find((o) => o.op_type === 'fmoe');
     } else if (otype === 'fmoe') {
       matched = pool.find((o) => o.name.includes('stage1') || o.role === 'fmoe_s1') ?? pool.find((o) => o.op_type === 'fmoe');
+    } else if (otype === 'comm_ep_dispatch' || oname.includes('dispatch')) {
+      matched = pool.find((o) => o.op_type === 'comm' && o.name.toLowerCase().includes('dispatch'));
+    } else if (otype === 'comm_ep_combine' || oname.includes('combine')) {
+      matched = pool.find((o) => o.op_type === 'comm' && o.name.toLowerCase().includes('combine'));
+    } else if (otype === 'comm_dp_allgather' || oname.includes('allgather')) {
+      matched = pool.find((o) => o.op_type === 'comm' && o.name.toLowerCase().includes('allgather'));
+    } else if (otype === 'comm_tp_reduce_scatter' || oname.includes('reduce_scatter')) {
+      matched = pool.find((o) => o.op_type === 'comm' && o.name.toLowerCase().includes('reduce_scatter'));
     } else if (otype.startsWith('comm_')) {
-      matched = pool.find((o) => o.op_type === 'comm');
+      matched = pool.find((o) => o.op_type === 'comm' && !o.name.toLowerCase().includes('dispatch') && !o.name.toLowerCase().includes('combine'));
     } else if (otype === 'gemm' || otype === 'bmm' || otype === 'mla_absorb') {
       if (oname.includes('dense_') || oname.includes('shared_expert')) {
         matched = pool.find((o) => o.name.includes('dense_mlp')) ?? pool.find((o) => o.op_type === 'gemm');
@@ -196,14 +218,29 @@ export function matchFineGrainedRefs(
     }
   }
 
-  const coCandidate =
-    phase === 'prefill' && isRealCoFile(op.bound_prefill_co)
-      ? op.bound_prefill_co
-      : isRealCoFile(op.co_kernel)
-        ? op.co_kernel
-        : matched && isRealCoFile(matched.co_kernel)
-          ? matched.co_kernel
-          : undefined;
+  // Never borrow a mismatched representative `.co` onto a missing/unmatched operator!
+  let coCandidate: string | undefined;
+  let ksSymbol: string | undefined;
+  if (ksMatch) {
+    if (ksMatch.match_tier !== 'missing_co' && ksMatch.has_binary && isRealCoFile(ksMatch.co_filename)) {
+      coCandidate = ksMatch.co_filename;
+      ksSymbol = ksMatch.co_symbol || undefined;
+    } else {
+      coCandidate = undefined;
+    }
+  } else if (phase === 'prefill' && isRealCoFile(op.bound_prefill_co)) {
+    coCandidate = op.bound_prefill_co;
+  } else if (isRealCoFile(op.co_kernel)) {
+    coCandidate = op.co_kernel;
+  } else if (
+    matched &&
+    isRealCoFile(matched.co_kernel) &&
+    !(otype === 'glue' && orole && matched.role && orole !== matched.role) &&
+    !(oname.includes('combine') && matched.co_kernel.toLowerCase().includes('dispatch')) &&
+    !(oname.includes('dispatch') && matched.co_kernel.toLowerCase().includes('combine'))
+  ) {
+    coCandidate = matched.co_kernel;
+  }
 
   const ref: FineGrainedRef = {
     cfgCoFile: coCandidate,
@@ -213,8 +250,8 @@ export function matchFineGrainedRefs(
   if (matched) {
     ref.l2OpName = matched.name;
     ref.l2Role = matched.role;
-    ref.l2CoSource = matched.co_source;
-    ref.l2CoSymbol = matched.co_symbol;
+    ref.l2CoSource = ksMatch?.source || matched.co_source;
+    ref.l2CoSymbol = ksSymbol || matched.co_symbol;
     ref.l2LatencyUs = matched.latency_us;
     ref.l2Bottleneck = matched.bottleneck;
     ref.l2ComputeUtilPct = matched.compute_util_pct;
@@ -266,7 +303,8 @@ export function computePyTorchDagLayout(
   l2Ops: readonly LayerOperatorTelemetry[] = [],
   ioProbe?: LayerIoProbeResult | null,
   hasL1?: boolean,
-  phase: 'decode' | 'prefill' = 'decode'
+  phase: 'decode' | 'prefill' = 'decode',
+  kernelStoreMatches?: readonly KernelLookupResultDto[]
 ): PyTorchDagLayout {
   if (!ops.length) {
     return {
@@ -366,7 +404,7 @@ export function computePyTorchDagLayout(
       shapeSummary: summarizeParams(op),
       launchGeometry: phase === 'prefill' ? (op.prefill_launch_geometry ?? op.launch_geometry) : op.launch_geometry,
       deps: effDeps,
-      refs: matchFineGrainedRefs(op, l2Ops, ioProbe, hasL1, phase),
+      refs: matchFineGrainedRefs(op, l2Ops, ioProbe, hasL1, phase, kernelStoreMatches),
       layer,
       lane,
       x,

@@ -119,14 +119,14 @@ def infer_kernel_metadata(filename: str, symbol: str = "", default_arch: str = "
     elif not arch:
         arch = "shared"
 
-    # Precision
+    # Precision (use word-boundary for i4/int4 so C++ mangled `Li4E` never mislabels FP8 CK2Stages as int4)
     if any(k in raw for k in ("mxfp4", "fp4", "f4gemm", "f4f6")):
         precision = "fp4"
     elif any(k in raw for k in ("fp6", "f6gemm", "f6f4")):
         precision = "fp6"
-    elif any(k in raw for k in ("int4", "i4")):
+    elif re.search(r"(?:^|[^a-z0-9])(int4|i4)(?:$|[^a-z0-9])", raw):
         precision = "int4"
-    elif any(k in raw for k in ("fp8", "f8_", "a8w8", "i8fp8", "fp8gemm")):
+    elif any(k in raw for k in ("fp8", "f8_", "a8w8", "i8fp8", "fp8gemm", "f8f8")):
         precision = "fp8"
     elif any(k in raw for k in ("int8", "i8gemm", "pertokeni8")):
         precision = "int8"
@@ -140,11 +140,33 @@ def infer_kernel_metadata(filename: str, symbol: str = "", default_arch: str = "
     if any(
         k in raw
         for k in (
+            "allgather",
+            "all_gather",
+            "nccldevkernel_allgather",
+            "nccldevfunc_allgather",
+            "allgather6",
+        )
+    ):
+        role = "allgather"
+    elif any(
+        k in raw
+        for k in (
+            "reducescatter",
+            "reduce_scatter",
+            "nccldevkernel_reducescatter",
+            "nccldevfunc_reducescatter",
+        )
+    ):
+        role = "reduce_scatter"
+    elif any(
+        k in raw
+        for k in (
             "allreduce",
             "all_reduce",
             "fused_ar_",
             "qr_all_reduce",
             "nccldevkernel_allreduce",
+            "nccldevfunc_allreduce",
             "cross_device_reduce",
             "rccl_allreduce",
         )
@@ -174,13 +196,11 @@ def infer_kernel_metadata(filename: str, symbol: str = "", default_arch: str = "
             "shmem_put",
             "shmem_get",
             "nccldevkernel_sendrecv",
-            "nccldevkernel_allgather",
-            "nccldevkernel_reducescatter",
             "nccldevkernel_broadcast",
         )
     ):
         role = "mori_comm"
-    elif "rccl" in raw or "nccldevkernel" in raw:
+    elif "rccl" in raw or "nccldevkernel" in raw or "nccldevfunc" in raw:
         role = "comm_allreduce"
     elif "mla" in raw:
         m_qs = re.search(r"qseqlen(\d+)", raw)
@@ -190,13 +210,13 @@ def infer_kernel_metadata(filename: str, symbol: str = "", default_arch: str = "
         role = "fmha_prefill"
     elif re.search(r"(?:^|[^a-z])pa_", raw) or "paged_attn" in raw or "paged_attention" in raw or "reduce_pa" in raw:
         role = "paged_attn"
-    elif "fmoe" in raw or "fused_moe" in raw or "moe_stage" in raw:
-        if "stage2" in raw or "2stages" in raw or "s2" in raw:
-            role = f"fmoe_{precision}_s2" if precision in ("fp8", "bf16", "int4", "int8") else "fmoe_fp8_s2"
+    elif any(k in raw for k in ("fmoe", "fused_moe", "moe_stage", "moe_ck2stages", "kernel_moe_gemm")):
+        if "stage2" in raw or "s2" in raw:
+            role = f"fmoe_{precision}_s2" if precision in ("fp8", "bf16", "int4", "int8", "fp4") else "fmoe_fp8_s2"
         elif "stage1" in raw:
-            role = f"fmoe_{precision}_s1"
+            role = f"fmoe_{precision}_s1" if precision in ("fp8", "bf16", "int4", "int8", "fp4") else "fmoe_fp8_s1"
         else:
-            role = f"fmoe_{precision}" if precision in ("fp8", "bf16", "int4", "int8") else "fmoe_fp8"
+            role = f"fmoe_{precision}" if precision in ("fp8", "bf16", "int4", "int8", "fp4") else "fmoe_fp8"
     elif "topk" in raw or "biased_grouped_topk" in raw:
         role = "topk"
     elif "rmsnorm" in raw or "rms_norm" in raw or "layernorm" in raw or "fused_add_rms" in raw:
@@ -211,8 +231,26 @@ def infer_kernel_metadata(filename: str, symbol: str = "", default_arch: str = "
         role = "glue_rope_kv"
     elif "moe_align" in raw or "align_block_size" in raw or "moe_sum" in raw or "moe_permute" in raw or "moe_sort" in raw:
         role = "glue_moe_align"
-    elif any(k in raw for k in ("quant", "dequant", "per_token_group_quant", "scaled_fp8", "silu_and_mul", "gelu_and_mul")):
+    elif (
+        any(k in raw for k in ("swiglu", "silu_and_mul", "gelu_and_mul", "act_and_mul", "module_activation", "activation_kernel"))
+        and "quant" not in raw
+    ):
+        role = "glue_activation"
+    elif any(k in raw for k in ("quant", "dequant", "per_token_group_quant", "scaled_fp8")):
         role = "glue_quant"
+    elif any(
+        k in raw
+        for k in (
+            "catarraybatchedcopy",
+            "vectorized_elementwise_kernel",
+            "unrolled_elementwise_kernel",
+            "direct_copy_kernel",
+            "copy_kernel",
+            "mulfunctor",
+            "cudafunctor_add",
+        )
+    ):
+        role = "glue_stream"
     elif any(k in raw for k in ("sampler", "verify_tree", "greedy", "top_k_top_p", "rejection_sample", "spec_decode")):
         role = "glue_sampler"
     elif any(k in raw for k in ("gemm", "flatmm", "tensile", "cijk_", "bpreshuffle", "f8_block_scale", "a8w8_", "a16w8_", "w8a8")):
@@ -669,7 +707,43 @@ class KernelStore:
             return 0.75
         if tr in ("allreduce", "comm_allreduce") and er in ("allreduce_rmsnorm", "allreduce_rmsnorm_qnt", "comm_allreduce", "allreduce"):
             return 0.80
+        if tr == "allgather" and er in ("allgather",):
+            return 1.0
+        if tr == "reduce_scatter" and er in ("reduce_scatter",):
+            return 1.0
+        if tr == "glue_activation" and er in ("glue_activation",):
+            return 1.0
+        if tr == "glue_stream" and er in ("glue_stream",):
+            return 1.0
         return 0.0
+
+    def _is_stub_entry(self, e: KernelStoreEntry) -> bool:
+        """Detect empty/0-VGPR stub binaries (e.g. _gfx950 stubs compiled empty in gfx942 fatbins)."""
+        sym_low = str(e.symbol or "").lower()
+        fn_low = str(e.filename or "").lower()
+        if any(t in sym_low for t in ("flush_icache", "flush_cache")) and (
+            "flush_icache" in fn_low or "flush_cache" in fn_low or sym_low.endswith("flush_cacheev") or sym_low.endswith("flush_icacheev")
+        ):
+            return True
+        if isinstance(e.extra, dict) and e.extra.get("is_zero_vgpr_stub"):
+            return True
+        if e.has_binary and e.abs_path and os.path.isfile(e.abs_path):
+            stub_cache = getattr(self, "_stub_path_cache", None)
+            if stub_cache is None:
+                stub_cache = {}
+                self._stub_path_cache = stub_cache
+            if e.abs_path not in stub_cache:
+                is_stub = False
+                try:
+                    from .isa_extractor import _extract_all_co_metadata, is_stub_co_metadata
+                    ents = _extract_all_co_metadata(e.abs_path)
+                    is_stub = is_stub_co_metadata(ents)
+                except Exception:
+                    is_stub = False
+                stub_cache[e.abs_path] = is_stub
+            if stub_cache[e.abs_path]:
+                return True
+        return False
 
     def select_kernel(
         self,
@@ -698,6 +772,8 @@ class KernelStore:
                 continue
             r_compat = self._role_compatible(e.role, target_role)
             if r_compat <= 0.0:
+                continue
+            if self._is_stub_entry(e):
                 continue
 
             score = r_compat * 50.0
@@ -747,6 +823,36 @@ class KernelStore:
             elif target_role == "fmha_prefill" and head_dim > 0 and e.head_dim == head_dim:
                 score += 8.0
                 reason_parts.append(f"hd={e.head_dim}")
+            elif target_role == "glue_stream":
+                hay = f"{e.filename} {e.symbol}".lower()
+                op_low = str(op_name or "").lower()
+                if "cat" in op_low and ("catarray" in hay or "_cat" in hay):
+                    score += 25.0
+                    reason_parts.append("aten=cat")
+                elif ("_to" in op_low or "copy" in op_low) and ("copy_kernel" in hay or "direct_copy" in hay):
+                    score += 25.0
+                    reason_parts.append("aten=copy")
+                elif "mul" in op_low and "mulfunctor" in hay:
+                    score += 25.0
+                    reason_parts.append("aten=mul")
+                elif "add" in op_low and "cudafunctor_add" in hay:
+                    score += 25.0
+                    reason_parts.append("aten=add")
+            elif target_role == "glue_activation":
+                hay = f"{e.filename} {e.symbol}".lower()
+                op_low = str(op_name or "").lower()
+                if "swiglu" in op_low and "swiglu" in hay:
+                    score += 25.0
+                    reason_parts.append("act=swiglu")
+                elif "silu" in op_low and "silu" in hay:
+                    score += 20.0
+                    reason_parts.append("act=silu")
+                if "module_activation" in hay or "swiglu_act_and_mul" in hay:
+                    score += 10.0
+                    reason_parts.append("aiter=swiglu_act_and_mul")
+                if "kernelidev" in hay:
+                    score -= 10.0
+                    reason_parts.append("fp64-penalty")
             elif target_role == "mori_comm":
                 extra_ks = " ".join(str(x) for x in ((e.extra or {}).get("kernels") or []))
                 hay = f"{e.filename} {e.symbol} {extra_ks}".lower()
@@ -886,6 +992,29 @@ class KernelStore:
         counts = {"exact_co": 0, "approx_tile_co": 0, "index_only": 0, "missing_co": 0}
 
         for op in unique_ops:
+            # Composite sub-layer proxy (e.g. MTP decoder layer reusing the full MoE decoder layer)
+            # is covered by the referenced layer's bound kernels, not a single standalone `.co`.
+            if op.get("is_composite_layer") or str(op.get("name") or "") == "mtp_decoder_layer_proxy":
+                counts["exact_co"] = counts.get("exact_co", 0) + 1
+                matches.append(
+                    {
+                        "op_name": str(op.get("name") or "mtp_decoder_layer_proxy"),
+                        "role": str(op.get("co_role") or "composite_layer"),
+                        "arch": arch,
+                        "precision": default_precision,
+                        "match_tier": "exact_co",
+                        "score": 100.0,
+                        "co_filename": f"composite:{op.get('reuses_layer_kind') or 'moe'}_layer",
+                        "co_path": "",
+                        "co_symbol": "",
+                        "source": "composite_layer_reuse",
+                        "catalog_id": str(self.catalog_meta.get("catalog_id") or "builtin"),
+                        "has_binary": True,
+                        "tile": [0, 0, 0],
+                        "reason": f"Composite layer reusing {op.get('reuses_layer_kind') or 'moe'} layer kernels",
+                    }
+                )
+                continue
             role, prec = _op_to_canonical_role(op, default_precision=default_precision)
             params = op.get("params") or {}
             N = int(params.get("N") or params.get("moe_inter_local") or 0)

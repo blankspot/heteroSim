@@ -338,6 +338,48 @@ class TestSafeCatalogUnpackAndIngest(unittest.TestCase):
                 )
                 self.assertNotEqual(b_vllm.provenance.get("dryrun_pack_source"), "image_catalog_embedded")
 
+    def test_metadata_classification_and_composite_audit_regressions(self) -> None:
+        from modules.kernel_isa.src.kernel_store import infer_kernel_metadata
+
+        # C++ mangled `Li4E` must NOT misclassify FP8 CK2Stages kernels as int4
+        m_ck = infer_kernel_metadata(
+            "module_moe_ck2stages_f8_f8_preshuffle_on_b16_silu_per_1x128_mulWeightStage2_splitk_gfx942_fb.co",
+            "_ZN2ck15kernel_moe_gemmINS_25GridwiseMoeGemmILi4ELi16EEEEE",
+            "gfx942",
+        )
+        self.assertEqual(m_ck["precision"], "fp8")
+        self.assertEqual(m_ck["role"], "fmoe_fp8_s2")
+
+        # f8_fp4x2 Stage2 must stay in fp4 bucket, NOT masquerade as fmoe_fp8_s2
+        m_fp4 = infer_kernel_metadata(
+            "module_moe_ck2stages_f8_fp4x2_preshuffle_off_b16_silu_per_1x32_mulWeightStage2_tu0_gfx942_fb.co",
+            "",
+            "gfx942",
+        )
+        self.assertEqual(m_fp4["precision"], "fp4")
+        self.assertEqual(m_fp4["role"], "fmoe_fp4_s2")
+
+        # Collective, activation, and ATen glue_stream roles
+        self.assertEqual(infer_kernel_metadata("librccl_gfx942_fb.co", "_Z10allgather6ILb0EEvPv", "gfx942")["role"], "allgather")
+        self.assertEqual(infer_kernel_metadata("module_fused_ar_gfx942_fb.co", "_ZN5aiter33reduce_scatter_cross_device_storeIDF16bLi8EEEv", "gfx942")["role"], "reduce_scatter")
+        self.assertEqual(infer_kernel_metadata("module_activation_gfx942_fb.co", "_ZN5aiter25swiglu_act_and_mul_kernelIfDF16bLi16EEEv", "gfx942")["role"], "glue_activation")
+        self.assertEqual(infer_kernel_metadata("libtorch_hip_gfx942_fb.co", "_ZN2at6native12_GLOBAL__N_135CatArrayBatchedCopy_alignedK_contig", "gfx942")["role"], "glue_stream")
+
+        # Composite layer proxy is accounted for as covered (not missing standalone .co)
+        ks = KernelStore()
+        audit = ks.audit_execution_graph(
+            {
+                "mtp_draft_ops": [
+                    {"name": "mtp_decoder_layer_proxy", "op_type": "composite", "is_composite_layer": True, "reuses_layer_kind": "moe"}
+                ]
+            },
+            arch="gfx942",
+            default_precision="fp8",
+        )
+        self.assertEqual(audit["counts"]["missing_co"], 0)
+        self.assertEqual(audit["counts"]["exact_co"], 1)
+        self.assertEqual(audit["matches"][0]["source"], "composite_layer_reuse")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1555,6 +1555,62 @@ def test_operator_supply_chain_atom_tilelang_rocm_libs():
     )
 
 
+def test_multi_kernel_selection_stub_guard_and_mla_unroll():
+    from modules.kernel_isa.src.isa_extractor import _select_target_kernel, is_stub_co_metadata
+
+    # 0-VGPR stub detection must NOT false-positive on PK14__hip_bfloat16 parameter types
+    assert is_stub_co_metadata([{"kernel_name": "empty_gfx950_stub", "vgprs": 0}]) is True
+    assert is_stub_co_metadata([{"kernel_name": "_ZN5aiter10flush_cacheEv", "vgprs": 16}]) is True
+    assert is_stub_co_metadata([
+        {"kernel_name": "_ZN5aiter9mxfp4_moe17quant_kernel_implILi256EEEviPK14__hip_bfloat16Ph", "vgprs": 8}
+    ]) is False
+
+    # Multi-kernel MORI combine must prefer bf16_p2p over giant 486KB fp8_blockwise
+    entries = [
+        {"kernel_name": "EpCombineIntraNodeKernel_bf16_p2p", "vgprs": 129, "lds_bytes": 0},
+        {"kernel_name": "EpCombineIntraNodeKernel_bf16_nop2p", "vgprs": 129, "lds_bytes": 0},
+        {"kernel_name": "EpCombineIntraNodeKernel_bf16_nop2p_fp8_blockwise", "vgprs": 160, "lds_bytes": 0},
+    ]
+    funcs = [
+        ("EpCombineIntraNodeKernel_bf16_p2p", 0, 28784),
+        ("EpCombineIntraNodeKernel_bf16_nop2p", 0x7000, 30384),
+        ("EpCombineIntraNodeKernel_bf16_nop2p_fp8_blockwise", 0x15b00, 486220),
+    ]
+    meta, chosen = _select_target_kernel("/tmp/mori_ep_intranode_combine_gfx942_jit.co", entries, funcs)
+    assert meta["kernel_name"] == "EpCombineIntraNodeKernel_bf16_p2p"
+    assert chosen is not None and chosen[0] == "EpCombineIntraNodeKernel_bf16_p2p"
+
+    # Real-kernel preference over utility symbol when filtered by family name
+    meta2, chosen2 = _select_target_kernel(
+        "/tmp/librccl_gfx942_fb.co",
+        [
+            {"kernel_name": "ncclDevKernel_AllGather_RING_SIMPLE", "vgprs": 64, "lds_bytes": 0},
+            {"kernel_name": "flush_icache_AllGather", "vgprs": 0, "lds_bytes": 0},
+        ],
+        [
+            ("ncclDevKernel_AllGather_RING_SIMPLE", 0, 4096),
+            ("flush_icache_AllGather", 0x2000, 8192),
+        ],
+        kernel_filter="AllGather",
+    )
+    assert meta2["kernel_name"] == "ncclDevKernel_AllGather_RING_SIMPLE"
+    assert chosen2 is not None and chosen2[0] == "ncclDevKernel_AllGather_RING_SIMPLE"
+
+    # MLA Decode FLOP-conservation unroll correction (only when catalog .co exists)
+    cat_co = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+        "runs", "image_catalogs", "sglang-rocm_v0.5.19-rocm700-mi30x-20260915_gfx942_2ff42d", "co",
+    )
+    mla_co = "mla_a8w8_qh16_qseqlen2_gqaratio16.co"
+    if os.path.isfile(os.path.join(cat_co, mla_co)):
+        c = KernelSimCache()
+        c.co_dir = cat_co
+        eff = c._resolve_effective_loop_iters(
+            mla_co, 4, 136, op_meta={"op_type": "mla_decode", "kv_len": 8704, "kv_lora": 512, "qk_rope": 64}
+        )
+        assert 60.0 <= eff <= 76.0, f"Expected ~68 effective MLA loop iters, got {eff}"
+
+
 if __name__ == "__main__":
     test_fast_mode_all_operators()
     test_cycle_mode_real_co_and_compare()
@@ -1568,4 +1624,5 @@ if __name__ == "__main__":
     test_io_followup_round2_coherence_cosim_autotune_dcqcn_calibration()
     test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqcn_pfc()
     test_operator_supply_chain_atom_tilelang_rocm_libs()
+    test_multi_kernel_selection_stub_guard_and_mla_unroll()
     print("ALL kernel_isa standalone tests PASSED")

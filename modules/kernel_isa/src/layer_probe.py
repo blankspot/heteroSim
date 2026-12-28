@@ -537,7 +537,13 @@ def run_layer_probe(
         default_precision=prec,
     )
 
-    def _pick_co_detail(roles: tuple[str, ...] | str, fallback: str, m_val: int = 16, qsl: int = 1) -> tuple[str, str, str, str]:
+    def _pick_co_detail(
+        roles: tuple[str, ...] | str,
+        fallback: str,
+        m_val: int = 16,
+        qsl: int = 1,
+        op_name: str = "",
+    ) -> tuple[str, str, str, str]:
         role_list = (roles,) if isinstance(roles, str) else tuple(roles)
         best_builtin: Optional[tuple[str, str, str, str]] = None
         for r in role_list:
@@ -548,6 +554,7 @@ def run_layer_probe(
                 M=m_val,
                 q_seqlen=qsl,
                 head_dim=head_dim,
+                op_name=op_name,
             )
             if res.entry and res.entry.has_binary:
                 hit = (res.entry.filename, res.entry.symbol or "", res.entry.catalog_id or "", res.entry.source or "")
@@ -700,35 +707,65 @@ def run_layer_probe(
         co_kernel=glue_co, co_symbol=glue_sym, co_catalog_id=glue_cat, co_source=glue_src,
     )
 
-    # Collective Communication (Decode & Prefill) — resolve unbundled MoRI / AllReduce .co from KernelStore!
+    # Collective Communication (Decode & Prefill) — split EP dispatch & combine so UI never merges them
     if dec_layer["comm"] > 0 or pf_layer["comm"] > 0:
-        comm_label = "ep_alltoall_dispatch_combine" if ep_size > 1 else "tp_allreduce"
-        comm_roles = (
-            ("mori_comm", "comm_allreduce", "allreduce_rmsnorm")
-            if ep_size > 1
-            else ("allreduce_rmsnorm", "allreduce_rmsnorm_qnt", "comm_allreduce", "mori_comm")
-        )
-        comm_co, comm_sym, comm_cat, comm_src = _pick_co_detail(
-            comm_roles,
-            "rccl/mori_collective",
-            m_val=M_dec,
-        )
-        comm_bytes_dec = (M_dec * topk * H * 2.0) if ep_size > 1 else (M_dec * H * 4.0)
-        comm_bytes_pf = (M_pf * topk * H * 2.0) if ep_size > 1 else (M_pf * H * 4.0)
-        if dec_layer["comm"] > 0:
-            _add_op(
-                f"{comm_label}_decode", "decode", "comm", comm_label,
-                dec_layer["comm"], 0.0, comm_bytes_dec,
-                co_kernel=comm_co, is_comm=True,
-                co_symbol=comm_sym, co_catalog_id=comm_cat, co_source=comm_src,
+        if ep_size > 1:
+            disp_co, disp_sym, disp_cat, disp_src = _pick_co_detail(
+                ("mori_comm",), "mori_ep_dispatch", m_val=M_dec, op_name="mori_ep_dispatch_a2a",
             )
-        if pf_layer["comm"] > 0:
-            _add_op(
-                f"{comm_label}_prefill", "prefill", "comm", comm_label,
-                pf_layer["comm"], 0.0, comm_bytes_pf,
-                co_kernel=comm_co, is_comm=True,
-                co_symbol=comm_sym, co_catalog_id=comm_cat, co_source=comm_src,
+            comb_co, comb_sym, comb_cat, comb_src = _pick_co_detail(
+                ("mori_comm",), "mori_ep_combine", m_val=M_dec, op_name="mori_ep_combine_a2a",
             )
+            mori_q = str(bundle.framework_profile.get("mori_quant") or "bf16").lower()
+            disp_bpe = 1.0 if prec in ("fp8", "fp4", "int8") else 2.0
+            comb_bpe = 2.0 if mori_q == "bf16" else (1.008 if mori_q == "fp8-blockwise" else 1.0)
+            b_sum = max(1e-6, disp_bpe + comb_bpe)
+            disp_frac = disp_bpe / b_sum
+            comb_frac = comb_bpe / b_sum
+            for phase_tag, layer_d, M_ph in (("decode", dec_layer, M_dec), ("prefill", pf_layer, M_pf)):
+                c_tot = float(layer_d["comm"])
+                if c_tot <= 0:
+                    continue
+                disp_us = float(layer_d.get("disp_us", 0.0) or 0.0)
+                comb_us = float(layer_d.get("comb_us", 0.0) or 0.0)
+                if disp_us + comb_us > 1e-6:
+                    d_u, c_u = disp_us, comb_us
+                else:
+                    d_u, c_u = c_tot * disp_frac, c_tot * comb_frac
+                _add_op(
+                    f"mori_ep_dispatch_a2a_{phase_tag}", phase_tag, "comm", "mori_ep_dispatch_a2a",
+                    d_u, 0.0, M_ph * topk * H * disp_bpe,
+                    co_kernel=disp_co, is_comm=True,
+                    co_symbol=disp_sym, co_catalog_id=disp_cat, co_source=disp_src,
+                )
+                _add_op(
+                    f"mori_ep_combine_a2a_{phase_tag}", phase_tag, "comm", "mori_ep_combine_a2a",
+                    c_u, 0.0, M_ph * topk * H * comb_bpe,
+                    co_kernel=comb_co, is_comm=True,
+                    co_symbol=comb_sym, co_catalog_id=comb_cat, co_source=comb_src,
+                )
+        else:
+            comm_label = "tp_allreduce"
+            comm_roles = ("allreduce_rmsnorm", "allreduce_rmsnorm_qnt", "comm_allreduce", "mori_comm")
+            comm_co, comm_sym, comm_cat, comm_src = _pick_co_detail(
+                comm_roles, "rccl/mori_collective", m_val=M_dec, op_name=comm_label,
+            )
+            comm_bytes_dec = M_dec * H * 4.0
+            comm_bytes_pf = M_pf * H * 4.0
+            if dec_layer["comm"] > 0:
+                _add_op(
+                    f"{comm_label}_decode", "decode", "comm", comm_label,
+                    dec_layer["comm"], 0.0, comm_bytes_dec,
+                    co_kernel=comm_co, is_comm=True,
+                    co_symbol=comm_sym, co_catalog_id=comm_cat, co_source=comm_src,
+                )
+            if pf_layer["comm"] > 0:
+                _add_op(
+                    f"{comm_label}_prefill", "prefill", "comm", comm_label,
+                    pf_layer["comm"], 0.0, comm_bytes_pf,
+                    co_kernel=comm_co, is_comm=True,
+                    co_symbol=comm_sym, co_catalog_id=comm_cat, co_source=comm_src,
+                )
 
     # 3. Aggregate L1 Microarch Telemetry (Compute/HBM utilization, stall decomposition, power, optional cycle trace)
     decode_ops = [op for op in operators if op["phase"] == "decode"]

@@ -1458,10 +1458,16 @@ def _decompress_ccob_blocks(buf, target_arch):
             total_sz, uncomp_sz = _fb_struct.unpack_from("<QQ", buf, mpos + 8)
             hdr_len = 32
 
-        if uncomp_sz <= 32 or uncomp_sz > 256 * 1024 * 1024:
+        if uncomp_sz <= 32:
             pos = mpos + 4
             continue
         end_pos = (mpos + total_sz) if (total_sz > hdr_len and mpos + total_sz <= n) else n
+        if uncomp_sz > 256 * 1024 * 1024:
+            # Large multi-arch CCOB (e.g. librccl.so 2.4 GB uncompressed): delegate directly to clang-offload-bundler
+            if method == 1 and total_sz > hdr_len and mpos + total_sz <= n:
+                ccob_zstd_slices.append(buf[mpos:mpos + total_sz])
+            pos = end_pos if (total_sz > hdr_len and end_pos > mpos) else (mpos + hdr_len)
+            continue
         payload = buf[mpos + hdr_len:end_pos]
         decompressed = None
         if method == 0:  # zlib
@@ -1480,6 +1486,21 @@ def _decompress_ccob_blocks(buf, target_arch):
                 decompressed = dctx.decompress(payload, max_output_size=uncomp_sz + 1024)
             except Exception:
                 decompressed = None
+            if decompressed is None:
+                # Pure-stdlib ctypes fallback using system libzstd.so.1 inside ROCm containers
+                try:
+                    import ctypes as _ct
+                    _zl = _ct.CDLL("libzstd.so.1")
+                    _zl.ZSTD_decompress.argtypes = [_ct.c_void_p, _ct.c_size_t, _ct.c_void_p, _ct.c_size_t]
+                    _zl.ZSTD_decompress.restype = _ct.c_size_t
+                    _zl.ZSTD_isError.argtypes = [_ct.c_size_t]
+                    _zl.ZSTD_isError.restype = _ct.c_uint
+                    _dst = _ct.create_string_buffer(uncomp_sz + 64)
+                    _r = _zl.ZSTD_decompress(_dst, uncomp_sz + 64, payload, len(payload))
+                    if not _zl.ZSTD_isError(_r) and _r > 0:
+                        decompressed = _dst.raw[:_r]
+                except Exception:
+                    decompressed = None
             if decompressed is None and total_sz > hdr_len and mpos + total_sz <= n:
                 ccob_zstd_slices.append(buf[mpos:mpos + total_sz])
 
@@ -1677,13 +1698,14 @@ def _unbundle_via_rocm_tools(filepath, target_arch, zstd_slices=None, max_cos=25
             pass
         finally:
             _fb_shutil.rmtree(tmpd, ignore_errors=True)
-        if extracted:
+        if extracted and not zstd_slices:
             return extracted
 
     bundler = _find_rocm_tool(("clang-offload-bundler",))
     if not bundler:
         return extracted
 
+    llvm_strip = _find_rocm_tool(("llvm-strip",))
     inputs = list(zstd_slices or [])
     tmp_files = []
     try:
@@ -1706,11 +1728,15 @@ def _unbundle_via_rocm_tools(filepath, target_arch, zstd_slices=None, max_cos=25
                     [bundler, "--type=o", f"--input={p_in}", "--list"],
                     stderr=_fb_sp.DEVNULL,
                     text=True,
-                    timeout=10,
+                    timeout=30,
                 )
             except Exception:
                 continue
             targets = [ln.strip() for ln in out_lst.splitlines() if target_arch in ln.lower() and "amdgcn" in ln.lower()]
+            # Prefer xnack- over xnack+ when both exist to avoid duplicating identical 50MB RCCL ELFs
+            xnack_minus = [t for t in targets if "xnack-" in t.lower()]
+            if xnack_minus and len(targets) > 1:
+                targets = xnack_minus[:1]
             for tgt in targets:
                 if limit is not None and len(extracted) >= limit:
                     break
@@ -1722,10 +1748,31 @@ def _unbundle_via_rocm_tools(filepath, target_arch, zstd_slices=None, max_cos=25
                         [bundler, "--type=o", "--unbundle", f"--targets={tgt}", f"--input={p_in}", f"--output={tf_out.name}"],
                         stdout=_fb_sp.DEVNULL,
                         stderr=_fb_sp.DEVNULL,
-                        timeout=12,
+                        timeout=90,
                     )
                     if _fb_os.path.isfile(tf_out.name) and _fb_os.path.getsize(tf_out.name) > 64:
-                        raw = open(tf_out.name, "rb").read()
+                        # Strip massive DWARF .debug_* sections (>40MB ELFs such as librccl.so 230MB -> 51MB)
+                        # while keeping 100% of .text, .symtab, and .note metadata intact.
+                        if llvm_strip and _fb_os.path.getsize(tf_out.name) > 40 * 1024 * 1024:
+                            tf_s = _fb_tf.NamedTemporaryFile(suffix=".stripped.co", delete=False)
+                            tf_s.close()
+                            tmp_files.append(tf_s.name)
+                            try:
+                                _fb_sp.check_call(
+                                    [llvm_strip, "--strip-debug", "-o", tf_s.name, tf_out.name],
+                                    stdout=_fb_sp.DEVNULL,
+                                    stderr=_fb_sp.DEVNULL,
+                                    timeout=60,
+                                )
+                                if _fb_os.path.isfile(tf_s.name) and _fb_os.path.getsize(tf_s.name) > 64:
+                                    tf_out_use = tf_s.name
+                                else:
+                                    tf_out_use = tf_out.name
+                            except Exception:
+                                tf_out_use = tf_out.name
+                        else:
+                            tf_out_use = tf_out.name
+                        raw = open(tf_out_use, "rb").read()
                         if raw[:4] == b"\x7fELF":
                             extracted.append(raw)
                 except Exception:
@@ -5802,9 +5849,9 @@ def infer_meta(filename, symbol="", default_arch=""):
         prec = "fp4"
     elif any(k in raw for k in ("fp6", "f6gemm", "f6f4")):
         prec = "fp6"
-    elif any(k in raw for k in ("int4", "i4")):
+    elif re.search(r"(?:^|[^a-z0-9])(int4|i4)(?:$|[^a-z0-9])", raw):
         prec = "int4"
-    elif any(k in raw for k in ("fp8", "f8_", "a8w8", "i8fp8", "fp8gemm")):
+    elif any(k in raw for k in ("fp8", "f8_", "a8w8", "i8fp8", "fp8gemm", "f8f8")):
         prec = "fp8"
     elif any(k in raw for k in ("int8", "i8gemm", "pertokeni8")):
         prec = "int8"
@@ -5814,7 +5861,11 @@ def infer_meta(filename, symbol="", default_arch=""):
         prec = "fp8"
 
     role = "other"
-    if any(k in raw for k in ("allreduce", "all_reduce", "fused_ar_", "qr_all_reduce", "nccldevkernel_allreduce", "cross_device_reduce", "rccl_allreduce")):
+    if any(k in raw for k in ("allgather", "all_gather", "nccldevkernel_allgather", "nccldevfunc_allgather", "allgather6")):
+        role = "allgather"
+    elif any(k in raw for k in ("reducescatter", "reduce_scatter", "nccldevkernel_reducescatter", "nccldevfunc_reducescatter")):
+        role = "reduce_scatter"
+    elif any(k in raw for k in ("allreduce", "all_reduce", "fused_ar_", "qr_all_reduce", "nccldevkernel_allreduce", "nccldevfunc_allreduce", "cross_device_reduce", "rccl_allreduce")):
         if "qnt" in raw or "quant" in raw:
             role = "allreduce_rmsnorm_qnt"
         elif "rmsnorm" in raw or "layernorm" in raw:
@@ -5825,10 +5876,10 @@ def infer_meta(filename, symbol="", default_arch=""):
         "mori", "deepep", "deep_ep", "megamoe", "alltoall", "all_to_all",
         "ep_dispatch", "ep_combine", "dispatch_intra", "dispatch_inter",
         "combine_intra", "combine_inter", "rocshmem", "shmem_put", "shmem_get",
-        "nccldevkernel_sendrecv", "nccldevkernel_allgather", "nccldevkernel_reducescatter",
+        "nccldevkernel_sendrecv",
     )):
         role = "mori_comm"
-    elif "rccl" in raw or "nccldevkernel" in raw:
+    elif "rccl" in raw or "nccldevkernel" in raw or "nccldevfunc" in raw:
         role = "comm_allreduce"
     elif "mla" in raw:
         m_qs = re.search(r"qseqlen(\d+)", raw)
@@ -5838,13 +5889,13 @@ def infer_meta(filename, symbol="", default_arch=""):
         role = "fmha_prefill"
     elif re.search(r"(?:^|[^a-z])pa_", raw) or "paged_attn" in raw or "paged_attention" in raw or "reduce_pa" in raw:
         role = "paged_attn"
-    elif "fmoe" in raw or "fused_moe" in raw or "moe_stage" in raw:
-        if "stage2" in raw or "2stages" in raw or "s2" in raw:
-            role = f"fmoe_{prec}_s2" if prec in ("fp8", "bf16", "int4", "int8") else "fmoe_fp8_s2"
+    elif any(k in raw for k in ("fmoe", "fused_moe", "moe_stage", "moe_ck2stages", "kernel_moe_gemm")):
+        if "stage2" in raw or "s2" in raw:
+            role = f"fmoe_{prec}_s2" if prec in ("fp8", "bf16", "int4", "int8", "fp4") else "fmoe_fp8_s2"
         elif "stage1" in raw:
-            role = f"fmoe_{prec}_s1"
+            role = f"fmoe_{prec}_s1" if prec in ("fp8", "bf16", "int4", "int8", "fp4") else "fmoe_fp8_s1"
         else:
-            role = f"fmoe_{prec}" if prec in ("fp8", "bf16", "int4", "int8") else "fmoe_fp8"
+            role = f"fmoe_{prec}" if prec in ("fp8", "bf16", "int4", "int8", "fp4") else "fmoe_fp8"
     elif "topk" in raw or "biased_grouped_topk" in raw:
         role = "topk"
     elif "rmsnorm" in raw or "rms_norm" in raw or "layernorm" in raw or "fused_add_rms" in raw:
@@ -5853,8 +5904,15 @@ def infer_meta(filename, symbol="", default_arch=""):
         role = "glue_rope_kv"
     elif "moe_align" in raw or "align_block_size" in raw or "moe_sum" in raw or "moe_permute" in raw or "moe_sort" in raw:
         role = "glue_moe_align"
-    elif any(k in raw for k in ("quant", "dequant", "per_token_group_quant", "scaled_fp8", "silu_and_mul", "gelu_and_mul")):
+    elif (
+        any(k in raw for k in ("swiglu", "silu_and_mul", "gelu_and_mul", "act_and_mul", "module_activation", "activation_kernel"))
+        and "quant" not in raw
+    ):
+        role = "glue_activation"
+    elif any(k in raw for k in ("quant", "dequant", "per_token_group_quant", "scaled_fp8")):
         role = "glue_quant"
+    elif any(k in raw for k in ("catarraybatchedcopy", "vectorized_elementwise_kernel", "unrolled_elementwise_kernel", "direct_copy_kernel", "copy_kernel", "mulfunctor", "cudafunctor_add")):
+        role = "glue_stream"
     elif any(k in raw for k in ("sampler", "verify_tree", "greedy", "top_k_top_p", "rejection_sample", "spec_decode")):
         role = "glue_sampler"
     elif any(k in raw for k in ("gemm", "flatmm", "tensile", "cijk_", "bpreshuffle", "f8_block_scale", "a8w8_", "a16w8_", "w8a8")):
@@ -6525,15 +6583,29 @@ for rocm_sub, src_tag in (
 ):
     _add_search(src_tag, rocm_sub)
 
-# Explicit high-value ROCm collective binary files (.so / .a) to unbundle if present
+# Explicit high-value ROCm collective / activation / ATen binary files (.so / .a) to unbundle if present
 explicit_comm_libs = []
 for comm_lib, comm_tag in (
     ("/opt/rocm/lib/librccl.so", "rccl_comm"),
     ("/opt/rocm/lib/librocshmem.a", "rocshmem_comm"),
     ("/opt/rocm/lib/librocshmem.so", "rocshmem_comm"),
+    ("/sgl-workspace/aiter/aiter/jit/module_activation.so", "aiter_co"),
 ):
     if os.path.isfile(comm_lib):
         explicit_comm_libs.append((comm_tag, os.path.realpath(comm_lib)))
+# Locate libtorch_hip.so dynamically (no hardcoded venv version) for real ATen glue_stream kernels
+try:
+    import torch as _t_mod
+    _lt_cand = os.path.join(os.path.dirname(_t_mod.__file__), "lib", "libtorch_hip.so")
+    if os.path.isfile(_lt_cand):
+        explicit_comm_libs.append(("torch_aten_so", os.path.realpath(_lt_cand)))
+except Exception:
+    for _lt_glob in ("/opt/venv/lib/python*/site-packages/torch/lib/libtorch_hip.so", "/usr/local/lib/python*/dist-packages/torch/lib/libtorch_hip.so"):
+        import glob as _lt_g
+        for _hit in _lt_g.glob(_lt_glob):
+            if os.path.isfile(_hit):
+                explicit_comm_libs.append(("torch_aten_so", os.path.realpath(_hit)))
+                break
 
 entries = []
 co_candidates = []  # (priority, src_abs_or_None, entry_idx, raw_bytes_or_None, companion_roles)
@@ -6548,25 +6620,30 @@ fatbin_so_unpacked = 0
 def _classify_fatbin_tu(so_fn, elf_info):
     """Classify an unbundled AMDGPU .co TU using its real NT_AMDGPU_METADATA / .symtab kernel names."""
     kernels = elf_info.get("kernels") or []
+    _util_toks = ("flush_icache", "flush_cache", "__ockl_", "__assert_fail", "_zn14__hip_bfloat16", "_znk14__hip_bfloat16")
     role_priority = {
         "mori_comm": 100,
         "allreduce_rmsnorm_qnt": 98,
         "allreduce_rmsnorm": 97,
-        "comm_allreduce": 96,
+        "allgather": 96,
+        "reduce_scatter": 95,
+        "comm_allreduce": 94,
         "mla_decode_mtp": 92,
         "mla_decode": 91,
         "fmha_prefill": 90,
         "paged_attn": 89,
-        "fmoe_fp8": 88,
-        "fmoe_fp8_s2": 87,
-        "fmoe_fp8_s1": 86,
+        "fmoe_fp8_s2": 88,
+        "fmoe_fp8_s1": 87,
+        "fmoe_fp8": 86,
         "fmoe_bf16": 85,
         "topk": 84,
+        "glue_activation": 83,
         "glue_rmsnorm": 82,
         "glue_rope_kv": 81,
         "glue_moe_align": 80,
         "glue_quant": 79,
         "glue_sampler": 78,
+        "glue_stream": 77,
         "gemm_fp8": 75,
         "gemm_fp8_skinny": 74,
         "gemm_bf16": 73,
@@ -6576,22 +6653,30 @@ def _classify_fatbin_tu(so_fn, elf_info):
         kn = k.get("name") or k.get("symbol") or ""
         if not kn:
             continue
-        km = infer_meta(kn, symbol=kn, default_arch=TARGET_ARCH)
+        kn_low = kn.lower()
+        if any(t in kn_low for t in _util_toks):
+            continue
+        km = infer_meta(so_fn, symbol=kn, default_arch=TARGET_ARCH)
         if km["role"] == "other":
-            km = infer_meta(so_fn, symbol=kn, default_arch=TARGET_ARCH)
+            km = infer_meta(kn, symbol=kn, default_arch=TARGET_ARCH)
         r = km["role"]
-        if r not in by_role:
-            by_role[r] = (km, kn)
+        # Prefer RING_SIMPLE / swiglu / cat / copy / mul / add canonical symbols inside each role bucket
+        cand_rank = (
+            1 if ("ring_simple" in kn_low or "swiglu" in kn_low or "catarray" in kn_low or "copy_kernel" in kn_low or "mulfunctor" in kn_low or "cudafunctor_add" in kn_low) else 0,
+            1 if int(k.get("vgpr_count", 0) or 0) > 0 else 0,
+        )
+        if r not in by_role or cand_rank > by_role[r][2]:
+            by_role[r] = (km, kn, cand_rank)
     if not by_role:
         fm = infer_meta(so_fn, default_arch=TARGET_ARCH)
         return fm, "", []
-    non_other = [(r, v) for r, v in by_role.items() if r != "other"]
+    non_other = [(r, (v[0], v[1])) for r, v in by_role.items() if r != "other"]
     if non_other:
         non_other.sort(key=lambda rv: (-role_priority.get(rv[0], 50), rv[0]))
         prim_role, (prim_meta, prim_sym) = non_other[0]
         companions = [(r, vm, vsym) for r, (vm, vsym) in non_other[1:]]
         return prim_meta, prim_sym, companions
-    _, (prim_meta, prim_sym) = next(iter(by_role.items()))
+    _, (prim_meta, prim_sym, _) = next(iter(by_role.items()))
     return prim_meta, prim_sym, []
 
 
@@ -6671,14 +6756,24 @@ def _ingest_fatbin_file(fp, fn, src_tag, rel_origin, max_cos=None):
     stem_base = re.sub(r"(\.abi3|\.cpython-[^./]+)?(\.so(\.[0-9]+)*|\.a)$", "", fn, flags=re.IGNORECASE)
     stem_base = re.sub(r"[^a-zA-Z0-9._-]", "_", stem_base)
     for tu_idx, co_bytes, elf_info in tus:
+        # Reject all-zero-VGPR stub TUs (e.g. flush_cache-only TUs or empty _gfx950 stubs inside gfx942 fatbins)
+        _tu_ks = elf_info.get("kernels") or []
+        if _tu_ks and all(int(k.get("vgpr_count", 0) or 0) <= 0 for k in _tu_ks):
+            continue
         fmeta, prim_sym, companions = _classify_fatbin_tu(fn, elf_info)
+        # Drop utility-only TUs with no meaningful kernel role
+        if fmeta["role"] == "other" and any(t in (prim_sym or "").lower() for t in ("flush_icache", "flush_cache")):
+            continue
+        # For giant libtorch_hip.so, keep only glue_stream ATen TUs (cat/copy/mul/add) to stay compact
+        if src_tag == "torch_aten_so" and fmeta["role"] != "glue_stream":
+            continue
         max_tu_bytes = 256 * 1024 * 1024
         if len(co_bytes) > max_tu_bytes:
             log(f"    [SKIP-SIZE] Oversized fatbin TU from {fn} ({len(co_bytes)/(1024*1024):.1f} MB > {max_tu_bytes//(1024*1024)} MB cap)")
             continue
         fatbin_extracted += 1
         sym_slug = re.sub(r"[^a-zA-Z0-9_]", "_", prim_sym)[:28].strip("_") if prim_sym else ""
-        suffix = f"_{sym_slug}" if (sym_slug and len(tus) > 1) else (f"_tu{tu_idx}" if len(tus) > 1 else "")
+        suffix = f"_{sym_slug}_tu{tu_idx}" if (sym_slug and len(tus) > 1) else (f"_tu{tu_idx}" if len(tus) > 1 else "")
         co_fn = f"{stem_base}{suffix}_{TARGET_ARCH}_fb.co"
         k_names = [k.get("name") or k.get("symbol") or "" for k in (elf_info.get("kernels") or []) if (k.get("name") or k.get("symbol"))]
         src_label = (
@@ -6738,6 +6833,10 @@ def _ingest_fatbin_file(fp, fn, src_tag, rel_origin, max_cos=None):
             fentry["extra"]["tp_ar_hidden_match"] = True
         if BUNDLE_REQUIRED_ROLES and r in BUNDLE_REQUIRED_ROLES:
             prio += 25
+        if r == "glue_stream" and any(k in (prim_sym or "").lower() for k in ("catarray", "copy_kernel", "mulfunctor", "cudafunctor_add")):
+            prio += 15
+        if r in ("allgather", "reduce_scatter"):
+            prio += 20
         co_candidates.append((prio, None, fidx, co_bytes, companions))
 
 
@@ -7652,9 +7751,9 @@ if PACK_MODE in ("curated", "full") and co_candidates:
                 # Also admit offline-compiled comm/glue binaries, hidden-matched TP AllReduce, and companion roles needing coverage
                 is_jit_synthesized = e.get("source") in ("mori_hipcc_jit_co", "flydsl_mlir_jit_co", "triton_aot")
                 is_tp_ar_target = MODEL_USES_TP_AR and bool((e.get("extra") or {}).get("tp_ar_hidden_match"))
-                role_floor = 6 if e["role"] in ("mori_comm", "comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt") else 2
+                role_floor = 6 if e["role"] in ("mori_comm", "comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt", "allgather", "reduce_scatter", "glue_stream") else (4 if e["role"] in ("glue_activation", "fmoe_fp8_s1", "fmoe_fp8_s2") else 2)
                 needs_prim = is_jit_synthesized or is_tp_ar_target or (e["role"] != "other" and seen_role_prec.get(rp, 0) < role_floor)
-                needs_comp = any(seen_role_prec.get((cr, cm["precision"]), 0) < 2 for cr, cm, _ in (companions or []))
+                needs_comp = any(seen_role_prec.get((cr, cm["precision"]), 0) < (4 if cr in ("allgather", "reduce_scatter", "comm_allreduce", "glue_activation") else 2) for cr, cm, _ in (companions or []))
                 if not needs_prim and not needs_comp:
                     continue
             elif pmode == "shape":

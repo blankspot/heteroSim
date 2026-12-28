@@ -1293,7 +1293,7 @@ _COMM_ROLE_FILE_HINTS: Dict[str, Tuple[str, ...]] = {
     "moe_a2a": ("mori", "flydsl_ep", "megamoe", "deepep", "ep_dispatch", "ep_combine",
                 "dispatch", "combine", "moe_a2a", "a2a"),
     "allreduce": ("allreduce", "all_reduce", "rmsnorm_ar", "custom_all_reduce", "quickreduce", "quick_reduce"),
-    "allgather": ("allgather", "all_gather", "gather"),
+    "allgather": ("allgather", "all_gather"),
     "reduce_scatter": ("reduce_scatter", "reducescatter", "reduce-scatter"),
     "broadcast": ("broadcast", "bcast"),
     "p2p": ("p2p", "send", "recv", "pp_comm", "pipeline_comm"),
@@ -1303,8 +1303,8 @@ _COMM_ROLE_FILE_HINTS: Dict[str, Tuple[str, ...]] = {
 _COMM_ROLE_DEFAULTS: Dict[str, Tuple[str, ...]] = {
     "moe_a2a": ("mori", "flydsl_ep", "megamoe", "deepep"),
     "allreduce": ("allreduce", "all_reduce", "rmsnorm", "rccl", "quick"),
-    "allgather": ("allgather", "all_gather", "gather"),
-    "reduce_scatter": ("reduce_scatter", "reducescatter", "scatter"),
+    "allgather": ("allgather", "all_gather"),
+    "reduce_scatter": ("reduce_scatter", "reducescatter", "reduce-scatter"),
     "broadcast": ("broadcast", "bcast"),
     "p2p": ("p2p", "send", "recv"),
     "alltoall": ("alltoall", "all_to_all"),
@@ -1736,8 +1736,53 @@ def resolve_real_co_for_role(
     for name in candidates:
         p = resolve_co_path(name, cdir)
         if p and os.path.isfile(p):
+            try:
+                from .isa_extractor import _extract_all_co_metadata, is_stub_co_metadata
+                if is_stub_co_metadata(_extract_all_co_metadata(p)):
+                    continue
+            except Exception:
+                pass
             return p, os.path.basename(p)
     return "", ""
+
+
+def _infer_lockstep_kernel_filter(
+    co_path: str,
+    kernel_name: str = "",
+    role: str = "",
+    dtype: str = "",
+    comm_pattern: str = "",
+    comm_policy: Optional[Dict[str, Any]] = None,
+    explicit_symbol: str = "",
+) -> str:
+    """Choose the right device kernel symbol inside multi-kernel `.co` binaries (MORI / RCCL / CK)."""
+    sym = str(explicit_symbol or "").strip()
+    if sym:
+        sl = sym.lower()
+        if not any(t in sl for t in ("flush_icache", "flush_cache", "__ockl_", "__assert_fail", "_zn14__hip_bfloat16", "_znk14__hip_bfloat16")):
+            return sym
+    bn = os.path.basename(str(co_path or "")).lower()
+    kn = str(kernel_name or "").lower()
+    cp = str(comm_pattern or "").lower()
+    dt = str(dtype or "").lower()
+    mq = str((comm_policy or {}).get("mori_quant") or "bf16").lower()
+    if "mori_ep_intranode_combine" in bn or ("combine" in (bn + " " + kn) and "mori" in (bn + " " + kn)):
+        if mq == "fp8-blockwise" or "blockwise" in bn:
+            return "EpCombineIntraNodeKernel_bf16_nop2p_fp8_blockwise"
+        return "EpCombineIntraNodeKernel_bf16_p2p"
+    if "mori_ep_intranode_dispatch" in bn or ("dispatch" in (bn + " " + kn) and "mori" in (bn + " " + kn)):
+        if dt.startswith("fp8"):
+            return "EpDispatchIntraNodeKernel_fp8_fnuz"
+        return "EpDispatchIntraNodeKernel_bf16"
+    if "librccl" in bn or "rccl" in bn:
+        hay = f"{cp} {kn}"
+        if "allgather" in hay or "all_gather" in hay:
+            return "AllGather"
+        if "reduce_scatter" in hay or "reducescatter" in hay:
+            return "ReduceScatter"
+        if "allreduce" in hay or "all_reduce" in hay:
+            return "AllReduce"
+    return ""
 
 
 def lift_real_co_for_lockstep(
@@ -1776,6 +1821,9 @@ def lift_real_co_for_lockstep(
     geometry: Optional[Dict[str, Any]] = None,
     k_tile_scale: Optional[float] = None,
     cta_scale: float = 1.0,
+    dtype: str = "",
+    comm_policy: Optional[Dict[str, Any]] = None,
+    explicit_symbol: str = "",
 ) -> Dict[str, Any]:
     """Lift a real AMDGPU `.co` binary into a compact template-instantiated N-GPU `.htr` trace.
 
@@ -1807,6 +1855,15 @@ def lift_real_co_for_lockstep(
     co_basename = os.path.basename(co_path) if has_real_co else "synthetic_fallback"
     meta: Dict[str, Any]
     ops: List[Dict[str, Any]]
+    eff_kfilter = _infer_lockstep_kernel_filter(
+        co_path,
+        kernel_name=kernel_name,
+        role=role,
+        dtype=dtype,
+        comm_pattern=comm_pattern,
+        comm_policy=comm_policy,
+        explicit_symbol=explicit_symbol,
+    ) if has_real_co else ""
 
     if has_real_co:
         meta, ops, _summary = parse_co_file_cached(
@@ -1815,8 +1872,36 @@ def lift_real_co_for_lockstep(
             is_allreduce=(role == "comm"),
             cfg_mode=True,
             primary_loop_only=False,
+            kernel_filter=eff_kfilter,
         )
-    else:
+        # Reject 0-VGPR / <=2-op stub binaries (e.g. empty _gfx950 stubs compiled inside gfx942 fatbins)
+        if int(meta.get("vgprs", 0) or 0) <= 0 and len(ops) <= 2:
+            fb_arch = gfx_arch or "gfx942"
+            fb_co, fb_name = resolve_real_co_for_role(
+                kernel_name or role,
+                gpu_arch=fb_arch,
+                co_dir=default_co_dir(),
+                dtype=dtype,
+            )
+            if fb_co and os.path.isfile(fb_co) and os.path.abspath(fb_co) != os.path.abspath(co_path):
+                co_path = fb_co
+                co_basename = fb_name or os.path.basename(fb_co)
+                eff_kfilter = _infer_lockstep_kernel_filter(
+                    co_path, kernel_name=kernel_name, role=role, dtype=dtype,
+                    comm_pattern=comm_pattern, comm_policy=comm_policy,
+                )
+                meta, ops, _summary = parse_co_file_cached(
+                    co_path,
+                    loop_iters=max(1, int(loop_iters)),
+                    is_allreduce=(role == "comm"),
+                    cfg_mode=True,
+                    primary_loop_only=False,
+                    kernel_filter=eff_kfilter,
+                )
+            else:
+                has_real_co = False
+                co_basename = "synthetic_fallback"
+    if not has_real_co:
         meta = {"kernel_name": kernel_name, "vgprs": 64, "sgprs": 32, "lds_bytes": 16384}
         ops = [
             {"op": "LD", "srd_id": 0, "imm_off": 0, "nlines": 2, "dst": 0, "s0": 2, "s1": -1, "mods": []},
@@ -2992,11 +3077,14 @@ def lift_megamoe_v2_fused_stages(
 
     def _load_ops(p: str, is_comm: bool) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         if p and os.path.isfile(p):
+            kf = _infer_lockstep_kernel_filter(p, role="comm" if is_comm else "compute", dtype=dtype)
             m, o, _ = parse_co_file_cached(
                 p, loop_iters=1 if is_comm else k_info["sim_loop_iters"],
                 is_allreduce=is_comm, cfg_mode=True, primary_loop_only=False,
+                kernel_filter=kf,
             )
-            return m, o
+            if not (int(m.get("vgprs", 0) or 0) <= 0 and len(o) <= 2):
+                return m, o
         return (
             {"vgprs": 64, "sgprs": 32, "lds_bytes": 16384},
             [{"op": "ALU", "dst": 0, "s0": 0, "s1": 0}, {"op": "EXIT"}],
@@ -5206,6 +5294,9 @@ def run_lockstep_layer_simulation(
                 geometry=sp.get("geometry"),
                 k_tile_scale=sp.get("k_tile_scale"),
                 cta_scale=sp_cta_scale,
+                dtype=str(sp.get("dtype") or dtype),
+                comm_policy=sp.get("comm_policy") or comm_policy,
+                explicit_symbol=str(sp.get("co_symbol") or sp.get("selected_symbol") or ""),
             )
         if sp.get("k_tile_scale") is not None and "k_tile_scale" not in meta:
             meta["k_tile_scale"] = float(sp.get("k_tile_scale") or 1.0)
