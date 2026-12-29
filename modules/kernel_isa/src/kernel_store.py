@@ -202,11 +202,30 @@ def infer_kernel_metadata(filename: str, symbol: str = "", default_arch: str = "
         role = "mori_comm"
     elif "rccl" in raw or "nccldevkernel" in raw or "nccldevfunc" in raw:
         role = "comm_allreduce"
+    elif (
+        "concat_and_cache" in raw
+        or "reshape_and_cache" in raw
+        or "kv_cache" in raw
+        or "module_cache" in raw
+    ):
+        role = "glue_rope_kv"
+    elif any(
+        k in raw
+        for k in (
+            "mla_metadata",
+            "get_mla_metadata",
+            "pa_metadata",
+            "ps_metadata",
+            "mla_reduce",
+            "parsephilox",
+        )
+    ):
+        role = "other"
     elif "mla" in raw:
         m_qs = re.search(r"qseqlen(\d+)", raw)
         qsl = int(m_qs.group(1)) if m_qs else 1
         role = "mla_decode_mtp" if qsl > 1 else "mla_decode"
-    elif "fmha" in raw or "fwd_hd" in raw or "flash_attn" in raw:
+    elif ("fmha" in raw or "fwd_hd" in raw or "flash_attn" in raw) and not re.search(r"(?:^|[^a-z0-9])bwd(?:$|[^a-z0-9])", raw):
         role = "fmha_prefill"
     elif re.search(r"(?:^|[^a-z])pa_", raw) or "paged_attn" in raw or "paged_attention" in raw or "reduce_pa" in raw:
         role = "paged_attn"
@@ -614,12 +633,19 @@ class KernelStore:
                         if eid in seen_ids:
                             continue
                         seen_ids.add(eid)
+                        stored_role = str(item.get("role") or "")
+                        # Heal legacy catalog entries where cache/metadata/bwd/Philox helpers were misclassified as MLA/FMHA
+                        eff_role = stored_role or inferred["role"]
+                        if stored_role in ("mla_decode", "mla_decode_mtp") and inferred["role"] in ("glue_rope_kv", "other"):
+                            eff_role = inferred["role"]
+                        elif stored_role == "fmha_prefill" and inferred["role"] == "other":
+                            eff_role = "other"
                         entries.append(
                             KernelStoreEntry(
                                 id=eid,
                                 filename=fn,
                                 arch=str(item.get("arch") or inferred["arch"]),
-                                role=str(item.get("role") or inferred["role"]),
+                                role=eff_role,
                                 precision=str(item.get("precision") or inferred["precision"]),
                                 source=str(item.get("source") or "aiter_co"),
                                 rel_path=rel_p,
@@ -815,14 +841,33 @@ class KernelStore:
                     waste = (math.ceil(N / float(e.tile_n)) * e.tile_n - N) / float(max(N, e.tile_n))
                     score += max(0.0, 5.0 * (1.0 - waste))
             elif target_role.startswith("mla_"):
+                hay_mla = f"{e.filename} {e.symbol}".lower()
+                if any(
+                    bad in hay_mla
+                    for bad in (
+                        "module_cache", "concat_and_cache", "reshape_and_cache",
+                        "mla_metadata", "get_mla_metadata", "pa_metadata", "ps_metadata", "mla_reduce",
+                    )
+                ):
+                    continue
+                if any(good in hay_mla for good in ("mla_a8w8", "mla_dec_stage1", "mla_opus", "mla_v4", "mla_a16w16")):
+                    score += 15.0
+                    reason_parts.append("mla_core")
                 if q_seqlen > 1 and e.q_seqlen >= q_seqlen:
                     score += 10.0
                     reason_parts.append(f"qsl={e.q_seqlen}")
                 elif q_seqlen <= 1 and e.q_seqlen == 1:
                     score += 8.0
-            elif target_role == "fmha_prefill" and head_dim > 0 and e.head_dim == head_dim:
-                score += 8.0
-                reason_parts.append(f"hd={e.head_dim}")
+            elif target_role == "fmha_prefill":
+                hay_fmha = f"{e.filename} {e.symbol}".lower()
+                if "parsephilox" in hay_fmha or re.search(r"(?:^|[^a-z0-9])bwd(?:$|[^a-z0-9])", hay_fmha):
+                    continue
+                if any(good in hay_fmha for good in ("fwd_hd192", "fwd_hd128", "fmha_fwd", "fmha_v4_fwd", "fmhafwdkernel")):
+                    score += 15.0
+                    reason_parts.append("fmha_fwd")
+                if head_dim > 0 and e.head_dim == head_dim:
+                    score += 8.0
+                    reason_parts.append(f"hd={e.head_dim}")
             elif target_role == "glue_stream":
                 hay = f"{e.filename} {e.symbol}".lower()
                 op_low = str(op_name or "").lower()

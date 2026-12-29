@@ -877,9 +877,12 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
         self.assertEqual(moe[4]["comm_pattern"], "ep_dispatch")
         self.assertEqual(moe[4]["role"], "comm")
         self.assertEqual(moe[7]["comm_pattern"], "ep_combine")
-        # compute ops carry image graph provenance and image kernel-store resolution
+        # compute ops carry image graph provenance and deterministic Kernel Lock resolution
         self.assertEqual(moe[1]["graph_plan_source"], "image_source_dag")
-        self.assertTrue(str(moe[1]["co_source"]).startswith("image_kernel_store:gemm_fp8/"))
+        self.assertTrue(
+            str(moe[1]["co_source"]).startswith("kernel_lock:"),
+            f"Expected kernel_lock:* co_source, got {moe[1].get('co_source')!r}",
+        )
         self.assertTrue(all(s.get("co_path") for s in moe))
         # no legacy hardcoded 3-stage template kernels
         self.assertFalse(any("mla_qkv_gemm" in s["name"] or "mla_attention" == s["name"].split("_", 1)[-1] for s in specs))
@@ -1638,6 +1641,46 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
             ),
             "ReduceScatter",
         )
+
+    def test_lockstep_skew_bucket_quantizes_small_jitter_to_avoid_redundant_reruns(self) -> None:
+        from unittest.mock import patch
+        from modules.kernel_isa.src.io_oracle_mixin import L2IoCoSimMixin
+
+        class _StubOracle(L2IoCoSimMixin):
+            def __init__(self) -> None:
+                self._init_io_cosim(
+                    lockstep_layer=True,
+                    lockstep_scope="both",
+                    lockstep_full_grid=False,
+                )
+                self.threads = 1
+                self.bin_path = ""
+                self.cal_file = ""
+                self.no_cal = True
+
+        o = _StubOracle()
+        seen_skews: List[float] = []
+
+        def _fake_sim(**kwargs):
+            seen_skews.append(float(kwargs.get("skew_factor", 0.0)))
+            return {
+                "schema": "hsim.lockstep_layer.v1",
+                "total_us": 100.0,
+                "phase": kwargs.get("phase", "prefill"),
+                "kernels": [],
+                "cross_kernel_cache_hit_rate_pct": 10.0,
+            }
+
+        with patch("modules.kernel_isa.src.lockstep_layer.run_lockstep_layer_simulation", side_effect=_fake_sim):
+            for sk in (1.16, 1.17, 1.19, 1.22, 1.25, 1.35):
+                o.eval_lockstep_layer_closed_loop(
+                    gpu_arch="mi300x", num_gpus=8, phase="prefill", batch_tokens=128, skew_factor=sk,
+                )
+            # A genuine regime jump (1.25 -> 1.75) still runs a separate lockstep simulation
+            o.eval_lockstep_layer_closed_loop(
+                gpu_arch="mi300x", num_gpus=8, phase="prefill", batch_tokens=128, skew_factor=1.75,
+            )
+        self.assertEqual(seen_skews, [1.25, 1.75])
 
 
 if __name__ == "__main__":

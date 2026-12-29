@@ -683,7 +683,7 @@ def _attn_prefill_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[
         if ("attn_mha" in low or "attn_mqa" in low) and not attn_done:
             attn_done = True
             add("mla_attn",
-                _mk("mla_core_attention", "mla_attn", ctx.attn_scope, "mla_decode",
+                _mk("mla_core_attention", "mla_attn", ctx.attn_scope, "fmha_prefill",
                     heads_local=ctx.heads_local, v_dim=ctx.v_dim, kv_lora=ctx.kv_lora,
                     qk_nope=ctx.qk_nope, qk_rope=ctx.qk_rope, kv_bpe=ctx.kv_bpe,
                     fused_decode_mla=False), core_key, cl, c["line"])
@@ -694,7 +694,7 @@ def _attn_prefill_ops(ctx: _GraphCtx, plans: Dict[str, Any]) -> Tuple[List[Dict[
                 core_key, cl, c["line"])
     if "mla_attn" not in seen:
         add("mla_attn",
-            _mk("mla_core_attention", "mla_attn", ctx.attn_scope, "mla_decode",
+            _mk("mla_core_attention", "mla_attn", ctx.attn_scope, "fmha_prefill",
                 heads_local=ctx.heads_local, v_dim=ctx.v_dim, kv_lora=ctx.kv_lora,
                 qk_nope=ctx.qk_nope, qk_rope=ctx.qk_rope, kv_bpe=ctx.kv_bpe, fused_decode_mla=False),
             core_key, "self.attn_mha", 0)

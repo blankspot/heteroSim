@@ -542,6 +542,10 @@ def install_or_merge_catalog(
             merged_dryrun = _sync_embedded_dryrun_artifacts(work_dir, target_dir)
             if merged_dryrun:
                 existing_cat["dryrun_pack"] = merged_dryrun
+            for _extra_root_json in ("dispatch_tables.json", "golden_dispatch.json"):
+                _ej_src = os.path.join(work_dir, _extra_root_json)
+                if os.path.isfile(_ej_src):
+                    shutil.copy2(_ej_src, os.path.join(target_dir, _extra_root_json))
             existing_cat["last_merge"] = {
                 "merged_at": now_iso,
                 "pack_kind": str(cat_meta.get("pack_kind") or "model_bind"),
@@ -581,6 +585,10 @@ def install_or_merge_catalog(
                     shutil.copy2(os.path.join(dp, fn), os.path.join(target_dir, "co", safe_fn))
         if os.path.isfile(reg_path):
             shutil.copy2(reg_path, os.path.join(target_dir, "sglang_kernels_registry.json"))
+        for _extra_root_json in ("dispatch_tables.json", "golden_dispatch.json"):
+            _ej_src = os.path.join(work_dir, _extra_root_json)
+            if os.path.isfile(_ej_src):
+                shutil.copy2(_ej_src, os.path.join(target_dir, _extra_root_json))
 
         norm_entries = _normalize_entries(new_entries_raw, target_dir, catalog_id, default_arch)
         role_counts = {}

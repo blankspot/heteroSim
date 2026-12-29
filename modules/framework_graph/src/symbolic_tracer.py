@@ -695,9 +695,13 @@ def run_sglang_deepseek_symbolic_trace(
     nope, rope, vdim = cfg["qk_nope_head_dim"], cfg["qk_rope_head_dim"], cfg["v_head_dim"]
 
     rows: List[Dict[str, Any]] = []
+    prefill_rows: List[Dict[str, Any]] = []
+    tail_rows: List[Dict[str, Any]] = []
+    mtp_rows: List[Dict[str, Any]] = []
+    active_rows_box: List[List[Dict[str, Any]]] = [rows]
     cuda_rt = _SymCudaRuntime(rows_ref=rows)
     scope: List[str] = []
-    cur_layer_ctx: Dict[str, Any] = {"layer_id": 0, "layer_kind": "dense"}
+    cur_layer_ctx: Dict[str, Any] = {"layer_id": 0, "layer_kind": "dense", "phase": "decode"}
     loaded_files: set = set()
     NS = types.SimpleNamespace
 
@@ -730,11 +734,13 @@ def run_sglang_deepseek_symbolic_trace(
             f = f.f_back
         where = f"{where_file.split('/')[-1]}:{where_line}" if where_file else ""
         s_name, s_prio, w_evs, r_evs, l_ctx = cuda_rt.consume_op_sync_state()
-        row_idx = len(rows)
-        rows.append({
+        target_rows = active_rows_box[0]
+        row_idx = len(target_rows)
+        target_rows.append({
             "seq": row_idx + 1,
             "layer_id": int(cur_layer_ctx["layer_id"]),
             "layer_kind": str(cur_layer_ctx["layer_kind"]),
+            "phase": str(cur_layer_ctx.get("phase") or "decode"),
             "module": "/".join(scope),
             "kind": kind,
             "op": op,
@@ -751,7 +757,8 @@ def run_sglang_deepseek_symbolic_trace(
             "record_events": r_evs,
             "launch_context": l_ctx,
         })
-        cuda_rt.on_op_logged(s_name, row_idx)
+        if target_rows is rows:
+            cuda_rt.on_op_logged(s_name, row_idx)
 
     class T:
         device = "cuda"
@@ -831,6 +838,31 @@ def run_sglang_deepseek_symbolic_trace(
 
         def is_contiguous(self) -> bool:
             return True
+
+        def clone(self) -> "T":
+            return self.like(*self.shape)
+
+        def squeeze(self, d: Optional[int] = None) -> "T":
+            if d is None:
+                return self.like(*[x for x in self.shape if x != 1])
+            dd = d if d >= 0 else self.ndim + d
+            if 0 <= dd < self.ndim and self.shape[dd] == 1:
+                return self.like(*self.shape[:dd], *self.shape[dd + 1:])
+            return self
+
+        def expand(self, *s: Any) -> "T":
+            sv = list(s[0] if len(s) == 1 and isinstance(s[0], (tuple, list)) else s)
+            out_s = [self.shape[i] if sv[i] == -1 else int(sv[i]) for i in range(len(sv))]
+            return self.like(*out_s)
+
+        def long(self) -> "T":
+            return self.to("int64")
+
+        def float(self) -> "T":
+            return self.to(FP32)
+
+        def bfloat16(self) -> "T":
+            return self.to(BF16)
 
         def record_stream(self, stream: Any) -> None:
             s_name = stream.name if isinstance(stream, SymStream) else str(stream or "main")
@@ -1128,8 +1160,11 @@ def run_sglang_deepseek_symbolic_trace(
                 src.get(ds_common + "attention_backend_handler.py", n)
             handler = G["handle_attention_aiter"]
             G["AttentionBackendRegistry"] = NS(get_handler=lambda name: handler)
-            src.get(ds_common + "utils.py", "FORWARD_ABSORB_CORE_ATTENTION_BACKENDS")
-            src.get(ds_common + "utils.py", "_is_block_scale_fp8")
+            for _u_name in ("FORWARD_ABSORB_CORE_ATTENTION_BACKENDS", "MHA_ONE_SHOT_SUPPORTED_BACKENDS", "_is_block_scale_fp8"):
+                try:
+                    src.get(ds_common + "utils.py", _u_name)
+                except Exception:
+                    G.setdefault(_u_name, ())
             G["fused_a_gemm_weight_eligible"] = no
             src.get(attn_methods + "forward_mla_rocm.py", "_absorb_weight_bf16")
             src.get(attn_methods + "forward_mla_rocm.py", "rocm_absorb_q_bmm")
@@ -1156,6 +1191,16 @@ def run_sglang_deepseek_symbolic_trace(
                 decode_attention_fwd_grouped_rope=_kernel(
                     "decode_attention_fwd_grouped_rope", lambda a, k: a[2]
                 ),
+                flash_attn_varlen_func=_kernel(
+                    "aiter.flash_attn_varlen_func",
+                    lambda a, k: T(a[0].shape[0], a[0].shape[1], a[2].shape[-1], dtype=a[0].dtype),
+                ),
+                concat_and_cast_mha_k_triton=_kernel(
+                    "concat_and_cast_mha_k_triton",
+                    lambda a, k: a[0],
+                ),
+                _use_fp8_prefill_attn=False,
+                TboAttnBackend=type("TboAttnBackend", (), {}),
                 prefer_mla_gluon_decode=no,
                 intra_batch_mode=False,
                 fp8_dtype=FNUZ,
@@ -1176,8 +1221,8 @@ def run_sglang_deepseek_symbolic_trace(
                 batch_size=batch,
             )
 
-            def _make_norm(name: str) -> Module:
-                n = Module(name, weight=T(H), variance_epsilon=1e-6, _fused_pad_kernel=None, x_pad_to_multiple=0)
+            def _make_norm(name: str, dim: int = 0) -> Module:
+                n = Module(name, weight=T(dim or H), variance_epsilon=1e-6, _fused_pad_kernel=None, x_pad_to_multiple=0)
                 n.bind("forward", src.get("layers/layernorm.py", "RMSNorm.forward_aiter"))
                 return n
 
@@ -1214,8 +1259,12 @@ def run_sglang_deepseek_symbolic_trace(
                         "rotary_emb", forward=_kernel("rotary_embedding", lambda a, k: (a[1], a[2]))
                     ),
                     maybe_use_decode_attn_tp=lambda fb_arg: nullcontext(),
-                    q_a_layernorm=NS(weight=T(q_lora), variance_epsilon=1e-6),
-                    kv_a_layernorm=NS(weight=T(kv_lora), variance_epsilon=1e-6),
+                    q_a_layernorm=_make_norm("q_a_layernorm", q_lora),
+                    kv_a_layernorm=_make_norm("kv_a_layernorm", kv_lora),
+                    kv_b_proj=_fp8_linear("kv_b_proj", heads_local * (nope + vdim)),
+                    current_attention_backend="aiter",
+                    kv_cache_dtype="auto",
+                    should_run_indexer=no,
                 )
                 for fn_name in (
                     "forward", "forward_prepare", "forward_core", "dispatch_attn_forward_method",
@@ -1231,6 +1280,34 @@ def run_sglang_deepseek_symbolic_trace(
                 base_f = attn_methods + "forward_mla.py"
                 for fn_name in ("_split_q_nope_pe", "_fuse_rope_for_trtllm_mla"):
                     at.bind(fn_name, src.get(base_f, src.method_name(base_f, fn_name)))
+                mha_rocm_f = attn_methods + "forward_mha_rocm.py"
+                mha_base_f = attn_methods + "forward_mha.py"
+                try:
+                    for _h in ("resolve_attn_backend", "use_dense_prefix_kv", "use_packed_prefix_chunks", "use_fused_prefix_extend"):
+                        try:
+                            src.get(mha_base_f, _h)
+                        except Exception:
+                            pass
+                    for fn_name in (
+                        "forward_normal_rocm_prepare", "forward_normal_one_shot_rocm_prepare",
+                        "forward_normal_chunked_kv_rocm_prepare", "_set_mla_kv_buffer_rocm",
+                        "_concat_and_cast_mha_k_rocm", "_get_mla_kv_buffer_rocm",
+                    ):
+                        try:
+                            at.bind(fn_name, src.get(mha_rocm_f, src.method_name(mha_rocm_f, fn_name)))
+                        except Exception:
+                            pass
+                    for fn_name in (
+                        "forward_normal_core", "forward_normal_chunked_kv_core",
+                        "forward_normal_one_shot_core", "_fused_prefix_extend_attn_mha",
+                        "_chunked_prefix_attn_mha", "_concat_and_cast_mha_k",
+                    ):
+                        try:
+                            at.bind(fn_name, src.get(mha_base_f, src.method_name(mha_base_f, fn_name)))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
 
                 mqa = Module(
                     "attn_mqa",
@@ -1246,7 +1323,24 @@ def run_sglang_deepseek_symbolic_trace(
                     v_scale=None,
                 )
                 mqa.bind("forward", src.get("layers/radix_attention.py", "RadixAttention.forward"))
-                at.attn_mqa, at.attn_mha = mqa, NS(kv_b_proj=None)
+                mha = Module(
+                    "attn_mha",
+                    layer_id=layer_id,
+                    tp_q_head_num=heads_local,
+                    tp_k_head_num=heads_local,
+                    tp_v_head_num=heads_local,
+                    qk_head_dim=nope + rope,
+                    v_head_dim=vdim,
+                    scaling=(nope + rope) ** -0.5,
+                    logit_cap=0,
+                    k_scale=None,
+                    v_scale=None,
+                    is_cross_attention=False,
+                    sliding_window_size=-1,
+                    kv_b_proj=at.kv_b_proj,
+                )
+                mha.bind("forward", src.get("layers/radix_attention.py", "RadixAttention.forward"))
+                at.attn_mqa, at.attn_mha = mqa, mha
                 return at
 
             def _set_kv(*a: Any) -> None:
@@ -1267,22 +1361,34 @@ def run_sglang_deepseek_symbolic_trace(
                 kv_cache_is_vectorized_5d=False,
                 use_triton_unified_attention=False,
                 use_mla=True,
+                use_fp8_prefill_attn=False,
                 dcp_world_size=1,
                 head_pad_mode="none",
                 num_head=heads_local,
                 num_head_padded=heads_local,
                 input_dtype=BF16,
-                forward_metadata=NS(max_q_len=1, **meta),
+                page_size=1,
+                k_scale=None,
+                v_scale=None,
+                _use_fused_fp8_kv_write=no,
+                forward_metadata=NS(max_q_len=1, max_kv_len=1, **meta),
                 token_to_kv_pool=NS(
                     set_kv_buffer=_set_kv,
+                    set_mla_kv_buffer=_set_kv,
                     get_key_buffer=lambda i: T(1 << 16, kv_lora + rope),
+                    get_value_buffer=lambda i: T(1 << 16, kv_lora),
                 ),
             )
             ab_file, ab_cls = "layers/attention/aiter_backend.py", "AiterAttnBackend."
             for fn_name in ("forward_decode", "_forward_mla_decode", "_mla_decode_fwd_with_head_pad"):
                 setattr(attn_backend, fn_name, types.MethodType(src.get(ab_file, ab_cls + fn_name), attn_backend))
+            try:
+                setattr(attn_backend, "forward_extend", types.MethodType(src.get(ab_file, ab_cls + "forward_extend"), attn_backend))
+            except Exception:
+                pass
             attn_backend.forward = attn_backend.forward_decode
             G["get_attn_backend"] = lambda: attn_backend
+            G["get_token_to_kv_pool"] = lambda: attn_backend.token_to_kv_pool
 
             def _make_layer(layer_id: int) -> Module:
                 at = _make_attention(layer_id)
@@ -1631,13 +1737,230 @@ def run_sglang_deepseek_symbolic_trace(
             for lid, lkind in ((dense_id, "dense"), (moe_id, "moe")):
                 cur_layer_ctx["layer_id"] = lid
                 cur_layer_ctx["layer_kind"] = lkind
+                cur_layer_ctx["phase"] = "decode"
                 dl = _make_layer(lid)
                 residual = None if lid == 0 else T(batch, H)
                 out, _, _ = dl(T(batch, dtype="int64"), T(batch, H), fb, residual, None)
                 assert out.shape == (batch, H), f"layer{lid} output shape mismatch: {out.shape} != {(batch, H)}"
 
+            phase_trace_errors: Dict[str, str] = {}
+
+            # --- Phase 2: Prefill (real DeepseekV2DecoderLayer.forward with EXTEND ForwardBatch) ---
+            if hasattr(attn_backend, "forward_extend"):
+                try:
+                    active_rows_box[0] = prefill_rows
+                    G["get_is_capture_mode"] = no
+                    G["get_is_extend_in_batch"] = lambda: True
+                    attn_backend.forward = attn_backend.forward_extend
+                    attn_backend.forward_metadata.max_q_len = batch
+                    attn_backend.forward_metadata.max_kv_len = batch
+                    attn_backend.forward_metadata.qo_indptr = T(2, dtype="int32")
+                    attn_backend.forward_metadata.kv_indices = T(0, dtype="int32")
+                    fb_prefill = NS(
+                        forward_mode=NS(
+                            is_decode=no,
+                            is_decode_or_idle=no,
+                            is_idle=no,
+                            is_extend=lambda: True,
+                            is_target_verify=no,
+                            is_draft_extend_v2=no,
+                            is_extend_without_speculative=lambda: True,
+                        ),
+                        dp_padding_mode=NS(is_max_len=lambda: True),
+                        num_token_non_padded=None,
+                        out_cache_loc=T(batch, dtype="int64"),
+                        batch_size=batch,
+                        extend_prefix_lens_cpu=[0],
+                        extend_seq_lens_cpu=[batch],
+                        seq_lens_cpu=[batch],
+                        seq_lens=T(1, dtype="int32"),
+                        extend_seq_lens=T(1, dtype="int32"),
+                        extend_prefix_lens=T(1, dtype="int32"),
+                        mha_one_shot=False,
+                        mha_return_lse=False,
+                        attn_attend_prefix_cache=False,
+                    )
+                    fb_prefill.set_attn_attend_prefix_cache = lambda v: setattr(fb_prefill, "attn_attend_prefix_cache", bool(v))
+                    for lid, lkind in ((dense_id, "dense"), (moe_id, "moe")):
+                        cur_layer_ctx["layer_id"] = lid
+                        cur_layer_ctx["layer_kind"] = lkind
+                        cur_layer_ctx["phase"] = "prefill"
+                        dl_pf = _make_layer(lid)
+                        residual = None if lid == 0 else T(batch, H)
+                        out_pf, _, _ = dl_pf(T(batch, dtype="int64"), T(batch, H), fb_prefill, residual, None)
+                        assert out_pf.shape == (batch, H), f"prefill layer{lid} mismatch: {out_pf.shape}"
+                except Exception as exc:
+                    prefill_rows.clear()
+                    phase_trace_errors["prefill"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    G["get_is_capture_mode"] = lambda: capture
+                    G["get_is_extend_in_batch"] = no
+                    attn_backend.forward = attn_backend.forward_decode
+
+            # --- Phase 3: Tail (final RMSNorm + DeepseekV2ForCausalLM -> LogitsProcessor._get_logits + Sampler) ---
+            vocab_size = int(cfg.get("vocab_size") or 129280)
+            try:
+                active_rows_box[0] = tail_rows
+                cur_layer_ctx["layer_id"] = int(cfg["num_hidden_layers"])
+                cur_layer_ctx["layer_kind"] = "tail"
+                cur_layer_ctx["phase"] = "tail"
+                G["_trace_e2e_logits"] = lambda *a, **k: None
+                G["_trace_e2e_sampler"] = lambda *a, **k: None
+                G["envs"] = NS(
+                    SGLANG_TRACE_LOGITS_E2E_SYNC=NS(get=no),
+                    SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO=NS(get=no),
+                    SGLANG_USE_AITER_MOE_GU_ITLV=NS(get=lambda: True),
+                )
+                final_norm = _make_norm("final_norm", H)
+                lm_head_gemm = _kernel(
+                    "lm_head_matmul",
+                    lambda a, k: T(a[0].shape[0], vocab_size, dtype=BF16),
+                )
+                lm_head_mod = Module("lm_head", weight=T(vocab_size, H, dtype=BF16))
+                lp_mod = Module(
+                    "logits_processor",
+                    logit_scale=None,
+                    softcap=0,
+                    final_logit_softcapping=None,
+                    do_tensor_parallel_all_gather_dp_attn=False,
+                    do_tensor_parallel_all_gather=False,
+                    _gather_dp_attn_hidden_states=lambda h, lm: (h, h),
+                    _compute_lm_head=lambda h, lmh, bias=None: lm_head_gemm(h, lmh.weight),
+                    _scatter_dp_attn_logits=lambda *a, **k: a[0],
+                    _gather_attn_tp_logits=lambda *a, **k: a[0],
+                    _copy_logits_to_buffer=lambda *a, **k: a[0],
+                )
+                try:
+                    lp_mod.bind("_get_logits", src.get("layers/logits_processor.py", "LogitsProcessor._get_logits"))
+                except Exception:
+                    lp_mod._get_logits = lambda h, lmh, lm, bias=None, use_logits_buffer=True: lm_head_gemm(h, lmh.weight)
+                lp_mod.forward = lambda ids, h, lmh, fb_arg, aux=None: lp_mod._get_logits(h, lmh, NS())
+
+                model_tail = Module(
+                    "model",
+                    norm=final_norm,
+                    forward=lambda ids, pos, fb_arg, embeds=None, pp=None: final_norm(T(batch, H), T(batch, H))[0],
+                )
+                tp_ctx.maybe_input_scattered = lambda fb_arg: nullcontext()
+                causal_lm = Module(
+                    "causal_lm",
+                    model=model_tail,
+                    lm_head=lm_head_mod,
+                    logits_processor=lp_mod,
+                    capture_aux_hidden_states=False,
+                    pp_group=NS(is_last_rank=True),
+                )
+                causal_lm.bind("forward", src.get(ds_model, "DeepseekV2ForCausalLM.forward"))
+                logits_out = causal_lm(T(batch, dtype="int64"), T(batch, dtype="int64"), fb)
+                sampler_kernel = _kernel(
+                    "sglang.sampler_verify",
+                    lambda a, k: T(a[0].shape[0], dtype="int64"),
+                )
+                sampler_mod = Module(
+                    "sampler",
+                    forward=lambda l_out: sampler_kernel(l_out),
+                )
+                sampler_mod(logits_out)
+            except Exception as exc:
+                phase_trace_errors["tail"] = f"{type(exc).__name__}: {exc}"
+
+            # --- Phase 4: MTP NextN (real models/deepseek_nextn.py::DeepseekModelNextN.forward) ---
+            try:
+                active_rows_box[0] = mtp_rows
+                cur_layer_ctx["layer_id"] = int(cfg["num_hidden_layers"]) + 1
+                cur_layer_ctx["layer_kind"] = "mtp"
+                cur_layer_ctx["phase"] = "mtp"
+                from contextlib import ExitStack as _ExitStack
+
+                class _SymReplicatedLinear(Module):
+                    pass
+
+                G["ExitStack"] = _ExitStack
+                G["ReplicatedLinear"] = _SymReplicatedLinear
+                G["BumpAllocator"] = lambda *a, **k: NS()
+                G["IndexTopKShareState"] = NS(
+                    from_mtp_carry=lambda fb_arg: NS(topk_indices=None, update=lambda *a: None, publish=lambda: None)
+                )
+                G["get_global_expert_distribution_recorder"] = lambda: NS(disable_this_region=lambda: nullcontext())
+                G["get_model"] = lambda: NS(quantization="fp8")
+
+                embed_mod = Module(
+                    "embed_tokens",
+                    forward=_kernel("embed_tokens", lambda a, k: T(a[0].shape[0], H, dtype=BF16)),
+                )
+                eh_gemm = _kernel("eh_proj_linear", lambda a, k: T(a[0].shape[0], H, dtype=BF16))
+                eh_proj_mod = _SymReplicatedLinear(
+                    "eh_proj",
+                    forward=lambda x: (eh_gemm(x, T(H, 2 * H, dtype=BF16)), None),
+                )
+                decoder_proxy_k = _kernel(
+                    "mtp_decoder_layer_proxy",
+                    lambda a, k: (T(batch, H, dtype=BF16), T(batch, H, dtype=BF16), None),
+                )
+                decoder_proxy_mod = Module(
+                    "decoder",
+                    forward=lambda pos, h, fb_arg, res, za, prev_topk_indices=None: decoder_proxy_k(h),
+                )
+                shared_head_mod = Module("shared_head", norm=_make_norm("shared_head_norm", H))
+                nextn = Module(
+                    "mtp_nextn",
+                    quant_config=NS(),
+                    rot_weight=None,
+                    embed_tokens=embed_mod,
+                    enorm=_make_norm("enorm", H),
+                    hnorm=_make_norm("hnorm", H),
+                    eh_proj=eh_proj_mod,
+                    decoder=decoder_proxy_mod,
+                    shared_head=shared_head_mod,
+                )
+                nextn.bind("forward", src.get("models/deepseek_nextn.py", "DeepseekModelNextN.forward"))
+                fb_mtp = NS(
+                    forward_mode=NS(
+                        is_decode=lambda: True,
+                        is_decode_or_idle=lambda: True,
+                        is_idle=no,
+                        is_extend=no,
+                        is_target_verify=no,
+                        is_draft_extend_v2=no,
+                    ),
+                    mm_input_embeds=None,
+                    contains_mm_inputs=no,
+                    spec_info=NS(hidden_states=T(batch, H, dtype=BF16)),
+                )
+                mtp_h = nextn(T(batch, dtype="int64"), T(batch, dtype="int64"), fb_mtp)
+                mtp_lm_gemm = _kernel(
+                    "mtp_lm_head_matmul",
+                    lambda a, k: T(a[0].shape[0], vocab_size, dtype=BF16),
+                )
+                mtp_lp = Module(
+                    "shared_head_lm_head",
+                    logit_scale=None,
+                    softcap=0,
+                    final_logit_softcapping=None,
+                    do_tensor_parallel_all_gather_dp_attn=False,
+                    do_tensor_parallel_all_gather=False,
+                    _gather_dp_attn_hidden_states=lambda h, lm: (h, h),
+                    _compute_lm_head=lambda h, lmh, bias=None: mtp_lm_gemm(h, lmh.weight),
+                    _scatter_dp_attn_logits=lambda *a, **k: a[0],
+                    _gather_attn_tp_logits=lambda *a, **k: a[0],
+                    _copy_logits_to_buffer=lambda *a, **k: a[0],
+                )
+                try:
+                    mtp_lp.bind("_get_logits", src.get("layers/logits_processor.py", "LogitsProcessor._get_logits"))
+                    mtp_lp._get_logits(mtp_h, Module("lm_head", weight=T(vocab_size, H, dtype=BF16)), NS())
+                except Exception:
+                    mtp_lm_gemm(mtp_h, T(vocab_size, H, dtype=BF16))
+            except Exception as exc:
+                phase_trace_errors["mtp"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                active_rows_box[0] = rows
+
             return {
                 "rows": rows,
+                "prefill_rows": prefill_rows,
+                "tail_rows": tail_rows,
+                "mtp_rows": mtp_rows,
+                "phase_trace_errors": phase_trace_errors,
                 "source_files": sorted(src.loaded_files),
                 "params": params,
             }
@@ -1708,11 +2031,26 @@ def translate_symbolic_rows_to_ops(
             return max(1, int(round(tot / float(batch)))) if tot > 0 else int(max(1, fallback_bpt))
 
         if op_name in ("aiter.rmsnorm2d_fwd", "aiter.rmsnorm2d_fwd_with_add", "fused_qk_rmsnorm_bf16"):
-            nm = "input_rmsnorm" if "input_layernorm" in mod else (
-                "post_attn_rmsnorm" if "post_attention_layernorm" in mod else (
-                    "fused_qk_rmsnorm_bf16" if op_name == "fused_qk_rmsnorm_bf16" else op_name.split(".")[-1]
-                )
-            )
+            if "input_layernorm" in mod:
+                nm = "input_rmsnorm"
+            elif "post_attention_layernorm" in mod:
+                nm = "post_attn_rmsnorm"
+            elif "q_a_layernorm" in mod:
+                nm = "q_a_layernorm"
+            elif "kv_a_layernorm" in mod:
+                nm = "kv_a_layernorm"
+            elif "final_norm" in mod:
+                nm = "final_rmsnorm"
+            elif "shared_head_norm" in mod:
+                nm = "mtp_shared_head_norm"
+            elif "enorm" in mod:
+                nm = "mtp_enorm"
+            elif "hnorm" in mod:
+                nm = "mtp_hnorm"
+            elif op_name == "fused_qk_rmsnorm_bf16":
+                nm = "fused_qk_rmsnorm_bf16"
+            else:
+                nm = op_name.split(".")[-1]
             return [_mk_op(nm, "glue", attn_scope, "glue_rmsnorm", {
                 "bytes_per_tok": _bpt_from_tensors(in_t + out_t, H * 4),
                 "valu_per_line": 6 if "with_add" in op_name else 4,
@@ -1743,6 +2081,8 @@ def translate_symbolic_rows_to_ops(
                 nm = "fused_qkv_a_proj_with_mqa"
             elif "q_b_proj" in mod:
                 nm = "q_b_proj"
+            elif "kv_b_proj" in mod:
+                nm = "kv_b_proj"
             elif "o_proj" in mod:
                 nm = "o_proj"
             elif "shared_experts/gate_up_proj" in mod:
@@ -1805,6 +2145,69 @@ def translate_symbolic_rows_to_ops(
                 "kv_bpe": kv_bpe,
                 "fused_decode_mla": fused_flag,
                 "rope_fused": op_name == "decode_attention_fwd_grouped_rope",
+            })]
+
+        if op_name in ("aiter.flash_attn_varlen_func", "mla_fp8_prefill_attn"):
+            heads_local = max(1, cfg["num_attention_heads"] // max(1, attn_tp))
+            qk_dim = int(cfg["qk_nope_head_dim"]) + int(cfg["qk_rope_head_dim"])
+            v_dim = int(cfg["v_head_dim"])
+            return [_mk_op("mla_core_attention", "mla_attn", attn_scope, "fmha_prefill", {
+                "heads_local": heads_local,
+                "qk_head_dim": qk_dim,
+                "v_dim": v_dim,
+                "kv_lora": int(cfg["kv_lora_rank"]),
+                "qk_nope": int(cfg["qk_nope_head_dim"]),
+                "qk_rope": int(cfg["qk_rope_head_dim"]),
+                "kv_bpe": kv_bpe,
+                "fused_decode_mla": False,
+                "causal": True,
+            })]
+
+        if op_name == "concat_and_cast_mha_k_triton":
+            return [_mk_op("concat_and_cast_mha_k", "glue", attn_scope, "glue_rope_kv", {
+                "bytes_per_tok": _bpt_from_tensors(in_t + out_t, (cfg["qk_nope_head_dim"] + cfg["qk_rope_head_dim"]) * cfg["num_attention_heads"] * 2),
+                "valu_per_line": 4,
+                "tag": "concat_mha_k",
+            })]
+
+        if op_name in ("lm_head_matmul", "mtp_lm_head_matmul"):
+            w_t = in_t[1] if len(in_t) >= 2 else {"shape": [int(cfg.get("vocab_size") or 129280), H], "dtype": "bf16"}
+            prec = _norm_precision_from_dtype(w_t.get("dtype", "bf16"), "bf16")
+            nm = "mtp_shared_head_lm_head" if op_name == "mtp_lm_head_matmul" else "lm_head_proj"
+            return [_mk_op(nm, "gemm", attn_scope, _gemm_role(prec), {
+                "N": int(w_t["shape"][0]), "K": int(w_t["shape"][1]),
+                "precision": prec, "weight_bpe": 2.0 if prec == "bf16" else 1.0,
+            })]
+
+        if op_name == "eh_proj_linear":
+            w_t = in_t[1] if len(in_t) >= 2 else {"shape": [H, 2 * H], "dtype": "bf16"}
+            prec = _norm_precision_from_dtype(w_t.get("dtype", "bf16"), "bf16")
+            return [_mk_op("mtp_eh_proj", "gemm", attn_scope, _gemm_role(prec), {
+                "N": int(w_t["shape"][0]), "K": int(w_t["shape"][1]),
+                "precision": prec, "weight_bpe": 2.0 if prec == "bf16" else 1.0,
+            })]
+
+        if op_name == "embed_tokens":
+            return [_mk_op("mtp_embed_tokens", "glue", attn_scope, "glue_stream", {
+                "bytes_per_tok": _bpt_from_tensors(out_t, H * 2),
+                "valu_per_line": 2,
+                "tag": "embed_tokens",
+            })]
+
+        if op_name == "mtp_decoder_layer_proxy":
+            op_p = _mk_op("mtp_decoder_layer_proxy", "glue", attn_scope, "", {
+                "bytes_per_tok": H * 2,
+                "tag": "mtp_decoder",
+            })
+            op_p["is_composite_layer"] = True
+            op_p["reuses_layer_kind"] = "moe"
+            return [op_p]
+
+        if op_name == "sglang.sampler_verify":
+            return [_mk_op("sampler_verify", "glue", attn_scope, "glue_sampler", {
+                "bytes_per_tok": _bpt_from_tensors(in_t[:1], int(cfg.get("vocab_size") or 129280) * 2),
+                "valu_per_line": 8,
+                "tag": "sampler",
             })]
 
         if op_name == "silu_and_mul":
@@ -2830,9 +3233,22 @@ def build_symbolic_execution_graph(
     )
     trace = run_sglang_deepseek_symbolic_trace(src_path, params)
     raw_rows = trace["rows"]
+    pf_raw_rows = trace.get("prefill_rows") or []
+    tail_raw_rows = trace.get("tail_rows") or []
+    mtp_raw_rows = trace.get("mtp_rows") or []
+    phase_trace_errors = dict(trace.get("phase_trace_errors") or {})
     dense_ops, moe_ops = translate_symbolic_rows_to_ops(
         raw_rows, params=params, model_spec=model_spec, topology=topo
     )
+    pf_dense_sym, pf_moe_sym = translate_symbolic_rows_to_ops(
+        pf_raw_rows, params=params, model_spec=model_spec, topology=topo
+    ) if pf_raw_rows else ([], [])
+    _, tail_ops_sym = translate_symbolic_rows_to_ops(
+        tail_raw_rows, params=params, model_spec=model_spec, topology=topo
+    ) if tail_raw_rows else ([], [])
+    _, mtp_ops_sym = translate_symbolic_rows_to_ops(
+        mtp_raw_rows, params=params, model_spec=model_spec, topology=topo
+    ) if mtp_raw_rows else ([], [])
 
     # Detect real `alt_stream` support for stream_event_graph WITHOUT altering the 55-op CSV trace.
     has_explicit_alt_override = (
@@ -2870,15 +3286,17 @@ def build_symbolic_execution_graph(
     )
     graph_capture_and_jit = extract_graph_capture_and_jit(src_path)
 
-    # Supplement prefill / tail / MTP ops via AST call plans from the same source package
+    # Only supplement any phase that failed symbolic execution via AST call plans from the same source package
     ast_facts: Dict[str, Any] = {"available": False, "call_plans": {}, "call_plan_files": {}, "files": []}
-    try:
-        with tempfile.TemporaryDirectory(prefix="hsim_sym_ast_") as td:
-            with _SourceLoader(src_path, {}) as loader:
-                srt_dir = loader.extract_srt_to_dir(td)
-            ast_facts = extract_source_graph_plans(srt_dir)
-    except Exception:
-        pass
+    need_ast = not (pf_dense_sym and pf_moe_sym and tail_ops_sym and mtp_ops_sym)
+    if need_ast:
+        try:
+            with tempfile.TemporaryDirectory(prefix="hsim_sym_ast_") as td:
+                with _SourceLoader(src_path, {}) as loader:
+                    srt_dir = loader.extract_srt_to_dir(td)
+                ast_facts = extract_source_graph_plans(srt_dir)
+        except Exception:
+            pass
 
     plans = ast_facts.get("call_plans") or {}
     ctx = _GraphCtx(
@@ -2889,11 +3307,17 @@ def build_symbolic_execution_graph(
         parallel=parallel,
         gfx_arch=gfx_arch,
         topology=topo,
-    )
-    pf_dense, pf_dense_refs, _ = _layer_ops(ctx, plans, kind="dense", phase="prefill") if plans else ([], [], [])
-    pf_moe, pf_moe_refs, _ = _layer_ops(ctx, plans, kind="moe", phase="prefill") if plans else ([], [], [])
-    tail_ops, tail_refs = _tail_ops(ctx, plans) if plans else ([], [])
-    mtp_ops, mtp_refs = _mtp_draft_ops(ctx, plans) if plans else ([], [])
+    ) if plans else None
+    pf_dense, pf_dense_refs = (pf_dense_sym, []) if pf_dense_sym else ((_layer_ops(ctx, plans, kind="dense", phase="prefill")[:2]) if ctx else ([], []))
+    pf_moe, pf_moe_refs = (pf_moe_sym, []) if pf_moe_sym else ((_layer_ops(ctx, plans, kind="moe", phase="prefill")[:2]) if ctx else ([], []))
+    tail_ops, tail_refs = (tail_ops_sym, []) if tail_ops_sym else (_tail_ops(ctx, plans) if ctx else ([], []))
+    mtp_ops, mtp_refs = (mtp_ops_sym, []) if mtp_ops_sym else (_mtp_draft_ops(ctx, plans) if ctx else ([], []))
+    phase_methods = {
+        "decode": "symbolic_exec",
+        "prefill": "symbolic_exec" if (pf_dense_sym and pf_moe_sym) else "ast_fallback",
+        "tail": "symbolic_exec" if tail_ops_sym else "ast_fallback",
+        "mtp": "symbolic_exec" if mtp_ops_sym else "ast_fallback",
+    }
 
     fw_ver = str((rt.get("versions") or {}).get("sglang") or prof.get("framework_version") or "")
     l4_inputs_summary = {
@@ -2945,9 +3369,14 @@ def build_symbolic_execution_graph(
         "mtp_nextn_available": bool(mtp_ops),
         "symbolic_trace": {
             "l4_inputs": l4_inputs_summary,
+            "phase_methods": phase_methods,
+            "phase_trace_errors": phase_trace_errors,
             "row_count": len(raw_rows),
             "dense_row_count": sum(1 for r in raw_rows if r.get("layer_kind") == "dense"),
             "moe_row_count": sum(1 for r in raw_rows if r.get("layer_kind") == "moe"),
+            "prefill_row_count": len(pf_raw_rows),
+            "tail_row_count": len(tail_raw_rows),
+            "mtp_row_count": len(mtp_raw_rows),
             "raw_rows": raw_rows,
         },
         "op_sources": {
@@ -2958,12 +3387,17 @@ def build_symbolic_execution_graph(
         },
         "branch_decisions": [
             {
-                "branch": "symbolic_exec.decode",
-                "resolved": "executed_real_sglang_forward",
+                "branch": f"symbolic_exec.{ph}",
+                "resolved": "executed_real_sglang_forward" if meth == "symbolic_exec" else "ast_fallback",
                 "conditions": l4_inputs_summary,
                 "rule": "symbolic_tracer.run_sglang_deepseek_symbolic_trace",
             }
+            for ph, meth in phase_methods.items()
         ],
-        "branch_policy": "Decode ops executed symbolically on real SGLang forward() with L4 inputs; prefill/tail/MTP supplemented via AST call plans.",
+        "branch_policy": (
+            "All 4 phases (decode/prefill/tail/MTP) executed symbolically on real SGLang forward() with L4 inputs."
+            if all(m == "symbolic_exec" for m in phase_methods.values())
+            else f"Symbolic execution phases={phase_methods}; AST call plans used only for fallback phases."
+        ),
     }
     return graph

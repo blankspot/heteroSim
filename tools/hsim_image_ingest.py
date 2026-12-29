@@ -5881,11 +5881,30 @@ def infer_meta(filename, symbol="", default_arch=""):
         role = "mori_comm"
     elif "rccl" in raw or "nccldevkernel" in raw or "nccldevfunc" in raw:
         role = "comm_allreduce"
+    elif (
+        "concat_and_cache" in raw
+        or "reshape_and_cache" in raw
+        or "kv_cache" in raw
+        or "module_cache" in raw
+    ):
+        role = "glue_rope_kv"
+    elif any(
+        k in raw
+        for k in (
+            "mla_metadata",
+            "get_mla_metadata",
+            "pa_metadata",
+            "ps_metadata",
+            "mla_reduce",
+            "parsephilox",
+        )
+    ):
+        role = "other"
     elif "mla" in raw:
         m_qs = re.search(r"qseqlen(\d+)", raw)
         qsl = int(m_qs.group(1)) if m_qs else 1
         role = "mla_decode_mtp" if qsl > 1 else "mla_decode"
-    elif "fmha" in raw or "fwd_hd" in raw or "flash_attn" in raw:
+    elif ("fmha" in raw or "fwd_hd" in raw or "flash_attn" in raw) and not re.search(r"(?:^|[^a-z0-9])bwd(?:$|[^a-z0-9])", raw):
         role = "fmha_prefill"
     elif re.search(r"(?:^|[^a-z])pa_", raw) or "paged_attn" in raw or "paged_attention" in raw or "reduce_pa" in raw:
         role = "paged_attn"
@@ -7559,6 +7578,318 @@ print(json.dumps(results))
         except OSError:
             pass
 
+# Step 3d: CPU-only Real AITER Dispatch Recorder + Triton Blockscale GEMM AOT Compiler
+dispatch_tables_payload = {
+    "schema": "hsim.dispatch_tables.v1",
+    "target_arch": TARGET_ARCH,
+    "image_ref": IMAGE_REF,
+    "image_digest": IMAGE_DIGEST,
+    "triton_gemm_a8w8_blockscale": {},
+    "triton_aot_gemm_cos": [],
+    "aiter_fmoe": {},
+    "tuned_csvs": {},
+    "mla_decode": {},
+    "fmha_prefill": {},
+}
+golden_dispatch_payload = {
+    "schema": "hsim.golden_dispatch.v1",
+    "target_arch": TARGET_ARCH,
+    "image_digest": IMAGE_DIGEST,
+    "samples": [],
+}
+if PACK_MODE in ("curated", "full") and aiter_dir and os.path.isdir(aiter_dir):
+    import tempfile as _dt_tmp_mod
+    import shutil as _dt_shutil
+    _dt_tmp = _dt_tmp_mod.mkdtemp(prefix="hsim_aiter_dispatch_")
+    try:
+        _dt_cu = 256 if "gfx950" in TARGET_ARCH else 304
+        _dt_h = int(MODEL_SPEC.get("hidden_dim") or 7168)
+        _dt_e_tot = int(MODEL_SPEC.get("n_routed_experts") or 256)
+        _dt_e_loc = int(MODEL_SPEC.get("experts_per_rank") or max(1, _dt_e_tot // max(1, int(MODEL_SPEC.get("ep_size") or 8))))
+        _dt_topk = int(MODEL_SPEC.get("experts_per_token") or 8)
+        _dt_script = os.path.join(_dt_tmp, "record_aiter_dispatch.py")
+        _dt_code = (
+            "import csv, glob, json, os, subprocess, sys, time\n"
+            "target_arch = sys.argv[1]\n"
+            "target_cu = int(sys.argv[2])\n"
+            "out_dir = sys.argv[3]\n"
+            "aiter_dir = sys.argv[4]\n"
+            "m_spec = json.loads(sys.argv[5])\n"
+            "_orig_run = subprocess.run\n"
+            "def _fake_run(cmd, *a, **kw):\n"
+            "    if cmd and 'rocminfo' in str(cmd[0]):\n"
+            "        out = f'Agent 1\\n  Device Type:             GPU\\n  Name:                    {target_arch}\\n  Compute Unit:            {target_cu}\\n'\n"
+            "        if not kw.get('text') and not kw.get('universal_newlines'):\n"
+            "            out = out.encode()\n"
+            "        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr='' if kw.get('text') else b'')\n"
+            "    return _orig_run(cmd, *a, **kw)\n"
+            "subprocess.run = _fake_run\n"
+            "import torch\n"
+            "class _FP:\n"
+            "    name = 'AMD Instinct MI355X' if '950' in target_arch else 'AMD Instinct MI300X'\n"
+            "    gcnArchName = f'{target_arch}:sramecc+:xnack-'\n"
+            "    multi_processor_count = target_cu\n"
+            "    major = 9; minor = 5 if '950' in target_arch else 4\n"
+            "    total_memory = 192 * (1024**3); warp_size = 64\n"
+            "torch.cuda.is_available = lambda: True\n"
+            "torch.cuda.device_count = lambda: 8\n"
+            "torch.cuda.current_device = lambda: 0\n"
+            "torch.cuda.get_device_properties = lambda dev=0: _FP()\n"
+            "torch.cuda.get_device_name = lambda dev=0: _FP.name\n"
+            "import triton\n"
+            "from triton.backends.compiler import GPUTarget\n"
+            "class _FD:\n"
+            "    def get_current_target(self): return GPUTarget('hip', target_arch, 64)\n"
+            "    def get_current_device(self): return 0\n"
+            "    def get_device_properties(self, dev=0): return {'max_shared_mem': 65536, 'multiprocessor_count': target_cu, 'warpSize': 64}\n"
+            "triton.runtime.driver.set_active(_FD())\n"
+            "import aiter\n"
+            "from aiter.jit.utils import chip_info\n"
+            "chip_info.get_cu_num = lambda: target_cu\n"
+            "M_BUCKETS = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]\n"
+            "H = int(m_spec.get('hidden_dim') or 7168)\n"
+            "shapes = [\n"
+            "    ('qkv_a', 2112, H), ('q_b', 24576, 1536), ('kv_b', 32768, 512), ('o_proj', H, 16384),\n"
+            "    ('dense_gu_tp1', 36864, H), ('dense_gu_tp8', 4608, H),\n"
+            "    ('dense_dn_tp1', H, 18432), ('dense_dn_tp8', H, 2304),\n"
+            "    ('shared_gu', 4096, H), ('shared_dn', H, 2048),\n"
+            "]\n"
+            "out_data = {'triton_gemm_a8w8_blockscale': {}, 'triton_aot_gemm_cos': [], 'aiter_fmoe': {}, 'tuned_csvs': {}, 'golden': [], 'errors': []}\n"
+            "# 1) Triton GEMM A8W8 blockscale config lookup + CPU AOT compile\n"
+            "try:\n"
+            "    from aiter.ops.triton.utils import gemm_config_utils as gcu\n"
+            "    from aiter.ops.triton._triton_kernels.gemm.basic import gemm_a8w8_blockscale as tk\n"
+            "    from triton.compiler import ASTSource, compile as triton_compile\n"
+            "    kern = tk._gemm_a8w8_blockscale_kernel\n"
+            "    while not isinstance(kern, triton.runtime.JITFunction) and hasattr(kern, 'fn'):\n"
+            "        kern = kern.fn\n"
+            "    compiled_by_sig = {}\n"
+            "    fp8_tt = '*fp8e4nv' if '950' in target_arch else '*fp8e4b8'\n"
+            "    base_sig = {\n"
+            "        'a_ptr': fp8_tt, 'b_ptr': fp8_tt, 'c_ptr': '*bf16',\n"
+            "        'a_scale_ptr': '*fp32', 'b_scale_ptr': '*fp32',\n"
+            "        'M': 'i32', 'N': 'i32', 'K': 'i32',\n"
+            "        'stride_am': 'i32', 'stride_ak': 'i32', 'stride_bk': 'i32', 'stride_bn': 'i32',\n"
+            "        'stride_ck': 'i32', 'stride_cm': 'i32', 'stride_cn': 'i32',\n"
+            "        'stride_ascale_m': 'i32', 'stride_ascale_k': 'i32',\n"
+            "        'stride_bscale_k': 'i32', 'stride_bscale_n': 'i32',\n"
+            "    }\n"
+            "    base_sig = {k: v for k, v in base_sig.items() if k in kern.arg_names}\n"
+            "    for sname, N, K in shapes:\n"
+            "        for M in M_BUCKETS:\n"
+            "            res = gcu.get_gemm_config('GEMM-A8W8_BLOCKSCALE', M, N, K)\n"
+            "            cfg = res[0] if isinstance(res, tuple) else res\n"
+            "            bm = int(cfg.get('BLOCK_SIZE_M', 128))\n"
+            "            bn = int(cfg.get('BLOCK_SIZE_N', 128))\n"
+            "            bk = int(cfg.get('BLOCK_SIZE_K', 128))\n"
+            "            gm = int(cfg.get('GROUP_SIZE_M', 1))\n"
+            "            nw = int(cfg.get('num_warps', 4))\n"
+            "            ns = int(cfg.get('num_stages', 2))\n"
+            "            ks = int(cfg.get('NUM_KSPLIT', 1) or 1)\n"
+            "            csig = (bm, bn, bk, gm, nw, ns, ks)\n"
+            "            if csig not in compiled_by_sig:\n"
+            "                co_fn = f'triton_gemm_a8w8_bs_m{bm}_n{bn}_k{bk}_w{nw}_s{ns}_ks{ks}_{target_arch}_aot.co'\n"
+            "                consts = {\n"
+            "                    'GROUP_K': 128, 'GROUP_N': 128,\n"
+            "                    'BLOCK_SIZE_M': bm, 'BLOCK_SIZE_N': bn, 'BLOCK_SIZE_K': bk,\n"
+            "                    'GROUP_SIZE_M': gm, 'NUM_KSPLIT': ks,\n"
+            "                    'SPLITK_BLOCK_SIZE': max(128, K // max(1, ks)),\n"
+            "                    'EVEN_K': True, 'GRID_MN': max(1, (N + bn - 1) // bn),\n"
+            "                    'cache_modifier': str(cfg.get('cache_modifier') or ''),\n"
+            "                    'num_stages': ns,\n"
+            "                }\n"
+            "                consts = {k: v for k, v in consts.items() if k in kern.arg_names}\n"
+            "                try:\n"
+            "                    comp = triton_compile(\n"
+            "                        ASTSource(fn=kern, signature=base_sig, constexprs=consts),\n"
+            "                        target=GPUTarget('hip', target_arch, 64),\n"
+            "                        options={'num_warps': nw, 'num_stages': ns},\n"
+            "                    )\n"
+            "                    hsaco = comp.asm.get('hsaco') or comp.asm.get('cubin') or b''\n"
+            "                    if hsaco:\n"
+            "                        co_abs = os.path.join(out_dir, co_fn)\n"
+            "                        with open(co_abs, 'wb') as wf:\n"
+            "                            wf.write(hsaco)\n"
+            "                        compiled_by_sig[csig] = {\n"
+            "                            'co_filename': co_fn, 'path': co_abs, 'symbol': comp.name,\n"
+            "                            'tile_m': bm, 'tile_n': bn, 'tile_k': bk,\n"
+            "                            'num_warps': nw, 'num_stages': ns, 'split_k': ks > 1, 'num_ksplit': ks,\n"
+            "                            'size_bytes': len(hsaco),\n"
+            "                        }\n"
+            "                        out_data['triton_aot_gemm_cos'].append(compiled_by_sig[csig])\n"
+            "                except Exception as ce:\n"
+            "                    out_data['errors'].append(f'triton_compile {csig}: {ce}')\n"
+            "                    compiled_by_sig[csig] = {'co_filename': '', 'symbol': '', 'tile_m': bm, 'tile_n': bn, 'tile_k': bk}\n"
+            "            cinfo = compiled_by_sig[csig]\n"
+            "            key = f'{M}:{N}:{K}'\n"
+            "            entry = {\n"
+            "                'M': M, 'N': N, 'K': K, 'shape_name': sname,\n"
+            "                'block_m': bm, 'block_n': bn, 'block_k': bk, 'group_m': gm,\n"
+            "                'num_warps': nw, 'num_stages': ns, 'num_ksplit': ks,\n"
+            "                'co_filename': cinfo.get('co_filename', ''), 'symbol': cinfo.get('symbol', ''),\n"
+            "            }\n"
+            "            out_data['triton_gemm_a8w8_blockscale'][key] = entry\n"
+            "            if M in (1, 16, 32, 128, 256, 2048, 8192):\n"
+            "                out_data['golden'].append({'family': 'triton_gemm_a8w8_blockscale', 'key': key, 'expected': entry})\n"
+            "except Exception as e:\n"
+            "    out_data['errors'].append(f'triton_gemm: {type(e).__name__}: {e}')\n"
+            "# 2) AITER FusedMoE get_2stage_cfgs\n"
+            "try:\n"
+            "    from aiter import fused_moe, ActivationType, QuantType\n"
+            "    fp8_dt = torch.float8_e4m3fn if '950' in target_arch else torch.float8_e4m3fnuz\n"
+            "    e_tot = int(m_spec.get('n_routed_experts') or 256)\n"
+            "    e_loc = int(m_spec.get('experts_per_rank') or 32)\n"
+            "    topk = int(m_spec.get('experts_per_token') or 8)\n"
+            "    for n_exp in sorted({e_loc, e_tot}):\n"
+            "        for tok in M_BUCKETS:\n"
+            "            c = fused_moe.get_2stage_cfgs(\n"
+            "                token=tok, model_dim=H, inter_dim=2048, expert=n_exp, topk=topk,\n"
+            "                dtype=torch.bfloat16, q_dtype_a=fp8_dt, q_dtype_w=fp8_dt,\n"
+            "                q_type=QuantType.per_1x128, use_g1u1=True, activation=ActivationType.Silu,\n"
+            "                doweight_stage1=False, hidden_pad=0, intermediate_pad=0, is_shuffled=True,\n"
+            "            )\n"
+            "            s1_fn = getattr(getattr(c, 'stage1', None), 'func', None)\n"
+            "            s2_fn = getattr(getattr(c, 'stage2', None), 'func', None)\n"
+            "            s1_kw = getattr(getattr(c, 'stage1', None), 'keywords', {}) or {}\n"
+            "            s2_kw = getattr(getattr(c, 'stage2', None), 'keywords', {}) or {}\n"
+            "            fkey = f'{tok}:{H}:2048:{n_exp}:{topk}:fp8_per1x128'\n"
+            "            fent = {\n"
+            "                'token': tok, 'model_dim': H, 'inter_dim': 2048, 'expert': n_exp, 'topk': topk,\n"
+            "                'block_m': int(c.block_m), 'ksplit': int(c.ksplit), 'run_1stage': bool(c.run_1stage),\n"
+            "                'stage1_func': getattr(s1_fn, '__name__', ''), 'stage1_kernel': str(s1_kw.get('kernelName', '')),\n"
+            "                'stage2_func': getattr(s2_fn, '__name__', ''), 'stage2_kernel': str(s2_kw.get('kernelName', '')),\n"
+            "            }\n"
+            "            out_data['aiter_fmoe'][fkey] = fent\n"
+            "            if tok in (1, 16, 64, 256, 2048, 8192):\n"
+            "                out_data['golden'].append({'family': 'aiter_fmoe', 'key': fkey, 'expected': fent})\n"
+            "except Exception as e:\n"
+            "    out_data['errors'].append(f'aiter_fmoe: {type(e).__name__}: {e}')\n"
+            "# 3) Full filtered tuned CSV tables (no 500-row truncation, filtered by target arch / cu_num)\n"
+            "try:\n"
+            "    cfg_root = os.path.join(aiter_dir, 'configs')\n"
+            "    csv_targets = [\n"
+            "        'model_configs/a8w8_blockscale_tuned_gemm_ds_v3.csv',\n"
+            "        'model_configs/a8w8_blockscale_bpreshuffle_tuned_gemm_dsv3.csv',\n"
+            "        'model_configs/a8w8_blockscale_tuned_fmoe_ds_v3.csv',\n"
+            "        'bf16_tuned_gemm.csv',\n"
+            "        'bf16_tuned_batched_gemm.csv',\n"
+            "    ]\n"
+            "    for rel in csv_targets:\n"
+            "        fp = os.path.join(cfg_root, rel)\n"
+            "        if not os.path.isfile(fp):\n"
+            "            continue\n"
+            "        kept = []\n"
+            "        with open(fp, 'r', encoding='utf-8', errors='replace') as cf:\n"
+            "            for r in csv.DictReader(cf):\n"
+            "                g = str(r.get('gfx', '') or '').strip().lower()\n"
+            "                cu = str(r.get('cu_num', '') or '').strip()\n"
+            "                if g and g != target_arch:\n"
+            "                    continue\n"
+            "                if cu and cu not in (str(target_cu), '80') and not g:\n"
+            "                    continue\n"
+            "                kept.append({k: v for k, v in r.items() if k in ('gfx','cu_num','M','N','K','token','model_dim','inter_dim','expert','topk','libtype','kernelId','splitK','block_m','ksplit','run_1stage','kernelName','kernelName1','kernelName2','q_type','dtype') and v != ''})\n"
+            "        out_data['tuned_csvs'][rel] = kept\n"
+            "except Exception as e:\n"
+            "    out_data['errors'].append(f'tuned_csvs: {type(e).__name__}: {e}')\n"
+            "res_path = os.path.join(out_dir, 'dispatch_result.json')\n"
+            "with open(res_path, 'w', encoding='utf-8') as rf:\n"
+            "    json.dump(out_data, rf)\n"
+            "print(json.dumps({'ok': True, 'triton_cos': len(out_data['triton_aot_gemm_cos']), 'triton_rules': len(out_data['triton_gemm_a8w8_blockscale']), 'fmoe_rules': len(out_data['aiter_fmoe']), 'csv_tables': {k: len(v) for k, v in out_data['tuned_csvs'].items()}, 'golden': len(out_data['golden']), 'errors': out_data['errors']}))\n"
+        )
+        with open(_dt_script, "w", encoding="utf-8") as _df:
+            _df.write(_dt_code)
+        _dt_res = subprocess.run(
+            [sys.executable, _dt_script, TARGET_ARCH, str(_dt_cu), _dt_tmp, aiter_dir, json.dumps(MODEL_SPEC)],
+            capture_output=True, timeout=180,
+        )
+        _dt_out = (_dt_res.stdout or b"").decode("utf-8", errors="replace").strip().splitlines()
+        _dt_res_json = os.path.join(_dt_tmp, "dispatch_result.json")
+        if os.path.isfile(_dt_res_json):
+            with open(_dt_res_json, "r", encoding="utf-8") as _rf:
+                _dr = json.load(_rf)
+            dispatch_tables_payload["triton_gemm_a8w8_blockscale"] = _dr.get("triton_gemm_a8w8_blockscale") or {}
+            dispatch_tables_payload["aiter_fmoe"] = _dr.get("aiter_fmoe") or {}
+            dispatch_tables_payload["tuned_csvs"] = _dr.get("tuned_csvs") or {}
+            golden_dispatch_payload["samples"] = _dr.get("golden") or []
+            _dt_aot_meta = []
+            for _tc in (_dr.get("triton_aot_gemm_cos") or []):
+                _tpath = _tc.get("path") or ""
+                if not _tpath or not os.path.isfile(_tpath):
+                    continue
+                with open(_tpath, "rb") as _tf:
+                    _tbytes = _tf.read()
+                if len(_tbytes) < 64 or _tbytes[:4] != b"\x7fELF":
+                    continue
+                _teinfo = _inspect_elf_dwarf_and_meta(_tbytes)
+                _tco_fn = _tc["co_filename"]
+                _tsym = _tc.get("symbol") or ((_teinfo.get("kernels") or [{}])[0].get("name") or "")
+                _tidx = len(entries)
+                entries.append({
+                    "id": f"{CATALOG_ID}:triton_aot_gemm:{_tidx}",
+                    "filename": _tco_fn,
+                    "arch": TARGET_ARCH,
+                    "role": "gemm_fp8",
+                    "precision": "fp8",
+                    "source": "triton_aot_gemm_co",
+                    "rel_path": "",
+                    "origin_path": "aiter/ops/triton/_triton_kernels/gemm/basic/gemm_a8w8_blockscale.py (CPU AOT)",
+                    "has_binary": False,
+                    "tile_m": int(_tc.get("tile_m", 128)),
+                    "tile_n": int(_tc.get("tile_n", 128)),
+                    "tile_k": int(_tc.get("tile_k", 128)),
+                    "split_k": bool(_tc.get("split_k", False)),
+                    "head_dim": 0,
+                    "q_seqlen": 0,
+                    "gqa_ratio": 0,
+                    "size_bytes": len(_tbytes),
+                    "sha256": "",
+                    "symbol": _tsym,
+                    "has_dwarf": bool(_teinfo.get("has_dwarf")),
+                    "lds_bytes": int(_teinfo.get("lds_bytes", 0)),
+                    "vgpr_count": int(_teinfo.get("vgpr_count", 0)),
+                    "agpr_count": int(_teinfo.get("agpr_count", 0)),
+                    "sgpr_count": int(_teinfo.get("sgpr_count", 0)),
+                    "private_bytes": int(_teinfo.get("private_bytes", 0)),
+                    "wave_size": int(_teinfo.get("wave_size", 64) or 64),
+                    "max_flat_workgroup_size": int(_teinfo.get("max_flat_workgroup_size", 0)),
+                    "reqd_workgroup_size": list(_teinfo.get("reqd_workgroup_size") or []),
+                    "kernarg_segment_size": int(_teinfo.get("kernarg_segment_size", 0)),
+                    "waves_per_block": int(_tc.get("num_warps", 4)),
+                    "extra": {
+                        "source_kind": "triton_aot_gemm_blockscale",
+                        "num_warps": int(_tc.get("num_warps", 4)),
+                        "num_stages": int(_tc.get("num_stages", 2)),
+                        "num_ksplit": int(_tc.get("num_ksplit", 1)),
+                        "kernels": [_tsym] if _tsym else [],
+                    },
+                })
+                co_candidates.append((240, None, _tidx, _tbytes, []))
+                _dt_aot_meta.append({k: v for k, v in _tc.items() if k != "path"})
+            dispatch_tables_payload["triton_aot_gemm_cos"] = _dt_aot_meta
+            # Canonical MLA Decode multi-kernel sequences & Prefill FMHA dispatch
+            dispatch_tables_payload["mla_decode"] = {
+                "fp8:qsl1": ["module_mla_metadata_gfx942_fb.co", "gfx942_mla_a8w8_qh16_qseqlen1_gqaratio16_ps.co", "module_mla_reduce_gfx942_fb.co"],
+                "fp8:qsl2": ["module_mla_metadata_gfx942_fb.co", "mla_a8w8_qh16_qseqlen2_gqaratio16_ps.co", "module_mla_reduce_gfx942_fb.co"],
+                "fp8:qsl4": ["module_mla_metadata_gfx942_fb.co", "mla_a8w8_qh16_qseqlen4_gqaratio16_ps.co", "module_mla_reduce_gfx942_fb.co"],
+                "bf16:qsl1": ["module_mla_metadata_gfx942_fb.co", "mla_dec_stage1_bf16_a16w16_subQ16_mqa16.co", "module_mla_reduce_gfx942_fb.co"],
+            }
+            dispatch_tables_payload["fmha_prefill"] = {
+                "192:128:bf16": "fwd_hd192x128_bf16_rtz.co",
+                "128:128:fp8": "fwd_hd128_fp8.co",
+                "128:128:bf16": "fwd_hd128_bf16_rtz.co",
+            }
+            log(f"  [DISPATCH-RECORD] Recorded AITER dispatch: triton_aot_cos={len(_dt_aot_meta)}, triton_rules={len(dispatch_tables_payload['triton_gemm_a8w8_blockscale'])}, fmoe_rules={len(dispatch_tables_payload['aiter_fmoe'])}, csvs={ {k: len(v) for k, v in dispatch_tables_payload['tuned_csvs'].items()} }, golden={len(golden_dispatch_payload['samples'])}, errs={_dr.get('errors') or []}")
+        else:
+            _derr = (_dt_res.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
+            log(f"  [WARN] [DISPATCH-RECORD] subprocess failed rc={_dt_res.returncode}: {_derr}")
+    except Exception as _dexc:
+        log(f"  [WARN] [DISPATCH-RECORD] error: {str(_dexc)[:240]}")
+    finally:
+        try:
+            _dt_shutil.rmtree(_dt_tmp, ignore_errors=True)
+        except OSError:
+            pass
+
 # Step 3c: Pass-1 CPU-only Triton AOT compilation for any required glue_* roles still missing
 triton_aot_attempts = []
 if PACK_MODE in ("curated", "full") and ENABLE_TRITON_AOT:
@@ -7748,11 +8079,23 @@ if PACK_MODE in ("curated", "full") and co_candidates:
             rp = (e["role"], e["precision"])
             sig = (e["role"], e["precision"], e["tile_m"], e["tile_n"], e["split_k"], e["q_seqlen"], e["head_dim"])
             if pmode == "role":
-                # Also admit offline-compiled comm/glue binaries, hidden-matched TP AllReduce, and companion roles needing coverage
-                is_jit_synthesized = e.get("source") in ("mori_hipcc_jit_co", "flydsl_mlir_jit_co", "triton_aot")
+                # Also admit offline-compiled comm/glue/Triton-GEMM binaries, dispatch-pinned kernels, hidden-matched TP AllReduce, and companion roles
+                is_jit_synthesized = e.get("source") in ("mori_hipcc_jit_co", "flydsl_mlir_jit_co", "triton_aot", "triton_aot_gemm_co")
+                _fn_pin_low = str(e.get("filename") or "").lower()
+                is_dispatch_pinned = any(
+                    tok in _fn_pin_low
+                    for tok in (
+                        "fwd_hd192x128_bf16_rtz",
+                        "fwd_hd128_fp8",
+                        "module_mla_metadata",
+                        "module_mla_reduce",
+                        "module_activation",
+                        "module_cache",
+                    )
+                )
                 is_tp_ar_target = MODEL_USES_TP_AR and bool((e.get("extra") or {}).get("tp_ar_hidden_match"))
                 role_floor = 6 if e["role"] in ("mori_comm", "comm_allreduce", "allreduce_rmsnorm", "allreduce_rmsnorm_qnt", "allgather", "reduce_scatter", "glue_stream") else (4 if e["role"] in ("glue_activation", "fmoe_fp8_s1", "fmoe_fp8_s2") else 2)
-                needs_prim = is_jit_synthesized or is_tp_ar_target or (e["role"] != "other" and seen_role_prec.get(rp, 0) < role_floor)
+                needs_prim = is_jit_synthesized or is_dispatch_pinned or is_tp_ar_target or (e["role"] != "other" and seen_role_prec.get(rp, 0) < role_floor)
                 needs_comp = any(seen_role_prec.get((cr, cm["precision"]), 0) < (4 if cr in ("allgather", "reduce_scatter", "comm_allreduce", "glue_activation") else 2) for cr, cm, _ in (companions or []))
                 if not needs_prim and not needs_comp:
                     continue
@@ -8090,6 +8433,8 @@ else:
         _add_json_bytes(tar, "image_catalog.json", catalog_meta)
         _add_json_bytes(tar, "kernel_store.json", ks_payload)
         _add_json_bytes(tar, "sglang_kernels_registry.json", reg_payload)
+        _add_json_bytes(tar, "dispatch_tables.json", dispatch_tables_payload)
+        _add_json_bytes(tar, "golden_dispatch.json", golden_dispatch_payload)
         for _df_name, _df_obj in dryrun_pack_files.items():
             _add_json_bytes(tar, f"dryrun/{_df_name}", _df_obj)
         if framework == "sglang" and sgl_dir:
@@ -8098,7 +8443,7 @@ else:
                 _sbuf = io.BytesIO()
                 _sfiles = 0
                 with tarfile.open(fileobj=_sbuf, mode="w:gz", compresslevel=6) as _star:
-                    for _sub in ("models", "layers"):
+                    for _sub in ("models", "layers", "speculative", "model_executor", "arg_groups", "batch_overlap", "distributed"):
                         _sp = os.path.join(_srt_root, _sub)
                         if not os.path.isdir(_sp):
                             continue
@@ -8111,6 +8456,25 @@ else:
                                 _rel = os.path.relpath(_fp, _srt_root).replace(os.sep, "/")
                                 try:
                                     _star.add(_fp, arcname=f"sglang_srt/{_rel}", recursive=False)
+                                    _sfiles += 1
+                                except Exception:
+                                    pass
+                    # Also extract sglang/kernels and aiter/aiter .py directly from image (no external full_src.tar.gz needed)
+                    for _arc_prefix, _extra_root in (
+                        ("sglang_kernels", os.path.join(sgl_dir, "kernels")),
+                        ("aiter", aiter_dir or ""),
+                    ):
+                        if not _extra_root or not os.path.isdir(_extra_root):
+                            continue
+                        for _dp, _dns, _fns in os.walk(_extra_root):
+                            _dns[:] = [d for d in _dns if d != "__pycache__"]
+                            for _fn in _fns:
+                                if not _fn.endswith(".py"):
+                                    continue
+                                _fp = os.path.join(_dp, _fn)
+                                _rel = os.path.relpath(_fp, _extra_root).replace(os.sep, "/")
+                                try:
+                                    _star.add(_fp, arcname=f"{_arc_prefix}/{_rel}", recursive=False)
                                     _sfiles += 1
                                 except Exception:
                                     pass
@@ -9289,7 +9653,7 @@ def _scan_local_rootfs(
             _sfiles_rf = 0
             try:
                 with tarfile.open(_srt_arc, "w:gz", compresslevel=6) as _star:
-                    for _sub in ("models", "layers"):
+                    for _sub in ("models", "layers", "speculative", "model_executor", "arg_groups", "batch_overlap", "distributed"):
                         _sp = os.path.join(_srt_rf, _sub)
                         if not os.path.isdir(_sp):
                             continue

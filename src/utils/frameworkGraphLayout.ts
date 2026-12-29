@@ -1,10 +1,13 @@
 import type {
   FrameworkBundleOpPreview,
   HbmBudget,
+  KernelLockEntryDto,
+  KernelLockTableDto,
   KernelLookupResultDto,
   LaunchGeometry,
   LayerIoProbeResult,
   LayerOperatorTelemetry,
+  LockedKernelStepDto,
 } from '../types';
 
 export interface FineGrainedRef {
@@ -12,6 +15,11 @@ export interface FineGrainedRef {
   l2Role?: string;
   l2CoSource?: string;
   l2CoSymbol?: string;
+  lockResolution?: string;
+  lockRuleSource?: string;
+  lockedKernels?: LockedKernelStepDto[];
+  isCompositeLayer?: boolean;
+  reusesLayerKind?: string;
   l2LatencyUs?: number;
   l2Bottleneck?: 'compute' | 'hbm' | 'comm' | 'launch';
   l2ComputeUtilPct?: number;
@@ -153,23 +161,56 @@ export function isRealCoFile(name?: string | null): boolean {
   return name.trim().toLowerCase().endsWith('.co');
 }
 
+export function lookupKernelLockEntry(
+  kernelLock: KernelLockTableDto | null | undefined,
+  opName: string,
+  phase: 'decode' | 'prefill' | 'tail' | 'mtp' = 'decode',
+  mBucket = 16
+): KernelLockEntryDto | undefined {
+  const entries = kernelLock?.entries;
+  if (!entries?.length || !opName) return undefined;
+  const nm = opName.trim().toLowerCase();
+  const ph = phase.toLowerCase();
+  const samePhase = entries.filter(
+    (e) => (e.op_name || '').toLowerCase() === nm && (e.phase || '').toLowerCase() === ph
+  );
+  if (samePhase.length > 0) {
+    return (
+      samePhase.find((e) => e.m_bucket === mBucket) ??
+      samePhase.find((e) => e.m_bucket === 0) ??
+      samePhase[0]
+    );
+  }
+  if (nm !== 'mla_core_attention') {
+    const anyPhase = entries.filter((e) => (e.op_name || '').toLowerCase() === nm);
+    if (anyPhase.length > 0) {
+      return anyPhase.find((e) => e.m_bucket === mBucket || e.m_bucket === 0) ?? anyPhase[0];
+    }
+  }
+  return undefined;
+}
+
 export function matchFineGrainedRefs(
   op: FrameworkBundleOpPreview,
   l2Ops: readonly LayerOperatorTelemetry[],
   ioProbe?: LayerIoProbeResult | null,
   hasL1?: boolean,
-  phase: 'decode' | 'prefill' = 'decode',
-  kernelStoreMatches?: readonly KernelLookupResultDto[]
+  phase: 'decode' | 'prefill' | 'tail' | 'mtp' = 'decode',
+  kernelStoreMatches?: readonly KernelLookupResultDto[],
+  kernelLock?: KernelLockTableDto | null
 ): FineGrainedRef {
-  const phaseOps = l2Ops.filter((o) => o.phase === phase);
+  const l2Phase = phase === 'prefill' ? 'prefill' : 'decode';
+  const phaseOps = l2Ops.filter((o) => o.phase === l2Phase);
   const pool = phaseOps.length > 0 ? phaseOps : l2Ops;
   const otype = (op.op_type || '').toLowerCase();
   const oname = (op.name || '').toLowerCase();
   const orole = (op.co_role || '').toLowerCase();
 
-  const ksMatch = kernelStoreMatches?.find(
-    (m) => (m.op_name || '').toLowerCase() === oname
-  );
+  const lockEntry = lookupKernelLockEntry(kernelLock, op.name || '', phase, l2Phase === 'prefill' ? 256 : 16);
+  const ksMatch =
+    kernelStoreMatches?.find(
+      (m) => (m.op_name || '').toLowerCase() === oname && (!m.phase || m.phase.toLowerCase() === phase)
+    ) ?? kernelStoreMatches?.find((m) => (m.op_name || '').toLowerCase() === oname);
 
   let matched: LayerOperatorTelemetry | undefined;
 
@@ -218,11 +259,32 @@ export function matchFineGrainedRefs(
     }
   }
 
-  // Never borrow a mismatched representative `.co` onto a missing/unmatched operator!
+  // Single source of truth: Extraction-Time Kernel Lock (01b_kernel_lock.json) > audit match > explicit op binding.
+  // Never borrow a mismatched representative `.co` onto a missing/unmatched operator.
   let coCandidate: string | undefined;
   let ksSymbol: string | undefined;
-  if (ksMatch) {
-    if (ksMatch.match_tier !== 'missing_co' && ksMatch.has_binary && isRealCoFile(ksMatch.co_filename)) {
+  let lockResolution: string | undefined;
+  let lockRuleSource: string | undefined;
+  let lockedKernels: LockedKernelStepDto[] | undefined;
+
+  if (lockEntry) {
+    lockResolution = lockEntry.resolution;
+    lockRuleSource = String(lockEntry.dispatch?.rule_source ?? lockEntry.dispatch?.family ?? 'kernel_lock');
+    lockedKernels = lockEntry.kernels?.length ? lockEntry.kernels : undefined;
+    const primary =
+      lockEntry.kernels?.find((k) => k.stage === 'main' || k.stage === 'stage1' || k.stage === '1stage') ??
+      lockEntry.kernels?.[0];
+    if (lockEntry.is_composite_layer) {
+      coCandidate = `composite:${lockEntry.reuses_layer_kind || 'moe'}_layer`;
+    } else if (lockEntry.resolution !== 'unresolved' && primary && isRealCoFile(primary.co_file)) {
+      coCandidate = primary.co_file;
+      ksSymbol = primary.symbol || undefined;
+    }
+  } else if (ksMatch) {
+    lockResolution = ksMatch.resolution;
+    lockRuleSource = ksMatch.source;
+    lockedKernels = ksMatch.kernels?.length ? ksMatch.kernels : undefined;
+    if (ksMatch.match_tier !== 'missing_co' && ksMatch.has_binary && (isRealCoFile(ksMatch.co_filename) || ksMatch.co_filename.startsWith('composite:'))) {
       coCandidate = ksMatch.co_filename;
       ksSymbol = ksMatch.co_symbol || undefined;
     } else {
@@ -233,6 +295,7 @@ export function matchFineGrainedRefs(
   } else if (isRealCoFile(op.co_kernel)) {
     coCandidate = op.co_kernel;
   } else if (
+    !kernelLock &&
     matched &&
     isRealCoFile(matched.co_kernel) &&
     !(otype === 'glue' && orole && matched.role && orole !== matched.role) &&
@@ -244,13 +307,20 @@ export function matchFineGrainedRefs(
 
   const ref: FineGrainedRef = {
     cfgCoFile: coCandidate,
+    l2CoSymbol: ksSymbol,
+    l2CoSource: lockRuleSource,
+    lockResolution,
+    lockRuleSource,
+    lockedKernels,
+    isCompositeLayer: lockEntry?.is_composite_layer,
+    reusesLayerKind: lockEntry?.reuses_layer_kind,
     hasL1Telemetry: Boolean(hasL1 || (matched && matched.cycles > 0)),
   };
 
   if (matched) {
     ref.l2OpName = matched.name;
     ref.l2Role = matched.role;
-    ref.l2CoSource = ksMatch?.source || matched.co_source;
+    ref.l2CoSource = lockRuleSource || ksMatch?.source || matched.co_source;
     ref.l2CoSymbol = ksSymbol || matched.co_symbol;
     ref.l2LatencyUs = matched.latency_us;
     ref.l2Bottleneck = matched.bottleneck;
@@ -303,8 +373,9 @@ export function computePyTorchDagLayout(
   l2Ops: readonly LayerOperatorTelemetry[] = [],
   ioProbe?: LayerIoProbeResult | null,
   hasL1?: boolean,
-  phase: 'decode' | 'prefill' = 'decode',
-  kernelStoreMatches?: readonly KernelLookupResultDto[]
+  phase: 'decode' | 'prefill' | 'tail' | 'mtp' = 'decode',
+  kernelStoreMatches?: readonly KernelLookupResultDto[],
+  kernelLock?: KernelLockTableDto | null
 ): PyTorchDagLayout {
   if (!ops.length) {
     return {
@@ -404,7 +475,7 @@ export function computePyTorchDagLayout(
       shapeSummary: summarizeParams(op),
       launchGeometry: phase === 'prefill' ? (op.prefill_launch_geometry ?? op.launch_geometry) : op.launch_geometry,
       deps: effDeps,
-      refs: matchFineGrainedRefs(op, l2Ops, ioProbe, hasL1, phase, kernelStoreMatches),
+      refs: matchFineGrainedRefs(op, l2Ops, ioProbe, hasL1, phase, kernelStoreMatches, kernelLock),
       layer,
       lane,
       x,

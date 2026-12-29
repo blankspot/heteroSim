@@ -54,7 +54,7 @@ def test_dual_mode_bundle_and_hbm_topology():
     assert b_cycle.provenance["extraction_method"] == "profile_plus_strict_launch_parse"
 
     analysis = analyze_framework_bundle(b_cycle)
-    assert analysis["graph_summary"]["bound_co_ops"] > 0
+    assert analysis["graph_summary"]["moe_layer_op_count"] > 0
     comp = compare_framework_modes(b_cycle, b_fast)
     # Do NOT assert that cycle/fast op counts are identical by design (Review H-02). Instead assert
     # the shared rule-DAG topology/contract and that provenance honestly labels the graph structure.
@@ -141,7 +141,7 @@ def test_review_regression_fixes():
     assert "input_rmsnorm" in names and "input_fp8_quant" in names, f"Expected unfused norm+quant, got {names[:4]}"
     attn_op = next(op for op in moe_ops if op["op_type"] == "gqa_attn")
     assert attn_op["graph_capture"] == "eager_split", "vLLM piecewise mode must mark attention as eager_split"
-    assert attn_op.get("bound_prefill_co"), "Attention node should bind prefill FMHA .co"
+    assert attn_op.get("prefill_co_role") == "fmha_prefill", "Attention node should declare prefill FMHA role for Kernel Lock"
     gemm_roles = {op["co_role"] for op in moe_ops if op["op_type"] == "gemm"}
     assert gemm_roles == {"gemm_bf16"}, f"Expected gemm_bf16 role, got {gemm_roles}"
     ar_ops = [op for op in moe_ops if op["op_type"] == "comm_tp_allreduce"]

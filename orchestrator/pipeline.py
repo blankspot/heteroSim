@@ -34,6 +34,7 @@ from contracts import (
 from modules.framework_graph import analyze_framework_bundle, build_framework_bundle
 from modules.kernel_isa import (
     apply_manifest_to_gpu,
+    build_kernel_lock_table,
     compute_asset_coverage,
     create_operator_oracle,
     default_manifest_path,
@@ -644,6 +645,40 @@ class HeteroSimOrchestrator:
                     pass
 
         # ------------------------------------------------------------------
+        # Stage 1b: Extraction-Time Kernel Lock (01b_kernel_lock.json)
+        # ------------------------------------------------------------------
+        t_kl = time.perf_counter()
+        eff_gpu_pre = bundle.gpu or cfg.gpu
+        eff_gfx_pre = (
+            "gfx950"
+            if ("355" in str(eff_gpu_pre).lower() or "350" in str(eff_gpu_pre).lower() or "950" in str(eff_gpu_pre).lower())
+            else "gfx942"
+        )
+        has_real_cat = bool(_active_cat_dir and os.path.isfile(os.path.join(_active_cat_dir, "kernel_store.json")))
+        # Fail-fast by default when a Docker image catalog is active; dev-only --allow-unlocked overrides.
+        # In pure analytic / no-catalog test runs, allow unlocked so standalone unit tests without a Docker catalog proceed.
+        eff_allow_unlocked = bool(getattr(cfg, "allow_unlocked", False)) or (not has_real_cat)
+        kernel_lock_table = build_kernel_lock_table(
+            bundle.execution_graph or {},
+            catalog_dir=_active_cat_dir if has_real_cat else "",
+            gfx_arch=eff_gfx_pre,
+            model=str((bundle.model_spec or {}).get("name") or cfg.model),
+            parallel=str(bundle.parallel or cfg.parallel),
+            model_spec=bundle.model_spec or {},
+            profile=bundle.framework_profile or {},
+            q_seqlen=1 + max(0, int(getattr(cfg.workload, "mtp_k", 0) or 0)),
+            allow_unlocked=eff_allow_unlocked,
+        )
+        self._kernel_lock_table = kernel_lock_table
+        if isinstance(bundle.execution_graph, dict):
+            bundle.execution_graph["kernel_lock_summary"] = kernel_lock_table.summary()
+        if out_dir:
+            p_kl = os.path.join(out_dir, "01b_kernel_lock.json")
+            kernel_lock_table.save(p_kl)
+            artifacts["kernel_lock"] = p_kl
+        timings["kernel_lock"] = round(time.perf_counter() - t_kl, 6)
+
+        # ------------------------------------------------------------------
         # Stage 2: Layer 2 (kernel_isa) + Layer 1 (microarch) Oracle Wiring
         # ------------------------------------------------------------------
         _emit_stage_progress(
@@ -808,6 +843,7 @@ class HeteroSimOrchestrator:
                     ls_comm_hints["moe_a2a_backend"] = _mb
         except Exception:
             ls_comm_hints = {}
+        ls_comm_hints["kernel_lock"] = kernel_lock_table
         oracle = create_operator_oracle(
             mode=modes.kernel_isa,
             microarch_mode=modes.microarch,
@@ -837,6 +873,7 @@ class HeteroSimOrchestrator:
             lockstep_model_spec=getattr(bundle, "model_spec", None),
             lockstep_comm_policy=ls_comm_policy,
             lockstep_comm_hints=ls_comm_hints,
+            kernel_lock=kernel_lock_table,
         )
         res_plan = (
             oracle.resource_plan
@@ -891,6 +928,11 @@ class HeteroSimOrchestrator:
         }
         if manifest_error:
             kernel_summary["manifest_error"] = manifest_error
+        if getattr(self, "_kernel_lock_table", None) is not None:
+            kernel_summary["kernel_lock"] = {
+                **self._kernel_lock_table.summary(),
+                "golden_verification": self._kernel_lock_table.golden_verification,
+            }
         if cfg.arch_override_json:
             kernel_summary["arch_override_json"] = cfg.arch_override_json
         if cfg.addrstream_path:
@@ -949,6 +991,7 @@ class HeteroSimOrchestrator:
                     cat_dir=cat_dir,
                     out_dir=self.config.out_dir or "",
                     batch_tokens=int(getattr(self.config, "batch_tokens", 0) or 32),
+                    kernel_lock=getattr(self, "_kernel_lock_table", None),
                 )
                 kernel_summary["missing_operator_count"] = len(missing_ops)
                 kernel_summary["missing_operators"] = missing_ops
@@ -1374,10 +1417,12 @@ class HeteroSimOrchestrator:
             provenance = {}
         l3_prov_disc = provenance.get("execution_disclosures") or {}
         l3_attr_disc = getattr(bundle, "execution_disclosures", None) or {}
+        kl_tbl = getattr(self, "_kernel_lock_table", None)
         merged = merge_disclosures(
             self._collect_l4_disclosures(bundle, serving_report),
             l3_prov_disc,
             l3_attr_disc,
+            kl_tbl.disclosures if (kl_tbl is not None and isinstance(kl_tbl.disclosures, dict)) else None,
             self._collect_oracle_and_lockstep_disclosures(bundle, kernel_summary, oracle=oracle),
             (kernel_summary.get("lockstep_layer") or {}).get("disclosures")
             if isinstance(kernel_summary.get("lockstep_layer"), dict) else None,
@@ -1542,6 +1587,7 @@ class HeteroSimOrchestrator:
                     lockstep_addr_trace=ls_addr,
                     precomputed_lockstep_report=precomputed_ls,
                     lockstep_telemetry=ls_tel,
+                    kernel_lock=getattr(self, "_kernel_lock_table", None),
                 )
                 if ms_report.get("report_path"):
                     artifacts["microscope_report"] = str(ms_report["report_path"])
@@ -1587,7 +1633,10 @@ class HeteroSimOrchestrator:
                         fidelity="cycle" if cfg.modes.microarch == "cycle" else "fast",
                         threads=int(getattr(cfg, "threads", 0) or 0),
                         addr_trace_path=ls_addr,
-                        comm_hints=resolve_bundle_comm_hints(bundle) or None,
+                        comm_hints={
+                            **(resolve_bundle_comm_hints(bundle) or {}),
+                            **({"kernel_lock": getattr(self, "_kernel_lock_table", None)} if getattr(self, "_kernel_lock_table", None) is not None else {}),
+                        } or None,
                     )
                 if out_dir:
                     ms_root = os.path.join(out_dir, "microscope")

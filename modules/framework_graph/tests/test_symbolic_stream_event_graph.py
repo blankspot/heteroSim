@@ -20,7 +20,15 @@ from modules.framework_graph.src.symbolic_tracer import (
 )
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-SAMPLE_SRC = os.path.join(REPO_ROOT, "import_image", "full_src.tar.gz")
+_CATALOG_SRC_CAND = os.path.join(
+    REPO_ROOT, "runs", "image_catalogs",
+    "sglang-rocm_v0.5.19-rocm700-mi30x-20260915_gfx942_2ff42d", "dryrun", "sglang_srt_src.tar.gz",
+)
+SAMPLE_SRC = (
+    _CATALOG_SRC_CAND
+    if os.path.isfile(_CATALOG_SRC_CAND)
+    else os.path.join(REPO_ROOT, "import_image", "full_src.tar.gz")
+)
 
 
 def _check_dag_acyclic(seg: Dict[str, Any]) -> bool:

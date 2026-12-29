@@ -6,7 +6,7 @@
 
 - **负责**：
   - 请求状态机与分 DP Rank KV 块池管理（`kv_cache.py`：`Request`, `KVCachePool`, `DPClusterKVCache`，支持 Radix/APC 前缀命中与 `retract_batch` / `recompute_lifo` 抢占）；
-  - 单步前向时延评估（`step_oracle.py`：`HeteroSimStepOracle`，支持 `ExecutionGraph` 逐节点执行、Stage 4e 锁步层反馈接入、QuickReduce 1 MB 阈值压缩、MoRI TBO 重叠、HIP Graph 分桶、Host Overlap Scheduler 与 ATOM/TileLang 后端透传）；
+  - 单步前向时延评估（`step_oracle.py`：`HeteroSimStepOracle`，支持 `ExecutionGraph` 逐节点执行、只读消费 `OperatorOracle.kernel_lock` 锁定的 `.co` 与分阶段信息（保持 R-09 零跨层 import）、Stage 4e 锁步层反馈接入、QuickReduce 1 MB 阈值压缩、MoRI TBO 重叠、HIP Graph 分桶、Host Overlap Scheduler 与 ATOM/TileLang 后端透传）；
   - 可选 M3 分段代理加速（`step_surrogate.py`：`PiecewiseStepSurrogate`，默认关闭，启用时严格披露 `l4.accel.m3_piecewise_surrogate`）；
   - 双模式服务引擎：`cycle`（`des_engine.py`：`SingleNodeServingDES`）与 `fast`（`fast_engine.py`：`SteadyStateServingModel`）；
   - 多节点 PD 分离（`pd_disagg.py`：`DisaggregatedPDServingModel`，含经 `L2IoEngine` 评估的 `kv_network` 明细）；

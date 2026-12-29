@@ -361,8 +361,9 @@ def audit_and_fallback_operators(
     cat_dir: str = "",
     out_dir: str = "",
     batch_tokens: int = 32,
+    kernel_lock: Any = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Audit catalog operator coverage for required comm roles and generate fallback HTRs if missing.
+    """Audit catalog operator coverage for required comm roles strictly from KernelLockTable.
 
     Returns `(resolved_targets, missing_operators)`.
     """
@@ -372,7 +373,32 @@ def audit_and_fallback_operators(
     gfx_arch = str(getattr(bundle, "gfx_arch", "") or ("gfx950" if "355" in str(eff_gpu).lower() else "gfx942"))
     queries = _required_comm_queries(bundle)
 
-    if not eff_cat or not os.path.isdir(eff_cat):
+    kl = kernel_lock
+    if kl is None and out_dir:
+        adj_kl = os.path.join(out_dir, "01b_kernel_lock.json")
+        if os.path.isfile(adj_kl):
+            try:
+                from contracts.kernel_lock import KernelLockTable
+                kl = KernelLockTable.load(adj_kl)
+            except Exception:
+                kl = None
+    if kl is None and eff_cat and os.path.isdir(eff_cat):
+        try:
+            from modules.kernel_isa.src.kernel_lock import build_kernel_lock_table
+            kl = build_kernel_lock_table(
+                getattr(bundle, "execution_graph", None) or {},
+                catalog_dir=eff_cat,
+                gfx_arch=gfx_arch,
+                model=str((getattr(bundle, "model_spec", None) or {}).get("name") or ""),
+                parallel=str(getattr(bundle, "parallel", "") or ""),
+                model_spec=getattr(bundle, "model_spec", None) or {},
+                profile=getattr(bundle, "framework_profile", None) or {},
+                allow_unlocked=True,
+            )
+        except Exception:
+            kl = None
+
+    if kl is None and not (eff_cat and os.path.isdir(eff_cat)):
         fb_dir = os.path.join(out_dir, "fallback_traces") if out_dir else ""
         for role_q, prec_q, op_q in queries:
             op_tag = op_q or role_q
@@ -396,50 +422,37 @@ def audit_and_fallback_operators(
             })
         return resolved, missing
 
-    from modules.kernel_isa.src.kernel_store import KernelStore
-
-    ks = KernelStore.load(eff_cat, include_builtin=False)
-    cat_id = str((ks.catalog_meta or {}).get("catalog_id") or os.path.basename(eff_cat))
+    cat_id = str(getattr(kl, "catalog_id", "") or os.path.basename(eff_cat))
     fb_dir = os.path.join(out_dir, "fallback_traces") if out_dir else ""
     seen_targets = set()
     for role_q, prec_q, op_q in queries:
         op_tag = op_q or role_q
-        sel = ks.select_kernel(gfx_arch, role_q, prec_q, op_name=op_q)
-        if sel and sel.entry and sel.entry.has_binary:
-            co_p = sel.entry.abs_path or (
-                os.path.join(eff_cat, sel.entry.rel_path) if sel.entry.rel_path else ""
-            )
-            if co_p and os.path.isfile(co_p):
-                dedup_key = (co_p, str(sel.entry.symbol or ""), op_tag)
-                if dedup_key not in seen_targets:
-                    seen_targets.add(dedup_key)
-                    resolved.append({
-                        "role": role_q,
-                        "op": op_tag,
-                        "precision": prec_q,
-                        "co_path": co_p,
-                        "co_file": os.path.basename(co_p),
-                        "symbol": sel.entry.symbol or "",
-                        "is_fallback": False,
-                    })
-                continue
-        other_arches = sorted({
-            e.arch for e in ks.entries
-            if e.has_binary and ks._role_compatible(e.role, role_q) > 0.0 and e.arch != gfx_arch
-        })
-        if other_arches:
-            miss_reason = "arch_mismatch_in_image_catalog"
-            miss_detail = (
-                f"target={gfx_arch}, catalog '{cat_id}' has {role_q} .co for {', '.join(other_arches)}"
-            )
-        elif sel and sel.entry and not sel.entry.has_binary:
-            miss_reason = "missing_co_in_image_catalog"
-            miss_detail = (
-                f"catalog '{cat_id}' only has index-only symbol ({sel.entry.filename}); no packed .co binary for {gfx_arch}"
-            )
-        else:
-            miss_reason = "missing_co_in_image_catalog"
-            miss_detail = f"no {role_q} .co binary in catalog '{cat_id}' for {gfx_arch}"
+        lk_ent = None
+        if kl is not None and hasattr(kl, "lookup"):
+            lk_ent = kl.lookup(op_tag, phase="decode", m_tokens=batch_tokens)
+            if lk_ent is None and role_q == "allreduce_rmsnorm":
+                lk_ent = (
+                    kl.lookup("attn_tp_allreduce", phase="decode", m_tokens=batch_tokens)
+                    or kl.lookup("ffn_tp_allreduce", phase="decode", m_tokens=batch_tokens)
+                    or kl.lookup("dense_tp_reduce_scatter", phase="decode", m_tokens=batch_tokens)
+                )
+        pk = lk_ent.primary_kernel if lk_ent is not None else None
+        if pk is not None and pk.co_path and os.path.isfile(pk.co_path):
+            dedup_key = (pk.co_path, str(pk.symbol or ""), op_tag)
+            if dedup_key not in seen_targets:
+                seen_targets.add(dedup_key)
+                resolved.append({
+                    "role": role_q,
+                    "op": op_tag,
+                    "precision": prec_q,
+                    "co_path": pk.co_path,
+                    "co_file": pk.co_file or os.path.basename(pk.co_path),
+                    "symbol": pk.symbol or "",
+                    "is_fallback": False,
+                })
+            continue
+        miss_reason = "missing_co_in_kernel_lock"
+        miss_detail = f"Operator '{op_tag}' is unresolved in KernelLockTable for {gfx_arch} (catalog '{cat_id}')"
         fb_path = ""
         if fb_dir:
             fb_path = _write_synthetic_fallback_htr(
@@ -455,7 +468,7 @@ def audit_and_fallback_operators(
             "precision": prec_q,
             "arch": gfx_arch,
             "catalog_id": cat_id,
-            "catalog_arches": other_arches,
+            "catalog_arches": [],
             "reason": miss_reason,
             "detail": miss_detail,
             "fallback_used": "synthetic_htr" if fb_path else "analytic",
@@ -789,6 +802,7 @@ def run_microscope_suite(
     lockstep_addr_trace: str = "",
     precomputed_lockstep_report: Optional[Dict[str, Any]] = None,
     lockstep_telemetry: Optional[Dict[str, Any]] = None,
+    kernel_lock: Any = None,
 ) -> Dict[str, Any]:
     """Execute unified 4b -> 4c -> 4d (+ optional 4e lockstep) microscope suite with strict accounting."""
     import tempfile
@@ -807,6 +821,7 @@ def run_microscope_suite(
             cat_dir=cat_dir,
             out_dir=work_root,
             batch_tokens=ref_tok,
+            kernel_lock=kernel_lock,
         )
 
         eff_threads = int(threads) if int(threads or 0) > 0 else max(2, min(8, (os.cpu_count() or 4) // 2))

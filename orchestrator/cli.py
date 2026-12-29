@@ -94,6 +94,9 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     fg_grp.add_argument("--full-grid", dest="lockstep_full_grid", action="store_true", default=None, help="Instantiate all real CTAs in N-GPU lockstep (disable per-XCD rep CTA io_scale reduction)")
     fg_grp.add_argument("--no-full-grid", dest="lockstep_full_grid", action="store_false", help="Use per-XCD representative CTAs + io_scale reduction in lockstep")
     p.add_argument("--megamoe-fused", dest="lockstep_megamoe_fused", default=None, choices=["auto", "on", "off"], help="FlyDSL MegaMoE v2 persistent tile-pipelined fused mode (auto=MI355X only)")
+    au_grp = p.add_mutually_exclusive_group()
+    au_grp.add_argument("--allow-unlocked", dest="allow_unlocked", action="store_true", default=None, help="Dev-only: allow unresolved operators in Kernel Lock (emits critical disclosure; default fail-fast)")
+    au_grp.add_argument("--no-allow-unlocked", dest="allow_unlocked", action="store_false", help="Strict fail-fast Kernel Lock mode (default)")
     p.add_argument("--batch-tokens", type=int, default=None, help="Explicit per-rank batch tokens point for 4b/4c/4d microscope & full-cycle (0=auto from L4 hotspots)")
     p.add_argument("--workload-points-json", default=None, help="JSON file listing specific workload points for extracted 4b/4c/4d and strict full-cycle")
     l2w_grp = p.add_mutually_exclusive_group()
@@ -169,6 +172,7 @@ def _build_cfg_from_args(args):
         "lockstep_addr_trace": args.lockstep_addr_trace,
         "lockstep_full_grid": args.lockstep_full_grid,
         "lockstep_megamoe_fused": args.lockstep_megamoe_fused,
+        "allow_unlocked": args.allow_unlocked,
         "batch_tokens": args.batch_tokens,
         "workload_points_json": args.workload_points_json,
         "l2_warm_residency": args.l2_warm_residency,

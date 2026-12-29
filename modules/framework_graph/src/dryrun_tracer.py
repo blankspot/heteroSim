@@ -55,24 +55,12 @@ def _make_op(name, op_type, parallel_scope, co_role="", **params):
     }
 
 
-def _bind_manifest(ops, manifest_path, gfx_arch, fmoe_block_m_override=None):
-    """Bind each op in the graph to its exact verified `.co` filename from kernel_manifest.json."""
-    if not manifest_path or not os.path.exists(manifest_path):
-        return ops
-    with open(manifest_path, "r") as f:
-        mdata = json.load(f)
-    best = mdata.get("best_by_arch", {}).get(gfx_arch, {})
-    for op in ops:
-        role = op.get("co_role", "")
-        if role and role in best:
-            op["bound_co"] = best[role]["path"]
-            if best[role].get("tile_bm"):
-                op["tile"] = [best[role]["tile_bm"], best[role]["tile_bn"], best[role]["tile_bk"]]
-        prole = op.get("prefill_co_role", "")
-        if prole and prole in best:
-            op["bound_prefill_co"] = best[prole]["path"]
-        if op.get("op_type") == "fmoe" and fmoe_block_m_override:
-            op.setdefault("params", {})["aiter_fmoe_block_m"] = int(fmoe_block_m_override)
+def _apply_fmoe_block_m(ops, fmoe_block_m_override=None):
+    """Attach optional FMoE block_m override onto graph ops (kernel .co locking happens in Stage 1b Kernel Lock)."""
+    if fmoe_block_m_override:
+        for op in ops:
+            if op.get("op_type") == "fmoe":
+                op.setdefault("params", {})["aiter_fmoe_block_m"] = int(fmoe_block_m_override)
     return ops
 
 
@@ -915,21 +903,21 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
                                         bytes_per_tok=H * 2, **tp_ar_extra))
 
     dense_layer_ops = _annotate_dag_ops(
-        _bind_manifest(list(attn_ops) + list(dense_ffn_ops), manifest_path, gfx_arch, fmoe_bm_override),
+        _apply_fmoe_block_m(list(attn_ops) + list(dense_ffn_ops), fmoe_bm_override),
         "dense", prof, model=model, gfx_arch=gfx_arch,
     )
     moe_layer_ops = _annotate_dag_ops(
-        _bind_manifest(list(attn_ops) + list(moe_ffn_ops), manifest_path, gfx_arch, fmoe_bm_override),
+        _apply_fmoe_block_m(list(attn_ops) + list(moe_ffn_ops), fmoe_bm_override),
         "moe", prof, model=model, gfx_arch=gfx_arch,
     )
 
     vocab_local = max(1, model["vocab"] // attn_tp)
     tail_ops = _annotate_dag_ops(
-        _bind_manifest([
+        [
             _make_op("lm_head_proj", "gemm", attn_scope, gemm_role, N=vocab_local, K=H,
                      precision=attn_prec, weight_bpe=attn_wb),
             _make_op("sampler_verify", "glue", attn_scope, "", bytes_per_tok=vocab_local * 2, valu_per_line=4, tag="sample_verify"),
-        ], manifest_path, gfx_arch),
+        ],
         "tail", prof, model=model, gfx_arch=gfx_arch,
     )
 
@@ -945,7 +933,7 @@ def build_graph_from_model_spec(model, framework="sglang", parallel="ep8",
         draft_raw.extend([dict(op) for op in draft_template])
         draft_raw.extend([dict(op) for op in tail_ops])
         mtp_draft_ops = _annotate_dag_ops(
-            _bind_manifest(draft_raw, manifest_path, gfx_arch, fmoe_bm_override),
+            _apply_fmoe_block_m(draft_raw, fmoe_bm_override),
             "draft", prof, model=model, gfx_arch=gfx_arch,
         )
 

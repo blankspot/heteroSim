@@ -627,10 +627,10 @@ class TestMultigpuHighConcAccuracy(unittest.TestCase):
             "image_catalogs",
             "sglang-rocm_v0.5.19-rocm700-mi30x-20260915_gfx942_2ff42d",
         )
-        sgl_src = os.path.join(repo_root, "import_image", "full_src.tar.gz")
+        sgl_src = os.path.join(cat_src, "dryrun", "sglang_srt_src.tar.gz")
         ingest_script = os.path.join(repo_root, "tools", "hsim_image_ingest.py")
         if not (os.path.isdir(cat_src) and os.path.isfile(sgl_src) and os.path.isfile(ingest_script)):
-            self.skipTest("Local real SGLang catalog or full_src.tar.gz fixture not present")
+            self.skipTest("Local real SGLang catalog or dryrun/sglang_srt_src.tar.gz fixture not present")
 
         with tempfile.TemporaryDirectory(prefix="hsim_r13_real_e2e_") as td:
             cat_v2_dir = os.path.join(td, "catalog_v2")

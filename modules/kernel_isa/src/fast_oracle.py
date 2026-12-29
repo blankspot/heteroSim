@@ -343,6 +343,7 @@ class CalibratedAnalyticCache(L2IoCoSimMixin):
         lockstep_fidelity: str = "fast",
         lockstep_comm_policy: Optional[Dict[str, Any]] = None,
         lockstep_comm_hints: Optional[Dict[str, Any]] = None,
+        kernel_lock: Any = None,
     ):
         self._init_io_cosim(
             io_mode=io_mode,
@@ -365,6 +366,7 @@ class CalibratedAnalyticCache(L2IoCoSimMixin):
             lockstep_fidelity=str(lockstep_fidelity or "fast"),
             lockstep_comm_policy=lockstep_comm_policy,
             lockstep_comm_hints=lockstep_comm_hints,
+            kernel_lock=kernel_lock,
         )
         self.sim_calls = 0
         self.cache_hits = 0

@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -1391,102 +1392,6 @@ def _image_kernel_entries(cat_dir: str) -> List[Dict[str, Any]]:
             entries = []
     _IMAGE_KERNEL_ENTRY_CACHE[key] = entries
     return entries
-
-
-def _resolve_co_for_image_op(
-    op: Dict[str, Any],
-    gpu_arch: str = "mi300x",
-    precision: str = "fp8",
-    cat_dir: str = "",
-) -> Tuple[str, str]:
-    """Select a real `.co` for one image-graph op from the image `kernel_store.json`.
-
-    Priority: graph-bound `.co` > image kernel_store role/precision/arch match.
-    Returns ("", "") when the image has no binary for that op/role.
-    """
-    bound = str(op.get("bound_co") or "").strip()
-    if bound:
-        cand = bound
-        if not os.path.isabs(cand):
-            for root in (os.getcwd(), os.environ.get("HSIM_REPO_ROOT", "")):
-                if root and os.path.isfile(os.path.join(root, cand)):
-                    cand = os.path.join(root, cand)
-                    break
-        if os.path.isfile(cand):
-            return cand, "graph_bound_co"
-    if not cat_dir or not os.path.isdir(cat_dir):
-        return "", ""
-    is_c4 = "355" in gpu_arch.lower() or "350" in gpu_arch.lower() or "gfx950" in gpu_arch.lower()
-    target_arch = "gfx950" if is_c4 else "gfx942"
-    role = str(op.get("co_role") or "").lower().strip()
-    ot = str(op.get("op_type") or "").lower().strip()
-    prec = str(precision or "").lower().strip()
-    best: Optional[Dict[str, Any]] = None
-    best_key: Tuple[int, str] = (-1, "")
-    co_dir = os.path.join(cat_dir, "co")
-    for e in _image_kernel_entries(cat_dir):
-        fn = str(e.get("filename") or "")
-        if not fn:
-            continue
-        full = os.path.join(co_dir, fn)
-        if not os.path.isfile(full):
-            continue
-        e_arch = str(e.get("arch") or "").lower().strip()
-        if e_arch and e_arch not in (target_arch, "shared"):
-            continue
-        erole = str(e.get("role") or "").lower().strip()
-        fn_l = fn.lower()
-        _extra = e.get("extra") if isinstance(e.get("extra"), dict) else {}
-        hay = " ".join((fn_l, str(e.get("symbol") or "").lower(),
-                        " ".join(str(x) for x in (_extra.get("kernels") or [])).lower()))
-        score = 0
-        if role and erole == role:
-            score += 60
-        elif role and (role in erole or erole in role):
-            score += 30
-        elif ot in ("gemm", "bmm") and erole.startswith("gemm"):
-            score += 10
-        elif ot in ("fmoe", "fmoe_s2") and erole.startswith("fmoe"):
-            score += 10
-        elif ot in ("mla_attn", "mla_absorb") and erole.startswith("mla"):
-            score += 20
-        elif ot == "topk" and "topk" in erole:
-            score += 20
-        if score <= 0:
-            continue
-        # Role keyword affinity: prefer files whose name/symbol actually carries the
-        # operation family, and reject fused kernels of a different family.
-        role_kw = {
-            "glue_rmsnorm": ("rmsnorm", "layernorm", "norm"),
-            "glue_quant": ("quant", "fp8", "quantize"),
-            "glue_rope_kv": ("rope", "rotary", "kv"),
-            "glue_moe_align": ("align", "moe", "sort", "permute"),
-            "glue_activation": ("silu", "swiglu", "act", "gelu"),
-            "topk": ("topk", "top_k", "grouped_topk"),
-            "mla_decode": ("mla",),
-            "gemm_fp8": ("gemm", "flatmm", "matmul", "mm"),
-            "gemm_bf16": ("gemm", "matmul", "mm", "fp32bf16"),
-            "fmoe_fp8_s1": ("fmoe", "moe", "stage1", "fused_moe"),
-            "fmoe_fp8_s2": ("fmoe", "moe", "stage2", "opus"),
-        }.get(role, ())
-        if role_kw and any(k in hay for k in role_kw):
-            score += 18
-        if role.startswith("glue_") and ("all_reduce" in hay or "allreduce" in hay or "custom_all_reduce" in hay):
-            score -= 40
-        ep = str(e.get("precision") or "").lower().strip()
-        if prec and ep and (prec in ep or ep in prec):
-            score += 12
-        if prec and prec in hay:
-            score += 10
-        if e_arch == target_arch:
-            score += 8
-        key = (score, fn)
-        if score > best_key[0] or (score == best_key[0] and fn < best_key[1]):
-            best, best_key = e, key
-    if best is not None:
-        fn = str(best.get("filename") or "")
-        return os.path.join(co_dir, fn), f"image_kernel_store:{best.get('role')}/{fn}"
-    return "", ""
 
 
 def _load_image_entry_index(cat_dir: str) -> Dict[str, Dict[str, Any]]:
@@ -3862,6 +3767,29 @@ def build_default_layer_kernels(
         and isinstance(_op_plan_obj.get("layers"), dict)
     ):
         _op_plan_layers = _op_plan_obj.get("layers")
+
+    # Extraction-Time Kernel Lock table (single source of truth for op -> .co + symbol)
+    _kernel_lock = _hints.get("kernel_lock")
+    if _kernel_lock is None and _op_plan_layers is not None:
+        # Standalone direct caller fallback: build a KernelLockTable once from the active image catalog
+        try:
+            from .kernel_lock import build_kernel_lock_table
+            _kl_arch = "gfx950" if ("355" in gpu_arch.lower() or "350" in gpu_arch.lower() or "gfx950" in gpu_arch.lower()) else "gfx942"
+            _kl_cat = _resolve_active_catalog_dir(_kl_arch)
+            _kl_eg = {
+                "dense_layer_ops": list(_op_plan_layers.get("dense") or []),
+                "moe_layer_ops": list(_op_plan_layers.get("moe") or []),
+                "prefill_dense_layer_ops": list(_op_plan_layers.get("prefill_dense") or []),
+                "prefill_moe_layer_ops": list(_op_plan_layers.get("prefill_moe") or []),
+            }
+            _kernel_lock = build_kernel_lock_table(
+                _kl_eg,
+                catalog_dir=_kl_cat,
+                gfx_arch=_kl_arch,
+                allow_unlocked=True,
+            )
+        except Exception:
+            _kernel_lock = None
     _comm_by_kind: Dict[str, Dict[str, Dict[str, Any]]] = {}
     if isinstance(_plan_layers, dict):
         for _k, _ents in _plan_layers.items():
@@ -3924,10 +3852,23 @@ def build_default_layer_kernels(
         backend = "" if (str(hint.get("backend") or "").strip() or policy_backend) else comm_backend
         role_hint = stage if (role == "moe_a2a" and stage) else (role or "allreduce")
         eff_dtype = str(hint.get("dtype") or dtype or "")
-        co_path, _co_name = resolve_real_co_for_role(
-            role_hint, gpu_arch, co_dir, backend=backend, dtype=eff_dtype,
-            comm_policy=comm_policy, comm_hints=hint or None,
-        )
+        op_nm_comm = str(entry.get("op_name") or "")
+        co_path = ""
+        co_symbol = ""
+        co_source = ""
+        if _kernel_lock is not None and hasattr(_kernel_lock, "lookup") and op_nm_comm:
+            lk_c = _kernel_lock.lookup(op_nm_comm, phase=phase, m_tokens=batch_tokens)
+            pk_c = lk_c.primary_kernel if lk_c is not None else None
+            if pk_c is not None and pk_c.co_path and os.path.isfile(pk_c.co_path):
+                co_path = pk_c.co_path
+                co_symbol = str(pk_c.symbol or "")
+                co_source = f"kernel_lock:{lk_c.resolution}/{pk_c.stage}"
+        if not co_path:
+            co_path, _co_name = resolve_real_co_for_role(
+                role_hint, gpu_arch, co_dir, backend=backend, dtype=eff_dtype,
+                comm_policy=comm_policy, comm_hints=hint or None,
+            )
+            co_source = "role_comm_fallback" if co_path else "synthetic_fallback"
         pattern = str(entry.get("pattern") or role or "allreduce").lower()
         if pattern == "allreduce":
             pattern = ar_pattern
@@ -3959,6 +3900,8 @@ def build_default_layer_kernels(
             "layer_idx": l_idx,
             "layer_kind": l_kind,
             "co_path": co_path,
+            "co_symbol": co_symbol,
+            "co_source": co_source,
             "per_rank_ctas": [_ctas_val] * R,
             "waves_per_cta": int(_geom["waves"]),
             "launch_source": str(_geom["source"]),
@@ -3981,79 +3924,118 @@ def build_default_layer_kernels(
             spec["peer_traffic_matrix"] = traffic_mat
         return spec
 
-    def _make_image_op_spec(
+    def _make_image_op_specs(
         op: Dict[str, Any],
         prefix: str,
         l_idx: int,
         l_kind: str,
         in_v: int,
         out_v: int,
-    ) -> Dict[str, Any]:
-        """Build one compute/glue/topk spec from an image-graph op (op order from image)."""
+    ) -> List[Dict[str, Any]]:
+        """Build ordered kernel spec(s) from an image-graph op strictly via KernelLockTable."""
         name = str(op.get("name") or "op")
         ot = str(op.get("op_type") or "glue").lower()
         co_role = str(op.get("co_role") or "")
         pr = op.get("params") if isinstance(op.get("params"), dict) else {}
         prec = str(pr.get("precision") or dtype or "fp8")
-        cat_dir = _resolve_active_catalog_dir(
-            "gfx950" if ("355" in gpu_arch.lower() or "350" in gpu_arch.lower() or "gfx950" in gpu_arch.lower()) else "gfx942"
+
+        lk_ent = (
+            _kernel_lock.lookup(name, phase=phase, m_tokens=batch_tokens)
+            if (_kernel_lock is not None and hasattr(_kernel_lock, "lookup"))
+            else None
         )
-        co_path, co_source = _resolve_co_for_image_op(op, gpu_arch, prec, cat_dir)
-        if not co_path and ot in ("gemm", "bmm", "mla_attn", "mla_absorb", "fmoe", "fmoe_s2"):
-            fb_role = "mla" if ot in ("mla_attn", "mla_absorb") else ("moe" if ot in ("fmoe", "fmoe_s2") else "gemm")
-            co_path, _co_name = resolve_real_co_for_role(fb_role, gpu_arch, co_dir, dtype=prec)
-            co_source = f"role_fallback:{fb_role}" if co_path else "synthetic_fallback"
-        elif not co_path:
-            co_source = "synthetic_fallback_no_image_kernel_for_role"
-        if ot in ("fmoe", "fmoe_s2"):
-            ctas = list(moe_ctas_by_rank)
-            full_ctas = list(raw_moe_ctas_by_rank)
-            c_scale = moe_cta_scale
-            l_iter = loop_iters
-            payload = msg_bytes * max(1, int(top_k))
-        elif ot in ("mla_attn", "mla_absorb"):
-            ctas = list(mla_ctas_by_rank)
-            full_ctas = list(raw_mla_ctas_by_rank)
-            c_scale = mla_cta_scale
-            l_iter = loop_iters
-            payload = msg_bytes
-        elif ot in ("gemm", "bmm"):
-            ctas = list(gemm_ctas_by_rank)
-            full_ctas = list(raw_gemm_ctas_by_rank)
-            c_scale = gemm_cta_scale
-            l_iter = loop_iters
-            payload = msg_bytes
-        elif ot == "topk":
-            raw_topk = max(2, min(max(2, int(math.ceil(msg_bytes / float(32 * 1024)))), max(2, int(batch_tokens) // 8)))
-            ctas, c_scale, full_ctas = _scale_comp([raw_topk] * R)
-            l_iter = 1
-            payload = msg_bytes
-        else:
-            raw_glue = max(2, int(math.ceil(msg_bytes / float(32 * 1024))))
-            ctas, c_scale, full_ctas = _scale_comp([raw_glue] * R)
-            l_iter = 1
-            payload = msg_bytes
-        return {
-            "name": f"{prefix}{name}",
-            "role": "compute",
-            "layer_idx": l_idx,
-            "layer_kind": l_kind,
-            "co_path": co_path,
-            "co_source": co_source,
-            "co_role": co_role,
-            "op_type": ot,
-            "per_rank_ctas": ctas,
-            "full_per_rank_ctas": full_ctas,
-            "cta_scale": round(c_scale, 4),
-            "waves_per_cta": 2 if ot in ("gemm", "bmm", "mla_attn", "mla_absorb", "fmoe", "fmoe_s2") else 1,
-            "loop_iters": l_iter,
-            "input_va_base": in_v,
-            "output_va_base": out_v,
-            "payload_bytes_per_rank": payload,
-            "graph_plan_source": "image_source_dag",
-            "l4_op_name": name,
-            "image_source": dict(op.get("image_source") or {}),
-        }
+        if lk_ent is not None:
+            if lk_ent.is_composite_layer:
+                return []
+            if (lk_ent.dispatch or {}).get("fused_into_1stage"):
+                # At high M where AITER get_2stage_cfgs picks 1-stage fused MoE, stage2 is already fused into stage1
+                return []
+
+        locked_steps = list(lk_ent.kernels) if (lk_ent is not None and lk_ent.kernels) else []
+        if not locked_steps:
+            # Explicit unlocked placeholder (only reachable under --allow-unlocked or no-catalog dev mode)
+            locked_steps = [None]
+
+        out_specs: List[Dict[str, Any]] = []
+        multi_step = len(locked_steps) > 1
+        for step in locked_steps:
+            if step is not None:
+                step_stage = str(step.stage or "main")
+                co_path = str(step.co_path or "")
+                co_symbol = str(step.symbol or "")
+                co_source = f"kernel_lock:{lk_ent.resolution}/{step_stage}"
+                spec_name = f"{prefix}{name}__{step_stage}" if (multi_step and step_stage != "main") else f"{prefix}{name}"
+            else:
+                step_stage = "main"
+                co_path = ""
+                co_symbol = ""
+                co_source = "synthetic_fallback_unlocked"
+                spec_name = f"{prefix}{name}"
+
+            is_aux_stage = multi_step and step_stage in ("metadata", "reduce")
+            if is_aux_stage:
+                raw_glue = max(2, int(math.ceil(msg_bytes / float(32 * 1024))))
+                ctas, c_scale, full_ctas = _scale_comp([raw_glue] * R)
+                l_iter = 1
+                w_cta = 1
+                payload = msg_bytes
+            elif ot in ("fmoe", "fmoe_s2"):
+                ctas = list(moe_ctas_by_rank)
+                full_ctas = list(raw_moe_ctas_by_rank)
+                c_scale = moe_cta_scale
+                l_iter = loop_iters
+                w_cta = 2
+                payload = msg_bytes * max(1, int(top_k))
+            elif ot in ("mla_attn", "mla_absorb"):
+                ctas = list(mla_ctas_by_rank)
+                full_ctas = list(raw_mla_ctas_by_rank)
+                c_scale = mla_cta_scale
+                l_iter = loop_iters
+                w_cta = 2
+                payload = msg_bytes
+            elif ot in ("gemm", "bmm"):
+                ctas = list(gemm_ctas_by_rank)
+                full_ctas = list(raw_gemm_ctas_by_rank)
+                c_scale = gemm_cta_scale
+                l_iter = loop_iters
+                w_cta = 2
+                payload = msg_bytes
+            elif ot == "topk":
+                raw_topk = max(2, min(max(2, int(math.ceil(msg_bytes / float(32 * 1024)))), max(2, int(batch_tokens) // 8)))
+                ctas, c_scale, full_ctas = _scale_comp([raw_topk] * R)
+                l_iter = 1
+                w_cta = 1
+                payload = msg_bytes
+            else:
+                raw_glue = max(2, int(math.ceil(msg_bytes / float(32 * 1024))))
+                ctas, c_scale, full_ctas = _scale_comp([raw_glue] * R)
+                l_iter = 1
+                w_cta = 1
+                payload = msg_bytes
+            out_specs.append({
+                "name": spec_name,
+                "role": "compute",
+                "layer_idx": l_idx,
+                "layer_kind": l_kind,
+                "co_path": co_path,
+                "co_symbol": co_symbol,
+                "co_source": co_source,
+                "co_role": co_role,
+                "op_type": ot,
+                "kernel_stage": step_stage,
+                "per_rank_ctas": ctas,
+                "full_per_rank_ctas": full_ctas,
+                "cta_scale": round(c_scale, 4),
+                "waves_per_cta": w_cta,
+                "loop_iters": l_iter,
+                "input_va_base": in_v,
+                "output_va_base": out_v,
+                "payload_bytes_per_rank": payload,
+                "graph_plan_source": "image_source_dag",
+                "l4_op_name": name,
+                "image_source": dict(op.get("image_source") or {}),
+            })
+        return out_specs
 
     for layer_entry in plan:
         l_idx = int(layer_entry.get("index", 0))
@@ -4084,7 +4066,7 @@ def build_default_layer_kernels(
                     specs.append(_make_plan_comm_spec(ce, prefix, l_idx, l_kind, in_v, out_v))
                     comm_stage += 1
                 else:
-                    specs.append(_make_image_op_spec(_op, prefix, l_idx, l_kind, in_v, out_v))
+                    specs.extend(_make_image_op_specs(_op, prefix, l_idx, l_kind, in_v, out_v))
             continue
 
         in0, out0 = _slot_va(va_slot), _slot_va(va_slot + 1)
@@ -4910,7 +4892,7 @@ def _lockstep_execution_disclosures(
                 "synthetic_fallback_ops": synthetic_names[:16],
                 "real_image_kernel_ops": real_src,
             },
-            source="lockstep_layer.build_default_layer_kernels / _resolve_co_for_image_op / lift_real_co_for_lockstep",
+            source="lockstep_layer.build_default_layer_kernels / KernelLockTable / lift_real_co_for_lockstep",
         ))
     if real_src > 0 and not os.environ.get("HSIM_IMAGE_CATALOG_DIR"):
         entries.append(execution_disclosure(

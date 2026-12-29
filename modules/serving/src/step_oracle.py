@@ -1387,8 +1387,25 @@ class HeteroSimStepOracle:
         def _eval_one_op(op):
             otype = op["op_type"]
             pr = op.get("params", {})
+            op_name = str(op.get("name") or "")
             co_override = op.get("bound_co", "")
             prefill_co = op.get("bound_prefill_co") or g["fmha_prefill"]
+            # Read-only lookup from Extraction-Time Kernel Lock (R-09 safe: accesses injected oracle attribute)
+            kl_tbl = getattr(self.cache, "kernel_lock", None)
+            if kl_tbl is not None and hasattr(kl_tbl, "lookup") and op_name:
+                lk_phase = "prefill" if (pf_tok_rank > 0 and dec_seqs_rank == 0) else "decode"
+                lk_ent = kl_tbl.lookup(op_name, phase=lk_phase, m_tokens=max(1, int(M_a)))
+                if lk_ent is not None:
+                    pk = lk_ent.primary_kernel
+                    if pk is not None and pk.co_path:
+                        if lk_phase == "prefill" and otype in ("mla_attn", "gqa_attn"):
+                            prefill_co = pk.co_path
+                        else:
+                            co_override = pk.co_path
+                    if lk_phase == "decode" and otype in ("mla_attn", "gqa_attn"):
+                        lk_pf = kl_tbl.lookup(op_name, phase="prefill", m_tokens=max(1, int(pf_tok_rank or M_a)))
+                        if lk_pf is not None and lk_pf.primary_kernel and lk_pf.primary_kernel.co_path:
+                            prefill_co = lk_pf.primary_kernel.co_path
 
             d_proj = d_attn = d_ffn = d_glue = d_comm = d_uncovered_comm = 0.0
             d_disp = d_comb = d_shared_ffn = d_routed = 0.0

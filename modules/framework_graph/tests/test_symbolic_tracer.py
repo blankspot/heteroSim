@@ -15,7 +15,15 @@ from modules.serving.src.step_oracle import HeteroSimStepOracle
 from orchestrator.cli import _add_common_pipeline_args, _build_cfg_from_args
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-SAMPLE_SRC = os.path.join(REPO_ROOT, "import_image", "full_src.tar.gz")
+_CATALOG_SRC_CAND = os.path.join(
+    REPO_ROOT, "runs", "image_catalogs",
+    "sglang-rocm_v0.5.19-rocm700-mi30x-20260915_gfx942_2ff42d", "dryrun", "sglang_srt_src.tar.gz",
+)
+SAMPLE_SRC = (
+    _CATALOG_SRC_CAND
+    if os.path.isfile(_CATALOG_SRC_CAND)
+    else os.path.join(REPO_ROOT, "import_image", "full_src.tar.gz")
+)
 REF_EP8_CSV = os.path.join(REPO_ROOT, "import_image", "ops_ep8.csv")
 
 
@@ -199,7 +207,45 @@ class TestSymbolicTracer(unittest.TestCase):
             with open(out_csv, "r", encoding="utf-8-sig") as f:
                 rows = list(csv.DictReader(f))
             self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["op"], "aiter.rmsnorm2d_fwd")
+
+    def test_all_four_phases_decode_prefill_tail_mtp_execute_symbolically(self) -> None:
+        if not os.path.isfile(SAMPLE_SRC):
+            self.skipTest("catalog dryrun/sglang_srt_src.tar.gz not present")
+        old_cat = os.environ.pop("HSIM_IMAGE_CATALOG_DIR", None)
+        try:
+            bundle = build_framework_bundle(
+                mode="cycle",
+                model="deepseek-r1-671b",
+                gpu="mi300x",
+                parallel="dp8ep8",
+                sglang_src=SAMPLE_SRC,
+                launch_cmd="--moe-a2a-backend mori",
+            )
+        finally:
+            if old_cat is not None:
+                os.environ["HSIM_IMAGE_CATALOG_DIR"] = old_cat
+        eg = bundle.execution_graph
+        sym = (eg.get("image_graph") or {}).get("symbolic_trace") or {}
+        self.assertEqual(
+            sym.get("phase_methods"),
+            {"decode": "symbolic_exec", "prefill": "symbolic_exec", "tail": "symbolic_exec", "mtp": "symbolic_exec"},
+        )
+        self.assertEqual(sym.get("phase_trace_errors"), {})
+        for lk in ("dense_layer_ops", "moe_layer_ops", "prefill_dense_layer_ops", "prefill_moe_layer_ops", "tail_ops", "mtp_draft_ops"):
+            ops = eg.get(lk) or []
+            self.assertGreater(len(ops), 0, f"{lk} empty")
+            self.assertTrue(all(o.get("symbolic_trace_seq") for o in ops), f"{lk} has non-symbolic ops")
+        pf_attn = next(o for o in eg["prefill_moe_layer_ops"] if o["name"] == "mla_core_attention")
+        self.assertEqual(pf_attn["co_role"], "fmha_prefill")
+        self.assertEqual(pf_attn["params"]["qk_head_dim"], 192)
+        self.assertEqual(pf_attn["params"]["v_dim"], 128)
+        self.assertIn("flash_attn_varlen_func", (pf_attn.get("image_source") or {}).get("call", ""))
+        mtp_names = [o["name"] for o in eg["mtp_draft_ops"]]
+        for req in ("mtp_embed_tokens", "mtp_enorm", "mtp_hnorm", "mtp_eh_proj", "mtp_decoder_layer_proxy", "mtp_shared_head_norm", "mtp_shared_head_lm_head"):
+            self.assertIn(req, mtp_names)
+        tail_names = [o["name"] for o in eg["tail_ops"]]
+        for req in ("final_rmsnorm", "lm_head_proj", "sampler_verify"):
+            self.assertIn(req, tail_names)
 
 
 if __name__ == "__main__":

@@ -63,6 +63,13 @@ from .src.io_calibration_interfaces import (
     scaleup_b1_b7_template,
     validate_b1_b7_measurements,
 )
+from .src.kernel_lock import (
+    KernelLockError,
+    KernelLockTable,
+    build_kernel_lock_table,
+    verify_against_golden_dispatch,
+    verify_kernel_lock,
+)
 
 __all__ = [
     "ARCH_E2E_KERNEL_COUNTS",
@@ -118,6 +125,11 @@ __all__ = [
     "build_model_layer_graph",
     "load_extracted_real_comm_ir",
     "lower_comm_ir_to_htr",
+    "KernelLockTable",
+    "KernelLockError",
+    "build_kernel_lock_table",
+    "verify_kernel_lock",
+    "verify_against_golden_dispatch",
     "fit_va_trace_csv",
     "parse_rocprof_att_code_json",
     "scaleup_b1_b7_template",

@@ -380,6 +380,32 @@ class TestSafeCatalogUnpackAndIngest(unittest.TestCase):
         self.assertEqual(audit["counts"]["exact_co"], 1)
         self.assertEqual(audit["matches"][0]["source"], "composite_layer_reuse")
 
+        # Auxiliary KV-cache / metadata / reduce / Philox / backward kernels must NEVER be misclassified as MLA/FMHA
+        self.assertEqual(
+            infer_kernel_metadata("module_cache_gfx942_fb.co", "_ZN5aiter31concat_and_cache_mla_opt_kernel", "gfx942")["role"],
+            "glue_rope_kv",
+        )
+        self.assertEqual(
+            infer_kernel_metadata("module_mla_metadata_gfx942_fb.co", "_Z24kn_get_mla_metadata_v1_0", "gfx942")["role"],
+            "other",
+        )
+        self.assertEqual(
+            infer_kernel_metadata("module_mla_reduce_gfx942_fb.co", "_Z16kn_mla_reduce_v1", "gfx942")["role"],
+            "other",
+        )
+        self.assertEqual(
+            infer_kernel_metadata("module_fmha_v3_fwd_gfx942_fb.co", "_ZN5aiter20ParsePhiloxCudaState", "gfx942")["role"],
+            "other",
+        )
+        self.assertEqual(
+            infer_kernel_metadata("gfx942_fmha_v3_bwd_bwd_hd192_128_bf16_rtna_pssk_group.co", "", "gfx942")["role"],
+            "other",
+        )
+        self.assertEqual(
+            infer_kernel_metadata("fwd_hd128_fp8.co", "_ZN5aiter18fmha_fwd_hd128_fp8E", "gfx942")["role"],
+            "fmha_prefill",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

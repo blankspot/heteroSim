@@ -60,18 +60,23 @@ flowchart TD
 | `full-fast` | `fast` | `fast` | `fast` | `fast` | `io_mode=scalar`, `lockstep_layer=false`, `concurrencies=[9,17,28]`, `mtp_k=1` |
 | `full-cycle` | `cycle` | `cycle` | `cycle` | `cycle` | `io_mode=microarch`, `io_algo=autotune`, `enable_cosim=true`, `fabric_topology=true`, `all_loops=true`, `with_microscope=true`, `strict_layer_trace=true`, `lockstep_layer=true`, `lockstep_scope="both"`, `lockstep_layers="representative"`, `concurrencies=[9]`, `num_requests=18`, `mtp_k=1` |
 
-`orchestrator` 按 Stage 0→1→2→3→3.5（Microscope）→4 执行，带 `--out-dir` 时落盘：
-- `01_framework_bundle.json`（Layer 3 契约产物）
+`orchestrator` 按 Stage 0→1→1b（Kernel Lock）→2→3→3.5（Microscope）→4 执行，带 `--out-dir` 时落盘：
+- `01_framework_bundle.json`（Layer 3 契约产物，4 阶段全符号执行计算图：`decode`/`prefill`/`tail`/`mtp`）
+- `01b_kernel_lock.json`（Stage 1b 提取期 Kernel Lock 契约产物 `hsim.kernel_lock.v1`，将每个 `(op_name, phase, m_bucket)` 锁定为有序 `.co` 序列与设备内核符号，默认遇到 `unresolved` 快速失败；`--allow-unlocked` 为开发期显式开关并注入 `critical` 披露）
 - `02_serving_report.json`（Layer 4 契约产物）
 - `e2e_report.json` / `e2e_report.md`（端到端报告、`stage_timings_s` 与披露摘要）
 - `microscope/microscope_report.json`（启用 `--with-microscope` 或 `full-cycle` 时产出 4b CFG、4c L1 消融、4d Scale-Up IO 与 Perfetto 时间线）
 
-### 2.2 核心执行主线（L3 → L2 → Stage 4e Lockstep → L1 → L4）
+### 2.2 核心执行主线（L3 → Stage 1b Kernel Lock → L2 → Stage 4e Lockstep → L1 → L4）
 
-1. **L3 图构建与 `image_catalog v2` 水合**：
-   - `symbolic_tracer.py` 对镜像内真实 SGLang `srt` 前向方法做零依赖符号执行（捕获 `SymStream`/`SymEvent` 多流 DAG）；不可用时退回 `image_graph.py`（AST 调用计划）或 `dryrun_tracer.py`（HF Config 规则 DAG + 可选 PyTorch meta / `rocprofv3` CSV 标注）。
+1. **L3 4 阶段符号执行图构建与 `image_catalog v2` 水合**：
+   - `symbolic_tracer.py` 对容器镜像内提取的真实 SGLang `srt` Python 源码（`dryrun/sglang_srt_src.tar.gz`，含 `sglang_srt/{models,layers,speculative}`、`sglang_kernels` 与 `aiter`，不依赖外部 `full_src.tar.gz`）零依赖符号执行全部 4 个推理阶段（**Decode**、**Prefill**、**Tail**、**MTP**），捕获 `SymStream`/`SymEvent` 多流 DAG；不可用时退回 `image_graph.py` 或 `dryrun_tracer.py`。
    - `orchestrator/pipeline.py::_hydrate_bundle_from_catalog_v2()` 从激活的 `KernelStore` 注入真实几何、核能力与持久化 MoE 调度元信息。
-2. **L2 绑定与 Stage 4e 连续锁步（`lockstep_layer.py`）**：
+2. **Stage 1b 提取期 Kernel Lock（`contracts/kernel_lock.py` + `modules/kernel_isa/src/kernel_lock.py`）**：
+   - `tools/hsim_image_ingest.py` 在 Docker 容器内纯 CPU 录制真实 AITER 调度表（`dispatch_tables.json`：`triton_gemm_a8w8_blockscale`、CPU AOT 编译的命中 Triton `.co`、`aiter.fused_moe.get_2stage_cfgs`、全量按架构过滤 `tuned_csvs`、MLA 3 核序列、FMHA Prefill 调度）与 `golden_dispatch.json` 黄金样例。
+   - `build_kernel_lock_table()` 一次性锁定全部 4 阶段 × M 分桶算子（例如 Decode MLA 锁定 3 核有序序列 `[metadata, main, reduce]`；Prefill MLA 锁定 `fwd_hd192x128_bf16_rtz.co`；FMoE 按 `tok` 锁定 2-stage CK2Stages 或 1-stage `fused_moe_1stage`），并与 `golden_dispatch.json` 核验。
+   - 下游所有仿真模块（`lockstep_layer.py`、`io_oracle_mixin.py`、`layer_probe.py`、`step_oracle.py`、`microscope.py`）和前端 UI（`ModelOperatorGraphPanel.tsx`）仅只读查表，旧仿真期启发式打分选核已彻底删除。
+3. **L2 Stage 4e 连续锁步（`lockstep_layer.py`）**：
    - `execution_binding.py` 按 `exact_arch_co > exact_arch_tuning > grid_lambda_ast > extrapolated_arch_tuning > model_default` 确定发射几何与同步结构。
    - 默认非 `--lockstep-full-grid` 模式下使用**物理守恒的等比例 compute CTA 缩放**：每 rank compute CTA 封顶 `max(64, xcds * 8)`，comm CTA 不被计算上限裁剪，compute WG 上保持 `io_scale=1.0`，虚拟 CTA 地址按 `cta_scale` 步进，并在 `extract_lockstep_layer_feedback()` 中按 `cta_scale` 还原 `arrival_skew_us`。
    - **纯计算层单卡精确塌缩**：层内无通信算子时直接塌缩至 1-GPU 精确仿真，披露 `l2.lockstep.pure_compute_single_gpu_collapse`。

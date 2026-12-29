@@ -28,7 +28,7 @@ REAL_CATALOG_DIR = os.path.join(
     "image_catalogs",
     "sglang-rocm_v0.5.19-rocm700-mi30x-20260915_gfx942_2ff42d",
 )
-REAL_SGLANG_SRC = os.path.join(REPO_ROOT, "import_image", "full_src.tar.gz")
+REAL_SGLANG_SRC = os.path.join(REAL_CATALOG_DIR, "dryrun", "sglang_srt_src.tar.gz")
 
 _FORBIDDEN_SUBSTRINGS = (
     "/home/" + "work01",

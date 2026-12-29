@@ -959,6 +959,7 @@ export interface SimulationRequest {
   lockstep_addr_trace?: string;
   lockstep_full_grid?: boolean;
   lockstep_megamoe_fused?: 'auto' | 'on' | 'off';
+  allow_unlocked?: boolean;
   batch_tokens?: number;
 
   // L1 Microarch
@@ -1411,6 +1412,7 @@ export interface SimulationRunPayload {
   artifact_dir: string;
   artifacts: ArtifactEntry[];
   framework_bundle?: FrameworkBundlePreview | null;
+  kernel_lock?: KernelLockTableDto | null;
   layer_io_probe?: LayerIoProbeResult | null;
   layer_compute_probe?: LayerComputeProbeResult | null;
   microscope_report?: MicroscopeReport | null;
@@ -2466,16 +2468,78 @@ export interface ImageCatalogSummary {
   };
 }
 
+export interface LockedKernelStepDto {
+  order: number;
+  stage: string;
+  co_file: string;
+  co_path?: string;
+  symbol?: string;
+  sha256?: string;
+  catalog_id?: string;
+  tile?: [number, number, number];
+  num_warps?: number;
+  num_stages?: number;
+}
+
+export interface KernelLockEntryDto {
+  op_name: string;
+  phase: 'decode' | 'prefill' | 'tail' | 'mtp' | string;
+  m_bucket: number;
+  op_type: string;
+  shape_sig?: string;
+  call_site?: Record<string, unknown>;
+  dispatch?: Record<string, unknown>;
+  kernels: LockedKernelStepDto[];
+  resolution: 'exact' | 'nearest_bucket' | 'policy' | 'composite' | 'unresolved' | string;
+  disclosure?: string;
+  is_composite_layer?: boolean;
+  reuses_layer_kind?: string;
+}
+
+export interface KernelLockTableDto {
+  schema: string;
+  catalog_id: string;
+  image_ref?: string;
+  image_digest?: string;
+  gfx_arch: string;
+  model: string;
+  parallel: string;
+  allow_unlocked: boolean;
+  m_buckets: number[];
+  summary: {
+    total_entries: number;
+    unique_phase_ops: number;
+    entry_counts: Record<string, number>;
+    op_counts: Record<string, number>;
+    unresolved_ops: string[];
+    policy_ops: string[];
+    coverage_pct: number;
+    locked_ok: boolean;
+    allow_unlocked: boolean;
+  };
+  golden_verification?: {
+    present?: boolean;
+    checked?: number;
+    passed?: number;
+    failed?: number;
+    pass_rate_pct?: number;
+  };
+  entries: KernelLockEntryDto[];
+}
+
 export interface KernelLookupResultDto {
   op_name: string;
+  phase?: string;
   role: string;
   arch: string;
   precision: string;
   match_tier: 'exact_co' | 'approx_tile_co' | 'index_only' | 'missing_co';
+  resolution?: string;
   score: number;
   co_filename: string;
   co_path?: string;
   co_symbol?: string;
+  kernels?: LockedKernelStepDto[];
   source: string;
   catalog_id: string;
   has_binary: boolean;

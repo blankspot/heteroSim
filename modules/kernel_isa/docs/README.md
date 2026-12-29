@@ -7,7 +7,8 @@
 - **负责**：
   - 离线 `.co` 收集、架构识别与解码审计（`co_collector.py` → `assets/kernel_manifest.json`）；
   - `.co` 反汇编、多分支 CFG、动态地址注入与 HTR v2 生成（`isa_extractor.py`、`trace_gen.py`）；
-  - 算子绑定与几何推导（`execution_binding.py`）、离线 Image Catalog v2 / KernelStore（`kernel_store.py`）、容器内全执行路径 ISA 采集（`isa_path_pack.py`）；
+  - 提取期确定性 **Kernel Lock（`kernel_lock.py` → `01b_kernel_lock.json`）**：消费镜像内 CPU 实录的 `dispatch_tables.json`、`golden_dispatch.json` 与 `kernel_store.json`，按 `(op_name, phase, m_bucket)` 锁定有序 `.co` 序列与设备内核符号（默认 fail-fast，`--allow-unlocked` 仅用于开发并产生 `critical` 披露）；
+  - 算子几何与同步结构推导（`execution_binding.py`）、离线 Image Catalog v2 / KernelStore（`kernel_store.py`）、容器内全执行路径 ISA 采集（`isa_path_pack.py`）；
   - 双模式 `OperatorOracle`（`cycle_oracle.py` / `fast_oracle.py`）与跨进程 SQLite WAL 持久缓存（`persistent_cache.py`）；
   - Stage 4e 连续 N-GPU 跨层锁步执行（`lockstep_layer.py`）与硬件计时通信时间轴（`comm_timeline.py`）；
   - L2-io 集合规划与网络评测（`src/l2_io/`、`io_cli.py`）及 Scale-Up IO Co-Sim Studio（`io_modeling_studio.py`）；
@@ -30,9 +31,10 @@ modules/kernel_isa/
 │   ├── persistent_cache.py          # SQLite WAL 跨进程内容寻址持久缓存（HSIM_PERSISTENT_CACHE_DIR）
 │   ├── op_catalog.py                # ATOM / TileLang / ROCm 底层库算子目录与后端解析
 │   ├── operator_engine.py           # create_operator_oracle 工厂与算子评测套件
-│   ├── layer_probe.py               # 面向 Web UI 的 L2/L1 诊断探针
+│   ├── layer_probe.py               # 面向 Web UI 的 L2/L1 诊断探针（只读消费 KernelLockTable）
 │   ├── resource_planner.py          # CPU/RAM 感知的并发 worker 与 OMP 线程规划器
-│   ├── kernel_store.py              # Image Catalog v2 存储与 O(1) Shape-Aware 选核
+│   ├── kernel_lock.py               # Stage 1b 提取期确定性 Kernel Lock 解析器与 Golden 核验
+│   ├── kernel_store.py              # Image Catalog v2 存储与 O(1) 几何/访存模式索引
 │   ├── isa_path_pack.py             # 零 GPU 容器内全执行路径 ISA 采集打包器
 │   ├── execution_binding.py         # 后端/同步结构/启动几何推导与绑定契约校验
 │   ├── lockstep_layer.py            # Stage 4e N-GPU 连续跨层真实 .co 锁步与多流 MoE 锁步

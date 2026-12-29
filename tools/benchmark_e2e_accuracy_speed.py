@@ -44,7 +44,7 @@ DEFAULT_REAL_CATALOG_REL = os.path.join(
     "image_catalogs",
     "sglang-rocm_v0.5.19-rocm700-mi30x-20260915_gfx942_2ff42d",
 )
-DEFAULT_REAL_SRC_REL = os.path.join("import_image", "full_src.tar.gz")
+DEFAULT_REAL_SRC_REL = os.path.join(DEFAULT_REAL_CATALOG_REL, "dryrun", "sglang_srt_src.tar.gz")
 INGEST_SCRIPT = os.path.join(REPO_ROOT, "tools", "hsim_image_ingest.py")
 SIM_BIN = runner.find_binary("cpu")
 

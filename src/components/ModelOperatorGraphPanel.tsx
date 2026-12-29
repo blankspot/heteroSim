@@ -3,6 +3,7 @@ import { Activity, Cpu, GitBranch, Layers, Network } from 'lucide-react';
 import type {
   FrameworkBundleOpPreview,
   FrameworkBundlePreview,
+  KernelLockTableDto,
   LayerComputeProbeResult,
   LayerIoProbeResult,
   LockstepLayerReport,
@@ -17,6 +18,7 @@ import {
 
 interface ModelOperatorGraphPanelProps {
   frameworkBundle: FrameworkBundlePreview | null | undefined;
+  kernelLock?: KernelLockTableDto | null;
   layerComputeProbe: LayerComputeProbeResult | null | undefined;
   layerIoProbe: LayerIoProbeResult | null | undefined;
   microscopeReport: MicroscopeReport | null | undefined;
@@ -203,6 +205,7 @@ function matchLockstepKernelForNode(
 
 export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = ({
   frameworkBundle,
+  kernelLock,
   layerComputeProbe,
   layerIoProbe,
   microscopeReport,
@@ -283,9 +286,24 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
   );
 
   const kernelStoreMatches = layerComputeProbe?.l2_summary?.kernel_store_audit?.matches;
+  const effectiveLockPhase: 'decode' | 'prefill' | 'tail' | 'mtp' =
+    currentSection?.key === 'tail'
+      ? 'tail'
+      : currentSection?.key === 'mtp'
+        ? 'mtp'
+        : phase;
   const dagLayout = useMemo(
-    () => computePyTorchDagLayout(activeOps, l2OpsAll, layerIoProbe, hasL1, phase, kernelStoreMatches),
-    [activeOps, l2OpsAll, layerIoProbe, hasL1, phase, kernelStoreMatches]
+    () =>
+      computePyTorchDagLayout(
+        activeOps,
+        l2OpsAll,
+        layerIoProbe,
+        hasL1,
+        effectiveLockPhase,
+        kernelStoreMatches,
+        kernelLock
+      ),
+    [activeOps, l2OpsAll, layerIoProbe, hasL1, effectiveLockPhase, kernelStoreMatches, kernelLock]
   );
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -364,7 +382,10 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
           <p className="text-xs text-slate-500 mt-0.5 font-mono">
             {frameworkBundle?.framework?.toUpperCase() || 'LLM'} ·{' '}
             {frameworkBundle?.parallel || '—'} ·{' '}
-            {dagLayout.totalOps} 个算子 · {dagLayout.cfgBoundCount} 个绑定 .co ·{' '}
+            {dagLayout.totalOps} 个算子 · {dagLayout.cfgBoundCount} 个锁定 .co ·{' '}
+            {kernelLock?.golden_verification?.present
+              ? `Golden ${kernelLock.golden_verification.passed}/${kernelLock.golden_verification.checked} · `
+              : ''}
             {telemetrySourceLabel}
           </p>
         </div>
@@ -419,6 +440,18 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
           )}
         </div>
       </div>
+
+      {/* Critical warning when --allow-unlocked dev switch was used with unresolved ops */}
+      {kernelLock?.allow_unlocked && (kernelLock.summary?.unresolved_ops?.length ?? 0) > 0 && (
+        <div className="px-4 py-2 bg-rose-50 border-b border-rose-200 text-xs text-rose-800 flex items-center justify-between gap-2">
+          <span className="font-medium">
+            警告：当前运行开启了开发开关 --allow-unlocked，存在 {kernelLock.summary.unresolved_ops.length} 个未锁定真实 .co 算子（严禁用于正式评测）
+          </span>
+          <span className="font-mono text-[11px] truncate max-w-[320px]">
+            {kernelLock.summary.unresolved_ops.slice(0, 4).join(', ')}
+          </span>
+        </div>
+      )}
 
       {/* Compact L2 + L1 Layer Summary Strip */}
       {(phaseBreakdown || l1Summary) && (
@@ -724,17 +757,50 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
 
             <div className="space-y-1.5 text-[11px] text-slate-700">
               <div className="flex items-start justify-between gap-2">
-                <span className="text-slate-500 shrink-0">绑定 .co 二进制</span>
+                <span className="text-slate-500 shrink-0">锁定 .co 二进制</span>
                 <span
                   className={`font-mono text-right truncate max-w-[300px] ${
                     effectiveCoFile ? 'text-emerald-800 font-medium' : 'text-amber-700'
                   }`}
-                  title={effectiveCoFile || '未绑定 .co（使用解析/合成回退）'}
+                  title={effectiveCoFile || '未锁定 .co（使用解析/合成回退）'}
                 >
-                  {effectiveCoFile ? shortCoName(effectiveCoFile) : '未绑定 .co（回退模型）'}
+                  {effectiveCoFile ? shortCoName(effectiveCoFile) : '未锁定 .co（回退模型）'}
                 </span>
               </div>
-              {(selectedNode.refs.l2CoSource || boundAssetInfo?.source) && (
+              {selectedNode.refs.lockResolution && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500">锁定状态 / 规则来源</span>
+                  <span className="font-mono text-slate-800 truncate max-w-[300px]">
+                    [{selectedNode.refs.lockResolution}] {selectedNode.refs.lockRuleSource || 'kernel_lock'}
+                  </span>
+                </div>
+              )}
+              {selectedNode.refs.l2CoSymbol && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500">设备内核符号</span>
+                  <span className="font-mono text-slate-700 truncate max-w-[300px]" title={selectedNode.refs.l2CoSymbol}>
+                    {selectedNode.refs.l2CoSymbol}
+                  </span>
+                </div>
+              )}
+              {selectedNode.refs.lockedKernels && selectedNode.refs.lockedKernels.length > 1 && (
+                <div className="pt-1 border-t border-slate-200/70 space-y-1">
+                  <div className="text-[10px] text-slate-500">
+                    有序内核序列 ({selectedNode.refs.lockedKernels.length} 步)
+                  </div>
+                  {selectedNode.refs.lockedKernels.map((step) => (
+                    <div key={`${step.order}_${step.stage}`} className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                      <span className="text-slate-500">
+                        {step.order + 1}. [{step.stage}]
+                      </span>
+                      <span className="text-emerald-800 truncate max-w-[260px]" title={step.co_file}>
+                        {shortCoName(step.co_file)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {!selectedNode.refs.lockResolution && (selectedNode.refs.l2CoSource || boundAssetInfo?.source) && (
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-500">资产来源</span>
                   <span className="font-mono text-slate-800">

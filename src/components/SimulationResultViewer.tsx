@@ -1347,6 +1347,7 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
           {/* Model Operator Call Graph with Per-Operator L2 & L1 Execution Details */}
           <ModelOperatorGraphPanel
             frameworkBundle={runPayload.framework_bundle}
+            kernelLock={runPayload.kernel_lock}
             layerComputeProbe={runPayload.layer_compute_probe}
             layerIoProbe={runPayload.layer_io_probe}
             microscopeReport={runPayload.microscope_report}

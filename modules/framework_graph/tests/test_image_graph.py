@@ -287,6 +287,8 @@ class TestImageGraph(unittest.TestCase):
         mtp_proxy = next(o for o in g["mtp_draft_ops"] if o["name"] == "mtp_decoder_layer_proxy")
         self.assertTrue(mtp_proxy.get("is_composite_layer"))
         self.assertEqual(mtp_proxy.get("reuses_layer_kind"), "moe")
+        pf_attn = next(o for o in g["prefill_moe_layer_ops"] if o["name"] == "mla_core_attention")
+        self.assertEqual(pf_attn.get("co_role"), "fmha_prefill")
 
 
 if __name__ == "__main__":

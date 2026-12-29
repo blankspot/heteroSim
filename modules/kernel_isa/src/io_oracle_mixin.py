@@ -250,6 +250,7 @@ class L2IoCoSimMixin:
         lockstep_fidelity: str = "fast",
         lockstep_comm_policy: Optional[Dict[str, Any]] = None,
         lockstep_comm_hints: Optional[Dict[str, Any]] = None,
+        kernel_lock: Any = None,
         persistent_cache: Any = None,
     ) -> None:
         m = str(io_mode or "scalar").lower().strip()
@@ -275,6 +276,9 @@ class L2IoCoSimMixin:
         self.lockstep_comm_hints: Dict[str, Any] = (
             dict(lockstep_comm_hints) if isinstance(lockstep_comm_hints, dict) else {}
         )
+        self.kernel_lock = kernel_lock or self.lockstep_comm_hints.get("kernel_lock")
+        if self.kernel_lock is not None and "kernel_lock" not in self.lockstep_comm_hints:
+            self.lockstep_comm_hints["kernel_lock"] = self.kernel_lock
         if not self.lockstep_comm_hints and isinstance(self.lockstep_model_spec, dict):
             _hc = self.lockstep_model_spec.get("comm_hints")
             if isinstance(_hc, dict):
@@ -670,35 +674,55 @@ class L2IoCoSimMixin:
             ks_loaded: Any = None
             miss_reason = "image_catalog_dir_unset_or_missing" if not (cat_dir and os.path.isdir(cat_dir)) else "missing_co_in_image_catalog"
             miss_detail = ""
+            # Primary source of truth: Extraction-Time Kernel Lock table (zero simulation-time guessing)
+            kl = getattr(self, "kernel_lock", None)
+            if kl is not None and hasattr(kl, "lookup"):
+                lk_ent = kl.lookup(op_q, phase="decode", m_tokens=int(tok_bucket))
+                if lk_ent is None and op_q == "allreduce_rmsnorm":
+                    lk_ent = kl.lookup("attn_tp_allreduce", phase="decode", m_tokens=int(tok_bucket)) or kl.lookup("dense_tp_reduce_scatter", phase="decode", m_tokens=int(tok_bucket))
+                pk = lk_ent.primary_kernel if lk_ent is not None else None
+                if pk is not None and pk.co_path and os.path.isfile(pk.co_path):
+                    co_p = pk.co_path
+                    sym = str(pk.symbol or "")
             if cat_dir and os.path.isdir(cat_dir):
                 try:
                     from modules.kernel_isa.src.kernel_store import KernelStore
                     ks = KernelStore.load(cat_dir, include_builtin=False)
                     ks_loaded = ks
-                    sel_op = "" if op_q == "allreduce_rmsnorm" else op_q
-                    sel = ks.select_kernel(gfx_arch, role_q, eff_dtype, op_name=sel_op)
-                    if sel and sel.entry and sel.entry.has_binary:
-                        cand = sel.entry.abs_path or (
-                            os.path.join(cat_dir, sel.entry.rel_path) if sel.entry.rel_path else ""
+                    if co_p:
+                        mem_pat = (
+                            ks.lookup_kernel_memory_pattern(sym)
+                            or ks.lookup_kernel_memory_pattern(os.path.basename(co_p))
                         )
-                        if cand and os.path.isfile(cand):
-                            co_p = cand
-                            sym = str(sel.entry.symbol or "")
+                    elif kl is None:
+                        # Standalone unit-test fallback when oracle was created without orchestrator KernelLockTable
+                        for e in ks.entries:
+                            if not e.has_binary or str(e.arch or "").lower() != gfx_arch:
+                                continue
+                            fn_l = (e.filename or "").lower()
+                            if op_q == "mori_ep_dispatch_a2a" and "mori" in fn_l and "dispatch" in fn_l:
+                                cand = e.abs_path or os.path.join(cat_dir, e.rel_path)
+                                if os.path.isfile(cand):
+                                    co_p, sym = cand, str(e.symbol or "")
+                                    break
+                            elif op_q == "mori_ep_combine_a2a" and "mori" in fn_l and "combine" in fn_l:
+                                cand = e.abs_path or os.path.join(cat_dir, e.rel_path)
+                                if os.path.isfile(cand):
+                                    co_p, sym = cand, ("EpCombineIntraNodeKernel_fp8_blockwise" if "fp8" in eff_dtype else "EpCombineIntraNodeKernel_bf16_p2p")
+                                    break
+                            elif role_q == "allreduce_rmsnorm" and ("all_reduce" in fn_l or "allreduce" in fn_l):
+                                cand = e.abs_path or os.path.join(cat_dir, e.rel_path)
+                                if os.path.isfile(cand):
+                                    co_p, sym = cand, str(e.symbol or "")
+                                    break
+                        if co_p:
                             mem_pat = (
                                 ks.lookup_kernel_memory_pattern(sym)
                                 or ks.lookup_kernel_memory_pattern(os.path.basename(co_p))
                             )
                     if not co_p:
-                        other_arches = sorted({
-                            e.arch for e in ks.entries
-                            if e.has_binary and ks._role_compatible(e.role, role_q) > 0.0 and e.arch != gfx_arch
-                        })
-                        if other_arches:
-                            miss_reason = "arch_mismatch_in_image_catalog"
-                            miss_detail = f"target={gfx_arch}, catalog has {role_q} .co for {', '.join(other_arches)}"
+                        miss_detail = f"Operator '{op_q}' not locked for {gfx_arch} in KernelLockTable"
                 except Exception:
-                    co_p = ""
-                    sym = ""
                     ks_loaded = None
 
             comm_pol = _resolve_comm_policy_from_store(
@@ -1335,7 +1359,9 @@ class L2IoCoSimMixin:
         eff_gpn = min(max(1, int(gpus_per_node or 8)), eff_gpus)
         arch_key = _normalize_topo_arch(gpu_arch)
         tok_bucket = self._bucket_lockstep_tokens(batch_tokens, ph)
-        skew_b = round(max(1.0, float(skew_factor or 1.25)), 2)
+        # Quantize skew_factor to 0.25 steps (1.0, 1.25, 1.5, 1.75, ...) to avoid 0.01-level
+        # DES straggler jitter triggering dozens of redundant 8-GPU Stage 4e C++ simulations.
+        skew_b = round(min(4.0, max(1.0, float(skew_factor or 1.25))) * 4.0) / 4.0
         layers_spec = str(getattr(self, "lockstep_layers", "representative") or "representative")
         fid = str(getattr(self, "lockstep_fidelity", "fast") or "fast")
         full_grid = bool(getattr(self, "lockstep_full_grid", False))

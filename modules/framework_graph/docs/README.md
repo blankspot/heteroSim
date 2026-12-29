@@ -123,15 +123,19 @@ L3（`modules/framework_graph/src/`）与离线提取工具链（`tools/`）负�
 
 `modules/framework_graph/src/symbolic_tracer.py` 在**无 PyTorch、无 GPU、无 Docker** 的纯标准库环境下执行真实 SGLang `srt` Python `forward()` 代码：
 
-1. **`_SourceLoader`（`symbolic_tracer.py:345-450`）**：直接从目录或压缩包 `sglang_srt_src.tar.gz` / `full_src.tar.gz` 按 AST 解析指定类与方法节点，剥离装饰器，保留原始行号，通过 `compile(..., flags=__future__.annotations.compiler_flag)` + `exec` 注入受控桩命名空间。
-2. **`l4_context` 驱动参数注入**：`resolve_l4_symbolic_params()` 将 L4/L3 输入（`batch`、`ep`、`tp`、`dp`、`moe_dense_tp_size`、`capture`、`fused_decode_mla`、`gfx_arch`、`model_spec`）注入符号张量（仅携带 `shape` + `dtype`，不分配真实权重缓冲）与算子/集合通信桩。
+1. **`_SourceLoader`（`symbolic_tracer.py:345-450`）**：直接从目录或镜像内提取的 `dryrun/sglang_srt_src.tar.gz`（包含 `sglang_srt/{models,layers,speculative}`、`sglang_kernels` 与 `aiter`，不依赖任何外部源码包）按 AST 解析指定类与方法节点，剥离装饰器，保留原始行号，通过 `compile(..., flags=__future__.annotations.compiler_flag)` + `exec` 注入受控桩命名空间。
+2. **`l4_context` 驱动参数注入与 4 阶段全符号执行**：`resolve_l4_symbolic_params()` 将 L4/L3 输入（`batch`、`ep`、`tp`、`dp`、`moe_dense_tp_size`、`capture`、`fused_decode_mla`、`gfx_arch`、`model_spec`）注入符号张量与算子/集合通信桩，并在**全部 4 个阶段**执行真实 SGLang `forward()` 代码（`phase_methods = {decode, prefill, tail, mtp: "symbolic_exec"}`）：
+   - **Decode**：`DeepseekV2DecoderLayer` Dense + MoE 前向（55 行参考对齐）；
+   - **Prefill**：`forward_normal_chunked_kv_rocm_prepare` + `forward_normal_rocm_prepare` + `forward_normal_chunked_kv_core` + `AiterAttnBackend.forward_extend`（确认 `flash_attn_varlen_func(qk_head_dim=192, v_dim=128)`）；
+   - **Tail**：`DeepseekV2Model` final norm + `LogitsProcessor._get_logits` + `Sampler`；
+   - **MTP**：`models/deepseek_nextn.py::DeepseekModelNextN.forward` + `LogitsProcessor._get_logits`。
 3. **55 算子参考一致性（`ops_ep8.csv`）**：在 `deepseek-r1-671b` / `ep8` / `batch_tokens=32` / `capture=True` / `fused_decode_mla=False` 下，`test_symbolic_tracer.py` 验证产出 **55/55 行**与 `import_image/ops_ep8.csv` 在 `op` 序列与 `inputs` 形状上 100% 精确一致，同时在 `dense_layer_ops`、`moe_layer_ops` 中保留 `m_multiplier=8.0`、`N=4608, K=7168`、`experts_per_gpu=32`、FP8 dispatch / BF16 combine 等语义。
 4. **`SymStream` / `SymEvent` 与 `_SymCudaRuntime`（`symbolic_tracer.py:31-244`）**：零依赖拦截 `torch.cuda.Stream` / `Event` / `stream()` 上下文、`wait_event()`、`wait_stream()` 与 `record_event()`，为每条算子记录 `stream`、`stream_priority`、`wait_events`、`record_events`、`launch_context`。
 5. **`alt_stream` 真实探测与 Kahn DAG 校验**：
    - Round 13 新增 `_detect_source_shared_expert_alt_stream(src_path)`（`symbolic_tracer.py:2788-2795`）：直接扫描 `models/deepseek_v2.py` 是否同时存在 `alt_stream` 与 `torch.cuda.stream(self.alt_stream)`。在 `build_symbolic_execution_graph()`（`2833-2864`）中，仅当模型有共享专家（`n_shared_experts > 0`）、追踪行含 `shared_experts`、源码支持 `alt_stream`，且用户未在 `l4_context`/`profile` 显式覆写或启用 `shared_experts_fusion=True` 时置 `shared_expert_alt_stream=True`——**严格不改动 `run_sglang_deepseek_symbolic_trace()`，完整保留 55/55 CSV 一致性**。
    - `build_stream_event_graph()`（`symbolic_tracer.py:2006+`）构建 `hsim.stream_event_graph.v1`（覆盖 `main`/`comm`/`alt_shared`/`kv_xfer`、TBO 双微批、SBO 与并发对），并经 `_validate_stream_event_dag()`（`symbolic_tracer.py:1929-1975`）执行 Kahn 拓扑排序环检测，若检测到悬空 `wait_event` 或死锁环立即拒绝返回伪重叠数据。
 6. **`image_graph.py` 与 `pipeline.py` 四级回退链**（`modules/framework_graph/src/pipeline.py:600-740`）：
-   1. 优先：**`image_source_symbolic_exec`**（`symbolic_tracer.py` 符号执行 Decode + 同源 `image_graph.py` AST `call_plans` 补充 Prefill/Tail/MTP，标注 `l3.image_symbolic_execution`）；
+   1. 优先：**`image_source_symbolic_exec`**（`symbolic_tracer.py` 4 阶段全符号执行 Decode / Prefill / Tail / MTP，标注 `l3.image_symbolic_execution`，仅当单阶段符号执行失败时由 `image_graph.py` AST 补齐）；
    2. 次选：**`image_source_execution_graph`**（直接复用 `dryrun/` 中预构建的 `image_source_dag`）；
    3. 再次：**`image_source_ast`**（调用 `image_graph.build_image_execution_graph()` 基于 `deepseek_exec_info.call_plans` 静态映射，标注 `l3.image_branch_static_resolution`）；
    4. 兜底：**`dryrun_pack_execution_graph` → `rocprofv3`/`pytorch_dryrun`（`trace_metadata_only`）→ `rule_spec_dag`**（`build_graph_from_model_spec()`，标注 `l3.rule_spec_dag_fallback` 诚实披露）。
@@ -150,7 +154,7 @@ L3（`modules/framework_graph/src/`）与离线提取工具链（`tools/`）负�
 | `graph_capture_and_jit` | `extract_graph_capture_and_jit()` (`L4565`) | AST 安全提取 `capture_mode`、`capture_buckets`、`pad_strategy`、`fusion_passes`（4 项融合开关）、`jit_inventory` 及可选 replay/eager launch 周期 | `capture_mode=piecewise`、**`67` buckets**（`[1..512]`）、`pad_strategy=pad_to_next_bucket`、`jit_inventory=160` |
 | `extraction_disclosures`（伴随） | `build_extraction_disclosures()` (`L3679`) | 显式标注静态离线提取无法观测的边界（动态 MoE 路由、热降频、背景拥塞、NIC/Switch 固件、JIT 特化、KV 碎片） | **`6` 条** `hsim.execution_disclosure.v1` |
 
-> **实测性能**：基于真实 `sglang-rocm_v0.5.19-rocm700-mi30x-20260915_gfx942_2ff42d` + `full_src.tar.gz`，`--upgrade-catalog` 耗时 **`2.440–2.450 s`**（含重扫 `800` 个 `.co` 二进制），生成 `image_catalog.json` 体积 **`5.23 MB`**，包含 **`5,285`** 条 `kernel_store` 记录；纯净 `KernelStore.load(..., include_builtin=False)` 仅耗时 **`0.316–0.317 s`**。
+> **实测性能**：基于镜像直出 `sglang-rocm_v0.5.19-rocm700-mi30x-20260915_gfx942_2ff42d`（含内嵌 `dryrun/sglang_srt_src.tar.gz`、`dispatch_tables.json`、`golden_dispatch.json` 及 12 个 CPU AOT Triton blockscale GEMM `.co`），`--upgrade-catalog` 耗时约 `2.5 s`；`KernelLockTable` 4 阶段全量锁定 `81/81` 算子（`0` unresolved，Golden 校验 `62/62 = 100%`）。
 
 ### 3.3 跨生态适配器、安全解包白名单与 `KernelStore` O(1) 索引
 

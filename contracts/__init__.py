@@ -67,6 +67,16 @@ from .topology import (
     GPU_ARCH_SPECS, get_arch_spec, build_system_topology, build_scaleup_switch_topology,
     load_io_calibration, default_io_cal_path, set_link_failures,
 )
+from .kernel_lock import (
+    KERNEL_LOCK_SCHEMA,
+    VALID_LOCK_RESOLUTIONS,
+    CANONICAL_M_BUCKETS,
+    KernelLockError,
+    LockedKernelStep,
+    KernelLockEntry,
+    KernelLockTable,
+    bucket_m_for_lock,
+)
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -118,6 +128,14 @@ __all__ = [
     "build_system_topology",
     "load_io_calibration",
     "default_io_cal_path",
+    "KERNEL_LOCK_SCHEMA",
+    "VALID_LOCK_RESOLUTIONS",
+    "CANONICAL_M_BUCKETS",
+    "KernelLockError",
+    "LockedKernelStep",
+    "KernelLockEntry",
+    "KernelLockTable",
+    "bucket_m_for_lock",
     "set_link_failures",
     "EXECUTION_DISCLOSURE_SCHEMA",
     "DISCLOSURE_STAGES",

@@ -1674,6 +1674,7 @@ async function createServer() {
       body.lockstep_megamoe_fused === 'on' || body.lockstep_megamoe_fused === 'off'
         ? body.lockstep_megamoe_fused
         : 'auto';
+    const allowUnlocked = Boolean(body.allow_unlocked);
     const batchTokens = sanitizeInt(body.batch_tokens, 0, 131072, 0);
     const gpusPerNode = sanitizeInt(activeIoFabric.gpus_per_node, 1, 72, 8);
     const deploymentMode: SimulationRequest['deployment_mode'] =
@@ -1900,6 +1901,9 @@ async function createServer() {
         args.push(fabricTopology ? '--fabric-topology' : '--no-fabric-topology');
         args.push(l2WarmResidency ? '--l2-warm-residency' : '--no-l2-warm-residency');
         args.push(multiStreamOverlap ? '--multi-stream-overlap' : '--no-multi-stream-overlap');
+        if (allowUnlocked) {
+          args.push('--allow-unlocked');
+        }
         if (isCustomHwOrIo) {
           args.push('--arch-override-json', customHwPath);
         }
@@ -2336,6 +2340,11 @@ async function createServer() {
           description: 'L3 Framework Graph output -> L2/L4 input (model_spec, profile, HBM, execution DAG)',
         },
         {
+          absPath: path.join(absDir, '01b_kernel_lock.json'),
+          layer: 'l2',
+          description: 'Stage 1b Extraction-Time Kernel Lock Table JSON (op -> ordered .co + symbol)',
+        },
+        {
           absPath: path.join(absDir, '02_serving_report.json'),
           layer: 'l4',
           description: 'L4 Serving Engine output (per-point latency, throughput, scheduler telemetry)',
@@ -2427,6 +2436,10 @@ async function createServer() {
         microscopeReport = null;
       }
 
+      const kernelLockTable = await fs
+        .readFile(path.join(absDir, '01b_kernel_lock.json'), 'utf-8')
+        .then((t) => JSON.parse(t) as SimulationRunPayload['kernel_lock'])
+        .catch(() => null);
       const artifacts = await collectArtifacts(artifactSpecs);
 
       const typedReport = report as unknown as SimulationRunPayload['report'];
@@ -2439,6 +2452,7 @@ async function createServer() {
         artifact_dir: relDir,
         artifacts,
         framework_bundle: frameworkBundle,
+        kernel_lock: kernelLockTable,
         layer_io_probe: layerIoProbe,
         layer_compute_probe: layerComputeProbe,
         microscope_report: microscopeReport,
@@ -2600,6 +2614,10 @@ async function createServer() {
       const report = JSON.parse(await fs.readFile(path.join(absDir, 'e2e_report.json'), 'utf-8'));
       const markdown = await fs.readFile(path.join(absDir, 'e2e_report.md'), 'utf-8').catch(() => '');
       const frameworkBundle = await extractFrameworkBundlePreview(path.join(absDir, '01_framework_bundle.json'));
+      const kernelLockTable = await fs
+        .readFile(path.join(absDir, '01b_kernel_lock.json'), 'utf-8')
+        .then((t) => JSON.parse(t) as SimulationRunPayload['kernel_lock'])
+        .catch(() => null);
       const layerComputeProbe = await fs
         .readFile(path.join(absDir, '02_layer_probe.json'), 'utf-8')
         .then((t) => JSON.parse(t) as LayerComputeProbeResult)
@@ -2611,6 +2629,7 @@ async function createServer() {
       const relDir = path.relative(REPO_ROOT, absDir).split(path.sep).join('/');
       const artifacts = await collectArtifacts([
         { absPath: path.join(absDir, '01_framework_bundle.json'), layer: 'l3', description: 'L3 Framework Bundle JSON' },
+        { absPath: path.join(absDir, '01b_kernel_lock.json'), layer: 'l2', description: 'Stage 1b Kernel Lock Table JSON' },
         { absPath: path.join(absDir, '02_layer_probe.json'), layer: 'l2', description: 'L2/L1 Layer Probe JSON' },
         { absPath: path.join(absDir, '02_io_probe.json'), layer: 'l2', description: 'L2-IO Collective Fabric Probe JSON' },
         { absPath: path.join(absDir, '02_serving_report.json'), layer: 'l4', description: 'L4 Serving Report JSON' },
@@ -2630,6 +2649,7 @@ async function createServer() {
         artifact_dir: relDir,
         artifacts,
         framework_bundle: frameworkBundle,
+        kernel_lock: kernelLockTable,
         layer_io_probe: layerIoProbe,
         layer_compute_probe: layerComputeProbe,
         microscope_report: microscopeReport,

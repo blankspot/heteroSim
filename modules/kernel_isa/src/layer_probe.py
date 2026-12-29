@@ -35,7 +35,8 @@ from modules.kernel_isa import (
 )
 from modules.framework_graph.src.dryrun_tracer import resolve_l3_launch_geometry_for_batch
 from modules.kernel_isa.src.fast_oracle import GPU_HW_SPECS
-from modules.kernel_isa.src.kernel_store import KernelStore
+from modules.kernel_isa.src.kernel_lock import build_kernel_lock_table, verify_kernel_lock
+from contracts.kernel_lock import KernelLockTable
 from modules.serving.src.step_oracle import HeteroSimStepOracle
 
 
@@ -528,48 +529,55 @@ def run_layer_probe(
     if image_catalog_dir and os.path.isdir(image_catalog_dir):
         os.environ["HSIM_IMAGE_CATALOG_DIR"] = image_catalog_dir
 
-    kstore = KernelStore.load(catalog_dir=image_catalog_dir, include_builtin=True)
     gfx_arch = str(gpu_cfg.get("gfx_arch") or "gfx942")
-    kernel_store_audit = kstore.audit_execution_graph(
-        bundle.execution_graph or {},
-        arch=gfx_arch,
-        M_sample=dec_seqs_rank,
-        default_precision=prec,
-    )
+    eff_cat_dir = image_catalog_dir or os.environ.get("HSIM_IMAGE_CATALOG_DIR", "").strip()
+    adj_lock_path = os.path.join(os.path.dirname(os.path.abspath(bundle_path)), "01b_kernel_lock.json")
+    if os.path.isfile(adj_lock_path):
+        lock_table = KernelLockTable.load(adj_lock_path)
+    else:
+        lock_table = build_kernel_lock_table(
+            bundle.execution_graph or {},
+            catalog_dir=eff_cat_dir,
+            gfx_arch=gfx_arch,
+            model=str(m.get("name") or ""),
+            parallel=str(bundle.parallel or ""),
+            model_spec=m,
+            profile=bundle.framework_profile or {},
+            q_seqlen=dec_q_len,
+            allow_unlocked=True,
+        )
+    kernel_store_audit = verify_kernel_lock(lock_table)
 
-    def _pick_co_detail(
-        roles: tuple[str, ...] | str,
+    def _pick_locked_detail(
+        op_names: tuple[str, ...] | str,
+        phase_q: str,
         fallback: str,
         m_val: int = 16,
-        qsl: int = 1,
-        op_name: str = "",
     ) -> tuple[str, str, str, str]:
-        role_list = (roles,) if isinstance(roles, str) else tuple(roles)
-        best_builtin: Optional[tuple[str, str, str, str]] = None
-        for r in role_list:
-            res = kstore.select_kernel(
-                arch=gfx_arch,
-                role=r,
-                precision=prec,
-                M=m_val,
-                q_seqlen=qsl,
-                head_dim=head_dim,
-                op_name=op_name,
-            )
-            if res.entry and res.entry.has_binary:
-                hit = (res.entry.filename, res.entry.symbol or "", res.entry.catalog_id or "", res.entry.source or "")
-                if res.entry.catalog_id != "builtin":
-                    return hit
-                if best_builtin is None:
-                    best_builtin = hit
-        if best_builtin is not None:
-            return best_builtin
+        names = (op_names,) if isinstance(op_names, str) else tuple(op_names)
+        for nm in names:
+            ent = lock_table.lookup(nm, phase=phase_q, m_tokens=m_val)
+            if ent is not None and ent.primary_kernel and ent.primary_kernel.co_file:
+                pk = ent.primary_kernel
+                return (
+                    pk.co_file,
+                    pk.symbol or "",
+                    pk.catalog_id or lock_table.catalog_id or "",
+                    str((ent.dispatch or {}).get("rule_source") or f"kernel_lock:{ent.resolution}"),
+                )
         return (fallback, "", "", "analytical")
 
-    gemm_co_name, gemm_sym, gemm_cat, gemm_src = _pick_co_detail(
-        _gemm_co_key(prec),
+    gemm_co_name, gemm_sym, gemm_cat, gemm_src = _pick_locked_detail(
+        ("fused_qkv_a_proj_with_mqa", "q_b_proj", "o_proj"),
+        "decode",
         str(gpu_cfg.get(_gemm_co_key(prec), gpu_cfg.get("gemm_bf16", "gemm"))),
         m_val=M_dec,
+    )
+    gemm_pf_co, gemm_pf_sym, gemm_pf_cat, gemm_pf_src = _pick_locked_detail(
+        ("fused_qkv_a_proj_with_mqa", "q_b_proj", "o_proj"),
+        "prefill",
+        gemm_co_name,
+        m_val=M_pf,
     )
 
     # Projections (Decode & Prefill)
@@ -587,7 +595,7 @@ def run_layer_probe(
     _add_op(
         "qkv_o_proj_prefill", "prefill", "gemm", _gemm_co_key(prec),
         pf_layer["proj"], proj_flops_pf, proj_bytes_pf,
-        co_kernel=gemm_co_name, co_symbol=gemm_sym, co_catalog_id=gemm_cat, co_source=gemm_src,
+        co_kernel=gemm_pf_co, co_symbol=gemm_pf_sym, co_catalog_id=gemm_pf_cat, co_source=gemm_pf_src,
     )
 
     # Attention (Decode & Prefill)
@@ -597,11 +605,8 @@ def run_layer_probe(
         attn_flops_pf = 2.0 * M_pf * heads_local * max(M_pf, int(isl // 2)) * (2 * head_dim + qk_rope)
         attn_bytes_pf = M_pf * heads_local * (2 * head_dim + qk_rope) * 2.0 + max(M_pf, int(isl // 2)) * (kv_lora + qk_rope) * kv_bpe
         attn_role = "mla_decode_mtp" if dec_q_len > 1 else "mla_decode"
-        attn_co, attn_sym, attn_cat, attn_src = _pick_co_detail(
-            (attn_role, "mla_decode"),
-            str(gpu_cfg.get("mla_decode", "mla_decode")),
-            m_val=M_dec,
-            qsl=dec_q_len,
+        attn_co, attn_sym, attn_cat, attn_src = _pick_locked_detail(
+            ("mla_core_attention",), "decode", str(gpu_cfg.get("mla_decode", "mla_decode")), m_val=M_dec,
         )
     else:
         attn_flops_dec = 4.0 * M_dec * heads_local * dec_kv * head_dim
@@ -609,16 +614,12 @@ def run_layer_probe(
         attn_flops_pf = 4.0 * M_pf * heads_local * max(M_pf, int(isl // 2)) * head_dim
         attn_bytes_pf = 2.0 * max(M_pf, int(isl // 2)) * kv_heads_local * head_dim * kv_bpe + M_pf * heads_local * head_dim * 4.0
         attn_role = "paged_attn"
-        attn_co, attn_sym, attn_cat, attn_src = _pick_co_detail(
-            "paged_attn",
-            str(gpu_cfg.get("paged_attn", "paged_attn")),
-            m_val=M_dec,
+        attn_co, attn_sym, attn_cat, attn_src = _pick_locked_detail(
+            ("gqa_core_attention", "paged_attn"), "decode", str(gpu_cfg.get("paged_attn", "paged_attn")), m_val=M_dec,
         )
 
-    fmha_co, fmha_sym, fmha_cat, fmha_src = _pick_co_detail(
-        "fmha_prefill",
-        str(gpu_cfg.get("fmha_prefill", "fmha_prefill")),
-        m_val=M_pf,
+    fmha_co, fmha_sym, fmha_cat, fmha_src = _pick_locked_detail(
+        ("mla_core_attention", "fmha_prefill"), "prefill", str(gpu_cfg.get("fmha_prefill", "fmha_prefill")), m_val=M_pf,
     )
 
     _add_op(
@@ -644,16 +645,14 @@ def run_layer_probe(
         s1_bytes_dec = act_exp_dec * (2 * moe_inter) * H * w_bpe + toks_routed_dec * (H + 2 * moe_inter) * act_bpe
         s2_flops_dec = 2.0 * toks_routed_dec * H * moe_inter
         s2_bytes_dec = act_exp_dec * H * moe_inter * w_bpe + toks_routed_dec * (moe_inter + H) * act_bpe
-        fmoe_role_s1 = f"fmoe_{prec}" if prec in ("fp8", "bf16", "int4", "int8") else "fmoe_fp8"
-        fmoe_s1_co, fmoe_s1_sym, fmoe_s1_cat, fmoe_s1_src = _pick_co_detail(
-            (fmoe_role_s1, "fmoe_fp8"),
-            str(gpu_cfg.get("fmoe_fp8", "fmoe_stage1")),
-            m_val=toks_routed_dec,
+        fmoe_s1_co, fmoe_s1_sym, fmoe_s1_cat, fmoe_s1_src = _pick_locked_detail(
+            ("aiter_fmoe_fp8_stage1",), "decode", str(gpu_cfg.get("fmoe_fp8", "fmoe_stage1")), m_val=M_dec,
         )
-        fmoe_s2_co, fmoe_s2_sym, fmoe_s2_cat, fmoe_s2_src = _pick_co_detail(
-            (f"{fmoe_role_s1}_s2", "fmoe_fp8_s2", "fmoe_fp8"),
-            str(gpu_cfg.get("fmoe_fp8_s2", gpu_cfg.get("fmoe_fp8", "fmoe_stage2"))),
-            m_val=toks_routed_dec,
+        fmoe_s2_co, fmoe_s2_sym, fmoe_s2_cat, fmoe_s2_src = _pick_locked_detail(
+            ("aiter_fmoe_fp8_stage2",), "decode", str(gpu_cfg.get("fmoe_fp8_s2", gpu_cfg.get("fmoe_fp8", "fmoe_stage2"))), m_val=M_dec,
+        )
+        fmoe_pf_co, fmoe_pf_sym, fmoe_pf_cat, fmoe_pf_src = _pick_locked_detail(
+            ("aiter_fmoe_fp8_stage1",), "prefill", fmoe_s1_co, m_val=M_pf,
         )
         _add_op(
             "fmoe_stage1_decode", "decode", "fmoe", "fmoe_s1",
@@ -670,7 +669,7 @@ def run_layer_probe(
         _add_op(
             "fmoe_fused_prefill", "prefill", "fmoe", "fmoe_prefill",
             pf_layer["ffn"], pf_moe_flops, pf_moe_bytes,
-            co_kernel=fmoe_s1_co, co_symbol=fmoe_s1_sym, co_catalog_id=fmoe_s1_cat, co_source=fmoe_s1_src,
+            co_kernel=fmoe_pf_co, co_symbol=fmoe_pf_sym, co_catalog_id=fmoe_pf_cat, co_source=fmoe_pf_src,
         )
     else:
         ffn_flops_dec = 2.0 * M_dec * (3 * dense_inter) * H
@@ -685,14 +684,12 @@ def run_layer_probe(
         _add_op(
             "dense_mlp_prefill", "prefill", "gemm", "dense_ffn",
             pf_layer["ffn"], ffn_flops_pf, ffn_bytes_pf,
-            co_kernel=gemm_co_name, co_symbol=gemm_sym, co_catalog_id=gemm_cat, co_source=gemm_src,
+            co_kernel=gemm_pf_co, co_symbol=gemm_pf_sym, co_catalog_id=gemm_pf_cat, co_source=gemm_pf_src,
         )
 
-    # Glue / Norm / RoPE / Quant (Decode & Prefill) — resolve from KernelStore before analytical fallback
-    glue_co, glue_sym, glue_cat, glue_src = _pick_co_detail(
-        ("glue_rmsnorm", "glue_rope_kv", "glue_quant", "glue_moe_align"),
-        "fused_rmsnorm_fp8_rope",
-        m_val=M_dec,
+    # Glue / Norm / RoPE / Quant (Decode & Prefill) — read directly from Kernel Lock
+    glue_co, glue_sym, glue_cat, glue_src = _pick_locked_detail(
+        ("input_rmsnorm", "post_attn_rmsnorm", "rotary_emb"), "decode", "fused_rmsnorm_fp8_rope", m_val=M_dec,
     )
     glue_bytes_dec = M_dec * H * 6.0 * (2.0 if is_moe else 1.0)
     glue_bytes_pf = M_pf * H * 6.0 * (2.0 if is_moe else 1.0)
@@ -707,14 +704,14 @@ def run_layer_probe(
         co_kernel=glue_co, co_symbol=glue_sym, co_catalog_id=glue_cat, co_source=glue_src,
     )
 
-    # Collective Communication (Decode & Prefill) — split EP dispatch & combine so UI never merges them
+    # Collective Communication (Decode & Prefill) — read directly from Kernel Lock
     if dec_layer["comm"] > 0 or pf_layer["comm"] > 0:
         if ep_size > 1:
-            disp_co, disp_sym, disp_cat, disp_src = _pick_co_detail(
-                ("mori_comm",), "mori_ep_dispatch", m_val=M_dec, op_name="mori_ep_dispatch_a2a",
+            disp_co, disp_sym, disp_cat, disp_src = _pick_locked_detail(
+                ("mori_ep_dispatch_a2a",), "decode", "mori_ep_dispatch", m_val=M_dec,
             )
-            comb_co, comb_sym, comb_cat, comb_src = _pick_co_detail(
-                ("mori_comm",), "mori_ep_combine", m_val=M_dec, op_name="mori_ep_combine_a2a",
+            comb_co, comb_sym, comb_cat, comb_src = _pick_locked_detail(
+                ("mori_ep_combine_a2a",), "decode", "mori_ep_combine", m_val=M_dec,
             )
             mori_q = str(bundle.framework_profile.get("mori_quant") or "bf16").lower()
             disp_bpe = 1.0 if prec in ("fp8", "fp4", "int8") else 2.0
@@ -746,9 +743,11 @@ def run_layer_probe(
                 )
         else:
             comm_label = "tp_allreduce"
-            comm_roles = ("allreduce_rmsnorm", "allreduce_rmsnorm_qnt", "comm_allreduce", "mori_comm")
-            comm_co, comm_sym, comm_cat, comm_src = _pick_co_detail(
-                comm_roles, "rccl/mori_collective", m_val=M_dec, op_name=comm_label,
+            comm_co, comm_sym, comm_cat, comm_src = _pick_locked_detail(
+                ("attn_tp_allreduce", "ffn_tp_allreduce", "dense_tp_reduce_scatter"),
+                "decode",
+                "rccl/mori_collective",
+                m_val=M_dec,
             )
             comm_bytes_dec = M_dec * H * 4.0
             comm_bytes_pf = M_pf * H * 4.0

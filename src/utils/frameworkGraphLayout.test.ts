@@ -330,3 +330,79 @@ test('computePyTorchDagLayout separates dispatch vs combine and refuses borrowin
   assert.equal(comb.refs.l2LatencyUs, 31.9);
   assert.equal(miss.refs.cfgCoFile, undefined);
 });
+
+test('computePyTorchDagLayout reads KernelLockTable directly including ordered multi-kernel MLA', () => {
+  const ops: FrameworkBundleOpPreview[] = [
+    { op_id: 'op_mla', name: 'mla_core_attention', op_type: 'mla_attn', deps: [] },
+    { op_id: 'op_unres', name: 'unmatched_op', op_type: 'glue', deps: ['op_mla'] },
+  ];
+  const lockTable = {
+    schema: 'hsim.kernel_lock.v1',
+    catalog_id: 'test_cat',
+    gfx_arch: 'gfx942',
+    model: 'deepseek-r1-671b',
+    parallel: 'ep8',
+    allow_unlocked: true,
+    m_buckets: [16, 256],
+    summary: {
+      total_entries: 3,
+      unique_phase_ops: 3,
+      entry_counts: { exact: 2, unresolved: 1 },
+      op_counts: { exact: 2, unresolved: 1 },
+      unresolved_ops: ['decode:unmatched_op'],
+      policy_ops: [],
+      coverage_pct: 66.7,
+      locked_ok: false,
+      allow_unlocked: true,
+    },
+    entries: [
+      {
+        op_name: 'mla_core_attention',
+        phase: 'decode',
+        m_bucket: 0,
+        op_type: 'mla_attn',
+        dispatch: { family: 'mla_decode', rule_source: 'dispatch_tables.mla_decode[fp8:qsl1]' },
+        kernels: [
+          { order: 0, stage: 'metadata', co_file: 'module_mla_metadata_gfx942_fb.co', symbol: 'kn_get_mla_metadata' },
+          { order: 1, stage: 'main', co_file: 'mla_a8w8_qh8_qseqlen1_gqaratio8_v1.co', symbol: 'mla_a8w8' },
+          { order: 2, stage: 'reduce', co_file: 'module_mla_reduce_gfx942_fb.co', symbol: 'kn_mla_reduce' },
+        ],
+        resolution: 'exact',
+      },
+      {
+        op_name: 'mla_core_attention',
+        phase: 'prefill',
+        m_bucket: 0,
+        op_type: 'mla_attn',
+        dispatch: { family: 'fmha_prefill', rule_source: 'dispatch_tables.fmha_prefill[192:128:bf16]' },
+        kernels: [
+          { order: 0, stage: 'main', co_file: 'fwd_hd192x128_bf16_rtz.co', symbol: 'fmha_fwd_hd192x128' },
+        ],
+        resolution: 'exact',
+      },
+      {
+        op_name: 'unmatched_op',
+        phase: 'decode',
+        m_bucket: 0,
+        op_type: 'glue',
+        dispatch: { family: 'glue_other' },
+        kernels: [],
+        resolution: 'unresolved',
+      },
+    ],
+  };
+
+  const decLayout = computePyTorchDagLayout(ops, [], null, true, 'decode', undefined, lockTable);
+  const decMla = decLayout.nodes.find((n) => n.id === 'op_mla')!;
+  const decUnres = decLayout.nodes.find((n) => n.id === 'op_unres')!;
+  assert.equal(decMla.refs.cfgCoFile, 'mla_a8w8_qh8_qseqlen1_gqaratio8_v1.co');
+  assert.equal(decMla.refs.lockedKernels?.length, 3);
+  assert.equal(decMla.refs.lockResolution, 'exact');
+  assert.equal(decUnres.refs.cfgCoFile, undefined);
+  assert.equal(decUnres.refs.lockResolution, 'unresolved');
+
+  const pfLayout = computePyTorchDagLayout(ops, [], null, true, 'prefill', undefined, lockTable);
+  const pfMla = pfLayout.nodes.find((n) => n.id === 'op_mla')!;
+  assert.equal(pfMla.refs.cfgCoFile, 'fwd_hd192x128_bf16_rtz.co');
+  assert.equal(pfMla.refs.lockedKernels?.length, 1);
+});

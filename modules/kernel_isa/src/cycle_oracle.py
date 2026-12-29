@@ -140,6 +140,7 @@ class KernelSimCache(L2IoCoSimMixin):
         lockstep_model_spec=None,
         lockstep_comm_policy=None,
         lockstep_comm_hints=None,
+        kernel_lock=None,
         persistent_cache=None,
     ):
         self.strict_layer_trace = bool(strict_layer_trace)
@@ -164,6 +165,7 @@ class KernelSimCache(L2IoCoSimMixin):
             lockstep_fidelity="cycle" if str(fidelity or "fast").lower() == "cycle" else "fast",
             lockstep_comm_policy=lockstep_comm_policy,
             lockstep_comm_hints=lockstep_comm_hints,
+            kernel_lock=kernel_lock,
             persistent_cache=persistent_cache,
         )
         self.repo_root = repo_root or REPO_ROOT

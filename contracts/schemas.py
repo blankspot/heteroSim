@@ -473,6 +473,8 @@ class PipelineConfig(_JsonMixin):
     lockstep_megamoe_fused: str = "auto"  # "auto" | "on" | "off"
     batch_tokens: int = 0
     workload_points_json: str = ""
+    # Extraction-time Kernel Lock policy (strict fail-fast by default; dev-only escape hatch)
+    allow_unlocked: bool = False
     # R-05: Cross-operator L2/MALL activation residency & multi-stream overlap
     l2_warm_residency: bool = True
     multi_stream_overlap: bool = True
@@ -524,6 +526,7 @@ class PipelineConfig(_JsonMixin):
         self.lockstep_full_grid = bool(self.lockstep_full_grid)
         _mmf = str(self.lockstep_megamoe_fused or "auto").strip().lower()
         self.lockstep_megamoe_fused = _mmf if _mmf in ("auto", "on", "off") else "auto"
+        self.allow_unlocked = bool(self.allow_unlocked)
         self.prefill_instances = max(1, int(self.prefill_instances or 1))
         self.decode_instances = max(1, int(self.decode_instances or 1))
 
