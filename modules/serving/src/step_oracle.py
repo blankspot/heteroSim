@@ -2480,7 +2480,10 @@ class HeteroSimStepOracle:
                                           skip_strict_comm_for_lockstep=lockstep_covers_phase)
                     if m["moe_layers"] > 0 else d_layer
                 )
-                lm_head_us = self._sim_gemm(lm_tok_rank, vocab_local, H)
+                _kl_t = getattr(self.cache, "kernel_lock", None)
+                _lm_lk = _kl_t.lookup("lm_head_proj", phase="tail", m_tokens=max(1, int(lm_tok_rank))) if (_kl_t is not None and hasattr(_kl_t, "lookup")) else None
+                _lm_co = (_lm_lk.primary_kernel.co_path if (_lm_lk is not None and _lm_lk.primary_kernel and _lm_lk.primary_kernel.co_path) else "")
+                lm_head_us = self._sim_gemm(lm_tok_rank, vocab_local, H, co_override=_lm_co, precision="bf16", weight_bpe=2.0)
                 sample_us = self._glue_stream(g["single_arch"], lm_tok_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="sample_verify")
 
             n_d = m["dense_layers"]
@@ -2620,9 +2623,14 @@ class HeteroSimStepOracle:
                     m["mtp_layer_type"], max(1, q_dec * draft_tok_per_seq), q_dec, q_dec_max, draft_tok_per_seq, q_dkv, 0, 0, 0, q_skew
                 )
                 seqs_rank = (q_dec * draft_tok_per_seq) if self.dp_size <= 1 else max(1, q_dec_max * draft_tok_per_seq)
-                eh_proj_us = self._sim_gemm(seqs_rank, H, 2 * H) if m.get("mtp_has_eh_proj") else 0.0
+                _kl_m = getattr(self.cache, "kernel_lock", None)
+                _eh_lk = _kl_m.lookup("mtp_eh_proj", phase="mtp", m_tokens=max(1, int(seqs_rank))) if (_kl_m is not None and hasattr(_kl_m, "lookup")) else None
+                _eh_co = (_eh_lk.primary_kernel.co_path if (_eh_lk is not None and _eh_lk.primary_kernel and _eh_lk.primary_kernel.co_path) else "")
+                _dlm_lk = _kl_m.lookup("mtp_shared_head_lm_head", phase="mtp", m_tokens=max(1, int(seqs_rank))) if (_kl_m is not None and hasattr(_kl_m, "lookup")) else None
+                _dlm_co = (_dlm_lk.primary_kernel.co_path if (_dlm_lk is not None and _dlm_lk.primary_kernel and _dlm_lk.primary_kernel.co_path) else "")
+                eh_proj_us = self._sim_gemm(seqs_rank, H, 2 * H, co_override=_eh_co, precision="bf16", weight_bpe=2.0) if m.get("mtp_has_eh_proj") else 0.0
                 eh_norm_us = self._glue_stream(g["single_arch"], seqs_rank * 2 * H * 2, valu_per_line=6, cus=cus, tag="mtp_eh_norm")
-                draft_lm_us = self._sim_gemm(seqs_rank, vocab_local, H)
+                draft_lm_us = self._sim_gemm(seqs_rank, vocab_local, H, co_override=_dlm_co, precision="bf16", weight_bpe=2.0)
                 draft_sample_us = self._glue_stream(g["single_arch"], seqs_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="mtp_sample")
                 draft_in_graph = (graph_mode == "full_graph" and p.get("spec_draft_graph_enabled", True))
                 draft_disp_us = p["draft_kernels"] * (p["host_hip_graph_us_per_kernel"] if draft_in_graph else p["host_eager_us_per_kernel"])
