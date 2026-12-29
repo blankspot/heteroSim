@@ -2441,6 +2441,9 @@ class HeteroSimStepOracle:
                 and getattr(self.cache, "oracle_mode", "fast") == "cycle"
             )
 
+            _kl_t = getattr(self.cache, "kernel_lock", None)
+            _lm_lk = _kl_t.lookup("lm_head_proj", phase="tail", m_tokens=max(1, int(lm_tok_rank))) if (_kl_t is not None and hasattr(_kl_t, "lookup")) else None
+            _lm_co = (_lm_lk.primary_kernel.co_path if (_lm_lk is not None and _lm_lk.primary_kernel and _lm_lk.primary_kernel.co_path) else "")
             if parallel_step:
                 with ThreadPoolExecutor(max_workers=min(4, op_workers)) as pool:
                     f_d = (
@@ -2459,7 +2462,7 @@ class HeteroSimStepOracle:
                         )
                         if m["moe_layers"] > 0 else None
                     )
-                    f_lm = pool.submit(self._sim_gemm, lm_tok_rank, vocab_local, H)
+                    f_lm = pool.submit(self._sim_gemm, lm_tok_rank, vocab_local, H, _lm_co, "bf16", 2.0)
                     f_samp = pool.submit(
                         self._glue_stream, g["single_arch"], lm_tok_rank * vocab_local * 2, 4, cus, "sample_verify"
                     )
@@ -2480,9 +2483,6 @@ class HeteroSimStepOracle:
                                           skip_strict_comm_for_lockstep=lockstep_covers_phase)
                     if m["moe_layers"] > 0 else d_layer
                 )
-                _kl_t = getattr(self.cache, "kernel_lock", None)
-                _lm_lk = _kl_t.lookup("lm_head_proj", phase="tail", m_tokens=max(1, int(lm_tok_rank))) if (_kl_t is not None and hasattr(_kl_t, "lookup")) else None
-                _lm_co = (_lm_lk.primary_kernel.co_path if (_lm_lk is not None and _lm_lk.primary_kernel and _lm_lk.primary_kernel.co_path) else "")
                 lm_head_us = self._sim_gemm(lm_tok_rank, vocab_local, H, co_override=_lm_co, precision="bf16", weight_bpe=2.0)
                 sample_us = self._glue_stream(g["single_arch"], lm_tok_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="sample_verify")
 
