@@ -95,7 +95,7 @@ test('applyFidelityPresetToConfig switches cleanly between full-cycle and full-f
   assert.equal(profile.id, 'full-cycle');
   assert.equal(profile.isFullCycle, true);
   assert.match(profile.stackSummary, /IO=microarch/);
-  assert.match(profile.stackSummary, /4e Lockstep/);
+  assert.match(profile.stackSummary, /多卡锁步/);
 
   const fullFast = applyFidelityPresetToConfig(fullCycle, 'full-fast');
   assert.equal(fullFast.modes.kernel_isa, 'fast');
@@ -134,7 +134,7 @@ test('derivePipelineStages tracks running progress and microscope skipped vs ena
   assert.equal(runningStages[0].status, 'done');
   assert.equal(runningStages[3].status, 'done');
   assert.equal(runningStages[4].status, 'active');
-  assert.equal(runningStages[4].modeBadge, '4e lockstep');
+  assert.equal(runningStages[4].modeBadge, '多卡锁步');
   assert.equal(runningStages[5].status, 'pending');
 
   // In fast-des idle mode: microscope stage is marked skipped
@@ -202,7 +202,7 @@ test('derivePipelineStages tracks running progress and microscope skipped vs ena
   assert.equal(doneStages[0].elapsedS, 1.2);
   assert.match(doneStages[1].summaryEn, /24 \.co calls · 9 hits/);
   assert.equal(doneStages[4].elapsedS, 12.4);
-  assert.match(doneStages[4].summaryEn, /4b:4 CFG · 4c:4 L1 · 4d:1 8-rank IO/);
+  assert.match(doneStages[4].summaryEn, /CFG:4 · Microarch:4 · IO:1/);
   assert.equal(doneStages[5].elapsedS, 59.5);
 
   const fastPayload = {
@@ -288,6 +288,6 @@ test('closed-loop Stage 4e progress maps to L4 Serving and displays step delta',
     progress: null,
     runPayload: closedLoopPayload,
   });
-  assert.match(stages[3].summaryEn, /4e \+1\.24%/);
-  assert.match(stages[4].summaryEn, /4e:8G L4 Closed-Loop/);
+  assert.match(stages[3].summaryEn, /Lockstep \+1\.24%/);
+  assert.match(stages[4].summaryEn, /Lockstep:8G Closed-Loop/);
 });

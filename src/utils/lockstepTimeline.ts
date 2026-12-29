@@ -232,7 +232,16 @@ export function buildGanttLayout(
       const endUs = Math.max(startUs, Number(rec.end_us || startUs));
       const durUs = Math.max(0, endUs - startUs);
       const launchUs = Math.max(0, Number(rec.launch_overhead_cycles || 0) * cycToUs);
-      const rawWaitUs = Math.max(0, Number(rec.stall_event || 0) * cycToUs);
+      // Use exact C++ per-GPU wall-clock sync wait interval union (`stall_event_wall`).
+      // For legacy reports that only recorded summed wave-cycles (`stall_event`), normalize
+      // by estimated concurrent wavefronts (~4 waves/CTA) so wave-cycles are never plotted as wall-clock.
+      const rawWaitUs =
+        typeof rec.stall_event_wall === 'number'
+          ? Math.max(0, rec.stall_event_wall * cycToUs)
+          : Math.max(
+              0,
+              (Number(rec.stall_event || 0) / Math.max(1, Number(rec.ctas_completed || 1) * 4)) * cycToUs
+            );
       const waitUs = Math.min(durUs, rawWaitUs);
 
       totalWaitUs += waitUs;

@@ -247,6 +247,98 @@ class TestStepOracleDirectionBLockstep(unittest.TestCase):
         self.assertGreaterEqual(r_no["measured_reqs"], 16)
         self.assertAlmostEqual(r_no["eff_concurrency"], r_dr["eff_concurrency"], delta=1.5)
 
+    def test_des_fine_grained_progress_and_cycle_oracle_context(self) -> None:
+        import io
+        import json
+        import os
+        from contextlib import redirect_stderr
+        from unittest.mock import patch
+        from contracts import WorkloadSpec
+        from modules.framework_graph import build_framework_bundle
+        from modules.kernel_isa import create_operator_oracle
+        from modules.serving import run_serving_simulation
+
+        bundle = build_framework_bundle(
+            mode="fast",
+            profile="inferencex_dsr1_mi300x_sglang_v0519",
+            model="deepseek-r1-671b",
+            gpu="mi300x",
+            parallel="ep8",
+        )
+        oracle = create_operator_oracle(mode="fast", microarch_mode="fast")
+        wl = WorkloadSpec(concurrencies=[8], isl=512, osl=32, num_requests=24, warmup_reqs=8, drain_tail=False)
+        err_buf = io.StringIO()
+        with patch.dict(os.environ, {"HETEROSIM_PROGRESS": "1"}):
+            with redirect_stderr(err_buf):
+                run_serving_simulation(bundle, wl, oracle, mode="cycle")
+        events = [
+            json.loads(line[len("__HSIM_PROGRESS__ "):])
+            for line in err_buf.getvalue().splitlines()
+            if line.startswith("__HSIM_PROGRESS__ ")
+        ]
+        des_events = [e for e in events if "步 " in str(e.get("graph_region", ""))]
+        self.assertTrue(des_events, f"Expected fine-grained DES progress events, got: {events[:5]}")
+        self.assertTrue(all("L4 Serving (cycle)" in str(e.get("stage", "")) for e in des_events))
+        self.assertTrue(any("请求 " in str(e.get("graph_region", "")) for e in des_events))
+
+        # Cycle oracle _emit_progress enriches graph_region with active DES step context + op category
+        co_oracle = create_operator_oracle(mode="cycle", microarch_mode="fast")
+        co_oracle._progress_enabled = True
+        co_oracle.set_progress_context("稳态 · 步 42 · Decode (64 seqs, 8 seq/卡) · 请求 10/24")
+        co_buf = io.StringIO()
+        with redirect_stderr(co_buf):
+            co_oracle._emit_progress("mla_a8w8_qh16_qseqlen2_gqaratio16_ps.co")
+        co_ev = json.loads(co_buf.getvalue().strip()[len("__HSIM_PROGRESS__ "):])
+        self.assertIn("Attention / MLA", co_ev.get("graph_region", ""))
+        self.assertIn("稳态 · 步 42", co_ev.get("graph_region", ""))
+
+    def test_l4_to_l1_sim_tuning_overrides_apply_end_to_end(self) -> None:
+        from contracts import ModuleModes, PipelineConfig, WorkloadSpec
+        from orchestrator.pipeline import HeteroSimOrchestrator
+
+        base_cfg = PipelineConfig(
+            modes=ModuleModes(framework_graph="fast", kernel_isa="fast", microarch="fast", serving="cycle"),
+            profile="inferencex_dsr1_mi300x_sglang_v0519",
+            model="deepseek-r1-671b",
+            gpu="mi300x",
+            parallel="ep8",
+            with_microscope=False,
+            strict_layer_trace=False,
+            lockstep_layer=False,
+            workload=WorkloadSpec(concurrencies=[8], isl=512, osl=32, num_requests=16, warmup_reqs=4, drain_tail=False),
+            sim_tuning={
+                "moe_routing_model": "fixed_skew",
+                "skew_prefill_mean": 1.05,
+                "skew_decode_mean": 1.05,
+                "skew_decode_std": 0.0,
+                "l2_warm_residency_bonus": 0.25,
+                "multi_stream_overlap_factor": 0.90,
+            },
+        )
+        heavy_skew_cfg = PipelineConfig(
+            modes=ModuleModes(framework_graph="fast", kernel_isa="fast", microarch="fast", serving="cycle"),
+            profile="inferencex_dsr1_mi300x_sglang_v0519",
+            model="deepseek-r1-671b",
+            gpu="mi300x",
+            parallel="ep8",
+            with_microscope=False,
+            strict_layer_trace=False,
+            lockstep_layer=False,
+            workload=WorkloadSpec(concurrencies=[8], isl=512, osl=32, num_requests=16, warmup_reqs=4, drain_tail=False),
+            sim_tuning={
+                "moe_routing_model": "fixed_skew",
+                "skew_prefill_mean": 2.50,
+                "skew_decode_mean": 2.50,
+                "skew_decode_std": 0.0,
+                "l2_warm_residency_bonus": 0.0,
+                "multi_stream_overlap_factor": 0.0,
+            },
+        )
+        r_low = HeteroSimOrchestrator(base_cfg).run().serving_report["results"][0]
+        r_high = HeteroSimOrchestrator(heavy_skew_cfg).run().serving_report["results"][0]
+        self.assertLess(r_low["moe_straggler_skew"], r_high["moe_straggler_skew"])
+        self.assertLess(r_low["itl_mean_ms"], r_high["itl_mean_ms"])
+
 
 if __name__ == "__main__":
     unittest.main()

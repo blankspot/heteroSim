@@ -316,10 +316,72 @@ class SingleNodeServingDES:
         steady_conc_time_sum = 0.0
         steady_time_sum = 0.0
         total_recomputed_tokens = 0
+        completed_work_tokens = 0
         no_progress_steps = 0
         max_no_progress_steps = 100
         _last_prog_ts = time.monotonic()
         _last_prog_frac = 0.0
+
+        def _compute_progress_frac() -> float:
+            if target_completed <= 0:
+                return 0.0
+            if len(completed) >= target_completed:
+                return 1.0
+            req_frac = float(len(completed)) / float(target_completed)
+            inflight_tok = sum(r.prefilled_tokens + r.generated_tokens for r in running_map.values())
+            work_total = max(1, target_completed * max(1, int(isl) + int(osl)))
+            tok_frac = min(0.99, float(completed_work_tokens + inflight_tok) / float(work_total))
+            return min(0.99, max(req_frac, tok_frac))
+
+        def _emit_des_progress(
+            *,
+            pf_tok_max: int,
+            pf_tok_sum: int,
+            dec_seqs: int,
+            dec_max_r: int,
+            force: bool = False,
+        ) -> None:
+            nonlocal _last_prog_ts, _last_prog_frac
+            if progress_cb is None or target_completed <= 0:
+                return
+            _frac = _compute_progress_frac()
+            _now_mono = time.monotonic()
+            if not force and not ((_frac - _last_prog_frac >= 0.02 or _now_mono - _last_prog_ts >= 0.5) and _frac < 1.0):
+                return
+            _last_prog_ts = _now_mono
+            _last_prog_frac = _frac
+            if win_start_ms is None:
+                phase_stage = "预热"
+            elif win_end_ms is None:
+                phase_stage = "稳态"
+            else:
+                phase_stage = "排空"
+            if pf_tok_sum > 0 and dec_seqs > 0:
+                step_kind = "Mixed"
+            elif pf_tok_sum > 0:
+                step_kind = "Prefill"
+            else:
+                step_kind = "Decode"
+            detail = {
+                "phase_stage": phase_stage,
+                "step_kind": step_kind,
+                "pf_tok_max_rank": int(pf_tok_max),
+                "pf_tokens_step": int(pf_tok_sum),
+                "dec_seqs_step": int(dec_seqs),
+                "dec_seqs_max_rank": int(dec_max_r),
+                "completed": int(len(completed)),
+                "target_completed": int(target_completed),
+                "running": int(len(running_map)),
+            }
+            try:
+                progress_cb(_frac, steps, detail)
+            except TypeError:
+                try:
+                    progress_cb(_frac, steps)
+                except Exception:
+                    pass
+            except Exception:
+                pass
 
         while len(completed) < target_completed:
             # 1. Admit newly arrived requests up to t_now and assign DP rank via dp_lb_policy
@@ -552,6 +614,13 @@ class SingleNodeServingDES:
             )
 
             skew = self._sample_skew(is_prefill_dominant=(pf_tokens_step > dec_seqs_step * 4))
+            _emit_des_progress(
+                pf_tok_max=pf_tok_max_rank,
+                pf_tok_sum=pf_tokens_step,
+                dec_seqs=dec_seqs_step,
+                dec_max_r=dec_seqs_max_rank,
+                force=(steps == 0),
+            )
             step_info = self.oracle.eval_step(
                 dec_seqs=dec_seqs_step,
                 dec_seqs_max_rank=dec_seqs_max_rank,
@@ -652,6 +721,7 @@ class SingleNodeServingDES:
                 kv_cluster.release_request(req)
                 running_map.pop(req.req_id, None)
                 completed.append(req)
+                completed_work_tokens += req.isl + req.osl
                 if in_steady_window:
                     win_completed.append(req)
                 elif req.req_id < warmup_reqs:
@@ -685,16 +755,12 @@ class SingleNodeServingDES:
                     win_end_ms = t_now
                 break
 
-            if progress_cb is not None and target_completed > 0:
-                _frac = min(1.0, float(len(completed)) / float(target_completed))
-                _now_mono = time.monotonic()
-                if (_frac - _last_prog_frac >= 0.05 or _now_mono - _last_prog_ts >= 0.5) and _frac < 1.0:
-                    _last_prog_ts = _now_mono
-                    _last_prog_frac = _frac
-                    try:
-                        progress_cb(_frac, steps)
-                    except Exception:
-                        pass
+            _emit_des_progress(
+                pf_tok_max=pf_tok_max_rank,
+                pf_tok_sum=pf_tokens_step,
+                dec_seqs=dec_seqs_step,
+                dec_max_r=dec_seqs_max_rank,
+            )
 
         # Finalize true steady-state window metrics
         if win_start_ms is None:

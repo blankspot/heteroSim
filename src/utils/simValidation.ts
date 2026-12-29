@@ -567,6 +567,19 @@ export function validateSimulationConfig(
     }
   }
 
+  if (!Number.isInteger(cfg.num_requests) || cfg.num_requests < 0 || cfg.num_requests > 100000) {
+    issues.push({
+      id: 'l4-invalid-num-requests',
+      severity: 'error',
+      category: 'conflict',
+      layer: 'l4',
+      title: 'Total request count out of range',
+      detail: 'Total requests must be 0 (auto) or an integer between 1 and 100000.',
+      fixLabel: 'Reset to auto (0)',
+      fixPatch: { num_requests: 0 },
+    });
+  }
+
   // Multi-dimensional workload buckets validation
   if (cfg.workload_buckets && cfg.workload_buckets.length > 0) {
     if (cfg.workload_buckets.length > 6) {

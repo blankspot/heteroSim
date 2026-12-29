@@ -1591,7 +1591,7 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
                             gpu_arch="mi300x", num_gpus=8, phase="decode", batch_tokens=32,
                         )
         self.assertEqual(len(o._lockstep_neg_cache), 0)
-        self.assertIn("Stage 4e Lockstep (8G decode tok=32)", err_buf.getvalue())
+        self.assertIn("多卡跨层锁步 (8G decode tok=32)", err_buf.getvalue())
 
     def test_infer_lockstep_kernel_filter_multi_kernel_cos(self) -> None:
         from modules.kernel_isa.src.lockstep_layer import _infer_lockstep_kernel_filter

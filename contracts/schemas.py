@@ -455,6 +455,8 @@ class PipelineConfig(_JsonMixin):
     cache_json: str = ""
     arch_override_json: str = ""
     addrstream_path: str = ""
+    # L4-L1 subjective/heuristic performance tuning coefficients (empty => use layer defaults)
+    sim_tuning: Dict[str, Any] = field(default_factory=dict)
     # R-01: Closed-loop L2-IO / L1-memio / Co-Sim / TopologyFabric / Scale-Up IO Microarch
     gpus_per_node: int = 0  # 0 => derive from custom IO/HW spec or default 8
     io_mode: str = "microarch"  # "microarch" | "scalar"

@@ -415,17 +415,45 @@ class KernelSimCache(L2IoCoSimMixin):
             f"Build it first with `make {target}` or `make -C modules/microarch {target}`."
         )
 
+    def set_progress_context(self, ctx: str) -> None:
+        self._progress_context = str(ctx or "").strip()
+
+    @staticmethod
+    def _classify_kernel_region(kernel_label: str) -> str:
+        kl = str(kernel_label or "").lower()
+        if not kl:
+            return "单卡内核"
+        if kl.startswith("glue:"):
+            return "胶水 / Norm / RoPE"
+        if any(t in kl for t in ("mori", "rccl", "allreduce", "allgather", "reduce_scatter", "xgmi")):
+            return "多卡通信 (EP/DP)"
+        if any(t in kl for t in ("mla", "fwd_hd", "fmha", "flash")):
+            return "Attention / MLA"
+        if any(t in kl for t in ("fmoe", "moe_ck", "moe_fused", "moe_asm", "moe_")):
+            return "MoE FFN"
+        if any(t in kl for t in ("triton_gemm", "deepgemm", "batched_gemm", "gemm")):
+            return "Linear / BMM"
+        return "单卡内核"
+
     def _emit_progress(self, kernel_label: str = "") -> None:
         if not self._progress_enabled:
             return
-        payload = {
+        payload: Dict[str, Any] = {
             "sim_calls": int(self.sim_calls),
             "cache_hits": int(self.cache_hits),
         }
         if kernel_label:
             payload["kernel"] = kernel_label
+            region = self._classify_kernel_region(kernel_label)
+            short_k = kernel_label if len(kernel_label) <= 44 else (kernel_label[:41] + "...")
+            ctx = str(getattr(self, "_progress_context", "") or "").strip()
+            payload["graph_region"] = (
+                f"{ctx} → L2/L1 {region} ({short_k})"
+                if ctx
+                else f"L2/L1 单卡仿真 · {region} ({short_k})"
+            )
         try:
-            sys.stderr.write(f"__HSIM_PROGRESS__ {json.dumps(payload)}\n")
+            sys.stderr.write(f"__HSIM_PROGRESS__ {json.dumps(payload, ensure_ascii=False)}\n")
             sys.stderr.flush()
         except OSError:
             pass
@@ -1075,6 +1103,10 @@ class KernelSimCache(L2IoCoSimMixin):
             if eta_scale < 1.0:
                 total_us = total_us / eta_scale
                 total_cycles = int(round(total_cycles / eta_scale))
+        user_eta_scale = max(0.5, min(1.5, float(getattr(self, "isa_eta_scale", 1.0) or 1.0)))
+        if abs(user_eta_scale - 1.0) > 1e-6:
+            total_us = total_us / user_eta_scale
+            total_cycles = int(round(total_cycles / user_eta_scale))
         return {"us": total_us, "freq_ghz": freq_ghz, "cycles": total_cycles}
 
     def run_mla_stage1_stage2_persistent(

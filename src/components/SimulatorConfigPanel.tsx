@@ -25,6 +25,7 @@ import type {
   WorkloadMode,
 } from '../types';
 import type { BinarySimMode } from '../App';
+import { ParamHelp } from './ParamHelp';
 import { parseConcurrencies } from '../utils/simFormat';
 import {
   hasBlockingErrors,
@@ -219,6 +220,26 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
   const warnCount = issues.filter((i) => i.severity === 'warning').length;
 
   const customProfile = config.custom_profile ?? DEFAULT_CUSTOM_PROFILE;
+  const simTuning = {
+    moe_routing_model: config.sim_tuning?.moe_routing_model ?? 'zipf_eplb',
+    moe_zipf_alpha: config.sim_tuning?.moe_zipf_alpha ?? 0.45,
+    skew_prefill_mean: config.sim_tuning?.skew_prefill_mean ?? 1.15,
+    skew_decode_mean: config.sim_tuning?.skew_decode_mean ?? 1.25,
+    skew_decode_std: config.sim_tuning?.skew_decode_std ?? 0.15,
+    eplb_skew_reduction_factor: config.sim_tuning?.eplb_skew_reduction_factor ?? 0.45,
+    schedule_conservativeness: config.sim_tuning?.schedule_conservativeness ?? 1.0,
+    init_new_token_ratio: config.sim_tuning?.init_new_token_ratio ?? 0.70,
+    l2_warm_residency_bonus: config.sim_tuning?.l2_warm_residency_bonus ?? 0.10,
+    multi_stream_overlap_factor: config.sim_tuning?.multi_stream_overlap_factor ?? 0.65,
+    lockstep_skew_factor: config.sim_tuning?.lockstep_skew_factor ?? 0,
+    isa_eta_scale: config.sim_tuning?.isa_eta_scale ?? 1.0,
+  };
+  const updateSimTuning = (patch: Partial<NonNullable<SimulationRequest['sim_tuning']>>) => {
+    onConfigChange({
+      ...config,
+      sim_tuning: { ...(config.sim_tuning ?? {}), ...patch },
+    });
+  };
 
   const updateCustomProfile = (patch: Partial<CustomProfileOverrides>) => {
     onConfigChange({
@@ -379,13 +400,13 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             <span>{'4 层参数配置控制台 (L4–L1)'}</span>
             <span
               data-testid="config-header-accel-tier-badge"
-              className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold border ${
+              className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
                 activeAccelTier === 'near_lossless'
                   ? 'bg-amber-50 text-amber-800 border-amber-300'
                   : 'bg-emerald-50 text-emerald-800 border-emerald-200'
               }`}
             >
-              {activeAccelTier}
+              {activeAccelTier === 'near_lossless' ? '快速近似' : '精确无损'}
             </span>
             {loading && (
               <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700">
@@ -877,6 +898,72 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 </div>
               )}
 
+              {/* Concurrency & Total Requests (primary workload scale controls) */}
+              <div className="pt-2 border-t border-slate-100 grid grid-cols-2 gap-2.5">
+                {config.workload_mode === 'closed-loop' ? (
+                  <div>
+                    <label htmlFor="overall-conc" className="block text-xs font-medium text-slate-700 mb-1">
+                      {'并发扫描点（逗号分隔）'}
+                      <ParamHelp tip="闭环模式下同时保持在途的请求并发数，支持逗号分隔多个点依次扫描。" />
+                    </label>
+                    <input
+                      id="overall-conc"
+                      type="text"
+                      value={concText}
+                      onChange={(e) => {
+                        const nextStr = e.target.value;
+                        setConcText(nextStr);
+                        onConfigChange({ ...config, concurrencies: parseConcurrencies(nextStr) });
+                      }}
+                      placeholder="9, 17, 28, 64"
+                      className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label htmlFor="overall-qps" className="block text-xs font-medium text-slate-700 mb-1">
+                      {'到达速率 QPS（逗号分隔）'}
+                    </label>
+                    <input
+                      id="overall-qps"
+                      type="text"
+                      value={qpsText}
+                      onChange={(e) => {
+                        const nextStr = e.target.value;
+                        setQpsText(nextStr);
+                        const pts = parseQpsList(nextStr);
+                        onConfigChange({
+                          ...config,
+                          qps: pts[0] ?? 0,
+                          qps_points: pts,
+                        });
+                      }}
+                      placeholder="1.0, 2.0, 4.0"
+                      className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                    />
+                  </div>
+                )}
+                <div>
+                  <label htmlFor="overall-nreq" className="block text-xs font-medium text-slate-700 mb-1">
+                    {'总请求数（0=自动）'}
+                    <ParamHelp tip="本轮仿真计划完成的总请求数；0 表示按并发数自动计算稳态采样量。" />
+                  </label>
+                  <input
+                    id="overall-nreq"
+                    type="number"
+                    min={0}
+                    max={100000}
+                    step={1}
+                    value={config.num_requests}
+                    onChange={(e) =>
+                      onConfigChange({ ...config, num_requests: Math.max(0, safeParseInt(e.target.value, 0)) })
+                    }
+                    placeholder="0 (按并发自动)"
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+              </div>
+
               {/* Production SLO Targets */}
               <div className="pt-2 border-t border-slate-100 space-y-2">
                 <label className="flex items-center justify-between text-xs font-medium text-slate-700 cursor-pointer">
@@ -1224,6 +1311,60 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     Enable PyTorch FakeTensor Dry-Run (<code className="font-mono text-[11px]">--enable-pytorch-dryrun</code>)
                   </span>
                 </label>
+              </div>
+            </div>
+
+            {/* L3 Subjective Performance Coefficients: L2 Warm Residency & Multi-Stream Overlap */}
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-800">
+                  {'L3 跨算子缓存与多流重叠系数（默认值可调）'}
+                </span>
+                <span className="text-[10px] text-slate-500">
+                  {'影响胶水算子与 MoE 共享/路由并行重叠收益'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label htmlFor="l3-l2-warm-bonus" className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {'L2 暖缓存延迟折扣系数'} <code className="font-mono text-[10px] text-slate-500">(0–0.35, 默认 0.10)</code>
+                    <ParamHelp tip="胶水/归一化等连续算子命中前序激活 L2/MALL 暖缓存时的最大延迟折扣比例。" />
+                  </label>
+                  <input
+                    id="l3-l2-warm-bonus"
+                    type="number"
+                    min={0}
+                    max={0.35}
+                    step={0.01}
+                    value={simTuning.l2_warm_residency_bonus}
+                    onChange={(e) =>
+                      updateSimTuning({
+                        l2_warm_residency_bonus: Math.max(0, Math.min(0.35, safeParseFloat(e.target.value, 0.10))),
+                      })
+                    }
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="l3-ms-overlap-factor" className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {'多流并行重叠回退系数'} <code className="font-mono text-[10px] text-slate-500">(0–1.0, 默认 0.65)</code>
+                    <ParamHelp tip="缺少显式多流事件图时，共享专家与路由专家并行重叠隐藏的延迟比例（0=完全串行，1=完全隐藏）。" />
+                  </label>
+                  <input
+                    id="l3-ms-overlap-factor"
+                    type="number"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={simTuning.multi_stream_overlap_factor}
+                    onChange={(e) =>
+                      updateSimTuning({
+                        multi_stream_overlap_factor: Math.max(0, Math.min(1, safeParseFloat(e.target.value, 0.65))),
+                      })
+                    }
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
               </div>
             </div>
           </div>
@@ -1643,6 +1784,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                         <label htmlFor="l2-lockstep-scope" className="block text-xs font-medium text-slate-700 mb-1">
                           {'仿真阶段'}{' '}
                           <code className="font-mono text-[10px] text-slate-500">--lockstep-scope</code>
+                          <ParamHelp tip="指定多卡跨层锁步覆盖的推理阶段：仅 Decode、仅 Prefill 或双阶段全覆盖。" />
                         </label>
                         <select
                           id="l2-lockstep-scope"
@@ -1674,6 +1816,27 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                           }
                           placeholder={'可选 rocprofv3 JSON/CSV 路径'}
                           className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label htmlFor="l2-lockstep-skew" className="block text-xs font-medium text-slate-700 mb-1">
+                          {'多卡锁步偏斜系数 (skew_factor，0=自动跟随 L4 路由偏斜)'}{' '}
+                          <code className="font-mono text-[10px] text-slate-500">0 或 1.0–4.0</code>
+                          <ParamHelp tip="多卡锁步中各卡 MoE 负载不均衡倍率；0 表示自动继承 L4 路由偏斜，>=1.0 则显式固定。" />
+                        </label>
+                        <input
+                          id="l2-lockstep-skew"
+                          type="number"
+                          min={0}
+                          max={4}
+                          step={0.05}
+                          value={simTuning.lockstep_skew_factor}
+                          onChange={(e) => {
+                            const raw = safeParseFloat(e.target.value, 0);
+                            const v = raw >= 1.0 ? Math.min(4.0, raw) : 0;
+                            updateSimTuning({ lockstep_skew_factor: v });
+                          }}
+                          className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
                         />
                       </div>
                       <div className="sm:col-span-2 pt-2 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2">
@@ -1919,48 +2082,70 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
             </div>
 
-            {config.workload_mode === 'closed-loop' ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {config.workload_mode === 'closed-loop' ? (
+                <div>
+                  <label htmlFor="l4-conc" className="block text-xs font-medium text-slate-700 mb-1">
+                    {'并发扫描点（逗号分隔）'}
+                    <ParamHelp tip="闭环模式下维持的并发请求数，支持输入多个值（如 64, 256, 1024）依次扫描。" />
+                  </label>
+                  <input
+                    id="l4-conc"
+                    type="text"
+                    value={concText}
+                    onChange={(e) => {
+                      const nextStr = e.target.value;
+                      setConcText(nextStr);
+                      onConfigChange({ ...config, concurrencies: parseConcurrencies(nextStr) });
+                    }}
+                    placeholder="9, 17, 28, 64"
+                    className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label htmlFor="l4-qps" className="block text-xs font-medium text-slate-700 mb-1">
+                    {'到达速率 QPS 扫描点（req/s，逗号分隔）'}
+                  </label>
+                  <input
+                    id="l4-qps"
+                    type="text"
+                    value={qpsText}
+                    onChange={(e) => {
+                      const nextStr = e.target.value;
+                      setQpsText(nextStr);
+                      const pts = parseQpsList(nextStr);
+                      onConfigChange({
+                        ...config,
+                        qps: pts[0] ?? 0,
+                        qps_points: pts,
+                      });
+                    }}
+                    placeholder="1.0, 2.0, 4.0"
+                    className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  />
+                </div>
+              )}
               <div>
-                <label htmlFor="l4-conc" className="block text-xs font-medium text-slate-700 mb-1">
-                  {'并发扫描点（逗号分隔）'}
+                <label htmlFor="l4-nreq" className="block text-xs font-medium text-slate-700 mb-1">
+                  {'总请求数（0=自动）'}
+                  <ParamHelp tip="单扫描点要完成的总请求数；填 0 时按并发数自动计算稳态采样量。" />
                 </label>
                 <input
-                  id="l4-conc"
-                  type="text"
-                  value={concText}
-                  onChange={(e) => {
-                    const nextStr = e.target.value;
-                    setConcText(nextStr);
-                    onConfigChange({ ...config, concurrencies: parseConcurrencies(nextStr) });
-                  }}
-                  placeholder="9, 17, 28, 64"
-                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  id="l4-nreq"
+                  type="number"
+                  min={0}
+                  max={100000}
+                  step={1}
+                  value={config.num_requests}
+                  onChange={(e) =>
+                    onConfigChange({ ...config, num_requests: Math.max(0, safeParseInt(e.target.value, 0)) })
+                  }
+                  placeholder="0 (按并发自动计算)"
+                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
                 />
               </div>
-            ) : (
-              <div>
-                <label htmlFor="l4-qps" className="block text-xs font-medium text-slate-700 mb-1">
-                  {'到达速率 QPS 扫描点（req/s，逗号分隔）'}
-                </label>
-                <input
-                  id="l4-qps"
-                  type="text"
-                  value={qpsText}
-                  onChange={(e) => {
-                    const nextStr = e.target.value;
-                    setQpsText(nextStr);
-                    const pts = parseQpsList(nextStr);
-                    onConfigChange({
-                      ...config,
-                      qps: pts[0] ?? 0,
-                      qps_points: pts,
-                    });
-                  }}
-                  placeholder="1.0, 2.0, 4.0"
-                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                />
-              </div>
-            )}
+            </div>
 
             {activeBuckets.length > 1 ? (
               <div className="grid grid-cols-3 gap-2.5 items-end">
@@ -2000,6 +2185,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 <div>
                   <label htmlFor="l4-isl" className="block text-xs font-medium text-slate-700 mb-1">
                     Input (ISL)
+                    <ParamHelp tip="每条请求的平均输入 Prompt 长度（token 数），决定 Prefill 计算量与初始 KV 占用。" />
                   </label>
                   <input
                     id="l4-isl"
@@ -2033,6 +2219,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 <div>
                   <label htmlFor="l4-osl" className="block text-xs font-medium text-slate-700 mb-1">
                     Output (OSL)
+                    <ParamHelp tip="每条请求的平均生成长度（token 数），决定 Decode 步数与稳态 KV 增长。" />
                   </label>
                   <input
                     id="l4-osl"
@@ -2087,6 +2274,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               <div>
                 <label htmlFor="l4-mtpk" className="block text-xs font-medium text-slate-700 mb-1">
                   MTP Draft K
+                  <ParamHelp tip="投机解码每步额外预测的草稿 token 数（0=关闭，1 表示每次 Decode 验证 2 个 token）。" />
                 </label>
                 <input
                   id="l4-mtpk"
@@ -2103,6 +2291,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               <div>
                 <label htmlFor="l4-mtpa" className="block text-xs font-medium text-slate-700 mb-1">
                   MTP Alpha
+                  <ParamHelp tip="投机解码草稿 token 的平均接受率（0~1），决定每步实际平均产出 token 数。" />
                 </label>
                 <input
                   id="l4-mtpa"
@@ -2120,6 +2309,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               <div>
                 <label htmlFor="l4-prefix" className="block text-xs font-medium text-slate-700 mb-1">
                   Prefix Hit Rate
+                  <ParamHelp tip="输入 Prompt 命中前缀缓存（Radix/Prefix Cache）的比例，命中的 token 跳过 Prefill。" />
                 </label>
                 <input
                   id="l4-prefix"
@@ -2141,30 +2331,15 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
 
             <div className="grid grid-cols-3 gap-2.5 pt-2 border-t border-slate-100">
               <div>
-                <label htmlFor="l4-nreq" className="block text-xs font-medium text-slate-700 mb-1">
-                  Requests (0=auto)
-                </label>
-                <input
-                  id="l4-nreq"
-                  type="number"
-                  min={0}
-                  max={10000}
-                  value={config.num_requests}
-                  onChange={(e) =>
-                    onConfigChange({ ...config, num_requests: safeParseInt(e.target.value, 0) })
-                  }
-                  className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
-                />
-              </div>
-              <div>
                 <label htmlFor="l4-warmup" className="block text-xs font-medium text-slate-700 mb-1">
-                  Warmup Reqs
+                  {'预热请求数 (Warmup)'}
+                  <ParamHelp tip="进入稳态指标统计前先丢弃的预热完成请求数，用于消除冷启动偏差。" />
                 </label>
                 <input
                   id="l4-warmup"
                   type="number"
                   min={0}
-                  max={5000}
+                  max={50000}
                   value={config.warmup_reqs ?? 0}
                   onChange={(e) =>
                     onConfigChange({ ...config, warmup_reqs: safeParseInt(e.target.value, 0) })
@@ -2174,7 +2349,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
               <div>
                 <label htmlFor="l4-seed" className="block text-xs font-medium text-slate-700 mb-1">
-                  RNG Seed
+                  {'随机种子 (Seed)'}
                 </label>
                 <input
                   id="l4-seed"
@@ -2187,6 +2362,196 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   }
                   className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
                 />
+              </div>
+              <div className="flex flex-col justify-end">
+                <label className="h-9 px-2.5 flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-md cursor-pointer">
+                  <span className="text-[11px] font-medium text-slate-700 truncate">
+                    {'尾部排空'}
+                    <ParamHelp tip="关闭（默认）时稳态窗口达标即结束；开启后会继续排空剩余在途请求（并发逐级跌落，耗时显著增加）。" />
+                  </span>
+                  <input
+                    id="l4-drain-tail"
+                    type="checkbox"
+                    checked={Boolean(config.drain_tail)}
+                    onChange={(e) =>
+                      onConfigChange({ ...config, drain_tail: e.target.checked })
+                    }
+                    className="rounded border-slate-300"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* L4 Subjective Performance Coefficients: MoE Routing Skew & Scheduler Conservativeness */}
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-800">
+                  {'L4 路由偏斜与调度系数（默认值可调）'}
+                </span>
+                <span className="text-[10px] text-slate-500">
+                  {'影响 MoE 慢卡偏斜度与 KV 准入激进程度'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div>
+                  <label htmlFor="l4-routing-model" className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {'路由偏斜模型'}
+                    <ParamHelp tip="Zipf+EPLB 自动按专家热度和负载均衡推导慢卡偏斜；手动固定模式直接使用右侧偏斜倍率。" />
+                  </label>
+                  <select
+                    id="l4-routing-model"
+                    value={simTuning.moe_routing_model}
+                    onChange={(e) =>
+                      updateSimTuning({
+                        moe_routing_model: e.target.value === 'fixed_skew' ? 'fixed_skew' : 'zipf_eplb',
+                      })
+                    }
+                    className="w-full h-8 px-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  >
+                    <option value="zipf_eplb">Zipf + EPLB 自动</option>
+                    <option value="fixed_skew">手动固定偏斜</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="l4-zipf-alpha" className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {'Zipf 指数 α (0.45)'}
+                    <ParamHelp tip="MoE 专家路由长尾分布指数：0 表示各专家完全均匀，数值越大热点专家负载越集中。" />
+                  </label>
+                  <input
+                    id="l4-zipf-alpha"
+                    type="number"
+                    min={0}
+                    max={1.5}
+                    step={0.05}
+                    value={simTuning.moe_zipf_alpha}
+                    onChange={(e) =>
+                      updateSimTuning({
+                        moe_zipf_alpha: Math.max(0, Math.min(1.5, safeParseFloat(e.target.value, 0.45))),
+                      })
+                    }
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="l4-skew-pf" className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {'Prefill 偏斜 (1.15)'}
+                    <ParamHelp tip="手动固定模式下，Prefill 阶段最慢卡相对平均卡的 MoE 负载倍率（>=1.0）。" />
+                  </label>
+                  <input
+                    id="l4-skew-pf"
+                    type="number"
+                    min={1.0}
+                    max={3.5}
+                    step={0.05}
+                    value={simTuning.skew_prefill_mean}
+                    onChange={(e) =>
+                      updateSimTuning({
+                        skew_prefill_mean: Math.max(1.0, Math.min(3.5, safeParseFloat(e.target.value, 1.15))),
+                      })
+                    }
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="l4-skew-dec" className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {'Decode 偏斜 (1.25)'}
+                    <ParamHelp tip="手动固定模式下，Decode 阶段最慢卡相对平均卡的 MoE 负载倍率（>=1.0）。" />
+                  </label>
+                  <input
+                    id="l4-skew-dec"
+                    type="number"
+                    min={1.0}
+                    max={3.5}
+                    step={0.05}
+                    value={simTuning.skew_decode_mean}
+                    onChange={(e) =>
+                      updateSimTuning({
+                        skew_decode_mean: Math.max(1.0, Math.min(3.5, safeParseFloat(e.target.value, 1.25))),
+                      })
+                    }
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="l4-skew-std" className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {'Decode 抖动 (0.15)'}
+                    <ParamHelp tip="手动固定模式下，每步 Decode 偏斜倍率的高斯随机标准差（0 表示无步间波动）。" />
+                  </label>
+                  <input
+                    id="l4-skew-std"
+                    type="number"
+                    min={0}
+                    max={1.0}
+                    step={0.05}
+                    value={simTuning.skew_decode_std}
+                    onChange={(e) =>
+                      updateSimTuning({
+                        skew_decode_std: Math.max(0, Math.min(1.0, safeParseFloat(e.target.value, 0.15))),
+                      })
+                    }
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="l4-eplb-red" className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {'EPLB 抑制 (0.45)'}
+                    <ParamHelp tip="开启专家负载均衡（EPLB）后残留的偏斜比例，数值越小表示均衡效果越强。" />
+                  </label>
+                  <input
+                    id="l4-eplb-red"
+                    type="number"
+                    min={0.1}
+                    max={1.0}
+                    step={0.05}
+                    value={simTuning.eplb_skew_reduction_factor}
+                    onChange={(e) =>
+                      updateSimTuning({
+                        eplb_skew_reduction_factor: Math.max(0.1, Math.min(1.0, safeParseFloat(e.target.value, 0.45))),
+                      })
+                    }
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="l4-sched-cons" className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {'准入保守度 (1.0)'}
+                    <ParamHelp tip="调度器准入新请求时的 KV 显存预留安全倍率，增大可减少抢占但降低并发利用率。" />
+                  </label>
+                  <input
+                    id="l4-sched-cons"
+                    type="number"
+                    min={0.5}
+                    max={2.0}
+                    step={0.05}
+                    value={simTuning.schedule_conservativeness}
+                    onChange={(e) =>
+                      updateSimTuning({
+                        schedule_conservativeness: Math.max(0.5, Math.min(2.0, safeParseFloat(e.target.value, 1.0))),
+                      })
+                    }
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="l4-init-tok-ratio" className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {'新 Token 预留 (0.70)'}
+                    <ParamHelp tip="SGLang 调度器在准入新请求时为其后续生成 token 预留的初始 KV 比例。" />
+                  </label>
+                  <input
+                    id="l4-init-tok-ratio"
+                    type="number"
+                    min={0.1}
+                    max={1.0}
+                    step={0.05}
+                    value={simTuning.init_new_token_ratio}
+                    onChange={(e) =>
+                      updateSimTuning({
+                        init_new_token_ratio: Math.max(0.1, Math.min(1.0, safeParseFloat(e.target.value, 0.70))),
+                      })
+                    }
+                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
               </div>
             </div>
           </div>

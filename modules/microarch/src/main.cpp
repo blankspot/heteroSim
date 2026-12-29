@@ -1020,6 +1020,7 @@ static bool write_lockstep_json(const std::string& out_path,
         << ", \"insts\": " << r.insts
         << ", \"mfma_busy_cycles\": " << r.mfma_busy_cycles
         << ", \"stall_event\": " << r.stall_event
+        << ", \"stall_event_wall\": " << r.stall_event_wall
         << ", \"stall_fence\": " << r.stall_fence
         << ", \"stall_vmcnt\": " << r.stall_vmcnt
         << ", \"l1_hit\": " << r.l1_hit

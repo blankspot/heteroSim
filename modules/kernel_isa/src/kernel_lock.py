@@ -1154,12 +1154,14 @@ def verify_kernel_lock(lock_table: KernelLockTable) -> Dict[str, Any]:
             by_op[k] = e
 
     matches: List[Dict[str, Any]] = []
-    counts = {"exact_co": 0, "approx_tile_co": 0, "index_only": 0, "missing_co": 0}
+    counts = {"exact_co": 0, "policy_co": 0, "approx_tile_co": 0, "index_only": 0, "missing_co": 0}
     for (ph, nm), e in sorted(by_op.items()):
         pk = e.primary_kernel
         if e.resolution in ("exact", "composite"):
             tier = "exact_co"
-        elif e.resolution in ("nearest_bucket", "policy"):
+        elif e.resolution == "policy":
+            tier = "policy_co"
+        elif e.resolution == "nearest_bucket":
             tier = "approx_tile_co"
         else:
             tier = "missing_co"
@@ -1172,7 +1174,7 @@ def verify_kernel_lock(lock_table: KernelLockTable) -> Dict[str, Any]:
             "precision": str(e.shape_sig),
             "match_tier": tier,
             "resolution": e.resolution,
-            "score": 100.0 if tier == "exact_co" else (85.0 if tier == "approx_tile_co" else 0.0),
+            "score": 100.0 if tier in ("exact_co", "policy_co") else (85.0 if tier == "approx_tile_co" else 0.0),
             "co_filename": (
                 f"composite:{e.reuses_layer_kind}_layer"
                 if e.is_composite_layer
@@ -1196,7 +1198,7 @@ def verify_kernel_lock(lock_table: KernelLockTable) -> Dict[str, Any]:
         "image_ref": lock_table.image_ref,
         "unique_dag_ops": len(by_op),
         "counts": counts,
-        "real_binary_coverage_pct": round(100.0 * (counts["exact_co"] + counts["approx_tile_co"]) / float(tot), 1),
+        "real_binary_coverage_pct": round(100.0 * (counts["exact_co"] + counts["policy_co"] + counts["approx_tile_co"]) / float(tot), 1),
         "exact_coverage_pct": round(100.0 * counts["exact_co"] / float(tot), 1),
         "locked_ok": summ["locked_ok"],
         "allow_unlocked": summ["allow_unlocked"],

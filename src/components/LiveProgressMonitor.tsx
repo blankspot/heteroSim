@@ -77,11 +77,13 @@ export const LiveProgressMonitor: React.FC<LiveProgressMonitorProps> = ({
   const totalElapsedS = loading
     ? Math.max(elapsedS, progress?.total_elapsed_s ?? 0)
     : runPayload?.report?.total_elapsed_s ?? 0;
-  const pointElapsedS = loading
-    ? (progress?.point_elapsed_s ?? elapsedS)
-    : 0;
-  const pointEtaS = loading ? (progress?.point_eta_s ?? null) : 0;
   const totalEtaS = loading ? (progress?.total_eta_s ?? null) : 0;
+  const estTotalDurationS =
+    loading && totalEtaS !== null ? totalElapsedS + totalEtaS : null;
+  const simCalls = progress?.sim_calls ?? 0;
+  const cacheHits = progress?.cache_hits ?? 0;
+  const totalLookups = simCalls + cacheHits;
+  const hitRatePct = totalLookups > 0 ? (100 * cacheHits) / totalLookups : null;
 
   const barColor = hasError
     ? 'bg-rose-500'
@@ -163,15 +165,17 @@ export const LiveProgressMonitor: React.FC<LiveProgressMonitorProps> = ({
         />
       </div>
 
-      {/* 4-Column Tabular Real-Time Sweep & ETA Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 pt-1 border-t border-slate-100 text-xs">
+      {/* 3-Column Tabular Real-Time Sweep & Single Total Completion Time Grid */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 pt-1 border-t border-slate-100 text-xs">
         <div className="space-y-0.5 min-w-0">
           <div className="text-[11px] text-slate-500">
             {'当前扫描点与配置'}
           </div>
           <div className="font-mono tabular-nums font-semibold text-slate-900">
             {loading
-              ? `第 ${pointIndex} / ${totalPoints} 个扫描点`
+              ? `第 ${pointIndex} / ${totalPoints} 个扫描点${
+                  typeof progress?.point_pct === 'number' ? ` · ${Math.round(progress.point_pct)}%` : ''
+                }`
               : runPayload
                 ? `已完成 ${totalPoints} / ${totalPoints} 个扫描点`
                 : `待扫描 ${planned.total} 个点`}
@@ -183,51 +187,41 @@ export const LiveProgressMonitor: React.FC<LiveProgressMonitorProps> = ({
 
         <div className="space-y-0.5 min-w-0">
           <div className="text-[11px] text-slate-500">
-            {'当前计算图位置'}
+            {'当前仿真阶段与计算图位置'}
           </div>
           <div className="font-medium text-slate-900 truncate" title={graphRegion}>
             {graphRegion}
           </div>
           <div className="text-[11px] font-mono tabular-nums text-slate-500 truncate">
             {loading
-              ? `算子调用 ${progress?.sim_calls ?? 0} · 缓存命中 ${progress?.cache_hits ?? 0}`
+              ? `算子调用 ${simCalls} · 缓存命中 ${cacheHits}${
+                  hitRatePct !== null ? ` (${hitRatePct.toFixed(1)}%)` : ''
+                }`
               : `${config.model} · ${config.gpu.toUpperCase()} · ${config.parallel.toUpperCase()}`}
           </div>
         </div>
 
         <div className="space-y-0.5 min-w-0">
           <div className="text-[11px] text-slate-500">
-            {'本扫描点已用 / 预估剩余'}
+            {'总完成时间（已用 / 预计总耗时）'}
           </div>
           <div className="font-mono tabular-nums font-semibold text-slate-900">
             {loading
-              ? `${fmtDuration(pointElapsedS)} / ${pointEtaS !== null ? fmtDuration(pointEtaS) : '估算中...'}`
-              : '—'}
-          </div>
-          <div className="text-[11px] text-slate-500">
-            {loading && typeof progress?.point_pct === 'number'
-              ? `本点完成度 ${Math.round(progress.point_pct)}%`
-              : '单点实时计时与预测'}
-          </div>
-        </div>
-
-        <div className="space-y-0.5 min-w-0">
-          <div className="text-[11px] text-slate-500">
-            {'总用时 / 总预估剩余'}
-          </div>
-          <div className="font-mono tabular-nums font-semibold text-slate-900">
-            {loading
-              ? `${fmtDuration(totalElapsedS)} / ${totalEtaS !== null ? fmtDuration(totalEtaS) : '估算中...'}`
+              ? `${fmtDuration(totalElapsedS)} / ${
+                  estTotalDurationS !== null ? fmtDuration(estTotalDurationS) : '估算中...'
+                }`
               : runPayload
-                ? `${fmtDuration(totalElapsedS)} / 0.0s`
+                ? fmtDuration(totalElapsedS)
                 : '0.0s / —'}
           </div>
           <div className="text-[11px] text-slate-500">
             {loading
-              ? '基于已完成点动态滚动估算'
+              ? totalEtaS !== null
+                ? `预计剩余 ${fmtDuration(totalEtaS)}`
+                : '等待进度采样稳定...'
               : runPayload
                 ? `ID · ${runPayload.run_id}`
-                : '全任务耗时与剩余预测'}
+                : '全任务耗时与预计总完成时间'}
           </div>
         </div>
       </div>

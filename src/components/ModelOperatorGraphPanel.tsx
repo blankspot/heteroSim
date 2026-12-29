@@ -843,9 +843,9 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
               </div>
               <span className="text-[11px] font-mono text-slate-500">
                 {selectedS4c
-                  ? `Stage 4c (${selectedS4c.fidelity})`
+                  ? `微架构停顿剖析 (${selectedS4c.fidelity})`
                   : selectedLockstepKernel
-                    ? 'Stage 4e 跨层锁步'
+                    ? '多卡跨层锁步'
                     : telemetrySourceLabel}
               </span>
             </div>

@@ -4970,8 +4970,18 @@ def summarize_lockstep_engine_output(
         ic_h = sum(int(r.get("ic_hit", 0)) for r in k_recs)
         hbm_c = sum(int(r.get("hbm", 0)) for r in k_recs)
         rem_c = sum(int(r.get("remote", 0)) for r in k_recs)
-        ev_w = sum(int(r.get("stall_event", 0)) for r in k_recs)
-        total_event_wait_cycles += ev_w
+        ev_wave = sum(int(r.get("stall_event", 0)) for r in k_recs)
+        ev_wall = 0
+        for r in k_recs:
+            if r.get("stall_event_wall") is not None:
+                ev_wall += int(r.get("stall_event_wall", 0))
+            else:
+                # Legacy fallback when C++ record only has summed wave-cycles: normalize by concurrent waves
+                _raw_ev = int(r.get("stall_event", 0))
+                _ctas = max(1, int(r.get("ctas_completed", 1) or 1))
+                _dur_c = max(1, int(r.get("end_cycle", 0)) - int(r.get("start_cycle", 0)))
+                ev_wall += min(_dur_c, _raw_ev // max(1, _ctas * 4))
+        total_event_wait_cycles += ev_wall
         mem_tot = max(1, l2_h + ic_h + hbm_c)
 
         lm = lifted_meta[k_idx] if k_idx < len(lifted_meta) else {}
@@ -5001,8 +5011,9 @@ def summarize_lockstep_engine_output(
             "hbm": hbm_c,
             "l2_mall_hit_rate_pct": round(100.0 * float(l2_h + ic_h) / float(mem_tot), 2),
             "remote_lines": rem_c,
-            "stall_event_cycles": ev_w,
-            "stall_event_us_avg": round((float(ev_w) / float(max(1, num_gpus))) * cyc_to_us, 4),
+            "stall_event_cycles": ev_wall,
+            "stall_event_wave_cycles": ev_wave,
+            "stall_event_us_avg": round((float(ev_wall) / float(max(1, num_gpus))) * cyc_to_us, 4),
             "lifted_peer_ops": int(lm.get("lifted_peer_ops", 0)),
             "lifted_signal_ops": int(lm.get("lifted_signal_ops", 0)),
             "lifted_spin_waits": int(lm.get("lifted_spin_waits", 0)),

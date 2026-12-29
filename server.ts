@@ -1019,7 +1019,6 @@ function serializeJob(job: InternalJob) {
       ...job.progress,
       overall_pct: eta.overallPct,
       point_elapsed_s: eta.pointElapsedS,
-      point_eta_s: job.status === 'running' ? eta.pointEtaS : 0,
       total_elapsed_s: eta.totalElapsedS,
       total_eta_s: job.status === 'running' ? eta.totalEtaS : 0,
     },
@@ -1613,11 +1612,11 @@ async function createServer() {
           }
         : undefined;
 
-    const numRequests = sanitizeInt(body.num_requests, 0, 10000, 0);
+    const numRequests = sanitizeInt(body.num_requests, 0, 100000, 0);
     const warmupReqs =
       body.warmup_reqs === null || body.warmup_reqs === undefined
         ? null
-        : sanitizeInt(body.warmup_reqs, 0, 5000, 0);
+        : sanitizeInt(body.warmup_reqs, 0, 50000, 0);
     const workloadDist = ALLOWED_WORKLOAD_DISTS.has(String(body.workload_dist))
       ? String(body.workload_dist)
       : 'fixed';
@@ -1695,6 +1694,51 @@ async function createServer() {
       body.custom_profile && typeof body.custom_profile === 'object'
         ? (body.custom_profile as Partial<CustomProfileOverrides>)
         : undefined;
+    const rawSimTuning =
+      body.sim_tuning && typeof body.sim_tuning === 'object'
+        ? (body.sim_tuning as Record<string, unknown>)
+        : null;
+    const sanitizedSimTuning: Record<string, unknown> = {};
+    if (rawSimTuning) {
+      if (rawSimTuning.moe_routing_model === 'fixed_skew' || rawSimTuning.moe_routing_model === 'zipf_eplb') {
+        sanitizedSimTuning.moe_routing_model = rawSimTuning.moe_routing_model;
+      }
+      if (rawSimTuning.moe_zipf_alpha !== undefined) {
+        sanitizedSimTuning.moe_zipf_alpha = sanitizeFloat(rawSimTuning.moe_zipf_alpha, 0.0, 1.5, 0.45);
+      }
+      if (rawSimTuning.skew_prefill_mean !== undefined) {
+        sanitizedSimTuning.skew_prefill_mean = sanitizeFloat(rawSimTuning.skew_prefill_mean, 1.0, 3.5, 1.15);
+      }
+      if (rawSimTuning.skew_decode_mean !== undefined) {
+        sanitizedSimTuning.skew_decode_mean = sanitizeFloat(rawSimTuning.skew_decode_mean, 1.0, 3.5, 1.25);
+      }
+      if (rawSimTuning.skew_decode_std !== undefined) {
+        sanitizedSimTuning.skew_decode_std = sanitizeFloat(rawSimTuning.skew_decode_std, 0.0, 1.0, 0.15);
+      }
+      if (rawSimTuning.eplb_skew_reduction_factor !== undefined) {
+        sanitizedSimTuning.eplb_skew_reduction_factor = sanitizeFloat(rawSimTuning.eplb_skew_reduction_factor, 0.1, 1.0, 0.45);
+      }
+      if (rawSimTuning.schedule_conservativeness !== undefined) {
+        sanitizedSimTuning.schedule_conservativeness = sanitizeFloat(rawSimTuning.schedule_conservativeness, 0.5, 2.0, 1.0);
+      }
+      if (rawSimTuning.init_new_token_ratio !== undefined) {
+        sanitizedSimTuning.init_new_token_ratio = sanitizeFloat(rawSimTuning.init_new_token_ratio, 0.1, 1.0, 0.70);
+      }
+      if (rawSimTuning.l2_warm_residency_bonus !== undefined) {
+        sanitizedSimTuning.l2_warm_residency_bonus = sanitizeFloat(rawSimTuning.l2_warm_residency_bonus, 0.0, 0.35, 0.10);
+      }
+      if (rawSimTuning.multi_stream_overlap_factor !== undefined) {
+        sanitizedSimTuning.multi_stream_overlap_factor = sanitizeFloat(rawSimTuning.multi_stream_overlap_factor, 0.0, 1.0, 0.65);
+      }
+      if (rawSimTuning.lockstep_skew_factor !== undefined) {
+        const rawLs = Number(rawSimTuning.lockstep_skew_factor);
+        sanitizedSimTuning.lockstep_skew_factor =
+          Number.isFinite(rawLs) && rawLs >= 1.0 ? Math.min(4.0, rawLs) : 0;
+      }
+      if (rawSimTuning.isa_eta_scale !== undefined) {
+        sanitizedSimTuning.isa_eta_scale = sanitizeFloat(rawSimTuning.isa_eta_scale, 0.5, 1.5, 1.0);
+      }
+    }
     const isAsync = req.query.async === '1' || body.async === true;
 
     // Server-side physical realizability & simulator capability guard (never force-run impossible configs)
@@ -1776,6 +1820,11 @@ async function createServer() {
       if (inputSource === 'custom') {
         customProfilePath = await writeCustomProfileJson(absDir, customProfileOverrides);
         effectiveProfileArg = customProfilePath;
+      }
+      let simTuningPath = '';
+      if (Object.keys(sanitizedSimTuning).length > 0) {
+        simTuningPath = path.join(absDir, '00_sim_tuning.json');
+        await fs.writeFile(simTuningPath, JSON.stringify(sanitizedSimTuning, null, 2) + '\n', 'utf-8');
       }
 
       // Always write resolved microarch & IO fabric specs for full transparency; only inject
@@ -1894,6 +1943,9 @@ async function createServer() {
         if (manifestPath) {
           const safeMan = resolveSafeArtifactPath(manifestPath);
           if (safeMan) args.push('--manifest', safeMan);
+        }
+        if (simTuningPath) {
+          args.push('--sim-tuning-json', simTuningPath);
         }
         args.push('--gpus-per-node', String(gpusPerNode));
         args.push('--io-mode', ioMode);
@@ -2306,6 +2358,15 @@ async function createServer() {
             layerProbeArgs.push('--image-catalog-dir', imageCatalogResolved.absDir);
           }
         }
+        if (lockstepLayer && usesCycleKernel) {
+          layerProbeArgs.push(
+            '--lockstep-dir',
+            path.join(absDir, 'microscope', '4e_lockstep_layer'),
+            '--lockstep-scope',
+            lockstepScope ?? 'both',
+            '--require-lockstep'
+          );
+        }
 
         const { stdout: probeOut } = await runPythonStreamed(layerProbeArgs, {
           timeoutMs: usesCycleKernel ? 90_000 : 25_000,
@@ -2315,7 +2376,11 @@ async function createServer() {
         if (probeOut.trim()) {
           layerComputeProbe = JSON.parse(probeOut.trim()) as LayerComputeProbeResult;
         }
-      } catch {
+      } catch (probeErr) {
+        if (lockstepLayer && usesCycleKernel) {
+          const msg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+          throw new Error(`多卡锁步算子详情校验失败（拒绝静默回退）：${msg}`);
+        }
         layerProbePath = '';
         layerComputeProbe = null;
       }
@@ -3713,7 +3778,7 @@ async function createServer() {
     const qps = sanitizeFloat(body.qps, 0.05, 1000, 2.0);
     const isl = sanitizeInt(body.isl, 64, 131072, 8192);
     const osl = sanitizeInt(body.osl, 16, 32768, 1024);
-    const numRequests = sanitizeInt(body.num_requests, 0, 10000, 0);
+    const numRequests = sanitizeInt(body.num_requests, 0, 100000, 0);
     const mtpK = sanitizeInt(body.mtp_k, 0, 8, 0);
     const mtpAlpha = sanitizeFloat(body.mtp_alpha, 0.0, 1.0, 0.8);
     const prefixHitRate = sanitizeFloat(body.prefix_hit_rate, 0.0, 0.95, 0.0);

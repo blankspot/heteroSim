@@ -318,7 +318,6 @@ export interface JobProgress {
   point_pct?: number;
   graph_region?: string;
   point_elapsed_s?: number;
-  point_eta_s?: number | null;
   total_elapsed_s?: number;
   total_eta_s?: number | null;
 }
@@ -910,6 +909,25 @@ export interface LayerComputeProbeResult {
   };
 }
 
+export interface SimTuningParams {
+  // L4: MoE routing skew & scheduler control coefficients
+  moe_routing_model: 'zipf_eplb' | 'fixed_skew';
+  moe_zipf_alpha: number;
+  skew_prefill_mean: number;
+  skew_decode_mean: number;
+  skew_decode_std: number;
+  eplb_skew_reduction_factor: number;
+  schedule_conservativeness: number;
+  init_new_token_ratio: number;
+  // L3: Cross-op L2 residency & multi-stream overlap heuristics
+  l2_warm_residency_bonus: number;
+  multi_stream_overlap_factor: number;
+  // L2: Multi-GPU lockstep skew override (0 => inherit L4 routing skew)
+  lockstep_skew_factor: number;
+  // L1: Single-GPU ISA efficiency calibration multiplier (1.0 => nominal)
+  isa_eta_scale: number;
+}
+
 export interface SimulationRequest {
   // Overall / System
   input_source: InputSourceMode;
@@ -961,6 +979,7 @@ export interface SimulationRequest {
   lockstep_megamoe_fused?: 'auto' | 'on' | 'off';
   allow_unlocked?: boolean;
   drain_tail?: boolean;
+  sim_tuning?: Partial<SimTuningParams>;
   batch_tokens?: number;
 
   // L1 Microarch
@@ -1308,6 +1327,7 @@ export interface LockstepKernelGpuRecord {
   hbm: number;
   remote: number;
   stall_event: number;
+  stall_event_wall?: number;
   stall_fence?: number;
   stall_vmcnt?: number;
   mfma_busy_cycles?: number;
@@ -2534,7 +2554,7 @@ export interface KernelLookupResultDto {
   role: string;
   arch: string;
   precision: string;
-  match_tier: 'exact_co' | 'approx_tile_co' | 'index_only' | 'missing_co';
+  match_tier: 'exact_co' | 'policy_co' | 'approx_tile_co' | 'index_only' | 'missing_co';
   resolution?: string;
   score: number;
   co_filename: string;
@@ -2574,6 +2594,7 @@ export interface KernelStoreAudit {
   unique_dag_ops: number;
   counts: {
     exact_co: number;
+    policy_co?: number;
     approx_tile_co: number;
     index_only: number;
     missing_co: number;

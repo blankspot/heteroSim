@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { ChevronDown, ChevronRight, Copy, Cpu, Network, Settings2 } from 'lucide-react';
+import { ParamHelp } from './ParamHelp';
 import type {
   AccelTier,
   CatalogResponse,
@@ -1056,7 +1057,8 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
           {/* Acceleration Tier Toggle */}
           <div className="space-y-1.5">
             <label className="block text-xs font-medium text-slate-700">
-              加速档位 (<code className="font-mono text-[11px]">--accel-tier</code>)
+              仿真精度与加速模式 (<code className="font-mono text-[11px]">--accel-tier</code>)
+              <ParamHelp tip="精确无损逐周期完整执行所有算子；快速近似允许对相似形状使用分段代理加速（误差 ≤1%）。" />
             </label>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-md">
               <button
@@ -1069,16 +1071,16 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                     : 'text-slate-600 hover:text-slate-900 border border-transparent'
                 }`}
               >
-                <div className="text-xs font-mono font-semibold flex items-center gap-1.5">
+                <div className="text-xs font-semibold flex items-center gap-1.5">
                   <span
                     className={`w-1.5 h-1.5 rounded-full ${
                       accelTier === 'zero_loss' ? 'bg-emerald-600' : 'bg-slate-400'
                     }`}
                   />
-                  zero_loss
+                  精确无损（默认）
                 </div>
                 <div className="text-[11px] text-slate-500 mt-0.5">
-                  严格零损 Bit-Exact（默认）
+                  逐周期全量仿真，严格确定性
                 </div>
               </button>
               <button
@@ -1091,16 +1093,16 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                     : 'text-slate-600 hover:text-slate-900 border border-transparent'
                 }`}
               >
-                <div className="text-xs font-mono font-semibold flex items-center gap-1.5">
+                <div className="text-xs font-semibold flex items-center gap-1.5">
                   <span
                     className={`w-1.5 h-1.5 rounded-full ${
                       accelTier === 'near_lossless' ? 'bg-amber-500' : 'bg-slate-400'
                     }`}
                   />
-                  near_lossless
+                  快速近似
                 </div>
                 <div className="text-[11px] text-slate-500 mt-0.5">
-                  可选 ≤1% 分段代理 + 5% 审计
+                  允许 ≤1% 误差的分段代理加速与抽检
                 </div>
               </button>
             </div>
@@ -1109,6 +1111,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
               硬件机理校准（Empirical Calibration）
+              <ParamHelp tip="加载真实 GPU 微基准校准参数（L2/HBM 带宽、MFMA 流水线与功耗频率模型），关闭则使用纯理论硬件参数。" />
             </label>
             <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 rounded-md h-9 max-w-xs">
               <button
@@ -1150,6 +1153,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
             <div>
               <label htmlFor="l1-threads" className="block text-xs font-medium text-slate-700 mb-1">
                 单 Worker OpenMP 线程数（0 = 自动上限）
+                <ParamHelp tip="每个 C++ 微架构仿真进程使用的 CPU 线程数；填 0 时根据宿主机核数与 GPU/XCD 数自动分配。" />
               </label>
               <input
                 id="l1-threads"
@@ -1169,6 +1173,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
             <div>
               <label htmlFor="l1-workers" className="block text-xs font-medium text-slate-700 mb-1">
                 并发 Worker 数（0 = 自动）
+                <ParamHelp tip="同时并行运行的算子仿真进程数；填 0 时按宿主机可用 CPU 与内存预算自动规划。" />
               </label>
               <input
                 id="l1-workers"
@@ -1181,6 +1186,38 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                 }
                 className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
               />
+            </div>
+          </div>
+
+          {/* L1 Subjective Tuning Coefficient: ISA Efficiency Calibration Multiplier */}
+          <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="l1-isa-eta-scale" className="text-xs font-medium text-slate-800">
+                L1 指令效率修正系数 (<code className="font-mono text-[10px] text-slate-500">isa_eta_scale</code>)
+                <ParamHelp tip="单卡算子执行效率全局缩放倍率：1.0 为实测基准；调小偏保守（耗时拉长），调大偏乐观（耗时缩短）。" />
+              </label>
+              <span className="text-[10px] font-mono text-slate-500">默认 1.0（基准无缩放）</span>
+            </div>
+            <div className="flex items-center gap-3">
+              <input
+                id="l1-isa-eta-scale"
+                type="number"
+                min={0.5}
+                max={1.5}
+                step={0.05}
+                value={config.sim_tuning?.isa_eta_scale ?? 1.0}
+                onChange={(e) => {
+                  const v = Math.max(0.5, Math.min(1.5, safeFloat(e.target.value, 1.0)));
+                  onConfigChange({
+                    ...config,
+                    sim_tuning: { ...(config.sim_tuning ?? {}), isa_eta_scale: v },
+                  });
+                }}
+                className="w-24 h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+              />
+              <span className="text-[11px] text-slate-500">
+                用于敏感性分析：小于 1.0 模拟更保守的频率/执行效率，大于 1.0 模拟更乐观的硬件表现。
+              </span>
             </div>
           </div>
 
@@ -1224,7 +1261,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                 ) : (
                   <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
                 )}
-                <span>高级诊断与可选 Layer 2 微损参数 (L1)</span>
+                <span>高级诊断与可选近似加速参数 (L1)</span>
               </span>
               <span className="text-[10px] font-mono text-slate-500">
                 默认关闭 · 通信/同步算子自动禁用
@@ -1237,7 +1274,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                 className="p-3 bg-white border-t border-slate-200 space-y-3"
               >
                 <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
-                  以下诊断与 Layer 2 可选加速参数默认全部关闭；启用后遇到通信/同步（comm/sync）算子将自动禁用微损近似以保障精度与确定性。
+                  以下诊断与可选近似加速参数默认全部关闭；启用后遇到通信/同步算子将自动禁用近似以保障精度与确定性。
                 </p>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1273,10 +1310,10 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                     <span>
                       <span className="font-medium text-slate-900">稳态早停</span>{' '}
                       <code className="font-mono text-[10px] text-slate-500">
-                        M1 --steady-early-stop
+                        --steady-early-stop
                       </code>
                       <span className="block text-[10px] text-slate-500">
-                        默认 OFF；通信/同步算子自动禁用。
+                        默认关闭；通信/同步算子自动禁用。
                       </span>
                     </span>
                   </label>
@@ -1290,7 +1327,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                     >
                       自适应 XCD 缩放{' '}
                       <code className="font-mono text-[10px] text-slate-500">
-                        M2 --adaptive-xcd-scale
+                        --adaptive-xcd-scale
                       </code>
                     </label>
                     <select
@@ -1304,7 +1341,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                       }
                       className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
                     >
-                      <option value={1}>1 (OFF · 默认全量)</option>
+                      <option value={1}>1 (关闭 · 默认全量)</option>
                       <option value={2}>2 (2x 缩采样)</option>
                       <option value={4}>4 (4x 缩采样)</option>
                       <option value={8}>8 (8x 缩采样)</option>
@@ -1316,9 +1353,9 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                       htmlFor="l1-fast-window-mult"
                       className="block text-xs font-medium text-slate-700 mb-1"
                     >
-                      快进窗口倍率{' '}
+                      长循环快进窗口倍率{' '}
                       <code className="font-mono text-[10px] text-slate-500">
-                        M4 --fast-window
+                        --fast-window
                       </code>
                     </label>
                     <div className="flex items-center gap-2">
@@ -1362,7 +1399,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-md text-[11px] font-mono text-slate-600 leading-relaxed">
               宿主机自动调优基线: {catalog.host_resources.summary} · 引擎基线:{' '}
               <span className="text-slate-800">
-                heterosim_cpu --server 常驻进程池 + .htrb v2 mmap + Z2 并行数据面
+                heterosim_cpu 常驻进程池 + 二进制缓存内存映射 + 多核并行
               </span>{' '}
               · 引擎二进制{' '}
               {catalog.has_heterosim_cpu ? '已就绪 (heterosim_cpu)' : '首次 Cycle 运行时自动编译'}

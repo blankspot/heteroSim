@@ -1005,7 +1005,8 @@ class HeteroSimStepOracle:
             l2_mall_bytes = self._resolve_l2_mall_bytes()
             act_ws = max(1.0, float(M_a) * float(H) * 2.0 * 4.0)
             warm_hit = min(1.0, (0.35 * l2_mall_bytes) / act_ws)
-            l2_saved_us = glue_us * (0.10 * warm_hit)
+            l2_bonus = max(0.0, min(0.5, float(self.profile.get("l2_warm_residency_bonus", 0.10))))
+            l2_saved_us = glue_us * (l2_bonus * warm_hit)
             glue_us = max(0.0, glue_us - l2_saved_us)
         if self.multi_stream_overlap and shared_ffn_us > 0.0 and routed_us > 0.0:
             seg = stream_event_graph if stream_event_graph is not None else self._get_stream_event_graph()
@@ -1014,17 +1015,18 @@ class HeteroSimStepOracle:
                 ms_saved_us = min(dag_saved, max(0.0, ffn_us))
                 self._used_tbo_065_fallback = False
             else:
-                # Fallback heuristic when stream_event_graph is absent/empty
-                ms_saved_us = min(shared_ffn_us, routed_us) * 0.65
+                # Fallback heuristic when stream_event_graph is absent/empty (configurable via multi_stream_overlap_factor)
+                ov_factor = max(0.0, min(1.0, float(self.profile.get("multi_stream_overlap_factor", 0.65))))
+                ms_saved_us = min(shared_ffn_us, routed_us) * ov_factor
                 self._used_tbo_065_fallback = True
                 self._record_disclosure(
                     CODE_TBO_HEURISTIC_OVERLAP_065,
                     "heuristic",
-                    "缺少有效 stream_event_graph (hsim.stream_event_graph.v1)，多流共享专家/路由重叠回退到硬编码 0.65 启发式系数",
+                    f"缺少有效 stream_event_graph，多流共享专家/路由重叠使用可调重叠系数 {ov_factor:.2f}",
                     severity="major",
                     direction="uncertain",
                     affects=["moe_ffn_latency", "multi_stream_overlap"],
-                    quantification={"fallback_factor": 0.65, "ms_saved_us": round(ms_saved_us, 4)},
+                    quantification={"fallback_factor": ov_factor, "ms_saved_us": round(ms_saved_us, 4)},
                     source="step_oracle._apply_layer_micro_overlap",
                 )
             ffn_us = max(0.0, ffn_us - ms_saved_us)
@@ -2102,6 +2104,8 @@ class HeteroSimStepOracle:
         #    Stage 4e will supply C++-measured collective timings, keeping only uncovered overhead
         #    (QuickReduce inline codec + 64B barrier) so full-cycle does not pay double comm cost.
         comm_us = 0.0
+        disp_us = 0.0
+        comb_us = 0.0
         uncovered_comm_us = 0.0
         tbo_active = False
         has_collective_comm = False
@@ -2160,6 +2164,8 @@ class HeteroSimStepOracle:
             "glue": glue_us,
             "synthetic": glue_us,
             "comm": comm_us,
+            "disp_us": disp_us,
+            "comb_us": comb_us,
             "uncovered_comm_us": uncovered_comm_us,
             "comm_skipped_for_lockstep": comm_skipped_for_lockstep,
             "has_collective_comm": has_collective_comm,
@@ -2524,7 +2530,8 @@ class HeteroSimStepOracle:
             if bool(getattr(self.cache, "lockstep_layer", False)) and hasattr(self.cache, "eval_lockstep_layer_closed_loop"):
                 ls_tok = int(q_tot_rank if self.dp_size > 1 else q_tot)
                 ls_dtype = str(m.get("moe_precision") or m.get("weight_precision") or "fp8")
-                ls_skew = float(m_layer.get("moe_straggler_skew", 1.45) or 1.45)
+                _ls_sk_cfg = float(self.profile.get("lockstep_skew_factor", 0.0) or 0.0)
+                ls_skew = _ls_sk_cfg if _ls_sk_cfg >= 1.0 else float(m_layer.get("moe_straggler_skew", 1.45) or 1.45)
                 qr_quant = str(self.profile.get("quick_reduce_quant", "none") or "none").lower()
                 _, qr_thresh = self._resolve_custom_ar_thresholds()
                 fb_4e = self.cache.eval_lockstep_layer_closed_loop(

@@ -113,6 +113,11 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--kv-transfer-mode", default=None, choices=["layer_pipelined", "blocking"], help="KV cache transfer mode in PD disaggregated serving")
     p.add_argument("--arch-override-json", default=None, help="Custom GPU architecture override JSON forwarded to C++ heterosim_cpu (R-03)")
     p.add_argument("--addrstream-path", default=None, help="Address-stream JSON trace path for L1-cache/MALL replay (R-05)")
+    p.add_argument(
+        "--sim-tuning-json",
+        default=None,
+        help="Inline JSON or file path overriding L4-L1 subjective tuning coefficients (moe_routing_model, moe_zipf_alpha, skew_prefill_mean, skew_decode_mean, eplb_skew_reduction_factor, l2_warm_residency_bonus, multi_stream_overlap_factor, lockstep_skew_factor, isa_eta_scale, etc.)",
+    )
     p.add_argument("--workload-matrix-json", default="", help="JSON file with list of (isl, osl[, qps]) buckets for single-process matrix run (R-10)")
     p.add_argument("--concurrencies", type=int, nargs="+", default=None)
     p.add_argument("--isl", type=int, default=None)
@@ -139,6 +144,15 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
 
 
 def _build_cfg_from_args(args):
+    sim_tuning_dict = None
+    raw_st = getattr(args, "sim_tuning_json", None) or os.environ.get("HSIM_SIM_TUNING_JSON", "")
+    if raw_st:
+        raw_st_s = str(raw_st).strip()
+        if raw_st_s.startswith("{"):
+            sim_tuning_dict = json.loads(raw_st_s)
+        elif os.path.isfile(raw_st_s):
+            with open(raw_st_s, "r", encoding="utf-8") as _f:
+                sim_tuning_dict = json.load(_f)
     overrides = {
         "profile": args.profile,
         "model": args.model,
@@ -188,6 +202,7 @@ def _build_cfg_from_args(args):
         "kv_transfer_mode": args.kv_transfer_mode,
         "arch_override_json": args.arch_override_json,
         "addrstream_path": args.addrstream_path,
+        "sim_tuning": sim_tuning_dict if isinstance(sim_tuning_dict, dict) else None,
         "out_dir": args.out_dir or None,
     }
     cfg = resolve_pipeline_config(

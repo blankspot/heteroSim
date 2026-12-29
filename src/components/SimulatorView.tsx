@@ -231,16 +231,16 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
               data-testid="toolbar-accel-tier-badge"
               title={
                 (config.accel_tier ?? 'zero_loss') === 'near_lossless'
-                  ? '加速档位: near_lossless（可选 ≤1% 分段代理 + 5% 审计）'
-                  : '加速档位: zero_loss（严格零损 Bit-Exact 默认）'
+                  ? '精度模式: 快速近似（≤1% 误差代理加速）'
+                  : '精度模式: 精确无损（默认严格确定性）'
               }
-              className={`px-2 py-1 text-[10px] font-mono font-semibold rounded border whitespace-nowrap ${
+              className={`px-2 py-1 text-[10px] font-medium rounded border whitespace-nowrap ${
                 (config.accel_tier ?? 'zero_loss') === 'near_lossless'
                   ? 'bg-amber-50 text-amber-800 border-amber-300'
                   : 'bg-emerald-50 text-emerald-800 border-emerald-200'
               }`}
             >
-              tier: {config.accel_tier ?? 'zero_loss'}
+              {(config.accel_tier ?? 'zero_loss') === 'near_lossless' ? '快速近似' : '精确无损'}
             </span>
             <div className="inline-flex items-center gap-1 border-r border-slate-200 pr-2">
               <span className="text-[11px] font-medium text-slate-500 mr-0.5">

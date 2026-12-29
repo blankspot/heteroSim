@@ -131,14 +131,14 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
         const msg =
           typeof data?.error === 'string'
             ? data.error
-            : `升级至 v2 失败 (HTTP ${resp.status})`;
+            : `补全镜像语义信息失败 (HTTP ${resp.status})`;
         setUpgradeMsg({ ok: false, text: msg });
         return;
       }
       const domains = data?.catalog?.v2_summary?.domains_populated;
       setUpgradeMsg({
         ok: true,
-        text: `已将「${activeCatalog.catalog_id}」升级至 hsim.image_catalog.v2${
+        text: `已补全「${activeCatalog.catalog_id}」的镜像语义信息${
           typeof domains === 'number' ? `（已填充 ${domains}/6 个语义域）` : ''
         }。`,
       });
@@ -147,7 +147,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
     } catch (err) {
       setUpgradeMsg({
         ok: false,
-        text: err instanceof Error ? err.message : '升级至 v2 失败',
+        text: err instanceof Error ? err.message : '补全镜像语义信息失败',
       });
     } finally {
       setUpgradingV2(false);
@@ -309,7 +309,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
             </option>
             {userCatalogs.map((c) => (
               <option key={c.catalog_id} value={c.catalog_id}>
-                [{c.schema === 'hsim.image_catalog.v2' ? 'v2' : 'v1'}] {c.catalog_id} · {c.gfx_arch} · {c.stats?.packed_co_binaries ?? 0} .co ({c.image_ref})
+                [{c.schema === 'hsim.image_catalog.v2' ? '完整包' : '基础包'}] {c.catalog_id} · {c.gfx_arch} · {c.stats?.packed_co_binaries ?? 0} .co ({c.image_ref})
               </option>
             ))}
           </select>
@@ -320,13 +320,13 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
             <>
               <span
                 data-testid="l4-catalog-schema-badge"
-                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold border shrink-0 ${
+                className={`px-1.5 py-0.5 rounded text-[10px] font-medium border shrink-0 ${
                   activeIsV2
                     ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                     : 'bg-amber-50 text-amber-800 border-amber-200'
                 }`}
               >
-                {activeIsV2 ? 'v2' : 'v1'}
+                {activeIsV2 ? '完整语义包' : '基础包'}
               </span>
               {!activeIsV2 && (
                 <button
@@ -341,7 +341,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
                   ) : (
                     <ArrowUpCircle className="w-3 h-3" />
                   )}
-                  {upgradingV2 ? '升级中...' : '升级至 v2'}
+                  {upgradingV2 ? '补全中...' : '补全语义信息'}
                 </button>
               )}
               <span className="font-mono tabular-nums truncate">

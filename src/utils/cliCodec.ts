@@ -112,6 +112,12 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
   if (cfg.num_requests > 0) {
     parts.push(`--num-requests ${cfg.num_requests}`);
   }
+  if (cfg.drain_tail) {
+    parts.push('--drain-tail');
+  }
+  if (cfg.sim_tuning && Object.keys(cfg.sim_tuning).length > 0) {
+    parts.push(`--sim-tuning-json ${shellQuote(JSON.stringify(cfg.sim_tuning))}`);
+  }
   if (cfg.warmup_reqs === null) {
     parts.push('--warmup-reqs auto');
   } else if (cfg.warmup_reqs >= 0) {
@@ -493,6 +499,18 @@ export function parseOrchestratorCli(
       i += 1;
       continue;
     }
+    if (flag === '--drain-tail') {
+      next.drain_tail = true;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
+    if (flag === '--no-drain-tail') {
+      next.drain_tail = false;
+      appliedFlags.push(flag);
+      i += 1;
+      continue;
+    }
     if (flag === '--concurrencies') {
       const nums: number[] = [];
       let j = i + 1;
@@ -676,6 +694,18 @@ export function parseOrchestratorCli(
         if (Number.isFinite(n) && n >= 0) {
           next.num_requests = n;
           appliedFlags.push(flag);
+        }
+        break;
+      }
+      case '--sim-tuning-json': {
+        try {
+          const parsed = JSON.parse(val);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            next.sim_tuning = { ...(next.sim_tuning ?? {}), ...parsed };
+            appliedFlags.push(flag);
+          }
+        } catch {
+          // Ignore file path or invalid JSON in client-side CLI preview parser
         }
         break;
       }

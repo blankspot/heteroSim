@@ -295,12 +295,39 @@ def run_serving_simulation(
             else:
                 n_req = max(conc * 4, min(conc * 5, 128))
 
-            def _des_progress_cb(frac: float, cur_steps: int) -> None:
+            def _des_progress_cb(
+                frac: float,
+                cur_steps: int,
+                detail: Optional[Dict[str, Any]] = None,
+            ) -> None:
                 f_clamped = max(0.0, min(0.99, float(frac)))
                 pt_pct = round(12.0 + 83.0 * f_clamped, 1)
                 ov_pct = round(15.0 + 73.0 * ((completed_counter[0] + f_clamped) / float(total_points)), 1)
+                if isinstance(detail, dict):
+                    ph_stage = str(detail.get("phase_stage") or "稳态")
+                    sk = str(detail.get("step_kind") or "Decode")
+                    pf_max = int(detail.get("pf_tok_max_rank", 0) or 0)
+                    dec_seqs = int(detail.get("dec_seqs_step", 0) or 0)
+                    dec_max = int(detail.get("dec_seqs_max_rank", 0) or 0)
+                    comp = int(detail.get("completed", 0) or 0)
+                    tgt = int(detail.get("target_completed", 0) or 0)
+                    if sk == "Prefill":
+                        step_tag = f"Prefill ({pf_max} tok/卡)"
+                    elif sk == "Mixed":
+                        step_tag = f"Mixed (pf={pf_max}, dec={dec_max}/卡)"
+                    else:
+                        step_tag = f"Decode ({dec_seqs} seqs, {dec_max} seq/卡)"
+                    ctx_str = f"{ph_stage} · 步 {int(cur_steps)} · {step_tag} · 请求 {comp}/{tgt}"
+                else:
+                    ctx_str = f"{graph_desc} · 步数 {int(cur_steps)}"
+                if hasattr(oracle, "set_progress_context") and callable(oracle.set_progress_context):
+                    try:
+                        oracle.set_progress_context(ctx_str)
+                    except Exception:
+                        pass
                 _emit_serving_progress(
-                    graph_region=f"{graph_desc} · 步数 {int(cur_steps)}",
+                    stage=f"L4 Serving ({m}) · {pt_cfg}",
+                    graph_region=ctx_str,
                     point_index=pt_idx,
                     total_points=total_points,
                     completed_points=completed_counter[0],
@@ -323,7 +350,14 @@ def run_serving_simulation(
             )
             if m == "cycle":
                 run_kwargs["progress_cb"] = _des_progress_cb
-            res = eng.run(**run_kwargs)
+            try:
+                res = eng.run(**run_kwargs)
+            finally:
+                if hasattr(oracle, "set_progress_context") and callable(oracle.set_progress_context):
+                    try:
+                        oracle.set_progress_context("")
+                    except Exception:
+                        pass
             res["output_tok_s"] = round(res["out_tok_s_gpu"] * eff_gpus, 3)
             res["serving_mode"] = m
             res["deployment_mode"] = "colocated"

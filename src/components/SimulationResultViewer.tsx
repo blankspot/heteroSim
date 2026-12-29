@@ -1356,64 +1356,12 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
             isCycleRun={isCycleRun}
           />
 
-          {/* Real .co Coverage & Tier-2 Backfill Audit */}
+          {/* Real .co Coverage & Kernel Lock Audit (single source of truth; legacy 17-role manifest card removed) */}
           {kernelStoreAudit && (
             <KernelStoreAuditCard
               audit={kernelStoreAudit}
               modelName={report.serving_report.model}
             />
-          )}
-
-          {/* Compact L2 .co Asset Binding Summary */}
-          {assetCoverage && (
-            <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    {'算子 .co 二进制绑定汇总'}
-                  </h3>
-                  <div className="text-xs font-mono text-slate-500 mt-0.5 tabular-nums">
-                    {`真实 .co ${assetCoverage.real_co_ops}/${assetCoverage.total_ops} (${formatFixed(assetCoverage.real_co_pct, 1)}%) · Triton ${assetCoverage.triton_ops} · 回退 ${assetCoverage.synthetic_ops}`}
-                  </div>
-                </div>
-                <span className="text-xs font-mono text-slate-500 tabular-nums">
-                  {ks.oracle_sim_calls ?? 0} {'次仿真'} · {ks.oracle_cache_hits ?? 0} {'命中'}
-                </span>
-              </div>
-
-              {assetCoverage.per_role_source && Object.keys(assetCoverage.per_role_source).length > 0 && (
-                <div className="overflow-x-auto max-h-60 overflow-y-auto">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500">
-                      <tr>
-                        <th className="py-2 px-3 font-medium">{'算子角色'}</th>
-                        <th className="py-2 px-2 font-medium">{'来源'}</th>
-                        <th className="py-2 px-3 font-medium">{'绑定的 .co 二进制'}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
-                      {Object.entries(assetCoverage.per_role_source).map(([role, info]) => (
-                        <tr key={role} className="hover:bg-slate-50/70">
-                          <td className="py-1.5 px-3 font-semibold text-slate-900 whitespace-nowrap">
-                            {role}
-                          </td>
-                          <td
-                            className={`py-1.5 px-2 whitespace-nowrap ${
-                              info.exists ? 'text-emerald-700' : 'text-amber-700'
-                            }`}
-                          >
-                            {info.source}
-                          </td>
-                          <td className="py-1.5 px-3 text-slate-600 truncate max-w-[360px]" title={info.file}>
-                            {info.file || '—'}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
           )}
 
           {/* Missing Operators Notice */}

@@ -119,7 +119,7 @@ test('evaluateImageCatalogCoverage flags missing mori_ep dispatch/combine when m
   assert.ok(!(report.tier2_cmd || '').includes('--model deepseek-r1-671b'));
 });
 
-test('computeProgressEta computes positive point and total ETAs with strict totalEtaS >= pointEtaS invariant', () => {
+test('computeProgressEta computes a single total ETA cleanly across early, mid, warm, and overrun states', () => {
   const eta = computeProgressEta({
     totalPoints: 4,
     completedPoints: 1,
@@ -129,10 +129,9 @@ test('computeProgressEta computes positive point and total ETAs with strict tota
     totalElapsedS: 30,
     completedPointDurationsS: [20],
   });
-  assert.ok(eta.pointEtaS !== null && eta.pointEtaS > 0);
-  assert.ok(eta.totalEtaS !== null && eta.totalEtaS >= eta.pointEtaS);
+  assert.ok(eta.totalEtaS !== null && eta.totalEtaS > 0);
 
-  // Early Point 1 (<20%): must not hallucinate an extrapolated ETA from static start marker.
+  // Early startup (<18% overall with no completed points): wait before extrapolating.
   const early = computeProgressEta({
     totalPoints: 3,
     completedPoints: 0,
@@ -142,21 +141,19 @@ test('computeProgressEta computes positive point and total ETAs with strict tota
     totalElapsedS: 42,
     completedPointDurationsS: [],
   });
-  assert.equal(early.pointEtaS, null);
   assert.equal(early.totalEtaS, null);
 
-  // Mid Point 1 (>=20%): totalEtaS >= pointEtaS strictly holds.
+  // Mid Point 1 (>=18% overall): smooth positive totalEtaS.
   const midFirst = computeProgressEta({
     totalPoints: 1,
     completedPoints: 0,
-    overallPct: 55,
+    overallPct: 50,
     pointPct: 50,
     pointElapsedS: 20,
     totalElapsedS: 25,
     completedPointDurationsS: [],
   });
-  assert.ok(midFirst.pointEtaS !== null && midFirst.totalEtaS !== null);
-  assert.ok(midFirst.totalEtaS! >= midFirst.pointEtaS!);
+  assert.ok(midFirst.totalEtaS !== null && midFirst.totalEtaS > 0);
 
   // Cold-cache outlier in Point 1 should be excluded when subsequent warm points are much faster.
   const warm = computeProgressEta({
@@ -168,10 +165,9 @@ test('computeProgressEta computes positive point and total ETAs with strict tota
     totalElapsedS: 150,
     completedPointDurationsS: [120, 10, 10],
   });
-  assert.ok(warm.pointEtaS !== null && warm.pointEtaS <= 10);
-  assert.ok(warm.totalEtaS !== null && warm.totalEtaS >= warm.pointEtaS!);
+  assert.ok(warm.totalEtaS !== null && warm.totalEtaS < 30);
 
-  // Overrun point: elapsed > warm avg still maintains totalEtaS >= pointEtaS and clamps pointElapsedS <= totalElapsedS.
+  // Overrun point: clamps pointElapsedS <= totalElapsedS and keeps positive totalEtaS.
   const overrun = computeProgressEta({
     totalPoints: 2,
     completedPoints: 1,
@@ -182,6 +178,5 @@ test('computeProgressEta computes positive point and total ETAs with strict tota
     completedPointDurationsS: [10],
   });
   assert.equal(overrun.pointElapsedS, 50);
-  assert.ok(overrun.pointEtaS !== null && overrun.totalEtaS !== null);
-  assert.ok(overrun.totalEtaS! >= overrun.pointEtaS!);
+  assert.ok(overrun.totalEtaS !== null && overrun.totalEtaS > 0);
 });

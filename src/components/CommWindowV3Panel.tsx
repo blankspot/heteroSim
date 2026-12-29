@@ -137,7 +137,7 @@ export const CommWindowV3Panel: React.FC<CommWindowV3PanelProps> = ({
           <div className="min-w-0">
             <h4 className="text-sm font-semibold text-slate-900 truncate">
               {hasUnifiedStage4e
-                ? 'Stage 4e 统一锁步 · XCD→IOD 亲和排队与 Warp Specialization 流水线'
+                ? '多卡跨层锁步 · XCD→IOD 亲和排队与 Warp 流水线'
                 : '混合通信窗口 v3 · XCD→IOD 亲和排队、Warp 分工与代表层拟合'}
             </h4>
             <p className="text-[11px] text-slate-500 truncate">

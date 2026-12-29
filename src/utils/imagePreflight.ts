@@ -324,7 +324,6 @@ export interface EtaEstimationInput {
 export interface EtaEstimationResult {
   overallPct: number;
   pointElapsedS: number;
-  pointEtaS: number | null;
   totalElapsedS: number;
   totalEtaS: number | null;
 }
@@ -363,45 +362,34 @@ export function computeProgressEta(input: EtaEstimationInput): EtaEstimationResu
   const validDurs = input.completedPointDurationsS.filter((d) => Number.isFinite(d) && d > 0.05);
   const warmAvgPointDurS = estimateWarmAvgPointDurationS(validDurs);
 
-  let pointEtaS: number | null = null;
-  if (pointPct >= 99.5 || completedPoints >= totalPoints) {
-    pointEtaS = 0;
-  } else if (warmAvgPointDurS !== null) {
-    let estRem: number;
-    if (pointElapsedS < warmAvgPointDurS) {
-      estRem = warmAvgPointDurS - pointElapsedS;
-    } else if (pointPct >= 25) {
-      estRem = pointElapsedS * ((100 - pointPct) / pointPct);
-    } else {
-      estRem = Math.max(1.0, warmAvgPointDurS * Math.max(0.15, (100 - pointPct) / 100));
-    }
-    pointEtaS = Math.max(0.5, round1(estRem));
-  } else if (pointPct >= 20 && pointElapsedS >= 1.0) {
-    // Only extrapolate before any completed point once real intra-point progress has passed start.
-    const estPointTotal = pointElapsedS / (pointPct / 100);
-    pointEtaS = Math.max(0.5, round1(estPointTotal - pointElapsedS));
-  }
-
   let totalEtaS: number | null = null;
-  if (overallPct >= 99.5) {
+  if (overallPct >= 99.5 || completedPoints >= totalPoints) {
     totalEtaS = 0;
-  } else if (pointEtaS !== null) {
+  } else if (warmAvgPointDurS !== null) {
     const inProgressSlot = pointPct < 99.5 && completedPoints < totalPoints ? 1 : 0;
+    const remCurrentPointS =
+      inProgressSlot === 1
+        ? pointElapsedS < warmAvgPointDurS
+          ? Math.max(0.5, warmAvgPointDurS - pointElapsedS)
+          : pointPct >= 20
+            ? Math.max(0.5, pointElapsedS * ((100 - pointPct) / pointPct))
+            : Math.max(1.0, warmAvgPointDurS * Math.max(0.15, (100 - pointPct) / 100))
+        : 0;
     const remainingOtherPoints = Math.max(0, totalPoints - completedPoints - inProgressSlot);
-    const perFuturePointS = warmAvgPointDurS ?? Math.max(1.0, (pointElapsedS + pointEtaS) * 0.5);
     const tailS =
       overallPct < 88
-        ? Math.max(1.0, Math.min(30, perFuturePointS * 0.15))
+        ? Math.max(1.0, Math.min(30, warmAvgPointDurS * 0.12))
         : Math.max(0, (100 - overallPct) * 0.15);
-    const rawTotal = pointEtaS + remainingOtherPoints * perFuturePointS + tailS;
-    // Hard invariant: total remaining ETA can never be less than current point remaining ETA.
-    totalEtaS = Math.max(pointEtaS, round1(rawTotal));
+    totalEtaS = Math.max(0.5, round1(remCurrentPointS + remainingOtherPoints * warmAvgPointDurS + tailS));
+  } else if (overallPct >= 18 && totalElapsedS >= 2.0) {
+    // Single-point or first-point estimate once smooth token progress moves past startup init.
+    const estTotal = totalElapsedS / (overallPct / 100);
+    totalEtaS = Math.max(0.5, round1(estTotal - totalElapsedS));
   }
 
   return {
     overallPct,
     pointElapsedS,
-    pointEtaS,
     totalElapsedS,
     totalEtaS,
   };

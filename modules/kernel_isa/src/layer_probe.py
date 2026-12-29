@@ -285,6 +285,161 @@ def _run_optional_l1_cycle_sample(
         return None
 
 
+def _load_lockstep_phase_report(
+    lockstep_dir: str,
+    phase: str,
+    target_tokens: int,
+) -> Optional[Dict[str, Any]]:
+    """Locate the real multi-GPU lockstep report matching `phase` and closest `batch_tokens`."""
+    if not lockstep_dir or not os.path.isdir(lockstep_dir):
+        return None
+    ph = str(phase or "decode").lower().strip()
+    candidates: List[tuple[int, int, Dict[str, Any], str]] = []
+    for entry in sorted(os.listdir(lockstep_dir)):
+        rp = os.path.join(lockstep_dir, entry, "lockstep_layer_report.json")
+        if not os.path.isfile(rp):
+            continue
+        try:
+            with open(rp, "r", encoding="utf-8") as f:
+                rep = json.load(f)
+        except Exception:
+            continue
+        if str(rep.get("phase", "")).lower().strip() != ph:
+            continue
+        if not rep.get("kernels"):
+            continue
+        btok = int(rep.get("batch_tokens", 0) or 0)
+        dist = abs(btok - max(1, int(target_tokens)))
+        # Prefer exact/closest batch_tokens, tie-break by larger batch_tokens
+        candidates.append((dist, -btok, rep, rp))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    _, _, best_rep, best_path = candidates[0]
+    best_rep = dict(best_rep)
+    best_rep["_source_report_path"] = best_path
+    return best_rep
+
+
+def _summarize_lockstep_phase_for_probe(
+    rep: Dict[str, Any],
+    *,
+    rep_layer_kind: str,
+    dense_layers: int,
+    moe_layers: int,
+    profile: Dict[str, Any],
+) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, float]]:
+    """Project real multi-GPU lockstep kernel timings directly into layer_probe breakdowns (zero re-sim)."""
+    kernels = rep.get("kernels") or []
+    by_kind: Dict[str, List[Dict[str, Any]]] = {"dense": [], "moe": []}
+    for k in kernels:
+        lk = str(k.get("layer_kind") or "moe").lower()
+        if lk not in by_kind:
+            by_kind[lk] = []
+        by_kind[lk].append(k)
+
+    def _bucket_layer(klist: List[Dict[str, Any]]) -> Dict[str, Any]:
+        proj = attn = ffn = fmoe_s1 = fmoe_s2 = glue = comm = disp = comb = 0.0
+        l2_hits: List[tuple[float, float]] = []
+        for k in klist:
+            dur = float(k.get("median_dur_us", k.get("max_dur_us", 0.0)) or 0.0)
+            nm = str(k.get("name") or "").lower()
+            ot = str(k.get("op_type") or "").lower()
+            role = str(k.get("role") or "").lower()
+            hit_p = float(k.get("l2_mall_hit_rate_pct", 0.0) or 0.0)
+            if role != "comm" and dur > 0:
+                l2_hits.append((dur, hit_p))
+            if role == "comm" or ot.startswith("comm_") or "mori_ep" in nm or "allgather" in nm or "reduce_scatter" in nm or "allreduce" in nm:
+                comm += dur
+                if "dispatch" in nm or ot == "comm_ep_dispatch":
+                    disp += dur
+                elif "combine" in nm or ot == "comm_ep_combine":
+                    comb += dur
+            elif "mla_core_attention" in nm or "fmha" in nm or "paged_attn" in nm or ot in ("mla_attn", "gqa_attn"):
+                attn += dur
+            elif "fmoe" in nm and "stage2" in nm or ot == "fmoe_s2":
+                fmoe_s2 += dur
+                ffn += dur
+            elif "fmoe" in nm or ot == "fmoe":
+                fmoe_s1 += dur
+                ffn += dur
+            elif any(t in nm for t in ("shared_expert", "dense_gate_up", "dense_down", "moe_gate", "topk", "router")):
+                ffn += dur
+            elif any(t in nm for t in ("qkv", "q_b_proj", "kv_b_proj", "o_proj", "w_kc_bmm", "w_vc_bmm")) or ot in ("gemm", "bmm"):
+                proj += dur
+            else:
+                glue += dur
+        avg_hit = (
+            sum(d * h for d, h in l2_hits) / sum(d for d, _ in l2_hits)
+            if l2_hits
+            else 0.0
+        )
+        return {
+            "proj": proj,
+            "attn": attn,
+            "ffn": ffn,
+            "fmoe_s1": fmoe_s1,
+            "fmoe_s2": fmoe_s2,
+            "glue": glue,
+            "comm": comm,
+            "disp_us": disp,
+            "comb_us": comb,
+            "total": proj + attn + ffn + glue + comm,
+            "l2_hit_pct": round(avg_hit, 1),
+        }
+
+    dense_b = _bucket_layer(by_kind.get("dense") or [])
+    moe_b = _bucket_layer(by_kind.get("moe") or [])
+    rep_b = moe_b if (rep_layer_kind == "moe" and moe_b["total"] > 0) else (dense_b if dense_b["total"] > 0 else moe_b)
+
+    n_d = max(0, int(dense_layers))
+    n_m = max(0, int(moe_layers))
+    if dense_b["total"] <= 0:
+        dense_b = rep_b
+    if moe_b["total"] <= 0:
+        moe_b = rep_b
+
+    gpu_us = n_d * dense_b["total"] + n_m * moe_b["total"]
+    comm_us = n_d * dense_b["comm"] + n_m * moe_b["comm"]
+    host_prep_ms = float(profile.get("host_prep_base_us", 320.0) or 320.0) / 1000.0
+    gpu_ms = gpu_us / 1000.0
+    step_ms = max(gpu_ms, host_prep_ms) if bool(profile.get("overlap_scheduler", True)) else (gpu_ms + host_prep_ms)
+
+    layer_d = {
+        "proj": rep_b["proj"],
+        "attn": rep_b["attn"],
+        "ffn": rep_b["ffn"],
+        "fmoe_s1": rep_b["fmoe_s1"],
+        "fmoe_s2": rep_b["fmoe_s2"],
+        "glue": rep_b["glue"],
+        "comm": rep_b["comm"],
+        "disp_us": rep_b["disp_us"],
+        "comb_us": rep_b["comb_us"],
+        "tbo_active": False,
+        "active_exp_local": 32 if rep_layer_kind == "moe" else 0,
+        "timing_source": "lockstep_multi_gpu_co",
+        "lockstep_report_path": str(rep.get("_source_report_path") or ""),
+        "lockstep_batch_tokens": int(rep.get("batch_tokens", 0) or 0),
+    }
+    step_d = {
+        "step_ms": step_ms,
+        "gpu_ms": gpu_ms,
+        "host_prep_ms": host_prep_ms,
+        "dispatch_ms": 0.0,
+        "comm_ms": comm_us / 1000.0,
+        "dp_sync_ms": 0.0,
+        "graph_mode": "full_graph" if str(rep.get("phase", "")).lower() == "decode" else "eager",
+        "host_bound": bool(host_prep_ms > gpu_ms),
+    }
+    l1_meta = {
+        "l2_hit_pct": float(rep.get("cross_kernel_cache_hit_rate_pct", rep_b["l2_hit_pct"]) or rep_b["l2_hit_pct"]),
+        "freq_ghz": float(rep.get("effective_freq_ghz", rep.get("freq_ghz", 2.1)) or 2.1),
+        "total_cycles": float(rep.get("total_cycles", 0) or 0),
+        "total_us": float(rep.get("total_us", 0.0) or 0.0),
+    }
+    return layer_d, step_d, l1_meta
+
+
 def run_layer_probe(
     bundle_path: str,
     l2_mode: str = "fast",
@@ -298,6 +453,9 @@ def run_layer_probe(
     cal_file: str = "",
     no_cal: bool = False,
     image_catalog_dir: str = "",
+    lockstep_dir: str = "",
+    lockstep_scope: str = "",
+    require_lockstep: bool = False,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     bundle = FrameworkBundle.from_json(bundle_path)
@@ -364,50 +522,98 @@ def run_layer_probe(
     pf_chunk = min(max(512, int(isl)), int(bundle.framework_profile.get("chunked_prefill_size") or 4096))
     pf_tok_rank = max(64, int(math.ceil(pf_chunk / float(dp_ranks))))
 
-    # 1. Evaluate REAL Decode & Prefill layers + full steps via HeteroSimStepOracle
+    # 1. Single-Source-of-Truth: when multi-GPU lockstep is active, project lockstep reports directly
+    #    without implicitly re-simulating any lockstep-covered phase; fail fast if a required report is missing.
     rep_layer_type = "moe" if is_moe else "dense"
-    dec_layer = step_oracle._sim_layer_mixed(
-        layer_type=rep_layer_type,
-        total_tokens_padded=dec_seqs * dec_q_len,
-        dec_seqs=dec_seqs,
-        dec_seqs_max_rank=dec_seqs_rank,
-        dec_q_len=dec_q_len,
-        dec_kv_len=dec_kv,
-        pf_tokens=0,
-        pf_tok_max_rank=0,
-        pf_kv_len=0,
-        skew_factor=None,
-        total_tokens_padded_rank=dec_seqs_rank * dec_q_len,
-    )
-    pf_layer = step_oracle._sim_layer_mixed(
-        layer_type=rep_layer_type,
-        total_tokens_padded=pf_chunk,
-        dec_seqs=0,
-        dec_seqs_max_rank=0,
-        dec_q_len=1,
-        dec_kv_len=0,
-        pf_tokens=pf_chunk,
-        pf_tok_max_rank=pf_tok_rank,
-        pf_kv_len=max(256, int(isl // 2)),
-        skew_factor=None,
-        total_tokens_padded_rank=pf_tok_rank,
-    )
-    dec_step = step_oracle.eval_step(
-        dec_seqs=dec_seqs,
-        dec_seqs_max_rank=dec_seqs_rank,
-        pf_tokens=0,
-        pf_tok_max_rank=0,
-        avg_dec_kv=dec_kv,
-        avg_pf_kv=0,
-    )
-    pf_step = step_oracle.eval_step(
-        dec_seqs=0,
-        dec_seqs_max_rank=0,
-        pf_tokens=pf_chunk,
-        pf_tok_max_rank=pf_tok_rank,
-        avg_dec_kv=0,
-        avg_pf_kv=max(256, int(isl // 2)),
-    )
+    eff_lockstep_dir = str(lockstep_dir or "").strip()
+    if not eff_lockstep_dir and (require_lockstep or lockstep_scope):
+        eff_lockstep_dir = os.path.join(os.path.dirname(os.path.abspath(bundle_path)), "microscope", "4e_lockstep_layer")
+    eff_ls_scope = str(lockstep_scope or ("both" if require_lockstep else "")).lower().strip()
+    covered_ls_phases: set[str] = set()
+    if require_lockstep or (eff_lockstep_dir and os.path.isdir(eff_lockstep_dir) and eff_ls_scope):
+        if eff_ls_scope == "both":
+            covered_ls_phases = {"decode", "prefill"}
+        elif eff_ls_scope in ("decode", "prefill"):
+            covered_ls_phases = {eff_ls_scope}
+
+    lockstep_reports_used: Dict[str, Dict[str, Any]] = {}
+    lockstep_l1_meta: Dict[str, Dict[str, float]] = {}
+
+    if "decode" in covered_ls_phases:
+        ls_dec_rep = _load_lockstep_phase_report(eff_lockstep_dir, "decode", dec_seqs_rank * dec_q_len)
+        if ls_dec_rep is None:
+            raise RuntimeError(
+                f"多卡锁步单一真相源校验失败：已启用锁步（scope={eff_ls_scope}），但在 '{eff_lockstep_dir}' 未找到有效的 decode 锁步报告。"
+                "禁止隐式重仿已由锁步覆盖的算子，请排查锁步执行异常。"
+            )
+        lockstep_reports_used["decode"] = ls_dec_rep
+        dec_layer, dec_step, lockstep_l1_meta["decode"] = _summarize_lockstep_phase_for_probe(
+            ls_dec_rep,
+            rep_layer_kind=rep_layer_type,
+            dense_layers=dense_layers,
+            moe_layers=moe_layers,
+            profile=bundle.framework_profile,
+        )
+    else:
+        dec_layer = step_oracle._sim_layer_mixed(
+            layer_type=rep_layer_type,
+            total_tokens_padded=dec_seqs * dec_q_len,
+            dec_seqs=dec_seqs,
+            dec_seqs_max_rank=dec_seqs_rank,
+            dec_q_len=dec_q_len,
+            dec_kv_len=dec_kv,
+            pf_tokens=0,
+            pf_tok_max_rank=0,
+            pf_kv_len=0,
+            skew_factor=None,
+            total_tokens_padded_rank=dec_seqs_rank * dec_q_len,
+        )
+        dec_step = step_oracle.eval_step(
+            dec_seqs=dec_seqs,
+            dec_seqs_max_rank=dec_seqs_rank,
+            pf_tokens=0,
+            pf_tok_max_rank=0,
+            avg_dec_kv=dec_kv,
+            avg_pf_kv=0,
+        )
+
+    if "prefill" in covered_ls_phases:
+        ls_pf_rep = _load_lockstep_phase_report(eff_lockstep_dir, "prefill", pf_tok_rank)
+        if ls_pf_rep is None:
+            raise RuntimeError(
+                f"多卡锁步单一真相源校验失败：已启用锁步（scope={eff_ls_scope}），但在 '{eff_lockstep_dir}' 未找到有效的 prefill 锁步报告。"
+                "禁止隐式重仿已由锁步覆盖的算子，请排查锁步执行异常。"
+            )
+        lockstep_reports_used["prefill"] = ls_pf_rep
+        pf_layer, pf_step, lockstep_l1_meta["prefill"] = _summarize_lockstep_phase_for_probe(
+            ls_pf_rep,
+            rep_layer_kind=rep_layer_type,
+            dense_layers=dense_layers,
+            moe_layers=moe_layers,
+            profile=bundle.framework_profile,
+        )
+    else:
+        pf_layer = step_oracle._sim_layer_mixed(
+            layer_type=rep_layer_type,
+            total_tokens_padded=pf_chunk,
+            dec_seqs=0,
+            dec_seqs_max_rank=0,
+            dec_q_len=1,
+            dec_kv_len=0,
+            pf_tokens=pf_chunk,
+            pf_tok_max_rank=pf_tok_rank,
+            pf_kv_len=max(256, int(isl // 2)),
+            skew_factor=None,
+            total_tokens_padded_rank=pf_tok_rank,
+        )
+        pf_step = step_oracle.eval_step(
+            dec_seqs=0,
+            dec_seqs_max_rank=0,
+            pf_tokens=pf_chunk,
+            pf_tok_max_rank=pf_tok_rank,
+            avg_dec_kv=0,
+            avg_pf_kv=max(256, int(isl // 2)),
+        )
 
     def _build_phase_breakdown(layer_d: Dict[str, Any], step_d: Dict[str, Any]) -> Dict[str, Any]:
         proj_us = float(layer_d.get("proj", 0.0))
@@ -514,6 +720,7 @@ def run_layer_probe(
             rec["co_catalog_id"] = co_catalog_id
         if co_source:
             rec["co_source"] = co_source
+        rec["timing_source"] = "lockstep_multi_gpu_co" if phase in lockstep_reports_used else "step_oracle"
         operators.append(rec)
 
     def _gemm_co_key(p: str) -> str:
@@ -639,8 +846,11 @@ def run_layer_probe(
         act_exp_pf = max(1, int(pf_layer.get("active_exp_local", n_routed_local)))
         toks_routed_dec = max(1, int(math.ceil(M_dec * dp_ranks * topk / float(max(1, ep_size)))))
         toks_routed_pf = max(1, int(math.ceil(M_pf * dp_ranks * topk / float(max(1, ep_size)))))
-        s1_us_dec = float(dec_layer.get("fmoe_s1", 0.0)) or (dec_layer["ffn"] * 0.55)
-        s2_us_dec = float(dec_layer.get("fmoe_s2", 0.0)) or (dec_layer["ffn"] * 0.45)
+        s1_us_dec = float(dec_layer.get("fmoe_s1", 0.0))
+        s2_us_dec = float(dec_layer.get("fmoe_s2", 0.0))
+        if s1_us_dec <= 0.0 and s2_us_dec <= 0.0 and "decode" not in lockstep_reports_used:
+            s1_us_dec = dec_layer["ffn"] * 0.55
+            s2_us_dec = dec_layer["ffn"] * 0.45
         s1_flops_dec = 2.0 * toks_routed_dec * (2 * moe_inter) * H
         s1_bytes_dec = act_exp_dec * (2 * moe_inter) * H * w_bpe + toks_routed_dec * (H + 2 * moe_inter) * act_bpe
         s2_flops_dec = 2.0 * toks_routed_dec * H * moe_inter
@@ -659,11 +869,12 @@ def run_layer_probe(
             s1_us_dec, s1_flops_dec, s1_bytes_dec,
             co_kernel=fmoe_s1_co, co_symbol=fmoe_s1_sym, co_catalog_id=fmoe_s1_cat, co_source=fmoe_s1_src,
         )
-        _add_op(
-            "fmoe_stage2_decode", "decode", "fmoe", "fmoe_s2",
-            s2_us_dec, s2_flops_dec, s2_bytes_dec,
-            co_kernel=fmoe_s2_co, co_symbol=fmoe_s2_sym, co_catalog_id=fmoe_s2_cat, co_source=fmoe_s2_src,
-        )
+        if s2_us_dec > 0.0:
+            _add_op(
+                "fmoe_stage2_decode", "decode", "fmoe", "fmoe_s2",
+                s2_us_dec, s2_flops_dec, s2_bytes_dec,
+                co_kernel=fmoe_s2_co, co_symbol=fmoe_s2_sym, co_catalog_id=fmoe_s2_cat, co_source=fmoe_s2_src,
+            )
         pf_moe_flops = 2.0 * toks_routed_pf * (3 * moe_inter) * H
         pf_moe_bytes = act_exp_pf * (3 * moe_inter) * H * w_bpe + toks_routed_pf * (H + 2 * moe_inter) * act_bpe
         _add_op(
@@ -834,9 +1045,28 @@ def run_layer_probe(
     dom_bn_label = dom_bn[0]
     dom_bn_pct = round(100.0 * dom_bn[1] / dec_total_us, 1)
 
-    # Optional real heterosim_cpu trace sample when user ran L2 in cycle mode
+    # When lockstep is enabled, derive L1 telemetry directly from lockstep reports (never re-run heterosim_cpu)
     cycle_hw_counters = None
-    if l2_mode == "cycle":
+    if lockstep_reports_used:
+        pri_ls = lockstep_reports_used.get("decode") or lockstep_reports_used.get("prefill")
+        if isinstance(pri_ls, dict):
+            cycle_hw_counters = {
+                "arch": str(pri_ls.get("gpu_arch") or eff_gpu),
+                "mode": "cycle",
+                "source": "lockstep_multi_gpu_co",
+                "cycles": int(pri_ls.get("total_cycles", 0) or 0),
+                "wall_us": round(float(pri_ls.get("total_us", 0.0) or 0.0), 2),
+                "l2_hit": int(pri_ls.get("total_l2_hit", 0) or 0),
+                "ic_hit": int(pri_ls.get("total_ic_hit", 0) or 0),
+                "hbm": int(pri_ls.get("total_hbm", 0) or 0),
+                "remote": int(pri_ls.get("total_remote_lines", 0) or 0),
+                "dvfs_freq_ghz": float(pri_ls.get("effective_freq_ghz", pri_ls.get("freq_ghz", 2.1)) or 2.1),
+            }
+            if lockstep_l1_meta:
+                _ls_hits = [m_d["l2_hit_pct"] for m_d in lockstep_l1_meta.values() if m_d.get("l2_hit_pct", 0.0) > 0]
+                if _ls_hits:
+                    avg_l2_hit = round(sum(_ls_hits) / float(len(_ls_hits)), 1)
+    elif l2_mode == "cycle":
         cycle_hw_counters = _run_optional_l1_cycle_sample(
             gpu_key=eff_gpu,
             microarch_mode=l1_mode,
@@ -918,6 +1148,9 @@ def main(argv=None) -> int:
     ap.add_argument("--cal-file", default="")
     ap.add_argument("--no-cal", action="store_true")
     ap.add_argument("--image-catalog-dir", default="")
+    ap.add_argument("--lockstep-dir", default="", help="Directory of multi-GPU lockstep reports (microscope/4e_lockstep_layer)")
+    ap.add_argument("--lockstep-scope", default="", choices=["", "decode", "prefill", "both"], help="Phases covered by multi-GPU lockstep")
+    ap.add_argument("--require-lockstep", action="store_true", help="Fail fast if lockstep report for any covered phase is missing (forbids implicit re-simulation)")
     ap.add_argument("--out", default="")
     args = ap.parse_args(argv)
 
@@ -934,6 +1167,9 @@ def main(argv=None) -> int:
         cal_file=args.cal_file,
         no_cal=args.no_cal,
         image_catalog_dir=args.image_catalog_dir,
+        lockstep_dir=args.lockstep_dir,
+        lockstep_scope=args.lockstep_scope,
+        require_lockstep=bool(args.require_lockstep),
     )
     text = json.dumps(res, indent=2, ensure_ascii=False)
     if args.out:

@@ -1361,7 +1361,14 @@ class L2IoCoSimMixin:
         tok_bucket = self._bucket_lockstep_tokens(batch_tokens, ph)
         # Quantize skew_factor to 0.25 steps (1.0, 1.25, 1.5, 1.75, ...) to avoid 0.01-level
         # DES straggler jitter triggering dozens of redundant 8-GPU Stage 4e C++ simulations.
-        skew_b = round(min(4.0, max(1.0, float(skew_factor or 1.25))) * 4.0) / 4.0
+        # Explicit user override (lockstep_skew_override >= 1.0) takes precedence everywhere.
+        _user_sk_ov = float(getattr(self, "lockstep_skew_override", 0.0) or 0.0)
+        if _user_sk_ov >= 1.0:
+            skew_b = round(min(4.0, max(1.0, _user_sk_ov)) * 20.0) / 20.0
+        elif ph == "prefill" and tok_bucket <= 64:
+            skew_b = 1.25
+        else:
+            skew_b = round(min(4.0, max(1.0, float(skew_factor or 1.25))) * 4.0) / 4.0
         layers_spec = str(getattr(self, "lockstep_layers", "representative") or "representative")
         fid = str(getattr(self, "lockstep_fidelity", "fast") or "fast")
         full_grid = bool(getattr(self, "lockstep_full_grid", False))
@@ -1452,17 +1459,24 @@ class L2IoCoSimMixin:
             from contextlib import nullcontext
             from .lockstep_layer import extract_lockstep_layer_feedback, run_lockstep_layer_simulation
 
+            _prev_ctx = str(getattr(self, "_progress_context", "") or "").strip()
             if os.environ.get("HETEROSIM_PROGRESS") == "1":
                 try:
+                    _ls_region = (
+                        f"{_prev_ctx} → 8卡锁步 ({ph} · {tok_bucket} tok/卡 · {layers_spec})"
+                        if _prev_ctx
+                        else f"8卡跨层锁步 ({ph} · {tok_bucket} tok/卡 · {layers_spec})"
+                    )
                     _sys.stderr.write(
                         "__HSIM_PROGRESS__ "
                         + _json.dumps({
                             "stage": (
-                                f"L4 Serving · Unified Stage 4e Lockstep Real .co "
+                                f"L4 Serving · 多卡跨层锁步 "
                                 f"({eff_gpus} GPUs, {ph}, tok={tok_bucket}, layers={layers_spec})"
                             ),
-                            "kernel": f"Stage 4e Lockstep ({eff_gpus}G {ph} tok={tok_bucket})",
-                        })
+                            "graph_region": _ls_region,
+                            "kernel": f"多卡跨层锁步 ({eff_gpus}G {ph} tok={tok_bucket})",
+                        }, ensure_ascii=False)
                         + "\n"
                     )
                     _sys.stderr.flush()
@@ -1549,6 +1563,25 @@ class L2IoCoSimMixin:
             if _ls_mem_patterns:
                 rep["memory_patterns_resolved_count"] = len(_ls_mem_patterns)
             fb = extract_lockstep_layer_feedback(rep)
+            if os.environ.get("HETEROSIM_PROGRESS") == "1":
+                try:
+                    _tot_us = float(rep.get("total_us", 0.0) or 0.0)
+                    _done_region = (
+                        f"{_prev_ctx} · 8卡锁步完成 ({ph} · {tok_bucket} tok/卡 · {_tot_us:.1f} μs)"
+                        if _prev_ctx
+                        else f"8卡锁步完成 ({ph} · {tok_bucket} tok/卡 · {_tot_us:.1f} μs)"
+                    )
+                    _sys.stderr.write(
+                        "__HSIM_PROGRESS__ "
+                        + _json.dumps({
+                            "stage": "L4 Serving · 恢复连续批处理调度",
+                            "graph_region": _done_region,
+                        }, ensure_ascii=False)
+                        + "\n"
+                    )
+                    _sys.stderr.flush()
+                except OSError:
+                    pass
             max_cap = max(8, int(getattr(self, "_lockstep_cache_max", 128)))
             with self._io_lock:
                 self.lockstep_calls += 1

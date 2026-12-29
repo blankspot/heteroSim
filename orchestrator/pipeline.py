@@ -647,6 +647,40 @@ class HeteroSimOrchestrator:
         # ------------------------------------------------------------------
         # Stage 1b: Extraction-Time Kernel Lock (01b_kernel_lock.json)
         # ------------------------------------------------------------------
+        _emit_stage_progress(
+            "算子二进制锁定",
+            overall_pct=8.5,
+            graph_region="内核锁定 · 算子二进制精确匹配与调度校验",
+        )
+        # Apply L4/L3 subjective performance tuning overrides (works on both public and custom profiles)
+        _st = dict(getattr(cfg, "sim_tuning", None) or {})
+        if not _st and os.environ.get("HSIM_SIM_TUNING_JSON", "").strip():
+            _raw_env_st = os.environ.get("HSIM_SIM_TUNING_JSON", "").strip()
+            try:
+                _parsed_st = json.loads(_raw_env_st) if _raw_env_st.startswith("{") else (
+                    json.load(open(_raw_env_st, "r", encoding="utf-8")) if os.path.isfile(_raw_env_st) else {}
+                )
+                if isinstance(_parsed_st, dict):
+                    _st = _parsed_st
+            except Exception:
+                _st = {}
+        if _st and isinstance(getattr(bundle, "framework_profile", None), dict):
+            _PROFILE_TUNING_KEYS = (
+                "moe_routing_model",
+                "moe_zipf_alpha",
+                "skew_prefill_mean",
+                "skew_decode_mean",
+                "skew_decode_std",
+                "eplb_skew_reduction_factor",
+                "schedule_conservativeness",
+                "init_new_token_ratio",
+                "l2_warm_residency_bonus",
+                "multi_stream_overlap_factor",
+                "lockstep_skew_factor",
+            )
+            for _tk in _PROFILE_TUNING_KEYS:
+                if _tk in _st and _st[_tk] is not None:
+                    bundle.framework_profile[_tk] = _st[_tk]
         t_kl = time.perf_counter()
         eff_gpu_pre = bundle.gpu or cfg.gpu
         eff_gfx_pre = (
@@ -875,6 +909,14 @@ class HeteroSimOrchestrator:
             lockstep_comm_hints=ls_comm_hints,
             kernel_lock=kernel_lock_table,
         )
+        # Apply L2/L1 subjective performance tuning overrides directly to oracle
+        if _st:
+            _ls_sk_ov = float(_st.get("lockstep_skew_factor", 0.0) or 0.0)
+            if _ls_sk_ov >= 1.0:
+                setattr(oracle, "lockstep_skew_override", min(4.0, _ls_sk_ov))
+            _eta_ov = float(_st.get("isa_eta_scale", 1.0) or 1.0)
+            if _eta_ov > 0.0 and abs(_eta_ov - 1.0) > 1e-6:
+                setattr(oracle, "isa_eta_scale", max(0.5, min(1.5, _eta_ov)))
         res_plan = (
             oracle.resource_plan
             if hasattr(oracle, "resource_plan") and oracle.resource_plan is not None
@@ -1537,21 +1579,21 @@ class HeteroSimOrchestrator:
         ls_closed_loop = bool(isinstance(ls_tel, dict) and ls_tel.get("closed_loop"))
 
         stage_label = (
-            f"Stage 3.5 Microscope (4b/4c/4d{' + 4e Lockstep Closed-Loop' if (want_lockstep and ls_closed_loop) else (' + 4e Lockstep' if want_lockstep else '')}"
-            + (", strict L4->L1" if getattr(cfg, "strict_layer_trace", False) else (", L4 closed-loop" if ls_closed_loop else ", sidecar"))
-            + ")"
+            f"微观性能分析（算子剖析与通信排队{' + 多卡跨层锁步闭环' if (want_lockstep and ls_closed_loop) else (' + 多卡跨层锁步' if want_lockstep else '')}"
+            + (" · 严格追踪" if getattr(cfg, "strict_layer_trace", False) else (" · L4 闭环" if ls_closed_loop else ""))
+            + "）"
             if want_microscope
             else (
-                f"Stage 3.5 Consolidating 4e Closed-Loop Lockstep ({ls_gpus or eff_gpus} GPUs, {ls_scope}, layers={ls_layers})"
+                f"多卡跨层锁步闭环汇总 ({ls_gpus or eff_gpus} GPUs, {ls_scope}, layers={ls_layers})"
                 if precomputed_ls
-                else f"Stage 4e Cross-Layer Lockstep Real .co ({ls_gpus or eff_gpus} GPUs, {ls_scope}, layers={ls_layers})"
+                else f"多卡跨层锁步仿真 ({ls_gpus or eff_gpus} GPUs, {ls_scope}, layers={ls_layers})"
             )
         )
         _emit_stage_progress(
             stage_label,
             overall_pct=90.0,
-            kernel="Stage 3.5 Microscope",
-            graph_region="微观显微镜（4b/4c/4d 通信阻塞排队与 4e 跨层锁步汇总）与 Perfetto 导出",
+            kernel="微观性能分析与锁步汇总",
+            graph_region="微观性能分析（通信阻塞排队与多卡跨层锁步汇总）与时间轴导出",
         )
         t_ms = time.perf_counter()
         try:
@@ -1756,7 +1798,7 @@ class HeteroSimOrchestrator:
                 else ""
             )
             + (
-                f" · 4e Lockstep Closed-Loop ({int(getattr(cfg, 'lockstep_gpus', 0) or 0) or eff_gpus} GPUs)"
+                f" · 多卡跨层锁步闭环 ({int(getattr(cfg, 'lockstep_gpus', 0) or 0) or eff_gpus} GPUs)"
                 if bool(getattr(cfg, "lockstep_layer", False))
                 else ""
             ),

@@ -245,6 +245,7 @@ struct KernelGpuRecord {
   uint64_t insts = 0;
   uint64_t mfma_busy_cycles = 0;
   uint64_t stall_event = 0;
+  uint64_t stall_event_wall = 0;
   uint64_t stall_fence = 0;
   uint64_t stall_vmcnt = 0;
   uint64_t l1_hit = 0, l1_miss = 0;
@@ -1332,6 +1333,7 @@ class Sim {
     }
 
     gpu_cur_k_.assign(ng, 0);
+    gpu_ev_wait_spans_.assign(ng, {});
     gpu_wg_size_.assign(ng, k_wg_size[0]);
     gpu_wgs_per_cu_.assign(ng, k_wgs_per_cu[0]);
     gpu_inflight_.assign(ng, 0ull);
@@ -1410,6 +1412,7 @@ class Sim {
 
     auto launch_gpu_k = [&](int g, int k, uint32_t t) -> size_t {
       gpu_cur_k_[g] = k;
+      gpu_ev_wait_spans_[g].clear();
       gpu_wg_size_[g] = k_wg_size[k];
       gpu_wgs_per_cu_[g] = k_wgs_per_cu[k];
       const int cu0 = g * c_.cus_per_gpu(), cu1 = cu0 + c_.cus_per_gpu();
@@ -1464,6 +1467,7 @@ class Sim {
       rec.insts = now_s.insts - s0.insts;
       rec.mfma_busy_cycles = now_s.mfma - s0.mfma;
       rec.stall_event = now_s.ev - s0.ev;
+      rec.stall_event_wall = sum_gpu_ev_wait_wall(g, k, rec.start_cycle, rec.end_cycle);
       rec.stall_fence = now_s.fence - s0.fence;
       rec.stall_vmcnt = now_s.vmcnt - s0.vmcnt;
       rec.l1_hit = now_s.l1_hit - s0.l1_hit;
@@ -1896,6 +1900,7 @@ class Sim {
     }
 
     gpu_cur_k_.assign(ng, 0);
+    gpu_ev_wait_spans_.assign(ng, {});
     gpu_wg_size_.assign(ng, max_wg_size);
     gpu_wgs_per_cu_.assign(ng, uni_wgs_per_cu);
     gpu_inflight_.assign(ng, 0ull);
@@ -2032,6 +2037,7 @@ class Sim {
       rec.insts = now_s.insts - s0.insts;
       rec.mfma_busy_cycles = now_s.mfma - s0.mfma;
       rec.stall_event = now_s.ev - s0.ev;
+      rec.stall_event_wall = sum_gpu_ev_wait_wall(g, k, rec.start_cycle, rec.end_cycle);
       rec.stall_fence = now_s.fence - s0.fence;
       rec.stall_vmcnt = now_s.vmcnt - s0.vmcnt;
       rec.l1_hit = now_s.l1_hit - s0.l1_hit;
@@ -5632,6 +5638,8 @@ default: return STALL_NONE;
       const int dst_gpu = wx / std::max(1, c_.xcd_per_gpu);
       if (wx >= 0 && wx < (int)ctx_.size()) {
         ctx_[wx].S.stall_event += (uint64_t)waited;
+        record_gpu_ev_wait_span(dst_gpu, (lockstep_mode_ && dst_gpu < (int)gpu_cur_k_.size()) ? gpu_cur_k_[dst_gpu] : -1,
+                                W.ev_wait_start_t, now);
         if (W.cur_phase >= 0) {
           PhaseSpan& ps = touch_phase(ctx_[wx], dst_gpu, W.cur_phase, now);
           ps.ev_wait_cyc += (uint64_t)waited;
@@ -5703,6 +5711,8 @@ default: return STALL_NONE;
       const int dst_gpu = wx / std::max(1, c_.xcd_per_gpu);
       if (wx >= 0 && wx < (int)ctx_.size()) {
         ctx_[wx].S.stall_event += (uint64_t)waited;
+        record_gpu_ev_wait_span(dst_gpu, (lockstep_mode_ && dst_gpu < (int)gpu_cur_k_.size()) ? gpu_cur_k_[dst_gpu] : -1,
+                                W.ev_wait_start_t, now);
         if (W.cur_phase >= 0) {
           PhaseSpan& ps = touch_phase(ctx_[wx], dst_gpu, W.cur_phase, now);
           ps.ev_wait_cyc += (uint64_t)waited;
@@ -6116,6 +6126,45 @@ default: return STALL_NONE;
   int wgs_stride_ = 1;
   uint64_t inflight_cnt_ = 0;
   std::vector<const std::vector<Workgroup>*> lockstep_grids_;
+  struct EvWaitSpan { int k = -1; uint32_t s = 0, e = 0; };
+  std::vector<std::vector<EvWaitSpan>> gpu_ev_wait_spans_;
+  void record_gpu_ev_wait_span(int dst_gpu, int k, uint32_t s, uint32_t e) {
+    if (!lockstep_mode_ || dst_gpu < 0 || dst_gpu >= (int)gpu_ev_wait_spans_.size() || e <= s) return;
+    gpu_ev_wait_spans_[(size_t)dst_gpu].push_back(EvWaitSpan{k, s, e});
+  }
+  uint64_t sum_gpu_ev_wait_wall(int g, int k, uint32_t k_start, uint32_t k_end) {
+    if (g < 0 || g >= (int)gpu_ev_wait_spans_.size() || k_end <= k_start) return 0ull;
+    auto& raw = gpu_ev_wait_spans_[(size_t)g];
+    if (raw.empty()) return 0ull;
+    std::vector<std::pair<uint32_t, uint32_t>> ivs;
+    ivs.reserve(raw.size());
+    size_t keep = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      if (raw[i].k == k || raw[i].k < 0) {
+        const uint32_t a = std::max(k_start, raw[i].s);
+        const uint32_t b = std::min(k_end, raw[i].e);
+        if (b > a) ivs.emplace_back(a, b);
+      } else {
+        raw[keep++] = raw[i];
+      }
+    }
+    raw.resize(keep);
+    if (ivs.empty()) return 0ull;
+    std::sort(ivs.begin(), ivs.end());
+    uint64_t total = 0;
+    uint32_t cur_s = ivs[0].first, cur_e = ivs[0].second;
+    for (size_t i = 1; i < ivs.size(); ++i) {
+      if (ivs[i].first <= cur_e) {
+        if (ivs[i].second > cur_e) cur_e = ivs[i].second;
+      } else {
+        total += (uint64_t)(cur_e - cur_s);
+        cur_s = ivs[i].first;
+        cur_e = ivs[i].second;
+      }
+    }
+    total += (uint64_t)(cur_e - cur_s);
+    return std::min<uint64_t>(total, (uint64_t)(k_end - k_start));
+  }
   std::vector<int> gpu_cur_k_, gpu_wg_size_, gpu_wgs_per_cu_;
   std::vector<uint8_t> lockstep_pending_launches_;
   std::vector<uint64_t> gpu_inflight_, gpu_l2_hit_, gpu_ic_hit_, gpu_hbm_, gpu_remote_;

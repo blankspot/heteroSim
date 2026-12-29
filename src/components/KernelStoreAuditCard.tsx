@@ -162,7 +162,7 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
                 }`}
                 title={effectiveSchema}
               >
-                {isV2Schema ? 'v2' : 'v1'}
+                {isV2Schema ? '完整语义包' : '基础包'}
               </span>
             )}
             {v2Summary?.gpu_backend && (
@@ -173,8 +173,7 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
           </h3>
           <p className="text-[11px] font-mono text-slate-500 mt-0.5">
             资产目录: <strong className="text-slate-800">{audit.catalog_id}</strong> ({audit.arch}) ·{' '}
-            本地 .co {audit.store_binary_entries} / 索引 {audit.store_total_entries} ·{' '}
-            {audit.unique_dag_ops} 类 L3 DAG 算子 · 真实二进制覆盖率{' '}
+            {audit.unique_dag_ops} 类四阶段去重算子（prefill/decode/tail/mtp） · 真实二进制覆盖率{' '}
             <strong className="text-slate-900">{audit.real_binary_coverage_pct}%</strong>
           </p>
         </div>
@@ -198,14 +197,20 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
           <div className="text-base font-bold text-emerald-900 mt-0.5">
             {audit.counts.exact_co}
           </div>
-          <div className="text-[10px] text-emerald-700">占 DAG 算子 {audit.exact_coverage_pct}%</div>
+          <div className="text-[10px] text-emerald-700">占全部算子 {audit.exact_coverage_pct}%</div>
         </div>
-        <div className="p-2.5 bg-slate-50 border border-slate-200 rounded">
-          <div className="text-[10px] font-sans text-slate-600">近似 Tile .co</div>
-          <div className="text-base font-bold text-slate-900 mt-0.5">
-            {audit.counts.approx_tile_co}
+        <div className="p-2.5 bg-sky-50/60 border border-sky-200 rounded">
+          <div className="text-[10px] font-sans text-sky-800">
+            {(audit.counts.policy_co ?? 0) > 0 ? '通信策略锁定 .co' : '近似形状 .co'}
           </div>
-          <div className="text-[10px] text-slate-500">按形状外推匹配 .co</div>
+          <div className="text-base font-bold text-sky-900 mt-0.5">
+            {(audit.counts.policy_co ?? 0) + audit.counts.approx_tile_co}
+          </div>
+          <div className="text-[10px] text-sky-700">
+            {(audit.counts.policy_co ?? 0) > 0
+              ? 'RCCL/AITER 运行时按拓扑选核（真实 .co）'
+              : '按相近形状匹配真实 .co'}
+          </div>
         </div>
         <div className="p-2.5 bg-amber-50/70 border border-amber-200 rounded">
           <div className="text-[10px] font-sans text-amber-800">仅索引（无本地 .co）</div>
@@ -223,12 +228,12 @@ export const KernelStoreAuditCard: React.FC<KernelStoreAuditCardProps> = ({
         </div>
       </div>
 
-      {/* Optional image_catalog v2 6-domain coverage strip */}
+      {/* Optional image_catalog semantic 6-domain coverage strip */}
       {v2Summary && v2Domains.length > 0 && (
         <div className="space-y-1.5 pt-0.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-500">
             <span className="font-sans font-medium text-slate-700">
-              image_catalog v2 覆盖域（{v2Summary.domains_populated}/6）
+              镜像语义覆盖域（{v2Summary.domains_populated}/6）
             </span>
             {v2Summary.extraction_disclosures.present && v2Summary.extraction_disclosures.count > 0 && (
               <span className="text-amber-700">

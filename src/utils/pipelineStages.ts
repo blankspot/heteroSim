@@ -135,14 +135,14 @@ export function classifyFidelityProfile(config: SimulationRequest): FidelityProf
   const ioLabel = config.io_mode ?? 'scalar';
   const l1Label = m.kernel_isa === 'fast' ? 'analytic' : m.microarch;
   const stackSummary = `L4=${m.serving} · L3=${m.framework_graph} · L2=${m.kernel_isa} · L1=${l1Label} · IO=${ioLabel}${
-    config.lockstep_layer ? ' · 4e Lockstep' : ''
+    config.lockstep_layer ? ' · 多卡锁步' : ''
   }`;
 
   if (isAllCycle) {
     return {
       id: 'full-cycle',
-      labelEn: config.lockstep_layer ? 'Full Cycle (Strict L4→L1 + 4e Lockstep)' : 'Full Cycle (Strict L4→L1)',
-      labelZh: config.lockstep_layer ? '全周期精确 (Strict L4→L1 + 4e 锁步)' : '全周期精确 (Strict L4→L1)',
+      labelEn: config.lockstep_layer ? 'Full Cycle (L4→L1 + Multi-GPU Lockstep)' : 'Full Cycle (L4→L1)',
+      labelZh: config.lockstep_layer ? '全周期精确 (L4→L1 + 多卡锁步)' : '全周期精确 (L4→L1)',
       isFullCycle: true,
       isCycleHeavy: true,
       stackSummary,
@@ -180,13 +180,21 @@ export function inferActiveStageIndex(stageText: string | undefined): number {
   if (s.includes('l4 serving') || s.includes('matrix sweep') || s.includes('serving')) {
     return 3;
   }
-  if (s.includes('microscope') || s.includes('3.5') || s.includes('4b/4c/4d') || s.includes('lockstep') || s.includes('4e')) {
+  if (
+    s.includes('microscope') ||
+    s.includes('微观性能分析') ||
+    s.includes('多卡跨层锁步') ||
+    s.includes('3.5') ||
+    s.includes('4b/4c/4d') ||
+    s.includes('lockstep') ||
+    s.includes('4e')
+  ) {
     return 4;
   }
   if (s.includes('heterosim_cpu') || s.includes('l1') || s.includes('co-sim') || s.includes('microarch')) {
     return 2;
   }
-  if (s.includes('l2 kernel') || s.includes('oracle') || s.includes('kernel_isa')) {
+  if (s.includes('l2 kernel') || s.includes('算子二进制锁定') || s.includes('oracle') || s.includes('kernel_isa')) {
     return 1;
   }
   if (s.includes('l3') || s.includes('framework')) {
@@ -328,24 +336,24 @@ export function derivePipelineStages(params: {
   const lsDeltaPct = lsSummary?.mean_step_delta_pct ?? lsFull?.closed_loop_l4?.mean_step_delta_pct;
   const l4SummaryEn = sv
     ? `${svPts} point(s) · Peak ${peakTot.toFixed(0)} tok/s/GPU${
-        lsClosedLoop && lsDeltaPct != null ? ` · 4e ${lsDeltaPct >= 0 ? '+' : ''}${lsDeltaPct.toFixed(2)}%` : ''
+        lsClosedLoop && lsDeltaPct != null ? ` · Lockstep ${lsDeltaPct >= 0 ? '+' : ''}${lsDeltaPct.toFixed(2)}%` : ''
       }`
     : activeModes.serving === 'cycle'
       ? `DES sweep (${config.workload_mode === 'open-loop' ? `${config.qps} QPS` : `C=${config.concurrencies.join(',')}`})${
-          lockstepEnabled ? ' + 4e Lockstep Closed-Loop' : ''
+          lockstepEnabled ? ' + Multi-GPU Lockstep' : ''
         }`
-      : `Steady-state sweep (${config.concurrencies.length} pts)${lockstepEnabled ? ' + 4e Closed-Loop' : ''}`;
+      : `Steady-state sweep (${config.concurrencies.length} pts)${lockstepEnabled ? ' + Multi-GPU Lockstep' : ''}`;
   const l4SummaryZh = sv
     ? `${svPts} 个扫描点 · 峰值 ${peakTot.toFixed(0)} tok/s/GPU${
-        lsClosedLoop && lsDeltaPct != null ? ` · 4e 闭环 ${lsDeltaPct >= 0 ? '+' : ''}${lsDeltaPct.toFixed(2)}%` : ''
+        lsClosedLoop && lsDeltaPct != null ? ` · 多卡锁步 ${lsDeltaPct >= 0 ? '+' : ''}${lsDeltaPct.toFixed(2)}%` : ''
       }`
     : activeModes.serving === 'cycle'
       ? `DES 离散事件调度 (${config.workload_mode === 'open-loop' ? `QPS=${config.qps}` : `C=${config.concurrencies.join(',')}`})${
-          lockstepEnabled ? ' · 含 4e 闭环锁步' : ''
+          lockstepEnabled ? ' · 含多卡锁步闭环' : ''
         }`
-      : `稳态解析扫描 (${config.concurrencies.length} 个点)${lockstepEnabled ? ' · 含 4e 闭环' : ''}`;
+      : `稳态解析扫描 (${config.concurrencies.length} 个点)${lockstepEnabled ? ' · 含多卡锁步闭环' : ''}`;
 
-  // Stage 5: Stage 3.5 Microscope (4b / 4c / 4d + optional 4e Lockstep)
+  // Stage 5: Microscope & Multi-GPU Cross-Layer Lockstep
   const bCnt = msFull?.stage_4b_count ?? msSummary?.stage_4b_count ?? 0;
   const cCnt = msFull?.stage_4c_count ?? msSummary?.stage_4c_count ?? 0;
   const dCnt = msFull?.stage_4d_count ?? msSummary?.stage_4d_count ?? 0;
@@ -354,21 +362,21 @@ export function derivePipelineStages(params: {
   const msSummaryEn = hasMsError
     ? `Error: ${ks?.microscope_error}`
     : msSummary || msFull || lsSummary
-      ? `4b:${bCnt} CFG · 4c:${cCnt} L1 · 4d:${dCnt} 8-rank IO${
-          lsFull || lsSummary ? ` · 4e:${lsGpus}G ${lsClosedLoop ? 'L4 Closed-Loop' : 'Lockstep'}` : ''
+      ? `CFG:${bCnt} · Microarch:${cCnt} · IO:${dCnt}${
+          lsFull || lsSummary ? ` · Lockstep:${lsGpus}G${lsClosedLoop ? ' Closed-Loop' : ''}` : ''
         }`
       : microscopeEnabled
-        ? `4b/4c/4d${lockstepEnabled ? ` + 4e ${lsGpus > 0 ? `${lsGpus}G ` : ''}Closed-Loop Timeline` : ' + Perfetto'}`
+        ? `CFG / Microarch / IO${lockstepEnabled ? ` + ${lsGpus > 0 ? `${lsGpus}G ` : ''}Lockstep Timeline` : ' + Perfetto'}`
         : 'Disabled in current mode (enable in Full Cycle)';
   const msSummaryZh = hasMsError
     ? `异常：${ks?.microscope_error}`
     : msSummary || msFull || lsSummary
-      ? `4b:${bCnt} CFG · 4c:${cCnt} 消融 · 4d:${dCnt} IO${
-          lsFull || lsSummary ? ` · 4e:${lsGpus}卡${lsClosedLoop ? '闭环' : '锁步'}` : ''
+      ? `CFG:${bCnt} · 消融:${cCnt} · 多卡IO:${dCnt}${
+          lsFull || lsSummary ? ` · 锁步:${lsGpus}卡${lsClosedLoop ? '闭环' : ''}` : ''
         }`
       : microscopeEnabled
-        ? `4b/4c/4d${lockstepEnabled ? ` + 4e ${lsGpus > 0 ? `${lsGpus}卡` : '多卡'}闭环时间轴归档` : ' 与 Perfetto'}`
-        : '当前模式未启用（Full Cycle 默认开启）';
+        ? `算子剖析 / 通信排队${lockstepEnabled ? ` + ${lsGpus > 0 ? `${lsGpus}卡` : '多卡'}锁步时间轴` : ' 与时间轴导出'}`
+        : '当前模式未启用（全周期模式默认开启）';
 
   // Stage 6: Telemetry Probes & Artifacts
   const artCount = runPayload?.artifacts?.length ?? 0;
@@ -441,13 +449,13 @@ export function derivePipelineStages(params: {
     {
       id: 'microscope',
       order: 5,
-      code: lockstepEnabled ? 'Stage 3.5 · 4b–4e' : 'Stage 3.5 · 4b–4d',
+      code: lockstepEnabled ? '微观分析 · 锁步' : '微观分析',
       labelEn: lockstepEnabled ? 'Microscope + Lockstep' : 'Microscope',
-      labelZh: lockstepEnabled ? '显微镜 + 跨层锁步' : '微观显微镜',
+      labelZh: lockstepEnabled ? '微观剖析 + 多卡锁步' : '微观剖析',
       modeBadge: microscopeEnabled
         ? lockstepEnabled
-          ? '4e lockstep'
-          : (config.strict_layer_trace || msSummary?.strict_layer_trace ? 'strict' : 'sidecar')
+          ? '多卡锁步'
+          : (config.strict_layer_trace || msSummary?.strict_layer_trace ? '精确追踪' : '旁路分析')
         : 'off',
       status: hasMsError ? 'error' : resolveStatus(4, !microscopeEnabled),
       elapsedS: tMs,
