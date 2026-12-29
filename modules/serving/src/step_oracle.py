@@ -504,10 +504,10 @@ class HeteroSimStepOracle:
             co = co_override or g.get("gemm_int8", g["gemm_fp8"])
             return co, tile
         tile = g["gemm_tile"]
-        if co_override and M > 16:
+        if co_override:
             co = co_override
         elif M <= 16:
-            co = g.get("gemm_fp8_skinny", co_override or g["gemm_fp8"])
+            co = g.get("gemm_fp8_skinny", g["gemm_fp8"])
         else:
             co = g["gemm_fp8"]
         return co, tile
@@ -1392,6 +1392,7 @@ class HeteroSimStepOracle:
             prefill_co = op.get("bound_prefill_co") or g["fmha_prefill"]
             # Read-only lookup from Extraction-Time Kernel Lock (R-09 safe: accesses injected oracle attribute)
             kl_tbl = getattr(self.cache, "kernel_lock", None)
+            lk_ent = None
             if kl_tbl is not None and hasattr(kl_tbl, "lookup") and op_name:
                 lk_phase = "prefill" if (pf_tok_rank > 0 and dec_seqs_rank == 0) else "decode"
                 lk_ent = kl_tbl.lookup(op_name, phase=lk_phase, m_tokens=max(1, int(M_a)))
@@ -1414,6 +1415,14 @@ class HeteroSimStepOracle:
             d_skew = None
 
             l3_geom = op.get("prefill_launch_geometry") if (pf_tok_rank > 0 and dec_seqs_rank == 0 and op.get("prefill_launch_geometry")) else op.get("launch_geometry")
+            if lk_ent is not None and lk_ent.primary_kernel is not None:
+                _pk_tile = getattr(lk_ent.primary_kernel, "tile", None)
+                if isinstance(_pk_tile, (list, tuple)) and len(_pk_tile) >= 3 and all(int(x) > 0 for x in _pk_tile[:3]):
+                    l3_geom = dict(l3_geom) if isinstance(l3_geom, dict) else {}
+                    l3_geom["tile"] = [int(_pk_tile[0]), int(_pk_tile[1]), int(_pk_tile[2])]
+                    if int(getattr(lk_ent.primary_kernel, "num_warps", 0) or 0) > 0:
+                        l3_geom["waves_per_block"] = int(lk_ent.primary_kernel.num_warps)
+                    l3_geom["source"] = "kernel_lock"
             m_mult = float(pr.get("m_multiplier", 1.0) or 1.0)
             M_op = max(1, int(round(M_a * m_mult))) if m_mult != 1.0 else M_a
             if otype == "gemm":
@@ -1527,7 +1536,9 @@ class HeteroSimStepOracle:
                     total_tokens_padded, n_r, topk, exp_gpu, skew_factor
                 )
                 fm, fgu, fk = g.get("fmoe_tile", (32, 256, 128))
-                if pr.get("aiter_fmoe_block_m"):
+                if lk_ent is not None and isinstance(lk_ent.dispatch, dict) and int(lk_ent.dispatch.get("block_m") or 0) > 0:
+                    fm = int(lk_ent.dispatch["block_m"])
+                elif pr.get("aiter_fmoe_block_m"):
                     fm = int(pr["aiter_fmoe_block_m"])
                 m_tiles = max(1, int(math.ceil(eff_tok / float(fm))))
                 fmoe_co = self._select_fmoe_co(moe_prec, stage=1, co_override=co_override)
@@ -1561,7 +1572,8 @@ class HeteroSimStepOracle:
                     sharing_mode="moe-decode", grid_dim=(m_tiles, d_active_exp, 1), op_meta=s1_meta
                 )["us"]
                 t_moe_s2 = 0.0
-                if (not has_explicit_s2) and self.profile.get("aiter_fmoe_2stage", g.get("fmoe_2stage", True)):
+                _locked_1stage = bool(lk_ent is not None and isinstance(lk_ent.dispatch, dict) and lk_ent.dispatch.get("run_1stage"))
+                if (not has_explicit_s2) and (not _locked_1stage) and self.profile.get("aiter_fmoe_2stage", g.get("fmoe_2stage", True)):
                     s2m, s2n, s2k = g.get("fmoe_s2_tile", (32, 128, 128))
                     m_tiles_s2 = max(1, int(math.ceil(eff_tok / float(s2m))))
                     n_tiles_s2 = max(1, int(math.ceil(H / float(s2n))))
@@ -1597,6 +1609,12 @@ class HeteroSimStepOracle:
                     elif mori_quant == "fp8-direct-cast":
                         d_glue += self._glue_stream(arch, M_a * topk * H * 2, valu_per_line=3, cus=cus, tag="mori_fp8_direct_cast")
             elif otype == "fmoe_s2":
+                # When AITER get_2stage_cfgs selects 1-stage fused MoE (e.g. M>=64), stage2 is already fused into stage1
+                if lk_ent is not None and isinstance(lk_ent.dispatch, dict) and lk_ent.dispatch.get("fused_into_1stage"):
+                    return (
+                        d_proj, d_attn, d_ffn, d_glue, d_comm, d_uncovered_comm,
+                        d_disp, d_comb, d_shared_ffn, d_routed, d_s1, d_s2, d_active_exp, d_skew,
+                    )
                 n_r, topk, exp_gpu, inter_l, H = pr["n_routed"], pr["topk"], pr["experts_per_gpu"], pr["moe_inter_local"], pr["H"]
                 moe_prec, moe_wb = self._resolve_precision("moe", prec_override=pr.get("precision"), bpe_override=pr.get("weight_bpe"))
                 moe_backend = self._resolve_moe_backend(moe_prec)
