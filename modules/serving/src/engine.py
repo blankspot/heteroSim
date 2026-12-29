@@ -319,6 +319,7 @@ def run_serving_simulation(
                 prefix_hit_rate=workload.prefix_hit_rate,
                 warmup_reqs=workload.warmup_reqs,
                 workload_dist=workload.workload_dist,
+                drain_tail=bool(getattr(workload, "drain_tail", False)),
             )
             if m == "cycle":
                 run_kwargs["progress_cb"] = _des_progress_cb

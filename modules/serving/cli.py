@@ -56,6 +56,9 @@ def main(argv=None) -> int:
     ap.add_argument("--isl", type=int, default=8192)
     ap.add_argument("--osl", type=int, default=1024)
     ap.add_argument("--num-requests", type=int, default=0)
+    dt_grp = ap.add_mutually_exclusive_group()
+    dt_grp.add_argument("--drain-tail", dest="drain_tail", action="store_true", default=False, help="Enable closed-loop tail drain after steady-state window (default: off)")
+    dt_grp.add_argument("--no-drain-tail", dest="drain_tail", action="store_false", help="Disable closed-loop tail drain (default)")
     ap.add_argument("--mtp-k", type=int, default=0)
     ap.add_argument("--mtp-alpha", type=float, default=0.80)
     ap.add_argument("--prefix-hit-rate", type=float, default=0.0)
@@ -86,6 +89,7 @@ def main(argv=None) -> int:
         isl=args.isl,
         osl=args.osl,
         num_requests=args.num_requests,
+        drain_tail=args.drain_tail,
         prefix_hit_rate=args.prefix_hit_rate,
         mtp_k=args.mtp_k,
         mtp_alpha=args.mtp_alpha,

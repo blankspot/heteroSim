@@ -356,11 +356,14 @@ class SteadyStateServingModel:
         prefix_hit_rate: float = 0.0,
         warmup_reqs: Optional[int] = None,
         workload_dist: str = "inferencex",
+        drain_tail: bool = False,
     ) -> Dict[str, Any]:
         if mode != "open-loop":
-            return self._eval_cohort(
+            out = self._eval_cohort(
                 max(1, int(concurrency)), isl, osl, prefix_hit_rate, num_requests, workload_dist=workload_dist
             )
+            out["drain_tail"] = bool(drain_tail)
+            return out
 
         # Authentic 4-iteration Little's Law fixed-point solver for open-loop Poisson arrivals: L = lambda * W
         dp_ranks = max(1, int(self.hbm_budget["dp_ranks"]))
@@ -399,4 +402,5 @@ class SteadyStateServingModel:
         res["fixed_point_converged"] = bool(converged)
         res["queue_rho"] = round(rho, 4)
         res["concurrency"] = None
+        res["drain_tail"] = bool(drain_tail)
         return res

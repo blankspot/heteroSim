@@ -311,6 +311,7 @@ class WorkloadSpec(_JsonMixin):
     osl: int = 1024
     num_requests: int = 0  # 0 => auto (e.g. 2*C or inferencex rule)
     warmup_reqs: Optional[int] = 0  # None => DES auto warmup; 0 => disabled; >0 => explicit count
+    drain_tail: bool = False  # False => stop immediately when steady-state window completes (no concurrency-drop tail drain)
     workload_dist: str = "fixed"  # "fixed" (mean 1.0 w/ anti-convoy jitter) | "inferencex" (U[0.8,1.0]) | "gamma"
     prefix_hit_rate: float = 0.0
     mtp_k: int = 0
@@ -346,6 +347,7 @@ class WorkloadSpec(_JsonMixin):
             raise ValueError(f"WorkloadSpec.mtp_k must be >= 0, got {self.mtp_k!r}")
         if not (0.0 <= float(self.mtp_alpha) <= 1.0):
             raise ValueError(f"WorkloadSpec.mtp_alpha must be in [0, 1], got {self.mtp_alpha!r}")
+        self.drain_tail = bool(self.drain_tail)
 
 
 @dataclass

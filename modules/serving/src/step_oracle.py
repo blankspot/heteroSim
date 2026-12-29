@@ -1241,8 +1241,8 @@ class HeteroSimStepOracle:
         arch = g["single_arch"]
         cus = g["cus"]
         use_mtp_co = (dec_q_len > 1 and g["mla_decode_mtp"] != g["mla_decode"])
-        mla_co = g["mla_decode_mtp"] if use_mtp_co else (co_override or g["mla_decode"])
-        qh = 16 if use_mtp_co else g["mla_qh"]
+        mla_co = co_override or (g["mla_decode_mtp"] if use_mtp_co else g["mla_decode"])
+        qh = 16 if ("qh16" in os.path.basename(str(mla_co)).lower() or use_mtp_co) else g["mla_qh"]
         q_tile_mult = max(1, int(math.ceil(dec_q_len / 4.0)))
         head_groups = max(1, hl // qh)
         base_ctas = max(1, dec_seqs_rank * q_tile_mult * head_groups)
@@ -1455,10 +1455,18 @@ class HeteroSimStepOracle:
                         l3_launch_geom=l3_geom,
                     )
                 else:
-                    # When aiter_fp8bmm is disabled, W_UK/W_UV absorb BMMs fall back to BF16
+                    # When aiter_fp8bmm is disabled, W_UK/W_UV absorb BMMs fall back to BF16 (prefer locked BF16 BMM)
                     bmm_prec = op_prec if fp8bmm_on else "bf16"
                     bmm_wbpe = op_wbpe if fp8bmm_on else 2.0
-                    bmm_co = co_override if fp8bmm_on else ""
+                    if fp8bmm_on:
+                        bmm_co = co_override
+                    else:
+                        _bf16_bmm = (
+                            kl_tbl.lookup("mla_w_vc_bmm", phase="decode", m_tokens=max(1, int(M_a)))
+                            if (kl_tbl is not None and hasattr(kl_tbl, "lookup"))
+                            else None
+                        )
+                        bmm_co = (_bf16_bmm.primary_kernel.co_path if (_bf16_bmm is not None and _bf16_bmm.primary_kernel and _bf16_bmm.primary_kernel.co_path) else "")
                     d_proj += (
                         self._sim_bmm(hl, M_a, pr["kv_lora"], pr["qk_nope"], co_override=bmm_co, precision=bmm_prec, weight_bpe=bmm_wbpe)
                         + self._sim_bmm(hl, M_a, pr["v_dim"], pr["kv_lora"], co_override=bmm_co, precision=bmm_prec, weight_bpe=bmm_wbpe)
@@ -1577,7 +1585,17 @@ class HeteroSimStepOracle:
                     s2m, s2n, s2k = g.get("fmoe_s2_tile", (32, 128, 128))
                     m_tiles_s2 = max(1, int(math.ceil(eff_tok / float(s2m))))
                     n_tiles_s2 = max(1, int(math.ceil(H / float(s2n))))
-                    s2_co = self._select_fmoe_co(moe_prec, stage=2)
+                    s2_lk = (
+                        kl_tbl.lookup("aiter_fmoe_fp8_stage2", phase=lk_phase, m_tokens=max(1, int(M_a)))
+                        if (kl_tbl is not None and hasattr(kl_tbl, "lookup"))
+                        else None
+                    )
+                    s2_co_ov = (
+                        s2_lk.primary_kernel.co_path
+                        if (s2_lk is not None and s2_lk.primary_kernel and s2_lk.primary_kernel.co_path)
+                        else ""
+                    )
+                    s2_co = self._select_fmoe_co(moe_prec, stage=2, co_override=s2_co_ov)
                     s2_meta = {
                         "op_type": "fmoe",
                         "stage": 2,

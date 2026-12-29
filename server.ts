@@ -1675,6 +1675,7 @@ async function createServer() {
         ? body.lockstep_megamoe_fused
         : 'auto';
     const allowUnlocked = Boolean(body.allow_unlocked);
+    const drainTail = Boolean(body.drain_tail);
     const batchTokens = sanitizeInt(body.batch_tokens, 0, 131072, 0);
     const gpusPerNode = sanitizeInt(activeIoFabric.gpus_per_node, 1, 72, 8);
     const deploymentMode: SimulationRequest['deployment_mode'] =
@@ -1904,6 +1905,7 @@ async function createServer() {
         if (allowUnlocked) {
           args.push('--allow-unlocked');
         }
+        args.push(drainTail ? '--drain-tail' : '--no-drain-tail');
         if (isCustomHwOrIo) {
           args.push('--arch-override-json', customHwPath);
         }

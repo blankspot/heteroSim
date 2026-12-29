@@ -960,6 +960,7 @@ export interface SimulationRequest {
   lockstep_full_grid?: boolean;
   lockstep_megamoe_fused?: 'auto' | 'on' | 'off';
   allow_unlocked?: boolean;
+  drain_tail?: boolean;
   batch_tokens?: number;
 
   // L1 Microarch

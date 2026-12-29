@@ -190,6 +190,63 @@ class TestStepOracleDirectionBLockstep(unittest.TestCase):
         self.assertAlmostEqual(res["comm_ms"], 0.0, places=5)
         self.assertEqual(cache.recorded_telemetry[-1]["moe_ffn_comm_source"], "cpp_megamoe_v2_fused_direct")
 
+    def test_co_override_priority_beats_mtp_and_skinny_defaults(self) -> None:
+        cache = _StubCycleCache(lockstep_ok=False)
+        called_cos = []
+        orig_real = cache.run_real_co
+        orig_mla = cache.run_mla_stage1_stage2_persistent
+
+        def _rec_real(arch, co_name, *a, **kw):
+            called_cos.append(co_name)
+            return orig_real(arch, co_name, *a, **kw)
+
+        def _rec_mla(arch, co_name, *a, **kw):
+            called_cos.append(co_name)
+            return orig_mla(arch, co_name, *a, **kw)
+
+        cache.run_real_co = _rec_real
+        cache.run_mla_stage1_stage2_persistent = _rec_mla
+        oracle = _make_oracle(cache, parallel="ep8")
+        # 1) _select_gemm_co_and_tile must honor co_override even at M <= 16 (never fall back to gemm_fp8_skinny)
+        co_m4, _ = oracle._select_gemm_co_and_tile(4, "fp8", co_override="/locked/triton_m16_aot.co")
+        self.assertEqual(co_m4, "/locked/triton_m16_aot.co")
+        # 2) _sim_mla_decode_op must honor co_override even when dec_q_len > 1 (never bypass to builtin mla_decode_mtp)
+        oracle._sim_mla_decode_op(
+            dec_seqs_rank=8, dec_q_len=2, hl=128, local_dec_kv=4096,
+            kv_lora=512, qk_rope=64, v_dim=128, kv_bpe=1.0, fused_mla=True,
+            co_override="/locked/mla_a8w8_qh16_qseqlen2_gqaratio16_ps.co",
+        )
+        self.assertIn("/locked/mla_a8w8_qh16_qseqlen2_gqaratio16_ps.co", called_cos)
+        self.assertFalse(any("qseqlen4" in str(c) for c in called_cos), f"Unexpected qseqlen4 bypass: {called_cos}")
+
+    def test_des_drain_tail_default_off_avoids_concurrency_drop_tail(self) -> None:
+        from contracts import WorkloadSpec
+        from modules.framework_graph import build_framework_bundle
+        from modules.kernel_isa import create_operator_oracle
+        from modules.serving import run_serving_simulation
+
+        bundle = build_framework_bundle(
+            mode="fast",
+            profile="inferencex_dsr1_mi300x_sglang_v0519",
+            model="deepseek-r1-671b",
+            gpu="mi300x",
+            parallel="ep8",
+        )
+        oracle = create_operator_oracle(mode="fast", microarch_mode="fast")
+        wl_no_drain = WorkloadSpec(
+            concurrencies=[16], isl=1024, osl=64, num_requests=64, warmup_reqs=None, drain_tail=False,
+        )
+        wl_drain = WorkloadSpec(
+            concurrencies=[16], isl=1024, osl=64, num_requests=64, warmup_reqs=None, drain_tail=True,
+        )
+        r_no = run_serving_simulation(bundle, wl_no_drain, oracle, mode="cycle").results[0]
+        r_dr = run_serving_simulation(bundle, wl_drain, oracle, mode="cycle").results[0]
+        self.assertFalse(r_no["drain_tail"])
+        self.assertTrue(r_dr["drain_tail"])
+        self.assertLess(r_no["steps"], r_dr["steps"], "drain_tail=False must stop before draining tail requests")
+        self.assertGreaterEqual(r_no["measured_reqs"], 16)
+        self.assertAlmostEqual(r_no["eff_concurrency"], r_dr["eff_concurrency"], delta=1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

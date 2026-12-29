@@ -119,6 +119,9 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--osl", type=int, default=None)
     p.add_argument("--num-requests", type=int, default=None)
     p.add_argument("--warmup-reqs", type=str, default=None, help="Warmup requests: 'auto' (or -1) for DES auto warmup, 0 to disable, or positive integer")
+    dt_grp = p.add_mutually_exclusive_group()
+    dt_grp.add_argument("--drain-tail", dest="drain_tail", action="store_true", default=None, help="Enable closed-loop tail drain after steady-state measurement window (default: off)")
+    dt_grp.add_argument("--no-drain-tail", dest="drain_tail", action="store_false", help="Stop immediately when steady-state window finishes without draining tail concurrency (default)")
     p.add_argument("--workload-dist", default=None, choices=["fixed", "inferencex", "gamma"])
     p.add_argument("--mtp-k", type=int, default=None)
     p.add_argument("--mtp-alpha", type=float, default=None)
@@ -212,6 +215,8 @@ def _build_cfg_from_args(args):
             wl.warmup_reqs = None
         else:
             wl.warmup_reqs = int(raw_w)
+    if args.drain_tail is not None:
+        wl.drain_tail = bool(args.drain_tail)
     if args.workload_dist is not None:
         wl.workload_dist = args.workload_dist
     if args.mtp_k is not None:

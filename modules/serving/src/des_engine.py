@@ -166,7 +166,7 @@ class SingleNodeServingDES:
 
     def run(self, mode="closed-loop", concurrency=16, qps=2.0, num_requests=48,
             isl=8192, osl=1024, prefix_hit_rate=0.0, warmup_reqs=None, workload_dist="inferencex",
-            progress_cb=None):
+            progress_cb=None, drain_tail=False):
         """
         Run single-node serving DES and return detailed framework-level metrics.
         """
@@ -225,8 +225,10 @@ class SingleNodeServingDES:
 
         if warmup_reqs is None:
             warmup_reqs = (concurrency * 2) if (mode == "closed-loop" and num_requests >= concurrency * 4) else min(concurrency, num_requests // 4)
+        drain_tail = bool(drain_tail)
         drain_reqs = min(concurrency, num_requests // 4) if (mode == "closed-loop" and num_requests >= concurrency * 3 and warmup_reqs > 0) else 0
-        steady_end_completed = max(warmup_reqs + 1, num_requests - drain_reqs)
+        steady_end_completed = max(warmup_reqs + 1, num_requests - drain_reqs) if warmup_reqs > 0 else num_requests
+        target_completed = num_requests if (drain_tail or mode != "closed-loop") else steady_end_completed
 
         future_arrivals = []
         next_req_id = 0
@@ -319,7 +321,7 @@ class SingleNodeServingDES:
         _last_prog_ts = time.monotonic()
         _last_prog_frac = 0.0
 
-        while len(completed) < num_requests:
+        while len(completed) < target_completed:
             # 1. Admit newly arrived requests up to t_now and assign DP rank via dp_lb_policy
             while future_arrivals and future_arrivals[0][0] <= t_now:
                 _, _, req = heapq.heappop(future_arrivals)
@@ -654,7 +656,10 @@ class SingleNodeServingDES:
                     win_completed.append(req)
                 elif req.req_id < warmup_reqs:
                     del req.itl_samples_ms[:]
-                if mode == "closed-loop" and next_req_id < total_to_spawn:
+                if mode == "closed-loop" and (
+                    (not drain_tail and len(completed) < target_completed)
+                    or (drain_tail and next_req_id < total_to_spawn)
+                ):
                     new_req = make_req(t_now)
                     new_req.dp_rank = self._select_dp_rank(new_req, dp_ranks, running_map.values(), waiting, rr_counter)
                     rr_counter += 1
@@ -663,20 +668,25 @@ class SingleNodeServingDES:
                             new_req.prefilled_tokens = 0
                     waiting.append(new_req)
                     waiting_dirty = True
-                # Close steady-state window before drain tail begins (when warmup > 0)
+                # Close steady-state window before drain tail begins (or immediately when drain_tail=False)
                 if (
                     win_start_ms is not None
                     and win_end_ms is None
-                    and warmup_reqs > 0
                     and (
-                        len(completed) >= steady_end_completed
-                        or (mode == "closed-loop" and next_req_id >= total_to_spawn and t_now > win_start_ms)
+                        (warmup_reqs > 0 and len(completed) >= steady_end_completed)
+                        or (not drain_tail and mode == "closed-loop" and len(completed) >= target_completed)
+                        or (drain_tail and warmup_reqs > 0 and mode == "closed-loop" and next_req_id >= total_to_spawn and t_now > win_start_ms)
                     )
                 ):
                     win_end_ms = t_now
 
-            if progress_cb is not None and num_requests > 0:
-                _frac = min(1.0, float(len(completed)) / float(num_requests))
+            if not drain_tail and mode == "closed-loop" and len(completed) >= target_completed:
+                if win_end_ms is None:
+                    win_end_ms = t_now
+                break
+
+            if progress_cb is not None and target_completed > 0:
+                _frac = min(1.0, float(len(completed)) / float(target_completed))
                 _now_mono = time.monotonic()
                 if (_frac - _last_prog_frac >= 0.05 or _now_mono - _last_prog_ts >= 0.5) and _frac < 1.0:
                     _last_prog_ts = _now_mono
@@ -754,6 +764,7 @@ class SingleNodeServingDES:
         out = {
             "framework": self.profile["framework"],
             "workload_mode": workload_mode,
+            "drain_tail": bool(drain_tail),
             "point_label": point_label,
             # Closed-loop: requested request concurrency. Open-loop: not applicable (None);
             # the solved internal concurrency is reported separately as eff_concurrency.
