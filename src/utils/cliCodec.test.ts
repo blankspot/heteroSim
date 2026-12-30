@@ -273,13 +273,15 @@ test('cliCodec round-trips negative toggles, auto warmup, full-grid, gpus-per-no
   assert.equal(parsed.unknownTokens.length, 0);
 });
 
-test('cliCodec round-trips HEAD 3d18e8e accel-tier, sglang-src, and Layer 2/Z2 flags', async () => {
+test('cliCodec round-trips accel-tier, sglang-src, allow-unlocked, and keeps standalone L1 flags in formatL1Cli only', async () => {
   const { formatL1Cli, parseL1Cli, formatL3Cli } = await import('./cliCodec.ts');
   const base = makeBaseConfig();
   const cfg: SimulationRequest = {
     ...base,
     accel_tier: 'near_lossless',
     sglang_src: 'runs/dryrun/sglang_srt_src.tar.gz',
+    allow_unlocked: true,
+    // Even if set on SimulationRequest, standalone C++ L1 flags must NOT be emitted to orchestrator CLI
     backend_serial: true,
     steady_early_stop: true,
     adaptive_xcd_scale: 4,
@@ -289,27 +291,29 @@ test('cliCodec round-trips HEAD 3d18e8e accel-tier, sglang-src, and Layer 2/Z2 f
   const cli = formatOrchestratorCli(cfg);
   assert.match(cli, /--accel-tier near_lossless/);
   assert.match(cli, /--sglang-src runs\/dryrun\/sglang_srt_src\.tar\.gz/);
-  assert.match(cli, /--backend-serial/);
-  assert.match(cli, /--steady-early-stop/);
-  assert.match(cli, /--adaptive-xcd-scale 4/);
-  assert.match(cli, /--fast-window 1\.5/);
+  assert.match(cli, /--allow-unlocked/);
+  assert.doesNotMatch(cli, /--backend-serial/);
+  assert.doesNotMatch(cli, /--steady-early-stop/);
+  assert.doesNotMatch(cli, /--adaptive-xcd-scale/);
+  assert.doesNotMatch(cli, /--fast-window/);
 
   const parsed = parseOrchestratorCli(cli, base, [base.profile]);
   assert.equal(parsed.config.accel_tier, 'near_lossless');
   assert.equal(parsed.config.sglang_src, 'runs/dryrun/sglang_srt_src.tar.gz');
-  assert.equal(parsed.config.backend_serial, true);
-  assert.equal(parsed.config.steady_early_stop, true);
-  assert.equal(parsed.config.adaptive_xcd_scale, 4);
-  assert.equal(parsed.config.fast_window_mult, 1.5);
+  assert.equal(parsed.config.allow_unlocked, true);
   assert.equal(parsed.unknownTokens.length, 0);
+
+  const parsedLocked = parseOrchestratorCli(`${cli} --no-allow-unlocked`, cfg, [base.profile]);
+  assert.equal(parsedLocked.config.allow_unlocked, false);
 
   // Default zero_loss omits --accel-tier from serialized CLI
   const defaultCli = formatOrchestratorCli({ ...base, accel_tier: 'zero_loss' });
   assert.doesNotMatch(defaultCli, /--accel-tier/);
+  assert.doesNotMatch(defaultCli, /--allow-unlocked/);
   const parsedZero = parseOrchestratorCli(`${defaultCli} --accel-tier zero_loss`, cfg, [base.profile]);
   assert.equal(parsedZero.config.accel_tier, 'zero_loss');
 
-  // L1 CLI round-trip
+  // L1 CLI round-trip still supports standalone heterosim_cpu diagnostic flags via --extra
   const l1Base = {
     mode: 'cycle' as const,
     arch: 'mi300x-8g',

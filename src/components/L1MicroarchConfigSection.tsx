@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronRight, Copy, Cpu, Network, Settings2 } from 'lucide-react';
+import { Copy, Cpu, Network, Settings2 } from 'lucide-react';
 import { ParamHelp } from './ParamHelp';
 import type {
   AccelTier,
@@ -45,7 +45,6 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
   onConfigChange,
 }) => {
   const [subTab, setSubTab] = useState<L1SubTab>('compute');
-  const [showAdvancedL1, setShowAdvancedL1] = useState(false);
 
   const gpuArchMode = config.gpu_arch_mode ?? 'preset';
   const presetId = config.gpu_preset_id || config.gpu || 'mi300x';
@@ -1050,8 +1049,6 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
       {/* ==================== SUB-TAB 3: SIMULATOR ENGINE FLAGS ==================== */}
       {subTab === 'flags' && (() => {
         const accelTier: AccelTier = config.accel_tier ?? 'zero_loss';
-        const adaptiveScale = config.adaptive_xcd_scale ?? 1;
-        const fastWindowMult = config.fast_window_mult ?? 1.0;
         return (
         <div className="space-y-3.5">
           {/* Acceleration Tier Toggle */}
@@ -1067,16 +1064,11 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                 onClick={() => onConfigChange({ ...config, accel_tier: 'zero_loss' })}
                 className={`px-3 py-2 text-left rounded transition-colors ${
                   accelTier === 'zero_loss'
-                    ? 'bg-white text-slate-900 shadow-xs border border-emerald-200'
+                    ? 'bg-white text-slate-900 shadow-xs border border-emerald-300'
                     : 'text-slate-600 hover:text-slate-900 border border-transparent'
                 }`}
               >
-                <div className="text-xs font-semibold flex items-center gap-1.5">
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      accelTier === 'zero_loss' ? 'bg-emerald-600' : 'bg-slate-400'
-                    }`}
-                  />
+                <div className="text-xs font-semibold">
                   精确无损（默认）
                 </div>
                 <div className="text-[11px] text-slate-500 mt-0.5">
@@ -1093,12 +1085,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                     : 'text-slate-600 hover:text-slate-900 border border-transparent'
                 }`}
               >
-                <div className="text-xs font-semibold flex items-center gap-1.5">
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      accelTier === 'near_lossless' ? 'bg-amber-500' : 'bg-slate-400'
-                    }`}
-                  />
+                <div className="text-xs font-semibold">
                   快速近似
                 </div>
                 <div className="text-[11px] text-slate-500 mt-0.5">
@@ -1227,7 +1214,7 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
               id="l1-persistent-cache"
               data-testid="l1-persistent-cache-checkbox"
               type="checkbox"
-              checked={Boolean(config.persistent_cache_enabled)}
+              checked={config.persistent_cache_enabled !== false}
               onChange={(e) =>
                 onConfigChange({ ...config, persistent_cache_enabled: e.target.checked })
               }
@@ -1238,162 +1225,13 @@ export const L1MicroarchConfigSection: React.FC<L1MicroarchConfigSectionProps> =
                 跨进程 SQLite WAL 持久化缓存
               </span>{' '}
               <code className="font-mono text-[10px] text-slate-500">
-                HSIM_PERSISTENT_CACHE_DIR
+                HSIM_PERSISTENT_CACHE=1
               </code>
               <span className="block text-[11px] text-slate-500 mt-0.5">
-                默认关闭；开启后将跨进程复用经 SHA-256 指纹校验的算子仿真结果。
+                默认开启；跨进程复用经 SHA-256 指纹校验的算子仿真结果，取消勾选则每次全量重算。
               </span>
             </span>
           </label>
-
-          {/* Collapsible Advanced Diagnostics & Optional Layer 2 Near-Lossless Params */}
-          <div className="border border-slate-200 rounded-md overflow-hidden">
-            <button
-              type="button"
-              data-testid="l1-advanced-diag-toggle"
-              aria-expanded={showAdvancedL1}
-              onClick={() => setShowAdvancedL1((v) => !v)}
-              className="w-full px-3 py-2 bg-slate-50 hover:bg-slate-100 flex items-center justify-between gap-2 text-xs font-medium text-slate-800 transition-colors"
-            >
-              <span className="inline-flex items-center gap-1.5">
-                {showAdvancedL1 ? (
-                  <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
-                ) : (
-                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
-                )}
-                <span>高级诊断与可选近似加速参数 (L1)</span>
-              </span>
-              <span className="text-[10px] font-mono text-slate-500">
-                默认关闭 · 通信/同步算子自动禁用
-              </span>
-            </button>
-
-            {showAdvancedL1 && (
-              <div
-                data-testid="l1-advanced-diag-panel"
-                className="p-3 bg-white border-t border-slate-200 space-y-3"
-              >
-                <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
-                  以下诊断与可选近似加速参数默认全部关闭；启用后遇到通信/同步算子将自动禁用近似以保障精度与确定性。
-                </p>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                    <input
-                      id="l1-backend-serial"
-                      type="checkbox"
-                      checked={Boolean(config.backend_serial)}
-                      onChange={(e) =>
-                        onConfigChange({ ...config, backend_serial: e.target.checked })
-                      }
-                      className="mt-0.5 rounded border-slate-300 text-slate-900"
-                    />
-                    <span>
-                      <span className="font-medium text-slate-900">串行诊断后端</span>{' '}
-                      <code className="font-mono text-[10px] text-slate-500">--backend-serial</code>
-                      <span className="block text-[10px] text-slate-500">
-                        退回单线程串行执行以对比 Bit-Exact 确定性。
-                      </span>
-                    </span>
-                  </label>
-
-                  <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                    <input
-                      id="l1-steady-early-stop"
-                      type="checkbox"
-                      checked={Boolean(config.steady_early_stop)}
-                      onChange={(e) =>
-                        onConfigChange({ ...config, steady_early_stop: e.target.checked })
-                      }
-                      className="mt-0.5 rounded border-slate-300 text-slate-900"
-                    />
-                    <span>
-                      <span className="font-medium text-slate-900">稳态早停</span>{' '}
-                      <code className="font-mono text-[10px] text-slate-500">
-                        --steady-early-stop
-                      </code>
-                      <span className="block text-[10px] text-slate-500">
-                        默认关闭；通信/同步算子自动禁用。
-                      </span>
-                    </span>
-                  </label>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
-                  <div>
-                    <label
-                      htmlFor="l1-adaptive-xcd-scale"
-                      className="block text-xs font-medium text-slate-700 mb-1"
-                    >
-                      自适应 XCD 缩放{' '}
-                      <code className="font-mono text-[10px] text-slate-500">
-                        --adaptive-xcd-scale
-                      </code>
-                    </label>
-                    <select
-                      id="l1-adaptive-xcd-scale"
-                      value={adaptiveScale}
-                      onChange={(e) =>
-                        onConfigChange({
-                          ...config,
-                          adaptive_xcd_scale: safeInt(e.target.value, 1) as 1 | 2 | 4 | 8,
-                        })
-                      }
-                      className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                    >
-                      <option value={1}>1 (关闭 · 默认全量)</option>
-                      <option value={2}>2 (2x 缩采样)</option>
-                      <option value={4}>4 (4x 缩采样)</option>
-                      <option value={8}>8 (8x 缩采样)</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="l1-fast-window-mult"
-                      className="block text-xs font-medium text-slate-700 mb-1"
-                    >
-                      长循环快进窗口倍率{' '}
-                      <code className="font-mono text-[10px] text-slate-500">
-                        --fast-window
-                      </code>
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="l1-fast-window-mult"
-                        type="number"
-                        min={1.0}
-                        max={2.0}
-                        step={0.1}
-                        value={fastWindowMult}
-                        onChange={(e) => {
-                          const raw = safeFloat(e.target.value, 1.0);
-                          const clamped = Math.max(1.0, Math.min(2.0, Math.round(raw * 10) / 10));
-                          onConfigChange({ ...config, fast_window_mult: clamped });
-                        }}
-                        className="w-24 h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
-                      />
-                      <input
-                        type="range"
-                        aria-label="M4 --fast-window 滑块"
-                        min={1.0}
-                        max={2.0}
-                        step={0.1}
-                        value={fastWindowMult}
-                        onChange={(e) =>
-                          onConfigChange({
-                            ...config,
-                            fast_window_mult: safeFloat(e.target.value, 1.0),
-                          })
-                        }
-                        className="flex-1 accent-slate-900"
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
 
           {catalog.host_resources && (
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-md text-[11px] font-mono text-slate-600 leading-relaxed">

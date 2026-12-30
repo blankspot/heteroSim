@@ -28,7 +28,11 @@ import {
   INDUSTRY_WORKLOAD_BUCKETS,
 } from './utils/hwPresets';
 import { validateSimulationConfig } from './utils/simValidation';
-import { applyFidelityPresetToConfig, FULL_CYCLE_DEFAULTS } from './utils/pipelineStages';
+import {
+  applyFidelityPresetToConfig,
+  FULL_CYCLE_DEFAULTS,
+  normalizeSimulationRequestForRun,
+} from './utils/pipelineStages';
 
 type WorkspaceTab = 'simulator' | 'results';
 export type BinarySimMode = 'cycle' | 'fast';
@@ -126,6 +130,8 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
   lockstep_layers: 'representative',
   lockstep_precision: FULL_CYCLE_DEFAULTS.lockstep_precision ?? 'exhaustive',
   lockstep_full_grid: FULL_CYCLE_DEFAULTS.lockstep_full_grid ?? true,
+  lockstep_megamoe_fused: 'auto',
+  allow_unlocked: false,
   lockstep_addr_trace: '',
   l2_warm_residency: true,
   multi_stream_overlap: true,
@@ -135,6 +141,7 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
   no_cal: false,
   threads: 0,
   workers: 0,
+  persistent_cache_enabled: true,
   workload_mode: 'closed-loop',
   deployment_mode: 'colocated',
   prefill_instances: 1,
@@ -212,7 +219,7 @@ export function App() {
     const seq = ++simSeqRef.current;
 
     const canonicalMode = resolveBinarySimMode(req);
-    const normalizedReq = applyBinarySimMode(req, canonicalMode);
+    const normalizedReq = normalizeSimulationRequestForRun(req, canonicalMode);
 
     setSimLoading(true);
     setSimError(null);
@@ -287,7 +294,8 @@ export function App() {
         if (uploaded.length === 0 || !active) return;
         setSimConfig((prev) => {
           if (prev.image_catalog_id) return prev;
-          const wantArch = String(prev.gpu || '').toLowerCase().includes('355') ? 'gfx950' : 'gfx942';
+          const gpuLower = String(prev.gpu || '').toLowerCase();
+          const wantArch = gpuLower.includes('350') || gpuLower.includes('355') ? 'gfx950' : 'gfx942';
           const match =
             uploaded.find((c: { gfx_arch?: string }) =>
               String(c.gfx_arch || '').toLowerCase().includes(wantArch)
@@ -332,6 +340,7 @@ export function App() {
   useEffect(() => {
     const cid = (simConfig.image_catalog_id || '').trim();
     setAllowMissingOpsConfirmed(false);
+    setSimConfig((prev) => (prev.allow_unlocked ? { ...prev, allow_unlocked: false } : prev));
     if (!cid) {
       setPreflightReport(null);
       setPreflightLoading(false);
@@ -412,20 +421,24 @@ export function App() {
         setNoImageGuardOpen(true);
         return;
       }
-      if (
+      const hasMissingOps = Boolean(
         mode === 'cycle' &&
-        hasImage &&
-        preflightReport &&
-        preflightReport.catalog_id === req.image_catalog_id &&
-        preflightReport.missing_ops.length > 0 &&
-        !allowMissingOpsConfirmed
-      ) {
+          hasImage &&
+          preflightReport &&
+          preflightReport.catalog_id === req.image_catalog_id &&
+          preflightReport.missing_ops.length > 0
+      );
+      if (hasMissingOps && !allowMissingOpsConfirmed && !req.allow_unlocked) {
         setPendingRunReq(req);
         setMissingOpsGuardOpen(true);
         return;
       }
+      const effectiveReq: SimulationRequest =
+        hasMissingOps && (allowMissingOpsConfirmed || req.allow_unlocked)
+          ? { ...req, allow_unlocked: true }
+          : req;
       setActiveTab('simulator');
-      runSimulation(req);
+      runSimulation(effectiveReq);
     },
     [allowMissingOpsConfirmed, preflightReport, runSimulation, simLoading]
   );
@@ -444,7 +457,7 @@ export function App() {
         ...partial,
         modes: partial.modes ? { ...prev.modes, ...partial.modes } : prev.modes,
       };
-      return applyBinarySimMode(merged, resolveBinarySimMode(merged));
+      return normalizeSimulationRequestForRun(merged, resolveBinarySimMode(merged));
     });
     setActiveTab('simulator');
   };
@@ -599,7 +612,9 @@ export function App() {
                 expandTier2Signal={expandTier2Signal}
                 focusImageImportSignal={focusImageImportSignal}
                 onToggleAllowMissingOps={(allowed) => {
-                  if (!simLoading) setAllowMissingOpsConfirmed(allowed);
+                  if (simLoading) return;
+                  setAllowMissingOpsConfirmed(allowed);
+                  setSimConfig((prev) => ({ ...prev, allow_unlocked: allowed }));
                 }}
                 onRefreshPreflight={() => setPreflightNonce((n) => n + 1)}
                 onSwitchBinaryMode={(mode) => {
@@ -779,10 +794,12 @@ export function App() {
                 data-testid="guard-allow-missing-btn"
                 onClick={() => {
                   const req = pendingRunReq ?? simConfig;
+                  const unlockedReq: SimulationRequest = { ...req, allow_unlocked: true };
                   setAllowMissingOpsConfirmed(true);
+                  setSimConfig((prev) => ({ ...prev, allow_unlocked: true }));
                   setMissingOpsGuardOpen(false);
                   setActiveTab('simulator');
-                  runSimulation(req);
+                  runSimulation(unlockedReq);
                 }}
                 className="px-3.5 py-2 text-xs font-medium text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-md whitespace-nowrap"
               >

@@ -238,6 +238,9 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
   if (cfg.batch_tokens && cfg.batch_tokens > 0) {
     parts.push(`--batch-tokens ${cfg.batch_tokens}`);
   }
+  if (cfg.allow_unlocked) {
+    parts.push('--allow-unlocked');
+  }
 
   // L4 PD Disaggregation (R-07)
   if (cfg.deployment_mode === 'pd_disaggregated') {
@@ -274,18 +277,6 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
   }
   if (cfg.workers > 0) {
     parts.push(`--workers ${cfg.workers}`);
-  }
-  if (cfg.backend_serial) {
-    parts.push('--backend-serial');
-  }
-  if (cfg.steady_early_stop) {
-    parts.push('--steady-early-stop');
-  }
-  if (cfg.adaptive_xcd_scale && cfg.adaptive_xcd_scale !== 1) {
-    parts.push(`--adaptive-xcd-scale ${cfg.adaptive_xcd_scale}`);
-  }
-  if (cfg.fast_window_mult !== undefined && cfg.fast_window_mult > 1.0) {
-    parts.push(`--fast-window ${Number(cfg.fast_window_mult.toFixed(3))}`);
   }
 
   return parts.join(' ');
@@ -491,14 +482,14 @@ export function parseOrchestratorCli(
       i += 1;
       continue;
     }
-    if (flag === '--backend-serial') {
-      next.backend_serial = true;
+    if (flag === '--allow-unlocked') {
+      next.allow_unlocked = true;
       appliedFlags.push(flag);
       i += 1;
       continue;
     }
-    if (flag === '--steady-early-stop') {
-      next.steady_early_stop = true;
+    if (flag === '--no-allow-unlocked') {
+      next.allow_unlocked = false;
       appliedFlags.push(flag);
       i += 1;
       continue;
@@ -847,22 +838,6 @@ export function parseOrchestratorCli(
         const t = val.toLowerCase() as AccelTier;
         if (t === 'zero_loss' || t === 'near_lossless') {
           next.accel_tier = t;
-          appliedFlags.push(flag);
-        }
-        break;
-      }
-      case '--adaptive-xcd-scale': {
-        const n = Number.parseInt(val, 10);
-        if (n === 1 || n === 2 || n === 4 || n === 8) {
-          next.adaptive_xcd_scale = n;
-          appliedFlags.push(flag);
-        }
-        break;
-      }
-      case '--fast-window': {
-        const n = Number.parseFloat(val);
-        if (Number.isFinite(n) && n >= 1.0 && n <= 2.0) {
-          next.fast_window_mult = n;
           appliedFlags.push(flag);
         }
         break;

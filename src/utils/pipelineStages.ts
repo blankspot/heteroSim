@@ -133,6 +133,56 @@ export function applyFidelityPresetToConfig(
 }
 
 /**
+ * Normalize a SimulationRequest right before submission without clobbering
+ * user-selected Cycle L2 settings (lockstep_scope, lockstep_precision,
+ * lockstep_layers, lockstep_megamoe_fused, l2_warm_residency, allow_unlocked, etc.).
+ */
+export function normalizeSimulationRequestForRun(
+  req: SimulationRequest,
+  canonicalMode?: 'cycle' | 'fast'
+): SimulationRequest {
+  const mode =
+    canonicalMode ??
+    (req.modes.kernel_isa === 'cycle' || req.modes.microarch === 'cycle' ? 'cycle' : 'fast');
+
+  if (mode === 'fast') {
+    return {
+      ...applyFidelityPresetToConfig(req, 'full-fast'),
+      persistent_cache_enabled: req.persistent_cache_enabled !== false,
+      allow_unlocked: false,
+    };
+  }
+
+  const precision: 'exhaustive' | 'standard' =
+    req.lockstep_precision ?? (req.lockstep_full_grid === false ? 'standard' : 'exhaustive');
+
+  return {
+    ...req,
+    modes: {
+      framework_graph: 'cycle',
+      kernel_isa: 'cycle',
+      microarch: 'cycle',
+      serving: 'cycle',
+    },
+    io_mode: req.io_mode ?? 'microarch',
+    io_algo: req.io_algo ?? 'autotune',
+    enable_cosim: req.enable_cosim ?? true,
+    fabric_topology: req.fabric_topology ?? true,
+    all_loops: req.all_loops ?? true,
+    with_microscope: req.with_microscope ?? true,
+    strict_layer_trace: req.strict_layer_trace ?? true,
+    lockstep_layer: req.lockstep_layer ?? true,
+    lockstep_scope: req.lockstep_scope ?? 'both',
+    lockstep_layers: req.lockstep_layers ?? 'representative',
+    lockstep_precision: precision,
+    lockstep_full_grid: precision === 'exhaustive',
+    lockstep_megamoe_fused: req.lockstep_megamoe_fused ?? 'auto',
+    persistent_cache_enabled: req.persistent_cache_enabled !== false,
+    allow_unlocked: Boolean(req.allow_unlocked),
+  };
+}
+
+/**
  * Classify the active fidelity profile of a SimulationRequest.
  */
 export function classifyFidelityProfile(config: SimulationRequest): FidelityProfileInfo {
@@ -398,7 +448,7 @@ export function derivePipelineStages(params: {
     : '算子/微架构/IO 探针与全链路 JSON/MD 产物归档';
 
   const tL3 = fmtSec(timings.framework_graph);
-  const tL2 = fmtSec(timings.kernel_isa_setup);
+  const tL2 = fmtSec(timings.kernel_isa_init ?? timings.kernel_isa_setup);
   const tL4 = fmtSec(timings.serving);
   const tMs = fmtSec(timings.microscope);
   const tTotal = fmtSec(report?.total_elapsed_s);

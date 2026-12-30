@@ -373,11 +373,9 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
       ...config,
       accel_tier: config.accel_tier ?? 'zero_loss',
       sglang_src: config.sglang_src ?? '',
-      persistent_cache_enabled: config.persistent_cache_enabled ?? false,
+      persistent_cache_enabled: config.persistent_cache_enabled !== false,
     });
   };
-
-  const activeAccelTier = config.accel_tier ?? 'zero_loss';
 
   const issueCountForTab = (tab: ConfigLayerTab) =>
     issues.filter(
@@ -398,16 +396,6 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
         <div>
           <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2 flex-wrap">
             <span>{'4 层参数配置控制台 (L4–L1)'}</span>
-            <span
-              data-testid="config-header-accel-tier-badge"
-              className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
-                activeAccelTier === 'near_lossless'
-                  ? 'bg-amber-50 text-amber-800 border-amber-300'
-                  : 'bg-emerald-50 text-emerald-800 border-emerald-200'
-              }`}
-            >
-              {activeAccelTier === 'near_lossless' ? '快速近似' : '精确无损'}
-            </span>
             {loading && (
               <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700">
                 <Lock className="w-3 h-3" />
@@ -551,7 +539,8 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 </select>
                 {selectedProfileObj?.provenance?.hardware && (
                   <p className="text-[11px] text-slate-500 mt-1">
-                    Provenance: {selectedProfileObj.provenance.framework} ·{' '}
+                    {'来源：'}
+                    {selectedProfileObj.provenance.framework} ·{' '}
                     {selectedProfileObj.provenance.hardware}
                   </p>
                 )}
@@ -563,7 +552,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     htmlFor="sim-custom-fw"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    Base Serving Framework
+                    {'基础推理框架'}
                   </label>
                   <select
                     id="sim-custom-fw"
@@ -584,14 +573,14 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     htmlFor="sim-custom-name"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    Environment Label
+                    {'自定义环境名称'}
                   </label>
                   <input
                     id="sim-custom-name"
                     type="text"
                     value={customProfile.display_name ?? ''}
                     onChange={(e) => updateCustomProfile({ display_name: e.target.value })}
-                    placeholder="My 8x MI355X Cluster"
+                    placeholder="例如：8x MI355X 集群"
                     className="w-full h-9 px-2.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
                   />
                 </div>
@@ -793,7 +782,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                           onClick={() => removeCustomBucket(b.id)}
                           className="text-[11px] text-rose-300 hover:text-white underline"
                         >
-                          Remove
+                          {'移除'}
                         </button>
                       )}
                     </div>
@@ -898,72 +887,6 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 </div>
               )}
 
-              {/* Concurrency & Total Requests (primary workload scale controls) */}
-              <div className="pt-2 border-t border-slate-100 grid grid-cols-2 gap-2.5">
-                {config.workload_mode === 'closed-loop' ? (
-                  <div>
-                    <label htmlFor="overall-conc" className="block text-xs font-medium text-slate-700 mb-1">
-                      {'并发扫描点（逗号分隔）'}
-                      <ParamHelp tip="闭环模式下同时保持在途的请求并发数，支持逗号分隔多个点依次扫描。" />
-                    </label>
-                    <input
-                      id="overall-conc"
-                      type="text"
-                      value={concText}
-                      onChange={(e) => {
-                        const nextStr = e.target.value;
-                        setConcText(nextStr);
-                        onConfigChange({ ...config, concurrencies: parseConcurrencies(nextStr) });
-                      }}
-                      placeholder="9, 17, 28, 64"
-                      className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                    />
-                  </div>
-                ) : (
-                  <div>
-                    <label htmlFor="overall-qps" className="block text-xs font-medium text-slate-700 mb-1">
-                      {'到达速率 QPS（逗号分隔）'}
-                    </label>
-                    <input
-                      id="overall-qps"
-                      type="text"
-                      value={qpsText}
-                      onChange={(e) => {
-                        const nextStr = e.target.value;
-                        setQpsText(nextStr);
-                        const pts = parseQpsList(nextStr);
-                        onConfigChange({
-                          ...config,
-                          qps: pts[0] ?? 0,
-                          qps_points: pts,
-                        });
-                      }}
-                      placeholder="1.0, 2.0, 4.0"
-                      className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                    />
-                  </div>
-                )}
-                <div>
-                  <label htmlFor="overall-nreq" className="block text-xs font-medium text-slate-700 mb-1">
-                    {'总请求数（0=自动）'}
-                    <ParamHelp tip="本轮仿真计划完成的总请求数；0 表示按并发数自动计算稳态采样量。" />
-                  </label>
-                  <input
-                    id="overall-nreq"
-                    type="number"
-                    min={0}
-                    max={100000}
-                    step={1}
-                    value={config.num_requests}
-                    onChange={(e) =>
-                      onConfigChange({ ...config, num_requests: Math.max(0, safeParseInt(e.target.value, 0)) })
-                    }
-                    placeholder="0 (按并发自动)"
-                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
-                  />
-                </div>
-              </div>
-
               {/* Production SLO Targets */}
               <div className="pt-2 border-t border-slate-100 space-y-2">
                 <label className="flex items-center justify-between text-xs font-medium text-slate-700 cursor-pointer">
@@ -1056,7 +979,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label htmlFor="l3-sched" className="block text-xs font-medium text-slate-700 mb-1">
-                  Scheduler Policy
+                  {'调度策略 (Scheduler Policy)'}
                 </label>
                 <select
                   id="l3-sched"
@@ -1073,7 +996,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
               <div>
                 <label htmlFor="l3-hipgraph" className="block text-xs font-medium text-slate-700 mb-1">
-                  HIP Graph Mode
+                  {'HIP Graph 捕获模式'}
                 </label>
                 <select
                   id="l3-hipgraph"
@@ -1084,7 +1007,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   <option value="full_decode_only">full_decode_only</option>
                   <option value="full_and_piecewise">full_and_piecewise</option>
                   <option value="piecewise">piecewise</option>
-                  <option value="eager">eager (no graph)</option>
+                  <option value="eager">eager (关闭 Graph)</option>
                 </select>
               </div>
             </div>
@@ -1092,7 +1015,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             <div className="grid grid-cols-3 gap-2.5">
               <div>
                 <label htmlFor="l3-chunk" className="block text-xs font-medium text-slate-700 mb-1">
-                  Chunked Prefill
+                  {'分块 Prefill (tokens)'}
                 </label>
                 <input
                   id="l3-chunk"
@@ -1111,7 +1034,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
               <div>
                 <label htmlFor="l3-maxreq" className="block text-xs font-medium text-slate-700 mb-1">
-                  Max Running Req
+                  {'最大并发请求数'}
                 </label>
                 <input
                   id="l3-maxreq"
@@ -1129,7 +1052,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
               <div>
                 <label htmlFor="l3-kvblk" className="block text-xs font-medium text-slate-700 mb-1">
-                  KV Block Size
+                  {'KV 块大小'}
                 </label>
                 <input
                   id="l3-kvblk"
@@ -1148,7 +1071,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             <div className="grid grid-cols-3 gap-2.5">
               <div>
                 <label htmlFor="l3-memutil" className="block text-xs font-medium text-slate-700 mb-1">
-                  GPU Mem Util
+                  {'显存利用率上限'}
                 </label>
                 <input
                   id="l3-memutil"
@@ -1167,7 +1090,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
               <div>
                 <label htmlFor="l3-kvhwm" className="block text-xs font-medium text-slate-700 mb-1">
-                  KV Watermark
+                  {'KV 高水位阈值'}
                 </label>
                 <input
                   id="l3-kvhwm"
@@ -1186,7 +1109,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
               <div>
                 <label htmlFor="l3-actgb" className="block text-xs font-medium text-slate-700 mb-1">
-                  Act Headroom GB
+                  {'激活预留显存 (GB)'}
                 </label>
                 <input
                   id="l3-actgb"
@@ -1205,7 +1128,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
               <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
                 <input
                   type="checkbox"
@@ -1213,45 +1136,92 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   onChange={(e) => updateCustomProfile({ overlap_scheduler: e.target.checked })}
                   className="rounded border-slate-300"
                 />
-                Overlap Host Scheduler
+                {'启用主机调度重叠 (Overlap Scheduler)'}
               </label>
-              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={customProfile.eplb_enabled}
-                  onChange={(e) => updateCustomProfile({ eplb_enabled: e.target.checked })}
-                  className="rounded border-slate-300"
-                />
-                EPLB Redundant Experts ({customProfile.eplb_num_redundant_experts})
-              </label>
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={customProfile.eplb_enabled}
+                    onChange={(e) =>
+                      updateCustomProfile({
+                        eplb_enabled: e.target.checked,
+                        eplb_num_redundant_experts:
+                          e.target.checked && customProfile.eplb_num_redundant_experts === 0
+                            ? 32
+                            : customProfile.eplb_num_redundant_experts,
+                      })
+                    }
+                    className="rounded border-slate-300"
+                  />
+                  {'启用 EPLB 冗余专家'}
+                </label>
+                {customProfile.eplb_enabled && (
+                  <div className="inline-flex items-center gap-1.5">
+                    <label htmlFor="l3-eplb-redundant" className="text-[11px] text-slate-500">
+                      {'冗余数'}
+                    </label>
+                    <input
+                      id="l3-eplb-redundant"
+                      type="number"
+                      min={0}
+                      max={128}
+                      step={1}
+                      value={customProfile.eplb_num_redundant_experts}
+                      onChange={(e) =>
+                        updateCustomProfile({
+                          eplb_num_redundant_experts: Math.max(
+                            0,
+                            Math.min(128, safeParseInt(e.target.value, 32))
+                          ),
+                        })
+                      }
+                      className="w-16 h-7 px-2 text-xs font-mono bg-white border border-slate-300 rounded tabular-nums"
+                    />
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* L3 Launch Command & Strict Cycle Extraction */}
             <div className="pt-3 border-t border-slate-100 space-y-3">
               <div>
                 <label htmlFor="l3-launch" className="block text-xs font-medium text-slate-700 mb-1">
-                  Launch Command Override (<code className="font-mono text-[11px]">--launch-cmd</code>)
+                  {'启动命令覆盖'} (<code className="font-mono text-[11px]">--launch-cmd</code>)
                 </label>
                 <textarea
                   id="l3-launch"
                   rows={2}
                   value={config.launch_cmd}
                   onChange={(e) => onConfigChange({ ...config, launch_cmd: e.target.value })}
-                  placeholder="Optional: SGLANG_USE_AITER=1 python3 -m sglang.launch_server --tp-size 8 --mem-fraction-static 0.85 ..."
+                  placeholder="可选：SGLANG_USE_AITER=1 python3 -m sglang.launch_server --tp-size 8 --mem-fraction-static 0.85 ..."
                   className="w-full px-2.5 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div>
                   <label htmlFor="l3-docker" className="block text-xs font-medium text-slate-700 mb-1">
-                    Docker Image AST (<code className="font-mono text-[11px]">--from-docker</code>)
+                    {'Docker 镜像 AST'} (<code className="font-mono text-[11px]">--from-docker</code>)
                   </label>
                   <input
                     id="l3-docker"
                     type="text"
                     value={config.from_docker}
                     onChange={(e) => onConfigChange({ ...config, from_docker: e.target.value })}
-                    placeholder="Optional docker image tag"
+                    placeholder="可选 Docker 镜像标签"
+                    className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="l3-rootfs" className="block text-xs font-medium text-slate-700 mb-1">
+                    {'离线 Rootfs 目录'} (<code className="font-mono text-[11px]">--from-rootfs</code>)
+                  </label>
+                  <input
+                    id="l3-rootfs"
+                    type="text"
+                    value={config.from_rootfs}
+                    onChange={(e) => onConfigChange({ ...config, from_rootfs: e.target.value })}
+                    placeholder="可选工作区 rootfs 路径"
                     className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
                   />
                 </div>
@@ -1264,7 +1234,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     type="text"
                     value={config.rocprofv3_csv}
                     onChange={(e) => onConfigChange({ ...config, rocprofv3_csv: e.target.value })}
-                    placeholder="Optional workspace CSV path"
+                    placeholder="可选工作区 CSV 路径"
                     className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
                   />
                 </div>
@@ -1286,14 +1256,14 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 </div>
                 <div>
                   <label htmlFor="l3-dryrun-pack" className="block text-xs font-medium text-slate-700 mb-1">
-                    Offline Dry-Run Pack Dir (<code className="font-mono text-[11px]">--dryrun-pack-dir</code>)
+                    {'离线 Dry-Run 资产包目录'} (<code className="font-mono text-[11px]">--dryrun-pack-dir</code>)
                   </label>
                   <input
                     id="l3-dryrun-pack"
                     type="text"
                     value={config.dryrun_pack_dir ?? ''}
                     onChange={(e) => onConfigChange({ ...config, dryrun_pack_dir: e.target.value })}
-                    placeholder="Optional dir with sglang_exec_info.json + isa_path.json"
+                    placeholder="可选：包含 sglang_exec_info.json 与 isa_path.json 的目录"
                     className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
                   />
                 </div>
@@ -1308,7 +1278,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
                   />
                   <span>
-                    Enable PyTorch FakeTensor Dry-Run (<code className="font-mono text-[11px]">--enable-pytorch-dryrun</code>)
+                    {'启用 PyTorch FakeTensor 干跑提取'} (<code className="font-mono text-[11px]">--enable-pytorch-dryrun</code>)
                   </span>
                 </label>
               </div>
@@ -1414,7 +1384,8 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                   </select>
                   {(() => {
                     const selCat = imageCatalogs.find((c) => !c.is_builtin && c.catalog_id === config.image_catalog_id);
-                    const targetGfx = String(config.gpu || '').toLowerCase().includes('355') ? 'gfx950' : 'gfx942';
+                    const gpuLower = String(config.gpu || '').toLowerCase();
+                    const targetGfx = gpuLower.includes('350') || gpuLower.includes('355') ? 'gfx950' : 'gfx942';
                     const catGfx = String(selCat?.gfx_arch || '').toLowerCase();
                     if (selCat && catGfx && !catGfx.includes(targetGfx)) {
                       return (
@@ -1437,7 +1408,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                       type="text"
                       value={config.manifest_path}
                       onChange={(e) => onConfigChange({ ...config, manifest_path: e.target.value })}
-                      placeholder="Default: modules/kernel_isa/assets/kernel_manifest.json"
+                      placeholder="默认：modules/kernel_isa/assets/kernel_manifest.json"
                       className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
                     />
                   </div>
@@ -1450,7 +1421,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                       type="text"
                       value={config.cache_json}
                       onChange={(e) => onConfigChange({ ...config, cache_json: e.target.value })}
-                      placeholder="Default: shared tmp heterosim_web_oracle_cache.json"
+                      placeholder="默认：共享临时目录 heterosim_web_oracle_cache.json"
                       className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
                     />
                   </div>
@@ -1818,26 +1789,50 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                           className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
                         />
                       </div>
-                      <div className="sm:col-span-2">
-                        <label htmlFor="l2-lockstep-skew" className="block text-xs font-medium text-slate-700 mb-1">
-                          {'多卡锁步偏斜系数 (skew_factor，0=自动跟随 L4 路由偏斜)'}{' '}
-                          <code className="font-mono text-[10px] text-slate-500">0 或 1.0–4.0</code>
-                          <ParamHelp tip="多卡锁步中各卡 MoE 负载不均衡倍率；0 表示自动继承 L4 路由偏斜，>=1.0 则显式固定。" />
-                        </label>
-                        <input
-                          id="l2-lockstep-skew"
-                          type="number"
-                          min={0}
-                          max={4}
-                          step={0.05}
-                          value={simTuning.lockstep_skew_factor}
-                          onChange={(e) => {
-                            const raw = safeParseFloat(e.target.value, 0);
-                            const v = raw >= 1.0 ? Math.min(4.0, raw) : 0;
-                            updateSimTuning({ lockstep_skew_factor: v });
-                          }}
-                          className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
-                        />
+                      <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label htmlFor="l2-lockstep-megamoe" className="block text-xs font-medium text-slate-700 mb-1">
+                            {'MegaMoE 通信融合'}{' '}
+                            <code className="font-mono text-[10px] text-slate-500">--megamoe-fused</code>
+                            <ParamHelp tip="将 MoE Stage1+Dispatch 与 Stage2+Combine 融合以降低锁步通信同步开销；auto 模式在 MI355X 自动启用。" />
+                          </label>
+                          <select
+                            id="l2-lockstep-megamoe"
+                            value={config.lockstep_megamoe_fused ?? 'auto'}
+                            onChange={(e) =>
+                              onConfigChange({
+                                ...config,
+                                lockstep_megamoe_fused: e.target.value as 'auto' | 'on' | 'off',
+                              })
+                            }
+                            className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded-md"
+                          >
+                            <option value="auto">auto（默认按架构自动判定）</option>
+                            <option value="on">on（强制开启融合）</option>
+                            <option value="off">off（强制关闭融合）</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label htmlFor="l2-lockstep-skew" className="block text-xs font-medium text-slate-700 mb-1">
+                            {'多卡锁步偏斜系数'}{' '}
+                            <code className="font-mono text-[10px] text-slate-500">0=跟随 L4 / 1.0–4.0</code>
+                            <ParamHelp tip="多卡锁步中各卡 MoE 负载不均衡倍率；0 表示自动继承 L4 路由偏斜，>=1.0 则显式固定。" />
+                          </label>
+                          <input
+                            id="l2-lockstep-skew"
+                            type="number"
+                            min={0}
+                            max={4}
+                            step={0.05}
+                            value={simTuning.lockstep_skew_factor}
+                            onChange={(e) => {
+                              const raw = safeParseFloat(e.target.value, 0);
+                              const v = raw >= 1.0 ? Math.min(4.0, raw) : 0;
+                              updateSimTuning({ lockstep_skew_factor: v });
+                            }}
+                            className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
+                          />
+                        </div>
                       </div>
                       <div className="sm:col-span-2 pt-2 border-t border-slate-200/70 space-y-1.5">
                         <div className="flex items-center justify-between gap-2">
@@ -1917,7 +1912,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                         }
                         className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
                       />
-                      <span>L2/MALL Warm Residency</span>
+                      <span>{'L2/MALL 暖缓存驻留'}</span>
                     </label>
                     <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
                       <input
@@ -1929,7 +1924,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                         }
                         className="rounded border-slate-300 text-rose-700 focus:ring-rose-500"
                       />
-                      <span>Multi-Stream Overlap</span>
+                      <span>{'多流并行计算重叠'}</span>
                     </label>
                   </div>
                 </div>
@@ -1998,10 +1993,10 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
               {(config.deployment_mode ?? 'colocated') === 'pd_disaggregated' && (
                 <div className="mt-2.5 p-3 bg-slate-50 border border-slate-200 rounded-md space-y-2.5">
-                  <div className="grid grid-cols-[78px_78px_1fr] gap-2">
+                  <div className="grid grid-cols-[88px_88px_1fr] gap-2">
                     <div>
                       <label htmlFor="l4-p-inst" className="block text-[11px] font-medium text-slate-700 mb-1">
-                        Prefill Nodes
+                        {'Prefill 实例数'}
                       </label>
                       <input
                         id="l4-p-inst"
@@ -2020,7 +2015,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     </div>
                     <div>
                       <label htmlFor="l4-d-inst" className="block text-[11px] font-medium text-slate-700 mb-1">
-                        Decode Nodes
+                        {'Decode 实例数'}
                       </label>
                       <input
                         id="l4-d-inst"
@@ -2039,7 +2034,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                     </div>
                     <div>
                       <label htmlFor="l4-kv-xfer" className="block text-[11px] font-medium text-slate-700 mb-1">
-                        KV Transfer
+                        {'KV 传输模式'}
                       </label>
                       <select
                         id="l4-kv-xfer"
@@ -2052,15 +2047,15 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                         }
                         className="w-full h-8 px-1.5 text-xs font-mono bg-white border border-slate-300 rounded"
                       >
-                        <option value="layer_pipelined">layer_pipelined</option>
-                        <option value="blocking">blocking</option>
+                        <option value="layer_pipelined">layer_pipelined（逐层流水）</option>
+                        <option value="blocking">blocking（阻塞等待）</option>
                       </select>
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
                       <label htmlFor="l4-p-par" className="block text-[11px] font-medium text-slate-700 mb-1">
-                        Prefill Parallel (optional)
+                        {'Prefill 并行切分（可选）'}
                       </label>
                       <input
                         id="l4-p-par"
@@ -2069,13 +2064,13 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                         onChange={(e) =>
                           onConfigChange({ ...config, prefill_parallel: e.target.value })
                         }
-                        placeholder="Default: active parallel"
+                        placeholder="默认沿用全局并行切分"
                         className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded"
                       />
                     </div>
                     <div>
                       <label htmlFor="l4-d-par" className="block text-[11px] font-medium text-slate-700 mb-1">
-                        Decode Parallel (optional)
+                        {'Decode 并行切分（可选）'}
                       </label>
                       <input
                         id="l4-d-par"
@@ -2084,7 +2079,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                         onChange={(e) =>
                           onConfigChange({ ...config, decode_parallel: e.target.value })
                         }
-                        placeholder="Default: active parallel"
+                        placeholder="默认沿用全局并行切分"
                         className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded"
                       />
                     </div>
@@ -2188,7 +2183,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 <div className="col-span-2 p-2.5 bg-slate-50 border border-slate-200 rounded-md">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-medium text-slate-700">
-                      ISL / OSL Matrix ({activeBuckets.length} buckets)
+                      {`ISL / OSL 矩阵（${activeBuckets.length} 个桶）`}
                     </span>
                     <span className="text-[11px] font-mono text-slate-500 whitespace-nowrap">
                       {'已在上方负载桶配置'}
@@ -2200,7 +2195,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 </div>
                 <div>
                   <label htmlFor="l4-dist" className="block text-xs font-medium text-slate-700 mb-1">
-                    Length Dist
+                    {'长度分布'}
                   </label>
                   <select
                     id="l4-dist"
@@ -2220,7 +2215,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               <div className="grid grid-cols-3 gap-2.5">
                 <div>
                   <label htmlFor="l4-isl" className="block text-xs font-medium text-slate-700 mb-1">
-                    Input (ISL)
+                    {'输入长度 (ISL)'}
                     <ParamHelp tip="每条请求的平均输入 Prompt 长度（token 数），决定 Prefill 计算量与初始 KV 占用。" />
                   </label>
                   <input
@@ -2254,7 +2249,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 </div>
                 <div>
                   <label htmlFor="l4-osl" className="block text-xs font-medium text-slate-700 mb-1">
-                    Output (OSL)
+                    {'输出长度 (OSL)'}
                     <ParamHelp tip="每条请求的平均生成长度（token 数），决定 Decode 步数与稳态 KV 增长。" />
                   </label>
                   <input
@@ -2288,7 +2283,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                 </div>
                 <div>
                   <label htmlFor="l4-dist" className="block text-xs font-medium text-slate-700 mb-1">
-                    Length Dist
+                    {'长度分布'}
                   </label>
                   <select
                     id="l4-dist"
@@ -2309,7 +2304,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
             <div className="grid grid-cols-3 gap-2.5">
               <div>
                 <label htmlFor="l4-mtpk" className="block text-xs font-medium text-slate-700 mb-1">
-                  MTP Draft K
+                  {'投机解码步数 (MTP K)'}
                   <ParamHelp tip="投机解码每步额外预测的草稿 token 数（0=关闭，1 表示每次 Decode 验证 2 个 token）。" />
                 </label>
                 <input
@@ -2326,7 +2321,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
               <div>
                 <label htmlFor="l4-mtpa" className="block text-xs font-medium text-slate-700 mb-1">
-                  MTP Alpha
+                  {'草稿接受率 (MTP α)'}
                   <ParamHelp tip="投机解码草稿 token 的平均接受率（0~1），决定每步实际平均产出 token 数。" />
                 </label>
                 <input
@@ -2344,7 +2339,7 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
               </div>
               <div>
                 <label htmlFor="l4-prefix" className="block text-xs font-medium text-slate-700 mb-1">
-                  Prefix Hit Rate
+                  {'前缀缓存命中率'}
                   <ParamHelp tip="输入 Prompt 命中前缀缓存（Radix/Prefix Cache）的比例，命中的 token 跳过 Prefill。" />
                 </label>
                 <input
@@ -2367,19 +2362,41 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
 
             <div className="grid grid-cols-3 gap-2.5 pt-2 border-t border-slate-100">
               <div>
-                <label htmlFor="l4-warmup" className="block text-xs font-medium text-slate-700 mb-1">
-                  {'预热请求数 (Warmup)'}
-                  <ParamHelp tip="进入稳态指标统计前先丢弃的预热完成请求数，用于消除冷启动偏差。" />
-                </label>
+                <div className="flex items-center justify-between gap-1 mb-1">
+                  <label htmlFor="l4-warmup" className="block text-xs font-medium text-slate-700">
+                    {'预热请求数 (Warmup)'}
+                    <ParamHelp tip="留空为 auto（由 DES 自动计算稳态预热请求数），填 0 表示关闭预热，正整数表示显式预热请求数。" />
+                  </label>
+                  {config.warmup_reqs !== null ? (
+                    <button
+                      type="button"
+                      onClick={() => onConfigChange({ ...config, warmup_reqs: null })}
+                      className="text-[10px] font-mono text-slate-500 hover:text-slate-900 underline"
+                    >
+                      {'恢复 auto'}
+                    </button>
+                  ) : (
+                    <span className="text-[10px] font-mono text-slate-400">auto</span>
+                  )}
+                </div>
                 <input
                   id="l4-warmup"
                   type="number"
                   min={0}
                   max={50000}
-                  value={config.warmup_reqs ?? 0}
-                  onChange={(e) =>
-                    onConfigChange({ ...config, warmup_reqs: safeParseInt(e.target.value, 0) })
-                  }
+                  value={config.warmup_reqs === null ? '' : config.warmup_reqs}
+                  placeholder="auto（留空自动）"
+                  onChange={(e) => {
+                    const raw = e.target.value.trim();
+                    if (raw === '') {
+                      onConfigChange({ ...config, warmup_reqs: null });
+                    } else {
+                      onConfigChange({
+                        ...config,
+                        warmup_reqs: Math.max(0, safeParseInt(raw, 0)),
+                      });
+                    }
+                  }}
                   className="w-full h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
                 />
               </div>

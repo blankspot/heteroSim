@@ -1046,7 +1046,9 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
                               ? 'bg-amber-50 text-amber-800 border-amber-200'
                               : 'bg-slate-100 text-slate-700 border-slate-200';
                         const quantEntries = d.quantification
-                          ? Object.entries(d.quantification).slice(0, 8)
+                          ? Object.entries(d.quantification)
+                              .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== '')
+                              .slice(0, 8)
                           : [];
                         const headingText = d.summary || d.detail;
                         const extraDetail = d.summary && d.detail && d.detail !== d.summary ? d.detail : null;

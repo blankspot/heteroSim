@@ -5,6 +5,7 @@ import {
   classifyFidelityProfile,
   derivePipelineStages,
   inferActiveStageIndex,
+  normalizeSimulationRequestForRun,
 } from './pipelineStages.ts';
 import type { SimulationRequest, SimulationRunPayload } from '../types.ts';
 
@@ -290,4 +291,81 @@ test('closed-loop Stage 4e progress maps to L4 Serving and displays step delta',
   });
   assert.match(stages[3].summaryEn, /Lockstep \+1\.24%/);
   assert.match(stages[4].summaryEn, /Lockstep:8G Closed-Loop/);
+});
+
+test('normalizeSimulationRequestForRun preserves user-edited L2 cycle settings and persistent_cache default', () => {
+  const fullCycle = applyFidelityPresetToConfig(makeBaseConfig(), 'full-cycle');
+  const customized: SimulationRequest = {
+    ...fullCycle,
+    lockstep_scope: 'decode',
+    lockstep_precision: 'standard',
+    lockstep_full_grid: false,
+    lockstep_layers: '0,3,60',
+    lockstep_gpus: 4,
+    lockstep_megamoe_fused: 'on',
+    l2_warm_residency: false,
+    multi_stream_overlap: false,
+    allow_unlocked: true,
+    persistent_cache_enabled: undefined,
+  };
+
+  const normalizedCycle = normalizeSimulationRequestForRun(customized, 'cycle');
+  assert.equal(normalizedCycle.lockstep_scope, 'decode');
+  assert.equal(normalizedCycle.lockstep_precision, 'standard');
+  assert.equal(normalizedCycle.lockstep_full_grid, false);
+  assert.equal(normalizedCycle.lockstep_layers, '0,3,60');
+  assert.equal(normalizedCycle.lockstep_gpus, 4);
+  assert.equal(normalizedCycle.lockstep_megamoe_fused, 'on');
+  assert.equal(normalizedCycle.l2_warm_residency, false);
+  assert.equal(normalizedCycle.multi_stream_overlap, false);
+  assert.equal(normalizedCycle.allow_unlocked, true);
+  assert.equal(normalizedCycle.persistent_cache_enabled, true);
+
+  const normalizedFast = normalizeSimulationRequestForRun(
+    { ...customized, persistent_cache_enabled: false },
+    'fast'
+  );
+  assert.equal(normalizedFast.modes.kernel_isa, 'fast');
+  assert.equal(normalizedFast.lockstep_layer, false);
+  assert.equal(normalizedFast.allow_unlocked, false);
+  assert.equal(normalizedFast.persistent_cache_enabled, false);
+});
+
+test('derivePipelineStages reads backend kernel_isa_init timing key', () => {
+  const cfg = applyFidelityPresetToConfig(makeBaseConfig(), 'full-cycle');
+  const payload = {
+    run_id: 'e2e-timing-001',
+    markdown: '',
+    artifact_dir: 'tmp/runs/e2e-timing-001',
+    artifacts: [],
+    report: {
+      modes: cfg.modes,
+      config: { io_mode: 'microarch', lockstep_layer: true, with_microscope: true },
+      stage_timings_s: { framework_graph: 1.1, kernel_isa_init: 2.35, serving: 10.2, microscope: 3.4 },
+      total_elapsed_s: 17.05,
+      framework_summary: { mode: 'cycle', framework: 'sglang', model: 'deepseek-r1-671b', gpu: 'mi300x', parallel: 'ep8' },
+      kernel_summary: { mode: 'cycle', oracle_sim_calls: 5, oracle_cache_hits: 2 },
+      serving_report: {
+        mode: 'cycle',
+        framework: 'sglang',
+        model: 'deepseek-r1-671b',
+        gpu: 'mi300x',
+        parallel: 'ep8',
+        oracle_mode: 'cycle',
+        results: [{ tot_tok_s_gpu: 350 }],
+        hbm_budget: {},
+        oracle_calls: 5,
+        oracle_hits: 2,
+        elapsed_s: 10.2,
+      },
+    },
+  } as unknown as SimulationRunPayload;
+
+  const stages = derivePipelineStages({
+    config: cfg,
+    loading: false,
+    progress: null,
+    runPayload: payload,
+  });
+  assert.equal(stages[1].elapsedS, 2.35);
 });
