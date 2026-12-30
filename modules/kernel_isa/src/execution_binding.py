@@ -1229,12 +1229,35 @@ def find_barrier_spanning_prob_cbrs(ops: Sequence[Dict[str, Any]]) -> List[int]:
     return out
 
 
+def _splitmix64_py(x: int) -> int:
+    """Bit-exact Python mirror of `hsim_core.h::splitmix64`."""
+    z = (int(x) + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+
 def estimate_dynamic_peer_bytes_per_wave(
     ops: Sequence[Dict[str, Any]],
     line_bytes: int = 128,
     max_effective_iters: int = DEFAULT_MAX_NESTED_LOOP_ITERS,
+    uniformized_barrier_cbrs: Optional[Iterable[int]] = None,
+    wait_op_indices: Optional[Iterable[int]] = None,
+    num_samples: int = 64,
+    mem_attribution: Optional[Dict[int, Any]] = None,
 ) -> Dict[str, Any]:
-    """Estimate static and loop-multiplied dynamic peer data bytes per wave in O(N) time."""
+    """Estimate static and CFG-branch-aware dynamic peer data bytes per wave.
+
+    Mirrors `hsim_core.h` control-flow execution (`BR`, `CBR(loop/prob/mask/wait)`,
+    `LOOP/ENDLOOP`, `EXIT`) across `num_samples` deterministic wave seeds so mutually
+    exclusive branches and dead paths do not inflate the denominator of `peer_scale_factor`.
+
+    When `mem_attribution` (`by_pc` from `ptr_taint.analyze_co_mem_attribution`) is provided,
+    ONLY instructions proven/attributed as data-plane peer traffic (`is_peer_data == True`,
+    i.e. `region_role in ("symm_data", "ring_buf")` and `mem_domain in ("xgmi", "rdma")`)
+    are counted — regardless of whether their real ISA cache modifier is `plain`, `nt`,
+    `sc0`, or `sc1` — while `flag_sync` and local `sc0/sc1` ops are strictly excluded.
+    """
     n = len(ops)
     line = max(1, int(line_bytes))
     if n == 0:
@@ -1243,6 +1266,10 @@ def estimate_dynamic_peer_bytes_per_wave(
             "static_peer_data_bytes_per_wave": 0,
             "dynamic_peer_data_bytes_per_wave": 0,
             "avg_loop_mult": 1.0,
+            "cfg_branch_aware": True,
+            "cfg_reach_ratio": 1.0,
+            "cfg_samples": 0,
+            "attribution_driven": bool(mem_attribution),
         }
 
     label_pos: Dict[str, int] = {}
@@ -1251,61 +1278,210 @@ def estimate_dynamic_peer_bytes_per_wave(
             label_pos[str(ins.get("name", ""))] = idx
 
     loop_trip_overrides = normalize_nested_loop_cbrs(ops, max_effective_iters=max_effective_iters)
+    barrier_set = set(int(i) for i in (uniformized_barrier_cbrs or ()))
+    wait_set = set(int(i) for i in (wait_op_indices or ()))
+    use_attr = isinstance(mem_attribution, dict) and len(mem_attribution) > 0
 
-    # Log-domain difference array for back-edge CBR(mode="loop") trip multipliers
-    import math as _m
-    log_diff = [0.0] * (n + 2)
-    for idx, ins in enumerate(ops):
-        if ins.get("op") == "CBR" and ins.get("mode") == "loop":
-            trip = int(loop_trip_overrides.get(idx, int(ins.get("trip", 1) or 1)))
-            if trip <= 1:
-                continue
-            tgt = label_pos.get(str(ins.get("target", "")), -1)
-            if 0 <= tgt <= idx:
-                lv = _m.log(min(64.0, float(trip)))
-                log_diff[tgt] += lv
-                log_diff[min(idx + 1, n + 1)] -= lv
+    # Pre-decode compact instruction table for fast multi-seed CFG stepping
+    OP_OTHER = 0
+    OP_PEER = 1
+    OP_BR = 2
+    OP_CBR_LOOP = 3
+    OP_CBR_PROB = 4
+    OP_CBR_MASK = 5
+    OP_LOOP = 6
+    OP_ENDLOOP = 7
+    OP_EXIT = 8
 
-    stack_mult: List[int] = []
-    cur_struct_mult = 1
-    log_cbr_mult = 0.0
+    kinds: List[int] = [OP_OTHER] * n
+    arg0: List[int] = [0] * n
+    arg1: List[int] = [0] * n
+
     static_ops = 0
     static_bytes = 0
-    dynamic_bytes = 0
+    has_cfg_branch = False
 
     for idx, ins in enumerate(ops):
-        log_cbr_mult += log_diff[idx]
         op = ins.get("op")
-        if op == "LOOP":
-            cnt = max(1, min(64, int(ins.get("count", 1) or 1)))
-            stack_mult.append(cnt)
-            cur_struct_mult = min(64, cur_struct_mult * cnt)
-            continue
-        if op == "ENDLOOP":
-            if stack_mult:
-                stack_mult.pop()
-                m_val = 1
-                for c in stack_mult:
-                    m_val = min(64, m_val * c)
-                cur_struct_mult = m_val
-            continue
-        if op in ("LD", "ST"):
-            mods_set = {str(m).lower() for m in (ins.get("mods") or ())}
-            if mods_set & {"sc0", "sc1"}:
-                nlines = max(1, int(ins.get("nlines", 1) or 1))
-                b = nlines * line
-                cbr_m = _m.exp(min(log_cbr_mult, _m.log(64.0))) if log_cbr_mult > 1e-9 else 1.0
-                eff_m = min(64.0, float(cur_struct_mult) * cbr_m)
+        if op in ("LD", "ST", "ASYNC"):
+            is_peer_data = False
+            if use_attr:
+                pc_v = ins.get("pc")
+                a_obj = mem_attribution.get(int(pc_v)) if pc_v is not None else None
+                if a_obj is not None:
+                    is_peer_data = bool(
+                        a_obj.is_peer_data
+                        if hasattr(a_obj, "is_peer_data")
+                        else (a_obj.get("is_peer_data") if isinstance(a_obj, dict) else False)
+                    )
+            else:
+                # Legacy synthetic-op fallback (only when no real .co attribution map is supplied)
+                if op in ("LD", "ST"):
+                    mods_set = {str(m).lower() for m in (ins.get("mods") or ())}
+                    is_peer_data = bool(mods_set & {"sc0", "sc1"})
+            if is_peer_data:
+                b = max(1, int(ins.get("nlines", 1) or 1)) * line
+                kinds[idx] = OP_PEER
+                arg0[idx] = b
                 static_ops += 1
                 static_bytes += b
-                dynamic_bytes += int(round(b * eff_m))
+        elif op == "BR":
+            tgt = label_pos.get(str(ins.get("target", "")), -1)
+            if tgt >= 0:
+                kinds[idx] = OP_BR
+                arg0[idx] = tgt
+                has_cfg_branch = True
+        elif op == "CBR":
+            if idx in wait_set:
+                # Causal event wait falls through once satisfied
+                continue
+            tgt = label_pos.get(str(ins.get("target", "")), -1)
+            if tgt < 0:
+                continue
+            mode = str(ins.get("mode", "prob") or "prob").lower()
+            if mode == "loop":
+                trip = int(loop_trip_overrides.get(idx, int(ins.get("trip", 1) or 1)))
+                kinds[idx] = OP_CBR_LOOP
+                arg0[idx] = tgt
+                arg1[idx] = max(1, min(64, trip))
+                has_cfg_branch = True
+            elif mode == "mask":
+                kinds[idx] = OP_CBR_MASK
+                arg0[idx] = tgt
+                arg1[idx] = int(ins.get("mask", 0) or 0)
+                has_cfg_branch = True
+            elif mode != "event":
+                p = 0.0 if (idx in barrier_set) else float(ins.get("prob", 0.5) or 0.0)
+                thresh = int(round(max(0.0, min(1.0, p)) * 10000.0))
+                kinds[idx] = OP_CBR_PROB
+                arg0[idx] = tgt
+                arg1[idx] = thresh
+                has_cfg_branch = True
+        elif op == "LOOP":
+            kinds[idx] = OP_LOOP
+            arg0[idx] = max(1, min(64, int(ins.get("count", 1) or 1)))
+        elif op == "ENDLOOP":
+            kinds[idx] = OP_ENDLOOP
+        elif op == "EXIT":
+            kinds[idx] = OP_EXIT
+            has_cfg_branch = True
 
-    avg_mult = (float(dynamic_bytes) / float(static_bytes)) if static_bytes > 0 else 1.0
+    if static_bytes == 0:
+        return {
+            "static_peer_data_ops": 0,
+            "static_peer_data_bytes_per_wave": 0,
+            "dynamic_peer_data_bytes_per_wave": 0,
+            "avg_loop_mult": 1.0,
+            "cfg_branch_aware": True,
+            "cfg_reach_ratio": 1.0,
+            "cfg_samples": 0,
+        }
+
+    # Exact deterministic CFG walk mirroring hsim_core.h across `eff_samples` wave seeds.
+    eff_samples = 1 if (not has_cfg_branch) else max(1, int(num_samples))
+    max_dyn_branches = 100000
+    max_steps = max(200000, n * 64)
+    total_bytes_acc = 0.0
+
+    for seed in range(1, eff_samples + 1):
+        pc = 0
+        steps = 0
+        total_br = 0
+        wave_bytes = 0
+        loop_stack: List[List[int]] = []
+        br_iters: Dict[int, int] = {}
+        br_execs: Dict[int, int] = {}
+        seed_hi = (seed & 0xFFFFFFFF) << 32
+
+        while 0 <= pc < n and steps < max_steps:
+            steps += 1
+            k = kinds[pc]
+            if k == OP_OTHER:
+                pc += 1
+            elif k == OP_PEER:
+                wave_bytes += arg0[pc]
+                pc += 1
+            elif k == OP_BR:
+                if total_br < max_dyn_branches:
+                    total_br += 1
+                    pc = arg0[pc]
+                else:
+                    pc += 1
+            elif k == OP_CBR_LOOP:
+                trip = arg1[pc]
+                it = br_iters.get(pc, 0)
+                if total_br < max_dyn_branches and trip > 1 and (it + 1) < trip:
+                    br_iters[pc] = it + 1
+                    total_br += 1
+                    pc = arg0[pc]
+                else:
+                    br_iters[pc] = 0
+                    pc += 1
+            elif k == OP_CBR_PROB:
+                ex = br_execs.get(pc, 0)
+                br_execs[pc] = ex + 1
+                thresh = arg1[pc]
+                if thresh <= 0 or total_br >= max_dyn_branches:
+                    pc += 1
+                elif thresh >= 10000:
+                    total_br += 1
+                    pc = arg0[pc]
+                else:
+                    h = _splitmix64_py(seed_hi ^ (pc << 16) ^ ex)
+                    if (h % 10000) < thresh:
+                        total_br += 1
+                        pc = arg0[pc]
+                    else:
+                        pc += 1
+            elif k == OP_CBR_MASK:
+                ex = br_execs.get(pc, 0)
+                br_execs[pc] = ex + 1
+                if total_br < max_dyn_branches and (((arg1[pc] >> (ex & 63)) & 1) != 0):
+                    total_br += 1
+                    pc = arg0[pc]
+                else:
+                    pc += 1
+            elif k == OP_LOOP:
+                loop_stack.append([pc + 1, arg0[pc]])
+                pc += 1
+            elif k == OP_ENDLOOP:
+                if loop_stack:
+                    top = loop_stack[-1]
+                    top[1] -= 1
+                    if top[1] > 0:
+                        pc = top[0]
+                    else:
+                        loop_stack.pop()
+                        pc += 1
+                else:
+                    pc += 1
+            elif k == OP_EXIT:
+                break
+            else:
+                pc += 1
+
+        total_bytes_acc += float(wave_bytes)
+
+    mean_dyn_bytes = total_bytes_acc / float(eff_samples)
+    cfg_zero_fallback = False
+    if mean_dyn_bytes < 1.0 and static_bytes > 0:
+        # Pathological disconnected CFG where entry never reaches any peer op:
+        # fall back to static bytes so caller never divides by zero.
+        mean_dyn_bytes = float(static_bytes)
+        cfg_zero_fallback = True
+
+    dyn_bytes_int = max(1, int(round(mean_dyn_bytes)))
+    avg_mult = float(dyn_bytes_int) / float(static_bytes)
     return {
         "static_peer_data_ops": int(static_ops),
         "static_peer_data_bytes_per_wave": int(static_bytes),
-        "dynamic_peer_data_bytes_per_wave": int(dynamic_bytes),
+        "dynamic_peer_data_bytes_per_wave": int(dyn_bytes_int),
         "avg_loop_mult": float(avg_mult),
+        "cfg_branch_aware": True,
+        "cfg_reach_ratio": round(avg_mult, 4),
+        "cfg_samples": int(eff_samples),
+        "cfg_zero_fallback": bool(cfg_zero_fallback),
+        "attribution_driven": bool(use_attr),
     }
 
 
@@ -1836,6 +2012,9 @@ def resolve_template_payload_policy(
     policy: str = "comm_ir_gap",
     ops: Optional[Sequence[Dict[str, Any]]] = None,
     default_loop_iters: int = 1,
+    uniformized_barrier_cbrs: Optional[Iterable[int]] = None,
+    wait_op_indices: Optional[Iterable[int]] = None,
+    mem_attribution: Optional[Dict[int, Any]] = None,
 ) -> Dict[str, Any]:
     """Decide how much of the template publish/gather scaffold is still needed.
 
@@ -1867,11 +2046,21 @@ def resolve_template_payload_policy(
     has_real_comm = has_ir and (real_bytes > 0 or real_ops > 0 or real_signals > 0)
 
     if req == "parametric_real_co":
+        cfg_branch_aware = False
+        cfg_reach_ratio = 1.0
         if ops is not None:
-            dyn = estimate_dynamic_peer_bytes_per_wave(ops, line_bytes=line)
+            dyn = estimate_dynamic_peer_bytes_per_wave(
+                ops,
+                line_bytes=line,
+                uniformized_barrier_cbrs=uniformized_barrier_cbrs,
+                wait_op_indices=wait_op_indices,
+                mem_attribution=mem_attribution,
+            )
             dyn_ops = int(dyn["static_peer_data_ops"])
             dyn_bytes_per_wave = int(dyn["dynamic_peer_data_bytes_per_wave"])
             avg_loop_mult = float(dyn["avg_loop_mult"])
+            cfg_branch_aware = bool(dyn.get("cfg_branch_aware", False))
+            cfg_reach_ratio = float(dyn.get("cfg_reach_ratio", avg_loop_mult))
         elif has_real_comm:
             dyn_ops = int(real_ops)
             lm = max(1, int(default_loop_iters))
@@ -1886,9 +2075,10 @@ def resolve_template_payload_policy(
         if dyn_ops > 0 and real_dynamic_per_rank > 0:
             peer_scale_factor = float(payload) / float(real_dynamic_per_rank)
             unit_note = (
-                f"UNIT CONSISTENT: real_dynamic_peer_bytes_per_rank={real_dynamic_per_rank}B "
+                f"UNIT CONSISTENT (CFG branch-aware={cfg_branch_aware}, reach={cfg_reach_ratio:.3f}): "
+                f"real_dynamic_peer_bytes_per_rank={real_dynamic_per_rank}B "
                 f"(dynamic_peer_bytes_per_wave={dyn_bytes_per_wave}B x ctas={ctas} x waves={waves}, "
-                f"avg_loop_mult={avg_loop_mult:.2f}) matched against target_bytes={payload}B via in-place "
+                f"avg_loop_mult={avg_loop_mult:.3f}) matched against target_bytes={payload}B via in-place "
                 f"peer_scale_factor={peer_scale_factor:.4f} on real .co peer LD/ST ops (0 external scaffold bytes)."
             )
             return {
@@ -1903,7 +2093,9 @@ def resolve_template_payload_policy(
                 "real_dynamic_peer_bytes_per_rank": int(real_dynamic_per_rank),
                 "dynamic_peer_bytes_per_wave": int(dyn_bytes_per_wave),
                 "peer_scale_factor": round(peer_scale_factor, 6),
-                "avg_loop_mult": round(avg_loop_mult, 3),
+                "avg_loop_mult": round(avg_loop_mult, 4),
+                "cfg_branch_aware": bool(cfg_branch_aware),
+                "cfg_reach_ratio": round(cfg_reach_ratio, 4),
                 "scale_clamped_floor": bool(peer_scale_factor < 1.0),
                 "real_signal_ops": int(real_signals),
                 "real_wait_until_ops": int(real_wait_until),

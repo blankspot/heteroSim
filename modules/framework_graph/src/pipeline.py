@@ -421,6 +421,8 @@ def build_framework_bundle(
     graph_source = "rule_spec_dag"
 
     # --- 1. Resolve Framework Profile ---
+    profile_launch_overrides: Dict[str, Any] = {}
+    profile_env_count = 0
     if precomputed_profile:
         # Reuse a profile already extracted in this process (e.g. by dryrun_pack, which also
         # ran the CPU-only container probe) instead of copying the docker image a second time.
@@ -448,6 +450,8 @@ def build_framework_bundle(
         effective_cmd = launch_cmd or fw_profile.get("provenance", {}).get("launch_command", "")
         if effective_cmd:
             overrides, cmd_prov, env_map = parse_launch_command(effective_cmd)
+            profile_launch_overrides = dict(overrides)
+            profile_env_count = len(env_map)
             for k, v in overrides.items():
                 if k != "framework":
                     fw_profile[k] = v
@@ -513,17 +517,32 @@ def build_framework_bundle(
                 fw_profile[k] = v
         prov["sim_overrides_applied"] = list(sim_overrides.keys())
 
-    # Explicit user launch_cmd always wins over embedded image catalog dry-run overrides
-    if emb_applied and launch_cmd:
-        overrides_cli, _, env_map_cli = parse_launch_command(launch_cmd)
-        for k, v in overrides_cli.items():
-            if k != "framework":
-                fw_profile[k] = v
-        prov["parsed_launch_overrides"] = overrides_cli
-        prov["parsed_env_count"] = len(env_map_cli)
+    # Active recipe launch_command (explicit --launch-cmd OR profile's built-in
+    # provenance.launch_command) ALWAYS wins over static ServerArgs() defaults
+    # extracted into embedded image catalog dryrun/framework_profile.json.
+    if emb_applied:
+        replay_overrides: Dict[str, Any] = dict(profile_launch_overrides)
+        replay_env_count = profile_env_count
+        if launch_cmd:
+            overrides_cli, _, env_map_cli = parse_launch_command(launch_cmd)
+            replay_overrides.update(overrides_cli)
+            replay_env_count = len(env_map_cli)
+        if replay_overrides:
+            replayed_keys = []
+            for k, v in replay_overrides.items():
+                if k != "framework":
+                    fw_profile[k] = v
+                    replayed_keys.append(k)
+                    if k in sim_overrides:
+                        sim_overrides[k] = v
+            prov["parsed_launch_overrides"] = replay_overrides
+            prov["parsed_env_count"] = replay_env_count
+            prov["launch_overrides_replayed_after_embedded"] = sorted(replayed_keys)
     
     # Sync extracted KV cache dtype & weight quantization into model_spec unless explicitly overridden
-    if kv_dtype is None:
+    if kv_dtype is not None:
+        fw_profile["kv_cache_dtype"] = str(kv_dtype).lower().strip()
+    else:
         prof_kv = str(fw_profile.get("kv_cache_dtype", "auto") or "auto").lower().strip()
         if prof_kv.startswith("fp8") or prof_kv in ("int8", "uint8"):
             model_spec["kv_dtype_bytes"] = 1.0

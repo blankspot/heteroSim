@@ -107,15 +107,28 @@ inline MemDomain parse_mem_domain(const std::string& s) {
   return DOM_AUTO;
 }
 
+inline MemMtype parse_mem_mtype(const std::string& s) {
+  if (s == "rw") return MTYPE_RW;
+  if (s == "cc") return MTYPE_CC;
+  if (s == "nc") return MTYPE_NC;
+  if (s == "uc") return MTYPE_UC;
+  return MTYPE_AUTO;
+}
+
 inline void apply_region_and_domain(Inst& ins, int& peer, bool explicit_vc,
                                     const std::vector<AddrRegion>& regions, int gpu_shift) {
   const uint64_t va_mask = (gpu_shift >= 64) ? ~0ull : ((1ull << gpu_shift) - 1ull);
   const uint64_t local_va = ins.addr & va_mask;
-  if (ins.domain() == DOM_AUTO && !regions.empty()) {
+  if (!regions.empty()) {
     for (const auto& reg : regions) {
       if (local_va >= reg.base && local_va < reg.base + reg.size) {
-        if (reg.domain != DOM_AUTO) ins.set_domain((MemDomain)reg.domain);
+        if (ins.domain() == DOM_AUTO && reg.domain != DOM_AUTO) ins.set_domain((MemDomain)reg.domain);
         if (peer < 0 && reg.gpu >= 0) peer = (int)reg.gpu;
+        uint8_t fl = mem_flags(ins.aux);
+        if (mem_mtype(fl) == MTYPE_AUTO && reg.mtype != MTYPE_AUTO) {
+          fl = pack_mtype(fl, (MemMtype)reg.mtype);
+          ins.aux = (ins.aux & 0x00FFFFFFu) | ((uint32_t)fl << 24);
+        }
         break;
       }
     }
@@ -718,14 +731,16 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
       parse_header_kv(iss, hdr);
       continue;
     } else if (tok == "REGION") {
-      // REGION <base> <size> [domain=<local|xgmi|rdma|host>] [gpu=<g>]
+      // REGION <base> <size> [domain=<local|xgmi|rdma|host>] [mtype=<rw|cc|nc|uc>] [role=<...>] [gpu=<g>]
       AddrRegion reg;
       std::string a1, a2, kv;
       if (iss >> a1) reg.base = parse_u64(a1);
       if (iss >> a2) reg.size = parse_u64(a2);
       while (iss >> kv) {
         if (kv.rfind("domain=", 0) == 0) reg.domain = (uint8_t)parse_mem_domain(kv.substr(7));
+        else if (kv.rfind("mtype=", 0) == 0) reg.mtype = (uint8_t)parse_mem_mtype(kv.substr(6));
         else if (kv.rfind("gpu=", 0) == 0) reg.gpu = (int16_t)parse_i32(kv.substr(4));
+        else if (kv.rfind("role=", 0) == 0 || kv.rfind("id=", 0) == 0) continue;
       }
       if (reg.size > 0) regions.push_back(reg);
       continue;
@@ -1066,6 +1081,8 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4)))); continue; }
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
           else if (extra.rfind("domain=", 0) == 0) { ins.set_domain(parse_mem_domain(extra.substr(7))); continue; }
+          else if (extra.rfind("mtype=", 0) == 0) { flags = pack_mtype(flags, parse_mem_mtype(extra.substr(6))); continue; }
+          else if (extra.rfind("region=", 0) == 0) { continue; }
           else if (extra.rfind("pattern=", 0) == 0) { parse_mem_pattern(extra.substr(8), pat, gk); continue; }
           else if (extra.rfind("op=", 0) == 0) { ext.atomic_op = parse_atomic_op(extra.substr(3)); need_ext = true; continue; }
           else if (extra.rfind("dtype=", 0) == 0) { ext.atomic_dtype = parse_atomic_dtype(extra.substr(6)); need_ext = true; continue; }
@@ -1106,6 +1123,8 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4)))); continue; }
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
           else if (extra.rfind("domain=", 0) == 0) { ins.set_domain(parse_mem_domain(extra.substr(7))); continue; }
+          else if (extra.rfind("mtype=", 0) == 0) { flags = pack_mtype(flags, parse_mem_mtype(extra.substr(6))); continue; }
+          else if (extra.rfind("region=", 0) == 0) { continue; }
           else if (extra.rfind("pattern=", 0) == 0) { parse_mem_pattern(extra.substr(8), pat, gk); continue; }
           else if (extra.rfind("signal=", 0) == 0) { ext.has_explicit_signal = 1; ext.sdma_signal_val = parse_u64(extra.substr(7)); need_ext = true; continue; }
           else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "bulk") ? 1u : 0u); explicit_vc = true; continue; }
@@ -1136,6 +1155,8 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           else if (extra.rfind("grp=", 0) == 0) { grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4)))); continue; }
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
           else if (extra.rfind("domain=", 0) == 0) { ins.set_domain(parse_mem_domain(extra.substr(7))); continue; }
+          else if (extra.rfind("mtype=", 0) == 0) { flags = pack_mtype(flags, parse_mem_mtype(extra.substr(6))); continue; }
+          else if (extra.rfind("region=", 0) == 0) { continue; }
           else if (extra.rfind("pattern=", 0) == 0) { parse_mem_pattern(extra.substr(8), pat, gk); continue; }
           else if (extra.rfind("signal=", 0) == 0) { ext.has_explicit_signal = 1; ext.sdma_signal_val = parse_u64(extra.substr(7)); need_ext = true; continue; }
           else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "bulk") ? 1u : 0u); explicit_vc = true; continue; }
@@ -1584,7 +1605,9 @@ inline bool load_htr_program(const std::string& path, std::vector<KernelDispatch
       if (iss >> a2) reg.size = parse_u64(a2);
       while (iss >> kv) {
         if (kv.rfind("domain=", 0) == 0) reg.domain = (uint8_t)parse_mem_domain(kv.substr(7));
+        else if (kv.rfind("mtype=", 0) == 0) reg.mtype = (uint8_t)parse_mem_mtype(kv.substr(6));
         else if (kv.rfind("gpu=", 0) == 0) reg.gpu = (int16_t)parse_i32(kv.substr(4));
+        else if (kv.rfind("role=", 0) == 0 || kv.rfind("id=", 0) == 0) continue;
       }
       if (reg.size > 0) regions.push_back(reg);
       preamble_lines.push_back(raw);

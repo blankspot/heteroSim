@@ -832,6 +832,19 @@ class MicroarchServerPool:
         for w in workers:
             w.close(graceful=True)
 
+    def evict_idle(self) -> int:
+        """Close all currently idle `--server` daemons while keeping pool reusable."""
+        to_close: List[_ServerWorker] = []
+        with self._lock:
+            self._check_pid_locked()
+            for bucket in self._idle.values():
+                to_close.extend(bucket)
+            self._idle.clear()
+            self._total_live = max(0, self._total_live - len(to_close))
+        for w in to_close:
+            w.close(graceful=True)
+        return len(to_close)
+
     def reset_for_reuse(self) -> None:
         """Shut down all idle workers and allow subsequent server requests."""
         self.shutdown()
@@ -844,6 +857,11 @@ _SERVER_POOL = MicroarchServerPool()
 
 def shutdown_server_pool() -> None:
     _SERVER_POOL.shutdown()
+
+
+def evict_idle_server_workers() -> int:
+    """Close idle `--server` workers before long non-server phases (e.g. 8-GPU lockstep)."""
+    return _SERVER_POOL.evict_idle()
 
 
 def run_microarch_cmd(

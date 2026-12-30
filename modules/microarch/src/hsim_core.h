@@ -3663,7 +3663,9 @@ default: return STALL_NONE;
         nl = resolve_vmem_lines(W, X, in, u.pc, eff_addr, nl, lstep, line_addrs, 64);
         const uint8_t flags = mem_flags(in.aux);
         const MemDomain dom = in.domain();
+        const MemMtype mt = mem_mtype(flags);
         const bool bypass_l1 = (flags & (MEM_SC0 | MEM_SC1 | MEM_NT)) != 0 ||
+                               mt == MTYPE_UC || mt == MTYPE_CC ||
                                dom == DOM_RDMA || dom == DOM_HOST;
         const int ta_cpl = (c_.l1_cpl > 0) ? c_.l1_cpl : 1;
         const int rcpl = (c_.l1_vgpr_cpl > 0 && in.dst >= 0) ? c_.l1_vgpr_cpl : ta_cpl;
@@ -3767,7 +3769,9 @@ default: return STALL_NONE;
         uint64_t line_addrs[64];
         nl = resolve_vmem_lines(W, X, in, u.pc, eff_addr, nl, lstep, line_addrs, 64);
         const uint8_t flags = mem_flags(in.aux);
-        const bool bypass_l1 = !c_.cp_async_l1 || ((flags & (MEM_SC0 | MEM_SC1 | MEM_NT)) != 0);
+        const MemMtype mt = mem_mtype(flags);
+        const bool bypass_l1 = !c_.cp_async_l1 || ((flags & (MEM_SC0 | MEM_SC1 | MEM_NT)) != 0) ||
+                               mt == MTYPE_UC || mt == MTYPE_CC;
         const int rcpl = (c_.l1_cpl > 0) ? c_.l1_cpl : 1;
         int g = (int)W.groups.size();
         W.groups.push_back(Group{nl, 0, -1});
@@ -4854,7 +4858,9 @@ default: return STALL_NONE;
         const int nl = resolve_vmem_lines(W, X, in, cur_pc, eff_addr, static_nl, lstep, line_addrs, 64);
         const uint8_t flags = mem_flags(in.aux);
         const MemDomain dom = in.domain();
+        const MemMtype mt = mem_mtype(flags);
         const bool bypass_l1 = (flags & (MEM_SC0 | MEM_SC1 | MEM_NT)) != 0 ||
+                               mt == MTYPE_UC || mt == MTYPE_CC ||
                                dom == DOM_RDMA || dom == DOM_HOST;
         const int rcpl = (c_.l1_vgpr_cpl > 0 && in.dst >= 0) ? c_.l1_vgpr_cpl : c_.l1_cpl;
         if (c_.l1_cpl) vmem_free_[cu] = t + (uint32_t)(nl * c_.l1_cpl);
@@ -4964,7 +4970,9 @@ default: return STALL_NONE;
         uint64_t line_addrs[64];
         const int nl = resolve_vmem_lines(W, X, in, cur_pc, eff_addr, static_nl, lstep, line_addrs, 64);
         const uint8_t flags = mem_flags(in.aux);
-        const bool bypass_l1 = !c_.cp_async_l1 || ((flags & (MEM_SC0 | MEM_SC1 | MEM_NT)) != 0);
+        const MemMtype mt = mem_mtype(flags);
+        const bool bypass_l1 = !c_.cp_async_l1 || ((flags & (MEM_SC0 | MEM_SC1 | MEM_NT)) != 0) ||
+                               mt == MTYPE_UC || mt == MTYPE_CC;
         int g = (int)W.groups.size();
         W.groups.push_back(Group{nl, 0, -1});
         for (int i = 0; i < nl; ++i) {

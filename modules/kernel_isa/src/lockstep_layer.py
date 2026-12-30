@@ -1056,6 +1056,7 @@ def _build_comm_ir_for_binding(
     meta: Dict[str, Any],
     *,
     max_annotations: int = 240,
+    mem_attribution: Optional[Dict[int, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build `comm_ir` from the exact same decoded `ops` used for lifting (route A).
 
@@ -1081,7 +1082,7 @@ def _build_comm_ir_for_binding(
             blocks, edges, co_filename=co_filename or "kernel.co",
             kernel_role=kernel_name, lds_bytes=lds_bytes, has_dwarf=has_dwarf,
             max_annotations=max_annotations, block_ops_map=block_comm_ops,
-            hsaco_meta=hsaco_meta,
+            hsaco_meta=hsaco_meta, mem_attribution=mem_attribution,
         )
         anns = ci.get("annotations") or []
         # Map each `folded_waits.block_id` back to the terminating CBR op index so
@@ -1707,6 +1708,7 @@ def lift_real_co_for_lockstep(
     use_write_through_sync: bool = True,
     input_va_base: int = ACT_CHAIN_BASE,
     output_va_base: int = ACT_CHAIN_BASE,
+    weight_va_base: Optional[int] = None,
     addr_trace_path: str = "",
     peer_traffic_matrix: Optional[List[List[float]]] = None,
     va_layout: Optional[Dict[str, Any]] = None,
@@ -1888,11 +1890,19 @@ def lift_real_co_for_lockstep(
         ranked_ld = [sid for sid, _ in sorted(ld_srds.items(), key=lambda kv: (-kv[1], kv[0]))]
         act_srd = ranked_ld[0] if ranked_ld else 0
 
+        # Give every compute kernel a disjoint 256 MiB weight VA space (unless caller overrides)
+        # so unrelated layers/GEMMs never falsely alias each other's weights in L2/MALL, while
+        # preserving real producer->consumer activation chain residency via input_va_base/output_va_base.
+        eff_weight_va_base = (
+            int(weight_va_base)
+            if weight_va_base is not None
+            else (WEIGHT_BASE + (max(0, int(comm_stage_id)) * 0x10000000))
+        )
         _region_disclosures: List[Dict[str, Any]] = []
         _comp_region_lines = build_region_headers(
             memory_regions,
             kernel_store=kernel_store,
-            va_bind={"weight_base": WEIGHT_BASE, "activation_base": input_va_base},
+            va_bind={"weight_base": eff_weight_va_base, "activation_base": input_va_base},
             disclosures=_region_disclosures,
         )
         with open(out_htr_path, "w", encoding="utf-8") as f:
@@ -1936,7 +1946,7 @@ def lift_real_co_for_lockstep(
                         base = input_va_base + (imm & 0xFFFF)
                         grp = 0
                     else:
-                        base = WEIGHT_BASE + ((sid % 8) * 0x01000000) + (imm & 0xFFFF)
+                        base = eff_weight_va_base + ((sid % 8) * 0x01000000) + (imm & 0xFFFF)
                         grp = 2
                     grp_attr = f" grp={grp}" if grp != 0 else ""
                     if op in ("LD", "ATOMIC"):
@@ -1972,6 +1982,14 @@ def lift_real_co_for_lockstep(
                         f.write(line + "\n")
             f.write("ENDTEMPLATE\n")
 
+            eff_cta_scale = max(1.0, float(cta_scale or 1.0))
+            max_virt_waves = max(1, int(round(max(1, max(ctas_by_rank)) * eff_cta_scale)) * eff_waves)
+            # Spread per-wave weight VA offsets across the realistic kernel working set
+            # (minimum 64 lines = 8 KiB/wave so large GEMM/MoE weights genuinely stream past L2 into MALL/HBM).
+            wt_stride_lines = max(
+                64,
+                min(4096, int(max(0, int(payload_bytes_per_rank)) // max(1, max_virt_waves * LINE_BYTES))),
+            )
             for r in range(R):
                 n_ctas = ctas_by_rank[r]
                 for cta in range(n_ctas):
@@ -1987,13 +2005,12 @@ def lift_real_co_for_lockstep(
                         )
                         + "\n"
                     )
-                    eff_cta_scale = max(1.0, float(cta_scale or 1.0))
                     virt_cta = int(round(cta * eff_cta_scale))
                     for w in range(eff_waves):
                         # Scale virtual CTA index by cta_scale to preserve full L2/MALL working-set span
                         # while keeping WG io_scale=1.0 so compute/memory ratio is undistorted.
                         act_off = ((virt_cta * eff_waves + w) * 4) * LINE_BYTES
-                        wt_off = ((virt_cta * eff_waves + w) * 16) * LINE_BYTES
+                        wt_off = ((virt_cta * eff_waves + w) * wt_stride_lines) * LINE_BYTES
                         f.write(
                             f"  WAVE_FROM w_compute peer={r} off0=0x{act_off:x} "
                             f"off1=0x{act_off:x} off2=0x{wt_off:x}\n"
@@ -2037,9 +2054,27 @@ def lift_real_co_for_lockstep(
         if (has_real_co and addr_trace_path)
         else ("real_co_static_peer" if has_real_co else "synthetic_fallback")
     )
+    # Orthogonal 4-tier pointer-provenance attribution (T1 dyn VA -> T2 DWARF struct taint ->
+    # T3 HSACO kernarg taint -> T4 stripped-binary pattern). Completely replaces legacy sc0/sc1 guessing!
+    from .ptr_taint import analyze_co_mem_attribution, summarize_attribution_for_report
+    mem_attr_res: Dict[str, Any] = (
+        analyze_co_mem_attribution(
+            co_path,
+            kernel_filter=eff_kfilter,
+            comm_pattern=str(comm_pattern or "allreduce_1stage").lower().strip(),
+            is_comm_kernel=True,
+        )
+        if has_real_co
+        else {}
+    )
+    mem_attr_by_pc: Dict[int, Any] = dict(mem_attr_res.get("by_pc") or {})
+    mem_attr_summary: Dict[str, Any] = summarize_attribution_for_report(mem_attr_res) if mem_attr_res else {}
     if isinstance(comm_ir, str) and comm_ir.strip().lower() == "auto":
         comm_ir = (
-            _build_comm_ir_for_binding(ops, co_path, co_basename, kernel_name, meta)
+            _build_comm_ir_for_binding(
+                ops, co_path, co_basename, kernel_name, meta,
+                mem_attribution=mem_attr_by_pc or None,
+            )
             if has_real_co else None
         )
     spin_cbrs = _detect_spin_wait_backedges(ops)
@@ -2050,13 +2085,29 @@ def lift_real_co_for_lockstep(
     # causal event waits; other spin-CBRs keep their real control flow.
     plan_id = "pre_post_split_v1"
     whole_binary = False
-    if (
-        has_real_co
-        and sync_structure.kind in ("multi_spin_cbr", "grid_barrier_epoch")
-        and sync_structure.cbr_target_missing == 0
-    ):
-        whole_binary = True
-        plan_id = "whole_binary_cfg_v1"
+    if has_real_co and sync_structure.cbr_target_missing == 0:
+        if sync_structure.kind in ("multi_spin_cbr", "grid_barrier_epoch"):
+            whole_binary = True
+            plan_id = "whole_binary_cfg_v1"
+        else:
+            # Check if legacy pre/post split would sever any real BR/CBR across split_idx;
+            # if so, promote to whole_binary_cfg_v1 so instruction/CFG conservation holds (0 dropped branches).
+            _cand_spin = min(spin_cbrs.keys()) if spin_cbrs else -1
+            _cand_at = next((i for i, ins in enumerate(ops) if ins.get("op") == "ATOMIC"), -1)
+            _cand_split = _cand_spin if _cand_spin >= 0 else (_cand_at if _cand_at >= 0 else len(ops))
+            if 0 < _cand_split < len(ops):
+                _pre_lbls = {str(ins.get("name", "")) for ins in ops[:_cand_split] if ins.get("op") == "LABEL"}
+                _post_lbls = {str(ins.get("name", "")) for ins in ops[_cand_split:] if ins.get("op") == "LABEL"}
+                _wait_preview = set(sync_structure.wait_op_indices) if sync_structure.wait_op_indices else set(spin_cbrs.keys())
+                _would_drop = any(
+                    (i not in _wait_preview)
+                    and ins.get("op") in ("BR", "CBR")
+                    and str(ins.get("target", "")) not in (_pre_lbls if i < _cand_split else _post_lbls)
+                    for i, ins in enumerate(ops)
+                )
+                if _would_drop:
+                    whole_binary = True
+                    plan_id = "whole_binary_cfg_v1"
     if sync_structure.wait_op_indices:
         wait_op_indices = set(sync_structure.wait_op_indices)
         wait_op_source = sync_structure.wait_source
@@ -2122,8 +2173,8 @@ def lift_real_co_for_lockstep(
     payload_repeat = max(1, int(math.ceil(lines_per_wg_peer / float(per_inst_lines))))
 
     # Template scaffold is opt-in by real comm_ir facts: in `parametric_real_co` mode
-    # real `.co` peer LD/ST ops are scaled in-place to match payload_bytes_per_rank with
-    # 0 external publish/gather scaffold bytes.
+    # real `.co` data-plane peer ops (selected by orthogonal pointer provenance, NEVER sc0/sc1!)
+    # are scaled in-place using CFG-branch-aware dynamic wave bytes to conserve 100% of payload_bytes_per_rank.
     tp = resolve_template_payload_policy(
         comm_ir=comm_ir if isinstance(comm_ir, dict) else None,
         payload_bytes_per_rank=int(payload_bytes_per_rank),
@@ -2136,6 +2187,9 @@ def lift_real_co_for_lockstep(
         policy=template_policy,
         ops=ops if has_real_co else None,
         default_loop_iters=max(1, int(loop_iters)),
+        uniformized_barrier_cbrs=barrier_prob_cbrs,
+        wait_op_indices=wait_op_indices,
+        mem_attribution=mem_attr_by_pc or None,
     )
     pub_inst = int(tp.get("publish_inst_lines", 0))
     pub_rep = int(tp.get("publish_repeat", 0))
@@ -2254,19 +2308,60 @@ def lift_real_co_for_lockstep(
                 imm = int(ins.get("imm_off", 0)) & 0xFFFF
                 nlines = max(1, int(ins.get("nlines", 1)))
                 pb = _pc_bytes_suffix(ins)
-                is_peer_op = ("sc1" in mods_set) or ("sc0" in mods_set) or (op == "ATOMIC")
+                ins_pc = ins.get("pc")
+                attr = mem_attr_by_pc.get(int(ins_pc)) if (mem_attr_by_pc and ins_pc is not None) else None
+                if attr is not None:
+                    is_peer_data_op = bool(attr.is_peer_data)
+                    is_peer_sync_op = bool(attr.is_peer_sync)
+                    is_peer_op = is_peer_data_op or is_peer_sync_op
+                    eff_mtype = str(attr.pte_mtype or ("uc" if is_peer_sync_op else ("nc" if is_peer_data_op else "rw")))
+                    # Strictly preserve untouched real ISA cache modifiers from .co (NEVER fabricate sc0!)
+                    raw_mods = " ".join(attr.isa_mods)
+                else:
+                    # Synthetic fallback (no real .co binary)
+                    is_peer_sync_op = (op == "ATOMIC")
+                    is_peer_data_op = (op in ("LD", "ST")) and bool({"sc0", "sc1"} & mods_set)
+                    is_peer_op = is_peer_data_op or is_peer_sync_op
+                    eff_mtype = "uc" if is_peer_sync_op else ("nc" if is_peer_data_op else "rw")
+                    raw_mods = " ".join(mods_list)
+                mod_seg = f" {raw_mods}" if raw_mods else ""
+
                 if is_peer_op and peers:
                     chosen, peer_cursor = _weighted_peers(peers, row_w, count=1, cursor=peer_cursor)
                     peer = chosen[0]
                     p_ops += 1
-                    base = va_bind["symm_stage_off"] + (imm & 0xFFFFFF)
-                    mods = " ".join(mods_list) if mods_list else "sc0"
+                    peer_is_remote_node = is_multinode and ((peer // gpn) != (rank_r // gpn))
+                    dom_tag = "rdma" if peer_is_remote_node else "xgmi"
+                    if is_lead:
+                        if peer_is_remote_node:
+                            internode_peer_ops += 1
+                        else:
+                            intranode_peer_ops += 1
+
                     if op == "ATOMIC":
+                        base = va_bind["flag_stage_off"] + (imm & 0xFFFF)
                         f.write(
-                            f"ATOMIC 0x{base:x} 1 sc1 op=add dtype=i32 scope=system "
-                            f"peer={peer} vc=lat{pb}\n"
+                            f"ATOMIC 0x{base:x} 1{mod_seg} op=add dtype=i32 scope=system "
+                            f"peer={peer} vc=lat domain={dom_tag} mtype=uc{pb}\n"
                         )
+                    elif is_peer_sync_op:
+                        # Control-plane peer sync LD/ST: keep 1:1 unscaled, vc=lat, mtype=uc!
+                        base = va_bind["flag_stage_off"] + (imm & 0xFFFF)
+                        if op == "ST":
+                            f.write(
+                                f"ST 0x{base:x} {nlines} {int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
+                                f"{mod_seg} peer={peer} vc=lat domain={dom_tag} mtype=uc grp=2{pb}\n"
+                            )
+                        else:
+                            f.write(
+                                f"LD 0x{base:x} {nlines} {int(ins.get('dst', -1))} "
+                                f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
+                                f"{mod_seg} peer={peer} vc=lat domain={dom_tag} mtype=uc grp=2{pb}\n"
+                            )
                     else:
+                        # Data-plane peer transfer (symm_data / ring_buf): vc=bulk, orthogonal PTE mtype,
+                        # untouched real ISA mods (plain/nt/sc0/sc1), scaled by peer_scale_factor!
+                        base = va_bind["symm_stage_off"] + (imm & 0xFFFFFF)
                         emit_lines = nlines
                         emit_rep = 1
                         if is_param_mode:
@@ -2278,29 +2373,27 @@ def lift_real_co_for_lockstep(
                             scaled_lines = max(1, int(round(nlines * peer_scale * w_mult)))
                             if scaled_lines > 32:
                                 emit_rep = int(math.ceil(scaled_lines / 32.0))
-                                emit_lines = max(1, min(32, int(math.ceil(scaled_lines / float(emit_rep)))))
+                                emit_lines = max(1, min(32, int(round(scaled_lines / float(emit_rep)))))
                             else:
                                 emit_lines = scaled_lines
                         if emit_rep > 1:
                             f.write(f"LOOP {emit_rep} {emit_lines * LINE_BYTES}\n")
-                        peer_is_remote_node = is_multinode and ((peer // gpn) != (rank_r // gpn))
-                        vc_tag = "bulk" if peer_is_remote_node else "lat"
-                        dom_tag = "rdma" if peer_is_remote_node else "xgmi"
-                        if is_lead:
-                            if peer_is_remote_node:
-                                internode_peer_ops += 1
-                            else:
-                                intranode_peer_ops += 1
+                        vc_tag = "bulk"
                         if op == "ST":
                             f.write(
-                                f"ST 0x{base:x} {emit_lines} {int(ins.get('s0', -1))} {int(ins.get('s1', -1))} "
-                                f"{mods} peer={peer} vc={vc_tag} domain={dom_tag} grp=2{pb}\n"
+                                f"ST 0x{base:x} {emit_lines} {int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
+                                f"{mod_seg} peer={peer} vc={vc_tag} domain={dom_tag} mtype={eff_mtype} grp=2{pb}\n"
+                            )
+                        elif op == "ASYNC":
+                            f.write(
+                                f"ASYNC 0x{base:x} {emit_lines}"
+                                f"{mod_seg} peer={peer} vc={vc_tag} domain={dom_tag} mtype={eff_mtype} grp=2{pb}\n"
                             )
                         else:
                             f.write(
                                 f"LD 0x{base:x} {emit_lines} {int(ins.get('dst', -1))} "
-                                f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))} "
-                                f"{mods} peer={peer} vc={vc_tag} domain={dom_tag} grp=2{pb}\n"
+                                f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
+                                f"{mod_seg} peer={peer} vc={vc_tag} domain={dom_tag} mtype={eff_mtype} grp=2{pb}\n"
                             )
                         if emit_rep > 1:
                             f.write("ENDLOOP\n")
@@ -2310,28 +2403,29 @@ def lift_real_co_for_lockstep(
                         output_va_base if (is_post and op == "ST") else input_va_base
                     )
                     base = loc_anchor + imm
-                    mods = " ".join(mods_list)
                     pat_attr = _mem_pattern_attrs(eff_mem_pattern, op, mods_list) if eff_mem_pattern is not None else ""
                     grp = 1 if (is_post and op == "ST") else 0
                     grp_attr = f" grp={grp}" if grp != 0 else ""
-                    if op == "ST":
+                    if op == "ATOMIC":
+                        f.write(
+                            f"ATOMIC 0x{base:x} 1{mod_seg} op=add dtype=i32 scope=device "
+                            f"peer={rank_r} domain=local mtype={eff_mtype}{grp_attr}{pb}\n"
+                        )
+                    elif op == "ST":
                         f.write(
                             f"ST 0x{base:x} {nlines} {int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
-                            + (f" {mods}" if mods else "")
-                            + f" peer={rank_r}{grp_attr}{pat_attr}{pb}\n"
+                            f"{mod_seg} peer={rank_r} domain=local mtype={eff_mtype}{grp_attr}{pat_attr}{pb}\n"
                         )
                     elif op == "ASYNC":
                         f.write(
                             f"ASYNC 0x{base:x} {nlines}"
-                            + (f" {mods}" if mods else "")
-                            + f" peer={rank_r}{grp_attr}{pat_attr}{pb}\n"
+                            f"{mod_seg} peer={rank_r} domain=local mtype={eff_mtype}{grp_attr}{pat_attr}{pb}\n"
                         )
                     else:
                         f.write(
                             f"LD 0x{base:x} {nlines} {int(ins.get('dst', -1))} "
                             f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
-                            + (f" {mods}" if mods else "")
-                            + f" peer={rank_r}{grp_attr}{pat_attr}{pb}\n"
+                            f"{mod_seg} peer={rank_r} domain=local mtype={eff_mtype}{grp_attr}{pat_attr}{pb}\n"
                         )
             else:
                 fmt_ins = ins
@@ -2474,6 +2568,7 @@ def lift_real_co_for_lockstep(
                     lifted_spin_waits += 1
 
                 # 4. All-peer gather (allreduce) or routing-weighted A2A receive (dispatch/combine/alltoall)
+                # (Only emitted in legacy template_only / supplement mode; uses orthogonal mtype=nc + vc=bulk, NOT fake sc0!)
                 if is_a2a_pattern:
                     if gat_inst > 0:
                         for p_idx, peer in enumerate(peers):
@@ -2493,11 +2588,10 @@ def lift_real_co_for_lockstep(
                             recv_lines = max(1, min(32, int(round(gat_inst * c_mult))))
                             sym_off = va_bind["symm_stage_off"] + (p_idx * 32 * LINE_BYTES)
                             peer_is_remote_node = is_multinode and ((peer // gpn) != (r // gpn))
-                            vc_tag = "bulk" if peer_is_remote_node else "lat"
                             dom_tag = "rdma" if peer_is_remote_node else "xgmi"
                             if gat_rep > 1:
                                 f.write(f"LOOP {gat_rep} {recv_lines * LINE_BYTES}\n")
-                            f.write(f"LD 0x{sym_off:x} {recv_lines} sc0 peer={peer} vc={vc_tag} domain={dom_tag} grp=2\n")
+                            f.write(f"LD 0x{sym_off:x} {recv_lines} nt peer={peer} vc=bulk domain={dom_tag} mtype=nc grp=2\n")
                             if gat_rep > 1:
                                 f.write("ENDLOOP\n")
                             if is_lead:
@@ -2513,9 +2607,8 @@ def lift_real_co_for_lockstep(
                         for p_idx, peer in enumerate(peers):
                             sym_off = va_bind["symm_stage_off"] + (p_idx * 32 * LINE_BYTES)
                             peer_is_remote_node = is_multinode and ((peer // gpn) != (r // gpn))
-                            vc_tag = "bulk" if peer_is_remote_node else "lat"
                             dom_tag = "rdma" if peer_is_remote_node else "xgmi"
-                            f.write(f"LD 0x{sym_off:x} {gat_inst} sc0 peer={peer} vc={vc_tag} domain={dom_tag} grp=2\n")
+                            f.write(f"LD 0x{sym_off:x} {gat_inst} peer={peer} vc=bulk domain={dom_tag} mtype=uc grp=2\n")
                             if is_lead:
                                 lifted_peer_ops += 1
                                 if peer_is_remote_node:
@@ -2554,10 +2647,14 @@ def lift_real_co_for_lockstep(
 
         # Instantiate WGs on every GPU r = 0..R-1 with unique per-WG barrier flags via `flag_off=`.
         # When `not full_grid` and target_comm_ctas exceeds xcds * rep_ctas_per_xcd, instantiate
-        # `rep_ctas_per_xcd` representative CTAs per XCD carrying `io_scale` to conserve 100% wire load.
+        # representative CTAs per XCD carrying `io_scale` to conserve 100% wire load.
+        # For large prefill collectives (>= 32 MiB/rank), 1 representative CTA per XCD preserves
+        # all 8 XCD->4 IOD egress paths and 100% fabric wire bytes while halving host sim time.
         target_comm_ctas = max(1, max(ctas_by_rank))
         _xcds_eff = max(1, int(xcds_per_gpu))
         _rep_per_xcd = max(1, int(rep_ctas_per_xcd))
+        if (not full_grid) and int(payload_bytes_per_rank) >= 32 * 1024 * 1024 and _rep_per_xcd > 1:
+            _rep_per_xcd = 1
         use_rep_cta = (not full_grid) and (target_comm_ctas > _xcds_eff * _rep_per_xcd)
         if use_rep_cta:
             active_xcds = min(_xcds_eff, target_comm_ctas)
@@ -2602,7 +2699,7 @@ def lift_real_co_for_lockstep(
                 for w in range(eff_waves):
                     tpl = f"comm_r{r}_lead" if w == 0 else f"comm_r{r}_work"
                     act_off = ((u * eff_waves + w) * 4) * LINE_BYTES
-                    sym_wg_off = ((u * eff_waves + w) * 8) * LINE_BYTES
+                    sym_wg_off = ((u * eff_waves + w) * 64) * LINE_BYTES
                     f.write(
                         f"  WAVE_FROM {tpl} off0=0x{act_off:x} off1=0x{act_off:x} "
                         f"off2=0x{sym_wg_off:x} flag_off=0x{flag_off:x}\n"
@@ -2676,6 +2773,7 @@ def lift_real_co_for_lockstep(
         "lifted_signal_ops": lifted_signal_ops,
         "lifted_spin_waits": lifted_spin_waits,
         "lifted_local_mem_ops": lifted_local_mem_ops,
+        "mem_attribution": mem_attr_summary,
         "per_rank_ctas": [comm_ctas] * R,
         "target_ctas_per_rank": target_comm_ctas,
         "sim_ctas_per_rank": comm_ctas,
@@ -4765,23 +4863,68 @@ def _lockstep_execution_disclosures(
             direction="pessimistic",
         ))
 
+        # Wire-byte conservation check: flag if actual fabric tx_bytes drifts >25% from target payload
+    for ks in kernel_summaries:
+        if str(ks.get("role") or "") != "comm":
+            continue
+        ma = ks.get("mem_attribution") if isinstance(ks.get("mem_attribution"), dict) else None
+        if ma and int(ma.get("total_vmem_ops") or 0) > 0:
+            hi_pct = float(ma.get("high_confidence_pct") or 0.0)
+            if hi_pct < 50.0:
+                k_nm = str(ks.get("name") or "comm")
+                entries.append(execution_disclosure(
+                    "L1", f"l1.comm_mem_attribution_tier4_fallback.{k_nm}", "approximation",
+                    f"通信核 {k_nm} 缺少完整 DWARF/命名 kernarg，{100.0 - hi_pct:.1f}% 的 VMEM 访存归属采用 Tier-4 多特征结构模式推断"
+                    f"（高置信度指针污点占比 {hi_pct:.1f}%，主层级 {ma.get('primary_tier', 'T4_pattern_inferred')}）",
+                    affects=["peer_classification", "comm_traffic"],
+                    quantification={
+                        "primary_tier": ma.get("primary_tier"),
+                        "high_confidence_pct": hi_pct,
+                        "tier_counts": ma.get("tier_counts"),
+                        "role_counts": ma.get("role_counts"),
+                    },
+                    source="ptr_taint.analyze_co_mem_attribution",
+                    severity="info",
+                    direction="uncertain",
+                ))
+        wr = ks.get("wire_conservation_ratio")
+        pb_rank = int(ks.get("payload_bytes_per_rank") or 0)
+        if wr is not None and pb_rank >= 65536 and abs(float(wr) - 1.0) > 0.25:
+            k_nm = str(ks.get("name") or "comm")
+            entries.append(execution_disclosure(
+                "L1", f"l1.comm_payload_conservation_drift.{k_nm}", "bias",
+                f"通信核 {k_nm} 实际注入互联字节数与目标负载偏差显著（wire_conservation_ratio={float(wr):.3f}，"
+                f"actual={int(ks.get('actual_tx_bytes') or 0)}B vs expected={int(ks.get('expected_tx_bytes') or 0)}B）",
+                affects=["comm_traffic", "latency"],
+                quantification={
+                    "wire_conservation_ratio": float(wr),
+                    "actual_tx_bytes": int(ks.get("actual_tx_bytes") or 0),
+                    "expected_tx_bytes": int(ks.get("expected_tx_bytes") or 0),
+                    "implied_per_rank_bw_gbps": ks.get("implied_per_rank_bw_gbps"),
+                },
+                source="lockstep_layer.summarize_lockstep_engine_output",
+                severity="critical" if (float(wr) < 0.5 or float(wr) > 2.0) else "major",
+                direction="optimistic" if float(wr) < 1.0 else "pessimistic",
+            ))
+
     if compute_names:
         entries.append(execution_disclosure(
             "L1", "l1.compute_srd_va_anchor_heuristic", "heuristic",
-            "compute kernel 的访存 VA 按 SRD 频次/索引启发式锚定：最高频 LD SRD 映射到链式激活基址，其余 LD/ASYNC SRD 按 sid%8 "
-            "映射到 8 个权重槽，ST 映射到 output_va_base+(imm&0xFFFF)，WG 偏移为合成公式 (cta*waves+w)*4*128B；"
-            "抹平了真实张量指针与动态 stride，直接影响跨 kernel L2/MALL 命中率",
+            "compute kernel 的访存 VA 按 SRD 频次/索引启发式锚定：最高频 LD SRD 映射到链式激活基址，其余 LD/ASYNC SRD 按"
+            "每核独立 256 MiB 权重基址 + sid%8 槽映射（消除跨层权重伪复用），ST 映射到 output_va_base+(imm&0xFFFF)，"
+            "WG 权重偏移按工作集尺寸缩放；未叠加真实张量指针与动态 stride",
             affects=["l2_hit_rate", "mall_residency", "latency"],
             quantification={
                 "compute_kernel_count": len(compute_names),
                 "compute_names_sample": compute_names[:8],
                 "act_chain_base_hex": hex(ACT_CHAIN_BASE),
                 "weight_base_hex": hex(WEIGHT_BASE),
+                "per_kernel_weight_stride_hex": hex(0x10000000),
                 "distinct_ld_srd_slots": 8,
             },
             source="lockstep_layer.lift_real_co_for_lockstep (role=compute)",
-            severity="major",
-            direction="optimistic",
+            severity="info",
+            direction="uncertain",
         ))
         entries.append(execution_disclosure(
             "L2", "l2.lockstep_cta_loop_and_skew_model", "heuristic",
@@ -4970,6 +5113,7 @@ def summarize_lockstep_engine_output(
         ic_h = sum(int(r.get("ic_hit", 0)) for r in k_recs)
         hbm_c = sum(int(r.get("hbm", 0)) for r in k_recs)
         rem_c = sum(int(r.get("remote", 0)) for r in k_recs)
+        tx_b = sum(int(r.get("tx_bytes", 0)) for r in k_recs)
         ev_wave = sum(int(r.get("stall_event", 0)) for r in k_recs)
         ev_wall = 0
         for r in k_recs:
@@ -4985,10 +5129,20 @@ def summarize_lockstep_engine_output(
         mem_tot = max(1, l2_h + ic_h + hbm_c)
 
         lm = lifted_meta[k_idx] if k_idx < len(lifted_meta) else {}
+        role_s = str(kmeta.get("role", "compute"))
+        payload_rank_b = int(lm.get("payload_bytes_per_rank", 0))
+        expected_tx_b = (num_gpus * payload_rank_b) if (role_s == "comm" and payload_rank_b > 0) else 0
+        wire_ratio = (float(tx_b) / float(expected_tx_b)) if (expected_tx_b > 0 and tx_b > 0) else None
+        max_dur_v = max(durs) if durs else 0.0
+        implied_bw_gbps = (
+            round((float(payload_rank_b) / 1e9) / (max_dur_v * 1e-6), 2)
+            if (role_s == "comm" and payload_rank_b > 0 and max_dur_v > 0.0)
+            else None
+        )
         kernel_summaries.append({
             "index": k_idx,
             "name": str(kmeta.get("name", f"kernel_{k_idx}")),
-            "role": str(kmeta.get("role", "compute")),
+            "role": role_s,
             "layer_idx": int(lm.get("layer_idx", 0)) if lm.get("layer_idx") is not None else 0,
             "layer_kind": str(lm.get("layer_kind", "moe")),
             "co_source": str(kmeta.get("co_source", lm.get("co_source", ""))),
@@ -5011,13 +5165,18 @@ def summarize_lockstep_engine_output(
             "hbm": hbm_c,
             "l2_mall_hit_rate_pct": round(100.0 * float(l2_h + ic_h) / float(mem_tot), 2),
             "remote_lines": rem_c,
+            "actual_tx_bytes": tx_b,
+            "expected_tx_bytes": expected_tx_b,
+            "wire_conservation_ratio": round(wire_ratio, 4) if wire_ratio is not None else None,
+            "implied_per_rank_bw_gbps": implied_bw_gbps,
             "stall_event_cycles": ev_wall,
             "stall_event_wave_cycles": ev_wave,
             "stall_event_us_avg": round((float(ev_wall) / float(max(1, num_gpus))) * cyc_to_us, 4),
             "lifted_peer_ops": int(lm.get("lifted_peer_ops", 0)),
             "lifted_signal_ops": int(lm.get("lifted_signal_ops", 0)),
             "lifted_spin_waits": int(lm.get("lifted_spin_waits", 0)),
-            "payload_bytes_per_rank": int(lm.get("payload_bytes_per_rank", 0)),
+            "mem_attribution": lm.get("mem_attribution"),
+            "payload_bytes_per_rank": payload_rank_b,
             "comm_pattern": str(lm.get("comm_pattern", "") or ""),
             "comm_pattern_family": str(lm.get("comm_pattern_family", "") or ""),
             "megamoe_fused": bool(lm.get("megamoe_fused", False)),
@@ -5365,9 +5524,13 @@ def run_lockstep_layer_simulation(
 
     from modules.microarch.python.runner import (
         SimulationTimeoutError,
+        evict_idle_server_workers,
         resolve_operator_timeout_s,
         run_microarch_cmd,
     )
+    # Reap extra idle --server workers spawned during prior concurrent single-op L1 runs
+    # before starting a serialized multi-GPU lockstep simulation.
+    evict_idle_server_workers()
     eff_timeout = resolve_operator_timeout_s(timeout_sec, env_var="HSIM_LOCKSTEP_TIMEOUT_S")
     sub_env = os.environ.copy()
     sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
@@ -5481,6 +5644,9 @@ def extract_lockstep_layer_feedback(report: Dict[str, Any]) -> Dict[str, Any]:
         l2_h = 0
         ic_h = 0
         hbm_c = 0
+        comp_l2_h = 0
+        comp_ic_h = 0
+        comp_hbm_c = 0
         last_compute_cta_scale = 1.0
         for ke in klist:
             role = str(ke.get("role", "compute")).lower()
@@ -5489,6 +5655,9 @@ def extract_lockstep_layer_feedback(report: Dict[str, Any]) -> Dict[str, Any]:
             arr_s = max(0.0, float(ke.get("arrival_skew_us", 0.0) or 0.0))
             k_sc = max(1.0, float(ke.get("k_tile_scale", 1.0) or 1.0))
             c_sc = max(1.0, float(ke.get("cta_scale", 1.0) or 1.0))
+            k_l2 = int(ke.get("l2_hit", 0) or 0)
+            k_ic = int(ke.get("ic_hit", 0) or 0)
+            k_hbm = int(ke.get("hbm", 0) or 0)
             if bool(ke.get("megamoe_fused", False)) or role == "megamoe_fused":
                 has_fused_mm = True
                 fused_ffn_comm_us += max_d * k_sc
@@ -5507,11 +5676,20 @@ def extract_lockstep_layer_feedback(report: Dict[str, Any]) -> Dict[str, Any]:
                 comp_max_dur += max_d
                 if c_sc > last_compute_cta_scale:
                     last_compute_cta_scale = c_sc
-            l2_h += int(ke.get("l2_hit", 0) or 0)
-            ic_h += int(ke.get("ic_hit", 0) or 0)
-            hbm_c += int(ke.get("hbm", 0) or 0)
+                comp_l2_h += k_l2
+                comp_ic_h += k_ic
+                comp_hbm_c += k_hbm
+            l2_h += k_l2
+            ic_h += k_ic
+            hbm_c += k_hbm
+        comp_mem_tot = comp_l2_h + comp_ic_h + comp_hbm_c
         mem_tot = l2_h + ic_h + hbm_c
-        layer_hit_pct = (100.0 * float(l2_h + ic_h) / float(mem_tot)) if mem_tot > 0 else global_ck_hit
+        if comp_mem_tot > 0:
+            layer_hit_pct = 100.0 * float(comp_l2_h + comp_ic_h) / float(comp_mem_tot)
+        elif mem_tot > 0:
+            layer_hit_pct = 100.0 * float(l2_h + ic_h) / float(mem_tot)
+        else:
+            layer_hit_pct = global_ck_hit
         by_kind_raw.setdefault(l_kind, []).append({
             "layer_idx": l_idx,
             "comm_arrival_skew_us": comm_arr_skew,

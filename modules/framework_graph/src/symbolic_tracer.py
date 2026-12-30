@@ -682,6 +682,8 @@ def run_sglang_deepseek_symbolic_trace(
     shared_expert_alt_stream = bool(params.get("shared_expert_alt_stream", False))
     eplb_enabled = bool(params.get("eplb_enabled", False))
     a2a_name = str(params.get("moe_a2a_backend") or "none").lower()
+    kv_cache_dtype_str = str(params.get("kv_cache_dtype") or "auto").lower().strip()
+    kv_bpe = float(params.get("kv_bpe") or 1.0)
 
     if ep > 1 and cfg["n_routed_experts"] % ep != 0:
         raise ValueError(f"n_routed_experts={cfg['n_routed_experts']} not divisible by ep={ep}")
@@ -689,6 +691,10 @@ def run_sglang_deepseek_symbolic_trace(
         raise ValueError(f"num_attention_heads={cfg['num_attention_heads']} not divisible by attn_tp={attn_tp}")
 
     BF16, FP32, FNUZ = "bf16", "fp32", fp8_dtype
+    use_fp8_kv = kv_cache_dtype_str.startswith("fp8") or (
+        kv_cache_dtype_str in ("", "auto") and kv_bpe <= 1.0
+    )
+    kv_sym_dtype = FNUZ if use_fp8_kv else BF16
     H = cfg["hidden_size"]
     heads_local = cfg["num_attention_heads"] // max(1, attn_tp)
     q_lora, kv_lora = cfg["q_lora_rank"], cfg["kv_lora_rank"]
@@ -1263,7 +1269,7 @@ def run_sglang_deepseek_symbolic_trace(
                     kv_a_layernorm=_make_norm("kv_a_layernorm", kv_lora),
                     kv_b_proj=_fp8_linear("kv_b_proj", heads_local * (nope + vdim)),
                     current_attention_backend="aiter",
-                    kv_cache_dtype="auto",
+                    kv_cache_dtype=("fp8_e4m3" if use_fp8_kv else "auto"),
                     should_run_indexer=no,
                 )
                 for fn_name in (
@@ -1344,7 +1350,10 @@ def run_sglang_deepseek_symbolic_trace(
                 return at
 
             def _set_kv(*a: Any) -> None:
-                _log("data", "kv_pool.set_kv_buffer(index_put)", [a[2]], [])
+                kv_t = a[2]
+                if isinstance(kv_t, T) and use_fp8_kv and kv_t.dtype != kv_sym_dtype:
+                    kv_t = T(*kv_t.shape, dtype=kv_sym_dtype)
+                _log("data", "kv_pool.set_kv_buffer(index_put)", [kv_t], [kv_t])
 
             meta = {
                 n: None
@@ -1357,7 +1366,7 @@ def run_sglang_deepseek_symbolic_trace(
             attn_backend = NS(
                 prefill_attention_backend_str=None,
                 decode_attention_backend_str=None,
-                kv_cache_dtype=BF16,
+                kv_cache_dtype=kv_sym_dtype,
                 kv_cache_is_vectorized_5d=False,
                 use_triton_unified_attention=False,
                 use_mla=True,
@@ -1368,15 +1377,15 @@ def run_sglang_deepseek_symbolic_trace(
                 num_head_padded=heads_local,
                 input_dtype=BF16,
                 page_size=1,
-                k_scale=None,
-                v_scale=None,
-                _use_fused_fp8_kv_write=no,
+                k_scale=(T(1, dtype=FP32) if use_fp8_kv else None),
+                v_scale=(T(1, dtype=FP32) if use_fp8_kv else None),
+                _use_fused_fp8_kv_write=(lambda *a, **kw: use_fp8_kv),
                 forward_metadata=NS(max_q_len=1, max_kv_len=1, **meta),
                 token_to_kv_pool=NS(
                     set_kv_buffer=_set_kv,
                     set_mla_kv_buffer=_set_kv,
-                    get_key_buffer=lambda i: T(1 << 16, kv_lora + rope),
-                    get_value_buffer=lambda i: T(1 << 16, kv_lora),
+                    get_key_buffer=lambda i: T(1 << 16, kv_lora + rope, dtype=kv_sym_dtype),
+                    get_value_buffer=lambda i: T(1 << 16, kv_lora, dtype=kv_sym_dtype),
                 ),
             )
             ab_file, ab_cls = "layers/attention/aiter_backend.py", "AiterAttnBackend."

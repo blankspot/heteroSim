@@ -2011,7 +2011,19 @@ class HeteroSimStepOracle:
             if self.profile.get("aiter_fmoe_block_m"):
                 fm = int(self.profile["aiter_fmoe_block_m"])
             m_tiles_exp = max(1, int(math.ceil(eff_tok_per_exp / float(fm))))
-            fmoe_co = self._select_fmoe_co(moe_prec, stage=1)
+            kl_tbl = getattr(self.cache, "kernel_lock", None)
+            lk_phase = "prefill" if (pf_tok_rank > 0 and dec_seqs_rank == 0) else "decode"
+            s1_lk = (
+                kl_tbl.lookup("aiter_fmoe_fp8_stage1", phase=lk_phase, m_tokens=max(1, int(M_a)))
+                if (kl_tbl is not None and hasattr(kl_tbl, "lookup"))
+                else None
+            )
+            s1_co_ov = (
+                s1_lk.primary_kernel.co_path
+                if (s1_lk is not None and s1_lk.primary_kernel and s1_lk.primary_kernel.co_path)
+                else ""
+            )
+            fmoe_co = self._select_fmoe_co(moe_prec, stage=1, co_override=s1_co_ov)
             bn_co = os.path.basename(fmoe_co).lower()
             fused_gu = bool(g.get("fmoe_s1_fused_gu", True)) and ("g1u0" not in bn_co) and ("g1u1" in bn_co or "subgu" in bn_co)
             fmoe_ctas_s1, _ = compute_moe_stage1_ctas(
@@ -2042,13 +2054,26 @@ class HeteroSimStepOracle:
                 sharing_mode="moe-decode", grid_dim=(m_tiles_exp, active_exp_local, 1), op_meta=s1_meta
             )["us"]
 
-            if self.profile.get("aiter_fmoe_2stage", g.get("fmoe_2stage", True)):
+            _locked_1stage_mix = bool(
+                s1_lk is not None and isinstance(s1_lk.dispatch, dict) and s1_lk.dispatch.get("run_1stage")
+            )
+            if (not _locked_1stage_mix) and self.profile.get("aiter_fmoe_2stage", g.get("fmoe_2stage", True)):
                 s2m, s2n, s2k = g.get("fmoe_s2_tile", (32, 128, 128))
                 m_tiles_s2 = max(1, int(math.ceil(eff_tok_per_exp / float(s2m))))
                 n_tiles_s2 = max(1, int(math.ceil(H / float(s2n))))
                 fmoe_ctas_s2 = active_exp_local * m_tiles_s2 * n_tiles_s2
                 fmoe_k_s2 = max(1, int(math.ceil(moe_inter_local / float(s2k))))
-                s2_co = self._select_fmoe_co(moe_prec, stage=2)
+                s2_lk = (
+                    kl_tbl.lookup("aiter_fmoe_fp8_stage2", phase=lk_phase, m_tokens=max(1, int(M_a)))
+                    if (kl_tbl is not None and hasattr(kl_tbl, "lookup"))
+                    else None
+                )
+                s2_co_ov = (
+                    s2_lk.primary_kernel.co_path
+                    if (s2_lk is not None and s2_lk.primary_kernel and s2_lk.primary_kernel.co_path)
+                    else ""
+                )
+                s2_co = self._select_fmoe_co(moe_prec, stage=2, co_override=s2_co_ov)
                 s2_meta = {
                     "op_type": "fmoe",
                     "stage": 2,
@@ -2078,7 +2103,7 @@ class HeteroSimStepOracle:
         mori_quant = self.profile.get("mori_quant", "fp8-blockwise")
         act_bytes = M_a * H * 2
         kv_vec = m["kv_compressed"] if m["attn_type"] == "mla" else (2 * max(1, m["n_kv_heads"] // attn_tp) * m["head_dim"])
-        kv_append_bytes = M_a * kv_vec * 2
+        kv_append_bytes = int(round(M_a * kv_vec * kv_bpe))
         disabled_ops = {str(x).strip().lower() for x in (self.profile.get("disabled_custom_ops") or [])}
         unfused_nq = ("-rms_norm" in disabled_ops) or ("-quant_fp8" in disabled_ops) or (self.profile.get("custom_quant_fp8") is False)
         rmsnorm_mult = 1.0 if (self.is_tp and self.profile.get("fused_allreduce_rmsnorm", False) and "-rms_norm" not in disabled_ops) else 2.0

@@ -1709,7 +1709,6 @@ def parse_co_file(co_path, loop_iters=8, is_allreduce=False, cfg_mode=False,
                 p_off = ((peer_rr % 7) + 1) if is_allreduce else 0
                 if is_allreduce:
                     peer_rr += 1
-                    if "sc0" not in mods: mods.append("sc0")
                 ops.append({"op": "LD", "nlines": nl, "dst": vdst, "s0": vaddr, "s1": -1,
                             "dw": ld_dw, "mods": mods, "srd_id": srd_id, "imm_off": eff_off, "peer_off": p_off})
                 summary["LD"] += 1
@@ -1772,7 +1771,6 @@ def parse_co_file(co_path, loop_iters=8, is_allreduce=False, cfg_mode=False,
                 p_off = ((peer_rr % 7) + 1) if is_allreduce else 0
                 if is_allreduce:
                     peer_rr += 1
-                    if "sc0" not in mods: mods.append("sc0")
                 ops.append({"op": "LD", "nlines": nl, "dst": vdata, "s0": vaddr_reg, "s1": -1,
                             "dw": ld_dw, "mods": mods, "srd_id": srd_id, "imm_off": eff_off, "peer_off": p_off})
                 if vaddr_reg >= 0: summary["raw_edges"] += 1

@@ -269,6 +269,7 @@ def annotate_cfg_with_comm_ir(
     max_annotations: int = 240,
     block_ops_map: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     hsaco_meta: Optional[Dict[str, Any]] = None,
+    mem_attribution: Optional[Dict[int, Any]] = None,
 ) -> Dict[str, Any]:
     """Build S3 Communication IR annotations and validation diagnostics on decoded CFG blocks."""
     from .hsaco_meta import summarize_hsaco_meta
@@ -490,11 +491,42 @@ def annotate_cfg_with_comm_ir(
                     )
 
             elif op in ("LD", "ST", "ASYNC"):
-                # Determine whether this memory op targets peer symmetric heap or local HBM.
-                # When HSACO kernarg metadata is available, require coherent modifiers (sc0/sc1)
-                # or explicit peer/flag kernarg presence instead of blindly classifying every op as peer.
+                # Orthogonal pointer-provenance classification (ptr_taint Tier 1..4) when available;
+                # never conflates ISA sc0/sc1 cache modifiers with cross-GPU peer topology!
+                ins_pc = ins.get("pc")
+                pc_int = None
+                if ins_pc is not None:
+                    try:
+                        pc_int = int(ins_pc, 0) if isinstance(ins_pc, str) else int(ins_pc)
+                    except (TypeError, ValueError):
+                        pc_int = None
+                attr_obj = (
+                    mem_attribution.get(pc_int)
+                    if (isinstance(mem_attribution, dict) and pc_int is not None)
+                    else None
+                )
                 is_peer_op = False
-                if is_comm_kernel:
+                is_sig_store = False
+                attr_buf_id = ""
+                attr_addr_class = ""
+                attr_mtype = ""
+                attr_tier = ""
+                attr_conf = ""
+                if attr_obj is not None:
+                    is_peer_op = bool(attr_obj.is_peer)
+                    is_sig_store = bool(attr_obj.is_peer_sync)
+                    attr_buf_id = (
+                        "flag_region" if attr_obj.region_role == "flag_sync"
+                        else ("ring_buffer" if attr_obj.region_role == "ring_buf" else "symmetric_heap")
+                    )
+                    attr_addr_class = (
+                        "sync_var" if attr_obj.region_role == "flag_sync"
+                        else ("ring_data" if attr_obj.region_role == "ring_buf" else ("peer" if is_peer_op else "local"))
+                    )
+                    attr_mtype = str(attr_obj.pte_mtype or "")
+                    attr_tier = str(attr_obj.tier or "")
+                    attr_conf = str(attr_obj.confidence or "")
+                elif is_comm_kernel:
                     has_coh = ("sc1" in mods) or ("sc0" in mods)
                     if has_meta:
                         is_peer_op = has_coh or (op == "ST" and meta_has_peer_args and "nt" not in mods)
@@ -502,7 +534,8 @@ def annotate_cfg_with_comm_ir(
                         is_peer_op = has_coh or op == "ST" or family in ("custom_allreduce", "mori_ep")
 
                 if is_peer_op:
-                    is_sig_store = op == "ST" and ("sc1" in mods) and nlines <= 2
+                    if attr_obj is None:
+                        is_sig_store = op == "ST" and ("sc1" in mods) and nlines <= 2
                     if is_sig_store:
                         prim = "put_signal"
                         req_kind = "ack_write"
@@ -526,7 +559,7 @@ def annotate_cfg_with_comm_ir(
                             else ("flat_va_arith" if family == "mori_ep" else "srd_buffer_desc")
                         )
                     )
-                    buf_id = (
+                    buf_id = attr_buf_id or (
                         "flag_region"
                         if is_sig_store
                         else ("ring_buffer" if family == "rocm_deepep" else "symmetric_heap")
@@ -548,7 +581,7 @@ def annotate_cfg_with_comm_ir(
                                 opcode=op,
                                 primitive=prim,
                                 buffer_id=buf_id,
-                                addr_class="sync_var" if is_sig_store else ("ring_data" if family == "rocm_deepep" else "peer"),
+                                addr_class=attr_addr_class or ("sync_var" if is_sig_store else ("ring_data" if family == "rocm_deepep" else "peer")),
                                 access_pattern={
                                     "kind": "flag_write" if is_sig_store else "affine_stream",
                                     "ptr_form": ptr_form,
@@ -560,7 +593,7 @@ def annotate_cfg_with_comm_ir(
                                 sync_id=f"(flag_region, rank=peer, idx=sig_{bid}_{op_idx})" if is_sig_store else "",
                                 req_kind=req_kind,
                                 scope="system" if "sc1" in mods else ("agent" if "sc0" in mods else "workgroup"),
-                                mem_type="fine_grained" if is_sig_store else ("uncached" if cache_policy == "write_through" else mem_type),
+                                mem_type=attr_mtype or ("fine_grained" if is_sig_store else ("uncached" if cache_policy == "write_through" else mem_type)),
                                 cache_policy=cache_policy,
                                 transport=norm_transport,
                                 coop_scope="wave" if op != "ST" else ("workgroup" if family == "mori_ep" else "wave"),
@@ -569,8 +602,8 @@ def annotate_cfg_with_comm_ir(
                                 epoch_enabled=family == "aiter_megamoe",
                                 xcc_id_read=family == "aiter_megamoe",
                                 tag=f"{family}:{prim}",
-                                provenance=provenance,
-                                confidence=base_confidence,
+                                provenance=attr_tier or provenance,
+                                confidence=attr_conf or base_confidence,
                                 bytes_per_wave=nbytes,
                                 vc=classify_comm_vc(
                                     transport=norm_transport,
@@ -586,8 +619,19 @@ def annotate_cfg_with_comm_ir(
                             )
                         )
                 else:
-                    # Local HBM/L2 memory op — check Principle 3 unresolved guard in comm kernels
-                    if is_comm_kernel and not has_dwarf and "srd=0" in detail and op == "LD":
+                    # Local HBM/L2 memory op — check Principle 3 unresolved guard in comm kernels.
+                    # When orthogonal pointer attribution (`attr_obj`) resolved this PC, trust its
+                    # classification and flag unresolved only if `region_role == "unresolved"`.
+                    if attr_obj is not None:
+                        if attr_obj.region_role == "unresolved":
+                            unresolved_mem_ops.append({
+                                "block_id": bid,
+                                "op_index": op_idx,
+                                "opcode": op,
+                                "detail": detail,
+                                "reason": f"Unresolved memory op at pc={hex(attr_obj.pc)} (tier={attr_obj.tier}).",
+                            })
+                    elif is_comm_kernel and not has_dwarf and "srd=0" in detail and op == "LD":
                         unresolved_mem_ops.append({
                             "block_id": bid,
                             "op_index": op_idx,

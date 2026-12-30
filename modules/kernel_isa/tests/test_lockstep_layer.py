@@ -595,11 +595,12 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
             self.assertEqual(chk["plan_id"], "whole_binary_cfg_v1")
             self.assertEqual(chk["dropped_branch_ops"], 0)
             self.assertTrue(chk["ok"])
-            # MORI dispatch decodes 8 spin-CBRs but only 3 are folded wait_until CBRs:
-            # the binder must replace exactly those 3, keeping 5 real spin loops intact.
-            self.assertEqual(len(chk["sync_structure"]["spin_cbrs"]), 8)
+            # Without legacy fake sc0 injection onto plain LDs, MORI dispatch decodes strictly
+            # the 3 genuine folded wait_until spin-CBRs (0 false data-copy-loop spins):
+            # the binder replaces all 3 real barrier waits cleanly.
+            self.assertEqual(len(chk["sync_structure"]["spin_cbrs"]), 3)
             self.assertEqual(chk["replaced_spin_cbrs"], 3)
-            self.assertEqual(len(chk["unmatched_spin_cbrs"]), 5)
+            self.assertEqual(len(chk["unmatched_spin_cbrs"]), 0)
             self.assertEqual(chk["wait_binding_source"], "comm_ir.folded_waits->block_pc")
             self.assertTrue(
                 all(b.get("source") == "comm_ir.folded_waits->block_pc" for b in chk["spin_wait_bindings"])
@@ -914,7 +915,7 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
             with open(out, "r", encoding="utf-8") as f:
                 txt = f.read()
             seg = re.search(r"TEMPLATE comm_r0_lead\n(.*?)ENDTEMPLATE", txt, re.S).group(1)
-            recv = {int(peer): int(n) for n, peer in re.findall(r"^LD 0x\S+ (\d+) sc0 peer=(\d+)", seg, re.M)}
+            recv = {int(peer): int(n) for n, peer in re.findall(r"^LD 0x\S+ (\d+) (?:sc0|nt) peer=(\d+)", seg, re.M)}
             send = {int(peer): int(n) for n, peer in re.findall(r"^ST 0x\S+ (\d+) \S+ peer=(\d+)", seg, re.M)}
             # Hot outgoing peer (1) gets the largest publish, hot incoming peer (3) the largest receive.
             self.assertGreater(send[1], send[2])
@@ -1040,18 +1041,16 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
             )
             chk = meta["binding_check"]
             cls_map = chk["sync_structure"]["unmatched_spin_classifications"]
-            self.assertEqual(len(cls_map), 5)
-            self.assertTrue(all(v == "data_copy_loop" for v in cls_map.values()), cls_map)
+            # Orthogonal pointer attribution removes fake sc0 injection onto plain data-copy LDs,
+            # eliminating the 5 false unmatched data-copy-loop spin CBRs completely.
+            self.assertEqual(len(cls_map), 0)
+            self.assertEqual(chk["replaced_spin_cbrs"], 3)
             disc = _lockstep_execution_disclosures(
                 [{"name": "mori_d", "role": "comm", "co_source": meta["co_source"], "binding_check": chk}],
                 [meta], phase="decode", num_gpus=8,
             )
             by_code = {e["code"]: e for e in disc["entries"]}
-            self.assertIn("l1.unmatched_spin_cbrs.mori_d", by_code)
-            e = by_code["l1.unmatched_spin_cbrs.mori_d"]
-            self.assertEqual(e["kind"], "approximation")
-            self.assertEqual(e["quantification"]["unexplained_poll_count"], 0)
-            self.assertEqual(e["quantification"]["data_copy_loop_count"], 5)
+            self.assertNotIn("l1.unmatched_spin_cbrs.mori_d", by_code)
 
     @unittest.skipUnless(os.path.isdir(os.path.join(
         os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),

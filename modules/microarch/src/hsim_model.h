@@ -58,6 +58,24 @@ enum MemFlags : uint8_t {
   MEM_NT   = 1u << 2,  // Non-Temporal: bypass L1 + streaming immediate-evict in L2 & MALL
   MEM_PARTIAL = 1u << 3,  // Partial-line store (strided or masked EXEC): requires L2 RMW
 };
+
+// Orthogonal AMD CDNA3/CDNA4 Page Table Entry (PTE) Memory Type (bits 4..6 of flags, zero ABI overhead).
+// Decouples physical memory caching/coherence domain from untouched ISA modifiers (sc0/sc1/nt).
+enum MemMtype : uint8_t {
+  MTYPE_AUTO = 0u,  // Legacy default (local WB, remote NC)
+  MTYPE_RW   = 1u,  // Local Read-Write (coarse-grain write-back cacheable)
+  MTYPE_CC   = 2u,  // Local Cache-Coherent (fine-grain write-through, bypass L1, NEVER remote)
+  MTYPE_NC   = 3u,  // Remote Non-Coherent (coarse-grain P2P, cacheable in remote MALL unless NT)
+  MTYPE_UC   = 4u,  // Remote/Sync Uncached (fine-grain bypass L1, local L2, AND remote MALL)
+};
+static constexpr uint8_t MEM_MTYPE_SHIFT = 4u;
+static constexpr uint8_t MEM_MTYPE_MASK  = 0x70u;
+HSIM_HD inline MemMtype mem_mtype(uint8_t flags) {
+  return (MemMtype)((flags & MEM_MTYPE_MASK) >> MEM_MTYPE_SHIFT);
+}
+HSIM_HD inline uint8_t pack_mtype(uint8_t flags, MemMtype mt) {
+  return (uint8_t)((flags & ~MEM_MTYPE_MASK) | (((uint8_t)mt & 0x7u) << MEM_MTYPE_SHIFT));
+}
 inline uint32_t mem_aux(uint32_t line_stride = 1u, uint8_t flags = MEM_NONE,
                         uint8_t pat = PAT_COALESCED, uint8_t gather_k = 0u) {
   return (line_stride & 0xFFFFu)
@@ -349,6 +367,7 @@ struct AddrRegion {
   uint64_t base = 0;
   uint64_t size = 0;
   uint8_t domain = DOM_AUTO;
+  uint8_t mtype = MTYPE_AUTO;
   int16_t gpu = -1;
 };
 
@@ -1480,6 +1499,14 @@ HSIM_HD inline void stage_segment(const Config& c, int s, const DevState& d, Mem
         }
         const size_t ic_base = ic_set_slot(c, r) * (size_t)c.ic_ways;
         const uint64_t xcd_bit = 1ull << ((r.cu / (uint32_t)c.cu_per_xcd) % 64u);
+        const MemMtype mt = mem_mtype(r.flags);
+        // Orthogonal PTE MTYPE=UC (Uncached remote fine-grain / sync flags): bypass remote MALL
+        // cache allocation & hit lookup, traversing straight to remote HBM/IF (no false 97% MALL hits).
+        if (mt == MTYPE_UC) {
+          r.t = st + (uint32_t)c.ic_lat;
+          r.stage = ST_HBM;
+          break;
+        }
         if (h) {
           const int hw = (int)(h - set);
           uint32_t dir_pen = 0u;
