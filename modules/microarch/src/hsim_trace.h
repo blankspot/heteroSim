@@ -45,7 +45,8 @@ inline bool apply_cycle_attr(Inst& ins, const std::string& s) {
   if (s.rfind("s3w=", 0) == 0)  { ins.src3_w = (uint8_t)std::max(1, std::min(32, parse_i32(s.substr(4)))); return true; }
   if (s.rfind("bytes=", 0) == 0){ ins.inst_bytes = (uint8_t)std::max(4, std::min(16, parse_i32(s.substr(6)))); return true; }
   if (s.rfind("pc=", 0) == 0)   { ins.byte_pc = (uint32_t)parse_u64(s.substr(3)); return true; }
-  if (s.rfind("div=", 0) == 0)  { if (parse_i32(s.substr(4))) ins.exec_flags |= 1u; return true; }
+  if (s.rfind("div=", 0) == 0)     { if (parse_i32(s.substr(4))) ins.exec_flags |= EXEC_DIV; return true; }
+  if (s.rfind("uniform=", 0) == 0) { if (parse_i32(s.substr(8))) ins.exec_flags |= EXEC_WG_UNIFORM; return true; }
   return false;
 }
 
@@ -115,6 +116,18 @@ inline MemMtype parse_mem_mtype(const std::string& s) {
   return MTYPE_AUTO;
 }
 
+inline uint8_t parse_mem_class(const std::string& s) {
+  if (s == "act" || s == "local_act" || s == "0") return MC_ACT;
+  if (s == "weight" || s == "local_weight" || s == "1") return MC_WEIGHT;
+  if (s == "moe_weight" || s == "2") return MC_MOE_WEIGHT;
+  if (s == "kv_cache" || s == "kv" || s == "3") return MC_KV_CACHE;
+  if (s == "meta_scale" || s == "local_meta" || s == "meta" || s == "4") return MC_META_SCALE;
+  if (s == "symm_data" || s == "ring_buf" || s == "5") return MC_SYMM_DATA;
+  if (s == "symm_flag" || s == "flag_sync" || s == "6") return MC_SYMM_FLAG;
+  if (s == "host_io" || s == "host" || s == "7") return MC_HOST_IO;
+  return MC_ACT;
+}
+
 inline void apply_region_and_domain(Inst& ins, int& peer, bool explicit_vc,
                                     const std::vector<AddrRegion>& regions, int gpu_shift) {
   const uint64_t va_mask = (gpu_shift >= 64) ? ~0ull : ((1ull << gpu_shift) - 1ull);
@@ -129,8 +142,21 @@ inline void apply_region_and_domain(Inst& ins, int& peer, bool explicit_vc,
           fl = pack_mtype(fl, (MemMtype)reg.mtype);
           ins.aux = (ins.aux & 0x00FFFFFFu) | ((uint32_t)fl << 24);
         }
+        if (!ins.has_explicit_mclass() && reg.mem_class < MC_COUNT) {
+          ins.set_mclass(reg.mem_class, false);
+        }
         break;
       }
+    }
+  }
+  if (!ins.has_explicit_mclass() && ins.mclass() == MC_ACT) {
+    const MemDomain dm = ins.domain();
+    if (dm == DOM_HOST) {
+      ins.set_mclass(MC_HOST_IO, false);
+    } else if (dm == DOM_XGMI || dm == DOM_RDMA) {
+      const bool is_sync = (ins.op == OP_ATOMIC || ins.op == OP_SDMA_ATOMIC ||
+                            (explicit_vc && ins.vc_class() == 0u));
+      ins.set_mclass(is_sync ? MC_SYMM_FLAG : MC_SYMM_DATA, false);
     }
   }
   if (ins.domain() == DOM_RDMA && !explicit_vc) {
@@ -739,6 +765,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
       while (iss >> kv) {
         if (kv.rfind("domain=", 0) == 0) reg.domain = (uint8_t)parse_mem_domain(kv.substr(7));
         else if (kv.rfind("mtype=", 0) == 0) reg.mtype = (uint8_t)parse_mem_mtype(kv.substr(6));
+        else if (kv.rfind("mclass=", 0) == 0) reg.mem_class = parse_mem_class(kv.substr(7));
         else if (kv.rfind("gpu=", 0) == 0) reg.gpu = (int16_t)parse_i32(kv.substr(4));
         else if (kv.rfind("role=", 0) == 0 || kv.rfind("id=", 0) == 0) continue;
       }
@@ -1082,6 +1109,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
           else if (extra.rfind("domain=", 0) == 0) { ins.set_domain(parse_mem_domain(extra.substr(7))); continue; }
           else if (extra.rfind("mtype=", 0) == 0) { flags = pack_mtype(flags, parse_mem_mtype(extra.substr(6))); continue; }
+          else if (extra.rfind("mclass=", 0) == 0) { ins.set_mclass(parse_mem_class(extra.substr(7)), true); continue; }
           else if (extra.rfind("region=", 0) == 0) { continue; }
           else if (extra.rfind("pattern=", 0) == 0) { parse_mem_pattern(extra.substr(8), pat, gk); continue; }
           else if (extra.rfind("op=", 0) == 0) { ext.atomic_op = parse_atomic_op(extra.substr(3)); need_ext = true; continue; }
@@ -1124,6 +1152,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
           else if (extra.rfind("domain=", 0) == 0) { ins.set_domain(parse_mem_domain(extra.substr(7))); continue; }
           else if (extra.rfind("mtype=", 0) == 0) { flags = pack_mtype(flags, parse_mem_mtype(extra.substr(6))); continue; }
+          else if (extra.rfind("mclass=", 0) == 0) { ins.set_mclass(parse_mem_class(extra.substr(7)), true); continue; }
           else if (extra.rfind("region=", 0) == 0) { continue; }
           else if (extra.rfind("pattern=", 0) == 0) { parse_mem_pattern(extra.substr(8), pat, gk); continue; }
           else if (extra.rfind("signal=", 0) == 0) { ext.has_explicit_signal = 1; ext.sdma_signal_val = parse_u64(extra.substr(7)); need_ext = true; continue; }
@@ -1156,6 +1185,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           else if (extra.rfind("peer=", 0) == 0) { peer = parse_i32(extra.substr(5)); continue; }
           else if (extra.rfind("domain=", 0) == 0) { ins.set_domain(parse_mem_domain(extra.substr(7))); continue; }
           else if (extra.rfind("mtype=", 0) == 0) { flags = pack_mtype(flags, parse_mem_mtype(extra.substr(6))); continue; }
+          else if (extra.rfind("mclass=", 0) == 0) { ins.set_mclass(parse_mem_class(extra.substr(7)), true); continue; }
           else if (extra.rfind("region=", 0) == 0) { continue; }
           else if (extra.rfind("pattern=", 0) == 0) { parse_mem_pattern(extra.substr(8), pat, gk); continue; }
           else if (extra.rfind("signal=", 0) == 0) { ext.has_explicit_signal = 1; ext.sdma_signal_val = parse_u64(extra.substr(7)); need_ext = true; continue; }
@@ -1205,6 +1235,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
           else if (extra.rfind("grp=", 0) == 0) grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4))));
           else if (extra.rfind("domain=", 0) == 0) ins.set_domain(parse_mem_domain(extra.substr(7)));
+          else if (extra.rfind("mclass=", 0) == 0) ins.set_mclass(parse_mem_class(extra.substr(7)), true);
           else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "lat") ? 0u : 1u); explicit_vc = true; }
           else if (extra.rfind("signal=", 0) == 0) {
             const std::string v = extra.substr(7);
@@ -1241,6 +1272,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           else if (extra.rfind("peer2=", 0) == 0) peer2 = parse_i32(extra.substr(6));
           else if (extra.rfind("grp=", 0) == 0) grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4))));
           else if (extra.rfind("domain=", 0) == 0) ins.set_domain(parse_mem_domain(extra.substr(7)));
+          else if (extra.rfind("mclass=", 0) == 0) ins.set_mclass(parse_mem_class(extra.substr(7)), true);
           else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "lat") ? 0u : 1u); explicit_vc = true; }
           else if (extra.rfind("signal=", 0) == 0) {
             const std::string v = extra.substr(7);
@@ -1280,6 +1312,7 @@ inline bool load_htr_trace_uncached(const std::string& path, std::vector<Workgro
           if (extra.rfind("peer=", 0) == 0) peer = parse_i32(extra.substr(5));
           else if (extra.rfind("grp=", 0) == 0) grp = (uint8_t)std::max(0, std::min(WaveBinding::kMaxGrps - 1, parse_i32(extra.substr(4))));
           else if (extra.rfind("domain=", 0) == 0) ins.set_domain(parse_mem_domain(extra.substr(7)));
+          else if (extra.rfind("mclass=", 0) == 0) ins.set_mclass(parse_mem_class(extra.substr(7)), true);
           else if (extra.rfind("vc=", 0) == 0) { ins.set_vc_class((extra.substr(3) == "bulk") ? 1u : 0u); explicit_vc = true; }
           else if (extra.rfind("signal=", 0) == 0) ext.sdma_signal_val = parse_u64(extra.substr(7));
         }
@@ -1606,6 +1639,7 @@ inline bool load_htr_program(const std::string& path, std::vector<KernelDispatch
       while (iss >> kv) {
         if (kv.rfind("domain=", 0) == 0) reg.domain = (uint8_t)parse_mem_domain(kv.substr(7));
         else if (kv.rfind("mtype=", 0) == 0) reg.mtype = (uint8_t)parse_mem_mtype(kv.substr(6));
+        else if (kv.rfind("mclass=", 0) == 0) reg.mem_class = parse_mem_class(kv.substr(7));
         else if (kv.rfind("gpu=", 0) == 0) reg.gpu = (int16_t)parse_i32(kv.substr(4));
         else if (kv.rfind("role=", 0) == 0 || kv.rfind("id=", 0) == 0) continue;
       }

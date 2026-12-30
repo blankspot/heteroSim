@@ -46,9 +46,11 @@ modules/serving/
 | **仿真机理** | 逐请求到达（闭环 / 开环 Poisson）、DP 路由（`round_robin`/`shortest_queue`/`minimum_tokens`/`cache_aware`）、块级 KV 分配与抢占、Chunked/Mixed Prefill、MoE 偏斜与 MTP 采样、EPLB 周期重平衡；内置节流 `progress_cb` 输出点内实时进度驱动 ETA | 平均场稳态模型：仅调用代表 Decode 步 + Prefill/Mixed 块步，结合物理 KV 容量墙、DP Straggler、期望 MTP 接受步数与 Little's Law 推导稳态指标 |
 | **适用场景** | 精确评估排队尾延迟（P99 ITL/TTFT）、抢占行为与调度策略 | 大规模并发/配置扫参、实时 What-If 探索 |
 
-### 3.2 `HeteroSimStepOracle` 与可选 M3 `PiecewiseStepSurrogate`
+### 3.2 `HeteroSimStepOracle`（全锁步单真源）与可选 M3 `PiecewiseStepSurrogate`
 
-- `step_oracle.py`：消费 `ExecutionGraph`、调用 `OperatorOracle` 评估算子与通信，并在 `full-cycle` 模式下接驳 Stage 4e 连续锁步层的真实反馈。
+- `step_oracle.py`：
+  - 当开启 `lockstep_layer=True`（`--preset full-cycle` 默认开启）时，`_eval_step_exact()` 直接通过 R-09 DI 接口 `oracle.eval_full_lockstep_step()` 以多流全锁步为**唯一真源**，彻底移除旧版“单卡孤立逐算子仿真 + 事后锁步修补”双轨缝合（零单卡算子调用，锁步失败立即 fast-fail 抛出 `RuntimeError`）；`des_engine.py::_prewarm_steady_state_caches()` 按 `(phase, tok_bucket, kv_bucket, use_mtp)` 组合键并行 LPT 预热稳态桶。
+  - 当 `lockstep_layer=False`（`--preset full-fast` 解析探索模式）时，使用轻量解析算子路径以支持亚秒级扫参。
 - `step_surrogate.py`（默认关闭）：按显式硬件/框架不连续节点（HIP Graph 分桶、`oneshot` 阈值）切分特征空间，仅在平滑单元内做插值（绝不跨结或外推），通过 5% 确定性随机精确审计与动态熔断保障 ≤1% 误差，记录披露项 `l4.accel.m3_piecewise_surrogate`。
 
 ### 3.3 PD 分离 `kv_network` 明细

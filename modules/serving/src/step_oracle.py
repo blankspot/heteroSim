@@ -2430,11 +2430,30 @@ class HeteroSimStepOracle:
                 if hasattr(self.cache, "_bucket_lockstep_tokens")
                 else ls_tok
             )
+            kv_act = float(avg_dec_kv if ls_phase == "decode" else max(avg_pf_kv, avg_dec_kv))
+            if kv_act <= 0.0:
+                kv_act = 2048.0
+            kv_bucket = (
+                self.cache._bucket_lockstep_kv_len(kv_act)
+                if hasattr(self.cache, "_bucket_lockstep_kv_len")
+                else max(64, int(round(kv_act)))
+            )
+            kv_bpt = max(
+                64,
+                int(round(
+                    float(m.get("kv_bytes_per_tok_per_layer") or 0.0)
+                    or (
+                        float(int(m.get("kv_lora_rank", 512)) + int(m.get("qk_rope_head_dim", 64)))
+                        * (1.03125 if "fp8" in str(m.get("kv_cache_dtype") or "fp8").lower() else 2.0)
+                    )
+                )),
+            )
+            use_mtp_step = bool(ctx["use_mtp"] and int(ctx["spec_steps"] or 0) > 0)
             _ls_sk_cfg = float(self.profile.get("lockstep_skew_factor", 0.0) or 0.0)
             qr_quant = str(self.profile.get("quick_reduce_quant", "none") or "none").lower()
             _, qr_thresh = self._resolve_custom_ar_thresholds()
             ls_job = {
-                "bucket_key": (ls_phase, int(tok_bucket)),
+                "bucket_key": (ls_phase, int(tok_bucket), int(kv_bucket), use_mtp_step),
                 "kwargs": {
                     "gpu_arch": str(g.get("multi_arch") or g.get("name") or "mi300x"),
                     "num_gpus": int(self.active_gpus),
@@ -2450,6 +2469,12 @@ class HeteroSimStepOracle:
                     "moe_layers": int(m["moe_layers"]),
                     "quick_reduce_quant": qr_quant,
                     "quick_reduce_threshold_bytes": qr_thresh,
+                    "kv_len": int(kv_bucket),
+                    "kv_bytes_per_tok_per_layer": kv_bpt,
+                    "include_tail": True,
+                    "include_mtp_draft": use_mtp_step,
+                    "mtp_layer_type": str(m.get("mtp_layer_type") or "moe"),
+                    "multistream_moe": bool(self.multi_stream_overlap),
                 },
             }
         return ctx["memo_key"], ls_job
@@ -2669,15 +2694,11 @@ class HeteroSimStepOracle:
             ls_scope = str(getattr(self.cache, "lockstep_scope", "decode") or "decode").lower()
             lockstep_covers_phase = (
                 bool(getattr(self.cache, "lockstep_layer", False))
-                and hasattr(self.cache, "eval_lockstep_layer_closed_loop")
+                and hasattr(self.cache, "eval_full_lockstep_step")
                 and self.active_gpus >= 2
                 and (ls_scope == "both" or ls_scope == ls_phase)
-                and getattr(self.cache, "oracle_mode", "fast") == "cycle"
             )
 
-            _kl_t = getattr(self.cache, "kernel_lock", None)
-            _lm_lk = _kl_t.lookup("lm_head_proj", phase="tail", m_tokens=max(1, int(lm_tok_rank))) if (_kl_t is not None and hasattr(_kl_t, "lookup")) else None
-            _lm_co = (_lm_lk.primary_kernel.co_path if (_lm_lk is not None and _lm_lk.primary_kernel and _lm_lk.primary_kernel.co_path) else "")
             n_d = m["dense_layers"]
             n_m = m["moe_layers"]
             ls_tok = int(q_tot_rank if self.dp_size > 1 else q_tot)
@@ -2685,144 +2706,155 @@ class HeteroSimStepOracle:
             _ls_sk_cfg = float(self.profile.get("lockstep_skew_factor", 0.0) or 0.0)
             qr_quant = str(self.profile.get("quick_reduce_quant", "none") or "none").lower()
             _, qr_thresh = self._resolve_custom_ar_thresholds()
-            fb_4e = None
 
-            if parallel_step:
-                with ThreadPoolExecutor(max_workers=min(5, max(op_workers, 5))) as pool:
-                    f_d = (
-                        pool.submit(
-                            self._sim_layer_mixed, "dense", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
-                            total_tokens_padded_rank=q_tot_rank,
-                            skip_strict_comm_for_lockstep=lockstep_covers_phase,
-                        )
-                        if n_d > 0 else None
-                    )
-                    f_m = (
-                        pool.submit(
-                            self._sim_layer_mixed, "moe", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
-                            total_tokens_padded_rank=q_tot_rank,
-                            skip_strict_comm_for_lockstep=lockstep_covers_phase,
-                        )
-                        if n_m > 0 else None
-                    )
-                    f_lm = pool.submit(self._sim_gemm, lm_tok_rank, vocab_local, H, _lm_co, "bf16", 2.0)
-                    f_samp = pool.submit(
-                        self._glue_stream, g["single_arch"], lm_tok_rank * vocab_local * 2, 4, cus, "sample_verify"
-                    )
-                    f_ls = (
-                        pool.submit(
-                            self.cache.eval_lockstep_layer_closed_loop,
-                            gpu_arch=str(g.get("multi_arch") or g.get("name") or "mi300x"),
-                            num_gpus=int(self.active_gpus),
-                            phase=ls_phase,
-                            batch_tokens=ls_tok,
-                            hidden_dim=int(H),
-                            top_k=max(1, int(m.get("topk") or 8)),
-                            dtype=ls_dtype,
-                            skew_factor=_ls_sk_cfg if _ls_sk_cfg >= 1.0 else 0.0,
-                            gpus_per_node=int(self.gpus_per_node),
-                            num_layers=int(m.get("num_layers") or (n_d + n_m)),
-                            dense_layers=int(n_d),
-                            moe_layers=int(n_m),
-                            quick_reduce_quant=qr_quant,
-                            quick_reduce_threshold_bytes=qr_thresh,
-                        )
-                        if lockstep_covers_phase else None
-                    )
-                    d_layer = f_d.result() if f_d is not None else empty_layer
-                    m_layer = f_m.result() if f_m is not None else d_layer
-                    lm_head_us = f_lm.result()
-                    sample_us = f_samp.result()
-                    if f_ls is not None:
-                        fb_4e = f_ls.result()
-            else:
-                d_layer = (
-                    self._sim_layer_mixed("dense", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
-                                          total_tokens_padded_rank=q_tot_rank,
-                                          skip_strict_comm_for_lockstep=lockstep_covers_phase)
-                    if n_d > 0 else empty_layer
-                )
-                m_layer = (
-                    self._sim_layer_mixed("moe", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
-                                          total_tokens_padded_rank=q_tot_rank,
-                                          skip_strict_comm_for_lockstep=lockstep_covers_phase)
-                    if n_m > 0 else d_layer
-                )
-                lm_head_us = self._sim_gemm(lm_tok_rank, vocab_local, H, co_override=_lm_co, precision="bf16", weight_bpe=2.0)
-                sample_us = self._glue_stream(g["single_arch"], lm_tok_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="sample_verify")
-
-            tot_proj = n_d * d_layer["proj"] + n_m * m_layer["proj"]
-            tot_attn = n_d * d_layer["attn"] + n_m * m_layer["attn"]
-            tot_ffn = n_d * d_layer["ffn"] + n_m * m_layer["ffn"]
-            tot_glue = n_d * d_layer["glue"] + n_m * m_layer["glue"]
-            tot_comm = n_d * d_layer["comm"] + n_m * m_layer["comm"]
-            tot_l2_saved_us = n_d * d_layer.get("l2_warm_saved_us", 0.0) + n_m * m_layer.get("l2_warm_saved_us", 0.0)
-
-            # Unified Full-Layer Lockstep Closed-Loop Feedback (single truth:
-            # handles XCD->IOD queueing, MORI WarpSpec, MegaMoE fused FFN+Comm, L2/MALL residency,
-            # multi-node topology, and --lockstep-full-grid with zero double-counting).
             lockstep_applied = False
             lockstep_delta_us = 0.0
             lockstep_skew_us = 0.0
             lockstep_l2_hit_pct = 0.0
             lockstep_fallback_reason = ""
-            if bool(getattr(self.cache, "lockstep_layer", False)) and hasattr(self.cache, "eval_lockstep_layer_closed_loop"):
-                if fb_4e is None:
-                    ls_skew = _ls_sk_cfg if _ls_sk_cfg >= 1.0 else float(m_layer.get("moe_straggler_skew", 1.45) or 1.45)
-                    fb_4e = self.cache.eval_lockstep_layer_closed_loop(
-                        gpu_arch=str(g.get("multi_arch") or g.get("name") or "mi300x"),
-                        num_gpus=int(self.active_gpus),
-                        phase=ls_phase,
-                        batch_tokens=ls_tok,
-                        hidden_dim=int(H),
-                        top_k=max(1, int(m.get("topk") or 8)),
-                        dtype=ls_dtype,
-                        skew_factor=ls_skew,
-                        gpus_per_node=int(self.gpus_per_node),
-                        num_layers=int(m.get("num_layers") or (n_d + n_m)),
-                        dense_layers=int(n_d),
-                        moe_layers=int(n_m),
-                        quick_reduce_quant=qr_quant,
-                        quick_reduce_threshold_bytes=qr_thresh,
-                    )
-                if isinstance(fb_4e, dict) and fb_4e.get("valid") and hasattr(self.cache, "apply_lockstep_closed_loop"):
-                    adj_4e = self.cache.apply_lockstep_closed_loop(
-                        d_layer=d_layer,
-                        m_layer=m_layer,
-                        n_d=n_d,
-                        n_m=n_m,
-                        feedback=fb_4e,
-                    )
-                    if adj_4e.get("applied"):
-                        tot_proj = float(adj_4e["tot_proj"])
-                        tot_attn = float(adj_4e["tot_attn"])
-                        tot_ffn = float(adj_4e["tot_ffn"])
-                        tot_glue = float(adj_4e["tot_glue"])
-                        tot_comm = float(adj_4e["tot_comm"])
-                        tot_l2_saved_us = float(adj_4e["tot_l2_saved_us"])
-                        lockstep_applied = True
-                        lockstep_delta_us = float(adj_4e.get("lockstep_delta_us", 0.0) or 0.0)
-                        lockstep_skew_us = float(adj_4e.get("lockstep_skew_added_us", 0.0) or 0.0)
-                        lockstep_l2_hit_pct = float(adj_4e.get("cross_kernel_hit_rate_pct", 0.0) or 0.0)
-                        if hasattr(self.cache, "record_lockstep_step_telemetry"):
-                            self.cache.record_lockstep_step_telemetry(dict(adj_4e))
+            tot_l2_saved_us = 0.0
+            tot_ms_saved_us = 0.0
+            mtp_draft_us = 0.0
+            d_layer = empty_layer
+            m_layer = empty_layer
 
-            # On-demand strict per-op fallback if Stage 4e failed/declined after strict comm was skipped
-            if lockstep_covers_phase and not lockstep_applied:
-                lockstep_fallback_reason = str(getattr(self.cache, "_last_lockstep_error", "") or "stage4e_unavailable")
-                d_fb = (
-                    self._sim_layer_mixed("dense", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
-                                          total_tokens_padded_rank=q_tot_rank,
-                                          skip_strict_comm_for_lockstep=False)
-                    if m["dense_layers"] > 0 else empty_layer
+            if lockstep_covers_phase:
+                # Single-truth multi-stream full-lockstep execution in `cycle` mode:
+                # ZERO isolated single-GPU `_sim_layer_mixed`, ZERO post-hoc `apply_lockstep_closed_loop`
+                # stitching, ZERO heuristic L2/TBO overlap discounts.
+                kv_actual = float(avg_dec_kv if ls_phase == "decode" else max(avg_pf_kv, avg_dec_kv))
+                if kv_actual <= 0.0:
+                    kv_actual = 2048.0
+                kv_bpt = max(
+                    64,
+                    int(round(
+                        float(m.get("kv_bytes_per_tok_per_layer") or 0.0)
+                        or (
+                            float(int(m.get("kv_lora_rank", 512)) + int(m.get("qk_rope_head_dim", 64)))
+                            * (1.03125 if "fp8" in str(m.get("kv_cache_dtype") or "fp8").lower() else 2.0)
+                        )
+                    )),
                 )
-                m_fb = (
-                    self._sim_layer_mixed("moe", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
-                                          total_tokens_padded_rank=q_tot_rank,
-                                          skip_strict_comm_for_lockstep=False)
-                    if m["moe_layers"] > 0 else d_fb
+                full_ls = self.cache.eval_full_lockstep_step(
+                    gpu_arch=str(g.get("multi_arch") or g.get("name") or "mi300x"),
+                    num_gpus=int(self.active_gpus),
+                    phase=ls_phase,
+                    batch_tokens=ls_tok,
+                    kv_len_actual=kv_actual,
+                    n_d=int(n_d),
+                    n_m=int(n_m),
+                    hidden_dim=int(H),
+                    top_k=max(1, int(m.get("topk") or 8)),
+                    dtype=ls_dtype,
+                    skew_factor=_ls_sk_cfg if _ls_sk_cfg >= 1.0 else 0.0,
+                    gpus_per_node=int(self.gpus_per_node),
+                    num_layers=int(m.get("num_layers") or (n_d + n_m)),
+                    quick_reduce_quant=qr_quant,
+                    quick_reduce_threshold_bytes=qr_thresh,
+                    kv_bytes_per_tok_per_layer=kv_bpt,
+                    include_tail=True,
+                    use_mtp=bool(use_mtp and spec_steps > 0),
+                    mtp_k=int(spec_steps if use_mtp else 0),
+                    mtp_layer_type=str(m.get("mtp_layer_type") or "moe"),
+                    multistream_moe=bool(self.multi_stream_overlap),
                 )
-                tot_comm = n_d * d_fb["comm"] + n_m * m_fb["comm"]
+                if not isinstance(full_ls, dict) or not full_ls.get("valid"):
+                    err_detail = str(getattr(self.cache, "_last_lockstep_error", "") or "full_lockstep_report_missing")
+                    raise RuntimeError(
+                        f"全锁步 cycle 仿真失败 (phase={ls_phase}, tok={ls_tok}, kv={int(round(kv_actual))}): "
+                        f"{err_detail}（已按架构约束中止，拒绝回退至单卡孤立拼接）"
+                    )
+                tot_proj = float(full_ls.get("tot_proj", 0.0) or 0.0)
+                tot_attn = float(full_ls.get("tot_attn", 0.0) or 0.0)
+                tot_ffn = float(full_ls.get("tot_ffn", 0.0) or 0.0)
+                tot_glue = float(full_ls.get("tot_glue", 0.0) or 0.0)
+                tot_comm = float(full_ls.get("tot_comm", 0.0) or 0.0)
+                lm_head_us = float(full_ls.get("lm_head_us", 0.0) or 0.0)
+                sample_us = float(full_ls.get("sample_us", 0.0) or 0.0)
+                mtp_draft_us = float(full_ls.get("mtp_draft_us", 0.0) or 0.0)
+                if use_mtp and spec_steps > 0:
+                    draft_in_graph = (graph_mode == "full_graph" and p.get("spec_draft_graph_enabled", True))
+                    draft_disp_us = p["draft_kernels"] * (
+                        p["host_hip_graph_us_per_kernel"] if draft_in_graph else p["host_eager_us_per_kernel"]
+                    )
+                    mtp_draft_us += spec_steps * draft_disp_us
+                tot_ms_saved_us = float(full_ls.get("multi_stream_saved_us", 0.0) or 0.0)
+                lockstep_applied = True
+                lockstep_skew_us = float(full_ls.get("lockstep_skew_us", 0.0) or 0.0)
+                lockstep_l2_hit_pct = float(full_ls.get("cross_kernel_hit_rate_pct", 0.0) or 0.0)
+                if hasattr(self.cache, "record_lockstep_step_telemetry"):
+                    self.cache.record_lockstep_step_telemetry({
+                        "applied": True,
+                        "lockstep_delta_pct": 0.0,
+                        "lockstep_delta_us": 0.0,
+                        "lockstep_skew_added_us": lockstep_skew_us,
+                        "lockstep_l2_saved_us": 0.0,
+                        "heuristic_l2_stripped_us": 0.0,
+                        "cross_kernel_hit_rate_pct": lockstep_l2_hit_pct,
+                    })
+                # Cheap O(1) active-expert summary for DES telemetry without running any single-op C++ sim
+                n_routed = max(1, int(m.get("n_routed_experts") or 256))
+                exp_local = max(1, n_routed // max(1, int(self.ep_size)))
+                pairs = max(1, int(ls_tok) * max(1, int(m.get("topk") or 8)))
+                act_exp_est = max(1.0, float(exp_local) * (1.0 - (1.0 - 1.0 / float(n_routed)) ** float(pairs)))
+                m_layer = {
+                    "active_exp_local": int(round(act_exp_est)),
+                    "moe_straggler_skew": float(_ls_sk_cfg if _ls_sk_cfg >= 1.0 else (q_skew or 1.45)),
+                    "tbo_active": bool(self.multi_stream_overlap and tot_ms_saved_us > 0.0),
+                }
+            else:
+                _kl_t = getattr(self.cache, "kernel_lock", None)
+                _lm_lk = _kl_t.lookup("lm_head_proj", phase="tail", m_tokens=max(1, int(lm_tok_rank))) if (_kl_t is not None and hasattr(_kl_t, "lookup")) else None
+                _lm_co = (_lm_lk.primary_kernel.co_path if (_lm_lk is not None and _lm_lk.primary_kernel and _lm_lk.primary_kernel.co_path) else "")
+                if parallel_step:
+                    with ThreadPoolExecutor(max_workers=min(4, max(op_workers, 4))) as pool:
+                        f_d = (
+                            pool.submit(
+                                self._sim_layer_mixed, "dense", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
+                                total_tokens_padded_rank=q_tot_rank,
+                                skip_strict_comm_for_lockstep=False,
+                            )
+                            if n_d > 0 else None
+                        )
+                        f_m = (
+                            pool.submit(
+                                self._sim_layer_mixed, "moe", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
+                                total_tokens_padded_rank=q_tot_rank,
+                                skip_strict_comm_for_lockstep=False,
+                            )
+                            if n_m > 0 else None
+                        )
+                        f_lm = pool.submit(self._sim_gemm, lm_tok_rank, vocab_local, H, _lm_co, "bf16", 2.0)
+                        f_samp = pool.submit(
+                            self._glue_stream, g["single_arch"], lm_tok_rank * vocab_local * 2, 4, cus, "sample_verify"
+                        )
+                        d_layer = f_d.result() if f_d is not None else empty_layer
+                        m_layer = f_m.result() if f_m is not None else d_layer
+                        lm_head_us = f_lm.result()
+                        sample_us = f_samp.result()
+                else:
+                    d_layer = (
+                        self._sim_layer_mixed("dense", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
+                                              total_tokens_padded_rank=q_tot_rank,
+                                              skip_strict_comm_for_lockstep=False)
+                        if n_d > 0 else empty_layer
+                    )
+                    m_layer = (
+                        self._sim_layer_mixed("moe", q_tot, q_dec, q_dec_max, dec_q_len, q_dkv, q_pf, q_pf_rank, q_pkv, q_skew,
+                                              total_tokens_padded_rank=q_tot_rank,
+                                              skip_strict_comm_for_lockstep=False)
+                        if n_m > 0 else d_layer
+                    )
+                    lm_head_us = self._sim_gemm(lm_tok_rank, vocab_local, H, co_override=_lm_co, precision="bf16", weight_bpe=2.0)
+                    sample_us = self._glue_stream(g["single_arch"], lm_tok_rank * vocab_local * 2, valu_per_line=4, cus=cus, tag="sample_verify")
+
+                tot_proj = n_d * d_layer["proj"] + n_m * m_layer["proj"]
+                tot_attn = n_d * d_layer["attn"] + n_m * m_layer["attn"]
+                tot_ffn = n_d * d_layer["ffn"] + n_m * m_layer["ffn"]
+                tot_glue = n_d * d_layer["glue"] + n_m * m_layer["glue"]
+                tot_comm = n_d * d_layer["comm"] + n_m * m_layer["comm"]
+                tot_l2_saved_us = n_d * d_layer.get("l2_warm_saved_us", 0.0) + n_m * m_layer.get("l2_warm_saved_us", 0.0)
+                tot_ms_saved_us = n_d * d_layer.get("multi_stream_saved_us", 0.0) + n_m * m_layer.get("multi_stream_saved_us", 0.0)
 
             tot_glue += lm_head_us + sample_us
 
@@ -2875,35 +2907,18 @@ class HeteroSimStepOracle:
                     launch_overhead_us = launch_overhead_cyc / (gpu_clk_ghz * 1000.0)
                     dispatch_us += launch_overhead_us
 
-            # Optional MTP / EAGLE / NEXTN Draft steps
-            mtp_draft_us = 0.0
-            if use_mtp:
+            # Optional MTP / EAGLE / NEXTN Draft steps (non-lockstep path only; lockstep already includes MTP)
+            if use_mtp and not lockstep_covers_phase:
                 draft_tok_per_seq = max(1, spec_topk)
-                draft_skip_comm = bool(lockstep_covers_phase and lockstep_applied and isinstance(fb_4e, dict))
                 draft_layer = self._sim_layer_mixed(
                     m["mtp_layer_type"], max(1, q_dec * draft_tok_per_seq), q_dec, q_dec_max, draft_tok_per_seq, q_dkv, 0, 0, 0, q_skew,
-                    skip_strict_comm_for_lockstep=draft_skip_comm,
+                    skip_strict_comm_for_lockstep=False,
                 )
                 d_proj = float(draft_layer["proj"])
                 d_attn = float(draft_layer["attn"])
                 d_ffn = float(draft_layer["ffn"])
                 d_glue = float(draft_layer["glue"])
                 d_comm = float(draft_layer["comm"])
-                if draft_skip_comm and hasattr(self.cache, "apply_lockstep_closed_loop"):
-                    is_draft_dense = (str(m["mtp_layer_type"]).lower() == "dense")
-                    adj_draft = self.cache.apply_lockstep_closed_loop(
-                        d_layer=draft_layer,
-                        m_layer=draft_layer,
-                        n_d=1 if is_draft_dense else 0,
-                        n_m=0 if is_draft_dense else 1,
-                        feedback=fb_4e,
-                    )
-                    if adj_draft.get("applied"):
-                        d_proj = float(adj_draft["tot_proj"])
-                        d_attn = float(adj_draft["tot_attn"])
-                        d_ffn = float(adj_draft["tot_ffn"])
-                        d_glue = float(adj_draft["tot_glue"])
-                        d_comm = float(adj_draft["tot_comm"])
                 seqs_rank = (q_dec * draft_tok_per_seq) if self.dp_size <= 1 else max(1, q_dec_max * draft_tok_per_seq)
                 _kl_m = getattr(self.cache, "kernel_lock", None)
                 _eh_lk = _kl_m.lookup("mtp_eh_proj", phase="mtp", m_tokens=max(1, int(seqs_rank))) if (_kl_m is not None and hasattr(_kl_m, "lookup")) else None
@@ -2954,7 +2969,6 @@ class HeteroSimStepOracle:
                 step_us = gpu_us + host_prep_us + host_sync_us
                 host_bound = True
 
-            tot_ms_saved_us = n_d * d_layer.get("multi_stream_saved_us", 0.0) + n_m * m_layer.get("multi_stream_saved_us", 0.0)
             comps = None
             if comp_out is not None or self.surrogate is not None:
                 comps = {

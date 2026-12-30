@@ -39,6 +39,8 @@ PRESET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "strict_layer_trace": True,
         "lockstep_layer": True,
         "lockstep_scope": "both",
+        "lockstep_precision": "exhaustive",
+        "lockstep_full_grid": True,
     },
     "full-fast": {
         "io_mode": "scalar",
@@ -50,6 +52,8 @@ PRESET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "strict_layer_trace": False,
         "lockstep_layer": False,
         "lockstep_scope": "decode",
+        "lockstep_precision": "standard",
+        "lockstep_full_grid": False,
     },
 }
 
@@ -127,6 +131,8 @@ def resolve_pipeline_config(
 
     if merged_overrides:
         valid_fields = set(PipelineConfig.__dataclass_fields__.keys())
+        has_explicit_prec = merged_overrides.get("lockstep_precision") is not None
+        has_explicit_fg = merged_overrides.get("lockstep_full_grid") is not None
         for k, v in merged_overrides.items():
             if k not in valid_fields:
                 raise ValueError(
@@ -134,5 +140,9 @@ def resolve_pipeline_config(
                 )
             if v is not None:
                 setattr(cfg, k, v)
+        if has_explicit_prec and not has_explicit_fg:
+            cfg.lockstep_full_grid = (str(cfg.lockstep_precision).strip().lower() == "exhaustive")
+        elif has_explicit_fg and not has_explicit_prec:
+            cfg.lockstep_precision = "exhaustive" if bool(cfg.lockstep_full_grid) else "standard"
         cfg.__post_init__()
     return cfg

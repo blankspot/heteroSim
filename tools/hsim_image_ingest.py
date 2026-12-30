@@ -9190,6 +9190,57 @@ def cmd_image_ingest(args: argparse.Namespace) -> int:
             return rc
         if stdout_summary:
             print(f"  Container probe summary: {stdout_summary}", flush=True)
+        # Single-entrypoint unified 0-GPU call-stack memory & multi-stream extraction (Compute + Comm 7-class mem_class)
+        enable_unified_probe = (
+            not bool(getattr(args, "no_unified_mem_probe", False))
+            and pack_mode != "index"
+            and out_abs.lower().endswith(".tar.gz")
+            and os.path.isfile(out_abs)
+        )
+        if enable_unified_probe:
+            try:
+                _repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                if _repo_root not in sys.path:
+                    sys.path.insert(0, _repo_root)
+                from modules.kernel_isa.src.unified_attribution import run_unified_callstack_extraction
+
+                print(f"[Pass-2 unified-callstack-probe] Running 0-GPU Compute+Comm 7-class mem_class & multi-stream extraction...", flush=True)
+                with tempfile.TemporaryDirectory(prefix="hsim_unified_merge_") as _ustg:
+                    with tarfile.open(out_abs, "r:gz") as _tf:
+                        _tf.extractall(_ustg)
+                    _ws = max(1, int(model_spec.get("world_size") or 8))
+                    _ures = run_unified_callstack_extraction(
+                        catalog_dir=_ustg,
+                        image=args.image,
+                        world_size=_ws,
+                    )
+                    _cov = _ures.get("coverage_summary") or {}
+                    _cat_p = os.path.join(_ustg, "image_catalog.json")
+                    if os.path.isfile(_cat_p):
+                        with open(_cat_p, "r", encoding="utf-8") as _cf:
+                            _cat = json.load(_cf)
+                        _cat.setdefault("stats", {})["unified_mem_attribution"] = _cov
+                        _cat["unified_mem_attribution_summary"] = {
+                            "schema": _ures.get("schema"),
+                            "coverage": _cov,
+                            "memory_layout_gib": (_ures.get("memory_layout") or {}).get("accounted_owned_gpu_gib", 0.0),
+                            "stream_events_captured": len(_ures.get("recorded_stream_events") or []),
+                        }
+                        with open(_cat_p, "w", encoding="utf-8") as _cf:
+                            json.dump(_cat, _cf, indent=2, ensure_ascii=False)
+                    _create_tar_gz(_ustg, out_abs)
+                    print(
+                        f"  Unified attribution merged: comm={_cov.get('comm_cos', 0)} "
+                        f"({_cov.get('comm_high_conf_avg_pct', 0.0):.1f}% hi-conf), "
+                        f"compute={_cov.get('compute_cos', 0)} "
+                        f"({_cov.get('compute_high_conf_avg_pct', 0.0):.1f}% hi-conf), "
+                        f"streams={_cov.get('stream_events_captured', 0)}",
+                        flush=True,
+                    )
+            except ImportError:
+                print("  [info] Standalone mode (modules/ not on host): skipping Pass-2 unified call-stack probe.", flush=True)
+            except Exception as _uexc:
+                print(f"  [warn] Pass-2 unified call-stack probe skipped: {_uexc}", flush=True)
         sz = os.path.getsize(out_abs)
     else:
         # Local rootfs walk (for unpacked tarballs / unit testing)
@@ -9785,6 +9836,7 @@ def build_parser() -> argparse.ArgumentParser:
     p1.add_argument("--from-l4", default="", help="L4 workload input (dryrun_pack.json / PipelineConfig / WorkloadSpec / l4_workload.json / dir). Used as default parameters unless overridden by manual CLI flags")
     p1.add_argument("--no-l4-env", action="store_true", help="Ignore HSIM_* environment L4 workload defaults")
     p1.add_argument("--no-triton-aot", action="store_true", help="Disable Pass-1 CPU-only Triton AOT compilation for missing glue_* kernels")
+    p1.add_argument("--no-unified-mem-probe", action="store_true", help="Disable Pass-2 0-GPU unified call-stack Compute+Comm mem_class & stream extraction")
     p1.add_argument("--pack-mode", choices=["index", "curated", "full"], default="curated", help="index (~200KB JSON) | curated (diverse .co) | full (all .co up to budget)")
     p1.add_argument("--max-co-files", type=int, default=800, help="Maximum .co binaries to bundle in curated/full mode (0 = unlimited; default: 800)")
     p1.add_argument("--max-co-mb", type=int, default=512, help="Maximum total MB of .co binaries to bundle (0 = unlimited; default: 512)")

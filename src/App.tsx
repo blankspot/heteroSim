@@ -124,6 +124,8 @@ const DEFAULT_SIM_CONFIG: SimulationRequest = {
   lockstep_gpus: 0,
   lockstep_scope: FULL_CYCLE_DEFAULTS.lockstep_scope ?? 'both',
   lockstep_layers: 'representative',
+  lockstep_precision: FULL_CYCLE_DEFAULTS.lockstep_precision ?? 'exhaustive',
+  lockstep_full_grid: FULL_CYCLE_DEFAULTS.lockstep_full_grid ?? true,
   lockstep_addr_trace: '',
   l2_warm_residency: true,
   multi_stream_overlap: true,

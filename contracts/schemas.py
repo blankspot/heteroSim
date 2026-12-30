@@ -473,7 +473,8 @@ class PipelineConfig(_JsonMixin):
     lockstep_scope: str = "both"  # "decode" | "prefill" | "both"
     lockstep_layers: str = "representative"  # "representative" | "all" | "dense" | "moe" | "0,3,60" | "0-2,3"
     lockstep_addr_trace: str = ""  # optional rocprofv3 dynamic VA trace override
-    lockstep_full_grid: bool = False  # False => per-XCD rep CTA + io_scale; True => instantiate full grid
+    lockstep_precision: str = "exhaustive"  # "exhaustive" (全量精确锁步, 默认) | "standard" (标准全锁步)
+    lockstep_full_grid: Optional[bool] = None  # None => follow lockstep_precision; True => exhaustive; False => standard
     lockstep_megamoe_fused: str = "auto"  # "auto" | "on" | "off"
     batch_tokens: int = 0
     workload_points_json: str = ""
@@ -527,7 +528,20 @@ class PipelineConfig(_JsonMixin):
         )
         self.lockstep_layers = str(self.lockstep_layers or "representative").strip() or "representative"
         self.lockstep_addr_trace = str(self.lockstep_addr_trace or "")
-        self.lockstep_full_grid = bool(self.lockstep_full_grid)
+        _lp = str(self.lockstep_precision or "exhaustive").strip().lower()
+        if _lp not in ("exhaustive", "standard"):
+            _lp = "exhaustive"
+        if self.lockstep_full_grid is None:
+            self.lockstep_precision = _lp
+            self.lockstep_full_grid = (_lp == "exhaustive")
+        else:
+            self.lockstep_full_grid = bool(self.lockstep_full_grid)
+            if not self.lockstep_full_grid and _lp == "exhaustive":
+                self.lockstep_precision = "standard"
+            elif self.lockstep_full_grid and _lp == "standard":
+                self.lockstep_precision = "exhaustive"
+            else:
+                self.lockstep_precision = _lp
         _mmf = str(self.lockstep_megamoe_fused or "auto").strip().lower()
         self.lockstep_megamoe_fused = _mmf if _mmf in ("auto", "on", "off") else "auto"
         self.allow_unlocked = bool(self.allow_unlocked)

@@ -244,6 +244,7 @@ class L2IoCoSimMixin:
         lockstep_layers: str = "representative",
         lockstep_addr_trace: str = "",
         lockstep_full_grid: bool = False,
+        lockstep_precision: str = "",
         lockstep_megamoe_fused: str = "auto",
         lockstep_out_dir: str = "",
         lockstep_model_spec: Optional[Dict[str, Any]] = None,
@@ -267,7 +268,13 @@ class L2IoCoSimMixin:
         self.lockstep_scope = ls_sc if ls_sc in ("decode", "prefill", "both") else "decode"
         self.lockstep_layers = str(lockstep_layers or "representative").strip() or "representative"
         self.lockstep_addr_trace = str(lockstep_addr_trace or "").strip()
-        self.lockstep_full_grid = bool(lockstep_full_grid)
+        _lp = str(lockstep_precision or "").strip().lower()
+        if _lp in ("exhaustive", "standard"):
+            self.lockstep_precision = _lp
+            self.lockstep_full_grid = (_lp == "exhaustive")
+        else:
+            self.lockstep_full_grid = bool(lockstep_full_grid)
+            self.lockstep_precision = "exhaustive" if self.lockstep_full_grid else "standard"
         _mmf = str(lockstep_megamoe_fused or "auto").strip().lower()
         self.lockstep_megamoe_fused = _mmf if _mmf in ("auto", "on", "off") else "auto"
         self.lockstep_out_dir = str(lockstep_out_dir or "").strip()
@@ -1298,6 +1305,14 @@ class L2IoCoSimMixin:
         return ((tok + 255) // 256) * 256
 
     @staticmethod
+    def _bucket_lockstep_kv_len(kv_len: float) -> int:
+        kv = max(64, int(round(float(kv_len or 0.0))))
+        for b in (512, 2048, 4096, 8192, 16384, 32768, 65536, 131072):
+            if kv <= b:
+                return b
+        return ((kv + 65535) // 65536) * 65536
+
+    @staticmethod
     def _scale_prefill_lockstep_feedback(
         fb: Dict[str, Any],
         raw_tokens: int,
@@ -1312,37 +1327,58 @@ class L2IoCoSimMixin:
         ratio = max(0.05, min(1.5, float(raw) / float(tok_bucket)))
         out = dict(fb)
         by_kind = fb.get("by_kind")
-        if not isinstance(by_kind, dict):
-            return out
-        scaled_by_kind: Dict[str, Any] = {}
-        # Per-layer fixed barrier / kernel-launch floor (~20 us per collective x 2 ops)
-        lat_floor_per_layer_us = 40.0
-        for k_name, k_fb in by_kind.items():
-            if not isinstance(k_fb, dict):
-                scaled_by_kind[k_name] = k_fb
-                continue
-            kf = dict(k_fb)
-            n_sim = max(1, int(kf.get("simulated_layers", 1) or 1))
-            for fld, flr in (
-                ("mean_comm_max_dur_us", lat_floor_per_layer_us),
-                ("total_comm_max_dur_us", lat_floor_per_layer_us * n_sim),
-            ):
-                val = float(kf.get(fld, 0.0) or 0.0)
-                if val > 0.0:
-                    floor_eff = min(val, flr)
-                    kf[fld] = round(floor_eff + max(0.0, val - floor_eff) * ratio, 4)
-            for fld in (
-                "mean_comm_arrival_skew_us",
-                "total_comm_arrival_skew_us",
-                "mean_comm_finish_tail_us",
-                "total_comm_finish_tail_us",
-                "mean_megamoe_fused_ffn_comm_us",
-            ):
-                val = float(kf.get(fld, 0.0) or 0.0)
-                if val > 0.0:
-                    kf[fld] = round(val * max(0.15, ratio), 4)
-            scaled_by_kind[k_name] = kf
-        out["by_kind"] = scaled_by_kind
+        if isinstance(by_kind, dict):
+            scaled_by_kind: Dict[str, Any] = {}
+            lat_floor_per_layer_us = 40.0
+            for k_name, k_fb in by_kind.items():
+                if not isinstance(k_fb, dict):
+                    scaled_by_kind[k_name] = k_fb
+                    continue
+                kf = dict(k_fb)
+                n_sim = max(1, int(kf.get("simulated_layers", 1) or 1))
+                for fld, flr in (
+                    ("mean_comm_max_dur_us", lat_floor_per_layer_us),
+                    ("total_comm_max_dur_us", lat_floor_per_layer_us * n_sim),
+                ):
+                    val = float(kf.get(fld, 0.0) or 0.0)
+                    if val > 0.0:
+                        floor_eff = min(val, flr)
+                        kf[fld] = round(floor_eff + max(0.0, val - floor_eff) * ratio, 4)
+                for fld in (
+                    "mean_comm_arrival_skew_us",
+                    "total_comm_arrival_skew_us",
+                    "mean_comm_finish_tail_us",
+                    "total_comm_finish_tail_us",
+                    "mean_megamoe_fused_ffn_comm_us",
+                ):
+                    val = float(kf.get(fld, 0.0) or 0.0)
+                    if val > 0.0:
+                        kf[fld] = round(val * max(0.15, ratio), 4)
+                scaled_by_kind[k_name] = kf
+            out["by_kind"] = scaled_by_kind
+        fsp = fb.get("full_step_profile")
+        if isinstance(fsp, dict) and isinstance(fsp.get("by_kind"), dict):
+            fsp_out = dict(fsp)
+            scaled_fsp_bk: Dict[str, Any] = {}
+            for k_name, kp in fsp["by_kind"].items():
+                if not isinstance(kp, dict):
+                    scaled_fsp_bk[k_name] = kp
+                    continue
+                kp_s = dict(kp)
+                for fld in (
+                    "proj", "attn", "ffn", "glue", "comm", "lm_head", "sample",
+                    "overlap_saved_us", "comm_arrival_skew_us", "comm_finish_tail_us", "layer_total_us",
+                    "total_proj", "total_attn", "total_ffn", "total_glue", "total_comm",
+                    "total_lm_head", "total_sample", "total_overlap_saved_us",
+                    "total_comm_arrival_skew_us", "total_comm_finish_tail_us", "total_layer_total_us",
+                ):
+                    v = float(kp_s.get(fld, 0.0) or 0.0)
+                    if v > 0.0:
+                        flr = min(v, 20.0) if "comm" in fld else 0.0
+                        kp_s[fld] = round(flr + max(0.0, v - flr) * ratio, 4)
+                scaled_fsp_bk[k_name] = kp_s
+            fsp_out["by_kind"] = scaled_fsp_bk
+            out["full_step_profile"] = fsp_out
         out["prefill_anchor_tokens"] = int(tok_bucket)
         out["prefill_scaled_from_tokens"] = int(raw)
         return out
@@ -1432,6 +1468,12 @@ class L2IoCoSimMixin:
         quick_reduce_quant: str = "none",
         quick_reduce_threshold_bytes: int = 1048576,
         threads_override: Optional[int] = None,
+        kv_len: int = 2048,
+        kv_bytes_per_tok_per_layer: int = 594,
+        include_tail: bool = False,
+        include_mtp_draft: bool = False,
+        mtp_layer_type: str = "moe",
+        multistream_moe: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Run (or fetch cached) unified real `.co` cross-layer lockstep simulation inside L4.
 
@@ -1463,6 +1505,11 @@ class L2IoCoSimMixin:
         layers_spec = str(getattr(self, "lockstep_layers", "representative") or "representative")
         fid = str(getattr(self, "lockstep_fidelity", "fast") or "fast")
         full_grid = bool(getattr(self, "lockstep_full_grid", False))
+        ls_prec = str(getattr(self, "lockstep_precision", "exhaustive" if full_grid else "standard") or ("exhaustive" if full_grid else "standard"))
+        kv_bucket = self._bucket_lockstep_kv_len(kv_len)
+        inc_tail = bool(include_tail)
+        inc_mtp = bool(include_mtp_draft)
+        ms_moe = bool(multistream_moe)
         megamoe_fused = str(getattr(self, "lockstep_megamoe_fused", "auto") or "auto")
         mspec = getattr(self, "lockstep_model_spec", None) or {}
         eff_num_layers = int(mspec.get("num_layers") or num_layers or 61)
@@ -1481,10 +1528,11 @@ class L2IoCoSimMixin:
             return dict(fb_obj)
 
         cache_key = (
-            "lockstep_4e_v3", arch_key, eff_gpus, eff_gpn, ph, tok_bucket,
+            "lockstep_4e_v4", arch_key, eff_gpus, eff_gpn, ph, tok_bucket, kv_bucket,
             int(hidden_dim or 7168), int(top_k or 8), dt_norm,
             layers_spec, eff_num_layers, eff_dense, eff_moe, skew_b, fid, addr_tr,
-            full_grid, megamoe_fused, cal_file, no_cal, qr_q, qr_thresh,
+            full_grid, ls_prec, inc_tail, inc_mtp, ms_moe,
+            megamoe_fused, cal_file, no_cal, qr_q, qr_thresh,
         )
 
         now_mono = time.monotonic()
@@ -1672,11 +1720,18 @@ class L2IoCoSimMixin:
                         comm_hints=_comm_hints or None,
                         comm_plan=_comm_plan if isinstance(_comm_plan, dict) else None,
                         full_grid=full_grid,
+                        lockstep_precision=ls_prec,
                         megamoe_fused=megamoe_fused,
                         quick_reduce_quant=qr_q,
                         quick_reduce_threshold_bytes=qr_thresh,
                         memory_regions=_mem_regions,
                         kernel_store=_ks,
+                        kv_len=kv_bucket,
+                        kv_bytes_per_tok_per_layer=int(kv_bytes_per_tok_per_layer or 594),
+                        include_tail=inc_tail,
+                        include_mtp_draft=inc_mtp,
+                        mtp_layer_type=str(mtp_layer_type or "moe"),
+                        multistream_moe=ms_moe,
                     )
                 finally:
                     with self._io_lock:
@@ -1751,6 +1806,69 @@ class L2IoCoSimMixin:
                 self._io_inflight.pop(cache_key, None)
                 ev.set()
 
+    def eval_full_lockstep_step(
+        self,
+        *,
+        gpu_arch: str,
+        num_gpus: int,
+        phase: str,
+        batch_tokens: int,
+        kv_len_actual: float,
+        n_d: int,
+        n_m: int,
+        hidden_dim: int = 7168,
+        top_k: int = 8,
+        dtype: str = "fp8",
+        skew_factor: float = 0.0,
+        gpus_per_node: int = 8,
+        num_layers: int = 61,
+        quick_reduce_quant: str = "none",
+        quick_reduce_threshold_bytes: int = 1048576,
+        kv_bytes_per_tok_per_layer: int = 594,
+        include_tail: bool = True,
+        use_mtp: bool = False,
+        mtp_k: int = 0,
+        mtp_layer_type: str = "moe",
+        multistream_moe: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """R-09 DI single-truth full-lockstep step evaluator for `cycle` mode (zero single-GPU stitching)."""
+        from .lockstep_layer import extract_full_lockstep_step_timing
+
+        fb = self.eval_lockstep_layer_closed_loop(
+            gpu_arch=gpu_arch,
+            num_gpus=num_gpus,
+            phase=phase,
+            batch_tokens=batch_tokens,
+            hidden_dim=hidden_dim,
+            top_k=top_k,
+            dtype=dtype,
+            skew_factor=skew_factor,
+            gpus_per_node=gpus_per_node,
+            num_layers=num_layers,
+            dense_layers=n_d,
+            moe_layers=n_m,
+            quick_reduce_quant=quick_reduce_quant,
+            quick_reduce_threshold_bytes=quick_reduce_threshold_bytes,
+            kv_len=max(64, int(round(float(kv_len_actual or 2048.0)))),
+            kv_bytes_per_tok_per_layer=kv_bytes_per_tok_per_layer,
+            include_tail=include_tail,
+            include_mtp_draft=bool(use_mtp and mtp_k > 0),
+            mtp_layer_type=mtp_layer_type,
+            multistream_moe=multistream_moe,
+        )
+        if not isinstance(fb, dict) or not fb.get("valid"):
+            return None
+        step_t = extract_full_lockstep_step_timing(
+            fb,
+            n_d=n_d,
+            n_m=n_m,
+            kv_len_actual=kv_len_actual,
+            mtp_k=int(mtp_k if use_mtp else 0),
+        )
+        if not step_t.get("valid"):
+            return None
+        return step_t
+
     def apply_lockstep_closed_loop(
         self,
         *,
@@ -1798,10 +1916,17 @@ class L2IoCoSimMixin:
                 "enabled": bool(getattr(self, "lockstep_layer", False)),
                 "closed_loop": bool(getattr(self, "lockstep_layer", False) and (calls > 0 or hits > 0) and steps > 0),
                 "unified_stage4e_comm": bool(getattr(self, "lockstep_layer", False)),
+                "single_truth_full_lockstep": bool(getattr(self, "lockstep_layer", False)),
                 "scope": str(getattr(self, "lockstep_scope", "decode")),
                 "layers_spec": str(getattr(self, "lockstep_layers", "representative")),
+                "lockstep_precision": str(getattr(self, "lockstep_precision", "exhaustive" if getattr(self, "lockstep_full_grid", False) else "standard")),
                 "full_grid": bool(getattr(self, "lockstep_full_grid", False)),
                 "megamoe_fused": str(getattr(self, "lockstep_megamoe_fused", "auto") or "auto"),
+                "mem_class_telemetry": (
+                    self._primary_lockstep_report.get("mem_class_telemetry")
+                    if isinstance(self._primary_lockstep_report, dict)
+                    else None
+                ),
                 "l4_lockstep_calls": calls,
                 "l4_lockstep_hits": hits,
                 "l4_applied_steps": steps,

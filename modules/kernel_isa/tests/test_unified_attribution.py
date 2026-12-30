@@ -23,7 +23,12 @@ class TestUnifiedAttribution(unittest.TestCase):
         data = load_catalog_unified_attribution(CATALOG_DIR)
         self.assertIsNotNone(data)
         assert data is not None
-        self.assertEqual(data["schema"], "hsim.unified_mem_attribution.v1")
+        self.assertEqual(data["schema"], "hsim.unified_mem_attribution.v2")
+        cov = data.get("coverage_summary") or {}
+        self.assertGreaterEqual(int(cov.get("comm_cos", 0)), 14)
+        self.assertGreaterEqual(int(cov.get("compute_cos", 0)), 100)
+        self.assertGreaterEqual(int(cov.get("compute_t1_seeded_cos", 0)), 50)
+        self.assertGreater(int(cov.get("stream_events_captured", 0)), 0)
         ml = data["memory_layout"]
         self.assertAlmostEqual(ml["gpu_hbm_total_gib"], 192.0, places=1)
         by_comp = ml["by_component"]
@@ -116,6 +121,32 @@ class TestUnifiedAttribution(unittest.TestCase):
             self.assertTrue(f_peer and all(a.pte_mtype == "uc" for a in f_peer))
             f_loc_uc = [a for a in f_res["by_pc"].values() if (not a.is_peer) and a.pte_mtype == "uc"]
             self.assertGreaterEqual(len(f_loc_uc), exp_min_local_uc, f"{fn} local/uc Stage-3 ops mismatch")
+
+        # 6. Compute kernels: verify 7-class mem_class attribution across GEMM, FMoE, MLA, and stripped fatbins
+        gemm_co = co_dir / "fp8gemm_bf16_blockscale_BpreShuffle_128x128.co"
+        if gemm_co.is_file():
+            g_res = analyze_co_mem_attribution(str(gemm_co), comm_pattern="gemm", is_comm_kernel=False)
+            g_sm = summarize_attribution_for_report(g_res)
+            self.assertEqual(g_sm["high_confidence_pct"], 100.0)
+            self.assertGreater(g_sm["mem_class_counts"].get("weight", 0), 0)
+            self.assertGreater(g_sm["mem_class_counts"].get("act", 0), 0)
+            self.assertGreater(g_sm["mem_class_counts"].get("meta_scale", 0), 0)
+
+        fmoe_co = co_dir / "fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_64x256.co"
+        if fmoe_co.is_file():
+            m_res = analyze_co_mem_attribution(str(fmoe_co), comm_pattern="moe", is_comm_kernel=False)
+            m_sm = summarize_attribution_for_report(m_res)
+            self.assertEqual(m_sm["high_confidence_pct"], 100.0)
+            self.assertGreater(m_sm["mem_class_counts"].get("moe_weight", 0), 0)
+            self.assertGreater(m_sm["mem_class_counts"].get("meta_scale", 0), 0)
+
+        mla_co = co_dir / "mla_a8w8_qh16_qseqlen2_gqaratio16_ps.co"
+        if mla_co.is_file():
+            a_res = analyze_co_mem_attribution(str(mla_co), comm_pattern="mla", is_comm_kernel=False)
+            a_sm = summarize_attribution_for_report(a_res)
+            self.assertEqual(a_sm["high_confidence_pct"], 100.0)
+            self.assertGreater(a_sm["mem_class_counts"].get("kv_cache", 0), 0)
+            self.assertGreater(a_sm["mem_class_counts"].get("meta_scale", 0), 0)
 
 
 if __name__ == "__main__":

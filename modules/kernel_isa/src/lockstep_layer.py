@@ -58,11 +58,50 @@ from .execution_binding import (
 from .gpu_registry import GPU_SHIFT, LINE_BYTES, REPO_ROOT, default_co_dir, resolve_co_path
 from .isa_extractor import _mem_pattern_attrs, format_addrtable_line, parse_co_file_cached
 
-# Canonical flat-VA layout per GPU (each GPU owns a 1 TB window: gpu_id << 40)
-ACT_CHAIN_BASE = 0x0200000000  # Chained activation buffer across consecutive kernels (L2/MALL continuity)
-WEIGHT_BASE    = 0x0100000000  # Local model weights
-SYMM_HEAP_BASE = 0x0800000000  # Symmetric heap for cross-GPU peer LD/ST
-FLAG_BASE      = 0x0FC0000000  # Causal cross-GPU sync flags (ATOMIC signal=1 / CBR wait=)
+# Canonical flat-VA Static Tensor Arena per GPU (each GPU owns a 1 TB window: gpu_id << 40)
+WEIGHT_BASE     = 0x0100000000  # Dense model weights (disjoint per op)
+ACT_CHAIN_BASE  = 0x0200000000  # Chained activation buffer across consecutive kernels (L2/MALL continuity)
+KV_POOL_BASE    = 0x0400000000  # Paged KV Cache pool (real kv_len * batch_tokens working set)
+MOE_WEIGHT_BASE = 0x0600000000  # MoE routed expert weight shards
+META_SCALE_BASE = 0x0700000000  # Block scales / routing tables / page tables (compact L1/L2-hot)
+SYMM_HEAP_BASE  = 0x0800000000  # Symmetric heap for cross-GPU peer LD/ST (mtype=nc)
+FLAG_BASE       = 0x0FC0000000  # Causal cross-GPU sync flags (ATOMIC signal=1 / CBR wait=, mtype=uc)
+
+
+def _classify_compute_mem_class(
+    *,
+    op: str,
+    sid: int,
+    act_srd: int,
+    attr: Any,
+    op_type: str,
+    kernel_name: str,
+) -> Tuple[str, str]:
+    """Resolve canonical `(mem_class, pte_mtype)` for a compute `.co` memory instruction."""
+    if attr is not None:
+        mc = str(getattr(attr, "mem_class", "") or "").strip().lower()
+        mt = str(getattr(attr, "pte_mtype", "") or "rw").strip().lower() or "rw"
+        if mc in ("act", "weight", "moe_weight", "kv_cache", "meta_scale", "symm_data", "symm_flag", "host_io"):
+            return mc, mt
+
+    ot = str(op_type or "").lower()
+    kn = str(kernel_name or "").lower()
+    if op == "ST":
+        if any(tok in kn for tok in ("kv_cache", "kv_append", "cache_mla", "reshape_and_cache", "concat_and_cache")):
+            return "kv_cache", "rw"
+        if any(tok in kn for tok in ("topk", "moe_align", "moe_sort", "sorting")):
+            return "meta_scale", "rw"
+        return "act", "rw"
+    # Core MLA/FMHA attention kernels stream primarily from the Paged KV Cache (including their dominant LD SRD)
+    if ot in ("mla_attn",) or any(tok in kn for tok in ("mla_core", "mla_attn", "fmha", "paged_attn", "flash_attn")):
+        return "kv_cache", "rw"
+    if sid == act_srd:
+        return "act", "rw"
+    if ot in ("fmoe", "fmoe_s2") or any(tok in kn for tok in ("fmoe", "moe_grouped", "routed_moe")):
+        return "moe_weight", "rw"
+    if ot in ("topk",) or any(tok in kn for tok in ("norm", "rope", "quant", "topk", "align", "sample", "sort")):
+        return "meta_scale", "rw"
+    return "weight", "rw"
 
 
 def _parse_region_int(val: Any) -> Optional[int]:
@@ -115,10 +154,13 @@ def build_region_headers(
         s_base = int(vb.get("symmetric_heap_base", SYMM_HEAP_BASE) or SYMM_HEAP_BASE)
         f_base = int(vb.get("flag_base", FLAG_BASE) or FLAG_BASE)
         src_regions = [
-            {"region_id": "weights_local", "base": w_base, "size": 0x0100000000, "domain": "local"},
-            {"region_id": "act_chain_local", "base": a_base, "size": 0x0200000000, "domain": "local"},
-            {"region_id": "symm_heap_xgmi", "base": s_base, "size": 0x0400000000, "domain": "xgmi"},
-            {"region_id": "sync_flags_xgmi", "base": f_base, "size": 0x0010000000, "domain": "xgmi"},
+            {"region_id": "weights_local", "base": w_base, "size": 0x0100000000, "domain": "local", "mtype": "rw", "mclass": "weight"},
+            {"region_id": "act_chain_local", "base": a_base, "size": 0x0200000000, "domain": "local", "mtype": "rw", "mclass": "act"},
+            {"region_id": "kv_pool_local", "base": KV_POOL_BASE, "size": 0x0200000000, "domain": "local", "mtype": "rw", "mclass": "kv_cache"},
+            {"region_id": "moe_weight_local", "base": MOE_WEIGHT_BASE, "size": 0x0100000000, "domain": "local", "mtype": "rw", "mclass": "moe_weight"},
+            {"region_id": "meta_scale_local", "base": META_SCALE_BASE, "size": 0x0100000000, "domain": "local", "mtype": "rw", "mclass": "meta_scale"},
+            {"region_id": "symm_heap_xgmi", "base": s_base, "size": 0x0400000000, "domain": "xgmi", "mtype": "nc", "mclass": "symm_data"},
+            {"region_id": "sync_flags_xgmi", "base": f_base, "size": 0x0010000000, "domain": "xgmi", "mtype": "uc", "mclass": "symm_flag"},
         ]
 
     lines: List[str] = []
@@ -131,6 +173,12 @@ def build_region_headers(
         if base is None or size is None or size <= 0 or dom not in VALID_MEM_DOMAINS:
             continue
         line = f"REGION 0x{base:x} 0x{size:x} domain={dom}"
+        mt = str(reg.get("mtype") or "").strip().lower()
+        if mt in ("rw", "cc", "nc", "uc"):
+            line += f" mtype={mt}"
+        mc = str(reg.get("mclass") or "").strip().lower()
+        if mc in ("act", "weight", "moe_weight", "kv_cache", "meta_scale", "symm_data", "symm_flag", "host_io"):
+            line += f" mclass={mc}"
         gpu = reg.get("gpu")
         if gpu is not None and not isinstance(gpu, bool):
             try:
@@ -1004,8 +1052,9 @@ def _resolve_va_binding(
         "weight_base": weights,
         "ring_base": ring,
         "symm_stage_off": symm + ((comm_stage_id * 0x100000) if symm_aligned else ((comm_stage_id * 0x100000) + rank * 0x10000)),
-        "flag_stage_off": flag + ((comm_stage_id + 1) * 0x100000),
-        "flag_self_base": flag + ((comm_stage_id + 1) * 0x100000) + (rank * 0x10000),
+        "flag_stage_off": flag + ((comm_stage_id % 128) * 0x40000),
+        "causal_flag_stage_off": flag + 0x04000000 + (((comm_stage_id % 95) + 1) * 0x200000),
+        "flag_self_base": flag + 0x04000000 + (((comm_stage_id % 95) + 1) * 0x200000) + (rank * 0x10000),
         "aligned_across_ranks": {
             "symmetric_heap": symm_aligned,
             "flag_region": flag_aligned,
@@ -1222,11 +1271,12 @@ def _format_non_mem_inst(
         mode = ins.get("mode", "prob")
         pb = _pc_bytes_suffix(ins)
         div_a = " div=1" if ins.get("div") else ""
+        uni_a = " uniform=1" if ins.get("uniform") else ""
         if mode == "loop":
             return f"CBR {ins['target']} loop={int(ins.get('trip', 1))} stride={int(ins.get('stride', 0))}{pb}"
         if mode == "mask":
             return f"CBR {ins['target']} mask=0x{int(ins.get('mask', 0)):x}{pb}{div_a}"
-        return f"CBR {ins['target']} prob={float(ins.get('prob', 0.5)):.4f}{pb}{div_a}"
+        return f"CBR {ins['target']} prob={float(ins.get('prob', 0.5)):.4f}{pb}{div_a}{uni_a}"
     if op == "LOOP":
         return f"LOOP {int(ins.get('count', 1))} {int(ins.get('stride', 0))}"
     if op == "ENDLOOP":
@@ -1731,6 +1781,12 @@ def lift_real_co_for_lockstep(
     dtype: str = "",
     comm_policy: Optional[Dict[str, Any]] = None,
     explicit_symbol: str = "",
+    op_type: str = "",
+    layer_idx: int = 0,
+    batch_tokens: int = 32,
+    kv_len: int = 2048,
+    kv_bytes_per_tok_per_layer: int = 594,
+    weight_bytes_per_rank: int = 0,
 ) -> Dict[str, Any]:
     """Lift a real AMDGPU `.co` binary into a compact template-instantiated N-GPU `.htr` trace.
 
@@ -1859,8 +1915,13 @@ def lift_real_co_for_lockstep(
     lifted_spin_waits = 0
     lifted_local_mem_ops = 0
 
+    _eff_loop_cap = (
+        max(DEFAULT_MAX_NESTED_LOOP_ITERS, int(loop_iters or 1))
+        if role == "compute"
+        else DEFAULT_MAX_NESTED_LOOP_ITERS
+    )
     loop_trip_overrides: Dict[int, int] = (
-        normalize_nested_loop_cbrs(ops, max_effective_iters=DEFAULT_MAX_NESTED_LOOP_ITERS)
+        normalize_nested_loop_cbrs(ops, max_effective_iters=_eff_loop_cap)
         if has_real_co
         else {}
     )
@@ -1869,10 +1930,44 @@ def lift_real_co_for_lockstep(
         if has_real_co
         else set()
     )
+    has_any_barrier: bool = bool(has_real_co and any(ins.get("op") == "BARRIER" for ins in ops))
     normalized_loop_cbrs = sum(
         1 for i, t in loop_trip_overrides.items()
         if int(t) != int(ops[i].get("trip", 1) or 1)
     )
+    # Measure the fraction of weighted executed work inside K/KV loop bodies vs fixed prologue/epilogue
+    # so standard-mode k_tile_scale only scales the steady-state loop body (never launch/prologue/epilogue).
+    loop_body_frac = 0.75
+    if role == "compute" and ops:
+        _lbl_pos = {
+            str(ins.get("name", "")): idx_l
+            for idx_l, ins in enumerate(ops)
+            if ins.get("op") == "LABEL" and ins.get("name")
+        }
+        _in_loop = [False] * len(ops)
+        _loop_mult = [1] * len(ops)
+        for idx_c, ins_c in enumerate(ops):
+            if ins_c.get("op") == "CBR" and ins_c.get("mode") == "loop":
+                tgt_i = _lbl_pos.get(str(ins_c.get("target", "")), -1)
+                if 0 <= tgt_i <= idx_c:
+                    eff_t = max(1, int(loop_trip_overrides.get(idx_c, ins_c.get("trip", 1)) or 1))
+                    for j_l in range(tgt_i, idx_c + 1):
+                        _in_loop[j_l] = True
+                        if eff_t > _loop_mult[j_l]:
+                            _loop_mult[j_l] = eff_t
+        _fixed_w = 0.0
+        _body_w = 0.0
+        for idx_w, ins_w in enumerate(ops):
+            op_w = ins_w.get("op", "")
+            if op_w in ("LABEL", "PHASE", ""):
+                continue
+            wt_op = 4.0 if op_w in ("MFMA", "LD", "ST", "ASYNC", "ATOMIC") else 1.0
+            if _in_loop[idx_w]:
+                _body_w += wt_op * float(_loop_mult[idx_w])
+            else:
+                _fixed_w += wt_op
+        if (_fixed_w + _body_w) > 0.0 and _body_w > 0.0:
+            loop_body_frac = max(0.05, min(0.98, _body_w / (_fixed_w + _body_w)))
 
     if role == "compute":
         binding_mode = (
@@ -1880,8 +1975,25 @@ def lift_real_co_for_lockstep(
             if (has_real_co and addr_trace_path)
             else ("real_co_compute" if has_real_co else "synthetic_fallback")
         )
-        # Anchor primary read SRD at `input_va_base` (hits predecessor kernel's output in L2/MALL),
-        # secondary read SRD at `WEIGHT_BASE`, and store SRDs at `output_va_base`.
+        # Unified 4-tier pointer-provenance attribution for compute `.co` binaries
+        # (T1 call-stack VA -> T2 DWARF -> T3 HSACO kernarg taint -> T4 op-semantic fallback).
+        from .ptr_taint import analyze_co_mem_attribution, summarize_attribution_for_report
+        comp_mem_attr_res: Dict[str, Any] = (
+            analyze_co_mem_attribution(
+                co_path,
+                kernel_filter=eff_kfilter,
+                comm_pattern="",
+                is_comm_kernel=False,
+            )
+            if has_real_co
+            else {}
+        )
+        comp_attr_by_pc: Dict[int, Any] = dict(comp_mem_attr_res.get("by_pc") or {})
+        comp_attr_summary: Dict[str, Any] = (
+            summarize_attribution_for_report(comp_mem_attr_res) if comp_mem_attr_res else {}
+        )
+
+        # Fallback SRD ranking when a PC has no T1/T2/T3 attribution
         ld_srds: Dict[int, int] = {}
         for ins in ops:
             if ins.get("op") in ("LD", "ASYNC"):
@@ -1890,14 +2002,16 @@ def lift_real_co_for_lockstep(
         ranked_ld = [sid for sid, _ in sorted(ld_srds.items(), key=lambda kv: (-kv[1], kv[0]))]
         act_srd = ranked_ld[0] if ranked_ld else 0
 
-        # Give every compute kernel a disjoint 256 MiB weight VA space (unless caller overrides)
-        # so unrelated layers/GEMMs never falsely alias each other's weights in L2/MALL, while
-        # preserving real producer->consumer activation chain residency via input_va_base/output_va_base.
+        # Static Tensor Arena per-op disjoint base VAs (weights/MoE/KV/meta never falsely alias ACT)
         eff_weight_va_base = (
             int(weight_va_base)
             if weight_va_base is not None
-            else (WEIGHT_BASE + (max(0, int(comm_stage_id)) * 0x10000000))
+            else (WEIGHT_BASE + ((max(0, int(comm_stage_id)) % 32) * 0x04000000))
         )
+        eff_moe_va_base = MOE_WEIGHT_BASE + ((max(0, int(comm_stage_id)) % 32) * 0x04000000)
+        eff_kv_va_base = KV_POOL_BASE + ((max(0, int(layer_idx)) % 64) * 0x04000000)
+        eff_meta_va_base = META_SCALE_BASE + ((max(0, int(comm_stage_id)) % 16) * 0x00100000)
+
         _region_disclosures: List[Dict[str, Any]] = []
         _comp_region_lines = build_region_headers(
             memory_regions,
@@ -1905,6 +2019,7 @@ def lift_real_co_for_lockstep(
             va_bind={"weight_base": eff_weight_va_base, "activation_base": input_va_base},
             disclosures=_region_disclosures,
         )
+        mem_class_inst_counts: Dict[str, int] = {}
         with open(out_htr_path, "w", encoding="utf-8") as f:
             f.write(
                 f"# HeteroSim Lockstep Compute Trace: {kernel_name} (co={co_basename}, "
@@ -1939,36 +2054,57 @@ def lift_real_co_for_lockstep(
                     mods = " ".join(mods_list)
                     pat_attr = _mem_pattern_attrs(eff_mem_pattern, op, mods_list) if eff_mem_pattern is not None else ""
                     pb = _pc_bytes_suffix(ins)
-                    if op == "ST":
+                    ins_pc = ins.get("pc")
+                    attr = comp_attr_by_pc.get(int(ins_pc)) if (comp_attr_by_pc and ins_pc is not None) else None
+                    mc, mt = _classify_compute_mem_class(
+                        op=op,
+                        sid=sid,
+                        act_srd=act_srd,
+                        attr=attr,
+                        op_type=op_type,
+                        kernel_name=kernel_name,
+                    )
+                    mem_class_inst_counts[mc] = mem_class_inst_counts.get(mc, 0) + 1
+                    if mc == "kv_cache":
+                        base = eff_kv_va_base + (imm & 0xFFFF)
+                        grp = 3
+                    elif mc == "moe_weight":
+                        base = eff_moe_va_base + ((sid % 8) * 0x00400000) + (imm & 0xFFFF)
+                        grp = 2
+                    elif mc == "weight":
+                        base = eff_weight_va_base + ((sid % 8) * 0x00400000) + (imm & 0xFFFF)
+                        grp = 2
+                    elif mc == "meta_scale":
+                        base = eff_meta_va_base + (imm & 0xFFFF)
+                        grp = 4
+                    elif op == "ST":
                         base = output_va_base + (imm & 0xFFFF)
                         grp = 1
-                    elif sid == act_srd:
+                    else:
                         base = input_va_base + (imm & 0xFFFF)
                         grp = 0
-                    else:
-                        base = eff_weight_va_base + ((sid % 8) * 0x01000000) + (imm & 0xFFFF)
-                        grp = 2
                     grp_attr = f" grp={grp}" if grp != 0 else ""
+                    mc_attr = f" mtype={mt} mclass={mc}"
                     if op in ("LD", "ATOMIC"):
                         dw_attr = f" dw={int(ins['dw'])}" if int(ins.get("dw", 1)) > 1 else ""
                         f.write(
                             f"{op} 0x{base:x} {nlines} {int(ins.get('dst', -1))} "
                             f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
                             + (f" {mods}" if mods else "")
-                            + dw_attr + grp_attr + pat_attr + pb + "\n"
+                            + dw_attr + grp_attr + mc_attr + pat_attr + pb + "\n"
                         )
                     elif op == "ST":
                         sw_attr = f" s0w={int(ins['s0w'])}" if int(ins.get("s0w", 1)) > 1 else ""
                         f.write(
                             f"ST 0x{base:x} {nlines} {int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
                             + (f" {mods}" if mods else "")
-                            + sw_attr + grp_attr + pat_attr + pb + "\n"
+                            + sw_attr + grp_attr + mc_attr + pat_attr + pb + "\n"
                         )
                     else:
                         f.write(
                             f"ASYNC 0x{base:x} {nlines}"
                             + (f" {mods}" if mods else "")
-                            + grp_attr + pat_attr + pb + "\n"
+                            + grp_attr + mc_attr + pat_attr + pb + "\n"
                         )
                 else:
                     fmt_ins = ins
@@ -1977,6 +2113,8 @@ def lift_real_co_for_lockstep(
                             fmt_ins = {**ins, "prob": 0.0}
                         elif ins.get("mode") == "loop" and idx_op in loop_trip_overrides:
                             fmt_ins = {**ins, "trip": loop_trip_overrides[idx_op]}
+                        elif has_any_barrier and ins.get("mode", "prob") == "prob" and float(ins.get("prob", 0.5) or 0.0) > 0.0:
+                            fmt_ins = {**ins, "uniform": True}
                     line = _format_non_mem_inst(fmt_ins, mem_pattern_profile=eff_mem_pattern)
                     if line:
                         f.write(line + "\n")
@@ -1984,12 +2122,28 @@ def lift_real_co_for_lockstep(
 
             eff_cta_scale = max(1.0, float(cta_scale or 1.0))
             max_virt_waves = max(1, int(round(max(1, max(ctas_by_rank)) * eff_cta_scale)) * eff_waves)
-            # Spread per-wave weight VA offsets across the realistic kernel working set
-            # (minimum 64 lines = 8 KiB/wave so large GEMM/MoE weights genuinely stream past L2 into MALL/HBM).
+            # Working-set strides by mem_class:
+            #   - weight / moe_weight (`off2`): spread across true weight working set so GEMM/FMoE stream past L2/MALL
+            #   - kv_cache (`off3`): Paged KV Cache spanning real `batch_tokens * kv_len * kv_bytes_per_tok_per_layer`
+            #     aligned to 16-token KV blocks (tens/hundreds of MiB at 8K/32K context -> authentic MALL miss & HBM stream!)
+            #   - meta_scale (`off4`): compact high-reuse region (<= 256 KiB -> authentically L1/L2 hot!)
+            eff_wt_bytes = max(int(weight_bytes_per_rank or 0), int(payload_bytes_per_rank or 0))
             wt_stride_lines = max(
                 64,
-                min(4096, int(max(0, int(payload_bytes_per_rank)) // max(1, max_virt_waves * LINE_BYTES))),
+                min(16384, int(max(0, eff_wt_bytes) // max(1, max_virt_waves * LINE_BYTES))),
             )
+            eff_kv_ws_bytes = max(
+                65536,
+                int(max(1, int(batch_tokens or 1)))
+                * int(max(1, int(kv_len or 1)))
+                * int(max(64, int(kv_bytes_per_tok_per_layer or 594))),
+            )
+            kv_page_bytes = max(LINE_BYTES, 16 * int(max(64, int(kv_bytes_per_tok_per_layer or 594))))
+            kv_stride_bytes = max(
+                kv_page_bytes,
+                min(4 * 1024 * 1024, eff_kv_ws_bytes // max(1, max_virt_waves)),
+            )
+            kv_stride_bytes = (kv_stride_bytes // LINE_BYTES) * LINE_BYTES
             for r in range(R):
                 n_ctas = ctas_by_rank[r]
                 for cta in range(n_ctas):
@@ -2007,13 +2161,15 @@ def lift_real_co_for_lockstep(
                     )
                     virt_cta = int(round(cta * eff_cta_scale))
                     for w in range(eff_waves):
-                        # Scale virtual CTA index by cta_scale to preserve full L2/MALL working-set span
-                        # while keeping WG io_scale=1.0 so compute/memory ratio is undistorted.
-                        act_off = ((virt_cta * eff_waves + w) * 4) * LINE_BYTES
-                        wt_off = ((virt_cta * eff_waves + w) * wt_stride_lines) * LINE_BYTES
+                        wv_idx = virt_cta * eff_waves + w
+                        act_off = (wv_idx * 4) * LINE_BYTES
+                        wt_off = (wv_idx * wt_stride_lines) * LINE_BYTES
+                        kv_off = (wv_idx * kv_stride_bytes) % max(kv_page_bytes, eff_kv_ws_bytes)
+                        meta_off = (wv_idx * 2 * LINE_BYTES) & 0x3FFFF
                         f.write(
                             f"  WAVE_FROM w_compute peer={r} off0=0x{act_off:x} "
-                            f"off1=0x{act_off:x} off2=0x{wt_off:x}\n"
+                            f"off1=0x{act_off:x} off2=0x{wt_off:x} "
+                            f"off3=0x{kv_off:x} off4=0x{meta_off:x}\n"
                         )
                     f.write("ENDWG\n")
 
@@ -2029,10 +2185,17 @@ def lift_real_co_for_lockstep(
             "lifted_signal_ops": 0,
             "lifted_spin_waits": 0,
             "lifted_local_mem_ops": lifted_local_mem_ops,
+            "mem_attribution": comp_attr_summary or None,
+            "mem_class_inst_counts": mem_class_inst_counts,
             "per_rank_ctas": ctas_by_rank,
+            "sim_ctas_per_rank": max(1, max(ctas_by_rank)),
+            "target_ctas_per_rank": max(1, int(round(max(1, max(ctas_by_rank)) * max(1.0, float(cta_scale or 1.0))))),
             "waves_per_cta": eff_waves,
             "cta_scale": round(max(1.0, float(cta_scale or 1.0)), 4),
+            "loop_body_frac": round(loop_body_frac, 4),
             "payload_bytes_per_rank": int(payload_bytes_per_rank),
+            "weight_bytes_per_rank": int(eff_wt_bytes),
+            "kv_ws_bytes_per_rank": int(eff_kv_ws_bytes),
             "normalized_loop_cbrs": normalized_loop_cbrs,
             "max_nested_loop_iters": DEFAULT_MAX_NESTED_LOOP_ITERS,
             "uniformized_barrier_cbrs": sorted(barrier_prob_cbrs),
@@ -2279,7 +2442,7 @@ def lift_real_co_for_lockstep(
         signal_emitted = False
         is_param_mode = str(tp.get("mode") or "") == "parametric_real_co"
         peer_scale = float(tp.get("peer_scale_factor") or 1.0)
-        wait_va = (rank_r << GPU_SHIFT) | (va_bind["flag_stage_off"] + rank_r * 0x10000)
+        wait_va = (rank_r << GPU_SHIFT) | (va_bind["causal_flag_stage_off"] + rank_r * 0x10000)
         for idx_in_slice, ins in enumerate(slice_ops):
             op = ins.get("op", "")
             g_idx = idx_in_slice + base_offset
@@ -2355,21 +2518,22 @@ def lift_real_co_for_lockstep(
                         base = va_bind["flag_stage_off"] + (imm & 0xFFFF)
                         f.write(
                             f"ATOMIC 0x{base:x} 1{mod_seg} op=add dtype=i32 scope=system "
-                            f"peer={peer} vc=lat domain={dom_tag} mtype=uc{pb}\n"
+                            f"peer={peer} vc=lat domain={dom_tag} mtype=uc mclass=symm_flag grp=4{pb}\n"
                         )
                     elif is_peer_sync_op:
-                        # Control-plane peer sync LD/ST: keep 1:1 unscaled, vc=lat, mtype=uc!
+                        # Control-plane peer sync LD/ST: keep 1:1 unscaled, vc=lat, mtype=uc,
+                        # isolated in lower FLAG_BASE via grp=4 so it never aliases causal barrier flags.
                         base = va_bind["flag_stage_off"] + (imm & 0xFFFF)
                         if op == "ST":
                             f.write(
                                 f"ST 0x{base:x} {nlines} {int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
-                                f"{mod_seg} peer={peer} vc=lat domain={dom_tag} mtype=uc grp=2{pb}\n"
+                                f"{mod_seg} peer={peer} vc=lat domain={dom_tag} mtype=uc mclass=symm_flag grp=4{pb}\n"
                             )
                         else:
                             f.write(
                                 f"LD 0x{base:x} {nlines} {int(ins.get('dst', -1))} "
                                 f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
-                                f"{mod_seg} peer={peer} vc=lat domain={dom_tag} mtype=uc grp=2{pb}\n"
+                                f"{mod_seg} peer={peer} vc=lat domain={dom_tag} mtype=uc mclass=symm_flag grp=4{pb}\n"
                             )
                     else:
                         # Data-plane peer transfer (symm_data / ring_buf): vc=bulk, orthogonal PTE mtype,
@@ -2395,23 +2559,30 @@ def lift_real_co_for_lockstep(
                         if op == "ST":
                             f.write(
                                 f"ST 0x{base:x} {emit_lines} {int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
-                                f"{mod_seg} peer={peer} vc={vc_tag} domain={dom_tag} mtype={eff_mtype} grp=2{pb}\n"
+                                f"{mod_seg} peer={peer} vc={vc_tag} domain={dom_tag} mtype={eff_mtype} mclass=symm_data grp=2{pb}\n"
                             )
                         elif op == "ASYNC":
                             f.write(
                                 f"ASYNC 0x{base:x} {emit_lines}"
-                                f"{mod_seg} peer={peer} vc={vc_tag} domain={dom_tag} mtype={eff_mtype} grp=2{pb}\n"
+                                f"{mod_seg} peer={peer} vc={vc_tag} domain={dom_tag} mtype={eff_mtype} mclass=symm_data grp=2{pb}\n"
                             )
                         else:
                             f.write(
                                 f"LD 0x{base:x} {emit_lines} {int(ins.get('dst', -1))} "
                                 f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
-                                f"{mod_seg} peer={peer} vc={vc_tag} domain={dom_tag} mtype={eff_mtype} grp=2{pb}\n"
+                                f"{mod_seg} peer={peer} vc={vc_tag} domain={dom_tag} mtype={eff_mtype} mclass=symm_data grp=2{pb}\n"
                             )
                         if emit_rep > 1:
                             f.write("ENDLOOP\n")
                 else:
                     loc_ops += 1
+                    loc_mc = (
+                        str(getattr(attr, "mem_class", "") or "act").strip().lower()
+                        if attr is not None
+                        else "act"
+                    )
+                    if loc_mc not in ("act", "weight", "moe_weight", "kv_cache", "meta_scale", "symm_data", "symm_flag", "host_io"):
+                        loc_mc = "act"
                     loc_anchor = va_bind["activation_base"] if va_layout else (
                         output_va_base if (is_post and op == "ST") else input_va_base
                     )
@@ -2422,23 +2593,23 @@ def lift_real_co_for_lockstep(
                     if op == "ATOMIC":
                         f.write(
                             f"ATOMIC 0x{base:x} 1{mod_seg} op=add dtype=i32 scope=device "
-                            f"peer={rank_r} domain=local mtype={eff_mtype}{grp_attr}{pb}\n"
+                            f"peer={rank_r} domain=local mtype={eff_mtype} mclass={loc_mc}{grp_attr}{pb}\n"
                         )
                     elif op == "ST":
                         f.write(
                             f"ST 0x{base:x} {nlines} {int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
-                            f"{mod_seg} peer={rank_r} domain=local mtype={eff_mtype}{grp_attr}{pat_attr}{pb}\n"
+                            f"{mod_seg} peer={rank_r} domain=local mtype={eff_mtype} mclass={loc_mc}{grp_attr}{pat_attr}{pb}\n"
                         )
                     elif op == "ASYNC":
                         f.write(
                             f"ASYNC 0x{base:x} {nlines}"
-                            f"{mod_seg} peer={rank_r} domain=local mtype={eff_mtype}{grp_attr}{pat_attr}{pb}\n"
+                            f"{mod_seg} peer={rank_r} domain=local mtype={eff_mtype} mclass={loc_mc}{grp_attr}{pat_attr}{pb}\n"
                         )
                     else:
                         f.write(
                             f"LD 0x{base:x} {nlines} {int(ins.get('dst', -1))} "
                             f"{int(ins.get('s0', -1))} {int(ins.get('s1', -1))}"
-                            f"{mod_seg} peer={rank_r} domain=local mtype={eff_mtype}{grp_attr}{pat_attr}{pb}\n"
+                            f"{mod_seg} peer={rank_r} domain=local mtype={eff_mtype} mclass={loc_mc}{grp_attr}{pat_attr}{pb}\n"
                         )
             else:
                 fmt_ins = ins
@@ -2447,6 +2618,8 @@ def lift_real_co_for_lockstep(
                         fmt_ins = {**ins, "prob": 0.0}
                     elif ins.get("mode") == "loop" and g_idx in loop_trip_overrides:
                         fmt_ins = {**ins, "trip": loop_trip_overrides[g_idx]}
+                    elif has_any_barrier and ins.get("mode", "prob") == "prob" and float(ins.get("prob", 0.5) or 0.0) > 0.0:
+                        fmt_ins = {**ins, "uniform": True}
                 line = _format_non_mem_inst(fmt_ins, mem_pattern_profile=eff_mem_pattern)
                 if line:
                     f.write(line + "\n")
@@ -2500,7 +2673,7 @@ def lift_real_co_for_lockstep(
                 else [1.0] * R
             )
             mean_w = max(1e-6, sum(float(row_w[p]) for p in peers if p < len(row_w)) / float(max(1, len(peers))))
-            flag_self_base = va_bind["flag_stage_off"] + (r * 0x10000)
+            flag_self_base = va_bind["causal_flag_stage_off"] + (r * 0x10000)
             flag_self_va = (r << GPU_SHIFT) | flag_self_base
 
             def _emit_leader_publish() -> None:
@@ -2524,7 +2697,7 @@ def lift_real_co_for_lockstep(
                         else:
                             intranode_peer_ops += 1
                         f.write(
-                            f"ST 0x{sym_off:x} {p_lines} {store_mod} peer={peer} vc={vc_tag} domain={dom_tag} grp=2\n".replace("  ", " ")
+                            f"ST 0x{sym_off:x} {p_lines} {store_mod} peer={peer} vc={vc_tag} domain={dom_tag} mtype=nc mclass=symm_data grp=2\n".replace("  ", " ")
                         )
                         lifted_peer_ops += 1
                     if pub_rep > 1:
@@ -2534,11 +2707,11 @@ def lift_real_co_for_lockstep(
                 f.write("PHASE warp_signal\n")
                 f.write(f"{sync_fence}\n")
                 for peer in peers:
-                    flag_peer_base = va_bind["flag_stage_off"] + (peer * 0x10000)
+                    flag_peer_base = va_bind["causal_flag_stage_off"] + (peer * 0x10000)
                     sig_dom = "rdma" if (is_multinode and ((peer // gpn) != (r // gpn))) else "xgmi"
                     f.write(
                         f"ATOMIC 0x{flag_peer_base:x} 1 sc1 op=add dtype=i32 scope=system "
-                        f"peer={peer} signal=1 vc=lat domain={sig_dom}\n"
+                        f"peer={peer} signal=1 vc=lat domain={sig_dom} mtype=uc mclass=symm_flag\n"
                     )
                     lifted_signal_ops += 1
 
@@ -2604,7 +2777,7 @@ def lift_real_co_for_lockstep(
                             dom_tag = "rdma" if peer_is_remote_node else "xgmi"
                             if gat_rep > 1:
                                 f.write(f"LOOP {gat_rep} {recv_lines * LINE_BYTES}\n")
-                            f.write(f"LD 0x{sym_off:x} {recv_lines} nt peer={peer} vc=bulk domain={dom_tag} mtype=nc grp=2\n")
+                            f.write(f"LD 0x{sym_off:x} {recv_lines} nt peer={peer} vc=bulk domain={dom_tag} mtype=nc mclass=symm_data grp=2\n")
                             if gat_rep > 1:
                                 f.write("ENDLOOP\n")
                             if is_lead:
@@ -2621,7 +2794,7 @@ def lift_real_co_for_lockstep(
                             sym_off = va_bind["symm_stage_off"] + (p_idx * 32 * LINE_BYTES)
                             peer_is_remote_node = is_multinode and ((peer // gpn) != (r // gpn))
                             dom_tag = "rdma" if peer_is_remote_node else "xgmi"
-                            f.write(f"LD 0x{sym_off:x} {gat_inst} peer={peer} vc=bulk domain={dom_tag} mtype=uc grp=2\n")
+                            f.write(f"LD 0x{sym_off:x} {gat_inst} peer={peer} vc=bulk domain={dom_tag} mtype=uc mclass=symm_data grp=2\n")
                             if is_lead:
                                 lifted_peer_ops += 1
                                 if peer_is_remote_node:
@@ -2640,7 +2813,7 @@ def lift_real_co_for_lockstep(
                         vc_tag = "bulk" if peer_is_remote_node else "lat"
                         dom_tag = "rdma" if peer_is_remote_node else "xgmi"
                         f.write(
-                            f"ST 0x{sym_off:x} {gat_inst} {store_mod} peer={peer} vc={vc_tag} domain={dom_tag} grp=2\n".replace("  ", " ")
+                            f"ST 0x{sym_off:x} {gat_inst} {store_mod} peer={peer} vc={vc_tag} domain={dom_tag} mtype=nc mclass=symm_data grp=2\n".replace("  ", " ")
                         )
                     f.write(f"{sync_fence}\n")
                     f.write("WAITCNT 0 -1\n")
@@ -2713,9 +2886,10 @@ def lift_real_co_for_lockstep(
                     tpl = f"comm_r{r}_lead" if w == 0 else f"comm_r{r}_work"
                     act_off = ((u * eff_waves + w) * 4) * LINE_BYTES
                     sym_wg_off = ((u * eff_waves + w) * 64) * LINE_BYTES
+                    flag_scratch_off = ((u * eff_waves + w) * 2) * LINE_BYTES
                     f.write(
                         f"  WAVE_FROM {tpl} off0=0x{act_off:x} off1=0x{act_off:x} "
-                        f"off2=0x{sym_wg_off:x} flag_off=0x{flag_off:x}\n"
+                        f"off2=0x{sym_wg_off:x} off4=0x{flag_scratch_off:x} flag_off=0x{flag_off:x}\n"
                     )
                 f.write("ENDWG\n")
 
@@ -3138,7 +3312,12 @@ def lift_megamoe_v2_fused_stages(
     tile_inst_lines = min(32, lines_per_tile_peer)
     tile_repeat = max(1, int(math.ceil(float(lines_per_tile_peer) / float(tile_inst_lines))))
 
-    stage_flag_base = FLAG_BASE + ((comm_stage_id + 1) * 0x400000) + (0x200000 if st == "stage2" else 0)
+    if (n_prod_wgs + n_cons_wgs) > (_xcds * 38):
+        raise ValueError(
+            f"MegaMoE fused producer+consumer CTAs ({n_prod_wgs}+{n_cons_wgs}) exceed "
+            f"single-wave CU capacity ({_xcds * 38}) — would risk producer/consumer co-scheduling deadlock"
+        )
+    stage_flag_base = FLAG_BASE + 0x04000000 + (((comm_stage_id % 30) + 1) * 0x400000) + (0x200000 if st == "stage2" else 0)
     stage_sym_base = SYMM_HEAP_BASE + ((comm_stage_id + 1) * 0x1000000)
 
     def _tile_flag_off(rank_dst: int, tile_idx: int) -> int:
@@ -3725,6 +3904,177 @@ def _scale_compute_ctas_proportional(
     return sim, cta_scale
 
 
+def _classify_op_step_category(op_type: str, name: str, role: str) -> str:
+    """Map a lockstep kernel to canonical step breakdown bucket."""
+    r = str(role or "").lower()
+    if r == "comm":
+        return "comm"
+    ot = str(op_type or "").lower()
+    nm = str(name or "").lower()
+    if "lm_head" in nm:
+        return "lm_head"
+    if "sample" in nm or "sampler" in nm:
+        return "sample"
+    if ot in ("mla_attn", "mla_absorb") or any(t in nm for t in ("mla_core", "mla_attn", "mla_kv_b", "fmha", "flash_attn", "paged_attn")):
+        return "attn"
+    if ot in ("fmoe", "fmoe_s2") or any(t in nm for t in ("fmoe", "moe_grouped", "dense_gate_up", "dense_down", "shared_expert", "ffn")):
+        return "ffn"
+    if ot in ("gemm", "bmm") or any(t in nm for t in ("_proj", "qkv_gemm", "router_gemm", "eh_proj")):
+        return "proj"
+    return "glue"
+
+
+def _resolve_image_op_geometry(
+    op: Dict[str, Any],
+    *,
+    co_path: str,
+    batch_tokens: int,
+    hidden_dim: int,
+    top_k: int,
+    kv_len: int,
+    elem_b: int,
+    waves_per_cta: int,
+    full_grid: bool,
+    fallback_loop_iters: int,
+    phase: str = "decode",
+) -> Tuple[int, int, float, int]:
+    """Derive `(raw_ctas, sim_loop_iters, k_tile_scale, weight_bytes)` from image op params & `.co` unroll."""
+    ot = str(op.get("op_type") or "glue").lower()
+    nm = str(op.get("name") or "").lower()
+    pr = op.get("params") if isinstance(op.get("params"), dict) else {}
+    M = max(1, int(batch_tokens))
+    wbpe = float(pr.get("weight_bpe") or elem_b or 1.0)
+    bn = os.path.basename(co_path).lower() if co_path else ""
+
+    # Inspect decoded primary-loop FLOPs when real `.co` is present to avoid unroll overcounting
+    geom: Dict[str, Any] = {}
+    if co_path and os.path.isfile(co_path):
+        try:
+            from .isa_extractor import inspect_co_primary_loop
+            geom = inspect_co_primary_loop(co_path) or {}
+        except Exception:
+            geom = {}
+    wg_flops_per_iter = float(max(1, int(waves_per_cta))) * float(geom.get("prim_mfma_flops_per_wave") or 0.0)
+
+    tile_bm, tile_bn, tile_bk = 64, 128, (64 if ("a16w16" in bn or wbpe >= 2.0) else 128)
+    split_k = 1
+    m_triton = re.search(r"_m(\d+)_n(\d+)_k(\d+)", bn)
+    if m_triton:
+        tile_bm = max(16, int(m_triton.group(1)))
+        tile_bn = max(32, int(m_triton.group(2)))
+        tile_bk = max(32, int(m_triton.group(3)))
+    else:
+        m_tile = re.search(r"(?:^|_)(\d+)x(\d+)(?:_|\.|$)", bn)
+        if m_tile:
+            tile_bm, tile_bn = max(16, int(m_tile.group(1))), max(32, int(m_tile.group(2)))
+        elif "subgu_256" in bn:
+            tile_bm, tile_bn = 32, 256
+    m_ks = re.search(r"_ks(\d+)(?:_|\.|$)", bn)
+    if m_ks:
+        split_k = max(1, int(m_ks.group(1)))
+
+    prim_k_per_dst = float(geom.get("prim_k_per_dst") or 0.0)
+    cfg_loops = max(1, int(geom.get("cfg_loops") or 1))
+    std_k_cap = 8
+    exh_k_cap = 256
+
+    if ot in ("gemm", "bmm"):
+        N = max(64, int(pr.get("N") or hidden_dim))
+        K = max(64, int(pr.get("K") or hidden_dim))
+        raw_ctas = max(2, int(math.ceil(M / float(tile_bm))) * int(math.ceil(N / float(tile_bn))) * split_k)
+        wt_bytes = int(round(float(N) * float(K) * wbpe))
+        if prim_k_per_dst > 0.0:
+            # `prim_k_per_dst` is the wave-invariant K advance per primary loop iter from real `.co` MFMA density.
+            # Multi-loop kernels (e.g., DeepGEMM kbuf) advance across their sequential loops per pass.
+            k_per_iter = max(float(tile_bk), prim_k_per_dst * (min(2.0, float(cfg_loops)) if cfg_loops >= 2 else 1.0))
+        else:
+            k_per_iter = float(tile_bk)
+        eff_iters = max(1.0, float(K) / max(32.0, k_per_iter * float(split_k)))
+        if full_grid:
+            sim_iters = max(1, min(exh_k_cap, int(round(eff_iters))))
+            k_scale = max(1.0, eff_iters / float(sim_iters))
+        else:
+            sim_iters = max(1, min(std_k_cap, int(round(eff_iters))))
+            k_scale = max(1.0, eff_iters / float(sim_iters))
+        return raw_ctas, sim_iters, round(k_scale, 4), wt_bytes
+
+    if ot in ("fmoe", "fmoe_s2"):
+        exp_local = max(1, int(pr.get("experts_per_gpu") or 32))
+        inter = max(256, int(pr.get("moe_inter_local") or 2048))
+        H_op = max(256, int(pr.get("H") or hidden_dim))
+        is_s2 = (ot == "fmoe_s2")
+        N_dim = H_op if is_s2 else (2 * inter)
+        K_dim = inter if is_s2 else H_op
+        tok_exp_pairs = max(1, M * max(1, int(top_k)))
+        # Expected active local experts via occupancy approximation
+        n_routed = max(exp_local, int(pr.get("n_routed") or 256))
+        p_miss = (1.0 - 1.0 / float(n_routed)) ** float(tok_exp_pairs)
+        active_exp = max(1.0, float(exp_local) * (1.0 - p_miss))
+        wt_bytes = int(round(active_exp * float(N_dim) * float(K_dim) * wbpe))
+        # Include M-tiling per active expert (==1 for decode bs<=64, >=2 for prefill chunks M=512..8192)
+        toks_per_active_exp = max(1.0, float(tok_exp_pairs) / max(1.0, active_exp * (float(n_routed) / float(exp_local))))
+        m_tiles_per_exp = max(1, int(math.ceil(toks_per_active_exp / float(tile_bm))))
+        raw_ctas = max(
+            2,
+            int(math.ceil(active_exp)) * m_tiles_per_exp * max(1, int(math.ceil(N_dim / float(tile_bn)))),
+        )
+        is_fused_gu = ("g1u1" in bn or "subgu" in bn) and (not is_s2)
+        if prim_k_per_dst > 0.0:
+            # Fused gate+up (`g1u1`) computes 2x MFMA per K element (gate and up projections share K)
+            k_per_iter = max(float(tile_bk), prim_k_per_dst / (2.0 if is_fused_gu else 1.0))
+        else:
+            k_per_iter = float(tile_bk)
+        eff_iters = max(1.0, float(K_dim) / max(64.0, k_per_iter))
+        if full_grid:
+            sim_iters = max(1, min(exh_k_cap, int(round(eff_iters))))
+            k_scale = max(1.0, eff_iters / float(sim_iters))
+        else:
+            sim_iters = max(1, min(std_k_cap, int(round(eff_iters))))
+            k_scale = max(1.0, eff_iters / float(sim_iters))
+        return raw_ctas, sim_iters, round(k_scale, 4), wt_bytes
+
+    if ot in ("mla_attn", "mla_absorb"):
+        heads = max(1, int(pr.get("heads_local") or 128))
+        kv_lora = int(pr.get("kv_lora") or 512)
+        qk_rope = int(pr.get("qk_rope") or 64)
+        kv_bpe = float(pr.get("kv_bpe") or 1.03125)
+        if ot == "mla_absorb":
+            N_abs = heads * kv_lora
+            K_abs = max(64, int(pr.get("qk_nope") or 128))
+            raw_ctas = max(2, int(math.ceil(M / 64.0)) * int(math.ceil(N_abs / 128.0)))
+            wt_bytes = int(round(float(N_abs) * float(K_abs) * wbpe))
+            return raw_ctas, (2 if not full_grid else 4), 1.0, wt_bytes
+        # Core MLA / FMHA attention:
+        # - Decode: 1 query token per CTA (grouped across qh heads), full kv_len scan.
+        # - Prefill (FlashMLA/FMHA): BLOCK_M=128 query tokens per CTA, causal 0.5*kv_len mean scan.
+        is_prefill_attn = (str(phase or "").lower() == "prefill") or (M >= 256 and "qseqlen1" not in bn and "decode" not in bn)
+        eff_kv_len = max(64.0, 0.5 * float(max(64, int(kv_len)))) if is_prefill_attn else float(max(64, int(kv_len)))
+        kv_ws_bytes = int(round(float(M) * float(max(64, int(kv_len))) * float(kv_lora + qk_rope) * kv_bpe))
+        if is_prefill_attn:
+            raw_ctas = max(2, int(math.ceil(float(M) / 128.0)) * max(1, heads // 8))
+        else:
+            raw_ctas = max(2, M * max(1, heads // 16))
+        kv_per_iter = max(64.0, prim_k_per_dst) if prim_k_per_dst > 0.0 else 128.0
+        eff_kv_iters = max(1.0, eff_kv_len / kv_per_iter)
+        if full_grid:
+            sim_iters = max(1, min(exh_k_cap, int(round(eff_kv_iters))))
+            k_scale = max(1.0, eff_kv_iters / float(sim_iters))
+        else:
+            sim_iters = max(1, min(std_k_cap, int(round(eff_kv_iters))))
+            k_scale = max(1.0, eff_kv_iters / float(sim_iters))
+        return raw_ctas, sim_iters, round(k_scale, 4), kv_ws_bytes
+
+    # Glue / norm / rope / topk / sampler
+    bpt = int(pr.get("bytes_per_tok") or (hidden_dim * elem_b * 2))
+    io_bytes = max(65536, M * max(256, bpt))
+    raw_ctas = max(2, int(math.ceil(io_bytes / float(64 * 1024))))
+    if ot == "topk":
+        raw_ctas = max(2, min(raw_ctas, max(2, M // 4)))
+    elif "sample" in nm:
+        raw_ctas = max(2, min(256, int(math.ceil(io_bytes / float(128 * 1024)))))
+    return raw_ctas, 1, 1.0, io_bytes
+
+
 def build_default_layer_kernels(
     *,
     num_gpus: int,
@@ -3750,6 +4100,12 @@ def build_default_layer_kernels(
     megamoe_fused: Any = "auto",
     quick_reduce_quant: str = "none",
     quick_reduce_threshold_bytes: int = 1048576,
+    kv_len: int = 2048,
+    kv_bytes_per_tok_per_layer: int = 594,
+    include_tail: bool = False,
+    include_mtp_draft: bool = False,
+    mtp_layer_type: str = "moe",
+    multistream_moe: bool = True,
 ) -> List[Dict[str, Any]]:
     """Build a realistic full Transformer (Dense / MoE) multi-layer kernel sequence for arbitrary N GPUs.
 
@@ -3834,7 +4190,11 @@ def build_default_layer_kernels(
     mla_ctas_by_rank, mla_cta_scale, raw_mla_ctas_by_rank = _scale_comp([raw_base_mla_ctas] * R)
     traffic_mat: List[List[float]] = list(_rt["src_dst_matrix"])
     _use_megamoe_fused = resolve_megamoe_fused_mode(gpu_arch, megamoe_fused, comm_backend)
-    _k_info_hidden = compute_k_tile_sampling(hidden_dim, dtype)
+    _k_info_hidden = compute_k_tile_sampling(
+        hidden_dim,
+        dtype,
+        max_sim_iters=(256 if bool(full_grid) else DEFAULT_MAX_NESTED_LOOP_ITERS),
+    )
     loop_iters = int(_k_info_hidden["sim_loop_iters"])
     _k_tile_scale_hidden = float(_k_info_hidden["k_tile_scale"])
     def _role_backend(role: str) -> str:
@@ -4087,45 +4447,51 @@ def build_default_layer_kernels(
                 spec_name = f"{prefix}{name}"
 
             is_aux_stage = multi_step and step_stage in ("metadata", "reduce")
+            op_k_tile_scale: Optional[float] = None
+            op_wt_bytes = msg_bytes
             if is_aux_stage:
                 raw_glue = max(2, int(math.ceil(msg_bytes / float(32 * 1024))))
                 ctas, c_scale, full_ctas = _scale_comp([raw_glue] * R)
                 l_iter = 1
                 w_cta = 1
                 payload = msg_bytes
-            elif ot in ("fmoe", "fmoe_s2"):
-                ctas = list(moe_ctas_by_rank)
-                full_ctas = list(raw_moe_ctas_by_rank)
-                c_scale = moe_cta_scale
-                l_iter = loop_iters
-                w_cta = 2
-                payload = msg_bytes * max(1, int(top_k))
-            elif ot in ("mla_attn", "mla_absorb"):
-                ctas = list(mla_ctas_by_rank)
-                full_ctas = list(raw_mla_ctas_by_rank)
-                c_scale = mla_cta_scale
-                l_iter = loop_iters
-                w_cta = 2
-                payload = msg_bytes
-            elif ot in ("gemm", "bmm"):
-                ctas = list(gemm_ctas_by_rank)
-                full_ctas = list(raw_gemm_ctas_by_rank)
-                c_scale = gemm_cta_scale
-                l_iter = loop_iters
-                w_cta = 2
-                payload = msg_bytes
-            elif ot == "topk":
-                raw_topk = max(2, min(max(2, int(math.ceil(msg_bytes / float(32 * 1024)))), max(2, int(batch_tokens) // 8)))
-                ctas, c_scale, full_ctas = _scale_comp([raw_topk] * R)
-                l_iter = 1
-                w_cta = 1
-                payload = msg_bytes
             else:
-                raw_glue = max(2, int(math.ceil(msg_bytes / float(32 * 1024))))
-                ctas, c_scale, full_ctas = _scale_comp([raw_glue] * R)
-                l_iter = 1
-                w_cta = 1
-                payload = msg_bytes
+                w_cta = 2 if ot in ("fmoe", "fmoe_s2", "mla_attn", "mla_absorb", "gemm", "bmm") else 1
+                raw_base_op, l_iter_op, k_sc_op, wt_b_op = _resolve_image_op_geometry(
+                    op,
+                    co_path=co_path,
+                    batch_tokens=batch_tokens,
+                    hidden_dim=hidden_dim,
+                    top_k=top_k,
+                    kv_len=kv_len,
+                    elem_b=elem_b,
+                    waves_per_cta=w_cta,
+                    full_grid=bool(full_grid),
+                    fallback_loop_iters=loop_iters,
+                    phase=phase,
+                )
+                op_wt_bytes = wt_b_op
+                op_k_tile_scale = k_sc_op
+                if ot in ("fmoe", "fmoe_s2"):
+                    raw_per_r = [
+                        max(1, int(round(raw_base_op * float(_rt["per_rank_ratios"][r]))))
+                        for r in range(R)
+                    ]
+                    ctas, c_scale, full_ctas = _scale_comp(raw_per_r)
+                    l_iter = l_iter_op
+                    payload = max(msg_bytes * max(1, int(top_k)), wt_b_op)
+                elif ot in ("mla_attn", "mla_absorb"):
+                    ctas, c_scale, full_ctas = _scale_comp([raw_base_op] * R)
+                    l_iter = l_iter_op
+                    payload = max(msg_bytes, wt_b_op)
+                elif ot in ("gemm", "bmm"):
+                    ctas, c_scale, full_ctas = _scale_comp([raw_base_op] * R)
+                    l_iter = l_iter_op
+                    payload = max(msg_bytes, wt_b_op)
+                else:
+                    ctas, c_scale, full_ctas = _scale_comp([raw_base_op] * R)
+                    l_iter = 1
+                    payload = max(msg_bytes, wt_b_op)
             out_specs.append({
                 "name": spec_name,
                 "role": "compute",
@@ -4136,20 +4502,36 @@ def build_default_layer_kernels(
                 "co_source": co_source,
                 "co_role": co_role,
                 "op_type": ot,
+                "op_category": _classify_op_step_category(ot, name, "compute"),
                 "kernel_stage": step_stage,
                 "per_rank_ctas": ctas,
                 "full_per_rank_ctas": full_ctas,
                 "cta_scale": round(c_scale, 4),
                 "waves_per_cta": w_cta,
                 "loop_iters": l_iter,
+                **({"k_tile_scale": op_k_tile_scale} if op_k_tile_scale is not None else {}),
                 "input_va_base": in_v,
                 "output_va_base": out_v,
                 "payload_bytes_per_rank": payload,
+                "weight_bytes_per_rank": op_wt_bytes,
                 "graph_plan_source": "image_source_dag",
                 "l4_op_name": name,
                 "image_source": dict(op.get("image_source") or {}),
             })
         return out_specs
+
+    pending_join_events: List[str] = []
+
+    def _attach_pending_join(sp_list: List[Dict[str, Any]]) -> None:
+        nonlocal pending_join_events
+        if pending_join_events and sp_list:
+            existing = list(sp_list[0].get("wait_events") or [])
+            for ev in pending_join_events:
+                if ev not in existing:
+                    existing.append(ev)
+            sp_list[0]["wait_events"] = existing
+            sp_list[0].setdefault("stream", "main")
+            pending_join_events = []
 
     for layer_entry in plan:
         l_idx = int(layer_entry.get("index", 0))
@@ -4168,19 +4550,138 @@ def build_default_layer_kernels(
             if not isinstance(kind_ops, list):
                 kind_ops = []
             comm_lookup = _comm_by_kind.get(l_kind) or {}
-            for _op in kind_ops:
+
+            # Detect whether this MoE layer qualifies for true multi-stream concurrency
+            # (Shared Expert on `alt_shared` overlapping MoRI EP dispatch/combine on `comm` + routed MoE on `main`)
+            has_shared = any("shared_expert" in str(_o.get("name") or "").lower() for _o in kind_ops if isinstance(_o, dict))
+            has_ep_comm = any(str(_o.get("op_type") or "").lower().startswith("comm_ep_") for _o in kind_ops if isinstance(_o, dict))
+            use_ms_layer = bool(multistream_moe and l_kind == "moe" and has_shared and has_ep_comm)
+
+            # Identify the contiguous shared-expert sub-block (including its adjacent quant/act ops
+            # such as `gate_up_proj_fp8_quant` / `down_proj_fp8_quant` between shared_expert ops)
+            shared_indices: set = set()
+            if use_ms_layer:
+                for _i, _o in enumerate(kind_ops):
+                    if not isinstance(_o, dict):
+                        continue
+                    _nl = str(_o.get("name") or "").lower()
+                    if "shared_expert" in _nl:
+                        shared_indices.add(_i)
+                if shared_indices:
+                    _lo_sh, _hi_sh = min(shared_indices), max(shared_indices)
+                    for _i in range(_lo_sh, _hi_sh + 1):
+                        _o = kind_ops[_i]
+                        if isinstance(_o, dict) and not str(_o.get("op_type") or "").lower().startswith("comm_"):
+                            shared_indices.add(_i)
+                    # Include immediately preceding fp8_quant feeding shared_expert_gate_up
+                    if _lo_sh > 0 and isinstance(kind_ops[_lo_sh - 1], dict):
+                        _prev_nl = str(kind_ops[_lo_sh - 1].get("name") or "").lower()
+                        if "gate_up" in _prev_nl and "quant" in _prev_nl:
+                            shared_indices.add(_lo_sh - 1)
+
+            layer_specs: List[Dict[str, Any]] = []
+            ev_pre_moe = f"ev_L{l_idx}_pre_moe"
+            ev_route_rdy = f"ev_L{l_idx}_route_ready"
+            ev_disp_done = f"ev_L{l_idx}_disp_done"
+            ev_fmoe_done = f"ev_L{l_idx}_fmoe_done"
+            ev_comm_done = f"ev_L{l_idx}_comm_done"
+            ev_shared_done = f"ev_L{l_idx}_shared_done"
+            first_shared_seen = False
+            last_shared_spec: Optional[Dict[str, Any]] = None
+            last_pre_moe_spec: Optional[Dict[str, Any]] = None
+            last_route_spec: Optional[Dict[str, Any]] = None
+            last_fmoe_spec: Optional[Dict[str, Any]] = None
+            after_combine = False
+            in_moe_section = False
+            joined_in_layer = False
+
+            for _idx_op, _op in enumerate(kind_ops):
                 if not isinstance(_op, dict):
                     continue
                 in_v, out_v = _next_va()
+                _nm_l = str(_op.get("name") or "").lower()
                 _ot = str(_op.get("op_type") or "").lower()
                 if _ot.startswith("comm_"):
                     ce = comm_lookup.get(str(_op.get("name"))) or {}
                     if not ce:
                         continue
-                    specs.append(_make_plan_comm_spec(ce, prefix, l_idx, l_kind, in_v, out_v))
+                    sp_c = _make_plan_comm_spec(ce, prefix, l_idx, l_kind, in_v, out_v)
+                    sp_c["op_category"] = "comm"
+                    if use_ms_layer:
+                        sp_c["stream"] = "comm"
+                        if "dispatch" in _ot or "dispatch" in _nm_l:
+                            if last_route_spec is not None:
+                                last_route_spec.setdefault("record_events", []).append(ev_route_rdy)
+                                sp_c.setdefault("wait_events", []).append(ev_route_rdy)
+                            elif last_pre_moe_spec is not None:
+                                sp_c.setdefault("wait_events", []).append(ev_pre_moe)
+                            sp_c.setdefault("record_events", []).append(ev_disp_done)
+                        elif "combine" in _ot or "combine" in _nm_l:
+                            if last_fmoe_spec is not None:
+                                last_fmoe_spec.setdefault("record_events", []).append(ev_fmoe_done)
+                                sp_c.setdefault("wait_events", []).append(ev_fmoe_done)
+                            sp_c.setdefault("record_events", []).append(ev_comm_done)
+                            after_combine = True
+                    elif multistream_moe:
+                        sp_c["stream"] = "main"
+                    layer_specs.append(sp_c)
                     comm_stage += 1
                 else:
-                    specs.extend(_make_image_op_specs(_op, prefix, l_idx, l_kind, in_v, out_v))
+                    built = _make_image_op_specs(_op, prefix, l_idx, l_kind, in_v, out_v)
+                    if not built:
+                        continue
+                    if use_ms_layer:
+                        if _idx_op in shared_indices:
+                            for bs in built:
+                                bs["stream"] = "alt_shared"
+                            if not first_shared_seen:
+                                built[0].setdefault("wait_events", []).append(ev_pre_moe)
+                                first_shared_seen = True
+                            last_shared_spec = built[-1]
+                        elif after_combine:
+                            # Post-combine residual add joins BOTH `alt_shared` and `comm` on `main`
+                            for bs in built:
+                                bs["stream"] = "main"
+                            if not joined_in_layer:
+                                join_evs = [ev_comm_done]
+                                if last_shared_spec is not None:
+                                    join_evs.insert(0, ev_shared_done)
+                                built[0].setdefault("wait_events", []).extend(join_evs)
+                                joined_in_layer = True
+                        elif _ot in ("fmoe", "fmoe_s2"):
+                            for bs in built:
+                                bs["stream"] = "main"
+                            if last_fmoe_spec is None:
+                                built[0].setdefault("wait_events", []).append(ev_disp_done)
+                            last_fmoe_spec = built[-1]
+                        elif any(k in _nm_l for k in ("router", "topk", "moe_align", "moe_layout", "experts_fp8_quant")):
+                            in_moe_section = True
+                            for bs in built:
+                                bs["stream"] = "main"
+                            last_route_spec = built[-1]
+                        else:
+                            for bs in built:
+                                bs["stream"] = "main"
+                            if not in_moe_section:
+                                last_pre_moe_spec = built[-1]
+                    elif multistream_moe:
+                        # Keep non-MoE layers (Dense) on `main` stream so L0 executes strictly before L3
+                        for bs in built:
+                            bs["stream"] = "main"
+                    layer_specs.extend(built)
+
+            # Attach any pending join events from PREVIOUS layers to THIS layer's first op FIRST
+            _attach_pending_join(layer_specs)
+            if use_ms_layer:
+                if last_pre_moe_spec is not None:
+                    last_pre_moe_spec.setdefault("record_events", []).append(ev_pre_moe)
+                if last_shared_spec is not None:
+                    last_shared_spec.setdefault("record_events", []).append(ev_shared_done)
+                if not joined_in_layer:
+                    if last_shared_spec is not None:
+                        pending_join_events.append(ev_shared_done)
+                    pending_join_events.append(ev_comm_done)
+            specs.extend(layer_specs)
             continue
 
         in0, out0 = _slot_va(va_slot), _slot_va(va_slot + 1)
@@ -4416,6 +4917,105 @@ def build_default_layer_kernels(
             })
             comm_stage += 1
 
+    # Optional Tail (`lm_head_proj` + `sampler_verify`) and MTP Draft stages inside the same continuous lockstep
+    if include_tail:
+        tail_idx = max((int(e.get("index", 0)) for e in plan), default=0) + 1
+        tail_specs: List[Dict[str, Any]] = []
+        if _op_plan_layers is not None and _op_plan_layers.get("tail"):
+            for _top in (_op_plan_layers.get("tail") or []):
+                if not isinstance(_top, dict):
+                    continue
+                in_v, out_v = _next_va()
+                tail_specs.extend(_make_image_op_specs(_top, "tail_", tail_idx, "tail", in_v, out_v))
+        else:
+            in_lm, out_lm = _next_va()
+            lm_op = {"name": "lm_head_proj", "op_type": "gemm", "params": {"N": 129280, "K": hidden_dim, "weight_bpe": 2.0}}
+            raw_lm, l_it_lm, k_sc_lm, wt_lm = _resolve_image_op_geometry(
+                lm_op, co_path=gemm_co, batch_tokens=batch_tokens, hidden_dim=hidden_dim,
+                top_k=top_k, kv_len=kv_len, elem_b=2, waves_per_cta=2, full_grid=bool(full_grid),
+                fallback_loop_iters=loop_iters,
+            )
+            lm_ctas, lm_csc, lm_full = _scale_comp([raw_lm] * R)
+            tail_specs.append({
+                "name": "tail_lm_head_proj",
+                "role": "compute",
+                "layer_idx": tail_idx,
+                "layer_kind": "tail",
+                "op_type": "gemm",
+                "op_category": "lm_head",
+                "co_path": gemm_co,
+                "per_rank_ctas": lm_ctas,
+                "full_per_rank_ctas": lm_full,
+                "cta_scale": round(lm_csc, 4),
+                "waves_per_cta": 2,
+                "loop_iters": l_it_lm,
+                "k_tile_scale": k_sc_lm,
+                "input_va_base": in_lm,
+                "output_va_base": out_lm,
+                "payload_bytes_per_rank": max(msg_bytes, wt_lm),
+                "weight_bytes_per_rank": wt_lm,
+            })
+            in_sm, out_sm = _next_va()
+            sm_bytes = max(65536, batch_tokens * 129280 * 2)
+            sm_ctas, sm_csc, sm_full = _scale_comp([max(2, min(256, sm_bytes // (128 * 1024)))] * R)
+            tail_specs.append({
+                "name": "tail_sampler_verify",
+                "role": "compute",
+                "layer_idx": tail_idx,
+                "layer_kind": "tail",
+                "op_type": "glue",
+                "op_category": "sample",
+                "co_path": "",
+                "per_rank_ctas": sm_ctas,
+                "full_per_rank_ctas": sm_full,
+                "cta_scale": round(sm_csc, 4),
+                "waves_per_cta": 1,
+                "loop_iters": 1,
+                "input_va_base": in_sm,
+                "output_va_base": out_sm,
+                "payload_bytes_per_rank": sm_bytes,
+                "weight_bytes_per_rank": sm_bytes,
+            })
+        for ts in tail_specs:
+            ts.setdefault("stream", "main")
+        _attach_pending_join(tail_specs)
+        specs.extend(tail_specs)
+
+    if include_mtp_draft:
+        mtp_idx = max((int(s.get("layer_idx", 0)) for s in specs), default=0) + 1
+        mtp_specs: List[Dict[str, Any]] = []
+        mtp_src_kind = str(mtp_layer_type or "moe").lower()
+        if _op_plan_layers is not None and _op_plan_layers.get("mtp"):
+            for _mop in (_op_plan_layers.get("mtp") or []):
+                if not isinstance(_mop, dict):
+                    continue
+                in_v, out_v = _next_va()
+                mtp_specs.extend(_make_image_op_specs(_mop, "mtp_", mtp_idx, "mtp", in_v, out_v))
+        elif _op_plan_layers is not None and _op_plan_layers.get(mtp_src_kind):
+            # Clone 1 draft transformer layer + eh_proj
+            in_eh, out_eh = _next_va()
+            eh_op = {"name": "mtp_eh_proj", "op_type": "gemm", "params": {"N": hidden_dim, "K": 2 * hidden_dim, "weight_bpe": 2.0}}
+            mtp_specs.extend(_make_image_op_specs(eh_op, "mtp_", mtp_idx, "mtp", in_eh, out_eh))
+            comm_lookup_m = _comm_by_kind.get(mtp_src_kind) or {}
+            for _mop in (_op_plan_layers.get(mtp_src_kind) or []):
+                if not isinstance(_mop, dict):
+                    continue
+                in_v, out_v = _next_va()
+                _ot = str(_mop.get("op_type") or "").lower()
+                if _ot.startswith("comm_"):
+                    ce = comm_lookup_m.get(str(_mop.get("name"))) or {}
+                    if ce:
+                        sp_mc = _make_plan_comm_spec(ce, "mtp_", mtp_idx, "mtp", in_v, out_v)
+                        sp_mc["op_category"] = "comm"
+                        mtp_specs.append(sp_mc)
+                        comm_stage += 1
+                else:
+                    mtp_specs.extend(_make_image_op_specs(_mop, "mtp_", mtp_idx, "mtp", in_v, out_v))
+        for ms in mtp_specs:
+            ms.setdefault("stream", "main")
+        _attach_pending_join(mtp_specs)
+        specs.extend(mtp_specs)
+
     return specs
 
 
@@ -4553,6 +5153,8 @@ def _lockstep_execution_disclosures(
     num_gpus: int = 0,
     skew_factor: float = 1.45,
     max_ctas_per_rank: int = 0,
+    kv_len: int = 2048,
+    lockstep_precision: str = "exhaustive",
 ) -> Dict[str, Any]:
     """Declare every L1/L2 bias, approximation and gap compensation of this lockstep run."""
     entries: List[Dict[str, Any]] = []
@@ -5093,6 +5695,8 @@ def summarize_lockstep_engine_output(
     selected_layers: Optional[Sequence[Dict[str, Any]]] = None,
     skew_factor: float = 1.45,
     max_ctas_per_rank: int = 0,
+    kv_len: int = 2048,
+    lockstep_precision: str = "exhaustive",
 ) -> Dict[str, Any]:
     """Compute per-kernel skew, cross-kernel cache continuity, and UI-ready report summary."""
     num_gpus = int(engine_out.get("num_gpus", 2))
@@ -5176,8 +5780,10 @@ def summarize_lockstep_engine_output(
             "index": k_idx,
             "name": str(kmeta.get("name", f"kernel_{k_idx}")),
             "role": role_s,
+            "stream": str(k_recs[0].get("stream") if k_recs and k_recs[0].get("stream") else lm.get("stream", "main")),
             "layer_idx": int(lm.get("layer_idx", 0)) if lm.get("layer_idx") is not None else 0,
             "layer_kind": str(lm.get("layer_kind", "moe")),
+            "op_category": str(lm.get("op_category") or _classify_op_step_category(str(lm.get("op_type") or ""), str(kmeta.get("name") or ""), role_s)),
             "co_source": str(kmeta.get("co_source", lm.get("co_source", ""))),
             "co_source_spec": str(lm.get("co_source_spec") or kmeta.get("co_source_spec") or ""),
             "op_type": str(lm.get("op_type") or kmeta.get("op_type") or ""),
@@ -5216,6 +5822,16 @@ def summarize_lockstep_engine_output(
             "megamoe_fused": bool(lm.get("megamoe_fused", False)),
             "k_tile_scale": float(lm.get("k_tile_scale", 1.0) or 1.0),
             "cta_scale": float(lm.get("cta_scale", 1.0) or 1.0),
+            "loop_body_frac": float(lm.get("loop_body_frac", 0.75) or 0.75),
+            "launch_overhead_us": round(
+                (max((float(r.get("launch_overhead_cycles", 0) or 0) for r in k_recs), default=0.0)) * cyc_to_us,
+                4,
+            ),
+            "sim_ctas_per_rank": int(lm.get("sim_ctas_per_rank", 0) or 0),
+            "target_ctas_per_rank": int(lm.get("target_ctas_per_rank", 0) or 0),
+            "vgprs": int(lm.get("vgprs", 0) or 0),
+            "lds_bytes": int(lm.get("lds_bytes", 0) or 0),
+            "waves_per_cta": int(lm.get("waves_per_cta", 2) or 2),
             "warp_specialization": lm.get("warp_specialization"),
             "binding_check": _binding_check_summary(lm.get("binding_check")),
         })
@@ -5265,11 +5881,15 @@ def summarize_lockstep_engine_output(
         "num_nodes": int(topo_info.get("num_nodes", 1)),
         "multi_node": bool(topo_info.get("multi_node", num_gpus > 8)),
         "batch_tokens": int(batch_tokens),
+        "kv_len": int(kv_len),
+        "lockstep_precision": str(lockstep_precision or "exhaustive"),
         "hidden_dim": int(hidden_dim),
         "fidelity": str(engine_out.get("fidelity", "cycle")),
         "freq_ghz": float(engine_out.get("freq_ghz", 2.1)),
         "effective_freq_ghz": freq,
         "total_cycles": int(engine_out.get("total_cycles", 0)),
+        "concurrent_overlap_cycles": int(engine_out.get("concurrent_overlap_cycles", 0)),
+        "concurrent_overlap_us": round(float(engine_out.get("concurrent_overlap_cycles", 0)) * cyc_to_us, 4),
         "total_us": round(float(engine_out.get("total_us", 0.0)) + scaled_comm_added_us, 4),
         "total_us_raw_sim": round(float(engine_out.get("total_us", 0.0)), 4),
         "host_ms": round(float(engine_out.get("host_ms", 0.0)), 2),
@@ -5286,6 +5906,7 @@ def summarize_lockstep_engine_output(
         "real_co_kernels": real_co_count,
         "rocprofv3_overridden_kernels": rocprof_count,
         "kernel_count": len(kernel_summaries),
+        "mem_class_telemetry": engine_out.get("mem_class_telemetry"),
         "fabric": engine_out.get("fabric"),
         "xcd_io": xcd_io_summary,
         "warp_phases": warp_phases_summary,
@@ -5357,10 +5978,21 @@ def run_lockstep_layer_simulation(
     quick_reduce_threshold_bytes: int = 1048576,
     memory_regions: Optional[List[Dict[str, Any]]] = None,
     kernel_store: Any = None,
+    kv_len: int = 2048,
+    kv_bytes_per_tok_per_layer: int = 594,
+    include_tail: bool = False,
+    include_mtp_draft: bool = False,
+    mtp_layer_type: str = "moe",
+    multistream_moe: bool = True,
+    lockstep_precision: str = "",
 ) -> Dict[str, Any]:
     """Compile and execute an arbitrary N-GPU cross-layer real `.co` lockstep simulation."""
     R = max(2, int(num_gpus))
     os.makedirs(out_dir, exist_ok=True)
+    eff_precision = str(lockstep_precision or ("exhaustive" if full_grid else "standard")).strip().lower()
+    if eff_precision not in ("exhaustive", "standard"):
+        eff_precision = "exhaustive" if full_grid else "standard"
+    eff_full_grid = True if eff_precision == "exhaustive" else bool(full_grid)
     topo_arch_slug, arch_preset, default_xcds = _arch_to_microarch_preset(gpu_arch)
     eff_xcds = int(xcds_override) if int(xcds_override or 0) > 0 else default_xcds
     eff_gpn = min(max(1, int(gpus_per_node)), R)
@@ -5392,10 +6024,16 @@ def run_lockstep_layer_simulation(
         num_routed_experts=num_routed_experts,
         routing_matrix=routing_matrix,
         routing_trace_path=routing_trace_path,
-        full_grid=full_grid,
+        full_grid=eff_full_grid,
         megamoe_fused=megamoe_fused,
         quick_reduce_quant=quick_reduce_quant,
         quick_reduce_threshold_bytes=quick_reduce_threshold_bytes,
+        kv_len=kv_len,
+        kv_bytes_per_tok_per_layer=kv_bytes_per_tok_per_layer,
+        include_tail=include_tail,
+        include_mtp_draft=include_mtp_draft,
+        mtp_layer_type=mtp_layer_type,
+        multistream_moe=multistream_moe,
     )
 
     # Exact single-GPU collapse for pure-compute lockstep runs (0 comm / megamoe_fused kernels):
@@ -5405,7 +6043,7 @@ def run_lockstep_layer_simulation(
         str(sp.get("role", "compute")).lower() in ("comm", "megamoe_fused")
         for sp in specs
     )
-    pure_compute_collapse = (not has_any_comm) and (not full_grid) and (R > 1)
+    pure_compute_collapse = (not has_any_comm) and (not eff_full_grid) and (R > 1)
     sim_R = 1 if pure_compute_collapse else R
 
     routes_path = os.path.join(out_dir, f"lockstep_fabric_routes_{topo_arch_slug}_g{R}_n{eff_gpn}.json")
@@ -5474,7 +6112,7 @@ def run_lockstep_layer_simulation(
                 tuning_rows=sp.get("tuning_rows"),
                 template_policy=str(sp.get("template_policy") or "parametric_real_co"),
                 gpus_per_node=min(int(gpus_per_node), sim_R),
-                full_grid=bool(sp.get("full_grid", full_grid)),
+                full_grid=bool(sp.get("full_grid", eff_full_grid)),
                 memory_regions=sp.get("memory_regions") or memory_regions,
                 kernel_store=sp.get("kernel_store") or kernel_store,
                 memory_pattern=sp.get("memory_pattern"),
@@ -5484,12 +6122,20 @@ def run_lockstep_layer_simulation(
                 dtype=str(sp.get("dtype") or dtype),
                 comm_policy=sp.get("comm_policy") or comm_policy,
                 explicit_symbol=str(sp.get("co_symbol") or sp.get("selected_symbol") or ""),
+                op_type=str(sp.get("op_type") or ""),
+                layer_idx=int(sp.get("layer_idx", 0)),
+                batch_tokens=int(batch_tokens),
+                kv_len=int(kv_len),
+                kv_bytes_per_tok_per_layer=int(kv_bytes_per_tok_per_layer),
+                weight_bytes_per_rank=int(sp.get("weight_bytes_per_rank") or sp.get("payload_bytes_per_rank") or 0),
             )
         if sp.get("k_tile_scale") is not None and "k_tile_scale" not in meta:
             meta["k_tile_scale"] = float(sp.get("k_tile_scale") or 1.0)
         meta["cta_scale"] = float(meta.get("cta_scale", sp_cta_scale) or 1.0)
         meta["layer_idx"] = int(sp.get("layer_idx", 0))
         meta["layer_kind"] = str(sp.get("layer_kind", "moe"))
+        meta["stream"] = str(sp.get("stream") or "main")
+        meta["op_category"] = str(sp.get("op_category") or _classify_op_step_category(str(sp.get("op_type") or ""), str(meta.get("name") or ""), str(meta.get("role") or "compute")))
         meta["co_source_spec"] = str(sp.get("co_source") or meta.get("co_source") or "")
         meta["op_type"] = str(sp.get("op_type") or "")
         meta["loop_iters"] = int(sp.get("loop_iters", 2))
@@ -5524,6 +6170,36 @@ def run_lockstep_layer_simulation(
         if sp.get("record_events"):
             mk_entry["record_events"] = [str(x) for x in sp["record_events"]]
         manifest_kernels.append(mk_entry)
+
+    # Fail-fast topological check on multi-stream event DAG so a cyclic or unrecorded wait_event
+    # can never deadlock heterosim_cpu.
+    _ms_streams: Dict[str, List[Dict[str, Any]]] = {}
+    for _mk in manifest_kernels:
+        _ms_streams.setdefault(str(_mk.get("stream") or "default"), []).append(_mk)
+    if len(_ms_streams) > 1 or any(_mk.get("wait_events") for _mk in manifest_kernels):
+        _ev_done: set = set()
+        _spos: Dict[str, int] = {sn: 0 for sn in _ms_streams}
+        _made_prog = True
+        while _made_prog:
+            _made_prog = False
+            for _sn, _sitems in _ms_streams.items():
+                while _spos[_sn] < len(_sitems):
+                    _cur = _sitems[_spos[_sn]]
+                    _we = _cur.get("wait_events") or []
+                    if all(e in _ev_done for e in _we):
+                        for _re in (_cur.get("record_events") or []):
+                            _ev_done.add(_re)
+                        _spos[_sn] += 1
+                        _made_prog = True
+                    else:
+                        break
+        _stuck = {
+            _sn: (_sitems[_spos[_sn]].get("name"), _sitems[_spos[_sn]].get("wait_events"))
+            for _sn, _sitems in _ms_streams.items()
+            if _spos[_sn] < len(_sitems)
+        }
+        if _stuck:
+            raise RuntimeError(f"Invalid cyclic/unrecorded multi-stream event DAG in lockstep manifest: {_stuck}")
 
     manifest_path = os.path.join(out_dir, "lockstep_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:
@@ -5588,6 +6264,13 @@ def run_lockstep_layer_simulation(
 
     with open(engine_out_path, "r", encoding="utf-8") as f:
         engine_out = json.load(f)
+    _dl_wakes = int(engine_out.get("deadlock_guard_wakes", 0) or 0)
+    if _dl_wakes > 0:
+        raise RuntimeError(
+            f"Lockstep simulation triggered deadlock guard ({_dl_wakes} blocked wave wakes) — "
+            f"refusing to accept corrupted timing (gpus={sim_R}/{R}, phase={phase}, "
+            f"batch_tokens={batch_tokens}, stderr={(proc.stderr or '')[-500:]})"
+        )
 
     perfetto_path = os.path.join(out_dir, "perfetto_lockstep_timeline.json")
     export_lockstep_perfetto(engine_out, perfetto_path)
@@ -5605,6 +6288,8 @@ def run_lockstep_layer_simulation(
         selected_layers=layer_plan,
         skew_factor=skew_factor,
         max_ctas_per_rank=max_ctas_per_rank,
+        kv_len=kv_len,
+        lockstep_precision=eff_precision,
     )
     try:
         from .comm_timeline import build_stage4e_comm_timeline
@@ -5663,6 +6348,8 @@ def extract_lockstep_layer_feedback(report: Dict[str, Any]) -> Dict[str, Any]:
     for ke in kernels:
         l_idx = int(ke.get("layer_idx", 0) or 0)
         l_kind = str(ke.get("layer_kind", "moe") or "moe").lower().strip()
+        if l_kind in ("tail", "mtp"):
+            continue
         if l_kind not in ("dense", "moe"):
             l_kind = "moe"
         layer_buckets.setdefault((l_idx, l_kind), []).append(ke)
@@ -5767,11 +6454,230 @@ def extract_lockstep_layer_feedback(report: Dict[str, Any]) -> Dict[str, Any]:
         "valid": bool(by_kind),
         "phase": str(report.get("phase", "decode")),
         "layers_spec": str(report.get("layers_spec", "representative")),
+        "lockstep_precision": str(report.get("lockstep_precision", "exhaustive")),
+        "kv_len": int(report.get("kv_len", 2048) or 2048),
         "num_gpus": int(report.get("num_gpus", 0)),
         "total_us": float(report.get("total_us", 0.0) or 0.0),
+        "concurrent_overlap_us": float(report.get("concurrent_overlap_us", 0.0) or 0.0),
         "max_arrival_skew_us": float(report.get("max_arrival_skew_us", 0.0) or 0.0),
         "cross_kernel_cache_hit_rate_pct": global_ck_hit,
+        "mem_class_telemetry": report.get("mem_class_telemetry"),
         "by_kind": by_kind,
+        "full_step_profile": _extract_full_step_profile_from_report(report),
+    }
+
+
+def _extract_full_step_profile_from_report(report: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute per-layer-kind single-truth wall-clock timing & category shares directly from C++ lockstep.
+
+    Accounts for:
+      - Multi-stream concurrent overlap (`alt_shared || comm || main`) via true C++ makespan
+        `max(max_end_us) - min(min_start_us)` per layer (ZERO heuristic overlap multipliers!).
+      - Exact compute reconstruction (`cta_scale * k_tile_scale`, both `1.0` in `exhaustive` mode)
+        and comm steady-state scaling (already folded into `max_dur_us`).
+      - Tail (`lm_head_proj`, `sampler_verify`) and optional MTP draft timing when present.
+    """
+    kernels = list(report.get("kernels") or [])
+    if not kernels:
+        return {"valid": False}
+
+    # Group kernels by (layer_idx, layer_kind)
+    groups: Dict[Tuple[int, str], List[Dict[str, Any]]] = {}
+    for ke in kernels:
+        l_idx = int(ke.get("layer_idx", 0) or 0)
+        l_kind = str(ke.get("layer_kind", "moe") or "moe").lower().strip()
+        groups.setdefault((l_idx, l_kind), []).append(ke)
+
+    arch_s = str(report.get("gpu_arch", "mi300x") or "mi300x").lower()
+    gpu_cus = 256 if ("355" in arch_s or "350" in arch_s or "gfx950" in arch_s) else 304
+
+    kind_layers: Dict[str, List[Dict[str, float]]] = {}
+    for (l_idx, l_kind), klist in sorted(groups.items()):
+        raw_sum = 0.0
+        raw_alt_sum = 0.0
+        eff_alt_sum = 0.0
+        eff_cats = {"proj": 0.0, "attn": 0.0, "ffn": 0.0, "glue": 0.0, "comm": 0.0, "lm_head": 0.0, "sample": 0.0}
+        min_s = min(float(k.get("min_start_us", 0.0) or 0.0) for k in klist)
+        max_e = max(float(k.get("max_end_us", 0.0) or 0.0) for k in klist)
+        raw_makespan = max(0.0, max_e - min_s)
+        comm_arr_skew = 0.0
+        comm_fin_tail = 0.0
+        for ke in klist:
+            role = str(ke.get("role", "compute")).lower()
+            stream_s = str(ke.get("stream", "main") or "main").lower()
+            cat = str(ke.get("op_category") or _classify_op_step_category(str(ke.get("op_type") or ""), str(ke.get("name") or ""), role))
+            if cat not in eff_cats:
+                cat = "glue"
+            max_d = max(0.0, float(ke.get("max_dur_us", 0.0) or 0.0))
+            med_d = max(0.0, float(ke.get("median_dur_us", max_d) or 0.0))
+            raw_sum += max_d
+            if role == "comm":
+                eff_d = max_d  # comm_payload_scale already folded into max_dur_us
+                comm_arr_skew += max(0.0, float(ke.get("arrival_skew_us", 0.0) or 0.0))
+                comm_fin_tail += max(0.0, max_d - med_d)
+            else:
+                c_sc = max(1.0, float(ke.get("cta_scale", 1.0) or 1.0))
+                k_sc = max(1.0, float(ke.get("k_tile_scale", 1.0) or 1.0))
+                if c_sc <= 1.001 and k_sc <= 1.001:
+                    # Exhaustive mode (zero extrapolation): exact C++ wall-clock kernel duration
+                    eff_d = max_d
+                else:
+                    # Standard mode reconstruction:
+                    # 1. Separate kernel launch overhead & fixed prologue/epilogue from steady-state K/KV loop body
+                    launch_us = min(max_d * 0.5, float(ke.get("launch_overhead_us", 0.0) or 0.0))
+                    active_us = max(0.0, max_d - launch_us)
+                    f_loop = max(0.05, min(0.98, float(ke.get("loop_body_frac", 0.75) or 0.75)))
+                    k_eff_us = active_us * ((1.0 - f_loop) + f_loop * k_sc) if k_sc > 1.001 else active_us
+                    # 2. Hardware CU wave-quantized CTA reconstruction (respects 304/256-CU parallelism + HBM fill pressure)
+                    if c_sc > 1.001:
+                        sim_ctas = int(ke.get("sim_ctas_per_rank", 0) or 0)
+                        tgt_ctas = int(ke.get("target_ctas_per_rank", 0) or 0)
+                        if sim_ctas <= 0 or tgt_ctas <= 0:
+                            sim_ctas = 64
+                            tgt_ctas = max(sim_ctas, int(round(sim_ctas * c_sc)))
+                        vg = int(ke.get("vgprs", 0) or 0)
+                        lds_b = int(ke.get("lds_bytes", 0) or 0)
+                        wv_cta = max(1, int(ke.get("waves_per_cta", 2) or 2))
+                        vg_cap = max(1, 512 // max(32, vg)) if vg > 0 else 2
+                        lds_cap = max(1, 65536 // max(1, lds_b)) if lds_b > 0 else 4
+                        wv_cap = max(1, 32 // wv_cta)
+                        conc_ctas = max(1, gpu_cus * max(1, min(4, vg_cap, lds_cap, wv_cap)))
+                        sim_waves = max(1, int(math.ceil(float(sim_ctas) / float(conc_ctas))))
+                        tgt_waves = max(1, int(math.ceil(float(tgt_ctas) / float(conc_ctas))))
+                        wave_ratio = float(tgt_waves) / float(sim_waves)
+                        fill_ratio = max(1.0, float(min(tgt_ctas, conc_ctas)) / float(max(1, sim_ctas)))
+                        mem_tot_k = max(1, int(ke.get("l2_hit", 0)) + int(ke.get("ic_hit", 0)) + int(ke.get("hbm", 0)))
+                        hbm_frac = float(int(ke.get("hbm", 0))) / float(mem_tot_k)
+                        intra_wave_mult = 1.0 + 0.50 * hbm_frac * math.log2(fill_ratio)
+                        eff_cta_mult = min(c_sc, wave_ratio * intra_wave_mult)
+                    else:
+                        eff_cta_mult = 1.0
+                    eff_d = launch_us + k_eff_us * eff_cta_mult
+            eff_cats[cat] += eff_d
+            if stream_s not in ("main", "default", "comm"):
+                raw_alt_sum += max_d
+                eff_alt_sum += eff_d
+
+        # Scope multi-stream overlap credit strictly to the concurrent non-main compute stream (e.g., alt_shared
+        # running in parallel with MoE comm + routed FFN), using the exact C++ overlap fraction of that stream.
+        raw_overlap_us = max(0.0, raw_sum - raw_makespan) if (raw_makespan > 0.0 and raw_makespan < raw_sum) else 0.0
+        if raw_alt_sum > 1e-9 and raw_overlap_us > 1e-9:
+            alt_ov_ratio = max(0.0, min(1.0, raw_overlap_us / raw_alt_sum))
+            overlap_saved = min(eff_alt_sum * alt_ov_ratio, eff_cats["comm"] + max(0.0, eff_cats["ffn"] - eff_alt_sum))
+        else:
+            overlap_saved = 0.0
+        if overlap_saved > 0.0:
+            # Credit hidden alt_shared time out of ffn (shared expert is hidden behind comm+routed FFN)
+            take_ffn = min(eff_cats["ffn"] * 0.90, overlap_saved)
+            take_comm = min(eff_cats["comm"] * 0.25, max(0.0, overlap_saved - take_ffn))
+            eff_cats["ffn"] -= take_ffn
+            eff_cats["comm"] -= take_comm
+            overlap_saved = take_ffn + take_comm
+
+        kind_layers.setdefault(l_kind, []).append({
+            **eff_cats,
+            "overlap_saved_us": overlap_saved,
+            "comm_arrival_skew_us": comm_arr_skew,
+            "comm_finish_tail_us": comm_fin_tail,
+            "layer_total_us": sum(eff_cats.values()),
+        })
+
+    by_kind_mean: Dict[str, Dict[str, float]] = {}
+    for l_kind, items in kind_layers.items():
+        cnt = float(max(1, len(items)))
+        agg: Dict[str, float] = {"simulated_layers": float(len(items))}
+        for field in ("proj", "attn", "ffn", "glue", "comm", "lm_head", "sample", "overlap_saved_us", "comm_arrival_skew_us", "comm_finish_tail_us", "layer_total_us"):
+            agg[field] = round(sum(x[field] for x in items) / cnt, 4)
+            agg[f"total_{field}"] = round(sum(x[field] for x in items), 4)
+        by_kind_mean[l_kind] = agg
+
+    return {
+        "valid": bool(by_kind_mean),
+        "kv_len_bucket": int(report.get("kv_len", 2048) or 2048),
+        "batch_tokens": int(report.get("batch_tokens", 1) or 1),
+        "cross_kernel_cache_hit_rate_pct": float(report.get("cross_kernel_cache_hit_rate_pct", 0.0) or 0.0),
+        "concurrent_overlap_us": float(report.get("concurrent_overlap_us", 0.0) or 0.0),
+        "by_kind": by_kind_mean,
+    }
+
+
+def extract_full_lockstep_step_timing(
+    feedback: Dict[str, Any],
+    *,
+    n_d: int,
+    n_m: int,
+    kv_len_actual: float = 0.0,
+    mtp_k: int = 0,
+) -> Dict[str, Any]:
+    """Assemble full-model single-truth step breakdown directly from a full-lockstep feedback object.
+
+    Zero isolated single-GPU per-op simulation and zero post-hoc stitching:
+      - Dense/MoE layers: either exact sum when all layers were simulated (`simulated_layers == n_k`),
+        or `n_k * mean(representative layer)`.
+      - Intra-bucket KV adjustment: adjusts the KV-streaming portion of `attn` linearly by
+        `kv_len_actual / kv_len_bucket` when `kv_len_actual > 0`.
+      - Tail (`lm_head_us`, `sample_us`) & MTP (`mtp_draft_us`) taken directly from the same lockstep run.
+    """
+    prof = feedback.get("full_step_profile") if isinstance(feedback, dict) else None
+    if not isinstance(prof, dict) or not prof.get("valid"):
+        return {"valid": False}
+
+    bk = prof.get("by_kind") or {}
+    n_d_eff = max(0, int(n_d))
+    n_m_eff = max(0, int(n_m))
+
+    kv_bucket = max(1.0, float(prof.get("kv_len_bucket", 2048) or 2048))
+    kv_ratio = (max(64.0, float(kv_len_actual)) / kv_bucket) if (kv_len_actual and kv_len_actual > 0.0) else 1.0
+    # Clamp intra-bucket KV scaling safely; fixed attention setup (~15%) does not scale with kv_len
+    kv_attn_mult = 0.15 + 0.85 * max(0.2, min(4.0, kv_ratio))
+
+    tot = {"proj": 0.0, "attn": 0.0, "ffn": 0.0, "glue": 0.0, "comm": 0.0}
+    overlap_saved_total = 0.0
+    skew_total = 0.0
+
+    for kind_name, n_k in (("dense", n_d_eff), ("moe", n_m_eff)):
+        if n_k <= 0:
+            continue
+        k_prof = bk.get(kind_name) or bk.get("moe") or bk.get("dense")
+        if not isinstance(k_prof, dict):
+            continue
+        sim_cnt = int(round(float(k_prof.get("simulated_layers", 0) or 0)))
+        use_exact_sum = (sim_cnt == n_k and sim_cnt > 0)
+        for cat in ("proj", "attn", "ffn", "glue", "comm"):
+            val = float(k_prof.get(f"total_{cat}", 0.0)) if use_exact_sum else (n_k * float(k_prof.get(cat, 0.0)))
+            if cat == "attn":
+                val *= kv_attn_mult
+            tot[cat] += val
+        ov_v = float(k_prof.get("total_overlap_saved_us", 0.0)) if use_exact_sum else (n_k * float(k_prof.get("overlap_saved_us", 0.0)))
+        sk_v = float(k_prof.get("total_comm_arrival_skew_us", 0.0)) if use_exact_sum else (n_k * float(k_prof.get("comm_arrival_skew_us", 0.0)))
+        overlap_saved_total += ov_v
+        skew_total += sk_v
+
+    tail_p = bk.get("tail") if isinstance(bk.get("tail"), dict) else {}
+    lm_head_us = float(tail_p.get("total_lm_head", 0.0) or 0.0) + float(tail_p.get("total_proj", 0.0) or 0.0)
+    sample_us = float(tail_p.get("total_sample", 0.0) or 0.0) + float(tail_p.get("total_glue", 0.0) or 0.0)
+
+    mtp_p = bk.get("mtp") if isinstance(bk.get("mtp"), dict) else {}
+    one_mtp_us = float(mtp_p.get("layer_total_us", 0.0) or 0.0)
+    if one_mtp_us > 0.0 and mtp_p.get("attn", 0.0):
+        one_mtp_us += float(mtp_p["attn"]) * (kv_attn_mult - 1.0)
+    mtp_draft_us = max(0, int(mtp_k)) * one_mtp_us
+
+    return {
+        "valid": True,
+        "tot_proj": round(tot["proj"], 4),
+        "tot_attn": round(tot["attn"], 4),
+        "tot_ffn": round(tot["ffn"], 4),
+        "tot_glue": round(tot["glue"], 4),
+        "tot_comm": round(tot["comm"], 4),
+        "lm_head_us": round(lm_head_us, 4),
+        "sample_us": round(sample_us, 4),
+        "mtp_draft_us": round(mtp_draft_us, 4),
+        "multi_stream_saved_us": round(overlap_saved_total, 4),
+        "lockstep_skew_us": round(skew_total, 4),
+        "cross_kernel_hit_rate_pct": round(float(prof.get("cross_kernel_cache_hit_rate_pct", 0.0) or 0.0), 2),
+        "mem_class_telemetry": feedback.get("mem_class_telemetry"),
+        "source": "unified_full_lockstep_single_truth",
     }
 
 

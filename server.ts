@@ -1668,7 +1668,15 @@ async function createServer() {
     const lockstepLayersRaw = sanitizeSafeText(body.lockstep_layers, 128).replace(/[^a-zA-Z0-9,\-\s]/g, '').trim();
     const lockstepLayers = lockstepLayersRaw || 'representative';
     const lockstepAddrTrace = sanitizeSafeText(body.lockstep_addr_trace, 256);
-    const lockstepFullGrid = Boolean(body.lockstep_full_grid);
+    const lockstepPrecision: 'exhaustive' | 'standard' =
+      body.lockstep_precision === 'standard'
+        ? 'standard'
+        : body.lockstep_precision === 'exhaustive'
+          ? 'exhaustive'
+          : body.lockstep_full_grid === false
+            ? 'standard'
+            : 'exhaustive';
+    const lockstepFullGrid = lockstepPrecision === 'exhaustive';
     const lockstepMegamoeFused: 'auto' | 'on' | 'off' =
       body.lockstep_megamoe_fused === 'on' || body.lockstep_megamoe_fused === 'off'
         ? body.lockstep_megamoe_fused
@@ -1985,6 +1993,7 @@ async function createServer() {
             const safeLsAddr = resolveSafeArtifactPath(lockstepAddrTrace);
             if (safeLsAddr) args.push('--lockstep-addr-trace', safeLsAddr);
           }
+          args.push('--lockstep-precision', lockstepPrecision);
           args.push(lockstepFullGrid ? '--full-grid' : '--no-full-grid');
           args.push('--megamoe-fused', lockstepMegamoeFused);
         } else {

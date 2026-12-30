@@ -10,6 +10,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "hsim_fabric.h"
 #include "hsim_model.h"
 
@@ -43,6 +46,8 @@ struct IMemBackend {
   virtual const std::vector<GpuFabricCounters>* gpu_fabric_counters() const { return nullptr; }
   // Reset per-kernel IO time window for `gpu` without clearing cumulative tx_bytes/queue_cycles.
   virtual void reset_gpu_io_window(int /*gpu*/) {}
+  // Per-mem_class contention telemetry (L2/MALL hits & cross-class eviction matrices, HBM rw turns, SDF Ring queueing).
+  virtual const MemClassTelemetry* mem_class_telemetry() const { return nullptr; }
 };
 
 struct StateSizes {
@@ -58,7 +63,8 @@ struct StateSizes {
   }
 };
 
-HSIM_HD inline MemReq make_wb_req(const Config& c, const MemReq& src, uint64_t wb_addr, uint32_t wb_time) {
+HSIM_HD inline MemReq make_wb_req(const Config& c, const MemReq& src, uint64_t wb_addr, uint32_t wb_time,
+                                  uint8_t wb_mc = MC_ACT) {
   MemReq wb;
   wb.addr = wb_addr;
   wb.gseq = (1ull << 63) | src.gseq;
@@ -70,6 +76,8 @@ HSIM_HD inline MemReq make_wb_req(const Config& c, const MemReq& src, uint64_t w
   wb.level = 0;
   wb.wb = 0;
   wb.flags = MEM_NONE;
+  wb.vc_class = pack_vc_mclass(1u, wb_mc);
+  wb.domain = DOM_LOCAL;
   const bool rem = is_remote(c, wb);
   const uint32_t ch = hbm_channel_req(c, wb, fold_line(c, wb.addr));
   wb.iod_rem = (!rem && is_cross_iod(c, wb, ch)) ? (uint8_t)iod_hops_req(c, wb, ch) : 0u;
@@ -83,6 +91,8 @@ class CpuBackend : public IMemBackend {
     StateSizes z(c);
     l2_.assign(z.l2, CacheLine{NO_TAG, 0, 0});
     ic_.assign(z.ic, CacheLine{NO_TAG, 0, 0});
+    l2_mclass_.assign(z.l2, 0u);
+    ic_mclass_.assign(z.ic, 0u);
     banks_.assign(z.banks, BankState{NO_TAG, 0, 0, 0, 0, 0});
     hbm_ch_.assign(z.hbm_ch, HbmChanState{});
     link_.assign(z.link, 0u);
@@ -94,9 +104,16 @@ class CpuBackend : public IMemBackend {
     xgmi_rsp_.assign(z.link, zlink);
     noc_ring_.assign((size_t)c.sim_gpus() * 128u, 0u);
     if (c.cycle_mode || c.noc_flit_en) ic_sharers_.assign(z.ic, 0ull);
+#ifdef _OPENMP
+    tls_mc_.resize((size_t)std::max(1, omp_get_max_threads()));
+#else
+    tls_mc_.resize(1);
+#endif
+    mc_tel_.reset();
   }
   size_t pending() const override { return pool_.size(); }
   const char* name() const override { return "cpu-reference"; }
+  const MemClassTelemetry* mem_class_telemetry() const override { return &mc_tel_; }
   void reset_clocks_preserve_tags(uint64_t /*prev_end_cycle*/ = 0ull) override {
     for (auto& ln : l2_) { ln.ready = 0u; ln.last_use &= DIRTY_BIT; }
     for (auto& ln : ic_) { ln.ready = 0u; ln.last_use &= DIRTY_BIT; }
@@ -110,6 +127,8 @@ class CpuBackend : public IMemBackend {
     std::fill(xgmi_req_.begin(), xgmi_req_.end(), zlink);
     std::fill(xgmi_rsp_.begin(), xgmi_rsp_.end(), zlink);
     std::fill(noc_ring_.begin(), noc_ring_.end(), 0u);
+    mc_tel_.reset();
+    for (auto& tm : tls_mc_) tm.reset();
     pool_.clear();
 #ifdef HSIM_CHECK_ORDER
     for (int s = 0; s < kNumStages; ++s) std::fill(last_t_[s].begin(), last_t_[s].end(), 0u);
@@ -150,6 +169,7 @@ class CpuBackend : public IMemBackend {
     if (c_.l2_wb_ic && wb_addr_.size() < pool_.size()) {
       wb_addr_.resize(pool_.size(), NO_TAG);
       wb_time_.resize(pool_.size(), 0u);
+      wb_mclass_.resize(pool_.size(), 0u);
     }
     DevState d{l2_.data(), ic_.data(), banks_.data(), hbm_ch_.data(), link_.data(),
                l2ch_.data(), icch_.data(), l2dep_.data(),
@@ -157,7 +177,10 @@ class CpuBackend : public IMemBackend {
                c_.l2_wb_ic ? wb_time_.data() : nullptr,
                xgmi_req_.data(), xgmi_rsp_.data(),
                c_.noc_flit_en ? noc_ring_.data() : nullptr,
-               !ic_sharers_.empty() ? ic_sharers_.data() : nullptr};
+               !ic_sharers_.empty() ? ic_sharers_.data() : nullptr,
+               l2_mclass_.data(), ic_mclass_.data(),
+               c_.l2_wb_ic ? wb_mclass_.data() : nullptr,
+               &mc_tel_};
     // Single-pass stage bucketing avoids O(kNumStages * pool.size()) scans
     for (int s = 0; s < kNumStages; ++s) buckets_[s].clear();
     for (size_t i = 0; i < pool_.size(); ++i) {
@@ -335,15 +358,28 @@ class CpuBackend : public IMemBackend {
         const bool run_par = (num_active_groups >= 2 && total_stage_reqs >= 64u && !c_.backend_serial);
         if (run_par) {
 #ifdef _OPENMP
+          const int max_t = std::max(1, omp_get_max_threads());
+          if ((int)tls_mc_.size() < max_t) tls_mc_.resize((size_t)max_t);
+          for (int ti = 0; ti < max_t; ++ti) tls_mc_[(size_t)ti].reset();
 #pragma omp parallel for schedule(dynamic, 1)
+#else
+          tls_mc_[0].reset();
 #endif
           for (int g = 0; g < num_active_groups; ++g) {
+#ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+#else
+            const int tid = 0;
+#endif
+            DevState d_tls = d;
+            d_tls.mc_tel = &tls_mc_[(size_t)tid];
             const GroupRange& gr = group_ranges_[g];
             for (int ui = gr.u_beg; ui < gr.u_end; ++ui) {
               const UnitRange& ur = unit_ranges_[ui];
-              stage_segment(c_, s, d, pool_.data(), idx_.data(), ur.b, ur.ke, H);
+              stage_segment(c_, s, d_tls, pool_.data(), idx_.data(), ur.b, ur.ke, H);
             }
           }
+          for (const auto& tm : tls_mc_) mc_tel_.merge(tm);
         } else {
           for (const UnitRange& ur : unit_ranges_) {
             stage_segment(c_, s, d, pool_.data(), idx_.data(), ur.b, ur.ke, H);
@@ -378,10 +414,12 @@ class CpuBackend : public IMemBackend {
           if (wb_addr_[id] != NO_TAG) {
             const uint64_t wa = wb_addr_[id];
             const uint32_t wt = wb_time_[id];
+            const uint8_t wmc = (id < wb_mclass_.size()) ? wb_mclass_[id] : 0u;
             wb_addr_[id] = NO_TAG;
             wb_time_[id] = 0u;
+            if (id < wb_mclass_.size()) wb_mclass_[id] = 0u;
             const uint32_t new_id = (uint32_t)pool_.size();
-            pool_.push_back(make_wb_req(c_, pool_[id], wa, wt));
+            pool_.push_back(make_wb_req(c_, pool_[id], wa, wt, wmc));
             const uint8_t ws = pool_.back().stage;
             if (ws < kNumStages) buckets_[ws].push_back(new_id);
           }
@@ -389,6 +427,7 @@ class CpuBackend : public IMemBackend {
         // Guard against any later stage accessing wb_addr/wb_time after pool_ may have grown
         d.wb_addr = nullptr;
         d.wb_time = nullptr;
+        d.wb_mclass = nullptr;
       }
     }
     if (c_.l2_mshr) {
@@ -427,6 +466,9 @@ class CpuBackend : public IMemBackend {
   std::vector<uint64_t> l2dep_;
   std::vector<uint64_t> wb_addr_;
   std::vector<uint32_t> wb_time_;
+  std::vector<uint8_t> l2_mclass_, ic_mclass_, wb_mclass_;
+  MemClassTelemetry mc_tel_;
+  std::vector<MemClassTelemetry> tls_mc_;
   std::vector<MemReq> pool_, keep_;
   std::vector<uint32_t> buckets_[kNumStages];
   struct UnitRange { uint32_t unit; int b; int ke; uint32_t first_t; };
@@ -563,6 +605,7 @@ class FabricFeedbackBackend : public IMemBackend {
   TopologyFabric* topology_fabric() const { return topo_; }
   const char* name() const override { return topo_ ? "cpu-reference+fabric-topology" : "cpu-reference+fabric-feedback"; }
   size_t pending() const override { return inner_ ? inner_->pending() : 0; }
+  const MemClassTelemetry* mem_class_telemetry() const override { return inner_ ? inner_->mem_class_telemetry() : nullptr; }
   void reset_clocks_preserve_tags(uint64_t prev_end_cycle = 0ull) override {
     std::lock_guard<std::mutex> lk(mu_);
     if (inner_) inner_->reset_clocks_preserve_tags(prev_end_cycle);
@@ -658,7 +701,7 @@ class FabricFeedbackBackend : public IMemBackend {
       info.cu = r.cu;
       info.addr = r.addr;
       info.is_atomic = is_at;
-      info.vc = r.vc_class;
+      info.vc = req_vc(r);
       info.domain = r.domain;
       info.io_scale_x16 = r.io_scale_x16;
       if (is_at && !atomic_meta_.empty()) {

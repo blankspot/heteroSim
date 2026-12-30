@@ -358,7 +358,10 @@ class TestExecutionDisclosures(unittest.TestCase):
                 os.environ["HSIM_IMAGE_CATALOG_DIR"] = old_cat
         ed = (bundle.provenance or {}).get("execution_disclosures") or {}
         codes = {e["code"] for e in ed.get("entries") or []}
-        self.assertIn("l3.image_branch_static_resolution", codes)
+        self.assertTrue(
+            bool(codes & {"l3.image_branch_static_resolution", "l3.image_symbolic_execution"}),
+            f"Expected image-source resolution disclosure in {codes}",
+        )
         self.assertNotIn("l3.rule_spec_dag_fallback", codes)
 
 

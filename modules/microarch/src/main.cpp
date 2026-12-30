@@ -940,13 +940,68 @@ static bool write_timeline_json(const std::string& out_path,
   return true;
 }
 
+static void write_mem_class_telemetry_json(std::ofstream& ofs, const MemClassTelemetry* mc,
+                                           int line_bytes, double cyc_to_us, bool trailing_comma) {
+  ofs << "  \"mem_class_telemetry\": ";
+  if (!mc) {
+    ofs << "null" << (trailing_comma ? "," : "") << "\n";
+    return;
+  }
+  ofs << "{\n";
+  ofs << "    \"classes\": [\"act\", \"weight\", \"moe_weight\", \"kv_cache\", \"meta_scale\", \"symm_data\", \"symm_flag\", \"host_io\"],\n";
+  ofs << "    \"per_class\": {\n";
+  for (int i = 0; i < (int)MC_COUNT; ++i) {
+    const uint64_t l2_tot = mc->l2_hit[i] + mc->l2_miss[i];
+    const uint64_t ic_tot = mc->ic_hit[i] + mc->ic_miss[i];
+    const uint64_t hbm_lines = mc->hbm_rd_lines[i] + mc->hbm_wr_lines[i];
+    const uint64_t hbm_row_tot = mc->hbm_row_hit[i] + mc->hbm_row_miss[i];
+    ofs << "      \"" << mem_class_name((uint8_t)i) << "\": {"
+        << "\"l2_hit\": " << mc->l2_hit[i]
+        << ", \"l2_miss\": " << mc->l2_miss[i]
+        << ", \"l2_hit_pct\": " << (l2_tot > 0 ? (100.0 * (double)mc->l2_hit[i] / (double)l2_tot) : 0.0)
+        << ", \"ic_hit\": " << mc->ic_hit[i]
+        << ", \"ic_miss\": " << mc->ic_miss[i]
+        << ", \"ic_bypass_uc\": " << mc->ic_bypass_uc[i]
+        << ", \"ic_hit_pct\": " << (ic_tot > 0 ? (100.0 * (double)mc->ic_hit[i] / (double)ic_tot) : 0.0)
+        << ", \"hbm_rd_bytes\": " << (mc->hbm_rd_lines[i] * (uint64_t)line_bytes)
+        << ", \"hbm_wr_bytes\": " << (mc->hbm_wr_lines[i] * (uint64_t)line_bytes)
+        << ", \"hbm_row_hit\": " << mc->hbm_row_hit[i]
+        << ", \"hbm_row_miss\": " << mc->hbm_row_miss[i]
+        << ", \"hbm_row_hit_pct\": " << (hbm_row_tot > 0 ? (100.0 * (double)mc->hbm_row_hit[i] / (double)hbm_row_tot) : 0.0)
+        << ", \"hbm_wr_drain_turns\": " << mc->hbm_wr_drain_turns[i]
+        << ", \"hbm_avg_lat_cyc\": " << (hbm_lines > 0 ? ((double)mc->hbm_wait_cycles[i] / (double)hbm_lines) : 0.0)
+        << ", \"noc_cross_iod_reqs\": " << mc->noc_cross_iod_reqs[i]
+        << ", \"noc_queue_cycles\": " << mc->noc_queue_cycles[i]
+        << ", \"noc_queue_us\": " << ((double)mc->noc_queue_cycles[i] * cyc_to_us)
+        << ", \"xgmi_tx_bytes\": " << mc->xgmi_tx_bytes[i]
+        << "}" << (i + 1 < (int)MC_COUNT ? "," : "") << "\n";
+  }
+  ofs << "    },\n";
+  auto emit_mat = [&](const char* key, const uint64_t mat[MC_COUNT][MC_COUNT], bool comma) {
+    ofs << "    \"" << key << "\": [\n";
+    for (int i = 0; i < (int)MC_COUNT; ++i) {
+      ofs << "      [";
+      for (int j = 0; j < (int)MC_COUNT; ++j) {
+        if (j) ofs << ", ";
+        ofs << mat[i][j];
+      }
+      ofs << "]" << (i + 1 < (int)MC_COUNT ? "," : "") << "\n";
+    }
+    ofs << "    ]" << (comma ? "," : "") << "\n";
+  };
+  emit_mat("l2_evict_matrix", mc->l2_evict_mat, true);
+  emit_mat("ic_evict_matrix", mc->ic_evict_mat, false);
+  ofs << "  }" << (trailing_comma ? "," : "") << "\n";
+}
+
 static bool write_lockstep_json(const std::string& out_path,
                                 const Config& c,
                                 const LockstepResult& res,
                                 double host_ms,
                                 const TopologyFabric* topo,
                                 const FabricFeedbackBackend* fb = nullptr,
-                                bool emit_l2_disclosures = false) {
+                                bool emit_l2_disclosures = false,
+                                const MemClassTelemetry* mc_tel = nullptr) {
   std::ofstream ofs(out_path);
   if (!ofs.is_open()) {
     std::fprintf(stderr, "ERROR: cannot write --lockstep-out %s\n", out_path.c_str());
@@ -969,6 +1024,7 @@ static bool write_lockstep_json(const std::string& out_path,
   ofs << "  \"l2_hit\": " << res.total.l2_hit << ", \"ic_hit\": " << res.total.ic_hit << ", \"hbm\": " << res.total.hbm << ",\n";
   ofs << "  \"remote_lines\": " << res.total.remote << ",\n";
   ofs << "  \"stall_event\": " << res.total.stall_event << ", \"stall_fence\": " << res.total.stall_fence << ",\n";
+  ofs << "  \"deadlock_guard_wakes\": " << res.total.deadlock_guard_wakes << ",\n";
   ofs << "  \"cross_kernel_l2_hits\": " << res.cross_kernel_l2_hits << ",\n";
   ofs << "  \"cross_kernel_ic_hits\": " << res.cross_kernel_ic_hits << ",\n";
   ofs << "  \"concurrent_overlap_cycles\": " << res.concurrent_overlap_cycles << ",\n";
@@ -1086,6 +1142,7 @@ static bool write_lockstep_json(const std::string& out_path,
     if (!first_xc) ofs << "\n";
   }
   ofs << "  ],\n";
+  write_mem_class_telemetry_json(ofs, mc_tel, c.line_bytes, cyc_to_us, true);
   write_wake_and_buckets_json(ofs, res.wake_flows, fb, res.total.cycles, cyc_to_us, emit_l2_disclosures);
   if (emit_l2_disclosures) {
     write_layer2_disclosures_json(ofs, res.total.layer2_disclosures, true);
@@ -2325,6 +2382,8 @@ static int run_cli(int argc, char** argv) {
   LockstepResult last_lockstep;
   TimelineSnapshot last_timeline;
   double last_lockstep_ms = 0.0;
+  MemClassTelemetry last_mc_tel;
+  bool have_mc_tel = false;
 #ifdef _OPENMP
   if (threads == 0 && !omp_env_explicit) {
     omp_set_num_threads(compute_auto_omp_threads(c_sim, default_omp_threads));
@@ -2336,6 +2395,10 @@ static int run_cli(int argc, char** argv) {
       double kms = 0.0;
       last_lockstep = run_lockstep_grid(c_sim, be, pol, lockstep_kernels, &kms);
       last_lockstep_ms = kms;
+      if (const MemClassTelemetry* mct = be->mem_class_telemetry()) {
+        last_mc_tel = *mct;
+        have_mc_tel = true;
+      }
       if (c.adaptive_xcd_scale > 1u) last_lockstep.total.layer2_disclosures.push_back(make_m2_disclosure());
       last_s = last_lockstep.total;
       std::printf("\n[Lockstep Cross-Layer Multi-GPU Total] gpus=%d | kernels=%zu | total_cycles=%llu (%.2f us @ %.3f GHz) | cross_kernel_L2_hit=%llu | cross_kernel_IC_hit=%llu | host=%.1f ms\n",
@@ -2436,6 +2499,8 @@ static int run_cli(int argc, char** argv) {
       c.xgmi_en = 0;
       std::printf("note: --fabric-topology disabled the in-core xGMI link model (pass --xgmi 1 to keep both)\n");
     }
+    c_sim.fabric_topo_en = c.fabric_topo_en;
+    c_sim.xgmi_en = c.xgmi_en;
   }
   if (!signal_events_path.empty()) {
     std::string serr;
@@ -2541,7 +2606,7 @@ static int run_cli(int argc, char** argv) {
       }
     }
     if (!lockstep_out_path.empty() && !lockstep_kernels.empty()) {
-      if (!write_lockstep_json(lockstep_out_path, c, last_lockstep, last_lockstep_ms, topo_fabric.get(), g_fabric_backend, l2_requested))
+      if (!write_lockstep_json(lockstep_out_path, c, last_lockstep, last_lockstep_ms, topo_fabric.get(), g_fabric_backend, l2_requested, have_mc_tel ? &last_mc_tel : nullptr))
         return 1;
       std::printf("Wrote lockstep report JSON to %s\n", lockstep_out_path.c_str());
     }

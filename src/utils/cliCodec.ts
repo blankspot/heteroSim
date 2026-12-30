@@ -226,7 +226,9 @@ export function formatOrchestratorCli(cfg: SimulationRequest): string {
     if (cfg.lockstep_addr_trace?.trim()) {
       parts.push(`--lockstep-addr-trace ${shellQuote(cfg.lockstep_addr_trace.trim())}`);
     }
-    if (cfg.lockstep_full_grid) {
+    if (cfg.lockstep_precision === 'standard' || cfg.lockstep_full_grid === false) {
+      parts.push('--lockstep-precision standard');
+    } else if (cfg.lockstep_precision === 'exhaustive' || cfg.lockstep_full_grid) {
       parts.push('--full-grid');
     }
     if (cfg.lockstep_megamoe_fused && cfg.lockstep_megamoe_fused !== 'auto') {
@@ -477,12 +479,14 @@ export function parseOrchestratorCli(
     }
     if (flag === '--full-grid') {
       next.lockstep_full_grid = true;
+      next.lockstep_precision = 'exhaustive';
       appliedFlags.push(flag);
       i += 1;
       continue;
     }
     if (flag === '--no-full-grid') {
       next.lockstep_full_grid = false;
+      next.lockstep_precision = 'standard';
       appliedFlags.push(flag);
       i += 1;
       continue;
@@ -609,6 +613,8 @@ export function parseOrchestratorCli(
             next.strict_layer_trace = true;
             next.lockstep_layer = true;
             next.lockstep_scope = 'both';
+            next.lockstep_precision = 'exhaustive';
+            next.lockstep_full_grid = true;
           } else if (key === 'full-fast') {
             next.io_mode = 'scalar';
             next.io_algo = 'auto';
@@ -619,6 +625,8 @@ export function parseOrchestratorCli(
             next.strict_layer_trace = false;
             next.lockstep_layer = false;
             next.lockstep_scope = 'decode';
+            next.lockstep_precision = 'standard';
+            next.lockstep_full_grid = false;
           }
           appliedFlags.push(flag);
         }
@@ -894,6 +902,13 @@ export function parseOrchestratorCli(
       case '--lockstep-layers':
         if (val.trim()) {
           next.lockstep_layers = val.trim();
+          appliedFlags.push(flag);
+        }
+        break;
+      case '--lockstep-precision':
+        if (val === 'exhaustive' || val === 'standard') {
+          next.lockstep_precision = val;
+          next.lockstep_full_grid = val === 'exhaustive';
           appliedFlags.push(flag);
         }
         break;

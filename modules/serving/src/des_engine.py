@@ -331,11 +331,15 @@ class SingleNodeServingDES:
             except Exception:
                 pass
 
-        # Phase B1: Parallel 8-GPU lockstep pre-warming (largest token buckets first = LPT schedule)
+        # Phase B1: Parallel N-GPU full-lockstep pre-warming (largest token & KV buckets first = LPT schedule)
         if steady_ls_jobs and hasattr(cache, "eval_lockstep_layer_closed_loop"):
             ls_list = sorted(
                 steady_ls_jobs.items(),
-                key=lambda kv: (-int(kv[0][1]), 0 if kv[0][0] == "prefill" else 1),
+                key=lambda kv: (
+                    -int(kv[0][1]),
+                    -(int(kv[0][2]) if len(kv[0]) > 2 else 0),
+                    0 if kv[0][0] == "prefill" else 1,
+                ),
             )
             eff_ls_workers = min(ls_workers, len(ls_list))
             eff_ls_threads = ls_threads_solo if eff_ls_workers <= 1 else ls_threads_conc

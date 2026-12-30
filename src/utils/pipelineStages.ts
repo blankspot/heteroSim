@@ -51,6 +51,8 @@ export const FULL_CYCLE_DEFAULTS: Partial<SimulationRequest> = {
   lockstep_layer: true,
   lockstep_scope: 'both',
   lockstep_layers: 'representative',
+  lockstep_precision: 'exhaustive',
+  lockstep_full_grid: true,
 };
 
 export const PRESET_CONFIG_PATCHES: Record<
@@ -66,6 +68,8 @@ export const PRESET_CONFIG_PATCHES: Record<
     strict_layer_trace?: boolean;
     lockstep_layer?: boolean;
     lockstep_scope?: SimulationRequest['lockstep_scope'];
+    lockstep_precision?: SimulationRequest['lockstep_precision'];
+    lockstep_full_grid?: boolean;
   }
 > = {
   'full-cycle': {
@@ -79,6 +83,8 @@ export const PRESET_CONFIG_PATCHES: Record<
     strict_layer_trace: true,
     lockstep_layer: true,
     lockstep_scope: 'both',
+    lockstep_precision: 'exhaustive',
+    lockstep_full_grid: true,
   },
   'full-fast': {
     modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'fast' },
@@ -91,6 +97,8 @@ export const PRESET_CONFIG_PATCHES: Record<
     strict_layer_trace: false,
     lockstep_layer: false,
     lockstep_scope: 'decode',
+    lockstep_precision: 'standard',
+    lockstep_full_grid: false,
   },
 };
 
@@ -119,6 +127,8 @@ export function applyFidelityPresetToConfig(
     ...(patch.strict_layer_trace !== undefined ? { strict_layer_trace: patch.strict_layer_trace } : {}),
     ...(patch.lockstep_layer !== undefined ? { lockstep_layer: patch.lockstep_layer } : {}),
     ...(patch.lockstep_scope !== undefined ? { lockstep_scope: patch.lockstep_scope } : {}),
+    ...(patch.lockstep_precision !== undefined ? { lockstep_precision: patch.lockstep_precision } : {}),
+    ...(patch.lockstep_full_grid !== undefined ? { lockstep_full_grid: patch.lockstep_full_grid } : {}),
   };
 }
 

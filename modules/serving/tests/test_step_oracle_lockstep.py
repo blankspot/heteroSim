@@ -9,38 +9,46 @@ from modules.serving.src.step_oracle import HeteroSimStepOracle
 
 
 class _StubCycleCache:
-    """Minimal stub implementing the CycleOracle interface exercised by HeteroSimStepOracle."""
+    """Minimal stub implementing the single-truth full-lockstep CycleOracle interface."""
 
-    def __init__(self, *, lockstep_ok: bool = True, megamoe_fused: bool = False) -> None:
+    def __init__(self, *, lockstep_ok: bool = True) -> None:
         self.oracle_mode = "cycle"
         self.lockstep_layer = True
         self.lockstep_scope = "decode"
-        self.lockstep_full_grid = False
+        self.lockstep_full_grid = True
+        self.lockstep_precision = "exhaustive"
         self.io_mode = "microarch"
         self.max_concurrent_sims = 1
         self._last_lockstep_error = "" if lockstep_ok else "simulated_cpp_timeout"
         self._lockstep_ok = lockstep_ok
-        self._megamoe_fused = megamoe_fused
+        self.single_op_calls = 0
         self.strict_comm_calls = 0
-        self.stage4e_calls = 0
+        self.full_lockstep_calls = 0
+        self.last_full_ls_kwargs = {}
         self.recorded_telemetry = []
 
     def run_real_co(self, *args, **kwargs):
+        self.single_op_calls += 1
         return {"us": 5.0}
 
     def run_operator(self, *args, **kwargs):
+        self.single_op_calls += 1
         return {"us": 2.0}
 
     def run_synthetic_stream(self, *args, **kwargs):
+        self.single_op_calls += 1
         return {"us": 1.5}
 
     def run_glue_stream(self, *args, **kwargs):
+        self.single_op_calls += 1
         return 1.5
 
     def run_mla_stage1_stage2_persistent(self, *args, **kwargs):
+        self.single_op_calls += 1
         return 8.0
 
     def run_paged_mla_decode(self, *args, **kwargs):
+        self.single_op_calls += 1
         return {"us": 8.0}
 
     def run_xgmi_comm(self, *args, **kwargs):
@@ -51,43 +59,30 @@ class _StubCycleCache:
         self.strict_comm_calls += 1
         return {"us": 15.0}
 
-    def eval_lockstep_layer_closed_loop(self, **kwargs):
-        self.stage4e_calls += 1
+    def eval_full_lockstep_step(self, **kwargs):
+        self.full_lockstep_calls += 1
+        self.last_full_ls_kwargs = dict(kwargs)
         if not self._lockstep_ok:
-            return {"valid": False, "error": self._last_lockstep_error}
-        moe_entry = {
-            "simulated_layers": 1,
-            "mean_l2_mall_hit_rate_pct": 40.0,
-            "mean_comm_arrival_skew_us": 2.0,
-            "mean_comm_finish_tail_us": 1.0,
-            "total_comm_arrival_skew_us": 2.0,
-            "total_comm_finish_tail_us": 1.0,
-            "mean_comm_max_dur_us": 30.0,
-            "total_comm_max_dur_us": 30.0,
-        }
-        if self._megamoe_fused:
-            moe_entry["megamoe_fused_active"] = True
-            moe_entry["mean_megamoe_fused_ffn_comm_us"] = 85.0
+            return None
+        n_d = int(kwargs.get("n_d", 1))
+        n_m = int(kwargs.get("n_m", 2))
+        kv_act = float(kwargs.get("kv_len_actual", 2048.0) or 2048.0)
+        kv_scale = 0.15 + 0.85 * (kv_act / 2048.0)
         return {
             "valid": True,
-            "cross_kernel_cache_hit_rate_pct": 40.0,
-            "by_kind": {
-                "dense": {
-                    "simulated_layers": 1,
-                    "mean_l2_mall_hit_rate_pct": 40.0,
-                    "mean_comm_arrival_skew_us": 1.0,
-                    "mean_comm_finish_tail_us": 0.0,
-                    "total_comm_arrival_skew_us": 1.0,
-                    "total_comm_finish_tail_us": 0.0,
-                    "mean_comm_max_dur_us": 18.0,
-                    "total_comm_max_dur_us": 18.0,
-                },
-                "moe": moe_entry,
-            },
+            "tot_proj": 10.0 * (n_d + n_m),
+            "tot_attn": 20.0 * (n_d + n_m) * kv_scale,
+            "tot_ffn": 35.0 * (n_d + n_m),
+            "tot_glue": 5.0 * (n_d + n_m),
+            "tot_comm": 30.0 * n_m,
+            "lm_head_us": 12.0,
+            "sample_us": 3.0,
+            "mtp_draft_us": 0.0,
+            "multi_stream_saved_us": 8.0 * n_m,
+            "lockstep_skew_us": 2.5 * n_m,
+            "cross_kernel_hit_rate_pct": 36.5,
+            "source": "unified_full_lockstep_single_truth",
         }
-
-    def apply_lockstep_closed_loop(self, **kwargs):
-        return apply_lockstep_closed_loop_to_step(**kwargs)
 
     def record_lockstep_step_telemetry(self, adj):
         self.recorded_telemetry.append(adj)
@@ -123,72 +118,55 @@ def _make_oracle(cache, *, parallel="ep8", quick_reduce_quant="none", with_graph
 
 
 class TestStepOracleDirectionBLockstep(unittest.TestCase):
-    def test_skips_redundant_strict_comm_when_stage4e_covers_decode(self) -> None:
+    def test_single_truth_full_lockstep_skips_all_single_op_sims(self) -> None:
         for with_graph in (False, True):
             cache = _StubCycleCache(lockstep_ok=True)
             oracle = _make_oracle(cache, parallel="ep8", with_graph=with_graph)
             res = oracle.eval_step(
                 dec_seqs=16, dec_seqs_max_rank=16, pf_tokens=0, pf_tok_max_rank=0,
-                avg_dec_kv=512, avg_pf_kv=0,
+                avg_dec_kv=2048, avg_pf_kv=0,
             )
             self.assertTrue(res["lockstep_applied"], f"with_graph={with_graph}")
-            self.assertTrue(res["lockstep_applied"])
             self.assertEqual(res["lockstep_fallback_reason"], "")
-            self.assertEqual(cache.stage4e_calls, 1)
+            self.assertEqual(cache.full_lockstep_calls, 1)
+            self.assertEqual(
+                cache.single_op_calls, 0,
+                f"Single-GPU per-op sims must NEVER run in cycle full-lockstep mode (with_graph={with_graph})",
+            )
             self.assertEqual(
                 cache.strict_comm_calls, 0,
-                f"Strict per-op comm must be skipped when Stage 4e covers phase (with_graph={with_graph})",
+                f"Strict per-op comm must NEVER run in cycle full-lockstep mode (with_graph={with_graph})",
             )
-            # 2 MoE layers * 30.0 us direct Stage 4e comm = 60 us = 0.06 ms (no TP on pure ep8)
+            # 2 MoE layers * 30.0 us direct full-lockstep comm = 60 us = 0.06 ms
             self.assertAlmostEqual(res["comm_ms"], 0.06, places=4)
+            self.assertAlmostEqual(res["lockstep_l2_hit_pct"], 36.5, places=2)
+            self.assertGreater(res["multi_stream_saved_ms"], 0.0)
 
-    def test_quick_reduce_uncovered_overhead_preserved_under_stage4e(self) -> None:
-        cache_no_qr = _StubCycleCache(lockstep_ok=True)
-        oracle_no_qr = _make_oracle(cache_no_qr, parallel="tp8", quick_reduce_quant="none")
-        res_no_qr = oracle_no_qr.eval_step(
-            dec_seqs=32, dec_seqs_max_rank=32, pf_tokens=0, pf_tok_max_rank=0,
-            avg_dec_kv=512, avg_pf_kv=0,
+    def test_full_lockstep_kv_length_sensitivity(self) -> None:
+        cache = _StubCycleCache(lockstep_ok=True)
+        oracle = _make_oracle(cache, parallel="ep8")
+        r_short = oracle.eval_step(
+            dec_seqs=16, dec_seqs_max_rank=16, pf_tokens=0, pf_tok_max_rank=0,
+            avg_dec_kv=1024, avg_pf_kv=0,
         )
+        r_long = oracle.eval_step(
+            dec_seqs=16, dec_seqs_max_rank=16, pf_tokens=0, pf_tok_max_rank=0,
+            avg_dec_kv=8192, avg_pf_kv=0,
+        )
+        self.assertGreater(r_long["gpu_ms"], r_short["gpu_ms"])
+        self.assertEqual(cache.single_op_calls, 0)
 
-        cache_qr = _StubCycleCache(lockstep_ok=True)
-        oracle_qr = _make_oracle(cache_qr, parallel="tp8", quick_reduce_quant="int4")
-        res_qr = oracle_qr.eval_step(
-            dec_seqs=32, dec_seqs_max_rank=32, pf_tokens=0, pf_tok_max_rank=0,
-            avg_dec_kv=512, avg_pf_kv=0,
-        )
-        self.assertTrue(res_qr["lockstep_applied"])
-        self.assertGreater(
-            res_qr["comm_ms"], res_no_qr["comm_ms"],
-            "QuickReduce codec_us + barrier_us must be preserved when Stage 4e replaces wire comm",
-        )
-        self.assertGreater(
-            cache_qr.recorded_telemetry[-1]["uncovered_comm_preserved_us"], 0.0,
-        )
-
-    def test_on_demand_strict_fallback_when_stage4e_fails(self) -> None:
+    def test_fail_fast_when_full_lockstep_fails(self) -> None:
         cache = _StubCycleCache(lockstep_ok=False)
         oracle = _make_oracle(cache, parallel="ep8")
-        res = oracle.eval_step(
-            dec_seqs=16, dec_seqs_max_rank=16, pf_tokens=0, pf_tok_max_rank=0,
-            avg_dec_kv=512, avg_pf_kv=0,
-        )
-        self.assertFalse(res["lockstep_applied"])
-        self.assertEqual(res["lockstep_fallback_reason"], "simulated_cpp_timeout")
-        self.assertGreater(cache.strict_comm_calls, 0, "Failed Stage 4e must trigger on-demand strict fallback")
-        self.assertGreater(res["comm_ms"], 0.0)
-
-    def test_megamoe_fused_zero_double_counting(self) -> None:
-        cache = _StubCycleCache(lockstep_ok=True, megamoe_fused=True)
-        oracle = _make_oracle(cache, parallel="ep8")
-        res = oracle.eval_step(
-            dec_seqs=16, dec_seqs_max_rank=16, pf_tokens=0, pf_tok_max_rank=0,
-            avg_dec_kv=512, avg_pf_kv=0,
-        )
-        self.assertTrue(res["lockstep_applied"])
+        with self.assertRaises(RuntimeError) as ctx:
+            oracle.eval_step(
+                dec_seqs=16, dec_seqs_max_rank=16, pf_tokens=0, pf_tok_max_rank=0,
+                avg_dec_kv=512, avg_pf_kv=0,
+            )
+        self.assertIn("simulated_cpp_timeout", str(ctx.exception))
+        self.assertEqual(cache.single_op_calls, 0)
         self.assertEqual(cache.strict_comm_calls, 0)
-        # Pure EP8 + MegaMoE fused -> MoE comm folded into FFN, dense has no TP -> comm_ms == 0.0
-        self.assertAlmostEqual(res["comm_ms"], 0.0, places=5)
-        self.assertEqual(cache.recorded_telemetry[-1]["moe_ffn_comm_source"], "cpp_megamoe_v2_fused_direct")
 
     def test_co_override_priority_beats_mtp_and_skinny_defaults(self) -> None:
         cache = _StubCycleCache(lockstep_ok=False)

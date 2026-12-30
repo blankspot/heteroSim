@@ -210,6 +210,20 @@ from pathlib import Path
 targets = [
     "/sgl-workspace/aiter/aiter/jit/module_custom_all_reduce.so",
     "/sgl-workspace/aiter/aiter/jit/module_quick_all_reduce.so",
+    "/sgl-workspace/aiter/aiter/jit/module_deepgemm_opus.so",
+    "/sgl-workspace/aiter/aiter/jit/module_moe_asm.so",
+    "/sgl-workspace/aiter/aiter/jit/module_moe_sorting.so",
+    "/sgl-workspace/aiter/aiter/jit/module_moe_ck2stages_f8_f8_preshuffle_on_b16_silu_per_1x128_mulWeightStage1.so",
+    "/sgl-workspace/aiter/aiter/jit/module_moe_ck2stages_f8_f8_preshuffle_on_b16_silu_per_1x128_mulWeightStage2.so",
+    "/sgl-workspace/aiter/aiter/jit/module_mla_metadata.so",
+    "/sgl-workspace/aiter/aiter/jit/module_mla_reduce.so",
+    "/sgl-workspace/aiter/aiter/jit/module_fmha_v3_fwd.so",
+    "/sgl-workspace/aiter/aiter/jit/module_activation.so",
+    "/sgl-workspace/aiter/aiter/jit/module_cache.so",
+    "/sgl-workspace/aiter/aiter/jit/module_quant.so",
+    "/sgl-workspace/aiter/aiter/jit/module_norm.so",
+    "/sgl-workspace/aiter/aiter/jit/module_pos_encoding.so",
+    "/sgl-workspace/aiter/aiter/jit/module_sample.so",
     "/opt/rocm/lib/librccl.so",
 ]
 bundler = "/opt/rocm/llvm/bin/clang-offload-bundler"
@@ -284,13 +298,10 @@ with tempfile.TemporaryDirectory() as td:
         except Exception as e:
             print(f"[schema] warning on {so}: {e}")
 
-# Also extract AMDGPU arg schemas from catalog comm/JIT .co files (e.g. FlyDSL ep_dispatch_intranode_0 / ep_combine_intranode_0)
+# Also extract AMDGPU arg schemas from catalog comm/compute/JIT .co files
 cat_co_dir = Path("/catalog_co")
 if cat_co_dir.is_dir():
     for co_p in sorted(cat_co_dir.glob("*.co")):
-        low_co = co_p.name.lower()
-        if not any(k in low_co for k in ("flydsl", "mori", "allreduce", "quickreduce", "rccl")):
-            continue
         try:
             ro = subprocess.run([readobj, "--notes", str(co_p)], capture_output=True, text=True)
             if "amdhsa.kernels" in ro.stdout:
@@ -359,6 +370,7 @@ timeout 30 "$OUT_DIR/probe_unified_cpp" \
     --hsaco /tmp/fake_hsaco_dir \
     > "$OUT_DIR/unified_cpp_stdout.txt" 2>&1 || true
 
+HSIM_PROBE_PY_MODE=comm \
 FLYDSL_GPU_ARCH=gfx942 \
 MORI_GPU_ARCHS=gfx942 \
 MORI_DISABLE_TOPO=1 \
@@ -372,8 +384,18 @@ LD_PRELOAD="$OUT_DIR/libfake_hip.so" \
 timeout 90 /opt/venv/bin/python3 "$PROBE_DIR/probe_unified_py.py" \
     > "$OUT_DIR/unified_py_stdout.txt" 2>&1 || true
 
-cp -f "$OUT_DIR/unified_cpp.jsonl" "$OUT_DIR/unified_py.jsonl" \
-      "$OUT_DIR/unified_cpp_stdout.txt" "$OUT_DIR/unified_py_stdout.txt" \
+HSIM_PROBE_PY_MODE=compute \
+FLYDSL_GPU_ARCH=gfx942 \
+MORI_GPU_ARCHS=gfx942 \
+MORI_DISABLE_TOPO=1 \
+MORI_ROCM_SMI_PATH="$OUT_DIR/libfake_hip.so" \
+HSIM_FAKE_HIP_LOG="$OUT_DIR/unified_py_compute.jsonl" \
+LD_PRELOAD="$OUT_DIR/libfake_hip.so" \
+timeout 60 /opt/venv/bin/python3 "$PROBE_DIR/probe_unified_py.py" \
+    > "$OUT_DIR/unified_py_compute_stdout.txt" 2>&1 || true
+
+cp -f "$OUT_DIR/unified_cpp.jsonl" "$OUT_DIR/unified_py.jsonl" "$OUT_DIR/unified_py_compute.jsonl" \
+      "$OUT_DIR/unified_cpp_stdout.txt" "$OUT_DIR/unified_py_stdout.txt" "$OUT_DIR/unified_py_compute_stdout.txt" \
       "$OUT_DIR/kernel_arg_schema.txt" \
       /out/ 2>/dev/null || true
 """
@@ -394,10 +416,13 @@ def _parse_jsonl(path: Path) -> List[Dict[str, Any]]:
     return rows
 
 
-def _consolidate_stream(events: List[Dict[str, Any]], source_tag: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _consolidate_stream(
+    events: List[Dict[str, Any]], source_tag: str
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     by_id: Dict[int, Dict[str, Any]] = {}
     launches: List[Dict[str, Any]] = []
     mod_globals: List[Dict[str, Any]] = []
+    stream_events: List[Dict[str, Any]] = []
     for ev in events:
         et = ev.get("event", "")
         if et == "alloc":
@@ -428,7 +453,11 @@ def _consolidate_stream(events: List[Dict[str, Any]], source_tag: str) -> Tuple[
             rec = dict(ev)
             rec["probe_source"] = source_tag
             mod_globals.append(rec)
-    return [by_id[k] for k in sorted(by_id.keys())], launches, mod_globals
+        elif et in ("stream_create", "event_record", "stream_wait_event"):
+            rec = dict(ev)
+            rec["probe_source"] = source_tag
+            stream_events.append(rec)
+    return [by_id[k] for k in sorted(by_id.keys())], launches, mod_globals, stream_events
 
 
 def _build_seeds_from_launch(
@@ -448,7 +477,8 @@ def _build_seeds_from_launch(
         mt = str(h.get("mtype") or "rw").lower()
         ptr_hex = str(h.get("ptr_hex") or "").lower()
         ann = ann_map.get(ptr_hex) or {}
-        arg_name = str(ann.get("name") or "")
+        tagged_role = str(h.get("role") or "").lower().strip()
+        arg_name = str(h.get("tensor_name") or ann.get("name") or "")
         ann_is_sync = bool(ann.get("is_sync", False))
         ann_sz = int(ann.get("size_bytes") or h.get("size_bytes") or 0)
 
@@ -483,6 +513,9 @@ def _build_seeds_from_launch(
             else:
                 role = "flag_sync" if (mt == "uc" and "custom_all_reduce" in comp_low) else "symm_data"
                 rfrac = 1.0 if is_alias else (float(max(1, world_size - 1)) / float(max(2, world_size)))
+        elif tagged_role in ("local_act", "local_weight", "moe_weight", "kv_cache", "meta_scale", "local_meta", "host_io"):
+            role = tagged_role
+            rfrac = 0.0
         else:
             if is_flydsl and ann:
                 role = "local_meta" if (ann_is_sync or ann_sz < 65536 or any(k in arg_name.lower() for k in ("idx", "wts", "map", "bar", "ctr", "flag", "count", "recv"))) else "local_act"
@@ -700,6 +733,47 @@ def _match_launch_for_co(co_name: str, launches: List[Dict[str, Any]]) -> Tuple[
         for ln in launches:
             if ln.get("component") == "rccl" and ln.get("kernarg_hits"):
                 return ln, str(ln.get("kernel_name") or "")
+
+    # Compute `.co` matching against captured compute launches (T1_callstack_va)
+    compute_launches = [
+        ln for ln in launches
+        if str(ln.get("component") or "").startswith("compute_") and ln.get("kernarg_hits")
+    ]
+    # 1. Exact kernel symbol prefix match (e.g. fatbin TU filename embeds mangled symbol prefix)
+    for ln in compute_launches:
+        kn = str(ln.get("kernel_name") or "")
+        if not kn:
+            continue
+        kn_low = kn.lower()
+        if kn_low[:24] in low:
+            return ln, kn
+    # 2. Module/family match for compute fatbins
+    family_rules = (
+        ("module_deepgemm_opus", "compute_deepgemm_fp8_blockscale", "gemm_a8w8"),
+        ("module_deepgemm_opus", "compute_deepgemm_bf16", "gemm_a16w16"),
+        ("module_moe_ck2stages_f8_f8_preshuffle_on_b16_silu_per_1x128_mulweightstage1", "compute_moe_ck2stages_fp8", "stage1"),
+        ("module_moe_ck2stages_f8_f8_preshuffle_on_b16_silu_per_1x128_mulweightstage2", "compute_moe_ck2stages_fp8", "stage2"),
+        ("module_moe_asm", "compute_moe_gate_and_sort", "moe_fused_gate"),
+        ("module_moe_sorting", "compute_moe_gate_and_sort", "moe_sorting"),
+        ("module_mla_reduce", "compute_mla_reduce_v1", "mla_reduce"),
+        ("module_activation", "compute_shared_expert_silu_quant", "act_and_mul"),
+        ("module_quant", "compute_shared_expert_silu_quant", "quant"),
+        ("module_cache", "compute_concat_and_cache_mla", "concat_and_cache"),
+        ("module_pos_encoding", "compute_rope_fwd", "rotary_embedding"),
+        ("module_norm", "compute_layernorm_add", "layernorm"),
+        ("module_sample", "compute_tail_greedy_sample", "sample"),
+        ("fmha_v3", "compute_fmha_v3_fwd", ""),
+    )
+    for co_pat, comp_nm, sym_hint in family_rules:
+        if co_pat in low:
+            for ln in compute_launches:
+                if ln.get("component") == comp_nm:
+                    kn = str(ln.get("kernel_name") or "")
+                    if not sym_hint or sym_hint in kn.lower() or sym_hint in low:
+                        return ln, kn
+            for ln in compute_launches:
+                if ln.get("component") == comp_nm:
+                    return ln, str(ln.get("kernel_name") or "")
     return None, ""
 
 
@@ -755,12 +829,18 @@ def run_unified_callstack_extraction(
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
     docker_ms = (time.perf_counter() - t_docker0) * 1000.0
 
-    cpp_regs, cpp_launches, cpp_mod_globals = _consolidate_stream(
+    cpp_regs, cpp_launches, cpp_mod_globals, cpp_stream_evs = _consolidate_stream(
         _parse_jsonl(raw_dir / "unified_cpp.jsonl"), "unified_cpp"
     )
-    py_regs, py_launches, py_mod_globals = _consolidate_stream(
+    py_regs, py_launches, py_mod_globals, py_stream_evs = _consolidate_stream(
         _parse_jsonl(raw_dir / "unified_py.jsonl"), "unified_py"
     )
+    comp_regs, comp_launches, comp_mod_globals, comp_stream_evs = _consolidate_stream(
+        _parse_jsonl(raw_dir / "unified_py_compute.jsonl"), "unified_py_compute"
+    )
+    py_launches = py_launches + comp_launches
+    py_mod_globals = py_mod_globals + comp_mod_globals
+    py_stream_evs = py_stream_evs + comp_stream_evs
 
     # Filter out PyTorch internal tensor-initialization fill kernels under `flydsl_ep_alloc`
     py_launches = [
@@ -770,6 +850,7 @@ def run_unified_callstack_extraction(
 
     cpp_stdout = (raw_dir / "unified_cpp_stdout.txt").read_text(encoding="utf-8", errors="replace") if (raw_dir / "unified_cpp_stdout.txt").exists() else ""
     py_stdout = (raw_dir / "unified_py_stdout.txt").read_text(encoding="utf-8", errors="replace") if (raw_dir / "unified_py_stdout.txt").exists() else ""
+    comp_stdout = (raw_dir / "unified_py_compute_stdout.txt").read_text(encoding="utf-8", errors="replace") if (raw_dir / "unified_py_compute_stdout.txt").exists() else ""
     py_status: Dict[str, Any] = {}
     try:
         idx = py_stdout.find("{")
@@ -777,6 +858,16 @@ def run_unified_callstack_extraction(
             py_status = json.loads(py_stdout[idx:])
     except Exception:
         py_status = {"raw": py_stdout[-800:]}
+    try:
+        cidx = comp_stdout.find("{")
+        if cidx >= 0:
+            comp_parsed = json.loads(comp_stdout[cidx:])
+            if isinstance(comp_parsed, dict):
+                py_status.update(comp_parsed)
+        elif comp_stdout.strip():
+            py_status["compute_operators_stdout_tail"] = comp_stdout[-800:]
+    except Exception:
+        py_status["compute_operators_stdout_tail"] = comp_stdout[-800:]
     flydsl_ptr_annotations = (
         (py_status.get("flydsl_ep_jit") or {}).get("ptr_annotations")
         if isinstance(py_status, dict)
@@ -792,6 +883,7 @@ def run_unified_callstack_extraction(
         all_regions.append(rc)
     all_launches = py_launches + cpp_launches
     all_mod_globals = py_mod_globals + cpp_mod_globals
+    all_stream_events = py_stream_evs + cpp_stream_evs
     mod_global_seeds = _build_module_global_seeds(all_mod_globals, world_size=world_size)
 
     # Memory layout summary (192 GiB HBM breakdown by component & mtype).
@@ -852,10 +944,11 @@ def run_unified_callstack_extraction(
         total_owned_bytes += c["owned_gpu_bytes"]
 
     # Phase 2: Feed captured T1 kernarg + module_global seeds directly into upgraded `ptr_taint.py`
-    # across ALL communication `.co` binaries in `catalog_dir/co/`.
+    # across BOTH Communication AND Compute `.co` binaries in `catalog_dir/co/` (unified 7-class mem_class!).
     t_taint0 = time.perf_counter()
     kernel_attributions: Dict[str, Any] = {}
     comm_co_files: List[Path] = []
+    compute_co_files: List[Path] = []
     if co_dir.is_dir():
         for fn in sorted(os.listdir(co_dir)):
             if not fn.endswith(".co"):
@@ -869,18 +962,39 @@ def run_unified_callstack_extraction(
                 )
             ):
                 comm_co_files.append(co_dir / fn)
+            elif any(
+                k in low
+                for k in (
+                    "fp8gemm_", "bf16gemm_", "i8gemm_", "f4gemm_", "gemm_a8w8", "flatmm_",
+                    "fmoe_", "mla_", "fwd_hd", "pa_", "asm_top_k",
+                    "module_deepgemm_opus", "module_moe_asm", "module_moe_sorting",
+                    "module_moe_ck2stages_f8_f8_preshuffle_on_b16_silu_per_1x128",
+                    "module_mla_reduce", "module_mla_metadata", "module_activation",
+                    "module_cache", "module_quant", "module_norm", "module_smoothquant",
+                    "module_pos_encoding", "module_sample",
+                    "module_fused_qk_norm_rope", "triton_gemm_a8w8",
+                )
+            ):
+                compute_co_files.append(co_dir / fn)
 
-    for co_p in comm_co_files:
+    def _attribute_co(co_p: Path, is_comm: bool) -> None:
         fn = co_p.name
         low = fn.lower()
-        pat = (
-            "ep_dispatch" if "dispatch" in low
-            else ("ep_combine" if "combine" in low
-                  else ("allreduce" if ("allreduce" in low or "rccl" in low or "quick" in low) else "alltoall"))
-        )
+        if is_comm:
+            pat = (
+                "ep_dispatch" if "dispatch" in low
+                else ("ep_combine" if "combine" in low
+                      else ("allreduce" if ("allreduce" in low or "rccl" in low or "quick" in low) else "alltoall"))
+            )
+        else:
+            pat = (
+                "moe" if ("fmoe" in low or "moe_" in low)
+                else ("mla" if ("mla" in low or "pa_" in low or "fwd_hd" in low or "fmha" in low)
+                      else ("gemm" if ("gemm" in low or "flatmm" in low) else "compute"))
+            )
         matched_launch, kfilter = _match_launch_for_co(fn, all_launches)
         if matched_launch is not None:
-            if "allreduce_layernorm" in low or "allreduce_rmsnorm" in low:
+            if is_comm and ("allreduce_layernorm" in low or "allreduce_rmsnorm" in low):
                 ka_seeds = _build_allreduce_handasm_seeds(matched_launch, world_size=world_size)
             else:
                 ka_seeds = _build_seeds_from_launch(
@@ -891,23 +1005,33 @@ def run_unified_callstack_extraction(
         else:
             ka_seeds = []
 
-        # Also check FlyDSL shmem heap inheritance (module_globals applies to MoRI/FlyDSL)
-        use_mg_seeds = mod_global_seeds if ("mori" in low or "flydsl" in low) else None
+        use_mg_seeds = mod_global_seeds if (is_comm and ("mori" in low or "flydsl" in low)) else None
 
         res = analyze_co_mem_attribution(
             str(co_p),
             kernel_filter=kfilter,
             comm_pattern=pat,
-            is_comm_kernel=True,
+            is_comm_kernel=is_comm,
             unified_kernarg_seeds=ka_seeds if ka_seeds else None,
             module_global_seeds=use_mg_seeds,
             auto_load_catalog_seeds=False,
         )
         summary = summarize_attribution_for_report(res)
-        proto = _infer_comm_protocol(fn, str(res.get("symbol") or kfilter), pat, res, matched_launch)
+        proto = _infer_comm_protocol(fn, str(res.get("symbol") or kfilter), pat, res, matched_launch) if is_comm else {
+            "op_family": pat,
+            "mem_class_counts": summary.get("mem_class_counts") or {},
+            "launch_geometry": {
+                "grid": matched_launch.get("grid"),
+                "block": matched_launch.get("block"),
+                "shared_mem": matched_launch.get("shared_mem"),
+                "stream_id": matched_launch.get("stream_id", 0),
+                "kernel_name": matched_launch.get("kernel_name"),
+            } if matched_launch else None,
+        }
 
         kernel_attributions[fn] = {
             "co_filename": fn,
+            "kernel_kind": "comm" if is_comm else "compute",
             "symbol": res.get("symbol") or kfilter,
             "comm_pattern": pat,
             "unified_callstack_seeded": bool(ka_seeds),
@@ -918,8 +1042,29 @@ def run_unified_callstack_extraction(
             "by_pc": {str(pc): a.to_dict() for pc, a in (res.get("by_pc") or {}).items()},
         }
 
+    for co_p in comm_co_files:
+        _attribute_co(co_p, is_comm=True)
+    for co_p in compute_co_files:
+        try:
+            _attribute_co(co_p, is_comm=False)
+        except Exception:
+            continue
+
     taint_ms = (time.perf_counter() - t_taint0) * 1000.0
     total_ms = (time.perf_counter() - t0) * 1000.0
+
+    # Aggregate coverage metrics across Comm + Compute
+    comm_k = [k for k in kernel_attributions.values() if k.get("kernel_kind") == "comm"]
+    comp_k = [k for k in kernel_attributions.values() if k.get("kernel_kind") == "compute"]
+    coverage_summary = {
+        "total_attributed_cos": len(kernel_attributions),
+        "comm_cos": len(comm_k),
+        "compute_cos": len(comp_k),
+        "comm_high_conf_avg_pct": round(sum(float(k["summary"].get("high_confidence_pct", 0.0)) for k in comm_k) / max(1, len(comm_k)), 1),
+        "compute_high_conf_avg_pct": round(sum(float(k["summary"].get("high_confidence_pct", 0.0)) for k in comp_k) / max(1, len(comp_k)), 1),
+        "compute_t1_seeded_cos": sum(1 for k in comp_k if k.get("unified_callstack_seeded")),
+        "stream_events_captured": len(all_stream_events),
+    }
 
     rccl_launches = [l for l in all_launches if l.get("component") == "rccl"]
     rccl_ok = len(rccl_launches) > 0 or ("ncclAllReduce rc=0" in cpp_stdout)
@@ -944,7 +1089,8 @@ def run_unified_callstack_extraction(
         )
 
     payload = {
-        "schema": "hsim.unified_mem_attribution.v1",
+        "schema": "hsim.unified_mem_attribution.v2",
+        "compat_schemas": ["hsim.unified_mem_attribution.v1"],
         "image": image,
         "catalog_dir": str(cat_p),
         "timing_ms": {
@@ -961,11 +1107,13 @@ def run_unified_callstack_extraction(
             "custom_ar_max_size_bytes": car_max_mb * 1024 * 1024,
             "quick_ar_max_size_mb": qr_max_mb,
         },
+        "coverage_summary": coverage_summary,
         "probe_status": {
             "docker_returncode": proc.returncode,
             "rccl_launched": rccl_ok,
             "kernel_launches_captured": len(all_launches),
             "module_globals_captured": len(all_mod_globals),
+            "stream_events_captured": len(all_stream_events),
             "python_components": py_status,
             "cpp_stdout": cpp_stdout,
             "docker_stderr_tail": proc.stderr[-1000:] if proc.stderr else "",
@@ -977,6 +1125,7 @@ def run_unified_callstack_extraction(
             "unallocated_headroom_gib": round(max(0.0, gpu_hbm_gb - total_owned_bytes / (1024 ** 3)), 4),
             "by_component": mem_by_comp,
         },
+        "recorded_stream_events": all_stream_events,
         "module_globals": all_mod_globals,
         "module_global_seeds": mod_global_seeds,
         "kernel_launches": all_launches,
@@ -1007,13 +1156,28 @@ def load_catalog_unified_attribution(catalog_dir: str | Path) -> Optional[Dict[s
         return None
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("schema") == "hsim.unified_mem_attribution.v1":
+        if isinstance(data, dict) and data.get("schema") in (
+            "hsim.unified_mem_attribution.v1",
+            "hsim.unified_mem_attribution.v2",
+        ):
             _CATALOG_ATTR_CACHE[key] = data
             return data
     except Exception:
         pass
     _CATALOG_ATTR_CACHE[key] = None
     return None
+
+
+def get_unified_attribution_for_co(co_path: str | Path) -> Optional[Dict[str, Any]]:
+    """Return the precomputed per-PC unified attribution entry for a `.co` binary if present."""
+    p = Path(co_path).resolve()
+    if p.parent.name != "co":
+        return None
+    data = load_catalog_unified_attribution(p.parent.parent)
+    if not data:
+        return None
+    k_entry = (data.get("kernels") or {}).get(p.name)
+    return k_entry if isinstance(k_entry, dict) else None
 
 
 def get_unified_seeds_for_co(
@@ -1062,15 +1226,32 @@ def main() -> None:
     print("\n--- Memory Layout (192 GiB MI300X) ---")
     for comp, info in res["memory_layout"]["by_component"].items():
         print(f"  {comp:26s}: {info['owned_gpu_gib']:7.3f} GiB ({info['owned_gpu_regions']:3d} owned + {info['peer_ipc_aliases']:2d} peer IPC) mtypes={info['mtypes_owned']}")
-    print("\n--- Kernel Attribution Confidence ---")
+    cov = res.get("coverage_summary") or {}
+    print(f"\n--- Coverage Summary: {cov} ---")
+    print("\n--- Comm Kernel Attribution Confidence ---")
     for fn, k in res["kernels"].items():
+        if k.get("kernel_kind") != "comm":
+            continue
         sm = k["summary"]
         pr = k["inferred_protocol"]
         print(
             f"  {fn:52s} | seeded={str(k['unified_callstack_seeded']):5s} | vmem={sm['total_vmem_ops']:3d} "
             f"| hi_conf={sm['high_confidence_pct']:5.1f}% ({sm['primary_tier']}) "
-            f"| data_mt={pr['data_plane_mtypes']} sync_mt={pr['sync_plane_mtypes']}"
+            f"| data_mt={pr.get('data_plane_mtypes')} sync_mt={pr.get('sync_plane_mtypes')}"
         )
+    print("\n--- Compute Kernel Attribution Sample (T1 / T3) ---")
+    comp_shown = 0
+    for fn, k in res["kernels"].items():
+        if k.get("kernel_kind") != "compute":
+            continue
+        sm = k["summary"]
+        if k.get("unified_callstack_seeded") or (sm.get("high_confidence_pct", 0.0) >= 90.0 and comp_shown < 12):
+            comp_shown += 1
+            print(
+                f"  {fn:56s} | seeded={str(k['unified_callstack_seeded']):5s} | vmem={sm['total_vmem_ops']:3d} "
+                f"| hi_conf={sm['high_confidence_pct']:5.1f}% ({sm['primary_tier']}) "
+                f"| mc={sm.get('mem_class_counts')}"
+            )
     print("\n--- C++ Probe Stdout ---")
     print(res["probe_status"]["cpp_stdout"])
 

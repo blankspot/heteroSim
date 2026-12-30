@@ -44,6 +44,8 @@ from modules.kernel_isa import (
 from modules.serving import analyze_serving_report, run_serving_simulation
 from modules.serving.analyzer import format_markdown_report as format_serving_md
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 
 def _emit_stage_progress(stage: str, **extra: Any) -> None:
     if os.environ.get("HETEROSIM_PROGRESS") != "1":
@@ -922,7 +924,8 @@ class HeteroSimOrchestrator:
             lockstep_scope=str(getattr(cfg, "lockstep_scope", "decode") or "decode"),
             lockstep_layers=str(getattr(cfg, "lockstep_layers", "representative") or "representative"),
             lockstep_addr_trace=str(getattr(cfg, "lockstep_addr_trace", "") or ""),
-            lockstep_full_grid=bool(getattr(cfg, "lockstep_full_grid", False)),
+            lockstep_full_grid=bool(getattr(cfg, "lockstep_full_grid", True)),
+            lockstep_precision=str(getattr(cfg, "lockstep_precision", "exhaustive") or "exhaustive"),
             lockstep_megamoe_fused=str(getattr(cfg, "lockstep_megamoe_fused", "auto") or "auto"),
             lockstep_out_dir=ls_out_dir_init,
             lockstep_model_spec=getattr(bundle, "model_spec", None),
@@ -1751,6 +1754,8 @@ class HeteroSimOrchestrator:
                     "token_clamps": list(ls_rep.get("token_clamps") or []),
                     "closed_loop": bool(ls_closed_loop),
                     "unified_stage4e_comm": True,
+                    "single_truth_full_lockstep": True,
+                    "lockstep_precision": str(ls_rep.get("lockstep_precision") or getattr(cfg, "lockstep_precision", "exhaustive")),
                     "feedback_mode": fb_mode,
                     "num_gpus": int(ls_rep.get("num_gpus", 0)),
                     "num_nodes": int(ls_rep.get("num_nodes", 1)),
@@ -1761,6 +1766,8 @@ class HeteroSimOrchestrator:
                     "selected_layers_count": len(ls_rep.get("selected_layers") or []),
                     "total_cycles": int(ls_rep.get("total_cycles", 0)),
                     "total_us": float(ls_rep.get("total_us", 0.0)),
+                    "concurrent_overlap_us": float(ls_rep.get("concurrent_overlap_us", 0.0) or 0.0),
+                    "mem_class_telemetry": ls_rep.get("mem_class_telemetry"),
                     "max_arrival_skew_us": float(ls_rep.get("max_arrival_skew_us", 0.0)),
                     "cross_kernel_cache_hit_rate_pct": float(ls_rep.get("cross_kernel_cache_hit_rate_pct", 0.0)),
                     "real_co_kernels": int(ls_rep.get("real_co_kernels", 0)),

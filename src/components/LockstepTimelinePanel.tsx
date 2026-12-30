@@ -32,6 +32,21 @@ interface LockstepTimelinePanelProps {
 
 const GPU_QUICK_COUNTS = [2, 4, 8, 16];
 
+const MEM_CLASS_LABELS: Record<string, string> = {
+  act: '激活 (ACT)',
+  weight: '稠密权重',
+  moe_weight: 'MoE 专家权重',
+  kv_cache: 'KV Cache',
+  meta_scale: 'Scale / 页表',
+  symm_data: '通信数据',
+  symm_flag: '同步标志',
+  host_io: 'Host / PCIe',
+};
+
+function formatMemClassLabel(cls: string): string {
+  return MEM_CLASS_LABELS[cls] ?? cls;
+}
+
 function findArtifact(
   artifacts: ArtifactEntry[] | undefined,
   suffix: string
@@ -63,6 +78,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
   const [standaloneReport, setStandaloneReport] = useState<LockstepLayerReport | null>(null);
   const [standaloneArtifacts, setStandaloneArtifacts] = useState<ArtifactEntry[]>([]);
   const [runningStandalone, setRunningStandalone] = useState(false);
+  const [evictMatrixTab, setEvictMatrixTab] = useState<'l2' | 'ic'>('l2');
   const [standaloneError, setStandaloneError] = useState<string | null>(null);
 
   // Standalone launcher controls
@@ -382,7 +398,12 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                         .join('→')}${activeReport.selected_layers.length > 4 ? '…' : ''})`
                     : ''}{' '}
                   · {activeReport.batch_tokens} tok/rank · H={activeReport.hidden_dim} ·{' '}
+                  {activeReport.kv_len ? `KV=${activeReport.kv_len} · ` : ''}
+                  {activeReport.lockstep_precision === 'standard' ? '标准全锁步' : '全量精确锁步'} ·{' '}
                   {activeReport.fidelity} ({formatFixed(activeReport.effective_freq_ghz, 2)} GHz)
+                  {(activeReport.concurrent_overlap_us ?? 0) > 0.01
+                    ? ` · 多流并发重叠 ${formatFixed(activeReport.concurrent_overlap_us ?? 0, 2)} µs`
+                    : ''}
                 </div>
               </div>
 
@@ -796,6 +817,205 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
 
           {/* Unified Stage 4e XCD-IOD Affinity & Warp Specialization (or Legacy Comm-Window v3) */}
           <CommWindowV3Panel report={activeCommWindow} lockstepReport={activeReport} />
+
+          {/* 7-Class Memory & Communication Contention Breakdown */}
+          {activeReport.mem_class_telemetry && (() => {
+            const mc = activeReport.mem_class_telemetry;
+            const freqGhz = Math.max(0.1, activeReport.effective_freq_ghz || activeReport.freq_ghz || 2.1);
+            const cycToUs = 1e-3 / freqGhz;
+            const activeIndices = mc.classes
+              .map((cls, idx) => ({ cls, idx, st: mc.per_class[cls] }))
+              .filter(({ st }) =>
+                st &&
+                (st.l2_hit + st.l2_miss + st.ic_hit + st.ic_miss + st.ic_bypass_uc +
+                  st.hbm_rd_bytes + st.hbm_wr_bytes + st.xgmi_tx_bytes + st.noc_cross_iod_reqs) > 0
+              );
+            const mat = evictMatrixTab === 'l2' ? mc.l2_evict_matrix : mc.ic_evict_matrix;
+            let maxOffDiag = 0;
+            for (const r of activeIndices) {
+              for (const c of activeIndices) {
+                if (r.idx !== c.idx) {
+                  const v = mat?.[r.idx]?.[c.idx] ?? 0;
+                  if (v > maxOffDiag) maxOffDiag = v;
+                }
+              }
+            }
+            const totWrTurns = activeIndices.reduce((acc, x) => acc + (x.st?.hbm_wr_drain_turns ?? 0), 0);
+            const totNocQUs = activeIndices.reduce((acc, x) => acc + (x.st?.noc_queue_cycles ?? 0) * cycToUs, 0);
+            return (
+              <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-sm font-semibold text-slate-900">
+                      {'访存与通信耦合剖析'}
+                    </h4>
+                    <div className="text-[11px] text-slate-500">
+                      {'按 7 类张量统计 L2 / MALL 命中率、HBM 读写带宽与行切换、跨 IOD SDF Ring 排队及跨类缓存驱逐。'}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-600 tabular-nums">
+                    <span>
+                      {'HBM 读写转向'}:{' '}
+                      <strong className="text-slate-900">{totWrTurns.toLocaleString()}</strong>
+                    </span>
+                    <span>
+                      {'跨 IOD 排队'}:{' '}
+                      <strong className="text-amber-700">{formatFixed(totNocQUs, 2)} µs</strong>
+                    </span>
+                    {(activeReport.concurrent_overlap_us ?? 0) > 0 && (
+                      <span>
+                        {'多流重叠'}:{' '}
+                        <strong className="text-emerald-700">
+                          {formatFixed(activeReport.concurrent_overlap_us ?? 0, 2)} µs
+                        </strong>
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Per-Class Memory & Fabric Table */}
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                      <tr>
+                        <th className="py-2 px-3 font-medium">{'张量访存类别'}</th>
+                        <th className="py-2 px-2 font-medium text-right">{'L2 命中率'}</th>
+                        <th className="py-2 px-2 font-medium text-right">{'MALL 命中率'}</th>
+                        <th className="py-2 px-2 font-medium text-right">{'HBM 读 / 写'}</th>
+                        <th className="py-2 px-2 font-medium text-right">{'HBM 行命中'}</th>
+                        <th className="py-2 px-2 font-medium text-right">{'读写转向'}</th>
+                        <th className="py-2 px-2 font-medium text-right">{'跨 IOD 排队'}</th>
+                        <th className="py-2 px-3 font-medium text-right">{'xGMI 发送'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
+                      {activeIndices.map(({ cls, st }) => {
+                        const l2Tot = st.l2_hit + st.l2_miss;
+                        const icTot = st.ic_hit + st.ic_miss;
+                        const rowTot = st.hbm_row_hit + st.hbm_row_miss;
+                        return (
+                          <tr key={cls} className="hover:bg-slate-50/70">
+                            <td className="py-2 px-3 font-sans font-medium text-slate-900">
+                              {formatMemClassLabel(cls)}
+                            </td>
+                            <td className="py-2 px-2 text-right text-emerald-700">
+                              {l2Tot > 0 ? `${formatFixed(st.l2_hit_pct, 1)}%` : '—'}
+                            </td>
+                            <td className="py-2 px-2 text-right text-sky-700">
+                              {icTot > 0
+                                ? `${formatFixed(st.ic_hit_pct, 1)}%`
+                                : st.ic_bypass_uc > 0
+                                  ? `UC 旁路 (${st.ic_bypass_uc.toLocaleString()})`
+                                  : '—'}
+                            </td>
+                            <td className="py-2 px-2 text-right text-slate-800">
+                              {formatBytesCompact(st.hbm_rd_bytes)} / {formatBytesCompact(st.hbm_wr_bytes)}
+                            </td>
+                            <td className="py-2 px-2 text-right text-slate-700">
+                              {rowTot > 0 ? `${formatFixed(st.hbm_row_hit_pct, 1)}%` : '—'}
+                            </td>
+                            <td className="py-2 px-2 text-right text-amber-700">
+                              {st.hbm_wr_drain_turns > 0 ? st.hbm_wr_drain_turns.toLocaleString() : '—'}
+                            </td>
+                            <td className="py-2 px-2 text-right text-slate-700">
+                              {(st.noc_queue_us ?? st.noc_queue_cycles * cycToUs) > 0
+                                ? `${formatFixed(st.noc_queue_us ?? st.noc_queue_cycles * cycToUs, 2)} µs`
+                                : '—'}
+                            </td>
+                            <td className="py-2 px-3 text-right text-rose-700">
+                              {formatBytesCompact(st.xgmi_tx_bytes)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Cross-Class Cache Eviction Matrix (Evictor Row -> Victim Column) */}
+                {activeIndices.length >= 2 && Array.isArray(mat) && (
+                  <div className="p-4 border-t border-slate-200 bg-slate-50/40 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-semibold text-slate-800">
+                        {'跨类缓存驱逐矩阵（行 = 驱逐发起方，列 = 被驱逐方，单位：缓存行）'}
+                      </div>
+                      <div className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-md text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setEvictMatrixTab('l2')}
+                          className={`px-2 py-0.5 rounded font-medium ${
+                            evictMatrixTab === 'l2'
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {'L2 驱逐'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEvictMatrixTab('ic')}
+                          className={`px-2 py-0.5 rounded font-medium ${
+                            evictMatrixTab === 'ic'
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {'MALL (IC) 驱逐'}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-[11px] font-mono tabular-nums">
+                        <thead>
+                          <tr className="text-slate-500 border-b border-slate-200">
+                            <th className="py-1.5 px-2 font-sans font-medium">{'发起方 \\ 被驱逐方'}</th>
+                            {activeIndices.map(({ cls }) => (
+                              <th key={cls} className="py-1.5 px-2 text-right font-sans font-medium whitespace-nowrap">
+                                {formatMemClassLabel(cls)}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {activeIndices.map(({ cls: rCls, idx: ri }) => (
+                            <tr key={rCls}>
+                              <td className="py-1.5 px-2 font-sans font-medium text-slate-800 whitespace-nowrap">
+                                {formatMemClassLabel(rCls)}
+                              </td>
+                              {activeIndices.map(({ cls: cCls, idx: ci }) => {
+                                const val = mat?.[ri]?.[ci] ?? 0;
+                                const isOffDiag = ri !== ci;
+                                const ratio = isOffDiag && maxOffDiag > 0 ? val / maxOffDiag : 0;
+                                const bg =
+                                  val === 0
+                                    ? ''
+                                    : !isOffDiag
+                                      ? 'bg-slate-100 text-slate-600'
+                                      : ratio > 0.5
+                                        ? 'bg-rose-100 text-rose-900 font-semibold'
+                                        : ratio > 0.15
+                                          ? 'bg-amber-100 text-amber-900 font-medium'
+                                          : 'bg-amber-50 text-amber-800';
+                                return (
+                                  <td
+                                    key={cCls}
+                                    title={`${formatMemClassLabel(rCls)} 驱逐 ${formatMemClassLabel(cCls)}: ${val.toLocaleString()} 行`}
+                                    className={`py-1.5 px-2 text-right ${bg}`}
+                                  >
+                                    {val > 0 ? val.toLocaleString() : '—'}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </section>
+            );
+          })()}
 
           {/* Per-Kernel Cross-Layer Summary Table */}
           <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">

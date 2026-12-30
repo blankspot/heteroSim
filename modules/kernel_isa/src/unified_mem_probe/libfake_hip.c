@@ -44,14 +44,25 @@
  * ------------------------------------------------------------------------- */
 
 #define MAX_REGIONS 32768
-#define MAX_FUNCS 65536
-#define MAX_MOD_FUNCS 2048
-#define MAX_SCHEMAS 4096
+#define MAX_TENSOR_TAGS 8192
+#define MAX_FUNCS 262144
+#define MAX_MOD_FUNCS 4096
+#define MAX_SCHEMAS 65536
 #define MAX_SCHEMA_ARGS 64
 #define MAX_VMM_HANDLES 4096
 #define MAX_CALL_STACK 64
 #define MAX_SCOPE_DEPTH 16
 #define IPC_MAGIC 0x4853494D49504332ULL /* "HSIMIPC2" */
+
+typedef struct {
+    uintptr_t base;
+    size_t size;
+    char role[64];       /* local_act | local_weight | moe_weight | kv_cache | meta_scale | symm_data | flag_sync | host_io */
+    char name[128];
+    char domain[16];     /* local | xgmi | rdma | host */
+    char mtype[16];      /* rw | cc | nc | uc */
+    int active;
+} TensorTagRec;
 
 typedef struct {
     int id;
@@ -124,19 +135,31 @@ typedef struct {
     hipStream_t stream;
 } CallConfig;
 
-static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static RegionRec g_regions[MAX_REGIONS];
 static int g_num_regions = 0;
 
-static FuncRec g_funcs[MAX_FUNCS];
+static TensorTagRec g_tensor_tags[MAX_TENSOR_TAGS];
+static int g_num_tensor_tags = 0;
+
+static uint64_t g_next_stream_id = 1;
+static uint64_t g_next_event_id = 1;
+static uint64_t g_launch_seq = 0;
+
+static FuncRec* g_funcs = NULL;
 static int g_num_funcs = 0;
 
 static FuncRec g_mod_funcs[MAX_MOD_FUNCS];
 static int g_num_mod_funcs = 0;
 
-static KernelSchema g_schemas[MAX_SCHEMAS];
+static KernelSchema* g_schemas = NULL;
 static int g_num_schemas = 0;
 static int g_schemas_loaded = 0;
+
+static void ensure_tables_locked(void) {
+    if (!g_funcs) g_funcs = (FuncRec*)calloc(MAX_FUNCS, sizeof(FuncRec));
+    if (!g_schemas) g_schemas = (KernelSchema*)calloc(MAX_SCHEMAS, sizeof(KernelSchema));
+}
 
 static VmmHandleRec g_vmm[MAX_VMM_HANDLES];
 static int g_num_vmm = 0;
@@ -209,7 +232,8 @@ static void init_logging_locked(void) {
 }
 
 static void load_schemas_locked(void) {
-    if (g_schemas_loaded) return;
+    ensure_tables_locked();
+    if (g_schemas_loaded || !g_schemas) return;
     g_schemas_loaded = 1;
     const char* path = getenv("HSIM_KERNEL_ARG_SCHEMA");
     if (!path || !path[0]) return;
@@ -316,6 +340,32 @@ static RegionRec* find_region_locked(uintptr_t addr) {
         }
     }
     return NULL;
+}
+
+static const TensorTagRec* find_tensor_tag_locked(uintptr_t addr) {
+    if (addr == 0) return NULL;
+    for (int i = g_num_tensor_tags - 1; i >= 0; --i) {
+        const TensorTagRec* t = &g_tensor_tags[i];
+        if (!t->active) continue;
+        size_t span = t->size > 0 ? t->size : 1;
+        if (addr >= t->base && addr < t->base + span) {
+            return t;
+        }
+    }
+    return NULL;
+}
+
+static uint64_t stream_ptr_to_id(hipStream_t s) {
+    uintptr_t v = (uintptr_t)s;
+    if (v == 0 || v == 1 || v == 2) return 0; /* default/null stream */
+    if (v >= 0x55000000ULL && v < 0x56000000ULL) return (uint64_t)(v - 0x55000000ULL);
+    return (uint64_t)(v & 0xFFFFULL);
+}
+
+static uint64_t event_ptr_to_id(hipEvent_t e) {
+    uintptr_t v = (uintptr_t)e;
+    if (v >= 0xEE000000ULL && v < 0xEF000000ULL) return (uint64_t)(v - 0xEE000000ULL);
+    return (uint64_t)(v & 0xFFFFULL);
 }
 
 static void log_region_event_locked(const char* ev_type, const RegionRec* r) {
@@ -470,6 +520,40 @@ uint64_t fake_hip_register_named_region(const char* name, const char* role, int 
     }
     pthread_mutex_unlock(&g_mu);
     return (uint64_t)base;
+}
+
+void fake_hip_tag_tensor_range(uint64_t ptr, size_t size, const char* role,
+                               const char* name, const char* domain, const char* mtype) {
+    if (ptr == 0) return;
+    pthread_mutex_lock(&g_mu);
+    /* Update existing active tag at identical base if present, else append */
+    TensorTagRec* slot = NULL;
+    for (int i = g_num_tensor_tags - 1; i >= 0; --i) {
+        if (g_tensor_tags[i].active && g_tensor_tags[i].base == (uintptr_t)ptr) {
+            slot = &g_tensor_tags[i];
+            break;
+        }
+    }
+    if (!slot && g_num_tensor_tags < MAX_TENSOR_TAGS) {
+        slot = &g_tensor_tags[g_num_tensor_tags++];
+    }
+    if (slot) {
+        memset(slot, 0, sizeof(*slot));
+        slot->base = (uintptr_t)ptr;
+        slot->size = size > 0 ? size : 64;
+        snprintf(slot->role, sizeof(slot->role), "%.63s", (role && role[0]) ? role : "local_act");
+        snprintf(slot->name, sizeof(slot->name), "%.127s", (name && name[0]) ? name : "tensor");
+        snprintf(slot->domain, sizeof(slot->domain), "%.15s", (domain && domain[0]) ? domain : "local");
+        snprintf(slot->mtype, sizeof(slot->mtype), "%.15s", (mtype && mtype[0]) ? mtype : "rw");
+        slot->active = 1;
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+void fake_hip_clear_tensor_tags(void) {
+    pthread_mutex_lock(&g_mu);
+    g_num_tensor_tags = 0;
+    pthread_mutex_unlock(&g_mu);
 }
 
 void fake_hip_flush_log(void) {
@@ -852,10 +936,17 @@ static void inspect_module_global_write_locked(RegionRec* dst_r, const void* src
 hipError_t hipMemcpy(void* dst, const void* src, size_t sizeBytes, hipMemcpyKind kind) {
     (void)kind;
     if (dst && src && sizeBytes > 0) {
-        memcpy(dst, src, sizeBytes);
         pthread_mutex_lock(&g_mu);
         RegionRec* dst_r = find_region_locked((uintptr_t)dst);
-        if (dst_r && dst_r->is_module_global) {
+        RegionRec* src_r = find_region_locked((uintptr_t)src);
+        int skip_copy = (dst_r && dst_r->is_virtual_only) || (src_r && src_r->is_virtual_only);
+        pthread_mutex_unlock(&g_mu);
+        if (!skip_copy) {
+            memcpy(dst, src, sizeBytes);
+        }
+        pthread_mutex_lock(&g_mu);
+        dst_r = find_region_locked((uintptr_t)dst);
+        if (dst_r && dst_r->is_module_global && !skip_copy) {
             inspect_module_global_write_locked(dst_r, src, sizeBytes);
         }
         pthread_mutex_unlock(&g_mu);
@@ -895,6 +986,11 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
 
 hipError_t hipMemset(void* dst, int value, size_t sizeBytes) {
     if (dst && sizeBytes > 0) {
+        pthread_mutex_lock(&g_mu);
+        RegionRec* r = find_region_locked((uintptr_t)dst);
+        int is_virt = (r && r->is_virtual_only);
+        pthread_mutex_unlock(&g_mu);
+        if (is_virt) return hipSuccess;
         if (value == 0 && sizeBytes > (16u * 1024u * 1024u)) memset(dst, 0, 65536);
         else memset(dst, value, sizeBytes);
     }
@@ -1136,11 +1232,32 @@ hipError_t hipDeviceGetAttribute(int* pi, hipDeviceAttribute_t attr, int deviceI
     return hipSuccess;
 }
 
-hipError_t hipStreamCreate(hipStream_t* s) { if (s) *s = (hipStream_t)(uintptr_t)0x55000001ULL; return hipSuccess; }
-hipError_t hipStreamCreateWithFlags(hipStream_t* s, unsigned int f) { (void)f; return hipStreamCreate(s); }
-hipError_t hipStreamCreateWithPriority(hipStream_t* s, unsigned int f, int p) { (void)f; (void)p; return hipStreamCreate(s); }
+static hipError_t create_stream_impl(hipStream_t* s, unsigned int flags, int priority) {
+    if (!s) return hipErrorInvalidValue;
+    pthread_mutex_lock(&g_mu);
+    init_logging_locked();
+    uint64_t sid = g_next_stream_id++;
+    *s = (hipStream_t)(uintptr_t)(0x55000000ULL + sid);
+    if (g_log_fp) {
+        char scope_buf[192];
+        format_scope_path_locked(scope_buf, sizeof(scope_buf));
+        fprintf(g_log_fp, "{\"event\":\"stream_create\",\"stream_id\":%llu,\"flags\":%u,\"priority\":%d,\"gpu\":%d,\"component\":",
+                (unsigned long long)sid, flags, priority, t_device);
+        json_escape_fputs(g_log_fp, g_component);
+        fprintf(g_log_fp, ",\"scope_path\":");
+        json_escape_fputs(g_log_fp, scope_buf);
+        fprintf(g_log_fp, "}\n");
+        fflush(g_log_fp);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return hipSuccess;
+}
+
+hipError_t hipStreamCreate(hipStream_t* s) { return create_stream_impl(s, 0, 0); }
+hipError_t hipStreamCreateWithFlags(hipStream_t* s, unsigned int f) { return create_stream_impl(s, f, 0); }
+hipError_t hipStreamCreateWithPriority(hipStream_t* s, unsigned int f, int p) { return create_stream_impl(s, f, p); }
 hipError_t hipExtStreamCreateWithCUMask(hipStream_t* s, uint32_t cuMaskSize, const uint32_t* cuMask) {
-    (void)cuMaskSize; (void)cuMask; return hipStreamCreate(s);
+    (void)cuMaskSize; (void)cuMask; return create_stream_impl(s, 0, 0);
 }
 int hipGetStreamDeviceId(hipStream_t s) { (void)s; return t_device; }
 hipError_t hipStreamGetDevice(hipStream_t s, hipDevice_t* dev) { (void)s; if (dev) *dev = t_device; return hipSuccess; }
@@ -1150,12 +1267,36 @@ hipError_t hipIpcGetEventHandle(hipIpcEventHandle_t* handle, hipEvent_t event) {
     (void)event; if (handle) memset(handle, 0, sizeof(*handle)); return hipSuccess;
 }
 hipError_t hipIpcOpenEventHandle(hipEvent_t* event, hipIpcEventHandle_t handle) {
-    (void)handle; if (event) *event = (hipEvent_t)(uintptr_t)0xEE000002ULL; return hipSuccess;
+    (void)handle;
+    pthread_mutex_lock(&g_mu);
+    uint64_t eid = g_next_event_id++;
+    if (event) *event = (hipEvent_t)(uintptr_t)(0xEE000000ULL + eid);
+    pthread_mutex_unlock(&g_mu);
+    return hipSuccess;
 }
 hipError_t hipStreamDestroy(hipStream_t s) { (void)s; return hipSuccess; }
 hipError_t hipStreamSynchronize(hipStream_t s) { (void)s; return hipSuccess; }
 hipError_t hipStreamQuery(hipStream_t s) { (void)s; return hipSuccess; }
-hipError_t hipStreamWaitEvent(hipStream_t s, hipEvent_t e, unsigned int f) { (void)s; (void)e; (void)f; return hipSuccess; }
+hipError_t hipStreamWaitEvent(hipStream_t s, hipEvent_t e, unsigned int f) {
+    (void)f;
+    pthread_mutex_lock(&g_mu);
+    init_logging_locked();
+    if (g_log_fp) {
+        char scope_buf[192];
+        format_scope_path_locked(scope_buf, sizeof(scope_buf));
+        fprintf(g_log_fp, "{\"event\":\"stream_wait_event\",\"stream_id\":%llu,\"event_id\":%llu,\"launch_seq\":%llu,\"gpu\":%d,\"component\":",
+                (unsigned long long)stream_ptr_to_id(s),
+                (unsigned long long)event_ptr_to_id(e),
+                (unsigned long long)g_launch_seq, t_device);
+        json_escape_fputs(g_log_fp, g_component);
+        fprintf(g_log_fp, ",\"scope_path\":");
+        json_escape_fputs(g_log_fp, scope_buf);
+        fprintf(g_log_fp, "}\n");
+        fflush(g_log_fp);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return hipSuccess;
+}
 hipError_t hipStreamBeginCapture(hipStream_t s, hipStreamCaptureMode m) { (void)s; (void)m; return hipSuccess; }
 hipError_t hipStreamEndCapture(hipStream_t s, hipGraph_t* g) { (void)s; if (g) *g = (hipGraph_t)(uintptr_t)0x66000001ULL; return hipSuccess; }
 hipError_t hipStreamWriteValue32(hipStream_t s, void* ptr, uint32_t value, unsigned int flags) {
@@ -1175,10 +1316,35 @@ hipError_t hipStreamUpdateCaptureDependencies(hipStream_t s, hipGraphNode_t* dep
 }
 hipError_t hipThreadExchangeStreamCaptureMode(hipStreamCaptureMode* m) { if (m) *m = hipStreamCaptureModeRelaxed; return hipSuccess; }
 
-hipError_t hipEventCreate(hipEvent_t* e) { if (e) *e = (hipEvent_t)(uintptr_t)0xEE000001ULL; return hipSuccess; }
+hipError_t hipEventCreate(hipEvent_t* e) {
+    if (!e) return hipErrorInvalidValue;
+    pthread_mutex_lock(&g_mu);
+    uint64_t eid = g_next_event_id++;
+    *e = (hipEvent_t)(uintptr_t)(0xEE000000ULL + eid);
+    pthread_mutex_unlock(&g_mu);
+    return hipSuccess;
+}
 hipError_t hipEventCreateWithFlags(hipEvent_t* e, unsigned int f) { (void)f; return hipEventCreate(e); }
 hipError_t hipEventDestroy(hipEvent_t e) { (void)e; return hipSuccess; }
-hipError_t hipEventRecord(hipEvent_t e, hipStream_t s) { (void)e; (void)s; return hipSuccess; }
+hipError_t hipEventRecord(hipEvent_t e, hipStream_t s) {
+    pthread_mutex_lock(&g_mu);
+    init_logging_locked();
+    if (g_log_fp) {
+        char scope_buf[192];
+        format_scope_path_locked(scope_buf, sizeof(scope_buf));
+        fprintf(g_log_fp, "{\"event\":\"event_record\",\"event_id\":%llu,\"stream_id\":%llu,\"launch_seq\":%llu,\"gpu\":%d,\"component\":",
+                (unsigned long long)event_ptr_to_id(e),
+                (unsigned long long)stream_ptr_to_id(s),
+                (unsigned long long)g_launch_seq, t_device);
+        json_escape_fputs(g_log_fp, g_component);
+        fprintf(g_log_fp, ",\"scope_path\":");
+        json_escape_fputs(g_log_fp, scope_buf);
+        fprintf(g_log_fp, "}\n");
+        fflush(g_log_fp);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return hipSuccess;
+}
 hipError_t hipEventSynchronize(hipEvent_t e) { (void)e; return hipSuccess; }
 hipError_t hipEventQuery(hipEvent_t e) { (void)e; return hipSuccess; }
 hipError_t hipEventElapsedTime(float* ms, hipEvent_t a, hipEvent_t b) { (void)a; (void)b; if (ms) *ms = 0.01f; return hipSuccess; }
@@ -1266,7 +1432,8 @@ void __hipRegisterFunction(void** fatCubinHandle, const char* hostFun, char* dev
     (void)fatCubinHandle; (void)deviceFun; (void)thread_limit;
     (void)tid; (void)bid; (void)bDim; (void)gDim; (void)wSize;
     pthread_mutex_lock(&g_mu);
-    if (g_num_funcs < MAX_FUNCS) {
+    ensure_tables_locked();
+    if (g_funcs && g_num_funcs < MAX_FUNCS) {
         FuncRec* fr = &g_funcs[g_num_funcs++];
         fr->handle = (const void*)hostFun;
         snprintf(fr->name, sizeof(fr->name), "%.511s", deviceName ? deviceName : (deviceFun ? deviceFun : "<unnamed>"));
@@ -1308,8 +1475,10 @@ static const char* lookup_func_name_locked(const void* handle) {
     for (int i = g_num_mod_funcs - 1; i >= 0; --i) {
         if (g_mod_funcs[i].handle == handle) return g_mod_funcs[i].name;
     }
-    for (int i = g_num_funcs - 1; i >= 0; --i) {
-        if (g_funcs[i].handle == handle) return g_funcs[i].name;
+    if (g_funcs) {
+        for (int i = g_num_funcs - 1; i >= 0; --i) {
+            if (g_funcs[i].handle == handle) return g_funcs[i].name;
+        }
     }
     return "<unknown_kernel>";
 }
@@ -1366,20 +1535,33 @@ hipError_t hipModuleGetGlobal(hipDeviceptr_t* dptr, size_t* bytes, hipModule_t h
 }
 
 /* Scan up to 2 levels of indirection (e.g. SymmMemObj* -> peerPtrs* -> [rank 0..7] or RankData* -> [rank 0..7])
- * and classify self_slots (owned rank 0) vs peer_slots (IPC alias / remote) */
+ * and classify self_slots (owned rank 0) vs peer_slots (IPC alias / remote).
+ * Fine-grained Python/framework tensor sub-ranges (`fake_hip_tag_tensor_range`) take precedence over
+ * coarse PyTorch CUDACachingAllocator slabs for semantic `role`, `tensor_name`, `domain`, and `mtype`. */
 static void emit_ptr_match_locked(FILE* fp, int* first_hit, int kernarg_off, int arg_idx,
                                   uint64_t val, const RegionRec* r) {
     if (!*first_hit) fputc(',', fp);
     *first_hit = 0;
     uint64_t reg_off = val - (uint64_t)r->base;
+    const TensorTagRec* ttag = find_tensor_tag_locked((uintptr_t)val);
+    const char* eff_dom = (ttag && ttag->domain[0]) ? ttag->domain : r->domain;
+    const char* eff_mt = (ttag && ttag->mtype[0]) ? ttag->mtype : r->mtype;
+    const char* eff_role = (ttag && ttag->role[0]) ? ttag->role : r->role;
+    const char* eff_tname = (ttag && ttag->name[0]) ? ttag->name : r->name;
+    size_t eff_sz = (ttag && ttag->size > 0) ? ttag->size : r->size;
     fprintf(fp, "{\"kernarg_offset\":%d,\"arg_index\":%d,\"ptr_hex\":\"0x%llx\","
                 "\"region_id\":%d,\"region_offset\":%llu,\"size_bytes\":%zu,"
-                "\"domain\":",
+                "\"tensor_tagged\":%s,\"role\":",
             kernarg_off, arg_idx, (unsigned long long)val,
-            r->id, (unsigned long long)reg_off, r->size);
-    json_escape_fputs(fp, r->domain);
+            r->id, (unsigned long long)reg_off, eff_sz,
+            ttag ? "true" : "false");
+    json_escape_fputs(fp, eff_role);
+    fprintf(fp, ",\"tensor_name\":");
+    json_escape_fputs(fp, eff_tname);
+    fprintf(fp, ",\"domain\":");
+    json_escape_fputs(fp, eff_dom);
     fprintf(fp, ",\"mtype\":");
-    json_escape_fputs(fp, r->mtype);
+    json_escape_fputs(fp, eff_mt);
     fprintf(fp, ",\"ipc_shared\":%s,\"peer_of_id\":%d,\"alloc_api\":",
             r->ipc_shared ? "true" : "false", r->peer_of_id);
     json_escape_fputs(fp, r->api);
@@ -1451,13 +1633,15 @@ static void emit_ptr_match_locked(FILE* fp, int* first_hit, int kernarg_off, int
 }
 
 static void log_launch_buffer_locked(const char* launch_api, const char* func_name,
-                                     dim3 grid, dim3 block, size_t smem,
+                                     dim3 grid, dim3 block, size_t smem, hipStream_t stream,
                                      const uint8_t* buf, size_t buf_sz) {
     init_logging_locked();
     if (!g_log_fp) return;
+    uint64_t seq = ++g_launch_seq;
     char scope_buf[192];
     format_scope_path_locked(scope_buf, sizeof(scope_buf));
-    fprintf(g_log_fp, "{\"event\":\"kernel_launch\",\"launch_api\":");
+    fprintf(g_log_fp, "{\"event\":\"kernel_launch\",\"launch_seq\":%llu,\"stream_id\":%llu,\"launch_api\":",
+            (unsigned long long)seq, (unsigned long long)stream_ptr_to_id(stream));
     json_escape_fputs(g_log_fp, launch_api);
     fprintf(g_log_fp, ",\"component\":");
     json_escape_fputs(g_log_fp, g_component);
@@ -1482,14 +1666,16 @@ static void log_launch_buffer_locked(const char* launch_api, const char* func_na
 }
 
 static void log_launch_args_locked(const char* launch_api, const char* func_name,
-                                   dim3 grid, dim3 block, size_t smem, void** args) {
+                                   dim3 grid, dim3 block, size_t smem, hipStream_t stream, void** args) {
     init_logging_locked();
     if (!g_log_fp) return;
+    uint64_t seq = ++g_launch_seq;
     const KernelSchema* sc = find_schema_locked(func_name);
     char scope_buf[192];
     format_scope_path_locked(scope_buf, sizeof(scope_buf));
 
-    fprintf(g_log_fp, "{\"event\":\"kernel_launch\",\"launch_api\":");
+    fprintf(g_log_fp, "{\"event\":\"kernel_launch\",\"launch_seq\":%llu,\"stream_id\":%llu,\"launch_api\":",
+            (unsigned long long)seq, (unsigned long long)stream_ptr_to_id(stream));
     json_escape_fputs(g_log_fp, launch_api);
     fprintf(g_log_fp, ",\"component\":");
     json_escape_fputs(g_log_fp, g_component);
@@ -1530,10 +1716,9 @@ static void log_launch_args_locked(const char* launch_api, const char* func_name
 
 hipError_t hipLaunchKernel(const void* function_address, dim3 numBlocks, dim3 dimBlocks,
                            void** args, size_t sharedMemBytes, hipStream_t stream) {
-    (void)stream;
     pthread_mutex_lock(&g_mu);
     const char* name = lookup_func_name_locked(function_address);
-    log_launch_args_locked("hipLaunchKernel", name, numBlocks, dimBlocks, sharedMemBytes, args);
+    log_launch_args_locked("hipLaunchKernel", name, numBlocks, dimBlocks, sharedMemBytes, stream, args);
     pthread_mutex_unlock(&g_mu);
     return hipSuccess;
 }
@@ -1550,7 +1735,6 @@ hipError_t hipModuleLaunchKernel(hipFunction_t f,
                                  unsigned int bx, unsigned int by, unsigned int bz,
                                  unsigned int smem, hipStream_t stream,
                                  void** kernelParams, void** extra) {
-    (void)stream;
     dim3 g = {gx, gy, gz};
     dim3 b = {bx, by, bz};
     pthread_mutex_lock(&g_mu);
@@ -1565,9 +1749,9 @@ hipError_t hipModuleLaunchKernel(hipFunction_t f,
                 if (sp) buf_sz = *sp;
             }
         }
-        log_launch_buffer_locked("hipModuleLaunchKernel", name, g, b, smem, buf, buf_sz);
+        log_launch_buffer_locked("hipModuleLaunchKernel", name, g, b, smem, stream, buf, buf_sz);
     } else {
-        log_launch_args_locked("hipModuleLaunchKernel", name, g, b, smem, kernelParams);
+        log_launch_args_locked("hipModuleLaunchKernel", name, g, b, smem, stream, kernelParams);
     }
     pthread_mutex_unlock(&g_mu);
     return hipSuccess;

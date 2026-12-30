@@ -606,6 +606,12 @@ def build_layer_op_plan_from_execution_graph(
             pf = _compact(eg.get(f"prefill_{kind}_layer_ops"))
             if pf:
                 layers[f"prefill_{kind}"] = pf
+        tail_ops = _compact(eg.get("tail_ops"))
+        if tail_ops:
+            layers["tail"] = tail_ops
+        mtp_ops = _compact(eg.get("mtp_ops"))
+        if mtp_ops:
+            layers["mtp"] = mtp_ops
     return {
         "schema": "hsim.lockstep_layer_op_plan.v1",
         "source": "image_source_dag" if is_img else "unavailable",
@@ -1120,13 +1126,85 @@ def find_causal_signal_anchor(
             depth += 1
     loop_depth_before[n] = depth
 
-    max_candidate = first_wait if first_wait < n else n
+    # Build exact directed instruction CFG (0..n-1 plus synthetic SINK = n for EXIT / fall-off)
+    # so anchor_idx is mathematically proven to:
+    #   (1) strictly post-dominate entry 0 (100% of paths to any EXIT pass through anchor_idx),
+    #   (2) strictly dominate every wait_op_index, and
+    #   (3) lie outside every CFG cycle (execute-once, never 0x and never 2+x).
+    sink = n
+    succs: List[List[int]] = [[] for _ in range(n + 1)]
+    first_exit = n
+    for idx, ins in enumerate(ops):
+        op = ins.get("op")
+        if op == "EXIT":
+            if idx < first_exit:
+                first_exit = idx
+            succs[idx].append(sink)
+        elif op == "BR":
+            tgt = label_pos.get(str(ins.get("target", "")), -1)
+            if 0 <= tgt < n:
+                succs[idx].append(tgt)
+            else:
+                succs[idx].append(sink)
+        elif op == "CBR":
+            succs[idx].append(idx + 1 if (idx + 1) < n else sink)
+            tgt = label_pos.get(str(ins.get("target", "")), -1)
+            if 0 <= tgt < n and tgt != idx + 1:
+                succs[idx].append(tgt)
+        else:
+            succs[idx].append(idx + 1 if (idx + 1) < n else sink)
+
+    wait_set = {int(w) for w in wait_op_indices if 0 <= int(w) < n}
+
+    def _is_verified_execute_once_dominator(cand: int) -> bool:
+        if cand <= 0 or cand > first_exit:
+            return False
+        # (1) & (2): BFS from entry=0 with `cand` blocked; neither SINK nor any wait may be reachable.
+        vis = bytearray(n + 1)
+        vis[0] = 1
+        stack = [0]
+        while stack:
+            u = stack.pop()
+            if u == sink or u in wait_set:
+                return False
+            for v in succs[u]:
+                if v == cand or vis[v]:
+                    continue
+                vis[v] = 1
+                stack.append(v)
+        # (3): `cand` must not lie inside any CFG cycle (cannot reach `cand` from `succs[cand]`).
+        if cand < n:
+            vis2 = bytearray(n + 1)
+            st2: List[int] = []
+            for v in succs[cand]:
+                if v == cand:
+                    return False
+                if not vis2[v]:
+                    vis2[v] = 1
+                    st2.append(v)
+            while st2:
+                u = st2.pop()
+                for v in succs[u]:
+                    if v == cand:
+                        return False
+                    if not vis2[v]:
+                        vis2[v] = 1
+                        st2.append(v)
+        return True
+
+    max_candidate = min(first_wait, first_exit)
     cov = 0
-    anchor_idx = 0
+    candidates: List[int] = []
     for idx in range(0, max_candidate + 1):
         cov += cov_diff[idx]
         if idx > 0 and cov == 0 and loop_depth_before[idx] == 0:
-            anchor_idx = idx
+            candidates.append(idx)
+
+    anchor_idx = 0
+    for cand in reversed(candidates):
+        if _is_verified_execute_once_dominator(cand):
+            anchor_idx = cand
+            break
 
     return {
         "anchor_idx": int(anchor_idx),
@@ -1184,13 +1262,19 @@ def normalize_nested_loop_cbrs(
     unique_loops.sort(key=lambda x: (x[0], -x[1]))
     stack: List[Tuple[int, int, int]] = []
     for tgt, idx, orig_trip in unique_loops:
-        while stack and stack[-1][1] < idx:
-            stack.pop()
-        enclosing_prod = 1
-        for _o_tgt, o_idx, o_trip in stack:
-            if o_idx >= idx:
+        # Retain EVERY active loop whose latch extends into or past `tgt`
+        # (both properly nested `o_idx >= idx` and interleaved/irreducible `tgt <= o_idx < idx`).
+        stack = [entry for entry in stack if entry[1] >= tgt]
+        has_irreducible_overlap = any(o_tgt < tgt <= o_idx < idx for o_tgt, o_idx, _ in stack)
+        if has_irreducible_overlap:
+            # Interleaved ping-pong back-edge (common in hand-ASM software-pipelined MLA/GEMM loops):
+            # cap to 1 so two mutually resetting latches cannot multiply into 4^k exponential blowup.
+            eff_trip = 1
+        else:
+            enclosing_prod = 1
+            for _o_tgt, _o_idx, o_trip in stack:
                 enclosing_prod = min(budget * 4, enclosing_prod * o_trip)
-        eff_trip = max(1, min(orig_trip, max(1, budget // max(1, enclosing_prod))))
+            eff_trip = max(1, min(orig_trip, max(1, budget // max(1, enclosing_prod))))
         result[idx] = eff_trip
         if eff_trip > 1:
             stack.append((tgt, idx, eff_trip))
@@ -1198,22 +1282,84 @@ def normalize_nested_loop_cbrs(
 
 
 def find_barrier_spanning_prob_cbrs(ops: Sequence[Dict[str, Any]]) -> List[int]:
-    """Find forward probabilistic `CBR` branches that strictly span a `BARRIER`.
+    """Find probabilistic `CBR` branches that can diverge across a `BARRIER` in the exact CFG.
 
-    In real CDNA3/4 hardware, any branch spanning `s_barrier` must be workgroup-
-    uniform; sampling it per-wave via `W.wave_seed` causes intra-WG barrier deadlock.
-    Runs in O(N).
+    Combines 1D interval checks with exact graph-theoretic backward reachability so
+    forward skips, backward loops over a barrier, multi-hop `BR` trampolines, diamond
+    `if/else` divergences, and early-`EXIT` barrier bypasses are ALL caught in O(N + E).
     """
     n = len(ops)
     if n == 0:
         return []
     label_pos: Dict[str, int] = {}
     bar_prefix = [0] * (n + 1)
+    bars: List[int] = []
+    exits: List[int] = []
     for idx, ins in enumerate(ops):
         op = ins.get("op")
         if op == "LABEL":
             label_pos[str(ins.get("name", ""))] = idx
+        elif op == "BARRIER":
+            bars.append(idx)
+        elif op == "EXIT":
+            exits.append(idx)
         bar_prefix[idx + 1] = bar_prefix[idx] + (1 if op == "BARRIER" else 0)
+
+    if not bars:
+        return []
+
+    # Build exact CFG & reverse CFG
+    preds: List[List[int]] = [[] for _ in range(n)]
+    succs: List[List[int]] = [[] for _ in range(n)]
+    for idx, ins in enumerate(ops):
+        op = ins.get("op")
+        if op == "EXIT":
+            continue
+        elif op == "BR":
+            t = label_pos.get(str(ins.get("target", "")), -1)
+            if 0 <= t < n:
+                succs[idx].append(t)
+                preds[t].append(idx)
+        elif op == "CBR":
+            if idx + 1 < n:
+                succs[idx].append(idx + 1)
+                preds[idx + 1].append(idx)
+            t = label_pos.get(str(ins.get("target", "")), -1)
+            if 0 <= t < n and t != idx + 1:
+                succs[idx].append(t)
+                preds[t].append(idx)
+        else:
+            if idx + 1 < n:
+                succs[idx].append(idx + 1)
+                preds[idx + 1].append(idx)
+
+    # Backward BFS 1: can_bar[u] == True iff u can reach at least one BARRIER
+    can_bar = [False] * n
+    q = list(bars)
+    for b in q:
+        can_bar[b] = True
+    while q:
+        u = q.pop()
+        for pr in preds[u]:
+            if not can_bar[pr]:
+                can_bar[pr] = True
+                q.append(pr)
+
+    # Backward BFS 2: can_ex_nobar[u] == True iff u can reach EXIT (or end of trace) without hitting any BARRIER
+    bar_set = set(bars)
+    can_ex_nobar = [False] * n
+    term_nodes = set(exits)
+    if (n - 1) not in bar_set:
+        term_nodes.add(n - 1)
+    q2 = [u for u in term_nodes if u not in bar_set]
+    for u in q2:
+        can_ex_nobar[u] = True
+    while q2:
+        u = q2.pop()
+        for pr in preds[u]:
+            if pr not in bar_set and not can_ex_nobar[pr]:
+                can_ex_nobar[pr] = True
+                q2.append(pr)
 
     out: List[int] = []
     for idx, ins in enumerate(ops):
@@ -1224,8 +1370,25 @@ def find_barrier_spanning_prob_cbrs(ops: Sequence[Dict[str, Any]]) -> List[int]:
         if float(ins.get("prob", 0.5) or 0.0) <= 0.0:
             continue
         tgt = label_pos.get(str(ins.get("target", "")), -1)
+        if tgt < 0 or tgt >= n:
+            continue
+        fall = idx + 1
+        # Case 1: direct forward skip over a barrier
         if tgt > idx and (bar_prefix[tgt] - bar_prefix[idx + 1]) > 0:
             out.append(idx)
+            continue
+        # Case 2: backward jump over a barrier (would re-execute a barrier on some waves only)
+        if tgt < idx and (bar_prefix[idx] - bar_prefix[tgt]) > 0:
+            out.append(idx)
+            continue
+        # Case 3: CFG asymmetry where one arm reaches a barrier while the other skips/exits without one
+        if fall < n:
+            if (can_bar[fall] != can_bar[tgt]) or (
+                can_bar[fall] and can_ex_nobar[tgt] and not can_ex_nobar[fall]
+            ) or (
+                can_bar[tgt] and can_ex_nobar[fall] and not can_ex_nobar[tgt]
+            ):
+                out.append(idx)
     return out
 
 
@@ -1566,6 +1729,53 @@ def validate_binding_contract(
     checks["signal_wait_pairing"] = (wait_count == 0 or signal_count > 0)
     if not checks["signal_wait_pairing"]:
         violations.append("CBR wait= present without any ATOMIC signal=1")
+
+    # P0-Liveness: Causal barrier flag addresses (ATOMIC signal=1 / CBR wait=) must be strictly
+    # disjoint from all non-signal ST/LD/ATOMIC addresses (even after max per-WG off0..off4 offsets).
+    causal_addrs: List[int] = []
+    non_sig_flag_addrs: List[int] = []
+    max_off4 = 0
+    max_flag_off = 0
+    for raw_ln in emitted_lines:
+        ln = raw_ln.split("#", 1)[0].strip()
+        if ln.startswith("WAVE_FROM "):
+            m_o4 = re.search(r"\boff4=(0x[0-9a-fA-F_]+|\d+)", ln)
+            if m_o4:
+                v4 = _parse_int_or_hex(m_o4.group(1))
+                if v4 is not None and v4 > max_off4:
+                    max_off4 = v4
+            m_fo = re.search(r"\bflag_off=(0x[0-9a-fA-F_]+|\d+)", ln)
+            if m_fo:
+                vf = _parse_int_or_hex(m_fo.group(1))
+                if vf is not None and vf > max_flag_off:
+                    max_flag_off = vf
+        elif ln.startswith("CBR ") and "wait=" in ln:
+            m_w = re.search(r"\bwait=(0x[0-9a-fA-F_]+)", ln)
+            if m_w:
+                va_w = _parse_int_or_hex(m_w.group(1))
+                if va_w is not None:
+                    causal_addrs.append(va_w & va_mask)
+        elif ln.startswith("ATOMIC ") and "signal=" in ln:
+            va_s = _parse_va(ln)
+            if va_s is not None:
+                causal_addrs.append(va_s & va_mask)
+        elif ln.startswith(("LD ", "ST ", "ATOMIC ")) and "signal=" not in ln and "mclass=symm_flag" in ln:
+            va_n = _parse_va(ln)
+            if va_n is not None:
+                non_sig_flag_addrs.append(va_n & va_mask)
+    if causal_addrs and non_sig_flag_addrs:
+        c_lo = min(causal_addrs)
+        c_hi = max(causal_addrs) + max_flag_off + 128
+        n_lo = min(non_sig_flag_addrs)
+        n_hi = max(non_sig_flag_addrs) + max_off4 + 128
+        disjoint_ok = (n_hi <= c_lo) or (c_hi <= n_lo)
+        checks["causal_flag_disjoint"] = disjoint_ok
+        if not disjoint_ok:
+            violations.append(
+                f"non-signal symm_flag range [0x{n_lo:x},0x{n_hi:x}) overlaps causal sync flags [0x{c_lo:x},0x{c_hi:x})"
+            )
+    else:
+        checks["causal_flag_disjoint"] = True
 
     # P0: REGION domain validity, alignment, and non-conflicting overlap check.
     parsed_regions: List[Tuple[int, int, str, int]] = []

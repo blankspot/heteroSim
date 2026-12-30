@@ -363,7 +363,9 @@ class TestBindingContractP1(unittest.TestCase):
         self.assertEqual(bind["source"], "synthesize_va_layout")
         self.assertEqual(bind["symmetric_heap_base"], 0x80_0000_0000)
         self.assertEqual(bind["flag_base"], 0xc0_0000_0000)
-        self.assertEqual(bind["flag_self_base"], bind["flag_stage_off"] + 3 * 0x10000)
+        self.assertGreaterEqual(bind["causal_flag_stage_off"], bind["flag_base"] + 0x0400_0000)
+        self.assertNotEqual(bind["causal_flag_stage_off"], bind["flag_stage_off"])
+        self.assertEqual(bind["flag_self_base"], bind["causal_flag_stage_off"] + 3 * 0x10000)
 
         peers = [0, 1, 2, 3]
         uniform, _ = _weighted_peers(peers, [1.0] * 4, count=64)
@@ -1408,7 +1410,7 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
         self.assertEqual(_bucket_lockstep_tokens(4, "decode"), 4)
         self.assertEqual(_bucket_lockstep_tokens(7, "decode"), 8)
         self.assertEqual(_bucket_lockstep_tokens(16, "decode"), 16)
-        self.assertEqual(_bucket_lockstep_tokens(256, "prefill"), 256)
+        self.assertEqual(_bucket_lockstep_tokens(256, "prefill"), 512)
         self.assertEqual(_bucket_lockstep_tokens(512, "prefill"), 512)
         self.assertNotEqual(_bucket_lockstep_tokens(512, "prefill"), _bucket_lockstep_tokens(1024, "prefill"))
 
@@ -1675,11 +1677,83 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
                 o.eval_lockstep_layer_closed_loop(
                     gpu_arch="mi300x", num_gpus=8, phase="prefill", batch_tokens=128, skew_factor=sk,
                 )
-            # A genuine regime jump (1.25 -> 1.75) still runs a separate lockstep simulation
+            # Explicit user skew override triggers a distinct simulation bucket
+            o.lockstep_skew_override = 1.75
             o.eval_lockstep_layer_closed_loop(
                 gpu_arch="mi300x", num_gpus=8, phase="prefill", batch_tokens=128, skew_factor=1.75,
             )
-        self.assertEqual(seen_skews, [1.25, 1.75])
+        self.assertEqual(seen_skews, [1.45, 1.75])
+
+    def test_cfg_barrier_uniformity_postdom_signal_anchor_and_flag_disjoint(self) -> None:
+        from modules.kernel_isa.src.execution_binding import (
+            audit_comm_htr_contract,
+            find_barrier_spanning_prob_cbrs,
+            find_causal_signal_anchor,
+        )
+
+        # 1. Early EXIT before first_wait: post-dominator proof MUST hoist signal anchor to index 0
+        ops_early_exit = [
+            {"op": "ALU"},                                        # 0
+            {"op": "CBR", "mode": "prob", "target": "L_early"},   # 1
+            {"op": "ST"},                                         # 2
+            {"op": "LABEL", "name": "L_wait"},                    # 3
+            {"op": "LD", "mods": ["sc0"]},                        # 4
+            {"op": "CBR", "mode": "prob", "target": "L_wait"},    # 5 (wait op)
+            {"op": "EXIT"},                                       # 6
+            {"op": "LABEL", "name": "L_early"},                   # 7
+            {"op": "EXIT"},                                       # 8
+        ]
+        # Index 2 is NOT post-dominated (CBR at 1 can jump to L_early -> EXIT at 8); must hoist <= 1!
+        anc = find_causal_signal_anchor(ops_early_exit, wait_op_indices=[5])
+        self.assertLessEqual(anc["anchor_idx"], 1)
+
+        # 2. No wait ops + mid-function EXIT: MUST hoist before mid-function EXIT (never place at n-1!)
+        ops_no_wait_mid_exit = [
+            {"op": "ALU"},                                        # 0
+            {"op": "CBR", "mode": "prob", "target": "L_tail"},    # 1
+            {"op": "ST"},                                         # 2
+            {"op": "EXIT"},                                       # 3
+            {"op": "LABEL", "name": "L_tail"},                    # 4
+            {"op": "ALU"},                                        # 5
+            {"op": "EXIT"},                                       # 6
+        ]
+        anc2 = find_causal_signal_anchor(ops_no_wait_mid_exit, wait_op_indices=[])
+        self.assertLessEqual(anc2["anchor_idx"], 1)
+
+        # 3. Backward prob CBR spanning a BARRIER & diamond if/else early-exit bypassing BARRIER
+        ops_cfg_bar = [
+            {"op": "LABEL", "name": "L_top"},                     # 0
+            {"op": "CBR", "mode": "prob", "target": "L_bypass"},  # 1 (diamond bypass of BARRIER at 2)
+            {"op": "BARRIER"},                                    # 2
+            {"op": "CBR", "mode": "prob", "target": "L_top"},     # 3 (backward prob CBR spanning BARRIER at 2)
+            {"op": "LABEL", "name": "L_bypass"},                  # 4
+            {"op": "EXIT"},                                       # 5
+        ]
+        span_cbrs = find_barrier_spanning_prob_cbrs(ops_cfg_bar)
+        self.assertIn(1, span_cbrs)
+        self.assertIn(3, span_cbrs)
+
+        # 4. Causal flag address-space disjointness audit catches overlap & approves disjoint ranges
+        htr_overlap = [
+            "WG gpu=0 xcd=0",
+            "  WAVE_FROM comm_lead off4=0x0 flag_off=0x0",
+            "  ST 0xfc0000000 1 1 2 sc1 peer=1 vc=lat domain=xgmi mtype=uc mclass=symm_flag",
+            "  ATOMIC 0xfc0000000 1 sc1 op=add dtype=i32 scope=system peer=1 signal=1 vc=lat domain=xgmi mtype=uc mclass=symm_flag",
+            "  CBR spin wait=0xfc0000000 until=1 op=ge",
+        ]
+        bad_audit = audit_comm_htr_contract(htr_overlap, strict=False)
+        self.assertFalse(bad_audit.ok)
+        self.assertFalse(bad_audit.checks["causal_flag_disjoint"])
+
+        htr_disjoint = [
+            "WG gpu=0 xcd=0",
+            "  WAVE_FROM comm_lead off4=0x1000 flag_off=0x1000",
+            "  ST 0xfc0000000 1 1 2 sc1 peer=1 vc=lat domain=xgmi mtype=uc mclass=symm_flag",
+            "  ATOMIC 0xfc4200000 1 sc1 op=add dtype=i32 scope=system peer=1 signal=1 vc=lat domain=xgmi mtype=uc mclass=symm_flag",
+            "  CBR spin wait=0xfc4200000 until=1 op=ge",
+        ]
+        ok_audit = audit_comm_htr_contract(htr_disjoint, strict=False)
+        self.assertTrue(ok_audit.checks["causal_flag_disjoint"])
 
 
 if __name__ == "__main__":

@@ -49,12 +49,33 @@ def _get_fake_hip():
         ctypes.c_char_p,
     ]
     lib.fake_hip_register_named_region.restype = ctypes.c_uint64
+    lib.fake_hip_tag_tensor_range.argtypes = [
+        ctypes.c_uint64,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+    ]
+    lib.fake_hip_clear_tensor_tags.argtypes = []
     lib.hipMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
     lib.hipMalloc.restype = ctypes.c_int
     return lib
 
 
-def _make_aiter_gpu_tensor(aiter_core, fake_hip, shape, dtype_int: int, itemsize: int = 2):
+def _tag_torch_tensor(fake_hip, t, role: str, name: str, domain: str = "local", mtype: str = "rw"):
+    """Register fine-grained semantic tensor range inside libfake_hip.so (overrides PyTorch slab)."""
+    if t is not None and hasattr(t, "data_ptr"):
+        sz = max(64, int(t.numel() * t.element_size()))
+        fake_hip.fake_hip_tag_tensor_range(
+            int(t.data_ptr()), sz,
+            role.encode(), name.encode(), domain.encode(), mtype.encode(),
+        )
+    return t
+
+
+def _make_aiter_gpu_tensor(aiter_core, fake_hip, shape, dtype_int: int, itemsize: int = 2,
+                           role: str = "", name: str = "", domain: str = "local", mtype: str = "rw"):
     numel = 1
     for d in shape:
         numel *= d
@@ -65,9 +86,14 @@ def _make_aiter_gpu_tensor(aiter_core, fake_hip, shape, dtype_int: int, itemsize
         st *= d
     strides.reverse()
     p = ctypes.c_void_p(0)
-    rc = fake_hip.hipMalloc(ctypes.byref(p), numel * itemsize)
+    rc = fake_hip.hipMalloc(ctypes.byref(p), max(64, numel * itemsize))
     if rc != 0 or not p.value:
         raise RuntimeError(f"hipMalloc failed rc={rc}")
+    if role:
+        fake_hip.fake_hip_tag_tensor_range(
+            int(p.value), max(64, numel * itemsize),
+            role.encode(), (name or role).encode(), domain.encode(), mtype.encode(),
+        )
     t = aiter_core.aiter_tensor_t(int(p.value), int(numel), len(shape), list(shape), strides, int(dtype_int), 0)
     return t, int(p.value)
 
@@ -75,7 +101,9 @@ def _make_aiter_gpu_tensor(aiter_core, fake_hip, shape, dtype_int: int, itemsize
 def register_sglang_framework_layout(fake_hip, gpu_hbm_gb: float = 192.0, kv_dtype: str = "fp8_e4m3fnuz") -> dict:
     """Register DeepSeek-R1 671B DP8/EP8 FP8 Python-managed memory regions into the unified VA space."""
     fake_hip.fake_hip_push_scope(b"sglang_framework_memory")
-    weight_bytes = int(84.2 * (1024 ** 3))
+    dense_weight_bytes = int(16.2 * (1024 ** 3))
+    moe_w_bytes = int(68.0 * (1024 ** 3))
+    weight_bytes = dense_weight_bytes + moe_w_bytes
     bpe = 1.03125 if "fp8" in kv_dtype.lower() else 2.0
     bytes_per_tok = int(round(61 * 576 * bpe))
     static_budget = int(gpu_hbm_gb * (1024 ** 3) * 0.85)
@@ -83,13 +111,20 @@ def register_sglang_framework_layout(fake_hip, gpu_hbm_gb: float = 192.0, kv_dty
     act_pool_bytes = int(4.0 * (1024 ** 3))
 
     w_va = int(fake_hip.fake_hip_register_named_region(
-        b"deepseek_r1_fp8_weights_shard", b"local_weight", 0, weight_bytes, b"local", b"rw"
+        b"deepseek_r1_fp8_dense_weights_shard", b"local_weight", 0, dense_weight_bytes, b"local", b"rw"
+    ))
+    moe_w_va = int(fake_hip.fake_hip_register_named_region(
+        b"deepseek_r1_fp8_moe_expert_weights_shard", b"moe_weight", 0, moe_w_bytes, b"local", b"rw"
     ))
     kv_va = int(fake_hip.fake_hip_register_named_region(
-        f"mla_kv_cache_pool_{kv_dtype}".encode(), b"kv_cache_pool", 0, kv_pool_bytes, b"local", b"rw"
+        f"mla_kv_cache_pool_{kv_dtype}".encode(), b"kv_cache", 0, kv_pool_bytes, b"local", b"rw"
     ))
     act_va = int(fake_hip.fake_hip_register_named_region(
         b"cuda_graph_activation_pool", b"local_act", 0, act_pool_bytes, b"local", b"rw"
+    ))
+    meta_bytes = int(512 * 1024 * 1024)
+    meta_va = int(fake_hip.fake_hip_register_named_region(
+        b"scales_page_table_routing_meta_pool", b"meta_scale", 0, meta_bytes, b"local", b"cc"
     ))
     fake_hip.fake_hip_pop_scope()
     fake_hip.fake_hip_flush_log()
@@ -97,12 +132,16 @@ def register_sglang_framework_layout(fake_hip, gpu_hbm_gb: float = 192.0, kv_dty
         "ok": True,
         "weight_bytes": weight_bytes,
         "weight_va_hex": hex(w_va),
+        "moe_weight_bytes": moe_w_bytes,
+        "moe_weight_va_hex": hex(moe_w_va),
         "kv_pool_bytes": kv_pool_bytes,
         "kv_va_hex": hex(kv_va),
         "kv_bytes_per_tok": bytes_per_tok,
         "max_kv_tokens_per_gpu": kv_pool_bytes // bytes_per_tok,
         "activation_pool_bytes": act_pool_bytes,
         "activation_va_hex": hex(act_va),
+        "meta_scale_bytes": meta_bytes,
+        "meta_scale_va_hex": hex(meta_va),
     }
 
 
@@ -364,22 +403,272 @@ def probe_flydsl_ep(fake_hip, world_size: int = 8) -> dict:
     return res
 
 
+def probe_compute_operators(fake_hip, aiter_core) -> dict:
+    """Exercise real AITER compute .so modules + multi-stream CUDA events (0 GPU, fine-grained tensor tags).
+
+    Produces authoritative T1_callstack_va kernarg provenance covering all local memory classes:
+      `local_act`, `local_weight`, `moe_weight`, `kv_cache`, `meta_scale`
+    plus real runtime `stream_create`, `event_record`, and `stream_wait_event` edges across
+    `main`, `comm`, and `alt_shared` streams.
+    """
+    res: dict = {"ok": False, "launches": [], "errors": [], "streams_recorded": []}
+    try:
+        import torch
+
+        # Build torch.dtype -> aiter_dtype integer map directly from aiter/utility/aiter_types.py
+        dtype_map: dict = {}
+        try:
+            spec_dt = importlib.util.spec_from_file_location(
+                "aiter_types_local",
+                "/sgl-workspace/aiter/aiter/utility/aiter_types.py",
+            )
+            mod_dt = importlib.util.module_from_spec(spec_dt)
+            spec_dt.loader.exec_module(mod_dt)
+            ad = getattr(mod_dt, "aiter_dtypes", {}) or {}
+            dtype_map = {
+                torch.float32: int(ad.get("FP32", ad.get("FLOAT32", 0))),
+                torch.float16: int(ad.get("FP16", ad.get("FLOAT16", 2))),
+                torch.bfloat16: int(ad.get("BF16", ad.get("BFLOAT16", 3))),
+                torch.float8_e4m3fnuz: int(ad.get("FP8_E4M3FNUZ", ad.get("FP8", 5))),
+                torch.int32: int(ad.get("INT32", ad.get("I32", 8))),
+                torch.int64: int(ad.get("INT64", ad.get("I64", 9))),
+                torch.uint8: int(ad.get("UINT8", ad.get("U8", 6))),
+                torch.int8: int(ad.get("INT8", ad.get("I8", 7))),
+            }
+        except Exception:
+            dtype_map = {
+                torch.float32: 0,
+                torch.float16: 2,
+                torch.bfloat16: 3,
+                torch.float8_e4m3fnuz: 5,
+                torch.int32: 8,
+                torch.int64: 9,
+            }
+
+        def _t2a(t: torch.Tensor):
+            dt_id = dtype_map.get(t.dtype, 3)
+            return aiter_core.aiter_tensor_t(
+                int(t.data_ptr()), int(t.numel()), int(t.ndim),
+                [int(x) for x in t.shape], [int(x) for x in t.stride()],
+                int(dt_id), 0,
+            )
+
+        def _alloc(shape, dtype, role: str, name: str, mtype: str = "rw"):
+            t = torch.empty(shape, dtype=dtype, device="cuda:0")
+            _tag_torch_tensor(fake_hip, t, role, name, "local", mtype)
+            return t
+
+        def _run_op(scope: str, fn_call):
+            fake_hip.fake_hip_push_scope(scope.encode())
+            try:
+                fn_call()
+                res["launches"].append(scope)
+            except Exception as exc:
+                res["errors"].append(f"{scope}: {type(exc).__name__}: {exc}")
+            finally:
+                fake_hip.fake_hip_pop_scope()
+                fake_hip.fake_hip_flush_log()
+
+        # Real multi-stream topology matching DeepSeek-R1 MoE layer (main / alt_shared / comm)
+        fake_hip.fake_hip_push_scope(b"stream_topology_setup")
+        s_main = torch.cuda.Stream()
+        s_shared = torch.cuda.Stream()
+        s_comm = torch.cuda.Stream()
+        ev_pre_moe = torch.cuda.Event()
+        ev_shared_done = torch.cuda.Event()
+        ev_comm_done = torch.cuda.Event()
+        res["streams_recorded"] = ["main", "alt_shared", "comm"]
+        fake_hip.fake_hip_pop_scope()
+
+        # 1. LayerNorm / RMSNorm (module_norm.so)
+        def _op_norm():
+            mod = _load_so_module("module_norm", "/sgl-workspace/aiter/aiter/jit/module_norm.so")
+            x = _alloc((128, 7168), torch.bfloat16, "local_act", "hidden_in")
+            w = _alloc((7168,), torch.bfloat16, "local_weight", "norm_gamma")
+            b = _alloc((7168,), torch.bfloat16, "local_weight", "norm_beta")
+            res_in = _alloc((128, 7168), torch.bfloat16, "local_act", "residual_in")
+            res_out = _alloc((128, 7168), torch.bfloat16, "local_act", "residual_out")
+            out = _alloc((128, 7168), torch.bfloat16, "local_act", "norm_out")
+            mod.layernorm2d_fwd_with_add(out, x, res_in, res_out, w, b, 1e-6)
+
+        with torch.cuda.stream(s_main):
+            _run_op("compute_layernorm_add", _op_norm)
+
+        # 2. DeepGEMM Opus FP8 Blockscale & BF16 GEMM (module_deepgemm_opus.so; 3D [batch, M, K])
+        def _op_deepgemm_fp8():
+            mod = _load_so_module("module_deepgemm_opus", "/sgl-workspace/aiter/aiter/jit/module_deepgemm_opus.so")
+            xq = _alloc((1, 128, 7168), torch.float8_e4m3fnuz, "local_act", "gemm_a_fp8")
+            wq = _alloc((1, 2048, 7168), torch.float8_e4m3fnuz, "local_weight", "gemm_w_fp8")
+            xs = _alloc((1, 128, 56), torch.float32, "meta_scale", "gemm_x_scale", mtype="cc")
+            ws = _alloc((1, 16, 56), torch.float32, "meta_scale", "gemm_w_scale", mtype="cc")
+            y = _alloc((1, 128, 2048), torch.bfloat16, "local_act", "gemm_out_bf16")
+            mod.opus_gemm(_t2a(xq), _t2a(wq), _t2a(y), None, _t2a(xs), _t2a(ws))
+
+        def _op_deepgemm_bf16():
+            mod = _load_so_module("module_deepgemm_opus", "/sgl-workspace/aiter/aiter/jit/module_deepgemm_opus.so")
+            xq = _alloc((1, 128, 7168), torch.bfloat16, "local_act", "gemm_a_bf16")
+            wq = _alloc((1, 2048, 7168), torch.bfloat16, "local_weight", "gemm_w_bf16")
+            y = _alloc((1, 128, 2048), torch.bfloat16, "local_act", "gemm_out_bf16")
+            mod.opus_gemm_a16w16_tune(_t2a(xq), _t2a(wq), _t2a(y), None, None, 0)
+
+        with torch.cuda.stream(s_main):
+            _run_op("compute_deepgemm_fp8_blockscale", _op_deepgemm_fp8)
+            _run_op("compute_deepgemm_bf16", _op_deepgemm_bf16)
+
+        # 3. RoPE + MLA KV Cache Write (module_pos_encoding.so + module_cache.so)
+        def _op_rope():
+            mod = _load_so_module("module_pos_encoding", "/sgl-workspace/aiter/aiter/jit/module_pos_encoding.so")
+            pos = _alloc((128,), torch.int64, "meta_scale", "positions", mtype="cc")
+            q = _alloc((128, 16, 64), torch.bfloat16, "local_act", "q_rope")
+            k = _alloc((128, 1, 64), torch.bfloat16, "local_act", "k_rope")
+            cs = _alloc((4096, 64), torch.bfloat16, "meta_scale", "cos_sin_cache", mtype="cc")
+            mod.rotary_embedding_fwd(_t2a(pos), _t2a(q), _t2a(k), 64, _t2a(cs), True)
+
+        def _op_mla_kv_cache():
+            mod = _load_so_module("module_cache", "/sgl-workspace/aiter/aiter/jit/module_cache.so")
+            kv_c = _alloc((128, 512), torch.bfloat16, "local_act", "kv_c_latent")
+            k_pe = _alloc((128, 64), torch.bfloat16, "local_act", "k_pe")
+            kv_pool = _alloc((64, 16, 576), torch.bfloat16, "kv_cache", "mla_kv_cache_pool")
+            slot_map = _alloc((128,), torch.int64, "meta_scale", "slot_mapping", mtype="cc")
+            sc = _alloc((1,), torch.float32, "meta_scale", "kv_scale", mtype="cc")
+            mod.concat_and_cache_mla(_t2a(kv_c), _t2a(k_pe), _t2a(kv_pool), _t2a(slot_map), "auto", _t2a(sc))
+
+        with torch.cuda.stream(s_main):
+            _run_op("compute_rope_fwd", _op_rope)
+            _run_op("compute_concat_and_cache_mla", _op_mla_kv_cache)
+
+        # 4. Attention: FMHA Prefill + MLA Metadata + MLA Reduce
+        def _op_fmha():
+            mod = _load_so_module("module_fmha_v3_fwd", "/sgl-workspace/aiter/aiter/jit/module_fmha_v3_fwd.so")
+            q = _alloc((1, 512, 16, 192), torch.bfloat16, "local_act", "attn_q")
+            k = _alloc((1, 512, 16, 192), torch.bfloat16, "kv_cache", "attn_k_cache")
+            v = _alloc((1, 512, 16, 128), torch.bfloat16, "kv_cache", "attn_v_cache")
+            mod.fmha_v3_fwd(q, k, v, 0.0, 0.088, True, -1, -1, False, False, None, None)
+
+        def _op_mla_reduce():
+            mod = _load_so_module("module_mla_reduce", "/sgl-workspace/aiter/aiter/jit/module_mla_reduce.so")
+            part_o = _alloc((256, 16, 512), torch.bfloat16, "local_act", "mla_partial_o")
+            part_lse = _alloc((256, 16), torch.float32, "meta_scale", "mla_partial_lse", mtype="cc")
+            indptr = _alloc((129,), torch.int32, "meta_scale", "mla_reduce_indptr", mtype="cc")
+            final_o = _alloc((128, 16, 512), torch.bfloat16, "local_act", "mla_final_o")
+            final_lse = _alloc((128, 16), torch.float32, "meta_scale", "mla_final_lse", mtype="cc")
+            mod.mla_reduce_v1(_t2a(part_o), _t2a(part_lse), _t2a(indptr), None, _t2a(final_o), _t2a(final_lse))
+
+        with torch.cuda.stream(s_main):
+            _run_op("compute_fmha_v3_fwd", _op_fmha)
+            _run_op("compute_mla_reduce_v1", _op_mla_reduce)
+
+        # Record fork event on main -> alt_shared & comm streams (real MoE multi-stream concurrency)
+        fake_hip.fake_hip_push_scope(b"moe_multistream_fork")
+        ev_pre_moe.record(s_main)
+        s_shared.wait_event(ev_pre_moe)
+        s_comm.wait_event(ev_pre_moe)
+        fake_hip.fake_hip_pop_scope()
+
+        # 5. MoE Gate + Sorting + CK 2-Stage FP8 Blockscale MoE (main) & Shared Expert Activation (alt_shared)
+        def _op_moe_gate_sort():
+            mod_g = _load_so_module("module_moe_asm", "/sgl-workspace/aiter/aiter/jit/module_moe_asm.so")
+            g_inp = _alloc((128, 256), torch.bfloat16, "local_act", "router_logits")
+            g_bias = _alloc((256,), torch.bfloat16, "local_weight", "router_e_score_bias")
+            tw = _alloc((128, 8), torch.float32, "meta_scale", "topk_weights", mtype="cc")
+            ti = _alloc((128, 8), torch.int32, "meta_scale", "topk_ids", mtype="cc")
+            mod_g.moe_fused_gate(_t2a(g_inp), _t2a(g_bias), _t2a(tw), _t2a(ti), 8, 4, 8, 0, 2.5)
+            mod_s = _load_so_module("module_moe_sorting", "/sgl-workspace/aiter/aiter/jit/module_moe_sorting.so")
+            s_tok = _alloc((4096,), torch.int32, "meta_scale", "sorted_token_ids", mtype="cc")
+            s_wt = _alloc((4096,), torch.float32, "meta_scale", "sorted_weights", mtype="cc")
+            s_exp = _alloc((128,), torch.int32, "meta_scale", "sorted_expert_ids", mtype="cc")
+            n_val = _alloc((2,), torch.int32, "meta_scale", "num_valid_ids", mtype="cc")
+            moe_buf = _alloc((128, 7168), torch.bfloat16, "local_act", "moe_out_buf")
+            mod_s.moe_sorting_fwd(ti, tw, s_tok, s_wt, s_exp, n_val, moe_buf, 32, 32, None, None, 0)
+
+        def _op_moe_ck2stages():
+            mod1 = _load_so_module(
+                "module_moe_ck2stages_f8_f8_preshuffle_on_b16_silu_per_1x128_mulWeightStage1",
+                "/sgl-workspace/aiter/aiter/jit/module_moe_ck2stages_f8_f8_preshuffle_on_b16_silu_per_1x128_mulWeightStage1.so",
+            )
+            mod2 = _load_so_module(
+                "module_moe_ck2stages_f8_f8_preshuffle_on_b16_silu_per_1x128_mulWeightStage2",
+                "/sgl-workspace/aiter/aiter/jit/module_moe_ck2stages_f8_f8_preshuffle_on_b16_silu_per_1x128_mulWeightStage2.so",
+            )
+            hs = _alloc((128, 7168), torch.float8_e4m3fnuz, "local_act", "moe_a1_fp8")
+            w1 = _alloc((32, 4096, 7168), torch.float8_e4m3fnuz, "moe_weight", "moe_w1_gate_up_fp8")
+            w2 = _alloc((32, 7168, 2048), torch.float8_e4m3fnuz, "moe_weight", "moe_w2_down_fp8")
+            s_tok = _alloc((2048,), torch.int32, "meta_scale", "sorted_token_ids", mtype="cc")
+            s_exp = _alloc((64,), torch.int32, "meta_scale", "sorted_expert_ids", mtype="cc")
+            n_val = _alloc((2,), torch.int32, "meta_scale", "num_valid_ids", mtype="cc")
+            s_wt = _alloc((2048,), torch.float32, "meta_scale", "sorted_weights", mtype="cc")
+            inter = _alloc((128, 8, 2048), torch.float8_e4m3fnuz, "local_act", "moe_inter_fp8")
+            out = _alloc((128, 7168), torch.bfloat16, "local_act", "moe_out_bf16")
+            a1s = _alloc((128, 56), torch.float32, "meta_scale", "moe_a1_scale", mtype="cc")
+            w1s = _alloc((32, 32, 56), torch.float32, "meta_scale", "moe_w1_scale", mtype="cc")
+            a2s = _alloc((128 * 8, 16), torch.float32, "meta_scale", "moe_a2_scale", mtype="cc")
+            w2s = _alloc((32, 56, 16), torch.float32, "meta_scale", "moe_w2_scale", mtype="cc")
+            mod1.ck_moe_stage1(hs, w1, w2, s_tok, s_exp, n_val, inter, 8, "", w1s, a1s, 32, None, 0, 1, False)
+            mod2.ck_moe_stage2(inter, w1, w2, s_tok, s_exp, n_val, out, 8, "", w2s, a2s, 32, s_wt, 0, 1, False)
+
+        def _op_shared_expert_act_quant():
+            mod_a = _load_so_module("module_activation", "/sgl-workspace/aiter/aiter/jit/module_activation.so")
+            inp = _alloc((128, 4096), torch.bfloat16, "local_act", "shared_gate_up_out")
+            out = _alloc((128, 2048), torch.bfloat16, "local_act", "shared_silu_out")
+            mod_a.silu_and_mul(_t2a(out), _t2a(inp), 0.0)
+            mod_q = _load_so_module("module_quant", "/sgl-workspace/aiter/aiter/jit/module_quant.so")
+            qout = _alloc((128, 2048), torch.float8_e4m3fnuz, "local_act", "shared_act_fp8")
+            qsc = _alloc((128, 16), torch.float32, "meta_scale", "shared_act_scale", mtype="cc")
+            mod_q.dynamic_per_group_scaled_quant(_t2a(qout), _t2a(out), _t2a(qsc), 128)
+
+        with torch.cuda.stream(s_main):
+            _run_op("compute_moe_gate_and_sort", _op_moe_gate_sort)
+            _run_op("compute_moe_ck2stages_fp8", _op_moe_ck2stages)
+
+        with torch.cuda.stream(s_shared):
+            _run_op("compute_shared_expert_silu_quant", _op_shared_expert_act_quant)
+            ev_shared_done.record(s_shared)
+
+        with torch.cuda.stream(s_comm):
+            ev_comm_done.record(s_comm)
+
+        fake_hip.fake_hip_push_scope(b"moe_multistream_join")
+        s_main.wait_event(ev_shared_done)
+        s_main.wait_event(ev_comm_done)
+        fake_hip.fake_hip_pop_scope()
+
+        # 6. Tail Sampler (module_sample.so)
+        def _op_sample():
+            mod = _load_so_module("module_sample", "/sgl-workspace/aiter/aiter/jit/module_sample.so")
+            logits = _alloc((128, 129280), torch.float32, "local_act", "lm_head_logits")
+            tok_out = _alloc((128,), torch.int64, "meta_scale", "sampled_token_ids", mtype="cc")
+            mod.greedy_sample(_t2a(tok_out), _t2a(logits))
+
+        with torch.cuda.stream(s_main):
+            _run_op("compute_tail_greedy_sample", _op_sample)
+
+        res["ok"] = len(res["launches"]) > 0
+    except Exception as exc:
+        res["errors"].append(f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+    finally:
+        fake_hip.fake_hip_flush_log()
+    return res
+
+
 def main() -> None:
     ws = int(os.environ.get("HSIM_FAKE_HIP_WORLD_SIZE", "8"))
     car_mb = int(os.environ.get("HSIM_CAR_MAX_MB", "64"))
     qr_mb = int(os.environ.get("HSIM_QR_MAX_MB", "64"))
     kv_dtype = os.environ.get("HSIM_KV_DTYPE", "fp8_e4m3fnuz")
+    mode = os.environ.get("HSIM_PROBE_PY_MODE", "all").strip().lower()
     fake_hip = _get_fake_hip()
     aiter_core = _load_so_module(
         "module_aiter_core",
         "/sgl-workspace/aiter/aiter/jit/module_aiter_core.so",
     )
-    out = {
-        "sglang_framework_memory": register_sglang_framework_layout(fake_hip, kv_dtype=kv_dtype),
-        "custom_all_reduce": probe_custom_all_reduce(fake_hip, aiter_core, world_size=ws, max_size_mb=car_mb),
-        "quick_all_reduce": probe_quick_all_reduce(fake_hip, aiter_core, world_size=ws, max_size_mb=qr_mb),
-        "flydsl_ep_jit": probe_flydsl_ep(fake_hip, world_size=ws),
-    }
+    out: dict = {}
+    if mode in ("all", "comm"):
+        out["sglang_framework_memory"] = register_sglang_framework_layout(fake_hip, kv_dtype=kv_dtype)
+        out["custom_all_reduce"] = probe_custom_all_reduce(fake_hip, aiter_core, world_size=ws, max_size_mb=car_mb)
+        out["quick_all_reduce"] = probe_quick_all_reduce(fake_hip, aiter_core, world_size=ws, max_size_mb=qr_mb)
+        out["flydsl_ep_jit"] = probe_flydsl_ep(fake_hip, world_size=ws)
+    if mode in ("all", "compute"):
+        out["compute_operators"] = probe_compute_operators(fake_hip, aiter_core)
     print(json.dumps(out, indent=2))
 
 

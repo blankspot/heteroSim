@@ -37,22 +37,76 @@ from .hsaco_meta import parse_hsaco_metadata
 
 
 # ---------------------------------------------------------------------------
+# Canonical 7+1 Memory Semantic Classes (`mem_class` 3-bit IDs matching L1 C++)
+# ---------------------------------------------------------------------------
+MEM_CLASS_IDS: Dict[str, int] = {
+    "act": 0,
+    "weight": 1,
+    "moe_weight": 2,
+    "kv_cache": 3,
+    "meta_scale": 4,
+    "symm_data": 5,
+    "symm_flag": 6,
+    "host_io": 7,
+}
+MEM_CLASS_NAMES: Tuple[str, ...] = (
+    "act",
+    "weight",
+    "moe_weight",
+    "kv_cache",
+    "meta_scale",
+    "symm_data",
+    "symm_flag",
+    "host_io",
+)
+
+
+def region_role_to_mem_class(region_role: str, mem_domain: str = "local") -> str:
+    """Map `(region_role, mem_domain)` deterministically to canonical 3-bit `mem_class`."""
+    role = str(region_role or "").lower().strip()
+    dom = str(mem_domain or "local").lower().strip()
+    if dom == "host" or role in ("host_io", "host_pinned", "pinned"):
+        return "host_io"
+    if role in ("flag_sync", "symm_flag", "sync_flag"):
+        return "symm_flag" if dom in ("xgmi", "rdma") else "meta_scale"
+    if role in ("symm_data", "ring_buf") or dom in ("xgmi", "rdma"):
+        return "symm_data"
+    if role in ("kv_cache", "kv_cache_pool", "kv", "paged_kv"):
+        return "kv_cache"
+    if role in ("moe_weight", "local_moe_weight", "expert_weight"):
+        return "moe_weight"
+    if role in ("weight", "local_weight"):
+        return "weight"
+    if role in ("meta_scale", "local_meta", "scale", "scales", "page_table", "routing_meta", "scratch_stack"):
+        return "meta_scale"
+    return "act"
+
+
+# ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class MemAttribution:
     pc: int
     op: str                     # "LD" | "ST" | "ASYNC" | "ATOMIC"
-    region_role: str            # symm_data | flag_sync | ring_buf | local_act | local_weight | local_meta | unresolved
+    region_role: str            # symm_data | flag_sync | ring_buf | local_act | local_weight | moe_weight | kv_cache | meta_scale | local_meta | host_io | unresolved
     mem_domain: str             # local | xgmi | rdma | host
     pte_mtype: str              # rw | cc | nc | uc
     isa_mods: Tuple[str, ...]   # exact untouched ISA mods from binary: (), ("nt",), ("sc0",), ("sc1",), ...
     vc: str                     # bulk | lat
-    tier: str                   # T1_dyn_va | T2_dwarf_taint | T3_kernarg_taint | T4_pattern_inferred
+    tier: str                   # T1_callstack_va | T1_dyn_va | T2_dwarf_taint | T2_scratch_stack | T3_kernarg_taint | T4_pattern_inferred
     confidence: str             # high | medium | low
-    source_arg: str = ""        # e.g. "intraNodeTokBufs", "GPU_DATA_ADDR", "RESI_IN"
+    source_arg: str = ""        # e.g. "intraNodeTokBufs", "GPU_DATA_ADDR", "RESI_IN", "K", "G"
     deref_depth: int = 0        # 0 = direct ptr, >=1 = pointer-table indirection
     remote_frac: float = 0.0    # 1.0 = pure remote, 0.0 = pure local, (0,1) = mixed
+
+    @property
+    def mem_class(self) -> str:
+        return region_role_to_mem_class(self.region_role, self.mem_domain)
+
+    @property
+    def mem_class_id(self) -> int:
+        return MEM_CLASS_IDS.get(self.mem_class, 0)
 
     @property
     def is_peer_data(self) -> bool:
@@ -69,6 +123,8 @@ class MemAttribution:
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
         d["isa_mods"] = list(self.isa_mods)
+        d["mem_class"] = self.mem_class
+        d["mem_class_id"] = self.mem_class_id
         d["is_peer_data"] = self.is_peer_data
         d["is_peer_sync"] = self.is_peer_sync
         return d
@@ -100,8 +156,13 @@ def classify_symbol_field_semantics(
     type_hint: str = "",
     value_kind: str = "",
     address_space: str = "",
+    kernel_hint: str = "",
 ) -> Optional[Tuple[str, str, str]]:
     """Map a kernarg or DWARF struct member name to `(region_role, mem_domain, pte_mtype)`.
+
+    Covers BOTH communication kernels (MoRI / FlyDSL / CustomAR / QuickAR / RCCL) AND
+    compute kernels (AITER FP8/BF16/I8/F4 GEMM, FMoE, MLA/FMHA/PagedAttn, RMSNorm, RoPE,
+    Quant, TopK, Activation, Sampler).
 
     Returns `None` for pure scalar parameters (dimensions, flags, loop counts, indices) so
     scalars never pollute pointer taint sets.
@@ -111,6 +172,8 @@ def classify_symbol_field_semantics(
     tlow = str(type_hint or "").lower()
     vk = str(value_kind or "").lower()
     aspace = str(address_space or "").lower()
+    khint = str(kernel_hint or "").lower()
+    is_ptr_arg = (vk == "global_buffer") or (aspace == "global")
 
     if not raw:
         return None
@@ -118,15 +181,18 @@ def classify_symbol_field_semantics(
         return None
 
     # Pure scalar config/count/dim fields — explicitly excluded from pointer taint
-    if low in (
+    if not is_ptr_arg and low in (
         "config", "n", "m", "k", "gpu_id", "rank", "nranks", "world_size", "stride",
         "stride_gpu", "epsilon", "tgs", "loop_cnt", "batch", "hidden_dim", "topk",
         "replaymode", "rdmablocknum", "curranknumtoken", "fp8blockwisecombinescaledim",
         "blocksize", "num_tokens", "num_experts", "max_tokens", "flag_value", "epoch",
+        "ndim", "pa", "pb", "pc", "ks", "scale_m", "scale_n", "scale_k", "dim", "hdim",
+        "eprt", "sclg", "mblk", "qs", "bs", "cs", "scalar", "seq_len", "seqs", "ts",
+        "hs", "gqa", "k_seqs", "k_hs", "k_bs", "msk_opt", "splitk", "group_size",
     ):
         return None
-    if re.search(r"(?:dim|size|count|cnt|num|stride|mode|step|offset|shift|eps|epsilon|alpha|beta)$", low) and not any(
-        tok in low for tok in ("memobj", "buf", "ptr", "addr", "sig", "flag", "barrier", "counter", "map", "table", "recv", "send")
+    if not is_ptr_arg and re.search(r"(?:dim|size|count|cnt|num|stride|mode|step|offset|shift|eps|epsilon|alpha|beta)$", low) and not any(
+        tok in low for tok in ("memobj", "buf", "ptr", "addr", "sig", "flag", "barrier", "counter", "map", "table", "recv", "send", "cache", "scale")
     ):
         return None
 
@@ -180,21 +246,69 @@ def classify_symbol_field_semantics(
         mtype = "uc" if any(tok in low for tok in ("gpu_data_addr", "allreduce", "ipc")) else "nc"
         return ("symm_data", dom, mtype)
 
-    # 5. Local weight tensors
-    if any(tok in low for tok in ("weight_in", "weights_in", "w_ptr", "weight_ptr", "w1", "w2", "gate_up", "down_proj", "bias_in", "gamma")):
+    # 5. Compute Kernel Family-Specific Pointer Semantics (AITER hand-ASM & CK/Triton)
+    is_fmoe_k = any(k in khint for k in ("fmoe", "moe_gemm", "moe_ck2stages", "moe_stage"))
+    is_attn_k = any(k in khint for k in ("mla_", "fmha", "fwd_hd", "bwd_hd", "mha_", "pa_", "paged_attn", "flash_attn", "concat_and_cache", "reshape_and_cache"))
+    is_gemm_k = any(k in khint for k in ("gemm", "flatmm", "matmul", "bmm")) and not is_fmoe_k
+
+    if is_ptr_arg:
+        if is_fmoe_k:
+            if low in ("g", "u", "d", "w1", "w2", "w_gate", "w_up", "w_down", "gu", "down"):
+                return ("moe_weight", "local", "rw")
+            if low in ("xq", "gq", "dq", "uq", "smq", "stp", "sw", "sep", "s_a", "s_b", "sa", "sb"):
+                return ("meta_scale", "local", "cc")
+            if low in ("o", "x", "out", "inp", "a", "c"):
+                return ("local_act", "local", "rw")
+        elif is_attn_k:
+            if low in ("k", "v", "kv", "k_cache", "v_cache", "kv_cache", "k_ptr", "v_ptr", "kv_ptr"):
+                return ("kv_cache", "local", "rw")
+            if low in ("bt", "cl", "kq", "vq", "qq", "qt", "st", "rp", "lse", "seq_lens", "block_table", "page_table"):
+                return ("meta_scale", "local", "cc")
+            if low in ("o", "q", "r", "out", "q_ptr", "o_ptr"):
+                return ("local_act", "local", "rw")
+        elif is_gemm_k:
+            if low in ("b", "w", "b_ptr", "w_ptr", "bias", "weight", "weights"):
+                return ("local_weight", "local", "rw")
+            if low in ("sa", "sb", "s_a", "s_b", "scale_a", "scale_b", "a_scale", "b_scale"):
+                return ("meta_scale", "local", "cc")
+            if low in ("a", "c", "d", "x", "y", "a_ptr", "c_ptr", "d_ptr", "out", "inp"):
+                return ("local_act", "local", "rw")
+
+    # 6. General Paged KV Cache tensors
+    if any(tok in low for tok in ("kv_cache", "k_cache", "v_cache", "key_cache", "value_cache", "kv_buffer", "kv_pool")):
+        return ("kv_cache", "local", "rw")
+
+    # 7. MoE Expert Weight tensors
+    if any(tok in low for tok in ("moe_weight", "expert_weight", "w1_expert", "w2_expert")) or (
+        is_fmoe_k and any(tok in low for tok in ("weight", "w1", "w2", "gate_up", "down_proj"))
+    ):
+        return ("moe_weight", "local", "rw")
+
+    # 8. Local weight tensors
+    if any(tok in low for tok in ("weight_in", "weights_in", "w_ptr", "weight_ptr", "w1", "w2", "gate_up", "down_proj", "bias_in", "gamma", "norm_w", "rms_w", "router_w", "lm_head")):
         return ("local_weight", "local", "rw")
 
-    # 6. Local activation / token / scale / residual buffers
+    # 9. Meta / Scale / Routing / Page-Table buffers (compact high-L1/L2 reuse)
     if any(tok in low for tok in (
-        "inptokenbuf", "outtokenbuf", "weightsbuf", "scalesbuf", "resi_in", "xscale_in",
-        "input", "output", "inp_", "out_", "src_buf", "dst_buf", "hidden", "act_",
+        "scale_a", "scale_b", "a_scale", "b_scale", "x_scale", "w_scale", "k_scale", "v_scale",
+        "scalesbuf", "xscale_in", "yscale", "smooth_scale", "block_table", "page_table",
+        "slot_mapping", "kv_indptr", "kv_indices", "qo_indptr", "cu_seqlens", "context_lens",
+        "sorted_token_ids", "sorted_weights", "sorted_expert_ids", "topk_ids", "topk_weights",
+        "num_valid_ids", "cos_sin", "positions", "reduce_indptr", "partial_lse", "lse",
+    )):
+        return ("meta_scale", "local", "cc")
+
+    # 10. Local activation / token / residual buffers
+    if any(tok in low for tok in (
+        "inptokenbuf", "outtokenbuf", "weightsbuf", "resi_in", "residual",
+        "input", "output", "inp_", "out_", "src_buf", "dst_buf", "hidden", "act_", "logits",
     )):
         return ("local_act", "local", "rw")
 
-    # 7. Generic global_buffer pointer without peer naming -> local activation by default
-    if vk == "global_buffer" or aspace == "global" or any(tok in low for tok in ("ptr", "addr", "buf")):
+    # 11. Generic global_buffer pointer without peer naming -> local activation by default
+    if is_ptr_arg or any(tok in low for tok in ("ptr", "addr", "buf")):
         if is_host:
-            return ("local_meta", "host", "uc")
+            return ("host_io", "host", "uc")
         return ("local_act", "local", "rw")
 
     return None
@@ -406,6 +520,7 @@ def build_kernarg_offset_map(
         chosen_k = kernels[0]
 
     args = list((chosen_k or {}).get("args") or [])
+    khint = f"{os.path.basename(co_path)} {kernel_name} {str((chosen_k or {}).get('name') or '')}"
     intervals: List[Tuple[int, int, _TaintTag]] = []
     has_named_hsaco = False
     has_dwarf_expanded = False
@@ -438,7 +553,7 @@ def build_kernarg_offset_map(
                     best_sn = sn
             if best_sn:
                 for st_o, en_o, mname, thint in dwarf_info["structs"][best_sn]:
-                    sem = classify_symbol_field_semantics(mname, type_hint=thint)
+                    sem = classify_symbol_field_semantics(mname, type_hint=thint, kernel_hint=khint)
                     if sem is not None:
                         role, dom, mtype = sem
                         intervals.append((
@@ -456,7 +571,7 @@ def build_kernarg_offset_map(
         vk = str(a.get("value_kind") or "")
         aspace = str(a.get("address_space") or "")
         if aname:
-            sem = classify_symbol_field_semantics(aname, value_kind=vk, address_space=aspace)
+            sem = classify_symbol_field_semantics(aname, value_kind=vk, address_space=aspace, kernel_hint=khint)
             if sem is not None:
                 role, dom, mtype = sem
                 intervals.append((
@@ -711,11 +826,18 @@ def _resolve_best_tag(tags: Set[_TaintTag], op: str, isa_mods: Tuple[str, ...]) 
         concrete = t1_tags
 
     def _prio(t: _TaintTag) -> Tuple[int, int, int]:
-        tier_p = 3 if t.tier == "T2_dwarf_taint" else (2 if t.tier == "T3_kernarg_taint" else 1)
+        tier_p = 4 if t.tier == "T1_callstack_va" else (3 if t.tier == "T2_dwarf_taint" else (2 if t.tier == "T3_kernarg_taint" else 1))
         if op == "ATOMIC":
-            role_p = 5 if t.role == "flag_sync" else (4 if t.role == "local_meta" else (3 if t.role in ("symm_data", "ring_buf") else 1))
+            role_p = 6 if t.role == "flag_sync" else (5 if t.role in ("local_meta", "meta_scale") else (4 if t.role in ("symm_data", "ring_buf") else 1))
         else:
-            role_p = 5 if t.role in ("symm_data", "ring_buf") else (4 if t.role == "flag_sync" else (3 if t.role == "local_weight" else 2))
+            role_p = (
+                7 if t.role in ("symm_data", "ring_buf") else
+                6 if t.role == "flag_sync" else
+                5 if t.role in ("kv_cache", "moe_weight") else
+                4 if t.role == "local_weight" else
+                3 if t.role in ("meta_scale", "local_meta") else
+                2
+            )
         return (tier_p, role_p, t.deref)
 
     return max(concrete, key=_prio)
@@ -1618,6 +1740,11 @@ def analyze_co_mem_attribution(
         tier_counts[attr.tier] = tier_counts.get(attr.tier, 0) + 1
         role_counts[attr.region_role] = role_counts.get(attr.region_role, 0) + 1
 
+    mem_class_counts: Dict[str, int] = {}
+    for a in by_pc.values():
+        mc = a.mem_class
+        mem_class_counts[mc] = mem_class_counts.get(mc, 0) + 1
+
     primary_tier = max(tier_counts.items(), key=lambda kv: kv[1])[0] if tier_counts else "none"
     out = {
         "schema": "hsim.co_mem_attribution.v1",
@@ -1626,6 +1753,7 @@ def analyze_co_mem_attribution(
         "by_pc": by_pc,
         "tier_counts": tier_counts,
         "role_counts": role_counts,
+        "mem_class_counts": mem_class_counts,
         "primary_tier": primary_tier,
         "kernarg_source": ka_source,
         "kernarg_sgpr_start": ka_sgpr,
@@ -1645,6 +1773,11 @@ def summarize_attribution_for_report(attr_result: Dict[str, Any]) -> Dict[str, A
     tot = max(1, len(by_pc))
     tc = dict(attr_result.get("tier_counts") or {})
     rc = dict(attr_result.get("role_counts") or {})
+    mcc = dict(attr_result.get("mem_class_counts") or {})
+    if not mcc and by_pc:
+        for a in by_pc.values():
+            if isinstance(a, MemAttribution):
+                mcc[a.mem_class] = mcc.get(a.mem_class, 0) + 1
     peer_data_ops = sum(1 for a in by_pc.values() if isinstance(a, MemAttribution) and a.is_peer_data)
     peer_sync_ops = sum(1 for a in by_pc.values() if isinstance(a, MemAttribution) and a.is_peer_sync)
     local_ops = len(by_pc) - peer_data_ops - peer_sync_ops
@@ -1667,6 +1800,7 @@ def summarize_attribution_for_report(attr_result: Dict[str, Any]) -> Dict[str, A
         "high_confidence_pct": round(100.0 * float(high_conf_ops) / float(tot), 1),
         "tier_counts": tc,
         "role_counts": rc,
+        "mem_class_counts": mcc,
     }
 
 

@@ -74,15 +74,19 @@ modules/kernel_isa/
 
 - **`contracts.OperatorOracle` 协议**：`run_real_co`、`run_mla_stage1_stage2_persistent`、`run_glue_stream`、`run_operator`、`run_xgmi_comm`（输出落盘契约 `KernelCostReport` / `OperatorCostRecord`）。
 
-### 3.2 执行绑定与 Stage 4e 跨层连续锁步（`lockstep_layer.py`）
+### 3.2 执行绑定、统一访存归属与多流全锁步执行（`lockstep_layer.py`）
 
+- **`ptr_taint.py` & `unified_attribution.py` & `unified_mem_probe/`**：四级正交访存归属（T1 `libfake_hip.so` + `probe_unified_py.py` 0-GPU 动态 VA/调用栈 → T2 DWARF → T3 HSACO kernarg 污点 → T4 结构语义回退），对 Compute 与 Comm `.co` 统一标注 7 类 `mem_class` 与正交 `pte_mtype`。
 - **`execution_binding.py`**：
   - `resolve_launch_geometry()` 遵循优先级 `exact_arch_co > exact_arch_tuning > grid_lambda_ast > extrapolated_arch_tuning > model_default`；
-  - `classify_sync_structure()` 从 CFG 识别同步模式；`validate_binding_contract()` 在严格模式下校验 `comm_ir` / VA / 守恒契约。
+  - `classify_sync_structure()` 从 CFG 识别同步模式；`validate_binding_contract()` 在严格模式下校验 `comm_ir` / VA / 守恒契约；`build_layer_op_plan_from_execution_graph()` 统一覆盖 `dense` / `moe` / `tail` / `mtp`。
 - **`lockstep_layer.py`**：
-  - 默认非 `--lockstep-full-grid` 模式下采用**物理守恒的等比例 compute CTA 缩放**：每 rank 计算 CTA 上限为 `max(64, xcds * 8)`，`comm` CTA 不受计算上限裁剪，计算 WG 上保持 `io_scale=1.0`，虚拟 CTA 地址按 `cta_scale` 步进，并在 `extract_lockstep_layer_feedback()` 中将 `arrival_skew_us` 按 `cta_scale` 还原。
-  - **纯计算层单卡精确塌缩**：当层内无通信算子时自动塌缩至 1-GPU 精确仿真，并记录披露项 `l2.lockstep.pure_compute_single_gpu_collapse`。
-  - **跨线程超时快速失败**：`io_oracle_mixin.py` 通过 `_io_inflight_errors` 将 `SimulationTimeoutError` 传播给所有等待线程，并绕过 `_lockstep_neg_cache`。
+  - **7 区静态张量场（Static Tensor Arena）**：`WEIGHT_BASE` / `ACT_CHAIN_BASE` / `KV_POOL_BASE` / `MOE_WEIGHT_BASE` / `META_SCALE_BASE` / `SYMM_HEAP_BASE` / `FLAG_BASE` 物理隔离，其中因果同步标志 (`causal_flag_stage_off`) 位于 `FLAG_BASE + 0x04000000` 上半区，与真实 `.co` 非信号 `symm_flag` 访问 (`grp=4`) 严格不重叠；Paged KV Cache 按 `batch_tokens * kv_len * kv_bytes_per_tok_per_layer` 展开。
+  - **双精度档位（`--lockstep-precision exhaustive|standard`）**：
+    - `exhaustive`（`cycle` 模式默认最高档位）：`full_grid=True`，完整真实 CTA 网格、完整 K/KV 循环迭代（上限 256，`k_tile_scale=1.0`, `cta_scale=1.0`）与零通信负载采样。
+    - `standard`（快速档位）：每 rank 计算 CTA 上限 `max(64, xcds * 8)`、最高 8 次稳态 K/KV 迭代采样，并在 `_extract_full_step_profile_from_report()` 中通过 `.co` 循环体权重 `loop_body_frac`（剥离 launch 与序言/尾声）+ 304/256-CU 波次量化与 HBM 填充争用精确还原。
+  - **多流真并发与单真源步长提取**：MoE 层将共享专家放入 `alt_shared` 流，与 `comm` 流上的 MoRI EP 通信及 `main` 流上的路由 MoE 真正并发执行，在 `torch_add_` 节点通过事件汇合，并由 `eval_full_lockstep_step()` / `extract_full_lockstep_step_timing()` 直接向 Layer 4 提供完整步长与 7 类 `mem_class_telemetry`。
+  - **跨线程超时快速失败与持久化缓存**：`io_oracle_mixin.py` 将 `SimulationTimeoutError` 传播给所有等待线程并绕过负缓存；`PersistentSimCache` 在 `_init_lock` 下串行初始化 SQLite WAL，避免多线程冷启动建库竞态。
   - `comm_timeline.py` 基于真实 C++ 硬件计时 counter 构建逐卡相位与 Perfetto 时间线。
 
 ### 3.3 L2-io 集合通信与网络引擎（`src/l2_io/`）

@@ -1839,25 +1839,61 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                           className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded-md tabular-nums"
                         />
                       </div>
-                      <div className="sm:col-span-2 pt-2 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2">
-                        <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
-                          <input
-                            id="l2-lockstep-full-grid"
-                            type="checkbox"
-                            checked={Boolean(config.lockstep_full_grid)}
-                            onChange={(e) =>
-                              onConfigChange({ ...config, lockstep_full_grid: e.target.checked })
-                            }
-                            className="mt-0.5 rounded border-slate-300"
-                          />
-                          <span>
-                            <span className="font-medium text-slate-900">全网格 CTA 实例化</span>{' '}
-                            <code className="font-mono text-[10px] text-slate-500">--full-grid</code>
-                            <span className="block text-[11px] text-slate-500">
-                              关闭代表 CTA 代理（io_scale 缩放），在 L1 中实例化全部真实 CTA 以消除 CU/L2/Fabric 突发竞争近似。
-                            </span>
+                      <div className="sm:col-span-2 pt-2 border-t border-slate-200/70 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-slate-700 inline-flex items-center gap-1">
+                            {'全锁步精度档位'}
+                            <code className="font-mono text-[10px] text-slate-500">--lockstep-precision</code>
+                            <ParamHelp tip="全量精确锁步（默认）：实例化全部真实 CTA、完整 K 循环与 100% 通信流量，零缩放近似；标准全锁步：采用满波次 CTA 量化与稳态大包采样，适合快速扫参。" />
                           </span>
-                        </label>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {([
+                            {
+                              id: 'exhaustive' as const,
+                              title: '全量精确锁步（默认）',
+                              desc: '全网格真实 CTA · 零通信采样 · 最高物理保真度',
+                            },
+                            {
+                              id: 'standard' as const,
+                              title: '标准全锁步（快速）',
+                              desc: '满波次 CTA 量化 · 64 MiB 稳态采样 · 适合快速扫参',
+                            },
+                          ]).map((opt) => {
+                            const activePrec =
+                              config.lockstep_precision ??
+                              (config.lockstep_full_grid === false ? 'standard' : 'exhaustive');
+                            const selected = activePrec === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                id={`l2-lockstep-precision-${opt.id}`}
+                                type="button"
+                                onClick={() =>
+                                  onConfigChange({
+                                    ...config,
+                                    lockstep_precision: opt.id,
+                                    lockstep_full_grid: opt.id === 'exhaustive',
+                                  })
+                                }
+                                className={`text-left px-2.5 py-2 rounded-md border transition-colors ${
+                                  selected
+                                    ? 'bg-slate-900 text-white border-slate-900'
+                                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                                }`}
+                              >
+                                <div className="text-xs font-semibold">{opt.title}</div>
+                                <div
+                                  className={`text-[10px] mt-0.5 ${
+                                    selected ? 'text-slate-300' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {opt.desc}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                     </div>
                   </div>

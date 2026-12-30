@@ -101,6 +101,8 @@ hip_4.2 {
         fake_hip_push_scope;
         fake_hip_pop_scope;
         fake_hip_register_named_region;
+        fake_hip_tag_tensor_range;
+        fake_hip_clear_tensor_tags;
         fake_hip_flush_log;
         fake_hip_get_region_count;
         rsmi_init;

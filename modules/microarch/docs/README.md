@@ -72,14 +72,16 @@ modules/microarch/
   - 显式 `FENCE scope=wg|agent|system sem=acq|rel|acq_rel`（触发 `CpuBackend::flush_xcd_l2_dirty()` 脏行回写）；
   - Persistent 动态领取 `CLAIM_TICKET` / `CLAIM_TILE`（配合 `--routing-plan <json>`）；
   - 4 阶段多引擎 SDMA（默认每 GPU 16 引擎）：`SDMA`、`SDMA_QUIET`、`SDMA_POLL`、`SDMA_BCST`、`SDMA_ATOMIC`（`ctrl`/`sched`/`copy`/`sync`）；
-  - QoS 虚通道标签 `vc=lat`（VC0）/ `vc=bulk`（VC1）。
+  - QoS 虚通道标签 `vc=lat`（VC0）/ `vc=bulk`（VC1）与正交 7 类访存语义标签 `mclass=act|weight|moe_weight|kv_cache|meta_scale|symm_data|symm_flag|host_io`、`mtype=rw|cc|nc|uc`。
 - **`.htrb` v2**：仓库**仅支持 `.htrb` v2**（magic `HTRB`，version `2`，64 字节对齐 POSIX `mmap` 零拷贝加载）；legacy v1 已彻底删除并在加载时显式拒绝。
 
-### 3.3 7-Stage 数据平面、确定性与 Fabric/NUNA 遥测
+### 3.3 7-Stage 数据平面、访存与通信耦合建模、确定性与 Fabric/NUNA 遥测
 
-- `CpuBackend::advance()` 采用两级线性时间桶排序与无锁 OpenMP 分域并行，确保不同 `--window`、`--threads` 与 `--sym` 下周期与内存计数器 Bit-Exact 一致。
+- `CpuBackend::advance()` 采用两级线性时间桶排序与无锁 OpenMP 分域并行，确保不同 `--window`、`--threads` 与 `--sym` 下周期、`mem_class_telemetry` 与内存计数器 Bit-Exact 一致。
+- **7 类 `mem_class` 耦合遥测与共享争用**：L2 / MALL / HBM FR-FCFS 均透传 `mem_class` 并统计每类命中率、HBM 行命中与读写切换 (`hbm_wr_drain_turns`)、8×8 跨类别驱逐矩阵 (`l2_evict_matrix` / `ic_evict_matrix`)；跨 IOD 的本地流量与 xGMI 出入流量共享同一 IOD SDF Ring 队列，真实耦合计算访存与集合通信带宽/排队时延。
+- **因果同步安全**：`signal_write()` 采用 64 位饱和加且普通无 `signal=` 存储不再覆写 `signal_val_` 为 `UINT64_MAX`，彻底杜绝 `UINT64_MAX + 1 == 0` 溢出死锁；`force_wake_deadlock()` 同时覆盖 `ev_wait + at_barrier` 混合阻塞。
 - **4 传输域**：`local` / `xgmi` / `rdma` / `host`（无网内归约专用域）。
-- **`TopologyFabric`**：通过 `--fabric-topology <routes.json>` 接入逐跳 FIFO、MTU store-and-forward、credit 流控、ECN/DCQCN/PFC、`--qos-vc-isolation`（`[FabricQoS]`）；给出路由表时默认关闭核内聚合 xGMI 避免重复计费（`--xgmi 1` 可强制保留）。
+- **`TopologyFabric`**：通过 `--fabric-topology <routes.json>` 接入逐跳 FIFO、MTU store-and-forward、credit 流控、ECN/DCQCN/PFC、`--qos-vc-isolation`（`[FabricQoS]`）；给出路由表时同步关闭核内聚合 xGMI（`c_sim.fabric_topo_en=1, c_sim.xgmi_en=0`）避免重复计费（`--xgmi 1` 可强制保留）。
 - **NUNA 多 IOD 与延迟分位数**：`FabricFeedbackBackend` 支持 `--nuna-iods 2|4`、`--nuna-port-hash 0|1`、`--nuna-nps 1|2|4`、`--nuna-hop-cyc`、`--remote-lat-stats 1`，输出 `[NunaStats]` 与 `[RemoteLatency]`（min/p50/p99/max/dispersion）。
 - **极端自检开关**：`--zero-io-limit 1` 与 `--force-peer-local 1`（所有新增开关默认 `0`，保证 7/7 golden 与不变性零偏移）。
 

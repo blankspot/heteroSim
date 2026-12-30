@@ -189,10 +189,10 @@ flowchart TD
 
 | 阶段 | 工具 / 模块 | 作用与产出 |
 | :--- | :--- | :--- |
-| **Tier-1 离线提取** | `tools/hsim_image_ingest.py image-ingest` | 零依赖（纯标准库、无需 GPU）从镜像提取核能力目录与代表 `.co`；`tools/ingest_adapters.py` 提供跨框架适配。支持 `--pack-mode curated`（索引 + 精选 `.co`）与 `index`（纯 JSON 索引） |
+| **Tier-1 统一零 GPU 提取** | `tools/hsim_image_ingest.py image-ingest` | 唯一离线容器提取入口（零 GPU）：一次打包 `libfake_hip.so` + `probe_unified_py.py` + `ptr_taint.py` 进容器，统一提取 `.co` 目录、源码符号图、`dryrun/` 与 `dryrun/unified_mem_attribution.json`（覆盖 Compute + Comm 的 7 类 `mem_class` 访存归属与多流事件记录）；`tools/ingest_adapters.py` 提供跨框架适配 |
 | **安全解包与入库** | `tools/safe_catalog_unpack.py` + `KernelStore` | 安全白名单解包 tar/json；`kernel_store.py` 按 `(arch, role, prec, M, N, K, q_seqlen, head_dim)` 做 O(1) Shape-Aware 选核与 Grid/Loop 缩放，输出 `exact_co` / `approx_tile_co` / `index_only` / `missing_co` 覆盖审计 |
 | **Tier-2 增量回填** | `tools/hsim_image_ingest.py model-bind` | 基于仿真导出的 `missing_kernels.json` 补齐强依赖 Shape 的 Triton 胶水算子与缺失 `.co` 并增量合并到已有 Catalog |
-| **零 GPU Dry-Run 打包** | `tools/dryrun_pack.py` + `isa_path_pack.py` | 一次性产出 `runtime_probe.json`、`framework_profile.json`、`execution_graph.json`、`framework_bundle.json`、`deepseek_exec_info.json`、`sglang_kernels_registry.json`、`traces/` 与 `isa_path/` |
+| **全锁步单真源执行** | `--preset full-cycle` + `--lockstep-precision exhaustive\|standard` | `cycle` 模式下以多流全锁步为唯一真源（彻底移除“单卡孤立 StepOracle + 事后锁步修补”双轨缝合，失败即 fast-fail）；默认采用最高档位 `exhaustive`（全量 CTA + 全量 K 循环 + 零通信采样），支持一键切换 `standard`（CU 波次量化 + 循环体分离缩放 + 64 MiB/rank 通信采样） |
 
 ```bash
 # Tier-1 提取示例（可在无 GPU 的 Docker 宿主机运行）

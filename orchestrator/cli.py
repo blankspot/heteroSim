@@ -90,9 +90,16 @@ def _add_common_pipeline_args(p: argparse.ArgumentParser):
     p.add_argument("--lockstep-scope", default=None, choices=["decode", "prefill", "both"], help="Layer phase scope for cross-layer lockstep simulation")
     p.add_argument("--lockstep-layers", default=None, help="Model layers to simulate in lockstep (representative | all | dense | moe | e.g. 0,3 or 0-2,3,60)")
     p.add_argument("--lockstep-addr-trace", default=None, help="Optional rocprofv3 dynamic VA trace JSON/CSV to override static peer bindings in lockstep mode")
+    p.add_argument(
+        "--lockstep-precision",
+        dest="lockstep_precision",
+        default=None,
+        choices=["exhaustive", "standard"],
+        help="Full-lockstep precision tier: exhaustive (default in cycle mode: full grid, zero comm sampling) or standard (wave-quantized CTA & 64 MiB steady comm sampling)",
+    )
     fg_grp = p.add_mutually_exclusive_group()
-    fg_grp.add_argument("--full-grid", dest="lockstep_full_grid", action="store_true", default=None, help="Instantiate all real CTAs in N-GPU lockstep (disable per-XCD rep CTA io_scale reduction)")
-    fg_grp.add_argument("--no-full-grid", dest="lockstep_full_grid", action="store_false", help="Use per-XCD representative CTAs + io_scale reduction in lockstep")
+    fg_grp.add_argument("--full-grid", dest="lockstep_full_grid", action="store_true", default=None, help="Instantiate all real CTAs in N-GPU lockstep (alias for --lockstep-precision exhaustive)")
+    fg_grp.add_argument("--no-full-grid", dest="lockstep_full_grid", action="store_false", help="Use wave-quantized CTAs + steady comm sampling in lockstep (alias for --lockstep-precision standard)")
     p.add_argument("--megamoe-fused", dest="lockstep_megamoe_fused", default=None, choices=["auto", "on", "off"], help="FlyDSL MegaMoE v2 persistent tile-pipelined fused mode (auto=MI355X only)")
     au_grp = p.add_mutually_exclusive_group()
     au_grp.add_argument("--allow-unlocked", dest="allow_unlocked", action="store_true", default=None, help="Dev-only: allow unresolved operators in Kernel Lock (emits critical disclosure; default fail-fast)")
@@ -187,6 +194,7 @@ def _build_cfg_from_args(args):
         "lockstep_scope": args.lockstep_scope,
         "lockstep_layers": args.lockstep_layers,
         "lockstep_addr_trace": args.lockstep_addr_trace,
+        "lockstep_precision": args.lockstep_precision,
         "lockstep_full_grid": args.lockstep_full_grid,
         "lockstep_megamoe_fused": args.lockstep_megamoe_fused,
         "allow_unlocked": args.allow_unlocked,

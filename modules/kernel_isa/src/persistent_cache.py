@@ -278,31 +278,21 @@ class PersistentSimCache:
         conn = getattr(self._local, "conn", None)
         if conn is not None:
             return conn
-        try:
-            os.makedirs(self.cache_dir, exist_ok=True)
-            conn = sqlite3.connect(
-                self._db_path,
-                timeout=max(0.1, self.busy_timeout_ms / 1000.0),
-                isolation_level=None,
-            )
-            conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)};")
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
-        except (sqlite3.Error, OSError) as exc:
-            if conn is not None:
-                try:
-                    conn.close()
-                except sqlite3.Error:
-                    pass
-            with self._init_lock:
-                self._disabled_reason = f"{type(exc).__name__}: {exc}"
-            return None
-
         if not self._schema_ready:
             with self._init_lock:
                 if not self._schema_ready:
+                    init_conn: Optional[sqlite3.Connection] = None
                     try:
-                        conn.execute(
+                        os.makedirs(self.cache_dir, exist_ok=True)
+                        init_conn = sqlite3.connect(
+                            self._db_path,
+                            timeout=max(0.1, self.busy_timeout_ms / 1000.0),
+                            isolation_level=None,
+                        )
+                        init_conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)};")
+                        init_conn.execute("PRAGMA journal_mode=WAL;")
+                        init_conn.execute("PRAGMA synchronous=NORMAL;")
+                        init_conn.execute(
                             """
                             CREATE TABLE IF NOT EXISTS cache_entries (
                                 namespace TEXT NOT NULL,
@@ -314,7 +304,7 @@ class PersistentSimCache:
                             );
                             """
                         )
-                        conn.execute(
+                        init_conn.execute(
                             """
                             CREATE INDEX IF NOT EXISTS idx_cache_entries_last_access
                             ON cache_entries(last_access, created_at);
@@ -322,12 +312,35 @@ class PersistentSimCache:
                         )
                         self._schema_ready = True
                     except (sqlite3.Error, OSError) as exc:
-                        try:
-                            conn.close()
-                        except sqlite3.Error:
-                            pass
+                        if init_conn is not None:
+                            try:
+                                init_conn.close()
+                            except sqlite3.Error:
+                                pass
                         self._disabled_reason = f"{type(exc).__name__}: {exc}"
                         return None
+                    self._local.conn = init_conn
+                    with self._conns_lock:
+                        self._conns.append(init_conn)
+                    return init_conn
+
+        try:
+            conn = sqlite3.connect(
+                self._db_path,
+                timeout=max(0.1, self.busy_timeout_ms / 1000.0),
+                isolation_level=None,
+            )
+            conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)};")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+        except (sqlite3.Error, OSError) as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            with self._init_lock:
+                self._disabled_reason = f"{type(exc).__name__}: {exc}"
+            return None
 
         self._local.conn = conn
         with self._conns_lock:

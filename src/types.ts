@@ -975,6 +975,7 @@ export interface SimulationRequest {
   lockstep_scope?: LockstepScopeOption;
   lockstep_layers?: string;
   lockstep_addr_trace?: string;
+  lockstep_precision?: 'exhaustive' | 'standard';
   lockstep_full_grid?: boolean;
   lockstep_megamoe_fused?: 'auto' | 'on' | 'off';
   allow_unlocked?: boolean;
@@ -1339,12 +1340,42 @@ export interface LockstepKernelGpuRecord {
   stall_mfma?: number;
 }
 
+export interface MemClassPerClassStats {
+  l2_hit: number;
+  l2_miss: number;
+  l2_hit_pct: number;
+  ic_hit: number;
+  ic_miss: number;
+  ic_bypass_uc: number;
+  ic_hit_pct: number;
+  hbm_rd_bytes: number;
+  hbm_wr_bytes: number;
+  hbm_row_hit: number;
+  hbm_row_miss: number;
+  hbm_row_hit_pct: number;
+  hbm_wr_drain_turns: number;
+  hbm_avg_lat_cyc?: number;
+  noc_cross_iod_reqs: number;
+  noc_queue_cycles: number;
+  noc_queue_us?: number;
+  xgmi_tx_bytes: number;
+}
+
+export interface MemClassTelemetry {
+  classes: string[];
+  per_class: Record<string, MemClassPerClassStats>;
+  l2_evict_matrix: number[][];
+  ic_evict_matrix: number[][];
+}
+
 export interface LockstepLayerReport {
   schema?: string;
   phase: string;
   scope?: string;
   layers_spec?: string;
-  selected_layers?: Array<{ index: number; kind: 'dense' | 'moe' | string }>;
+  lockstep_precision?: 'exhaustive' | 'standard' | string;
+  kv_len?: number;
+  selected_layers?: Array<{ index: number; kind: 'dense' | 'moe' | 'tail' | 'mtp' | string }>;
   gpu_arch: string;
   num_gpus: number;
   gpus_per_node: number;
@@ -1356,6 +1387,8 @@ export interface LockstepLayerReport {
   freq_ghz: number;
   effective_freq_ghz: number;
   total_cycles: number;
+  concurrent_overlap_cycles?: number;
+  concurrent_overlap_us?: number;
   total_us: number;
   host_ms: number;
   max_arrival_skew_us: number;
@@ -1371,6 +1404,7 @@ export interface LockstepLayerReport {
   real_co_kernels: number;
   rocprofv3_overridden_kernels: number;
   kernel_count: number;
+  mem_class_telemetry?: MemClassTelemetry | null;
   fabric?: Record<string, unknown> | null;
   topology?: {
     path?: string;
