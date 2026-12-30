@@ -5,7 +5,7 @@ tools/safe_catalog_unpack.py — Secure Archive & JSON Unpacker for Uploaded Ima
 Enforces strict security invariants on user-uploaded `.tar.gz`, `.tgz`, `.zip`, or `.json` bundles:
   - Rejects absolute paths, `..` traversal, symlinks, hardlinks, FIFOs, and device nodes.
   - Confines every extracted file via `os.path.realpath(dest).startswith(os.path.realpath(dest_dir) + os.sep)`.
-  - Enforces extension allowlist (`.json`, `.co`, `.hsaco`, `.htr`, `.htrb`, `.txt`, `.md`, plus `dryrun/sglang_srt_src.tar.gz`).
+  - Enforces extension allowlist (`.json`, `.jsonl`, `.co`, `.hsaco`, `.htr`, `.htrb`, `.txt`, `.md`, `.csv`, `.log`, plus `dryrun/sglang_srt_src.tar.gz`).
   - Enforces file count cap (20000), single-file size cap (1024 MB), and total uncompressed cap (8192 MB).
   - Supports Tier-1 fresh catalog creation, Tier-2 `model_bind` incremental merge, and embedded/standalone `dryrun/` packs.
 """
@@ -34,7 +34,7 @@ from modules.kernel_isa.src.kernel_store import (
     infer_kernel_metadata,
 )
 
-ALLOWED_EXTS = {".json", ".co", ".hsaco", ".htr", ".htrb", ".txt", ".md"}
+ALLOWED_EXTS = {".json", ".jsonl", ".co", ".hsaco", ".htr", ".htrb", ".txt", ".md", ".csv", ".log"}
 _SUPPORTED_CATALOG_SCHEMAS = (CATALOG_SCHEMA, CATALOG_SCHEMA_V2)
 _KERNEL_BIN_EXTS = (".co", ".hsaco", ".htr", ".htrb")
 _ALLOWED_DRYRUN_ARCHIVES = {"sglang_srt_src.tar.gz"}
@@ -75,9 +75,8 @@ class UnsafeArchiveError(ValueError):
 
 def _is_allowed_dryrun_archive(parts: List[str]) -> bool:
     return (
-        len(parts) == 2
-        and parts[0] == "dryrun"
-        and parts[1].lower() in _ALLOWED_DRYRUN_ARCHIVES
+        (len(parts) == 2 and parts[0] == "dryrun" and parts[1].lower() in _ALLOWED_DRYRUN_ARCHIVES)
+        or (len(parts) == 3 and parts[1] == "dryrun" and parts[2].lower() in _ALLOWED_DRYRUN_ARCHIVES)
     )
 
 
@@ -546,13 +545,15 @@ def install_or_merge_catalog(
                 _ej_src = os.path.join(work_dir, _extra_root_json)
                 if os.path.isfile(_ej_src):
                     shutil.copy2(_ej_src, os.path.join(target_dir, _extra_root_json))
+            if isinstance(cat_meta.get("unified_mem_attribution_summary"), dict):
+                existing_cat["unified_mem_attribution_summary"] = cat_meta["unified_mem_attribution_summary"]
             existing_cat["last_merge"] = {
                 "merged_at": now_iso,
                 "pack_kind": str(cat_meta.get("pack_kind") or "model_bind"),
                 "added_entries": added,
                 "upgraded_binaries": upgraded,
             }
-            existing_cat["stats"] = {
+            merged_stats = {
                 **(existing_cat.get("stats") or {}),
                 "total_indexed_kernels": len(merged_entries),
                 "packed_co_binaries": len(packed_bins),
@@ -561,6 +562,9 @@ def install_or_merge_catalog(
                 "packed_role_counts": packed_role_counts,
                 "dwarf_enabled_co": dwarf_count,
             }
+            if isinstance((cat_meta.get("stats") or {}).get("unified_mem_attribution"), dict):
+                merged_stats["unified_mem_attribution"] = cat_meta["stats"]["unified_mem_attribution"]
+            existing_cat["stats"] = merged_stats
             with open(os.path.join(target_dir, "image_catalog.json"), "w", encoding="utf-8") as f:
                 json.dump(existing_cat, f, indent=2, ensure_ascii=False)
             with open(os.path.join(target_dir, "kernel_store.json"), "w", encoding="utf-8") as f:
@@ -674,6 +678,10 @@ def install_or_merge_catalog(
                 final_cat[v2_key] = cat_meta[v2_key]
         if fresh_dryrun:
             final_cat["dryrun_pack"] = fresh_dryrun
+        if isinstance((cat_meta.get("stats") or {}).get("unified_mem_attribution"), dict):
+            final_cat["stats"]["unified_mem_attribution"] = cat_meta["stats"]["unified_mem_attribution"]
+        if isinstance(cat_meta.get("unified_mem_attribution_summary"), dict):
+            final_cat["unified_mem_attribution_summary"] = cat_meta["unified_mem_attribution_summary"]
         if isinstance(cat_meta.get("extractor_version"), str) and cat_meta["extractor_version"]:
             final_cat["extractor_version"] = cat_meta["extractor_version"]
         with open(os.path.join(target_dir, "image_catalog.json"), "w", encoding="utf-8") as f:

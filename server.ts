@@ -1,9 +1,10 @@
 import express from 'express';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { constants as fsConstants, createWriteStream, promises as fs } from 'node:fs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { constants as fsConstants, createReadStream, createWriteStream, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import type {
   ArtifactEntry,
@@ -1324,7 +1325,11 @@ async function createServer() {
   const app = express();
   const defaultJsonParser = express.json({ limit: '2mb' });
   app.use((req, res, next) => {
-    if (req.path === '/api/image-catalogs/upload' || req.path === '/api/image-catalogs/upload-raw') {
+    if (
+      req.path === '/api/image-catalogs/upload' ||
+      req.path === '/api/image-catalogs/upload-raw' ||
+      /^\/api\/image-catalogs\/upload-chunked\/[a-f0-9]{32}\/chunk$/.test(req.path)
+    ) {
       next();
       return;
     }
@@ -4847,6 +4852,351 @@ async function createServer() {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
+  });
+
+  // Chunked binary upload (splits >30 MB archives into <=30 MB chunks to stay under Cloud Run 32 MiB request limit)
+  const SAFE_CHUNK_UPLOAD_ID_RE = /^[a-f0-9]{32}$/;
+  const CHUNK_UPLOAD_TMP_ROOT = path.resolve(os.tmpdir(), 'hsim-cat-chunks');
+  const MAX_CHUNKED_TOTAL_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+  const MAX_SINGLE_CHUNK_BYTES = 31 * 1024 * 1024; // 31 MiB ceiling per chunk (30 MiB default)
+  const MAX_CHUNK_COUNT = 2048;
+  const MAX_ACTIVE_CHUNK_SESSIONS = 8;
+  const CHUNK_SESSION_TTL_MS = 30 * 60 * 1000;
+
+  interface ChunkUploadSession {
+    uploadId: string;
+    origFilename: string;
+    mergeIntoCatalogId: string;
+    totalSize: number;
+    chunkSize: number;
+    totalChunks: number;
+    tmpDir: string;
+    createdAt: number;
+    lastActivityAt: number;
+    receivedChunks: Map<number, number>;
+    inFlightChunks: Set<number>;
+    finalizing: boolean;
+  }
+
+  const chunkUploadSessions = new Map<string, ChunkUploadSession>();
+
+  const cleanupChunkSession = async (uploadId: string) => {
+    const sess = chunkUploadSessions.get(uploadId);
+    if (!sess) return;
+    chunkUploadSessions.delete(uploadId);
+    await fs.rm(sess.tmpDir, { recursive: true, force: true }).catch(() => {});
+  };
+
+  const sweepExpiredChunkSessions = async () => {
+    const now = Date.now();
+    const expired: string[] = [];
+    for (const [id, sess] of chunkUploadSessions.entries()) {
+      if (!sess.finalizing && now - sess.lastActivityAt > CHUNK_SESSION_TTL_MS) {
+        expired.push(id);
+      }
+    }
+    for (const id of expired) {
+      await cleanupChunkSession(id);
+    }
+  };
+
+  const resolveConfinedChunkPath = (session: ChunkUploadSession, relName: string): string => {
+    const resolved = path.resolve(session.tmpDir, relName);
+    if (!resolved.startsWith(session.tmpDir + path.sep)) {
+      throw new Error('Invalid chunk path.');
+    }
+    return resolved;
+  };
+
+  app.post('/api/image-catalogs/upload-chunked/init', async (req, res) => {
+    try {
+      await sweepExpiredChunkSessions();
+      if (chunkUploadSessions.size >= MAX_ACTIVE_CHUNK_SESSIONS) {
+        res.status(429).json({
+          error: 'Too many concurrent chunked uploads in progress. Please wait and retry.',
+        });
+        return;
+      }
+
+      const body = req.body ?? {};
+      const origFilename = path.basename(sanitizeSafeText(body.filename, 180));
+      const mergeIntoRaw =
+        typeof body.merge_into_catalog_id === 'string' ? body.merge_into_catalog_id.trim() : '';
+      const totalSize = Number(body.total_size);
+      const chunkSize = Number(body.chunk_size);
+      const totalChunks = Number(body.total_chunks);
+
+      if (!origFilename || !/\.(tar\.gz|tgz|tar|zip|json)$/i.test(origFilename)) {
+        res.status(400).json({
+          error:
+            'Unsupported top-level file type. Upload .tar.gz, .tgz, .tar, .zip, or .json (place .htr/.htrb inside an archive).',
+        });
+        return;
+      }
+      if (mergeIntoRaw && !SAFE_CATALOG_ID_RE.test(mergeIntoRaw)) {
+        res.status(400).json({ error: 'Invalid target merge_into_catalog_id.' });
+        return;
+      }
+      if (!Number.isInteger(totalSize) || totalSize <= 0 || totalSize > MAX_CHUNKED_TOTAL_BYTES) {
+        res.status(400).json({ error: 'total_size must be between 1 byte and 2 GB.' });
+        return;
+      }
+      if (!Number.isInteger(chunkSize) || chunkSize <= 0 || chunkSize > MAX_SINGLE_CHUNK_BYTES) {
+        res.status(400).json({ error: 'chunk_size must be between 1 byte and 31 MB.' });
+        return;
+      }
+      const expectedChunks = Math.ceil(totalSize / chunkSize);
+      if (
+        !Number.isInteger(totalChunks) ||
+        totalChunks <= 0 ||
+        totalChunks > MAX_CHUNK_COUNT ||
+        totalChunks !== expectedChunks
+      ) {
+        res.status(400).json({
+          error: `Invalid total_chunks (${totalChunks}); expected ${expectedChunks}.`,
+        });
+        return;
+      }
+
+      const uploadId = randomBytes(16).toString('hex');
+      await fs.mkdir(CHUNK_UPLOAD_TMP_ROOT, { recursive: true });
+      const tmpDir = path.resolve(CHUNK_UPLOAD_TMP_ROOT, uploadId);
+      if (!tmpDir.startsWith(CHUNK_UPLOAD_TMP_ROOT + path.sep)) {
+        res.status(500).json({ error: 'Failed to allocate upload session directory.' });
+        return;
+      }
+      await fs.mkdir(tmpDir, { recursive: true });
+
+      const now = Date.now();
+      chunkUploadSessions.set(uploadId, {
+        uploadId,
+        origFilename,
+        mergeIntoCatalogId: mergeIntoRaw,
+        totalSize,
+        chunkSize,
+        totalChunks,
+        tmpDir,
+        createdAt: now,
+        lastActivityAt: now,
+        receivedChunks: new Map(),
+        inFlightChunks: new Set(),
+        finalizing: false,
+      });
+
+      res.status(201).json({
+        upload_id: uploadId,
+        chunk_size: chunkSize,
+        total_chunks: totalChunks,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to initialize chunked upload.',
+      });
+    }
+  });
+
+  app.post('/api/image-catalogs/upload-chunked/:uploadId/chunk', async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
+    const uploadId = String(req.params.uploadId || '').trim();
+    if (!SAFE_CHUNK_UPLOAD_ID_RE.test(uploadId)) {
+      res.status(400).json({ error: 'Invalid upload_id.' });
+      return;
+    }
+    const session = chunkUploadSessions.get(uploadId);
+    if (!session) {
+      res.status(404).json({ error: 'Upload session not found or expired.' });
+      return;
+    }
+    if (session.finalizing) {
+      res.status(409).json({ error: 'Upload session is already finalizing.' });
+      return;
+    }
+
+    const indexRaw = String(req.query.index ?? req.headers['x-chunk-index'] ?? '').trim();
+    if (!/^\d+$/.test(indexRaw)) {
+      res.status(400).json({ error: 'Missing or invalid chunk index.' });
+      return;
+    }
+    const chunkIndex = Number.parseInt(indexRaw, 10);
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= session.totalChunks) {
+      res.status(400).json({
+        error: `Chunk index ${chunkIndex} out of range [0, ${session.totalChunks - 1}].`,
+      });
+      return;
+    }
+    if (session.inFlightChunks.has(chunkIndex)) {
+      res.status(409).json({ error: `Chunk ${chunkIndex} is already uploading.` });
+      return;
+    }
+
+    const expectedBytes =
+      chunkIndex < session.totalChunks - 1
+        ? session.chunkSize
+        : session.totalSize - chunkIndex * session.chunkSize;
+    const chunkFilePath = resolveConfinedChunkPath(
+      session,
+      `chunk_${String(chunkIndex).padStart(6, '0')}.part`
+    );
+
+    session.inFlightChunks.add(chunkIndex);
+    session.lastActivityAt = Date.now();
+    try {
+      const receivedBytes = await new Promise<number>((resolve, reject) => {
+        const ws = createWriteStream(chunkFilePath);
+        let received = 0;
+        let failed = false;
+        const fail = (e: Error) => {
+          if (failed) return;
+          failed = true;
+          ws.destroy();
+          reject(e);
+        };
+        req.on('data', (chunk: Buffer) => {
+          received += chunk.length;
+          if (received > MAX_SINGLE_CHUNK_BYTES || received > expectedBytes) {
+            fail(new Error(`Chunk ${chunkIndex} exceeds expected size (${expectedBytes} bytes).`));
+            req.resume();
+            return;
+          }
+          if (!ws.write(chunk)) {
+            req.pause();
+            ws.once('drain', () => req.resume());
+          }
+        });
+        req.on('error', (e) => fail(e));
+        ws.on('error', (e) => fail(e));
+        req.on('end', () => {
+          if (!failed) ws.end();
+        });
+        ws.on('finish', () => {
+          if (!failed) resolve(received);
+        });
+      });
+
+      if (receivedBytes !== expectedBytes) {
+        await fs.rm(chunkFilePath, { force: true }).catch(() => {});
+        res.status(400).json({
+          error: `Chunk ${chunkIndex} size mismatch: received ${receivedBytes} bytes, expected ${expectedBytes} bytes.`,
+        });
+        return;
+      }
+
+      session.receivedChunks.set(chunkIndex, receivedBytes);
+      session.lastActivityAt = Date.now();
+      res.status(200).json({
+        ok: true,
+        chunk_index: chunkIndex,
+        bytes: receivedBytes,
+        received_chunks: session.receivedChunks.size,
+        total_chunks: session.totalChunks,
+      });
+    } catch (err) {
+      await fs.rm(chunkFilePath, { force: true }).catch(() => {});
+      const msg = err instanceof Error ? err.message : 'Failed to store upload chunk.';
+      const status = msg.includes('exceeds expected size') ? 413 : 500;
+      res.status(status).json({ error: msg });
+    } finally {
+      session.inFlightChunks.delete(chunkIndex);
+    }
+  });
+
+  app.post('/api/image-catalogs/upload-chunked/:uploadId/complete', async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
+    const uploadId = String(req.params.uploadId || '').trim();
+    if (!SAFE_CHUNK_UPLOAD_ID_RE.test(uploadId)) {
+      res.status(400).json({ error: 'Invalid upload_id.' });
+      return;
+    }
+    const session = chunkUploadSessions.get(uploadId);
+    if (!session) {
+      res.status(404).json({ error: 'Upload session not found or expired.' });
+      return;
+    }
+    if (session.finalizing || session.inFlightChunks.size > 0) {
+      res.status(409).json({ error: 'Upload session still has chunks in flight or is finalizing.' });
+      return;
+    }
+
+    const missingIndices: number[] = [];
+    let summedBytes = 0;
+    for (let i = 0; i < session.totalChunks; i += 1) {
+      const sz = session.receivedChunks.get(i);
+      if (sz === undefined) {
+        missingIndices.push(i);
+      } else {
+        summedBytes += sz;
+      }
+    }
+    if (missingIndices.length > 0) {
+      res.status(400).json({
+        error: `Missing ${missingIndices.length} chunk(s): ${missingIndices.slice(0, 8).join(', ')}`,
+      });
+      return;
+    }
+    if (summedBytes !== session.totalSize) {
+      res.status(400).json({
+        error: `Assembled size mismatch (${summedBytes} vs expected ${session.totalSize}).`,
+      });
+      return;
+    }
+
+    session.finalizing = true;
+    try {
+      await fs.mkdir(IMAGE_CATALOGS_ROOT, { recursive: true });
+      const assembledPath = resolveConfinedChunkPath(session, 'upload_blob');
+      const outStream = createWriteStream(assembledPath);
+      try {
+        for (let i = 0; i < session.totalChunks; i += 1) {
+          const partPath = resolveConfinedChunkPath(
+            session,
+            `chunk_${String(i).padStart(6, '0')}.part`
+          );
+          await pipeline(createReadStream(partPath), outStream, { end: false });
+          await fs.rm(partPath, { force: true }).catch(() => {});
+        }
+        await new Promise<void>((resolve, reject) => {
+          outStream.once('error', reject);
+          outStream.once('finish', () => resolve());
+          outStream.end();
+        });
+      } catch (err) {
+        outStream.destroy();
+        throw err;
+      }
+
+      const st = await fs.stat(assembledPath);
+      if (st.size !== session.totalSize) {
+        res.status(500).json({
+          error: `Assembled archive size mismatch (${st.size} vs expected ${session.totalSize}).`,
+        });
+        return;
+      }
+
+      const installed = await runSafeCatalogUnpack(
+        assembledPath,
+        session.origFilename,
+        session.mergeIntoCatalogId
+      );
+      res.status(201).json({ catalog: installed });
+    } catch (err) {
+      const formatted = formatUnpackError(err);
+      res.status(formatted.status).json({ error: formatted.error });
+    } finally {
+      await cleanupChunkSession(uploadId);
+    }
+  });
+
+  app.delete('/api/image-catalogs/upload-chunked/:uploadId', async (req, res) => {
+    const uploadId = String(req.params.uploadId || '').trim();
+    if (!SAFE_CHUNK_UPLOAD_ID_RE.test(uploadId)) {
+      res.status(400).json({ error: 'Invalid upload_id.' });
+      return;
+    }
+    const existed = chunkUploadSessions.has(uploadId);
+    await cleanupChunkSession(uploadId);
+    res.status(200).json({ ok: true, removed: existed });
   });
 
   app.post(

@@ -1001,7 +1001,7 @@ def main(argv=None):
                 for _fn in sorted(_fns):
                     _full = os.path.join(_dp, _fn)
                     _ext = os.path.splitext(_fn)[1].lower()
-                    if _ext not in (".json", ".co", ".hsaco", ".htr", ".txt", ".md"):
+                    if _ext not in (".json", ".jsonl", ".co", ".hsaco", ".htr", ".htrb", ".txt", ".md", ".csv", ".log"):
                         continue
                     _arc = os.path.relpath(_full, src_root).replace(os.sep, "/")
                     _tf.add(_full, arcname=_arc, recursive=False)

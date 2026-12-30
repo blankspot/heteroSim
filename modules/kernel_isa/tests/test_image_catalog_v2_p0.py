@@ -74,19 +74,22 @@ class TestImageCatalogV2P0(unittest.TestCase):
                 ("image_catalog.json", cat_bytes, "file"),
                 ("co/sample.htrb", b"HTRB\x01\x00\x00\x00", "file"),
                 ("dryrun/sglang_srt_src.tar.gz", b"\x1f\x8b\x08\x00fakegz", "file"),
+                ("dryrun/unified_probe_raw/unified_cpp.jsonl", b'{"event":"hipLaunchKernel","kernel":"k0"}\n', "file"),
             ])
             dest_ok = os.path.join(tmp, "ok")
             extracted = safe_extract_archive(good_tar, dest_ok)
-            self.assertGreaterEqual(len(extracted), 3)
+            self.assertGreaterEqual(len(extracted), 4)
             self.assertTrue(os.path.isfile(os.path.join(dest_ok, "co", "sample.htrb")))
             self.assertTrue(os.path.isfile(os.path.join(dest_ok, "dryrun", "sglang_srt_src.tar.gz")))
+            self.assertTrue(os.path.isfile(os.path.join(dest_ok, "dryrun", "unified_probe_raw", "unified_cpp.jsonl")))
 
-            # Rejected cases: .., absolute path, symlink, .sh, .so, .gz outside dryrun/
+            # Rejected cases: .., absolute path, symlink, .sh, .so, .py, .gz outside dryrun/
             bad_cases = [
                 ("dotdot", [("../escape.json", b"{}", "file")]),
                 ("abs", [("/etc/passwd.json", b"{}", "file")]),
                 ("symlink", [("co/link.co", b"/tmp/target", "symlink")]),
                 ("shell", [("run.sh", b"#!/bin/sh\n", "file")]),
+                ("python", [("dryrun/probe.py", b"print(1)\n", "file")]),
                 ("shared_obj", [("co/evil.so", b"\x7fELF", "file")]),
                 ("gz_outside_dryrun", [("co/archive.tar.gz", b"\x1f\x8b", "file")]),
             ]

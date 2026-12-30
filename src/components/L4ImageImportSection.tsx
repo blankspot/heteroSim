@@ -238,7 +238,7 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
             {'离线 Docker 镜像导入与算子覆盖校验'}
           </h3>
           <p className="text-[11px] text-slate-500 mt-0.5">
-            {'导入或选择镜像后，「公开基准配置文件」将默认自动与镜像框架及架构保持一致。'}
+            {'导入或选择镜像后，「公开基准配置文件」将默认自动与镜像框架及架构保持一致；大于 30 MB 自动按 30 MB 分片上传（最大 2 GB）。'}
           </p>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -575,11 +575,15 @@ export const L4ImageImportSection: React.FC<L4ImageImportSectionProps> = ({
 
       {uploading && uploadProgress && (
         <div className="space-y-1">
-          <div className="flex items-center justify-between text-[11px] font-mono text-slate-600">
+          <div className="flex items-center justify-between text-[11px] font-mono text-slate-600 tabular-nums">
             <span>
-              {uploadProgress.phase === 'unpacking'
-                ? '正在安全解包并索引离线资产包...'
-                : `${formatUploadMb(uploadProgress.loaded)} / ${formatUploadMb(uploadProgress.total)} (${uploadProgress.pct}%)`}
+              {uploadProgress.phase === 'merging'
+                ? `正在合并 ${uploadProgress.totalChunks ?? 1} 个分片并安全解包索引...`
+                : uploadProgress.phase === 'unpacking'
+                  ? '正在安全解包并索引离线资产包...'
+                  : uploadProgress.totalChunks && uploadProgress.totalChunks > 1
+                    ? `分片上传中 (${uploadProgress.chunkIndex ?? 1}/${uploadProgress.totalChunks} · ${uploadProgress.chunkSizeMb ?? 30} MB/片) · ${formatUploadMb(uploadProgress.loaded)} / ${formatUploadMb(uploadProgress.total)}`
+                    : `${formatUploadMb(uploadProgress.loaded)} / ${formatUploadMb(uploadProgress.total)}`}
             </span>
             <span>{uploadProgress.pct}%</span>
           </div>
