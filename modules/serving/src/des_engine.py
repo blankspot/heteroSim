@@ -11,8 +11,11 @@ Faithfully models real SGLang & vLLM V1 serving runtime mechanics:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import heapq
+import inspect
 import math
+import os
 import random
 import time
 from array import array
@@ -60,6 +63,7 @@ class SingleNodeServingDES:
             parallel=parallel, num_gpus=int(gpu.get("num_gpus", 8)), profile=profile, model=model
         )
         self.parallel = self.topology["parallel"]
+        self.seed = seed
         self.rng = random.Random(seed)
         if hbm_budget:
             self.hbm_budget = dict(hbm_budget)
@@ -164,12 +168,290 @@ class SingleNodeServingDES:
             running.remove(req)
         waiting.insert(0, req)
 
+    def _prewarm_steady_state_caches(
+        self,
+        *,
+        mode,
+        concurrency,
+        qps,
+        num_requests,
+        isl,
+        osl,
+        prefix_hit_rate,
+        warmup_reqs,
+        workload_dist,
+        drain_tail,
+        progress_cb=None,
+    ):
+        """Run a fast (~40ms) analytic scout DES to discover steady-state lockstep buckets & step shapes,
+        then pre-warm both 8-GPU lockstep and single-GPU cycle caches in parallel using all host CPU/RAM.
+
+        Also attaches a calibrated analytic shadow oracle for throwaway warmup-only transient shapes
+        so warmup still warms KV/Prefix caches authentically without burning minutes on discarded shapes.
+        """
+        cache = getattr(self.oracle, "cache", None)
+        if (
+            cache is None
+            or getattr(cache, "oracle_mode", "fast") != "cycle"
+            or not hasattr(cache, "make_analytic_shadow")
+            or not hasattr(self.oracle, "peek_step_prewarm_spec")
+            or os.environ.get("HSIM_DISABLE_SCOUT_PREWARM", "") == "1"
+        ):
+            return
+
+        try:
+            shadow_cache = cache.make_analytic_shadow()
+            oracle_cls = type(self.oracle)
+            shadow_oracle = oracle_cls(
+                shadow_cache,
+                self.model,
+                self.gpu,
+                self.profile,
+                parallel=self.parallel,
+                mtp_k=getattr(self.oracle, "mtp_k", 0),
+                mtp_alpha=getattr(self.oracle, "mtp_alpha", 0.80),
+                exec_graph=getattr(self.oracle, "exec_graph", None),
+                topology=self.topology,
+                l2_warm_residency=bool(getattr(self.oracle, "l2_warm_residency", True)),
+                multi_stream_overlap=bool(getattr(self.oracle, "multi_stream_overlap", True)),
+                enable_l4_surrogate=False,
+            )
+        except Exception:
+            return
+
+        steady_step_jobs = {}   # memo_key -> (step_kwargs, shadow_step_ms)
+        steady_ls_jobs = {}     # (phase, tok_bucket) -> ls_kwargs
+        real_oracle = self.oracle
+
+        class _ScoutProxyOracle:
+            mtp_k = getattr(real_oracle, "mtp_k", 0)
+            mtp_alpha = getattr(real_oracle, "mtp_alpha", 0.80)
+            topology = getattr(real_oracle, "topology", None)
+            enable_l4_surrogate = False
+            accel_tier = "zero_loss"
+
+            @staticmethod
+            def eval_step(
+                dec_seqs,
+                dec_seqs_max_rank,
+                pf_tokens,
+                pf_tok_max_rank,
+                avg_dec_kv,
+                avg_pf_kv,
+                skew_factor=None,
+                rank_pf=None,
+                rank_dec=None,
+                is_warmup=False,
+            ):
+                res = shadow_oracle.eval_step(
+                    dec_seqs, dec_seqs_max_rank, pf_tokens, pf_tok_max_rank,
+                    avg_dec_kv, avg_pf_kv, skew_factor=skew_factor, rank_pf=rank_pf, rank_dec=rank_dec,
+                )
+                if not is_warmup:
+                    mk, ls_job = real_oracle.peek_step_prewarm_spec(
+                        dec_seqs, dec_seqs_max_rank, pf_tokens, pf_tok_max_rank,
+                        avg_dec_kv, avg_pf_kv, skew_factor=skew_factor, rank_pf=rank_pf, rank_dec=rank_dec,
+                    )
+                    if mk not in steady_step_jobs:
+                        steady_step_jobs[mk] = (
+                            {
+                                "dec_seqs": dec_seqs,
+                                "dec_seqs_max_rank": dec_seqs_max_rank,
+                                "pf_tokens": pf_tokens,
+                                "pf_tok_max_rank": pf_tok_max_rank,
+                                "avg_dec_kv": avg_dec_kv,
+                                "avg_pf_kv": avg_pf_kv,
+                                "skew_factor": skew_factor,
+                                "rank_pf": list(rank_pf) if rank_pf is not None else None,
+                                "rank_dec": list(rank_dec) if rank_dec is not None else None,
+                            },
+                            float(res.get("step_ms", 0.0) or 0.0),
+                        )
+                    if ls_job is not None:
+                        bkey = ls_job["bucket_key"]
+                        if bkey not in steady_ls_jobs:
+                            steady_ls_jobs[bkey] = ls_job["kwargs"]
+                return res
+
+        try:
+            scout_des = SingleNodeServingDES(
+                _ScoutProxyOracle(),
+                self.model,
+                self.gpu,
+                self.profile,
+                parallel=self.parallel,
+                seed=self.seed,
+                hbm_budget=self.hbm_budget,
+                topology=self.topology,
+            )
+            scout_des.run(
+                mode=mode,
+                concurrency=concurrency,
+                qps=qps,
+                num_requests=num_requests,
+                isl=isl,
+                osl=osl,
+                prefix_hit_rate=prefix_hit_rate,
+                warmup_reqs=warmup_reqs,
+                workload_dist=workload_dist,
+                progress_cb=None,
+                drain_tail=drain_tail,
+                _is_scout=True,
+            )
+        except Exception:
+            return
+
+        plan = getattr(cache, "resource_plan", None)
+        ls_workers = max(1, int(getattr(plan, "lockstep_workers", 1) or 1))
+        ls_threads_conc = max(1, int(getattr(plan, "lockstep_threads", getattr(cache, "comm_threads", 4)) or 4))
+        ls_threads_solo = max(ls_threads_conc, int(getattr(plan, "lockstep_solo_threads", ls_threads_conc) or ls_threads_conc))
+        batch_workers = max(1, int(getattr(plan, "batch_worker_concurrency", getattr(cache, "max_concurrent_sims", 1)) or 1))
+
+        def _notify_prewarm(phase_stage: str, done_n: int, tot_n: int, step_kind: str = "Decode"):
+            if progress_cb is None:
+                return
+            frac = 0.01 + 0.04 * (float(done_n) / float(max(1, tot_n)))
+            try:
+                progress_cb(
+                    frac,
+                    0,
+                    {
+                        "phase_stage": phase_stage,
+                        "step_kind": step_kind,
+                        "custom_ctx": f"{phase_stage} · {int(done_n)}/{int(tot_n)}",
+                        "pf_tok_max_rank": 0,
+                        "pf_tokens_step": 0,
+                        "dec_seqs_step": 0,
+                        "dec_seqs_max_rank": 0,
+                        "completed": int(done_n),
+                        "target_completed": int(tot_n),
+                        "running": int(concurrency),
+                    },
+                )
+            except Exception:
+                pass
+
+        # Phase B1: Parallel 8-GPU lockstep pre-warming (largest token buckets first = LPT schedule)
+        if steady_ls_jobs and hasattr(cache, "eval_lockstep_layer_closed_loop"):
+            ls_list = sorted(
+                steady_ls_jobs.items(),
+                key=lambda kv: (-int(kv[0][1]), 0 if kv[0][0] == "prefill" else 1),
+            )
+            eff_ls_workers = min(ls_workers, len(ls_list))
+            eff_ls_threads = ls_threads_solo if eff_ls_workers <= 1 else ls_threads_conc
+            _notify_prewarm(f"并行预热多卡锁步 ({eff_ls_workers}路×{eff_ls_threads}线程)", 0, len(ls_list), "Prefill")
+            if eff_ls_workers > 1:
+                done_ls = 0
+                with ThreadPoolExecutor(max_workers=eff_ls_workers) as pool:
+                    futs = [
+                        pool.submit(
+                            cache.eval_lockstep_layer_closed_loop,
+                            threads_override=eff_ls_threads,
+                            **kw,
+                        )
+                        for _, kw in ls_list
+                    ]
+                    for fut in as_completed(futs):
+                        fut.result()
+                        done_ls += 1
+                        _notify_prewarm(
+                            f"并行预热多卡锁步 ({eff_ls_workers}路×{eff_ls_threads}线程)",
+                            done_ls,
+                            len(ls_list),
+                            "Prefill",
+                        )
+            else:
+                for idx_l, (_, kw) in enumerate(ls_list, 1):
+                    cache.eval_lockstep_layer_closed_loop(threads_override=eff_ls_threads, **kw)
+                    _notify_prewarm(f"预热多卡锁步 ({eff_ls_threads}线程)", idx_l, len(ls_list), "Prefill")
+
+        # Phase B2: Parallel single-GPU steady-state step & `.co` pre-warming (T=1 across batch_workers)
+        # Skip step pre-warm when L4 surrogate is active so surrogate maintains its own audit budget.
+        ratios = []
+        if steady_step_jobs and not bool(getattr(self.oracle, "enable_l4_surrogate", False)):
+            with self.oracle._memo_lock:
+                uncached_steps = [
+                    (mk, kw, sh_ms)
+                    for mk, (kw, sh_ms) in steady_step_jobs.items()
+                    if mk not in self.oracle.step_memo
+                ]
+            # Longest-Processing-Time first: prefill & largest batch shapes start immediately
+            uncached_steps.sort(
+                key=lambda item: (
+                    -int(item[1].get("pf_tokens", 0) or 0),
+                    -int(item[1].get("dec_seqs", 0) or 0),
+                    -float(item[1].get("avg_dec_kv", 0.0) or 0.0),
+                )
+            )
+            eff_bw = min(batch_workers, len(uncached_steps)) if uncached_steps else 0
+            if eff_bw > 0:
+                _notify_prewarm(f"并行预热稳态算子 ({eff_bw}路)", 0, len(uncached_steps), "Decode")
+
+                def _eval_one_step(item):
+                    _mk, kw, sh_ms = item
+                    if hasattr(cache, "batch_prewarm_context"):
+                        with cache.batch_prewarm_context(threads_override=1):
+                            res = self.oracle.eval_step(**kw)
+                    else:
+                        res = self.oracle.eval_step(**kw)
+                    c_ms = float(res.get("step_ms", 0.0) or 0.0)
+                    if c_ms > 0.0 and sh_ms > 0.0:
+                        return c_ms / sh_ms
+                    return None
+
+                if eff_bw > 1:
+                    done_st = 0
+                    with ThreadPoolExecutor(max_workers=eff_bw) as pool:
+                        futs = [pool.submit(_eval_one_step, it) for it in uncached_steps]
+                        for fut in as_completed(futs):
+                            r_val = fut.result()
+                            if r_val is not None:
+                                ratios.append(r_val)
+                            done_st += 1
+                            if done_st == len(uncached_steps) or (done_st % max(1, len(uncached_steps) // 8) == 0):
+                                _notify_prewarm(f"并行预热稳态算子 ({eff_bw}路)", done_st, len(uncached_steps), "Decode")
+                else:
+                    for idx_s, it in enumerate(uncached_steps, 1):
+                        r_val = _eval_one_step(it)
+                        if r_val is not None:
+                            ratios.append(r_val)
+                        _notify_prewarm("预热稳态算子", idx_s, len(uncached_steps), "Decode")
+
+        # Calibrate warmup analytic shadow from pre-warmed steady-state cycle/analytic ratio
+        if hasattr(self.oracle, "set_warmup_shadow"):
+            if ratios:
+                ratios.sort()
+                med_ratio = ratios[len(ratios) // 2]
+            else:
+                med_ratio = 1.0
+            self.oracle.set_warmup_shadow(shadow_oracle, time_scale=med_ratio)
+
+        if hasattr(cache, "save_cache"):
+            try:
+                cache.save_cache()
+            except Exception:
+                pass
+
     def run(self, mode="closed-loop", concurrency=16, qps=2.0, num_requests=48,
             isl=8192, osl=1024, prefix_hit_rate=0.0, warmup_reqs=None, workload_dist="inferencex",
-            progress_cb=None, drain_tail=False):
+            progress_cb=None, drain_tail=False, _is_scout=False):
         """
         Run single-node serving DES and return detailed framework-level metrics.
         """
+        if not _is_scout:
+            self._prewarm_steady_state_caches(
+                mode=mode,
+                concurrency=concurrency,
+                qps=qps,
+                num_requests=num_requests,
+                isl=isl,
+                osl=osl,
+                prefix_hit_rate=prefix_hit_rate,
+                warmup_reqs=warmup_reqs,
+                workload_dist=workload_dist,
+                drain_tail=drain_tail,
+                progress_cb=progress_cb,
+            )
         dp_ranks = max(1, int(self.hbm_budget["dp_ranks"]))
         block_size = max(1, int(self.profile.get("kv_block_size", 1)))
         high_watermark = float(self.profile.get("kv_high_watermark", 0.95))
@@ -289,6 +571,9 @@ class SingleNodeServingDES:
 
         t_now = 0.0
         steps = 0
+        warmup_steps = 0
+        steady_steps = 0
+        drain_steps = 0
         graph_steps = 0
         piecewise_steps = 0
         mixed_steps = 0
@@ -307,9 +592,16 @@ class SingleNodeServingDES:
         active_exp_sum = 0.0
         moe_skew_sum = 0.0
 
+        # Check once whether oracle.eval_step accepts `is_warmup` (preserves compatibility with mocks)
+        try:
+            _eval_supports_warmup = "is_warmup" in inspect.signature(self.oracle.eval_step).parameters
+        except (TypeError, ValueError):
+            _eval_supports_warmup = False
+
         # True steady-state measurement window [win_start_ms, win_end_ms]
         win_start_ms = 0.0 if warmup_reqs <= 0 else None
         win_end_ms = None
+        steady_kv_stats = None
         win_out_tokens = 0
         win_in_tokens = 0
         win_completed = []
@@ -402,9 +694,12 @@ class SingleNodeServingDES:
                 else:
                     break
 
-            # Open steady-state measurement window once warmup completions have settled
+            # Open steady-state measurement window once warmup completions have settled.
+            # Snapshot KV reporting counters/peaks here so warmup is excluded from final metrics
+            # while 100% of live KV/Prefix cache residency & eviction state stays intact!
             if win_start_ms is None and len(completed) >= warmup_reqs:
                 win_start_ms = t_now
+                kv_cluster.reset_stats_for_window()
 
             # Order waiting queue (LPM vs FCFS; preempted requests keep priority at front)
             if waiting_dirty and queue_policy == "lpm" and len(waiting) > 1:
@@ -598,7 +893,9 @@ class SingleNodeServingDES:
                     continue
                 break
 
-            if dp_ranks > 1:
+            in_steady_window = (win_start_ms is not None and win_end_ms is None)
+
+            if in_steady_window and dp_ranks > 1:
                 rank_tot = [rank_pf[d] + rank_dec[d] for d in range(dp_ranks)]
                 avg_r = sum(rank_tot) / float(dp_ranks)
                 if avg_r > 0:
@@ -621,55 +918,78 @@ class SingleNodeServingDES:
                 dec_max_r=dec_seqs_max_rank,
                 force=(steps == 0),
             )
-            step_info = self.oracle.eval_step(
-                dec_seqs=dec_seqs_step,
-                dec_seqs_max_rank=dec_seqs_max_rank,
-                pf_tokens=pf_tokens_step,
-                pf_tok_max_rank=pf_tok_max_rank,
-                avg_dec_kv=avg_dec_kv,
-                avg_pf_kv=avg_pf_kv,
-                skew_factor=skew,
-                rank_pf=rank_pf,
-                rank_dec=rank_dec,
-            )
+            if _eval_supports_warmup:
+                step_info = self.oracle.eval_step(
+                    dec_seqs=dec_seqs_step,
+                    dec_seqs_max_rank=dec_seqs_max_rank,
+                    pf_tokens=pf_tokens_step,
+                    pf_tok_max_rank=pf_tok_max_rank,
+                    avg_dec_kv=avg_dec_kv,
+                    avg_pf_kv=avg_pf_kv,
+                    skew_factor=skew,
+                    rank_pf=rank_pf,
+                    rank_dec=rank_dec,
+                    is_warmup=(not in_steady_window),
+                )
+            else:
+                step_info = self.oracle.eval_step(
+                    dec_seqs=dec_seqs_step,
+                    dec_seqs_max_rank=dec_seqs_max_rank,
+                    pf_tokens=pf_tokens_step,
+                    pf_tok_max_rank=pf_tok_max_rank,
+                    avg_dec_kv=avg_dec_kv,
+                    avg_pf_kv=avg_pf_kv,
+                    skew_factor=skew,
+                    rank_pf=rank_pf,
+                    rank_dec=rank_dec,
+                )
 
             dt_ms = step_info["step_ms"]
             if eplb_enabled and steps > 0 and (steps % eplb_interval == 0):
                 dt_ms += eplb_overhead_ms
-                eplb_rebalances += 1
+                if in_steady_window:
+                    eplb_rebalances += 1
 
             t_now += dt_ms
             no_progress_steps = 0
-            in_steady_window = (win_start_ms is not None and win_end_ms is None)
+            steps += 1
+            if win_start_ms is None:
+                warmup_steps += 1
+            elif win_end_ms is None:
+                steady_steps += 1
+            else:
+                drain_steps += 1
+
+            # Accumulate all statistical step metrics strictly inside the steady-state window
+            # (warmup and drain-tail steps still evolve live KV/Prefix caches & queues).
             if in_steady_window:
                 steady_conc_time_sum += len(running_map) * dt_ms
                 steady_time_sum += dt_ms
-            steps += 1
-            if len(running_map) > max_active_seqs:
-                max_active_seqs = len(running_map)
-            total_step_gpu_ms += step_info["gpu_ms"]
-            total_step_comm_ms += step_info["comm_ms"]
-            total_dp_sync_ms += step_info.get("dp_sync_ms", 0.0)
-            active_exp_sum += step_info["active_exp_local"]
-            moe_skew_sum += float(step_info.get("moe_straggler_skew", 1.0))
-            if step_info["graph_mode"] == "full_graph":
-                graph_steps += 1
-            elif step_info["graph_mode"] == "piecewise":
-                piecewise_steps += 1
-            if "graph_replay" in step_info or "eager_fallback" in step_info:
-                has_graph_launch_stats = True
-                if step_info.get("graph_replay"):
-                    graph_replay_steps += 1
-                if step_info.get("eager_fallback"):
-                    eager_fallback_steps += 1
-            if dec_seqs_step > 0 and pf_tokens_step > 0:
-                mixed_steps += 1
-            if step_info["host_bound"]:
-                host_bound_steps += 1
-            if step_info.get("spec_disabled_by_bs"):
-                spec_disabled_steps += 1
-            if step_info.get("tbo_active"):
-                tbo_active_steps += 1
+                if len(running_map) > max_active_seqs:
+                    max_active_seqs = len(running_map)
+                total_step_gpu_ms += step_info["gpu_ms"]
+                total_step_comm_ms += step_info["comm_ms"]
+                total_dp_sync_ms += step_info.get("dp_sync_ms", 0.0)
+                active_exp_sum += step_info["active_exp_local"]
+                moe_skew_sum += float(step_info.get("moe_straggler_skew", 1.0))
+                if step_info["graph_mode"] == "full_graph":
+                    graph_steps += 1
+                elif step_info["graph_mode"] == "piecewise":
+                    piecewise_steps += 1
+                if "graph_replay" in step_info or "eager_fallback" in step_info:
+                    has_graph_launch_stats = True
+                    if step_info.get("graph_replay"):
+                        graph_replay_steps += 1
+                    if step_info.get("eager_fallback"):
+                        eager_fallback_steps += 1
+                if dec_seqs_step > 0 and pf_tokens_step > 0:
+                    mixed_steps += 1
+                if step_info["host_bound"]:
+                    host_bound_steps += 1
+                if step_info.get("spec_disabled_by_bs"):
+                    spec_disabled_steps += 1
+                if step_info.get("tbo_active"):
+                    tbo_active_steps += 1
 
             # 3. Advance prefill / recompute requests
             for req, ch in scheduled_prefills:
@@ -677,7 +997,8 @@ class SingleNodeServingDES:
                 req.prefilled_tokens += ch
                 if is_recompute:
                     req.recomputed_tokens += ch
-                    total_recomputed_tokens += ch
+                    if in_steady_window:
+                        total_recomputed_tokens += ch
                 if req.is_prefill_done:
                     if not req.input_counted:
                         # First-time prefill completion: emits token #1 & records TTFT
@@ -700,7 +1021,7 @@ class SingleNodeServingDES:
                 acc = self._sample_mtp_accepted(step_info["use_mtp"])
                 rem = req.osl - req.generated_tokens
                 emit = min(acc, rem)
-                if emit > 0 and req.last_token_ms >= 0:
+                if in_steady_window and emit > 0 and req.last_token_ms >= 0:
                     per_tok_itl = (t_now - req.last_token_ms) / float(emit)
                     for _ in range(emit):
                         req.itl_samples_ms.append(per_tok_itl)
@@ -749,10 +1070,12 @@ class SingleNodeServingDES:
                     )
                 ):
                     win_end_ms = t_now
+                    steady_kv_stats = kv_cluster.snapshot_stats()
 
             if not drain_tail and mode == "closed-loop" and len(completed) >= target_completed:
                 if win_end_ms is None:
                     win_end_ms = t_now
+                    steady_kv_stats = kv_cluster.snapshot_stats()
                 break
 
             _emit_des_progress(
@@ -772,7 +1095,8 @@ class SingleNodeServingDES:
         if not meas:
             meas = completed
 
-        ttfts = [r.first_token_ms - r.arrival_ms for r in meas if r.first_token_ms >= 0]
+        ttfts_steady = [r.first_token_ms - r.arrival_ms for r in meas if r.first_token_ms >= win_start_ms]
+        ttfts = ttfts_steady if ttfts_steady else [r.first_token_ms - r.arrival_ms for r in meas if r.first_token_ms >= 0]
         _max_itl_samples = 2_000_000
         itl_sum = 0.0
         itl_count = 0
@@ -798,7 +1122,9 @@ class SingleNodeServingDES:
                 if start_off < n:
                     all_itls.extend(buf[start_off::stride])
                 pos += n
-        e2es = [r.finish_ms - r.arrival_ms for r in meas if r.finish_ms >= 0]
+        e2es_steady = [r.finish_ms - r.arrival_ms for r in meas if r.finish_ms >= 0 and r.arrival_ms >= win_start_ms]
+        e2es = e2es_steady if e2es_steady else [r.finish_ms - r.arrival_ms for r in meas if r.finish_ms >= 0]
+        stat_steps = max(1, steady_steps)
 
         mean_itl = (itl_sum / itl_count) if itl_count else 0.0
         interactivity = (1000.0 / mean_itl) if mean_itl > 0 else 0.0
@@ -827,6 +1153,7 @@ class SingleNodeServingDES:
             for _ in range(steps_mtp):
                 p_stay *= eff_a
                 exp_mtp += p_stay
+        kv_stats = steady_kv_stats if steady_kv_stats is not None else kv_cluster.snapshot_stats()
         out = {
             "framework": self.profile["framework"],
             "workload_mode": workload_mode,
@@ -840,6 +1167,9 @@ class SingleNodeServingDES:
             "eff_concurrency": round(eff_conc, 3),
             "measured_reqs": len(meas),
             "steps": steps,
+            "steady_steps": steady_steps,
+            "warmup_steps": warmup_steps,
+            "drain_steps": drain_steps,
             "ttft_p50_ms": _percentile(ttfts, 50),
             "ttft_p90_ms": _percentile(ttfts, 90),
             "ttft_p99_ms": _percentile(ttfts, 99),
@@ -853,25 +1183,25 @@ class SingleNodeServingDES:
             "interactivity": interactivity,
             "out_tok_s_gpu": out_tok_s_gpu,
             "tot_tok_s_gpu": tot_tok_s_gpu,
-            "graph_hit_pct": 100.0 * graph_steps / max(1, steps),
-            "piecewise_pct": 100.0 * piecewise_steps / max(1, steps),
-            "mixed_step_pct": 100.0 * mixed_steps / max(1, steps),
-            "host_bound_pct": 100.0 * host_bound_steps / max(1, steps),
-            "spec_disabled_pct": 100.0 * spec_disabled_steps / max(1, steps),
-            "tbo_active_pct": 100.0 * tbo_active_steps / max(1, steps),
-            "preemptions": kv_cluster.preemptions,
+            "graph_hit_pct": 100.0 * graph_steps / stat_steps,
+            "piecewise_pct": 100.0 * piecewise_steps / stat_steps,
+            "mixed_step_pct": 100.0 * mixed_steps / stat_steps,
+            "host_bound_pct": 100.0 * host_bound_steps / stat_steps,
+            "spec_disabled_pct": 100.0 * spec_disabled_steps / stat_steps,
+            "tbo_active_pct": 100.0 * tbo_active_steps / stat_steps,
+            "preemptions": kv_stats["preemptions"],
             "recomputed_tokens": total_recomputed_tokens,
-            "kv_evictions": kv_cluster.evictions,
-            "prefix_eviction_misses": kv_cluster.eviction_misses,
-            "prefix_shared_blocks_peak": kv_cluster.peak_shared_blocks,
+            "kv_evictions": kv_stats["evictions"],
+            "prefix_eviction_misses": kv_stats["eviction_misses"],
+            "prefix_shared_blocks_peak": kv_stats["peak_shared_blocks"],
             "new_token_ratio_final": round(cur_new_tok_ratio, 3),
-            "peak_kv_pct": 100.0 * kv_cluster.peak_utilization,
-            "avg_peak_kv_pct": 100.0 * kv_cluster.avg_peak_utilization,
-            "dp_imbalance_ratio": (dp_imbalance_sum / max(1, steps)) if dp_ranks > 1 else 1.0,
+            "peak_kv_pct": 100.0 * kv_stats["peak_utilization"],
+            "avg_peak_kv_pct": 100.0 * kv_stats["avg_peak_utilization"],
+            "dp_imbalance_ratio": (dp_imbalance_sum / stat_steps) if dp_ranks > 1 else 1.0,
             "dp_sync_ms": round(total_dp_sync_ms, 3),
             "eplb_rebalances": eplb_rebalances,
-            "avg_active_exp": active_exp_sum / max(1, steps),
-            "moe_straggler_skew": round(moe_skew_sum / max(1, steps), 4),
+            "avg_active_exp": active_exp_sum / stat_steps,
+            "moe_straggler_skew": round(moe_skew_sum / stat_steps, 4),
             "avg_comm_share_pct": 100.0 * total_step_comm_ms / max(1e-6, total_step_gpu_ms),
             "hbm_budget": self.hbm_budget,
             "serving_mode": "cycle",

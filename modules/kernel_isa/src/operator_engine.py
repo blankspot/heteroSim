@@ -52,6 +52,7 @@ def create_operator_oracle(
     lockstep_comm_policy: Optional[Dict[str, Any]] = None,
     lockstep_comm_hints: Optional[Dict[str, Any]] = None,
     kernel_lock: Any = None,
+    persistent_cache: Any = None,
 ):
     """Instantiate Layer 2 OperatorOracle in either `cycle` or `fast` mode."""
     m = validate_mode(mode, "kernel_isa")
@@ -112,6 +113,7 @@ def create_operator_oracle(
         lockstep_comm_policy=lockstep_comm_policy,
         lockstep_comm_hints=lockstep_comm_hints,
         kernel_lock=kernel_lock,
+        persistent_cache=persistent_cache,
     )
 
 

@@ -811,7 +811,7 @@ class Sim {
       if (prof_en) tp0 = ProfClk::now();
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(guided)
 #endif
       for (int x = 0; x < nx; ++x) run_window(x, cycle, end);
       drain_sdma_evs();
@@ -1663,7 +1663,7 @@ class Sim {
       const uint32_t end = cycle + step;
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(guided)
 #endif
       for (int x = 0; x < nx; ++x) run_window(x, cycle, end);
       drain_sdma_evs();
@@ -2238,7 +2238,7 @@ class Sim {
       const uint32_t end = cycle + step;
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(guided)
 #endif
       for (int x = 0; x < nx; ++x) run_window(x, cycle, end);
       drain_sdma_evs();

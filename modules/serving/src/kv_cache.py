@@ -225,6 +225,14 @@ class KVCachePool:
     def has_cached_prefix(self, prefix_group):
         return prefix_group in self._prefix_entries
 
+    def reset_stats_for_window(self):
+        """Reset reporting counters/peaks at steady-state window open while keeping live cache intact."""
+        self.preemptions = 0
+        self.evictions = 0
+        self.eviction_misses = 0
+        self.peak_used_blocks = self.used_blocks
+        self.peak_shared_blocks = self.shared_blocks
+
 
 class DPClusterKVCache:
     """Manages per-DP-rank KVCachePools so per-rank fragmentation, shared prefixes & imbalance are faithfully captured."""
@@ -269,6 +277,22 @@ class DPClusterKVCache:
 
     def record_preemption(self, req):
         self.pool(req.dp_rank).preemptions += 1
+
+    def reset_stats_for_window(self):
+        """Reset reporting counters/peaks at steady-state window open while preserving live KV/prefix state."""
+        for p in self.pools:
+            p.reset_stats_for_window()
+
+    def snapshot_stats(self):
+        """Capture reporting counters/peaks at steady-state window close so drain-tail never pollutes them."""
+        return {
+            "preemptions": self.preemptions,
+            "evictions": self.evictions,
+            "eviction_misses": self.eviction_misses,
+            "peak_utilization": self.peak_utilization,
+            "avg_peak_utilization": self.avg_peak_utilization,
+            "peak_shared_blocks": self.peak_shared_blocks,
+        }
 
     @property
     def preemptions(self):

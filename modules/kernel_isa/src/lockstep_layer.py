@@ -2164,9 +2164,22 @@ def lift_real_co_for_lockstep(
         "transport_binding": "xgmi_plus_rdma_bulk" if is_multinode else "xgmi_intranode",
     }
 
-    # Unclamped full-payload cache lines per WG-wave per peer
+    # Steady-state bulk payload sampling for large prefill collectives (> 64 MiB/rank when not full_grid):
+    # 64 MiB/rank (512 MiB across 8 GPUs) exceeds the xGMI bandwidth-delay product by >1,000x,
+    # fully saturating all XCD->IOD queues, credit flow-control, routing skew, and causal barriers
+    # while avoiding 400s+ redundant steady-state flit loops at tok=4096/8192.
+    _COMM_STEADY_SAMPLE_BYTES = 64 * 1024 * 1024
+    raw_payload_b = max(LINE_BYTES, int(payload_bytes_per_rank))
+    if (not full_grid) and raw_payload_b > _COMM_STEADY_SAMPLE_BYTES:
+        sim_payload_b = _COMM_STEADY_SAMPLE_BYTES
+        comm_payload_scale = float(raw_payload_b) / float(sim_payload_b)
+    else:
+        sim_payload_b = raw_payload_b
+        comm_payload_scale = 1.0
+
+    # Cache lines per WG-wave per peer for the simulated steady-state payload
     avg_ctas = max(1, max(ctas_by_rank))
-    total_lines_per_rank = max(R - 1, int(math.ceil(max(LINE_BYTES, int(payload_bytes_per_rank)) / float(LINE_BYTES))))
+    total_lines_per_rank = max(R - 1, int(math.ceil(float(sim_payload_b) / float(LINE_BYTES))))
     lines_per_wg_peer = max(1, int(math.ceil(total_lines_per_rank / float(max(1, avg_ctas * (R - 1))))))
     # Cap single-instruction nlines to 64 (repeat loop if needed) so VMEM MSHR & burst modeling stays physical
     per_inst_lines = min(32, lines_per_wg_peer)
@@ -2174,10 +2187,10 @@ def lift_real_co_for_lockstep(
 
     # Template scaffold is opt-in by real comm_ir facts: in `parametric_real_co` mode
     # real `.co` data-plane peer ops (selected by orthogonal pointer provenance, NEVER sc0/sc1!)
-    # are scaled in-place using CFG-branch-aware dynamic wave bytes to conserve 100% of payload_bytes_per_rank.
+    # are scaled in-place using CFG-branch-aware dynamic wave bytes to conserve 100% of sim_payload_b.
     tp = resolve_template_payload_policy(
         comm_ir=comm_ir if isinstance(comm_ir, dict) else None,
-        payload_bytes_per_rank=int(payload_bytes_per_rank),
+        payload_bytes_per_rank=int(sim_payload_b),
         num_peers=max(1, R - 1),
         grid_ctas_per_rank=avg_ctas,
         waves_per_cta=eff_waves,
@@ -2781,6 +2794,9 @@ def lift_real_co_for_lockstep(
         "full_grid": bool(full_grid),
         "waves_per_cta": eff_waves,
         "payload_bytes_per_rank": int(payload_bytes_per_rank),
+        "sim_payload_bytes_per_rank": int(sim_payload_b),
+        "comm_payload_scale": round(comm_payload_scale, 4),
+        "k_tile_scale": round(comm_payload_scale, 4) if comm_payload_scale > 1.001 else float(eff_k_tile_scale or 1.0),
         "region_headers_fallback": bool(_comm_region_disclosures),
         "region_headers_count": len(_comm_region_lines),
         "vgprs": vgprs,
@@ -5093,6 +5109,7 @@ def summarize_lockstep_engine_output(
     max_arrival_skew_us = 0.0
     max_finish_skew_us = 0.0
     total_event_wait_cycles = 0
+    scaled_comm_added_us = 0.0
 
     for k_idx, kmeta in enumerate(kernels):
         k_recs = sorted(by_k.get(k_idx, []), key=lambda r: int(r.get("gpu_id", 0)))
@@ -5131,9 +5148,25 @@ def summarize_lockstep_engine_output(
         lm = lifted_meta[k_idx] if k_idx < len(lifted_meta) else {}
         role_s = str(kmeta.get("role", "compute"))
         payload_rank_b = int(lm.get("payload_bytes_per_rank", 0))
+        comm_sc = max(1.0, float(lm.get("comm_payload_scale", 1.0) or 1.0)) if role_s == "comm" else 1.0
+
+        def _scale_comm_dur(raw_d: float) -> float:
+            if comm_sc <= 1.001 or raw_d <= 0.0:
+                return raw_d
+            # Keep fixed barrier/kernel launch overhead (~25 us) unscaled; scale bandwidth-saturated payload
+            flr = min(raw_d, 25.0)
+            return flr + max(0.0, raw_d - flr) * comm_sc
+
+        scaled_durs = [_scale_comm_dur(d) for d in durs]
+        raw_max_dur = max(durs) if durs else 0.0
+        max_dur_v = max(scaled_durs) if scaled_durs else 0.0
+        min_dur_v = min(scaled_durs) if scaled_durs else 0.0
+        med_dur_v = sorted(scaled_durs)[len(scaled_durs) // 2] if scaled_durs else 0.0
+        if comm_sc > 1.001:
+            scaled_comm_added_us += max(0.0, max_dur_v - raw_max_dur)
+        tx_b_eff = int(round(tx_b * comm_sc)) if comm_sc > 1.001 else tx_b
         expected_tx_b = (num_gpus * payload_rank_b) if (role_s == "comm" and payload_rank_b > 0) else 0
-        wire_ratio = (float(tx_b) / float(expected_tx_b)) if (expected_tx_b > 0 and tx_b > 0) else None
-        max_dur_v = max(durs) if durs else 0.0
+        wire_ratio = (float(tx_b_eff) / float(expected_tx_b)) if (expected_tx_b > 0 and tx_b_eff > 0) else None
         implied_bw_gbps = (
             round((float(payload_rank_b) / 1e9) / (max_dur_v * 1e-6), 2)
             if (role_s == "comm" and payload_rank_b > 0 and max_dur_v > 0.0)
@@ -5157,15 +5190,15 @@ def summarize_lockstep_engine_output(
             "max_end_us": round(max(ends), 4),
             "finish_skew_us": round(fin_skew, 4),
             "finish_tail_us": round(fin_tail, 4),
-            "min_dur_us": round(min(durs), 4),
-            "median_dur_us": round(sorted(durs)[len(durs) // 2], 4),
-            "max_dur_us": round(max(durs), 4),
+            "min_dur_us": round(min_dur_v, 4),
+            "median_dur_us": round(med_dur_v, 4),
+            "max_dur_us": round(max_dur_v, 4),
             "l2_hit": l2_h,
             "ic_hit": ic_h,
             "hbm": hbm_c,
             "l2_mall_hit_rate_pct": round(100.0 * float(l2_h + ic_h) / float(mem_tot), 2),
             "remote_lines": rem_c,
-            "actual_tx_bytes": tx_b,
+            "actual_tx_bytes": tx_b_eff,
             "expected_tx_bytes": expected_tx_b,
             "wire_conservation_ratio": round(wire_ratio, 4) if wire_ratio is not None else None,
             "implied_per_rank_bw_gbps": implied_bw_gbps,
@@ -5177,6 +5210,7 @@ def summarize_lockstep_engine_output(
             "lifted_spin_waits": int(lm.get("lifted_spin_waits", 0)),
             "mem_attribution": lm.get("mem_attribution"),
             "payload_bytes_per_rank": payload_rank_b,
+            "comm_payload_scale": round(comm_sc, 4),
             "comm_pattern": str(lm.get("comm_pattern", "") or ""),
             "comm_pattern_family": str(lm.get("comm_pattern_family", "") or ""),
             "megamoe_fused": bool(lm.get("megamoe_fused", False)),
@@ -5236,7 +5270,8 @@ def summarize_lockstep_engine_output(
         "freq_ghz": float(engine_out.get("freq_ghz", 2.1)),
         "effective_freq_ghz": freq,
         "total_cycles": int(engine_out.get("total_cycles", 0)),
-        "total_us": round(float(engine_out.get("total_us", 0.0)), 4),
+        "total_us": round(float(engine_out.get("total_us", 0.0)) + scaled_comm_added_us, 4),
+        "total_us_raw_sim": round(float(engine_out.get("total_us", 0.0)), 4),
         "host_ms": round(float(engine_out.get("host_ms", 0.0)), 2),
         "max_arrival_skew_us": round(max_arrival_skew_us, 4),
         "max_finish_skew_us": round(max_finish_skew_us, 4),

@@ -878,6 +878,27 @@ class HeteroSimOrchestrator:
         except Exception:
             ls_comm_hints = {}
         ls_comm_hints["kernel_lock"] = kernel_lock_table
+        # Enable persistent SQLite WAL cache by default for cycle runs (covers both single-op L1
+        # and 8-GPU lockstep results across runs; opt-out via HSIM_PERSISTENT_CACHE=0).
+        _pc_obj = None
+        if modes.kernel_isa == "cycle" and os.environ.get("HSIM_PERSISTENT_CACHE", "1").strip().lower() not in (
+            "0", "false", "off", "no",
+        ):
+            _pc_dir = os.environ.get("HSIM_PERSISTENT_CACHE_DIR", "").strip()
+            if not _pc_dir:
+                if cfg.cache_json:
+                    _cj_abs = os.path.abspath(cfg.cache_json)
+                    if os.path.basename(_cj_abs) == "heterosim_web_oracle_cache.json":
+                        _pc_dir = os.path.join(REPO_ROOT, "runs", ".hsim_persistent_cache")
+                    else:
+                        _pc_dir = os.path.join(os.path.dirname(_cj_abs), ".hsim_persistent_cache")
+                else:
+                    _pc_dir = os.path.join(REPO_ROOT, "runs", ".hsim_persistent_cache")
+            try:
+                from modules.kernel_isa.src.persistent_cache import PersistentSimCache
+                _pc_obj = PersistentSimCache(cache_dir=_pc_dir)
+            except Exception:
+                _pc_obj = None
         oracle = create_operator_oracle(
             mode=modes.kernel_isa,
             microarch_mode=modes.microarch,
@@ -908,6 +929,7 @@ class HeteroSimOrchestrator:
             lockstep_comm_policy=ls_comm_policy,
             lockstep_comm_hints=ls_comm_hints,
             kernel_lock=kernel_lock_table,
+            persistent_cache=_pc_obj,
         )
         # Apply L2/L1 subjective performance tuning overrides directly to oracle
         if _st:

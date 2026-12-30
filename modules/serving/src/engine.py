@@ -304,20 +304,24 @@ def run_serving_simulation(
                 pt_pct = round(12.0 + 83.0 * f_clamped, 1)
                 ov_pct = round(15.0 + 73.0 * ((completed_counter[0] + f_clamped) / float(total_points)), 1)
                 if isinstance(detail, dict):
-                    ph_stage = str(detail.get("phase_stage") or "稳态")
-                    sk = str(detail.get("step_kind") or "Decode")
-                    pf_max = int(detail.get("pf_tok_max_rank", 0) or 0)
-                    dec_seqs = int(detail.get("dec_seqs_step", 0) or 0)
-                    dec_max = int(detail.get("dec_seqs_max_rank", 0) or 0)
-                    comp = int(detail.get("completed", 0) or 0)
-                    tgt = int(detail.get("target_completed", 0) or 0)
-                    if sk == "Prefill":
-                        step_tag = f"Prefill ({pf_max} tok/卡)"
-                    elif sk == "Mixed":
-                        step_tag = f"Mixed (pf={pf_max}, dec={dec_max}/卡)"
+                    custom_ctx = str(detail.get("custom_ctx") or "").strip()
+                    if custom_ctx:
+                        ctx_str = custom_ctx
                     else:
-                        step_tag = f"Decode ({dec_seqs} seqs, {dec_max} seq/卡)"
-                    ctx_str = f"{ph_stage} · 步 {int(cur_steps)} · {step_tag} · 请求 {comp}/{tgt}"
+                        ph_stage = str(detail.get("phase_stage") or "稳态")
+                        sk = str(detail.get("step_kind") or "Decode")
+                        pf_max = int(detail.get("pf_tok_max_rank", 0) or 0)
+                        dec_seqs = int(detail.get("dec_seqs_step", 0) or 0)
+                        dec_max = int(detail.get("dec_seqs_max_rank", 0) or 0)
+                        comp = int(detail.get("completed", 0) or 0)
+                        tgt = int(detail.get("target_completed", 0) or 0)
+                        if sk == "Prefill":
+                            step_tag = f"Prefill ({pf_max} tok/卡)"
+                        elif sk == "Mixed":
+                            step_tag = f"Mixed (pf={pf_max}, dec={dec_max}/卡)"
+                        else:
+                            step_tag = f"Decode ({dec_seqs} seqs, {dec_max} seq/卡)"
+                        ctx_str = f"{ph_stage} · 步 {int(cur_steps)} · {step_tag} · 请求 {comp}/{tgt}"
                 else:
                     ctx_str = f"{graph_desc} · 步数 {int(cur_steps)}"
                 if hasattr(oracle, "set_progress_context") and callable(oracle.set_progress_context):
@@ -392,6 +396,12 @@ def run_serving_simulation(
         hbm_budget = pairs[0][1] if pairs else _make_engine().hbm_budget
         oracle_calls = step_oracle.oracle_calls
         oracle_hits = step_oracle.oracle_hits
+
+    if hasattr(oracle, "save_cache"):
+        try:
+            oracle.save_cache()
+        except Exception:
+            pass
 
     elapsed = time.perf_counter() - t0
 

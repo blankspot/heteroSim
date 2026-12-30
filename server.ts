@@ -1633,7 +1633,7 @@ async function createServer() {
     const enablePytorchDryrun = Boolean(body.enable_pytorch_dryrun);
     const accelTier: SimulationRequest['accel_tier'] =
       body.accel_tier === 'near_lossless' ? 'near_lossless' : 'zero_loss';
-    const persistentCacheEnabled = body.persistent_cache_enabled === true;
+    const persistentCacheEnabled = body.persistent_cache_enabled !== false;
     const imageCatalogResolved = resolveSafeImageCatalogDir(body.image_catalog_id);
     const manifestPath = sanitizeSafeText(body.manifest_path, 256);
     const cacheJsonOverride = sanitizeSafeText(body.cache_json, 256);
@@ -1856,6 +1856,8 @@ async function createServer() {
         const persistCacheDir = path.join(REPO_ROOT, 'runs', '.hsim_persistent_cache');
         await fs.mkdir(persistCacheDir, { recursive: true });
         childEnv.HSIM_PERSISTENT_CACHE_DIR = persistCacheDir;
+      } else {
+        childEnv.HSIM_PERSISTENT_CACHE = '0';
       }
 
       const effectiveCacheJson = cacheJsonOverride
@@ -3922,7 +3924,7 @@ async function createServer() {
     const accelTier: SimulationRequest['accel_tier'] =
       body.accel_tier === 'near_lossless' ? 'near_lossless' : 'zero_loss';
     const sglangSrc = sanitizeSafeText(body.sglang_src, 512);
-    const persistentCacheEnabled = body.persistent_cache_enabled === true;
+    const persistentCacheEnabled = body.persistent_cache_enabled !== false;
     const modesA = sanitizeModes(body.modes_a, {
       framework_graph: 'fast',
       kernel_isa: 'fast',
@@ -4014,6 +4016,8 @@ async function createServer() {
           const persistCacheDir = path.join(REPO_ROOT, 'runs', '.hsim_persistent_cache');
           await fs.mkdir(persistCacheDir, { recursive: true });
           compareEnv.HSIM_PERSISTENT_CACHE_DIR = persistCacheDir;
+        } else {
+          compareEnv.HSIM_PERSISTENT_CACHE = '0';
         }
 
         await runPythonStreamed(args, {
@@ -4303,36 +4307,46 @@ async function createServer() {
   // -------------------------------------------------------------------------
 
   app.get('/api/cache/oracle', async (_req, res) => {
+    const persistCacheDb = path.join(REPO_ROOT, 'runs', '.hsim_persistent_cache', 'hsim_l2_cache.sqlite3');
+    let jsonExists = false;
+    let entries = 0;
+    let sizeBytes = 0;
+    let updatedAtMs = 0;
     try {
       const st = await fs.stat(WEB_ORACLE_CACHE_JSON);
-      let entries = 0;
+      jsonExists = true;
+      sizeBytes += st.size;
+      updatedAtMs = Math.max(updatedAtMs, st.mtimeMs);
       try {
         const raw = await fs.readFile(WEB_ORACLE_CACHE_JSON, 'utf-8');
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
-          entries = Object.keys(parsed).length;
+          entries += Object.keys(parsed).length;
         }
       } catch {
-        entries = 0;
+        // ignore corrupt json count
       }
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        exists: true,
-        path: WEB_ORACLE_CACHE_JSON,
-        entries,
-        size_bytes: st.size,
-        updated_at: st.mtime.toISOString(),
-      });
     } catch {
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        exists: false,
-        path: WEB_ORACLE_CACHE_JSON,
-        entries: 0,
-        size_bytes: 0,
-        updated_at: null,
-      });
+      // json cache not present
     }
+    let sqliteExists = false;
+    try {
+      const stDb = await fs.stat(persistCacheDb);
+      sqliteExists = true;
+      sizeBytes += stDb.size;
+      updatedAtMs = Math.max(updatedAtMs, stDb.mtimeMs);
+    } catch {
+      // sqlite cache not present
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      exists: jsonExists || sqliteExists,
+      path: WEB_ORACLE_CACHE_JSON,
+      persistent_cache_path: persistCacheDb,
+      entries,
+      size_bytes: sizeBytes,
+      updated_at: updatedAtMs > 0 ? new Date(updatedAtMs).toISOString() : null,
+    });
   });
 
   app.post('/api/cache/oracle/clear', async (_req, res) => {
@@ -4357,6 +4371,9 @@ async function createServer() {
           await fs.rm(path.join(tmpDir, nm), { force: true }).catch(() => {});
         }
       }
+      // Also clear persistent SQLite WAL cache (single-op L1 + 8-GPU lockstep cache)
+      const persistCacheDir = path.join(REPO_ROOT, 'runs', '.hsim_persistent_cache');
+      await fs.rm(persistCacheDir, { recursive: true, force: true }).catch(() => {});
       res.json({
         cleared: true,
         removed_entries: removedEntries,

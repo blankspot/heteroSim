@@ -234,21 +234,30 @@ def test_dynamic_resource_planner_and_parallel_bit_exactness():
     # 1. Verify dynamic sizing across small containers to high-core/high-RAM workstations
     p_small = plan_simulation_resources(cpus_override=4, avail_mem_gb_override=3.2, total_mem_gb_override=4.0)
     assert p_small.worker_concurrency == 1 and p_small.threads_per_sim == 4, f"4c/4GB plan mismatch: {p_small}"
+    assert p_small.lockstep_workers == 1
 
     p_laptop = plan_simulation_resources(cpus_override=8, avail_mem_gb_override=12.0, total_mem_gb_override=16.0)
-    assert p_laptop.worker_concurrency == 2 and p_laptop.threads_per_sim == 4, f"8c/16GB plan mismatch: {p_laptop}"
+    assert p_laptop.worker_concurrency == 4 and p_laptop.threads_per_sim == 2, f"8c/16GB plan mismatch: {p_laptop}"
+    assert p_laptop.lockstep_workers == 2 and p_laptop.lockstep_threads == 4
+
+    p_14c = plan_simulation_resources(cpus_override=14, avail_mem_gb_override=13.7, total_mem_gb_override=15.3)
+    assert p_14c.worker_concurrency == 7 and p_14c.threads_per_sim == 2, f"14c/15GB plan mismatch: {p_14c}"
+    assert p_14c.batch_worker_concurrency == 12 and p_14c.lockstep_workers == 3
+    assert p_14c.lockstep_threads == 4 and p_14c.lockstep_solo_threads == 8
 
     p_ws16 = plan_simulation_resources(cpus_override=16, avail_mem_gb_override=26.0, total_mem_gb_override=32.0)
-    assert p_ws16.worker_concurrency == 4 and p_ws16.threads_per_sim == 4 and p_ws16.sweep_workers == 4, f"16c/32GB plan mismatch: {p_ws16}"
+    assert p_ws16.worker_concurrency == 8 and p_ws16.threads_per_sim == 2 and p_ws16.sweep_workers == 8, f"16c/32GB plan mismatch: {p_ws16}"
+    assert p_ws16.lockstep_workers == 4
 
     p_ws32 = plan_simulation_resources(cpus_override=32, avail_mem_gb_override=52.0, total_mem_gb_override=64.0)
-    assert p_ws32.worker_concurrency == 8 and p_ws32.threads_per_sim == 4 and p_ws32.parallel_large_l1_l2, f"32c/64GB plan mismatch: {p_ws32}"
+    assert p_ws32.worker_concurrency == 16 and p_ws32.threads_per_sim == 2 and p_ws32.parallel_large_l1_l2, f"32c/64GB plan mismatch: {p_ws32}"
 
     p_srv128 = plan_simulation_resources(cpus_override=128, avail_mem_gb_override=220.0, total_mem_gb_override=256.0)
-    assert p_srv128.worker_concurrency == 16 and p_srv128.threads_per_sim == 8 and p_srv128.comm_threads_per_sim == 8, f"128c/256GB plan mismatch: {p_srv128}"
+    assert p_srv128.worker_concurrency == 16 and p_srv128.threads_per_sim == 8 and p_srv128.comm_threads_per_sim == 16, f"128c/256GB plan mismatch: {p_srv128}"
+    assert p_srv128.lockstep_workers == 4 and p_srv128.lockstep_threads == 16
 
     # RAM-constrained high-core host should cap workers safely by memory budget and upgrade threads/worker
-    p_ram_cap = plan_simulation_resources(cpus_override=32, avail_mem_gb_override=6.0, total_mem_gb_override=8.0)
+    p_ram_cap = plan_simulation_resources(cpus_override=32, avail_mem_gb_override=2.0, total_mem_gb_override=4.0)
     assert p_ram_cap.worker_concurrency <= 3 and p_ram_cap.threads_per_sim == 8, f"RAM-capped plan mismatch: {p_ram_cap}"
 
     # Explicit overrides
@@ -393,7 +402,7 @@ def test_review_contracts_calibration_and_resource_planner_fixes():
         h_known = rp.detect_host_resources()
         assert h_known["mem_known"] is True and h_known["total_mem_gb"] == 64.0
         p_known = rp.plan_simulation_resources(cpus_override=16)
-        assert p_known.worker_concurrency == 4 and p_known.mem_known is True
+        assert p_known.worker_concurrency == 8 and p_known.mem_known is True
     finally:
         rp._detect_host_mem_gb, rp._detect_cgroup_mem_gb = orig_host, orig_cg
     print("PASS [review_m03_m04_m08]: strict contracts, absolute cal path, unknown-memory conservative plan")

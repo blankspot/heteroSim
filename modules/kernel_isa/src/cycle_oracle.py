@@ -11,6 +11,7 @@ Mechanism-strict operator & collective communication cost model:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import atexit
 import hashlib
 import shutil
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from .gpu_registry import (
     GPU_SHIFT,
@@ -83,23 +85,65 @@ def _preset_gpus(arch: str) -> int:
 
 
 def _bucket_moe_grid_x(gx: int) -> int:
-    """Bucket large `moe-decode` `grid_x` values to coarse geometric steps (<= 1.33x).
+    """Bucket `moe-decode` `grid_x` values onto powers of 2 above 16.
 
-    Empirical L1 sweeps on MI300X/MI355X show that `fmoe_*` single-wave latency varies
-    by < 1.5% across consecutive `m_tiles` values (e.g. x=60..75 all measure 238–241 us),
-    while exact `total_ctas` wave quantization (`full_waves * fw_us + tw_us`) already
-    captures total work scaling cleanly. Bucketing `gx > 8` collapses ~80+ redundant
-    L1 cache misses down to ~6–8 without losing accuracy.
+    Empirical MI300X cycle measurements on `fmoe_bf16_blockscaleFp8_g1u1` show x=48 vs x=64
+    differ by only 0.02% (241.99 vs 241.94 us), while exact wave quantization already captures
+    total work scaling cleanly.
     """
     v = max(1, int(gx))
     if v <= 8:
         return v
-    # Coarse geometric ladder with <= 1.33x spacing: 10, 12, 16, 20, 24, 32, 48, 64, 96, 128, ...
-    p = 8
+    if v <= 16:
+        return 12 if v <= 13 else 16
+    p = 16
     while p * 2 < v:
         p *= 2
-    # Candidates between p and 2*p: p, 1.25*p (for p==8), 1.5*p, 2*p
-    cands = [p, int(round(p * 1.25)), int(round(p * 1.5)), p * 2] if p == 8 else [p, int(round(p * 1.5)), p * 2]
+    return p if (v - p) < (p * 2 - v) else (p * 2)
+
+
+def _quantize_tail_ctas(tail_ctas: int, cap: int) -> int:
+    """Quantize non-full-wave `tail_ctas` onto clean occupancy tiers to prevent single-op cache explosion.
+
+    Empirical MI300X cycle measurements on `fmoe` show `ctas=16..272` span only 213.9..227.8 us
+    (<2% between adjacent occupancy tiers). Keeping `1..16` exact preserves small decode GEMMs,
+    while snapping >16 onto `(16, 48, 96, 160, 240, cap)` collapses ~85% of redundant misses.
+    """
+    t = max(1, min(int(cap), int(tail_ctas)))
+    if t <= 16 or t >= cap:
+        return t
+    tiers = [c for c in (16, 48, 96, 160, 240) if c < cap] + [int(cap)]
+    return min(tiers, key=lambda c: (abs(c - t), c))
+
+
+def _bucket_gemm_grid_y(gy: int) -> int:
+    """Bucket `gemm-2d` `grid_y` onto coarse tiers (empirical MI300X spread y=17..256 is <1.7%)."""
+    v = max(1, int(gy))
+    if v <= 4:
+        return v
+    if v <= 16:
+        return 16
+    if v <= 96:
+        return 64
+    return 256
+
+
+def _snap_ladder_le(val: int, ladder) -> int:
+    v = max(1, int(val))
+    best = ladder[0]
+    for c in ladder:
+        if c <= v:
+            best = c
+        else:
+            break
+    return best
+
+
+def _snap_ladder_nearest(val: int, ladder, cap: int) -> int:
+    v = max(1, min(int(cap), int(val)))
+    cands = [c for c in ladder if c <= cap]
+    if not cands or cands[-1] != cap:
+        cands.append(int(cap))
     return min(cands, key=lambda c: (abs(c - v), c))
 
 
@@ -113,7 +157,7 @@ def _normalize_gdim_key(sharing_mode: str, grid_dim) -> str:
     if sharing_mode == "private":
         return ""
     if sharing_mode == "gemm-2d":
-        return f"y={gy}"
+        return f"y={_bucket_gemm_grid_y(gy)}"
     if sharing_mode == "moe-decode":
         return f"x={_bucket_moe_grid_x(gx)}"
     if sharing_mode == "mla-stage1":
@@ -234,24 +278,37 @@ class KernelSimCache(L2IoCoSimMixin):
         self._zero_loop_cos = set()
         self._lock = threading.Lock()
         self._sim_sem = threading.Semaphore(self.max_concurrent_sims)
+        self._batch_sim_sem = threading.Semaphore(
+            max(1, int(getattr(self.resource_plan, "batch_worker_concurrency", self.max_concurrent_sims)))
+        )
         self._comm_sim_sem = threading.Semaphore(max(1, int(getattr(self.resource_plan, "comm_worker_concurrency", 1))))
-        self._lockstep_sem = threading.Semaphore(1)
+        self._lockstep_sem = threading.Semaphore(
+            max(1, int(getattr(self.resource_plan, "lockstep_workers", 1)))
+        )
         self._small_pair_sem = threading.Semaphore(max(2, self.max_concurrent_sims))
+        self._batch_prewarm_depth = 0
+        self._batch_prewarm_threads = 1
         self._inflight = {}
+        self._cache_dirty = False
+        self._last_cache_save_mono = 0.0
+        self._cache_save_interval_s = 15.0
+        self._cache_save_lock = threading.Lock()
         from modules.microarch.python.runner import resolve_operator_timeout_s
         self.op_timeout_sec = resolve_operator_timeout_s()
         self._progress_enabled = (os.environ.get("HETEROSIM_PROGRESS") == "1")
         self.cache = {}
         self.sim_calls = 0
         self.cache_hits = 0
-        if self.cache_json and os.path.exists(self.cache_json):
-            try:
-                with open(self.cache_json, "r", encoding="utf-8") as cf:
-                    raw = json.load(cf)
-                for k_str, v in raw.items():
-                    self.cache[tuple(json.loads(k_str))] = v
-            except Exception:
-                pass
+        if self.cache_json:
+            atexit.register(self.save_cache)
+            if os.path.exists(self.cache_json):
+                try:
+                    with open(self.cache_json, "r", encoding="utf-8") as cf:
+                        raw = json.load(cf)
+                    for k_str, v in raw.items():
+                        self.cache[tuple(json.loads(k_str))] = v
+                except Exception:
+                    pass
 
     def _compute_cal_sig(self) -> str:
         if self.no_cal:
@@ -298,28 +355,72 @@ class KernelSimCache(L2IoCoSimMixin):
                 pass
         return "|".join(parts)
 
+    @contextmanager
+    def batch_prewarm_context(self, threads_override: int = 1):
+        """Run single-GPU L1 evaluations (including nested ThreadPoolExecutor workers) at
+        `threads_override` (default 1) using the wider `batch_worker_concurrency` semaphore."""
+        with self._lock:
+            self._batch_prewarm_depth += 1
+            self._batch_prewarm_threads = max(1, int(threads_override or 1))
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._batch_prewarm_depth = max(0, self._batch_prewarm_depth - 1)
+
     def close(self):
+        try:
+            self.save_cache()
+        except Exception:
+            pass
         if getattr(self, "_owns_tmp_dir", False) and self.tmp_dir and os.path.isdir(self.tmp_dir):
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
             self._owns_tmp_dir = False
 
-    def _save_cache_locked(self):
+    def _write_cache_snapshot(self, items) -> None:
         if not self.cache_json:
             return
         parent = os.path.dirname(os.path.abspath(self.cache_json))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        out = {json.dumps(list(k)): v for k, v in self.cache.items()}
+        out = {json.dumps(list(k)): v for k, v in items}
         tmp_p = f"{self.cache_json}.tmp.{os.getpid()}.{threading.get_ident()}"
-        with open(tmp_p, "w", encoding="utf-8") as cf:
-            json.dump(out, cf)
-        os.replace(tmp_p, self.cache_json)
+        with self._cache_save_lock:
+            with open(tmp_p, "w", encoding="utf-8") as cf:
+                json.dump(out, cf)
+            os.replace(tmp_p, self.cache_json)
+
+    def _save_cache_locked(self):
+        if not self.cache_json:
+            return
+        items = list(self.cache.items())
+        self._cache_dirty = False
+        self._last_cache_save_mono = time.monotonic()
+        self._write_cache_snapshot(items)
+
+    def _maybe_flush_cache(self, force: bool = False) -> None:
+        if not self.cache_json:
+            return
+        items = None
+        with self._lock:
+            if not self._cache_dirty and not (force and self.cache and not os.path.exists(self.cache_json)):
+                return
+            now = time.monotonic()
+            if not force and self._last_cache_save_mono > 0.0 and (now - self._last_cache_save_mono) < self._cache_save_interval_s:
+                return
+            items = list(self.cache.items())
+            self._cache_dirty = False
+            self._last_cache_save_mono = now
+        if items is not None:
+            try:
+                self._write_cache_snapshot(items)
+            except OSError:
+                pass
 
     def save_cache(self):
         if not self.cache_json:
             return
-        with self._lock:
-            self._save_cache_locked()
+        self._maybe_flush_cache(force=True)
 
     def _derive_topo_sig(self, arch: str = "", topo_path: str = "") -> str:
         parts = []
@@ -386,7 +487,8 @@ class KernelSimCache(L2IoCoSimMixin):
                     holder["val"] = pc_hit
                     self._inflight.pop(key, None)
                     ev.set()
-                    self._save_cache_locked()
+                    self._cache_dirty = True
+                self._maybe_flush_cache(force=False)
                 return pc_hit
 
         try:
@@ -403,7 +505,8 @@ class KernelSimCache(L2IoCoSimMixin):
             holder["val"] = val
             self._inflight.pop(key, None)
             ev.set()
-            self._save_cache_locked()
+            self._cache_dirty = True
+        self._maybe_flush_cache(force=False)
         if pc is not None and getattr(pc, "enabled", False) and pc_key_parts is not None:
             pc.put(pc_namespace, pc_key_parts, val)
         return val
@@ -584,16 +687,27 @@ class KernelSimCache(L2IoCoSimMixin):
 
         def _exec_htr() -> dict:
             bin_path = self._ensure_bin()
+            is_multi_gpu = ("-8g" in str(arch or "").lower())
+            in_batch_prewarm = (self._batch_prewarm_depth > 0) and not is_multi_gpu
+            eff_threads_ov = threads_override
+            if eff_threads_ov is None and in_batch_prewarm:
+                eff_threads_ov = int(self._batch_prewarm_threads or 1)
             cmd = self._build_htr_cmd(
                 arch,
                 htr_path,
                 bin_path=bin_path,
                 topo_path=topo_path,
-                threads_override=threads_override,
+                threads_override=eff_threads_ov,
                 cache_htrb=cache_htrb,
             )
-            is_multi_gpu = ("-8g" in str(arch or "").lower())
-            sem = self._small_pair_sem if use_small_pair_sem else (self._comm_sim_sem if is_multi_gpu else self._sim_sem)
+            if in_batch_prewarm:
+                sem = self._batch_sim_sem
+            elif use_small_pair_sem:
+                sem = self._small_pair_sem
+            elif is_multi_gpu:
+                sem = self._comm_sim_sem
+            else:
+                sem = self._sim_sem
             from modules.microarch.python.runner import (
                 SimulationTimeoutError,
                 resolve_operator_timeout_s,
@@ -969,7 +1083,7 @@ class KernelSimCache(L2IoCoSimMixin):
             return r0["us"] * scale, r0["freq_ghz"], int(r0.get("cycles", 0) * scale)
         strict_trace = bool(getattr(self, "strict_layer_trace", False))
         if strict_trace:
-            exact_cap = 32.0 if int(sim_ctas) <= 64 else 16.0
+            exact_cap = 8.0 if int(sim_ctas) <= 64 else 6.0
         else:
             exact_cap = 4.0
         is_exact_small_int = (eff_iters <= exact_cap and abs(eff_iters - round(eff_iters)) < 1e-3 and round(eff_iters) >= 1)
@@ -986,7 +1100,7 @@ class KernelSimCache(L2IoCoSimMixin):
                 scale = eff_iters / baked
                 return r["us"] * scale, r["freq_ghz"], int(r.get("cycles", 0) * scale)
             return r["us"], r["freq_ghz"], r.get("cycles", 0)
-        l1, l2 = (4, 8) if strict_trace else (2, 4)
+        l1, l2 = (3, 6) if strict_trace else (2, 4)
         gdim_key = _normalize_gdim_key(sharing_mode, grid_dim)
         k1 = ("co_exact_v3", arch, co_name, sim_ctas, waves, l1, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig, kf)
         k2 = ("co_exact_v3", arch, co_name, sim_ctas, waves, l2, sharing_mode, gdim_key, self.fidelity, self.no_cal, self.all_loops, self._cal_sig, kf)
@@ -1111,8 +1225,9 @@ class KernelSimCache(L2IoCoSimMixin):
             total_us += full_waves * fw_us
             total_cycles += full_waves * fw_cyc
         if tail_ctas > 0:
+            sim_tail = _quantize_tail_ctas(tail_ctas, cap)
             tw_us, freq_ghz, tw_cyc = self._run_co_wave(
-                arch, co_name, tail_ctas, waves, eff_iters,
+                arch, co_name, sim_tail, waves, eff_iters,
                 sharing_mode=sharing_mode, grid_dim=grid_dim, kernel_filter=kf,
             )
             total_us += tw_us
@@ -1144,7 +1259,7 @@ class KernelSimCache(L2IoCoSimMixin):
     ):
         sim_ctas = min(max(1, int(mla_ctas)), max(1, int(cus)))
         mem_budget = float(getattr(getattr(self, "resource_plan", None), "mem_budget_gb", 4.0) or 4.0)
-        mla_loop_cap = (32 if mem_budget < 3.5 else 64) if getattr(self, "strict_layer_trace", False) else 4
+        mla_loop_cap = 16 if getattr(self, "strict_layer_trace", False) else 4
         sim_loops = min(max(1, int(kv_iters)), mla_loop_cap)
         kf = str((op_meta or {}).get("co_symbol") or "").strip()
         gdim_key = _normalize_gdim_key("mla-stage1", grid_dim)
@@ -1283,12 +1398,14 @@ class KernelSimCache(L2IoCoSimMixin):
                 backend=b, cus=cus,
             )["us"]
         total_lines = max(8, int(math.ceil(total_bytes / LINE_BYTES)))
-        ctas = min(cus, max(8, total_lines // 64))
+        raw_ctas = min(cus, max(8, total_lines // 64))
+        ctas = _snap_ladder_nearest(raw_ctas, (8, 16, 32, 64, 128, 192, 256, 304), cus)
         waves = 4
         lines_per_wave = max(1, total_lines // (ctas * waves))
         glue_iter_cap = 64 if getattr(self, "strict_layer_trace", False) else 16
-        sim_iters = min(lines_per_wave, glue_iter_cap)
-        iter_scale = float(lines_per_wave) / float(sim_iters)
+        raw_sim_iters = min(lines_per_wave, glue_iter_cap)
+        sim_iters = _snap_ladder_le(raw_sim_iters, (1, 2, 4, 8, 16, 32, 64))
+        iter_scale = float(total_lines) / float(max(1, ctas * waves * sim_iters))
 
         key = ("glue_v2", arch, ctas, sim_iters, valu_per_line, self.fidelity, self.no_cal, self._cal_sig)
 

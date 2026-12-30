@@ -28,10 +28,11 @@ import sys
 from typing import Any, Dict, Optional, Tuple
 
 
-# Measured peak RSS per heavy single-GPU / 8-GPU `heterosim_cpu` process (sim_ctas=256..304 or 8g xGMI):
-# ~0.55 - 0.95 GB; budget 1.15 GB per heavy worker to leave generous headroom for Python/Node/OS.
-HEAVY_WORKER_MEM_GB = 1.15
-MULTI_GPU_WORKER_MEM_GB = 1.50
+# Measured peak RSS per heavy single-GPU / 8-GPU `heterosim_cpu` process:
+#   - Single-GPU heavy FMoE (304 CTAs, cycle fidelity): ~0.155 GB -> budget 0.40 GB (~2.6x safety headroom)
+#   - 8-GPU lockstep (64 XCDs, cycle fidelity):         ~0.974 GB -> budget 1.40 GB (~1.44x safety headroom)
+HEAVY_WORKER_MEM_GB = 0.40
+MULTI_GPU_WORKER_MEM_GB = 1.40
 SMALL_GRID_CTA_THRESHOLD = 64
 SINGLE_GPU_XCD_CAP = 8
 MULTI_GPU_XCD_THREAD_CAP = 16
@@ -283,6 +284,10 @@ class ResourcePlan:
     parallel_small_l1_l2: bool
     parallel_large_l1_l2: bool
     comm_worker_concurrency: int = 1
+    batch_worker_concurrency: int = 1
+    lockstep_workers: int = 1
+    lockstep_threads: int = 4
+    lockstep_solo_threads: int = 4
     fidelity: str = "fast"
     mode: str = "auto"
     mem_known: bool = True
@@ -300,7 +305,8 @@ class ResourcePlan:
         suffix = "" if self.mem_known else " (mem unknown)"
         return (
             f"{self.worker_concurrency}w×{self.threads_per_sim}t "
-            f"(xGMI {self.comm_threads_per_sim}t, "
+            f"(batch {self.batch_worker_concurrency}w×1t, "
+            f"lockstep {self.lockstep_workers}w×{self.lockstep_threads}t/solo {self.lockstep_solo_threads}t, "
             f"{self.effective_cpus} CPUs, {mem_txt}){suffix}"
         )
 
@@ -353,6 +359,8 @@ def plan_simulation_resources(
     elif not mem_known:
         # Unknown memory must not be mistaken for a measured 2.5 GB host: use conservative budget (Review M-08)
         mem_budget_gb = 1.0
+    elif available_mem_gb >= 8.0:
+        mem_budget_gb = max(1.0, min(available_mem_gb - 1.5, available_mem_gb * 0.80))
     else:
         headroom_gb = 1.2 if available_mem_gb >= 2.5 else max(0.4, available_mem_gb * 0.30)
         mem_budget_gb = max(1.0, min(available_mem_gb - headroom_gb, available_mem_gb * 0.72))
@@ -375,16 +383,17 @@ def plan_simulation_resources(
         worker_concurrency = max(1, min(MAX_AUTO_WORKERS, req_workers))
         threads_per_sim = max(1, min(SINGLE_GPU_XCD_CAP, effective_cpus // worker_concurrency))
     else:
-        # Automatic balanced sizing:
-        # - On small hosts (<= 4 CPUs or < 2.3 GB budget): 1 worker x up to 4 threads (safe low-RSS mode).
-        # - On multi-core / high-RAM hosts: pack workers at 4 OpenMP threads each (sweet spot for 8-XCD
-        #   single-GPU traces where scaling 4->8 threads is sublinear while 2x workers is ~1.95x faster),
-        #   then upgrade `threads_per_sim` up to 8 if workers hit either the RAM cap or MAX_AUTO_WORKERS.
+        # Automatic balanced sizing calibrated to real `heterosim_cpu` OpenMP scaling:
+        # - On small hosts (<= 4 CPUs or < 2 workers RAM budget): 1 worker x up to 4 threads.
+        # - On multi-core hosts (> 4 CPUs): single-GPU traces (nx=8 XCDs + serial memory advance)
+        #   reach minimum single-op wall-clock latency at 2 OpenMP threads (~18s vs ~20s at 4t),
+        #   while packing 2x more concurrent workers delivers 2.6x higher throughput. Upgrade
+        #   `threads_per_sim` up to 8 when workers hit either the RAM cap or MAX_AUTO_WORKERS.
         if effective_cpus <= 4 or max_mem_workers <= 1:
             worker_concurrency = 1
             threads_per_sim = max(1, min(SINGLE_GPU_XCD_CAP, effective_cpus))
         else:
-            base_threads = 4
+            base_threads = 2
             worker_concurrency = max(
                 1,
                 min(MAX_AUTO_WORKERS, effective_cpus // base_threads, max_mem_workers),
@@ -394,33 +403,54 @@ def plan_simulation_resources(
                 threads_per_sim = SINGLE_GPU_XCD_CAP
             elif spare_per_worker >= 6:
                 threads_per_sim = 6
+            elif spare_per_worker >= 4 and worker_concurrency < (effective_cpus // base_threads):
+                threads_per_sim = 4
             else:
                 threads_per_sim = max(1, min(SINGLE_GPU_XCD_CAP, spare_per_worker))
 
-    # 8-GPU xGMI3 traces have 64 XCDs, so they scale cleanly up to 16 OpenMP threads per process
-    # when spare CPUs are available beyond single-GPU XCD saturation.
-    if req_threads > 0:
-        comm_threads_per_sim = max(1, min(MULTI_GPU_XCD_THREAD_CAP, req_threads))
+    # Batch T=1 worker concurrency for parallel pre-warming (highest core efficiency on single-GPU L1)
+    if not mem_known and req_workers <= 0:
+        batch_worker_concurrency = 1
+    elif req_workers > 0:
+        batch_worker_concurrency = max(1, min(MAX_AUTO_WORKERS, req_workers))
+    elif effective_cpus >= 6:
+        batch_worker_concurrency = max(
+            worker_concurrency,
+            min(MAX_AUTO_WORKERS, max(2, effective_cpus - 2), max_mem_workers),
+        )
     else:
-        per_worker_share = max(1, effective_cpus // worker_concurrency)
+        batch_worker_concurrency = worker_concurrency
+
+    # Multi-GPU 8-GPU xGMI3 / lockstep sizing (64 XCDs, ~0.97 GB RSS each):
+    # - Run up to 4 concurrent lockstep simulations bounded by both RAM (1.40 GB/worker) and CPU (4t/worker).
+    # - Cap per-process threads at 8 on <= 16-core hosts to avoid hybrid P+E+LPE barrier stalls,
+    #   and up to 16 on >= 24-core hosts.
+    max_mgpu_mem_workers = max(1, int(math.floor(mem_budget_gb / MULTI_GPU_WORKER_MEM_GB)))
+    mgpu_thread_cap = MULTI_GPU_XCD_THREAD_CAP if effective_cpus >= 24 else SINGLE_GPU_XCD_CAP
+    if not mem_known and req_workers <= 0:
+        lockstep_workers = 1
+    elif req_workers > 0:
+        lockstep_workers = max(1, min(4, req_workers, max_mgpu_mem_workers))
+    else:
+        lockstep_workers = max(1, min(4, max_mgpu_mem_workers, max(1, effective_cpus // 4)))
+
+    if req_threads > 0:
+        lockstep_threads = max(1, min(MULTI_GPU_XCD_THREAD_CAP, req_threads))
+        lockstep_solo_threads = lockstep_threads
+        comm_threads_per_sim = lockstep_threads
+    else:
+        lockstep_threads = max(1, min(mgpu_thread_cap, max(2, effective_cpus // max(1, lockstep_workers))))
+        solo_target = (effective_cpus - 2) if effective_cpus >= 6 else effective_cpus
+        lockstep_solo_threads = max(lockstep_threads, min(mgpu_thread_cap, max(2, solo_target)))
+        per_worker_share = max(1, effective_cpus // max(1, worker_concurrency))
         comm_threads_per_sim = max(
             threads_per_sim,
-            min(MULTI_GPU_XCD_THREAD_CAP, per_worker_share),
+            min(mgpu_thread_cap, max(per_worker_share, lockstep_threads)),
         )
 
     op_workers = worker_concurrency
     sweep_workers = max(1, min(8, worker_concurrency))
-    if req_workers > 0:
-        comm_worker_concurrency = max(1, min(MAX_AUTO_WORKERS, req_workers))
-    elif available_mem_gb < 10.0:
-        comm_worker_concurrency = 1
-    elif available_mem_gb < 20.0:
-        comm_worker_concurrency = max(1, min(2, worker_concurrency))
-    else:
-        comm_worker_concurrency = max(
-            1,
-            min(worker_concurrency, int(math.floor(mem_budget_gb / MULTI_GPU_WORKER_MEM_GB))),
-        )
+    comm_worker_concurrency = lockstep_workers
     parallel_small_l1_l2 = (effective_cpus >= 4 and mem_budget_gb >= 1.4)
     parallel_large_l1_l2 = (worker_concurrency >= 2 and mem_budget_gb >= (2.0 * HEAVY_WORKER_MEM_GB))
 
@@ -438,6 +468,10 @@ def plan_simulation_resources(
         parallel_small_l1_l2=parallel_small_l1_l2,
         parallel_large_l1_l2=parallel_large_l1_l2,
         comm_worker_concurrency=comm_worker_concurrency,
+        batch_worker_concurrency=batch_worker_concurrency,
+        lockstep_workers=lockstep_workers,
+        lockstep_threads=lockstep_threads,
+        lockstep_solo_threads=lockstep_solo_threads,
         fidelity=str(fidelity or "fast"),
         mode="override" if override_active else "auto",
         mem_known=bool(mem_known),

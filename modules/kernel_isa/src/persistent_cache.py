@@ -76,7 +76,7 @@ def file_content_sig(path: str, *, max_bytes: int = 0) -> str:
 
 
 def catalog_content_sig(catalog_dir: str = "") -> str:
-    """Compute a stable signature for the active image catalog directory."""
+    """Compute a stable signature for the active image catalog directory (including memory attribution)."""
     cat_dir = str(catalog_dir or os.environ.get("HSIM_IMAGE_CATALOG_DIR", "") or "").strip()
     if not cat_dir:
         return "none"
@@ -84,13 +84,16 @@ def catalog_content_sig(catalog_dir: str = "") -> str:
         return f"missing:{os.path.basename(os.path.normpath(cat_dir))}"
     cat_json = os.path.join(cat_dir, "image_catalog.json")
     sig = file_content_sig(cat_json)
+    attr_json = os.path.join(cat_dir, "dryrun", "unified_mem_attribution.json")
+    attr_sig = file_content_sig(attr_json)
+    base_name = os.path.basename(os.path.normpath(cat_dir))
     if sig:
-        return f"{os.path.basename(os.path.normpath(cat_dir))}:{sig}"
+        return f"{base_name}:{sig}|attr:{attr_sig}" if attr_sig else f"{base_name}:{sig}"
     try:
         mt = int(os.path.getmtime(cat_dir))
     except OSError:
         mt = 0
-    return f"{os.path.basename(os.path.normpath(cat_dir))}:mt{mt}"
+    return f"{base_name}:mt{mt}|attr:{attr_sig}" if attr_sig else f"{base_name}:mt{mt}"
 
 
 def build_key_parts(

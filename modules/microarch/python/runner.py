@@ -429,8 +429,8 @@ def parse_microarch_output(stdout: str, arch: str, mode: str, elapsed_host_s: fl
 
 
 _RELEVANT_ENV_PREFIXES = ("HSIM_", "OMP_", "OPENMP_", "GOMP_")
-_SERVER_POOL_MAX_PER_KEY = 4
-_SERVER_POOL_MAX_TOTAL = 8
+_SERVER_POOL_MAX_PER_KEY = 16
+_SERVER_POOL_MAX_TOTAL = 20
 
 
 def _binary_stat_sig(bin_path: str) -> Optional[Tuple[str, int, int, int, int]]:
