@@ -29,10 +29,13 @@ from typing import Any, Dict, Optional, Tuple
 
 
 # Measured peak RSS per heavy single-GPU / 8-GPU `heterosim_cpu` process:
-#   - Single-GPU heavy FMoE (304 CTAs, cycle fidelity): ~0.155 GB -> budget 0.40 GB (~2.6x safety headroom)
-#   - 8-GPU lockstep (64 XCDs, cycle fidelity):         ~0.974 GB -> budget 1.40 GB (~1.44x safety headroom)
+#   - Single-GPU heavy FMoE (304 CTAs, cycle fidelity):           ~0.155 GB -> budget 0.40 GB (~2.6x safety headroom)
+#   - 8-GPU standard lockstep (64 XCDs, cycle fidelity):          ~0.974 GB -> budget 1.40 GB (~1.44x safety headroom)
+#   - 8-GPU exhaustive lockstep (full-grid decode/prefill):       ~4.5-5.0 GB -> budget 5.50 GB (prefill tok>=512: 6.50 GB)
 HEAVY_WORKER_MEM_GB = 0.40
 MULTI_GPU_WORKER_MEM_GB = 1.40
+MULTI_GPU_EXHAUSTIVE_WORKER_MEM_GB = 5.50
+MULTI_GPU_EXHAUSTIVE_PREFILL_MEM_GB = 6.50
 SMALL_GRID_CTA_THRESHOLD = 64
 SINGLE_GPU_XCD_CAP = 8
 MULTI_GPU_XCD_THREAD_CAP = 16
@@ -288,6 +291,9 @@ class ResourcePlan:
     lockstep_workers: int = 1
     lockstep_threads: int = 4
     lockstep_solo_threads: int = 4
+    lockstep_exhaustive_workers: int = 1
+    lockstep_exhaustive_prefill_workers: int = 1
+    lockstep_precision: str = "standard"
     fidelity: str = "fast"
     mode: str = "auto"
     mem_known: bool = True
@@ -326,6 +332,7 @@ def plan_simulation_resources(
     cpus_override: Optional[int] = None,
     avail_mem_gb_override: Optional[float] = None,
     total_mem_gb_override: Optional[float] = None,
+    lockstep_precision: str = "standard",
 ) -> ResourcePlan:
     """
     Compute optimal worker concurrency & OpenMP threads per simulation process from host resources.
@@ -421,18 +428,32 @@ def plan_simulation_resources(
     else:
         batch_worker_concurrency = worker_concurrency
 
-    # Multi-GPU 8-GPU xGMI3 / lockstep sizing (64 XCDs, ~0.97 GB RSS each):
-    # - Run up to 4 concurrent lockstep simulations bounded by both RAM (1.40 GB/worker) and CPU (4t/worker).
+    # Multi-GPU 8-GPU xGMI3 / lockstep sizing (64 XCDs):
+    # - Standard lockstep (~0.97 GB RSS each): budget 1.40 GB/worker, up to 4 concurrent workers.
+    # - Exhaustive full-grid lockstep (~4.5-5.0 GB RSS each, prefill tok>=512 even heavier):
+    #   budget 5.50 GB/worker (6.50 GB/worker for prefill), serializing to 1 worker on <=15 GiB hosts
+    #   so parallel exhaustive workers never trigger swap thrashing or OOM.
     # - Cap per-process threads at 8 on <= 16-core hosts to avoid hybrid P+E+LPE barrier stalls,
     #   and up to 16 on >= 24-core hosts.
-    max_mgpu_mem_workers = max(1, int(math.floor(mem_budget_gb / MULTI_GPU_WORKER_MEM_GB)))
+    ls_prec_norm = "exhaustive" if str(lockstep_precision or "standard").strip().lower() == "exhaustive" else "standard"
+    mgpu_worker_mem_gb = MULTI_GPU_EXHAUSTIVE_WORKER_MEM_GB if ls_prec_norm == "exhaustive" else MULTI_GPU_WORKER_MEM_GB
+    max_mgpu_mem_workers = max(1, int(math.floor(mem_budget_gb / mgpu_worker_mem_gb)))
+    max_mgpu_exh_mem_workers = max(1, int(math.floor(mem_budget_gb / MULTI_GPU_EXHAUSTIVE_WORKER_MEM_GB)))
+    max_mgpu_exh_pf_mem_workers = max(1, int(math.floor(mem_budget_gb / MULTI_GPU_EXHAUSTIVE_PREFILL_MEM_GB)))
     mgpu_thread_cap = MULTI_GPU_XCD_THREAD_CAP if effective_cpus >= 24 else SINGLE_GPU_XCD_CAP
     if not mem_known and req_workers <= 0:
         lockstep_workers = 1
+        lockstep_exhaustive_workers = 1
+        lockstep_exhaustive_prefill_workers = 1
     elif req_workers > 0:
         lockstep_workers = max(1, min(4, req_workers, max_mgpu_mem_workers))
+        lockstep_exhaustive_workers = max(1, min(4, req_workers, max_mgpu_exh_mem_workers))
+        lockstep_exhaustive_prefill_workers = max(1, min(2, req_workers, max_mgpu_exh_pf_mem_workers))
     else:
-        lockstep_workers = max(1, min(4, max_mgpu_mem_workers, max(1, effective_cpus // 4)))
+        cpu_ls_cap = max(1, effective_cpus // 4)
+        lockstep_workers = max(1, min(4, max_mgpu_mem_workers, cpu_ls_cap))
+        lockstep_exhaustive_workers = max(1, min(4, max_mgpu_exh_mem_workers, cpu_ls_cap))
+        lockstep_exhaustive_prefill_workers = max(1, min(2, max_mgpu_exh_pf_mem_workers, cpu_ls_cap))
 
     if req_threads > 0:
         lockstep_threads = max(1, min(MULTI_GPU_XCD_THREAD_CAP, req_threads))
@@ -472,6 +493,9 @@ def plan_simulation_resources(
         lockstep_workers=lockstep_workers,
         lockstep_threads=lockstep_threads,
         lockstep_solo_threads=lockstep_solo_threads,
+        lockstep_exhaustive_workers=lockstep_exhaustive_workers,
+        lockstep_exhaustive_prefill_workers=lockstep_exhaustive_prefill_workers,
+        lockstep_precision=ls_prec_norm,
         fidelity=str(fidelity or "fast"),
         mode="override" if override_active else "auto",
         mem_known=bool(mem_known),

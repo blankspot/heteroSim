@@ -89,6 +89,8 @@ test('applyFidelityPresetToConfig switches cleanly between full-cycle and full-f
   assert.equal(fullCycle.strict_layer_trace, true);
   assert.equal(fullCycle.lockstep_layer, true);
   assert.equal(fullCycle.lockstep_scope, 'both');
+  assert.equal(fullCycle.lockstep_precision, 'standard');
+  assert.equal(fullCycle.lockstep_full_grid, false);
   assert.equal(fullCycle.parallel, 'ep8');
   assert.equal(fullCycle.model, 'deepseek-r1-671b');
 
@@ -320,6 +322,20 @@ test('normalizeSimulationRequestForRun preserves user-edited L2 cycle settings a
   assert.equal(normalizedCycle.multi_stream_overlap, false);
   assert.equal(normalizedCycle.allow_unlocked, true);
   assert.equal(normalizedCycle.persistent_cache_enabled, true);
+
+  const optedExhaustive = normalizeSimulationRequestForRun(
+    { ...fullCycle, lockstep_precision: 'exhaustive', lockstep_full_grid: true },
+    'cycle'
+  );
+  assert.equal(optedExhaustive.lockstep_precision, 'exhaustive');
+  assert.equal(optedExhaustive.lockstep_full_grid, true);
+
+  const defaultUnspecified = normalizeSimulationRequestForRun(
+    { ...fullCycle, lockstep_precision: undefined, lockstep_full_grid: undefined },
+    'cycle'
+  );
+  assert.equal(defaultUnspecified.lockstep_precision, 'standard');
+  assert.equal(defaultUnspecified.lockstep_full_grid, false);
 
   const normalizedFast = normalizeSimulationRequestForRun(
     { ...customized, persistent_cache_enabled: false },

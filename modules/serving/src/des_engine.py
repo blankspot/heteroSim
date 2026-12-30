@@ -17,8 +17,10 @@ import inspect
 import math
 import os
 import random
+import threading
 import time
 from array import array
+from typing import Any, Dict
 
 from contracts import (
     compute_model_hbm_budget,
@@ -307,10 +309,22 @@ class SingleNodeServingDES:
         ls_threads_solo = max(ls_threads_conc, int(getattr(plan, "lockstep_solo_threads", ls_threads_conc) or ls_threads_conc))
         batch_workers = max(1, int(getattr(plan, "batch_worker_concurrency", getattr(cache, "max_concurrent_sims", 1)) or 1))
 
-        def _notify_prewarm(phase_stage: str, done_n: int, tot_n: int, step_kind: str = "Decode"):
+        def _notify_prewarm(
+            phase_stage: str,
+            done_n: int,
+            tot_n: int,
+            step_kind: str = "Decode",
+            *,
+            sub_frac: float = 0.0,
+            detail: str = "",
+        ):
             if progress_cb is None:
                 return
-            frac = 0.01 + 0.04 * (float(done_n) / float(max(1, tot_n)))
+            eff_done = min(float(tot_n), float(done_n) + max(0.0, min(0.99, float(sub_frac))))
+            frac = 0.01 + 0.04 * (eff_done / float(max(1, tot_n)))
+            ctx_str = f"{phase_stage} · {int(done_n)}/{int(tot_n)}"
+            if detail:
+                ctx_str = f"{ctx_str} · {detail}"
             try:
                 progress_cb(
                     frac,
@@ -318,7 +332,7 @@ class SingleNodeServingDES:
                     {
                         "phase_stage": phase_stage,
                         "step_kind": step_kind,
-                        "custom_ctx": f"{phase_stage} · {int(done_n)}/{int(tot_n)}",
+                        "custom_ctx": ctx_str,
                         "pf_tok_max_rank": 0,
                         "pf_tokens_step": 0,
                         "dec_seqs_step": 0,
@@ -331,7 +345,9 @@ class SingleNodeServingDES:
             except Exception:
                 pass
 
-        # Phase B1: Parallel N-GPU full-lockstep pre-warming (largest token & KV buckets first = LPT schedule)
+        # Phase B1: N-GPU full-lockstep pre-warming (largest token & KV buckets first = LPT schedule).
+        # Exhaustive mode (especially prefill tok>=512) uses multi-GB per process and MUST serialize
+        # heavy prefill buckets to 1 worker (full solo threads) to avoid OOM / swap thrashing.
         if steady_ls_jobs and hasattr(cache, "eval_lockstep_layer_closed_loop"):
             ls_list = sorted(
                 steady_ls_jobs.items(),
@@ -341,33 +357,88 @@ class SingleNodeServingDES:
                     0 if kv[0][0] == "prefill" else 1,
                 ),
             )
-            eff_ls_workers = min(ls_workers, len(ls_list))
-            eff_ls_threads = ls_threads_solo if eff_ls_workers <= 1 else ls_threads_conc
-            _notify_prewarm(f"并行预热多卡锁步 ({eff_ls_workers}路×{eff_ls_threads}线程)", 0, len(ls_list), "Prefill")
-            if eff_ls_workers > 1:
-                done_ls = 0
-                with ThreadPoolExecutor(max_workers=eff_ls_workers) as pool:
-                    futs = [
-                        pool.submit(
-                            cache.eval_lockstep_layer_closed_loop,
-                            threads_override=eff_ls_threads,
-                            **kw,
-                        )
-                        for _, kw in ls_list
-                    ]
-                    for fut in as_completed(futs):
-                        fut.result()
-                        done_ls += 1
-                        _notify_prewarm(
-                            f"并行预热多卡锁步 ({eff_ls_workers}路×{eff_ls_threads}线程)",
-                            done_ls,
-                            len(ls_list),
-                            "Prefill",
-                        )
+            is_exhaustive_ls = (
+                str(getattr(cache, "lockstep_precision", "") or "").strip().lower() == "exhaustive"
+                or bool(getattr(cache, "lockstep_full_grid", False))
+            )
+            has_heavy_exh_prefill = is_exhaustive_ls and any(
+                str(bkey[0]).lower() == "prefill" and int(bkey[1] or 0) >= 512
+                for bkey, _ in ls_list
+            )
+            if is_exhaustive_ls:
+                exh_cap = max(1, int(getattr(plan, "lockstep_exhaustive_workers", 1) or 1))
+                eff_ls_workers = 1 if has_heavy_exh_prefill else min(ls_workers, exh_cap, len(ls_list))
             else:
-                for idx_l, (_, kw) in enumerate(ls_list, 1):
-                    cache.eval_lockstep_layer_closed_loop(threads_override=eff_ls_threads, **kw)
-                    _notify_prewarm(f"预热多卡锁步 ({eff_ls_threads}线程)", idx_l, len(ls_list), "Prefill")
+                eff_ls_workers = min(ls_workers, len(ls_list))
+            eff_ls_threads = ls_threads_solo if eff_ls_workers <= 1 else ls_threads_conc
+            tot_ls = len(ls_list)
+            stage_lbl = (
+                f"并行预热多卡锁步 ({eff_ls_workers}路×{eff_ls_threads}线程)"
+                if eff_ls_workers > 1
+                else f"串行预热多卡锁步 ({eff_ls_threads}线程)"
+            )
+            _notify_prewarm(stage_lbl, 0, tot_ls, "Prefill")
+            _ls_prog_lock = threading.Lock()
+            _ls_done_count = 0
+            _ls_sub_fracs: Dict[int, float] = {}
+
+            def _make_ls_cb(job_idx: int, bkey: Any):
+                ph_lbl = str(bkey[0]) if isinstance(bkey, (list, tuple)) and len(bkey) > 0 else "lockstep"
+                tok_lbl = int(bkey[1]) if isinstance(bkey, (list, tuple)) and len(bkey) > 1 else 0
+                step_k = "Prefill" if ph_lbl == "prefill" else "Decode"
+
+                def _cb(k_done: int, k_tot: int, k_nm: str, _k_cyc: int) -> None:
+                    nonlocal _ls_done_count
+                    with _ls_prog_lock:
+                        _ls_sub_fracs[job_idx] = float(k_done) / float(max(1, k_tot))
+                        cur_done = _ls_done_count
+                        cur_sub = sum(_ls_sub_fracs.values())
+                    _notify_prewarm(
+                        stage_lbl,
+                        cur_done,
+                        tot_ls,
+                        step_k,
+                        sub_frac=min(0.99, cur_sub),
+                        detail=f"{ph_lbl} tok={tok_lbl} · {k_done}/{k_tot} {k_nm}",
+                    )
+                return _cb
+
+            def _run_one_ls(job_idx: int, bkey: Any, kw: Dict[str, Any]):
+                try:
+                    return cache.eval_lockstep_layer_closed_loop(
+                        threads_override=eff_ls_threads,
+                        progress_cb=_make_ls_cb(job_idx, bkey),
+                        **kw,
+                    )
+                except TypeError:
+                    # Backward-compatible fallback for custom test mocks without progress_cb kwarg
+                    return cache.eval_lockstep_layer_closed_loop(
+                        threads_override=eff_ls_threads,
+                        **kw,
+                    )
+
+            if eff_ls_workers > 1:
+                with ThreadPoolExecutor(max_workers=eff_ls_workers) as pool:
+                    fut_map = {
+                        pool.submit(_run_one_ls, idx_j, bkey, kw): idx_j
+                        for idx_j, (bkey, kw) in enumerate(ls_list)
+                    }
+                    for fut in as_completed(fut_map):
+                        idx_j = fut_map[fut]
+                        fut.result()
+                        with _ls_prog_lock:
+                            _ls_sub_fracs.pop(idx_j, None)
+                            _ls_done_count += 1
+                            cur_done = _ls_done_count
+                            cur_sub = sum(_ls_sub_fracs.values())
+                        _notify_prewarm(stage_lbl, cur_done, tot_ls, "Prefill", sub_frac=min(0.99, cur_sub))
+            else:
+                for idx_j, (bkey, kw) in enumerate(ls_list):
+                    _run_one_ls(idx_j, bkey, kw)
+                    with _ls_prog_lock:
+                        _ls_sub_fracs.pop(idx_j, None)
+                        _ls_done_count = idx_j + 1
+                    _notify_prewarm(stage_lbl, idx_j + 1, tot_ls, "Prefill")
 
         # Phase B2: Parallel single-GPU steady-state step & `.co` pre-warming (T=1 across batch_workers)
         # Skip step pre-warm when L4 surrogate is active so surrogate maintains its own audit budget.

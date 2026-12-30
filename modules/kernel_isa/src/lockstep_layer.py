@@ -4106,6 +4106,7 @@ def build_default_layer_kernels(
     include_mtp_draft: bool = False,
     mtp_layer_type: str = "moe",
     multistream_moe: bool = True,
+    tail_num_seqs: int = 0,
 ) -> List[Dict[str, Any]]:
     """Build a realistic full Transformer (Dense / MoE) multi-layer kernel sequence for arbitrary N GPUs.
 
@@ -4405,6 +4406,7 @@ def build_default_layer_kernels(
         l_kind: str,
         in_v: int,
         out_v: int,
+        m_tokens_override: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Build ordered kernel spec(s) from an image-graph op strictly via KernelLockTable."""
         name = str(op.get("name") or "op")
@@ -4412,9 +4414,11 @@ def build_default_layer_kernels(
         co_role = str(op.get("co_role") or "")
         pr = op.get("params") if isinstance(op.get("params"), dict) else {}
         prec = str(pr.get("precision") or dtype or "fp8")
+        eff_m_tokens = max(1, int(m_tokens_override)) if m_tokens_override is not None else max(1, int(batch_tokens))
+        eff_msg_bytes = max(LINE_BYTES * R, eff_m_tokens * int(hidden_dim) * elem_b)
 
         lk_ent = (
-            _kernel_lock.lookup(name, phase=phase, m_tokens=batch_tokens)
+            _kernel_lock.lookup(name, phase=phase, m_tokens=eff_m_tokens)
             if (_kernel_lock is not None and hasattr(_kernel_lock, "lookup"))
             else None
         )
@@ -4448,19 +4452,19 @@ def build_default_layer_kernels(
 
             is_aux_stage = multi_step and step_stage in ("metadata", "reduce")
             op_k_tile_scale: Optional[float] = None
-            op_wt_bytes = msg_bytes
+            op_wt_bytes = eff_msg_bytes
             if is_aux_stage:
-                raw_glue = max(2, int(math.ceil(msg_bytes / float(32 * 1024))))
+                raw_glue = max(2, int(math.ceil(eff_msg_bytes / float(32 * 1024))))
                 ctas, c_scale, full_ctas = _scale_comp([raw_glue] * R)
                 l_iter = 1
                 w_cta = 1
-                payload = msg_bytes
+                payload = eff_msg_bytes
             else:
                 w_cta = 2 if ot in ("fmoe", "fmoe_s2", "mla_attn", "mla_absorb", "gemm", "bmm") else 1
                 raw_base_op, l_iter_op, k_sc_op, wt_b_op = _resolve_image_op_geometry(
                     op,
                     co_path=co_path,
-                    batch_tokens=batch_tokens,
+                    batch_tokens=eff_m_tokens,
                     hidden_dim=hidden_dim,
                     top_k=top_k,
                     kv_len=kv_len,
@@ -4479,24 +4483,25 @@ def build_default_layer_kernels(
                     ]
                     ctas, c_scale, full_ctas = _scale_comp(raw_per_r)
                     l_iter = l_iter_op
-                    payload = max(msg_bytes * max(1, int(top_k)), wt_b_op)
+                    payload = max(eff_msg_bytes * max(1, int(top_k)), wt_b_op)
                 elif ot in ("mla_attn", "mla_absorb"):
                     ctas, c_scale, full_ctas = _scale_comp([raw_base_op] * R)
                     l_iter = l_iter_op
-                    payload = max(msg_bytes, wt_b_op)
+                    payload = max(eff_msg_bytes, wt_b_op)
                 elif ot in ("gemm", "bmm"):
                     ctas, c_scale, full_ctas = _scale_comp([raw_base_op] * R)
                     l_iter = l_iter_op
-                    payload = max(msg_bytes, wt_b_op)
+                    payload = max(eff_msg_bytes, wt_b_op)
                 else:
                     ctas, c_scale, full_ctas = _scale_comp([raw_base_op] * R)
                     l_iter = 1
-                    payload = max(msg_bytes, wt_b_op)
+                    payload = max(eff_msg_bytes, wt_b_op)
             out_specs.append({
                 "name": spec_name,
                 "role": "compute",
                 "layer_idx": l_idx,
                 "layer_kind": l_kind,
+                "batch_tokens": eff_m_tokens,
                 "co_path": co_path,
                 "co_symbol": co_symbol,
                 "co_source": co_source,
@@ -4917,23 +4922,44 @@ def build_default_layer_kernels(
             })
             comm_stage += 1
 
-    # Optional Tail (`lm_head_proj` + `sampler_verify`) and MTP Draft stages inside the same continuous lockstep
+    # Optional Tail (`lm_head_proj` + `sampler_verify`) and MTP Draft stages inside the same continuous lockstep.
+    # In real SGLang/vLLM Prefill, `lm_head_proj` and `sampler_verify` only project the last token of each
+    # sequence (`tail_num_seqs`, default 1) rather than all prompt tokens (`batch_tokens`).
     if include_tail:
         tail_idx = max((int(e.get("index", 0)) for e in plan), default=0) + 1
+        if str(phase or "decode").lower() == "prefill":
+            tail_tokens = (
+                max(1, min(int(batch_tokens), int(tail_num_seqs)))
+                if int(tail_num_seqs or 0) > 0
+                else 1
+            )
+        else:
+            tail_tokens = max(1, int(batch_tokens))
+        tail_msg_bytes = max(LINE_BYTES * R, tail_tokens * int(hidden_dim) * elem_b)
         tail_specs: List[Dict[str, Any]] = []
         if _op_plan_layers is not None and _op_plan_layers.get("tail"):
             for _top in (_op_plan_layers.get("tail") or []):
                 if not isinstance(_top, dict):
                     continue
                 in_v, out_v = _next_va()
-                tail_specs.extend(_make_image_op_specs(_top, "tail_", tail_idx, "tail", in_v, out_v))
+                tail_specs.extend(
+                    _make_image_op_specs(
+                        _top,
+                        "tail_",
+                        tail_idx,
+                        "tail",
+                        in_v,
+                        out_v,
+                        m_tokens_override=tail_tokens,
+                    )
+                )
         else:
             in_lm, out_lm = _next_va()
             lm_op = {"name": "lm_head_proj", "op_type": "gemm", "params": {"N": 129280, "K": hidden_dim, "weight_bpe": 2.0}}
             raw_lm, l_it_lm, k_sc_lm, wt_lm = _resolve_image_op_geometry(
-                lm_op, co_path=gemm_co, batch_tokens=batch_tokens, hidden_dim=hidden_dim,
+                lm_op, co_path=gemm_co, batch_tokens=tail_tokens, hidden_dim=hidden_dim,
                 top_k=top_k, kv_len=kv_len, elem_b=2, waves_per_cta=2, full_grid=bool(full_grid),
-                fallback_loop_iters=loop_iters,
+                fallback_loop_iters=loop_iters, phase=phase,
             )
             lm_ctas, lm_csc, lm_full = _scale_comp([raw_lm] * R)
             tail_specs.append({
@@ -4941,6 +4967,7 @@ def build_default_layer_kernels(
                 "role": "compute",
                 "layer_idx": tail_idx,
                 "layer_kind": "tail",
+                "batch_tokens": tail_tokens,
                 "op_type": "gemm",
                 "op_category": "lm_head",
                 "co_path": gemm_co,
@@ -4952,17 +4979,18 @@ def build_default_layer_kernels(
                 "k_tile_scale": k_sc_lm,
                 "input_va_base": in_lm,
                 "output_va_base": out_lm,
-                "payload_bytes_per_rank": max(msg_bytes, wt_lm),
+                "payload_bytes_per_rank": max(tail_msg_bytes, wt_lm),
                 "weight_bytes_per_rank": wt_lm,
             })
             in_sm, out_sm = _next_va()
-            sm_bytes = max(65536, batch_tokens * 129280 * 2)
+            sm_bytes = max(65536, tail_tokens * 129280 * 2)
             sm_ctas, sm_csc, sm_full = _scale_comp([max(2, min(256, sm_bytes // (128 * 1024)))] * R)
             tail_specs.append({
                 "name": "tail_sampler_verify",
                 "role": "compute",
                 "layer_idx": tail_idx,
                 "layer_kind": "tail",
+                "batch_tokens": tail_tokens,
                 "op_type": "glue",
                 "op_category": "sample",
                 "co_path": "",
@@ -5985,6 +6013,8 @@ def run_lockstep_layer_simulation(
     mtp_layer_type: str = "moe",
     multistream_moe: bool = True,
     lockstep_precision: str = "",
+    tail_num_seqs: int = 0,
+    progress_cb: Optional[Callable[[int, int, str, int], None]] = None,
 ) -> Dict[str, Any]:
     """Compile and execute an arbitrary N-GPU cross-layer real `.co` lockstep simulation."""
     R = max(2, int(num_gpus))
@@ -6034,6 +6064,7 @@ def run_lockstep_layer_simulation(
         include_mtp_draft=include_mtp_draft,
         mtp_layer_type=mtp_layer_type,
         multistream_moe=multistream_moe,
+        tail_num_seqs=tail_num_seqs,
     )
 
     # Exact single-GPU collapse for pure-compute lockstep runs (0 comm / megamoe_fused kernels):
@@ -6124,7 +6155,7 @@ def run_lockstep_layer_simulation(
                 explicit_symbol=str(sp.get("co_symbol") or sp.get("selected_symbol") or ""),
                 op_type=str(sp.get("op_type") or ""),
                 layer_idx=int(sp.get("layer_idx", 0)),
-                batch_tokens=int(batch_tokens),
+                batch_tokens=int(sp.get("batch_tokens") or batch_tokens),
                 kv_len=int(kv_len),
                 kv_bytes_per_tok_per_layer=int(kv_bytes_per_tok_per_layer),
                 weight_bytes_per_rank=int(sp.get("weight_bytes_per_rank") or sp.get("payload_bytes_per_rank") or 0),
@@ -6245,11 +6276,50 @@ def run_lockstep_layer_simulation(
     eff_timeout = resolve_operator_timeout_s(timeout_sec, env_var="HSIM_LOCKSTEP_TIMEOUT_S")
     sub_env = os.environ.copy()
     sub_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+    _prog_re = re.compile(r"^\[lockstep\]\s+(\d+)/(\d+)\s+(\S+)\s+cycle=(\d+)")
+    _emit_env_prog = (progress_cb is None and os.environ.get("HETEROSIM_PROGRESS") == "1")
+    _stderr_cb: Optional[Callable[[str], None]] = None
+    if progress_cb is not None or _emit_env_prog:
+        def _on_lockstep_stderr(line: str) -> None:
+            m = _prog_re.match(line.strip())
+            if not m:
+                return
+            k_done = int(m.group(1))
+            k_tot = max(1, int(m.group(2)))
+            k_nm = m.group(3)
+            k_cyc = int(m.group(4))
+            if progress_cb is not None:
+                try:
+                    progress_cb(k_done, k_tot, k_nm, k_cyc)
+                except Exception:
+                    pass
+            elif _emit_env_prog:
+                try:
+                    import sys as _sys
+                    _sys.stderr.write(
+                        "__HSIM_PROGRESS__ "
+                        + json.dumps({
+                            "stage": (
+                                f"L4 Serving · 多卡跨层锁步 "
+                                f"({sim_R}G {phase} tok={batch_tokens} · {k_done}/{k_tot})"
+                            ),
+                            "graph_region": (
+                                f"多卡跨层锁步 ({phase} · {batch_tokens} tok/卡 · {k_done}/{k_tot} {k_nm})"
+                            ),
+                            "kernel": f"[{k_done}/{k_tot}] {k_nm} (cyc={k_cyc})",
+                        }, ensure_ascii=False)
+                        + "\n"
+                    )
+                    _sys.stderr.flush()
+                except OSError:
+                    pass
+        _stderr_cb = _on_lockstep_stderr
     try:
         proc = run_microarch_cmd(
             cmd,
             env=sub_env,
             timeout=(eff_timeout if eff_timeout > 0 else None),
+            stderr_line_cb=_stderr_cb,
         )
     except subprocess.TimeoutExpired as exc:
         raise SimulationTimeoutError(

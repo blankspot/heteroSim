@@ -20,7 +20,7 @@ import select
 import subprocess
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from contracts import MicroarchMetrics, TraceJob, validate_mode
 
@@ -679,16 +679,109 @@ class MicroarchServerPool:
         if close_now:
             worker.close(graceful=healthy)
 
+    @staticmethod
+    def _run_subprocess_streaming(
+        cmd_list: List[str],
+        *,
+        env: Optional[Dict[str, str]] = None,
+        cwd: Optional[str] = None,
+        timeout: Optional[float] = None,
+        stderr_line_cb: Callable[[str], None],
+    ) -> subprocess.CompletedProcess:
+        proc = subprocess.Popen(
+            cmd_list,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            cwd=cwd,
+            bufsize=1,
+        )
+        stdout_chunks: List[str] = []
+        stderr_chunks: List[str] = []
+
+        def _drain_stdout() -> None:
+            if proc.stdout is None:
+                return
+            try:
+                data = proc.stdout.read()
+                if data:
+                    stdout_chunks.append(data)
+            except Exception:
+                pass
+
+        def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            try:
+                for line in proc.stderr:
+                    stderr_chunks.append(line)
+                    try:
+                        stderr_line_cb(line)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        t_out = threading.Thread(target=_drain_stdout, daemon=True)
+        t_err = threading.Thread(target=_drain_stderr, daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+            raise subprocess.TimeoutExpired(
+                cmd_list,
+                timeout if timeout is not None else 0,
+                output="".join(stdout_chunks),
+                stderr="".join(stderr_chunks),
+            )
+        t_out.join()
+        t_err.join()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        return subprocess.CompletedProcess(
+            args=cmd_list,
+            returncode=rc,
+            stdout="".join(stdout_chunks),
+            stderr="".join(stderr_chunks),
+        )
+
     def run_cmd(
         self,
         cmd: List[str],
         env: Optional[Dict[str, str]] = None,
         timeout: Optional[float] = None,
         cwd: Optional[str] = None,
+        stderr_line_cb: Optional[Callable[[str], None]] = None,
     ) -> subprocess.CompletedProcess:
         cmd_list = [str(c) for c in cmd]
         if not cmd_list:
             raise ValueError("cmd must be non-empty")
+        if stderr_line_cb is not None:
+            # Bypass persistent `--server` pool (which buffers stderr until completion)
+            # so lockstep per-kernel stderr progress streams live and heavy workers exit cleanly.
+            return self._run_subprocess_streaming(
+                cmd_list,
+                env=env,
+                cwd=cwd,
+                timeout=timeout,
+                stderr_line_cb=stderr_line_cb,
+            )
         env_check = os.environ if env is None else env
         disable_server = (
             os.environ.get("HSIM_DISABLE_SERVER") == "1"
@@ -869,9 +962,10 @@ def run_microarch_cmd(
     env: Optional[Dict[str, str]] = None,
     timeout: Optional[float] = None,
     cwd: Optional[str] = None,
+    stderr_line_cb: Optional[Callable[[str], None]] = None,
 ) -> subprocess.CompletedProcess:
-    """Execute a `heterosim_cpu` command via persistent `--server` pool, with cold fallback."""
-    return _SERVER_POOL.run_cmd(cmd, env=env, timeout=timeout, cwd=cwd)
+    """Execute a `heterosim_cpu` command via persistent `--server` pool, with cold/streaming fallback."""
+    return _SERVER_POOL.run_cmd(cmd, env=env, timeout=timeout, cwd=cwd, stderr_line_cb=stderr_line_cb)
 
 
 def run_microarch_batch(

@@ -1674,13 +1674,13 @@ async function createServer() {
     const lockstepLayers = lockstepLayersRaw || 'representative';
     const lockstepAddrTrace = sanitizeSafeText(body.lockstep_addr_trace, 256);
     const lockstepPrecision: 'exhaustive' | 'standard' =
-      body.lockstep_precision === 'standard'
-        ? 'standard'
-        : body.lockstep_precision === 'exhaustive'
-          ? 'exhaustive'
-          : body.lockstep_full_grid === false
-            ? 'standard'
-            : 'exhaustive';
+      body.lockstep_precision === 'exhaustive'
+        ? 'exhaustive'
+        : body.lockstep_precision === 'standard'
+          ? 'standard'
+          : body.lockstep_full_grid === true
+            ? 'exhaustive'
+            : 'standard';
     const lockstepFullGrid = lockstepPrecision === 'exhaustive';
     const lockstepMegamoeFused: 'auto' | 'on' | 'off' =
       body.lockstep_megamoe_fused === 'on' || body.lockstep_megamoe_fused === 'off'

@@ -51,8 +51,8 @@ export const FULL_CYCLE_DEFAULTS: Partial<SimulationRequest> = {
   lockstep_layer: true,
   lockstep_scope: 'both',
   lockstep_layers: 'representative',
-  lockstep_precision: 'exhaustive',
-  lockstep_full_grid: true,
+  lockstep_precision: 'standard',
+  lockstep_full_grid: false,
 };
 
 export const PRESET_CONFIG_PATCHES: Record<
@@ -83,8 +83,8 @@ export const PRESET_CONFIG_PATCHES: Record<
     strict_layer_trace: true,
     lockstep_layer: true,
     lockstep_scope: 'both',
-    lockstep_precision: 'exhaustive',
-    lockstep_full_grid: true,
+    lockstep_precision: 'standard',
+    lockstep_full_grid: false,
   },
   'full-fast': {
     modes: { framework_graph: 'fast', kernel_isa: 'fast', microarch: 'fast', serving: 'fast' },
@@ -154,7 +154,7 @@ export function normalizeSimulationRequestForRun(
   }
 
   const precision: 'exhaustive' | 'standard' =
-    req.lockstep_precision ?? (req.lockstep_full_grid === false ? 'standard' : 'exhaustive');
+    req.lockstep_precision ?? (req.lockstep_full_grid === true ? 'exhaustive' : 'standard');
 
   return {
     ...req,

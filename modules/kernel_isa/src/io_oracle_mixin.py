@@ -1334,6 +1334,10 @@ class L2IoCoSimMixin:
                 if not isinstance(k_fb, dict):
                     scaled_by_kind[k_name] = k_fb
                     continue
+                if str(k_name).lower() == "tail":
+                    # Prefill tail (`lm_head_proj` + `sampler_verify`) projects last token per sequence, not all prompt tokens.
+                    scaled_by_kind[k_name] = dict(k_fb)
+                    continue
                 kf = dict(k_fb)
                 n_sim = max(1, int(kf.get("simulated_layers", 1) or 1))
                 for fld, flr in (
@@ -1363,6 +1367,9 @@ class L2IoCoSimMixin:
             for k_name, kp in fsp["by_kind"].items():
                 if not isinstance(kp, dict):
                     scaled_fsp_bk[k_name] = kp
+                    continue
+                if str(k_name).lower() == "tail":
+                    scaled_fsp_bk[k_name] = dict(kp)
                     continue
                 kp_s = dict(kp)
                 for fld in (
@@ -1474,6 +1481,7 @@ class L2IoCoSimMixin:
         include_mtp_draft: bool = False,
         mtp_layer_type: str = "moe",
         multistream_moe: bool = True,
+        progress_cb: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         """Run (or fetch cached) unified real `.co` cross-layer lockstep simulation inside L4.
 
@@ -1693,6 +1701,38 @@ class L2IoCoSimMixin:
                     eff_threads = int(threads_override)
                 else:
                     eff_threads = _ls_threads_solo if _cur_active_ls <= 1 else _ls_threads_conc
+                _ls_prog_cb = None
+                if progress_cb is not None or os.environ.get("HETEROSIM_PROGRESS") == "1":
+                    def _on_ls_kernel_progress(k_done: int, k_tot: int, k_nm: str, k_cyc: int) -> None:
+                        if progress_cb is not None:
+                            try:
+                                progress_cb(k_done, k_tot, k_nm, k_cyc)
+                            except Exception:
+                                pass
+                        if os.environ.get("HETEROSIM_PROGRESS") == "1":
+                            try:
+                                _cur_ctx = str(getattr(self, "_progress_context", "") or _prev_ctx).strip()
+                                _k_region = (
+                                    f"{_cur_ctx} · 锁步 {ph} tok={tok_bucket} [{k_done}/{k_tot}] {k_nm}"
+                                    if _cur_ctx
+                                    else f"{eff_gpus}卡锁步 ({ph} · {tok_bucket} tok/卡 · {k_done}/{k_tot} {k_nm})"
+                                )
+                                _sys.stderr.write(
+                                    "__HSIM_PROGRESS__ "
+                                    + _json.dumps({
+                                        "stage": (
+                                            f"L4 Serving · 多卡跨层锁步 "
+                                            f"({eff_gpus}G {ph} tok={tok_bucket} · {k_done}/{k_tot})"
+                                        ),
+                                        "graph_region": _k_region,
+                                        "kernel": f"[{k_done}/{k_tot}] {k_nm} (cyc={k_cyc})",
+                                    }, ensure_ascii=False)
+                                    + "\n"
+                                )
+                                _sys.stderr.flush()
+                            except OSError:
+                                pass
+                    _ls_prog_cb = _on_ls_kernel_progress
                 try:
                     rep = run_lockstep_layer_simulation(
                         out_dir=run_sub,
@@ -1732,6 +1772,7 @@ class L2IoCoSimMixin:
                         include_mtp_draft=inc_mtp,
                         mtp_layer_type=str(mtp_layer_type or "moe"),
                         multistream_moe=ms_moe,
+                        progress_cb=_ls_prog_cb,
                     )
                 finally:
                     with self._io_lock:

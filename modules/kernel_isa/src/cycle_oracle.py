@@ -246,6 +246,7 @@ class KernelSimCache(L2IoCoSimMixin):
             workers_override=int(workers or 0),
             mem_budget_gb_override=float(mem_budget_gb or 0.0),
             fidelity=self.fidelity,
+            lockstep_precision=self.lockstep_precision,
         )
         self.threads = int(self.resource_plan.threads_per_sim)
         self.comm_threads = int(self.resource_plan.comm_threads_per_sim)

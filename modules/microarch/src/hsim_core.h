@@ -1460,6 +1460,9 @@ class Sim {
     };
 
     res.records.resize((size_t)K * (size_t)ng);
+    std::vector<int> k_done_gpus((size_t)K, 0);
+    std::vector<uint32_t> k_max_end((size_t)K, 0u);
+    int k_completed_count = 0;
     auto record_gpu_k = [&](int g, int k, uint32_t end_t) {
       const GpuStreamSnap now_s = take_snap(g);
       const GpuStreamSnap& s0 = streams[g].snap;
@@ -1503,6 +1506,15 @@ class Sim {
         res.cross_kernel_ic_hits += rec.ic_hit;
       }
       streams[g].last_end_t = end_t;
+      if (k >= 0 && k < K) {
+        if (end_t > k_max_end[(size_t)k]) k_max_end[(size_t)k] = end_t;
+        if (++k_done_gpus[(size_t)k] == ng) {
+          ++k_completed_count;
+          std::fprintf(stderr, "[lockstep] %d/%d %s cycle=%u\n",
+                       k_completed_count, K, kernels[(size_t)k].name.c_str(), k_max_end[(size_t)k]);
+          std::fflush(stderr);
+        }
+      }
     };
 
     auto advance_streams = [&](uint32_t now_cyc) {
@@ -2075,6 +2087,9 @@ class Sim {
     }
 
     res.records.resize((size_t)K * (size_t)ng);
+    std::vector<int> k_done_gpus((size_t)K, 0);
+    std::vector<uint32_t> k_max_end((size_t)K, 0u);
+    int k_completed_count = 0;
     auto record_gpu_k = [&](int g, int s, int k, uint32_t end_t) {
       const StreamState& st = gs[(size_t)g][(size_t)s];
       const GpuStreamSnap now_s = take_snap(g);
@@ -2119,6 +2134,15 @@ class Sim {
         res.cross_kernel_ic_hits += rec.ic_hit;
       }
       if (end_t > gpu_last_end[(size_t)g]) gpu_last_end[(size_t)g] = end_t;
+      if (k >= 0 && k < K) {
+        if (end_t > k_max_end[(size_t)k]) k_max_end[(size_t)k] = end_t;
+        if (++k_done_gpus[(size_t)k] == ng) {
+          ++k_completed_count;
+          std::fprintf(stderr, "[lockstep] %d/%d %s cycle=%u\n",
+                       k_completed_count, K, kernels[(size_t)k].name.c_str(), k_max_end[(size_t)k]);
+          std::fflush(stderr);
+        }
+      }
     };
 
     auto launch_gpu_stream_k = [&](int g, int s, int k, uint32_t t) -> size_t {

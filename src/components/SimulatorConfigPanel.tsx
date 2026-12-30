@@ -1839,25 +1839,25 @@ export const SimulatorConfigPanel: React.FC<SimulatorConfigPanelProps> = ({
                           <span className="text-xs font-medium text-slate-700 inline-flex items-center gap-1">
                             {'全锁步精度档位'}
                             <code className="font-mono text-[10px] text-slate-500">--lockstep-precision</code>
-                            <ParamHelp tip="全量精确锁步（默认）：实例化全部真实 CTA、完整 K 循环与 100% 通信流量，零缩放近似；标准全锁步：采用满波次 CTA 量化与稳态大包采样，适合快速扫参。" />
+                            <ParamHelp tip="标准全锁步（默认）：采用满波次 CTA 量化与 64 MiB 稳态通信采样，兼顾周期级物理精度与内存/耗时；全量精确锁步（按需）：实例化全部真实 CTA、完整 K 循环与 100% 通信流量，零缩放近似（Prefill 大块将自动串行以防内存溢出）。" />
                           </span>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                           {([
                             {
-                              id: 'exhaustive' as const,
-                              title: '全量精确锁步（默认）',
-                              desc: '全网格真实 CTA · 零通信采样 · 最高物理保真度',
+                              id: 'standard' as const,
+                              title: '标准全锁步（默认）',
+                              desc: '满波次 CTA 量化 · 64 MiB 稳态采样 · 推荐常规仿真与扫参',
                             },
                             {
-                              id: 'standard' as const,
-                              title: '标准全锁步（快速）',
-                              desc: '满波次 CTA 量化 · 64 MiB 稳态采样 · 适合快速扫参',
+                              id: 'exhaustive' as const,
+                              title: '全量精确锁步（按需）',
+                              desc: '全网格真实 CTA · 零通信采样 · 高内存（自动串行防 OOM）',
                             },
                           ]).map((opt) => {
                             const activePrec =
                               config.lockstep_precision ??
-                              (config.lockstep_full_grid === false ? 'standard' : 'exhaustive');
+                              (config.lockstep_full_grid === true ? 'exhaustive' : 'standard');
                             const selected = activePrec === opt.id;
                             return (
                               <button

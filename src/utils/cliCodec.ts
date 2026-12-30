@@ -604,8 +604,8 @@ export function parseOrchestratorCli(
             next.strict_layer_trace = true;
             next.lockstep_layer = true;
             next.lockstep_scope = 'both';
-            next.lockstep_precision = 'exhaustive';
-            next.lockstep_full_grid = true;
+            next.lockstep_precision = 'standard';
+            next.lockstep_full_grid = false;
           } else if (key === 'full-fast') {
             next.io_mode = 'scalar';
             next.io_algo = 'auto';
