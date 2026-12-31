@@ -672,6 +672,176 @@ class TestMemClassContention(unittest.TestCase):
             self.assertGreaterEqual(d4h - d1, 2900, f"expected heavy 4 CTAs in 4 waves (+3000 cyc), got d1={d1}, d4h={d4h}")
             self.assertEqual(int(jc.get("deadlock_guard_wakes", 0)), 0)
 
+    def test_spmd_partner_ctas_no_fake_branch_divergence(self) -> None:
+        """Partner CTAs across GPUs with the same local CTA index must hash uniform=1
+        probabilistic CBRs identically (SPMD blockIdx semantics), avoiding synthetic
+        cross-GPU sync stalls when arrival skew is zero."""
+        if not SIM_BIN.is_file():
+            self.skipTest(f"missing simulator binary: {SIM_BIN}")
+
+        with tempfile.TemporaryDirectory(prefix="hsim_spmd_cta_") as td:
+            comm_htr = Path(td) / "spmd_comm.htr"
+            lines = [
+                "HEADER schema_ver=2 arch=gfx942 gpus=2 grid=8 block=128 waves_per_wg=2",
+                "REGION 0xfc0000000 0x10000000 domain=xgmi",
+            ]
+            # 4 local CTAs per GPU; each has 10 uniform=1 prob=0.5 branches gating a heavy NOP 800
+            # before cross-GPU signal + wait on its local CTA flag slot.
+            for g in range(2):
+                peer = 1 - g
+                for lc in range(4):
+                    flag_off = lc * 0x80
+                    sig_va = 0xfc0450000 + flag_off
+                    wait_va = (g << 40) | sig_va
+                    lines.append(f"WG gpu={g} xcd=0 vgprs=32 sgprs=32 lds=0")
+                    for wi in range(2):
+                        lines.append("  WAVE")
+                        for bi in range(10):
+                            pc_val = 0x1000 + bi * 0x20
+                            lbl = f"skip_{g}_{lc}_{wi}_{bi}"
+                            lines.append(f"    CBR {lbl} prob=0.5000 pc=0x{pc_val:x} uniform=1")
+                            lines.append("    NOP 800")
+                            lines.append(f"    LABEL {lbl}")
+                        if wi == 0:
+                            lines.append(
+                                f"    ATOMIC 0x{sig_va:x} 1 sc1 op=add dtype=i32 scope=system "
+                                f"peer={peer} signal=1 vc=lat domain=xgmi mtype=uc mclass=symm_flag"
+                            )
+                            lines.append("    WAITCNT 0 -1")
+                        lines.append(f"    LABEL spin_{g}_{lc}_{wi}")
+                        lines.append(f"    CBR spin_{g}_{lc}_{wi} wait=0x{wait_va:x} until=1 op=ge")
+                        lines.append("    EXIT")
+                        lines.append("  ENDWAVE")
+                    lines.append("ENDWG")
+            comm_htr.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            mf = Path(td) / "mf.json"
+            mf.write_text(json.dumps({
+                "gpus": 2,
+                "kernels": [{
+                    "name": "spmd_sym_comm",
+                    "role": "comm",
+                    "trace": str(comm_htr),
+                    "launch_cyc": 0,
+                    "flush_l1": 0,
+                    "flush_l2": 0,
+                }],
+            }), encoding="utf-8")
+            out_j = Path(td) / "out.json"
+            subprocess.run(
+                [
+                    str(SIM_BIN), "--backend", "cpu", "--arch", "mi300x-8g", "--gpus", "2",
+                    "--xcds", "1", "--cus", "4", "--sym", "0", "--fidelity", "cycle", "--threads", "2",
+                    "--lockstep-manifest", str(mf), "--lockstep-out", str(out_j),
+                ],
+                capture_output=True, text=True, timeout=15, check=True,
+            )
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            recs = sorted(doc["records"], key=lambda r: r["gpu_id"])
+            self.assertEqual(len(recs), 2)
+            # Identical SPMD branch paths => identical executed instruction counts and near-zero skew/wait.
+            self.assertEqual(recs[0]["insts"], recs[1]["insts"])
+            self.assertLess(abs(recs[0]["end_cycle"] - recs[1]["end_cycle"]), 100)
+            for r in recs:
+                self.assertLess(int(r["stall_event_wall"]), 150)
+
+    def test_multistream_sync_wait_attribution_and_skew_window(self) -> None:
+        """In multi-stream lockstep with genuine arrival skew:
+        1) Concurrent compute kernels on another stream must have stall_event_wall == 0 and 0 wake_flows.
+        2) Early-arriving GPU in the comm kernel gets true stall_event_wall and [ev_wait_start_cycle, ev_wait_end_cycle]
+           inside its kernel span, while last-arriving GPU gets stall_event_wall == 0."""
+        if not SIM_BIN.is_file():
+            self.skipTest(f"missing simulator binary: {SIM_BIN}")
+
+        with tempfile.TemporaryDirectory(prefix="hsim_ms_attr_") as td:
+            # k0 (main): GPU 0 short (NOP 200), GPU 1 long (NOP 5200) -> 5000-cycle genuine arrival skew
+            k0 = Path(td) / "k0_skew.htr"
+            k0.write_text("\n".join([
+                "HEADER schema_ver=2 arch=gfx942 gpus=2 grid=2 block=64 waves_per_wg=1",
+                "WG gpu=0 xcd=0 vgprs=32 sgprs=16 lds=0",
+                "  WAVE", "    NOP 200", "    EXIT", "  ENDWAVE",
+                "ENDWG",
+                "WG gpu=1 xcd=0 vgprs=32 sgprs=16 lds=0",
+                "  WAVE", "    NOP 5200", "    EXIT", "  ENDWAVE",
+                "ENDWG",
+            ]) + "\n", encoding="utf-8")
+
+            # k1 (main): concurrent compute running on stream=main alongside k2 (stream=comm)
+            k1 = Path(td) / "k1_compute.htr"
+            k1.write_text("\n".join([
+                "HEADER schema_ver=2 arch=gfx942 gpus=2 grid=2 block=64 waves_per_wg=1",
+                "WG gpu=0 xcd=0 vgprs=32 sgprs=16 lds=0",
+                "  WAVE", "    NOP 7000", "    EXIT", "  ENDWAVE",
+                "ENDWG",
+                "WG gpu=1 xcd=0 vgprs=32 sgprs=16 lds=0",
+                "  WAVE", "    NOP 7000", "    EXIT", "  ENDWAVE",
+                "ENDWG",
+            ]) + "\n", encoding="utf-8")
+
+            # k2 (comm): starts after k0 via event ev_k0; does 1000 cyc work, signals peer, then waits at tail
+            k2 = Path(td) / "k2_comm.htr"
+            k2_lines = [
+                "HEADER schema_ver=2 arch=gfx942 gpus=2 grid=2 block=64 waves_per_wg=1",
+                "REGION 0xfc0000000 0x10000000 domain=xgmi",
+            ]
+            for g in range(2):
+                peer = 1 - g
+                wait_va = (g << 40) | 0xfc0460000
+                k2_lines.extend([
+                    f"WG gpu={g} xcd=0 vgprs=32 sgprs=16 lds=0",
+                    "  WAVE",
+                    "    NOP 1000",
+                    f"    ATOMIC 0xfc0460000 1 sc1 op=add dtype=i32 scope=system peer={peer} signal=1 vc=lat domain=xgmi mtype=uc mclass=symm_flag",
+                    "    WAITCNT 0 -1",
+                    "    LABEL spin_tail",
+                    f"    CBR spin_tail wait=0x{wait_va:x} until=1 op=ge",
+                    "    EXIT",
+                    "  ENDWAVE",
+                    "ENDWG",
+                ])
+            k2.write_text("\n".join(k2_lines) + "\n", encoding="utf-8")
+
+            mf = Path(td) / "mf_ms.json"
+            mf.write_text(json.dumps({
+                "gpus": 2,
+                "kernels": [
+                    {"name": "k0_skew", "role": "compute", "stream": "main", "trace": str(k0),
+                     "launch_cyc": 0, "record_events": ["ev_k0"]},
+                    {"name": "k1_compute", "role": "compute", "stream": "main", "trace": str(k1),
+                     "launch_cyc": 0},
+                    {"name": "k2_comm", "role": "comm", "stream": "comm", "trace": str(k2),
+                     "launch_cyc": 0, "wait_events": ["ev_k0"]},
+                ],
+            }), encoding="utf-8")
+            out_j = Path(td) / "out_ms.json"
+            subprocess.run(
+                [
+                    str(SIM_BIN), "--backend", "cpu", "--arch", "mi300x-8g", "--gpus", "2",
+                    "--xcds", "1", "--cus", "4", "--sym", "0", "--fidelity", "cycle", "--threads", "2",
+                    "--lockstep-manifest", str(mf), "--lockstep-out", str(out_j),
+                ],
+                capture_output=True, text=True, timeout=15, check=True,
+            )
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_kg = {(r["kernel_idx"], r["gpu_id"]): r for r in doc["records"]}
+            # Compute kernels k0 and k1 must NEVER receive comm sync waits!
+            for k_idx in (0, 1):
+                for g in (0, 1):
+                    self.assertEqual(int(by_kg[(k_idx, g)]["stall_event_wall"]), 0)
+            # Wake flows must be attributed exclusively to comm kernel k2 (index 2).
+            wfs = doc.get("wake_flows") or []
+            self.assertGreater(len(wfs), 0)
+            self.assertTrue(all(int(w["kernel_idx"]) == 2 for w in wfs), f"misattributed wake_flows: {wfs}")
+            # Comm kernel k2: early GPU 0 waits ~5000 cycles AFTER its 1000-cycle pre-wait work;
+            # late GPU 1 arrives last and has 0 wait.
+            r_g0 = by_kg[(2, 0)]
+            r_g1 = by_kg[(2, 1)]
+            self.assertGreater(int(r_g0["stall_event_wall"]), 3500)
+            self.assertEqual(int(r_g1["stall_event_wall"]), 0)
+            self.assertGreater(int(r_g0["ev_wait_start_cycle"]), int(r_g0["start_cycle"]) + 800)
+            self.assertGreater(int(r_g0["ev_wait_end_cycle"]), int(r_g0["ev_wait_start_cycle"]))
+            self.assertLessEqual(int(r_g0["ev_wait_end_cycle"]), int(r_g0["end_cycle"]))
+
 
 if __name__ == "__main__":
     unittest.main()

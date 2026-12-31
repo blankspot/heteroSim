@@ -25,12 +25,15 @@ export interface GanttBarSegment {
   widthPct: number;
   launchLeftPct: number;
   launchWidthPct: number;
+  waitLeftPct: number;
   waitWidthPct: number;
   startUs: number;
   endUs: number;
   durUs: number;
   launchUs: number;
   waitUs: number;
+  waitStartUs?: number;
+  waitEndUs?: number;
   record: LockstepKernelGpuRecord;
   kernel: LockstepKernelSummary | null;
 }
@@ -218,6 +221,23 @@ export function buildGanttLayout(
     return label.includes(query);
   };
 
+  // Index optional hardware wake_flows by (dst_gpu, kernel_idx) so legacy reports without
+  // explicit `ev_wait_start_us` still anchor the sync-wait hatch at its true temporal window.
+  const wakeWindowByGpuKernel = new Map<string, { minStartUs: number; maxEndUs: number }>();
+  for (const wf of report.wake_flows ?? []) {
+    const ws = Number(wf.wait_start_us);
+    const we = Number(wf.wake_us);
+    if (!Number.isFinite(ws) || !Number.isFinite(we) || we <= ws) continue;
+    const key = `${wf.dst_gpu}:${wf.kernel_idx}`;
+    const prev = wakeWindowByGpuKernel.get(key);
+    if (!prev) {
+      wakeWindowByGpuKernel.set(key, { minStartUs: ws, maxEndUs: we });
+    } else {
+      if (ws < prev.minStartUs) prev.minStartUs = ws;
+      if (we > prev.maxEndUs) prev.maxEndUs = we;
+    }
+  }
+
   const rows: GanttGpuRow[] = [];
   for (let g = 0; g < numGpus; g += 1) {
     const nodeId = Math.floor(g / gpusPerNode);
@@ -232,7 +252,7 @@ export function buildGanttLayout(
       const endUs = Math.max(startUs, Number(rec.end_us || startUs));
       const durUs = Math.max(0, endUs - startUs);
       const launchUs = Math.max(0, Number(rec.launch_overhead_cycles || 0) * cycToUs);
-      // Use exact C++ per-GPU wall-clock sync wait interval union (`stall_event_wall`).
+      // Use exact C++ per-GPU wall-clock sync stall (`stall_event_wall`).
       // For legacy reports that only recorded summed wave-cycles (`stall_event`), normalize
       // by estimated concurrent wavefronts (~4 waves/CTA) so wave-cycles are never plotted as wall-clock.
       const rawWaitUs =
@@ -254,6 +274,31 @@ export function buildGanttLayout(
       const launchWidthPct = Math.max(0, Math.min(leftPct - launchLeftPct, (launchUs / totalUs) * 100));
       const waitWidthPct = durUs > 0 ? Math.min(100, (waitUs / durUs) * 100) : 0;
 
+      let waitLeftPct = 0;
+      let waitStartUs: number | undefined;
+      let waitEndUs: number | undefined;
+      if (waitUs > 0 && durUs > 0) {
+        const recWs = Number(rec.ev_wait_start_us);
+        const recWe = Number(rec.ev_wait_end_us);
+        const hasRecWin =
+          Number.isFinite(recWs) &&
+          Number.isFinite(recWe) &&
+          recWe > recWs &&
+          recWs >= startUs - 1e-3 &&
+          recWs <= endUs + 1e-3;
+        const wfWin = wakeWindowByGpuKernel.get(`${g}:${rec.kernel_idx}`);
+        const hasWfWin =
+          !hasRecWin &&
+          wfWin !== undefined &&
+          wfWin.minStartUs >= startUs - 1e-3 &&
+          wfWin.minStartUs <= endUs + 1e-3;
+        const rawAnchor = hasRecWin ? recWs : hasWfWin ? wfWin.minStartUs : startUs;
+        const clampedStart = Math.max(startUs, Math.min(endUs - waitUs, rawAnchor));
+        waitStartUs = clampedStart;
+        waitEndUs = Math.min(endUs, clampedStart + waitUs);
+        waitLeftPct = Math.max(0, Math.min(100 - waitWidthPct, ((clampedStart - startUs) / durUs) * 100));
+      }
+
       return {
         key: `${g}-${rec.kernel_idx}`,
         kernelIdx: rec.kernel_idx,
@@ -266,12 +311,15 @@ export function buildGanttLayout(
         widthPct,
         launchLeftPct,
         launchWidthPct,
+        waitLeftPct,
         waitWidthPct,
         startUs,
         endUs,
         durUs,
         launchUs,
         waitUs,
+        waitStartUs,
+        waitEndUs,
         record: rec,
         kernel: k,
       };

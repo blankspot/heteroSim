@@ -3605,7 +3605,10 @@ def export_lockstep_perfetto(
             end_us = float(rec.get("end_us", start_us))
             dur_us = max(0.02, end_us - start_us)
             launch_us = float(rec.get("launch_overhead_cycles", 0)) * cyc_to_us
-            ev_stall = int(rec.get("stall_event", 0))
+            ev_stall_raw = int(rec.get("stall_event", 0))
+            ev_stall = int(rec["stall_event_wall"]) if rec.get("stall_event_wall") is not None else ev_stall_raw
+            ev_ws_us = float(rec.get("ev_wait_start_us", 0.0) or 0.0)
+            ev_we_us = float(rec.get("ev_wait_end_us", 0.0) or 0.0)
             fence_stall = int(rec.get("stall_fence", 0))
             vmcnt_stall = int(rec.get("stall_vmcnt", rec.get("stall_vmem", 0)))
             mfma_cyc = int(rec.get("mfma_busy_cycles", rec.get("stall_mfma", 0)))
@@ -3637,6 +3640,7 @@ def export_lockstep_perfetto(
                 skew_us = max(0.0, straggler_start - start_us)
                 raw_fio = float(rec.get("first_io_us", 0.0) or 0.0)
                 raw_lio = float(rec.get("last_io_us", 0.0) or 0.0)
+                has_ev_win = ev_we_us > ev_ws_us and start_us <= ev_ws_us <= end_us
                 if raw_lio > raw_fio and start_us <= raw_fio <= end_us:
                     io_s = max(start_us, min(end_us, raw_fio))
                     io_e = max(io_s, min(end_us, raw_lio))
@@ -3662,7 +3666,8 @@ def export_lockstep_perfetto(
                         "args": {"tx_bytes": tx_b, "queue_cycles": q_cyc, "remote_lines": rem_lines, "l2_hit": l2_h, "ic_hit": ic_h, "hbm": hbm_h},
                     })
                     if sync_us > 0.005:
-                        s_ts = round(max(start_us, min(end_us - sync_us, io_s)), 4)
+                        anchor_ts = ev_ws_us if has_ev_win else io_s
+                        s_ts = round(max(start_us, min(end_us - sync_us, anchor_ts)), 4)
                         events.append({
                             "name": f"{kname} · Event Wait & Fence (C++)",
                             "cat": "sync_blocking",
@@ -3696,13 +3701,14 @@ def export_lockstep_perfetto(
                         "args": {"role": krole, "tx_bytes": tx_b, "queue_cycles": q_cyc, "insts": int(rec.get("insts", 0)), "ctas": int(rec.get("ctas_completed", 0))},
                     })
                     if sync_us > 0.005:
+                        s_ts = round(max(start_us, min(end_us - sync_us, ev_ws_us if has_ev_win else start_us)), 4)
                         events.append({
                             "name": f"{kname} · Event Wait & Fence (C++)",
                             "cat": "sync_blocking",
                             "ph": "X",
                             "pid": g,
                             "tid": 3,
-                            "ts": round(start_us, 4),
+                            "ts": s_ts,
                             "dur": round(sync_us, 4),
                             "args": {"stall_event_cycles": ev_stall, "stall_fence_cycles": fence_stall, "arrival_skew_us": round(skew_us, 3)},
                         })

@@ -749,7 +749,11 @@ def build_stage4e_comm_timeline(report: Dict[str, Any]) -> Dict[str, Any]:
             dur = rel_end - rel_start
 
             launch_us = min(dur, max(0.0, float(rec.get("launch_overhead_cycles", 0)) * cyc_to_us))
-            ev_cyc = int(rec.get("stall_event", 0) or 0)
+            ev_cyc_raw = int(rec.get("stall_event", 0) or 0)
+            ev_cyc = int(rec["stall_event_wall"]) if rec.get("stall_event_wall") is not None else ev_cyc_raw
+            ev_ws_abs = float(rec.get("ev_wait_start_us", 0.0) or 0.0)
+            ev_we_abs = float(rec.get("ev_wait_end_us", 0.0) or 0.0)
+            has_ev_win = ev_we_abs > ev_ws_abs and abs_start <= ev_ws_abs <= abs_end
             fence_cyc = int(rec.get("stall_fence", 0) or 0)
             ev_us = min(dur, max(0.0, float(ev_cyc) * cyc_to_us))
             fence_us = min(max(0.0, dur - ev_us), max(0.0, float(fence_cyc) * cyc_to_us))
@@ -797,7 +801,8 @@ def build_stage4e_comm_timeline(report: Dict[str, Any]) -> Dict[str, Any]:
                     "detail": f"真实 C++ IO 窗口 tx={tx_b:,} B queue={q_cyc:,} cyc",
                 })
                 if sync_us > 0.005:
-                    s_start = round(max(rel_start, min(rel_end - sync_us, io_s)), 4)
+                    anchor_rel = (ev_ws_abs - min_start) if has_ev_win else io_s
+                    s_start = round(max(rel_start, min(rel_end - sync_us, anchor_rel)), 4)
                     s_end = round(min(rel_end, s_start + sync_us), 4)
                     segs.append({
                         "id": f"ls_{k_idx}_g{g}_sync",
@@ -809,7 +814,7 @@ def build_stage4e_comm_timeline(report: Dict[str, Any]) -> Dict[str, Any]:
                         "dur_us": round(max(0.001, s_end - s_start), 4),
                         "stall_event_cycles": ev_cyc,
                         "fence_cycles": fence_cyc,
-                        "detail": f"stall_event={ev_cyc:,} cyc, stall_fence={fence_cyc:,} cyc (到达偏斜 {skew_arrival:.3f} µs)",
+                        "detail": f"stall_event_wall={ev_cyc:,} cyc, stall_fence={fence_cyc:,} cyc (到达偏斜 {skew_arrival:.3f} µs)",
                     })
                 if io_e < rel_end - 0.005:
                     segs.append({

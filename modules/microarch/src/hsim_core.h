@@ -249,6 +249,7 @@ struct KernelGpuRecord {
   uint64_t mfma_busy_cycles = 0;
   uint64_t stall_event = 0;
   uint64_t stall_event_wall = 0;
+  uint32_t ev_wait_start_cycle = 0, ev_wait_end_cycle = 0;
   uint64_t stall_fence = 0;
   uint64_t stall_vmcnt = 0;
   uint64_t l1_hit = 0, l1_miss = 0;
@@ -581,17 +582,21 @@ class Sim {
 
     const int nx = c_.n_xcd();
     xcd_queues_.assign(nx, std::vector<int>());
+    grid_local_cta_ids_.assign(grid_storage_.size(), 0u);
     int rr = 0;
     std::vector<int> gpu_rr(c_.sim_gpus(), 0);
+    std::vector<uint32_t> gpu_local_cta(c_.sim_gpus(), 0u);
     for (int i = 0; i < (int)grid_storage_.size(); ++i) {
       const Workgroup& wg = grid_storage_[i];
       int x = 0;
       if (wg.target_gpu >= 0) {
         int g = wg.target_gpu % c_.sim_gpus();
+        grid_local_cta_ids_[(size_t)i] = gpu_local_cta[(size_t)g]++;
         int lx = (wg.target_xcd >= 0) ? (wg.target_xcd % c_.xcd_per_gpu)
                                       : (gpu_rr[g]++ % c_.xcd_per_gpu);
         x = g * c_.xcd_per_gpu + lx;
       } else {
+        grid_local_cta_ids_[(size_t)i] = (uint32_t)i;
         x = rr++ % nx;
       }
       xcd_queues_[x].push_back(i);
@@ -1306,16 +1311,21 @@ class Sim {
         }
       }
       compute_grid_occupancy(grid, k_wg_size[k], k_wgs_per_cu[k]);
+      if ((int)lockstep_local_cta_ids_.size() < K) lockstep_local_cta_ids_.resize(K);
+      lockstep_local_cta_ids_[k].assign(grid.size(), 0u);
       int rr = 0;
       std::vector<int> gpu_rr(ng, 0);
+      std::vector<uint32_t> gpu_local_cta(ng, 0u);
       for (int i = 0; i < (int)grid.size(); ++i) {
         const Workgroup& wg = grid[i];
         int x = 0;
         if (wg.target_gpu >= 0) {
           int g = wg.target_gpu % ng;
+          lockstep_local_cta_ids_[k][(size_t)i] = gpu_local_cta[(size_t)g]++;
           int lx = (wg.target_xcd >= 0) ? (wg.target_xcd % c_.xcd_per_gpu) : (gpu_rr[g]++ % c_.xcd_per_gpu);
           x = g * c_.xcd_per_gpu + lx;
         } else {
+          lockstep_local_cta_ids_[k][(size_t)i] = (uint32_t)i;
           x = rr++ % nx;
         }
         k_xcd_queues[k][x].push_back(i);
@@ -1477,7 +1487,8 @@ class Sim {
       rec.insts = now_s.insts - s0.insts;
       rec.mfma_busy_cycles = now_s.mfma - s0.mfma;
       rec.stall_event = now_s.ev - s0.ev;
-      rec.stall_event_wall = sum_gpu_ev_wait_wall(g, k, rec.start_cycle, rec.end_cycle);
+      rec.stall_event_wall = sum_gpu_ev_wait_wall(
+          g, k, rec.start_cycle, rec.end_cycle, &rec.ev_wait_start_cycle, &rec.ev_wait_end_cycle);
       rec.stall_fence = now_s.fence - s0.fence;
       rec.stall_vmcnt = now_s.vmcnt - s0.vmcnt;
       rec.l1_hit = now_s.l1_hit - s0.l1_hit;
@@ -1855,16 +1866,21 @@ class Sim {
       }
       compute_grid_occupancy(grid, k_wg_size[k], k_wgs_per_cu[k]);
       if (k_wg_size[k] > max_wg_size) max_wg_size = k_wg_size[k];
+      if ((int)lockstep_local_cta_ids_.size() < K) lockstep_local_cta_ids_.resize(K);
+      lockstep_local_cta_ids_[k].assign(grid.size(), 0u);
       int rr = 0;
       std::vector<int> gpu_rr(ng, 0);
+      std::vector<uint32_t> gpu_local_cta(ng, 0u);
       for (int i = 0; i < (int)grid.size(); ++i) {
         const Workgroup& wg = grid[i];
         int x = 0;
         if (wg.target_gpu >= 0) {
           int g = wg.target_gpu % ng;
+          lockstep_local_cta_ids_[k][(size_t)i] = gpu_local_cta[(size_t)g]++;
           int lx = (wg.target_xcd >= 0) ? (wg.target_xcd % c_.xcd_per_gpu) : (gpu_rr[g]++ % c_.xcd_per_gpu);
           x = g * c_.xcd_per_gpu + lx;
         } else {
+          lockstep_local_cta_ids_[k][(size_t)i] = (uint32_t)i;
           x = rr++ % nx;
         }
         k_xcd_queues[k][x].push_back(i);
@@ -2107,7 +2123,8 @@ class Sim {
       rec.insts = now_s.insts - s0.insts;
       rec.mfma_busy_cycles = now_s.mfma - s0.mfma;
       rec.stall_event = now_s.ev - s0.ev;
-      rec.stall_event_wall = sum_gpu_ev_wait_wall(g, k, rec.start_cycle, rec.end_cycle);
+      rec.stall_event_wall = sum_gpu_ev_wait_wall(
+          g, k, rec.start_cycle, rec.end_cycle, &rec.ev_wait_start_cycle, &rec.ev_wait_end_cycle);
       rec.stall_fence = now_s.fence - s0.fence;
       rec.stall_vmcnt = now_s.vmcnt - s0.vmcnt;
       rec.l1_hit = now_s.l1_hit - s0.l1_hit;
@@ -2557,6 +2574,8 @@ class Sim {
     bool at_fence = false;
     bool claim_wait = false;
     uint32_t ev_wait_start_t = 0;  // cycle when wave blocked on BR_EVENT
+    uint32_t bar_wait_start_t = 0; // cycle when wave blocked on OP_BARRIER
+    uint32_t launch_t = 0;         // cycle when wave was launched into a WG slot
     int16_t cur_phase = -1;        // active OP_PHASE id for hardware-timer attribution
     int16_t pending_phase = -1;    // pending OP_PHASE id seen by fast-mode loop ctrl
     int16_t pending_fetch_phase = -1;  // pending OP_PHASE id seen by cycle-mode fetch
@@ -2645,6 +2664,7 @@ class Sim {
       io_scale_x16 = (io_s_x16 >= 16u) ? io_s_x16 : 16u;
       pc = 0; done = false; at_barrier = false; prio = 0; barrier_ready = 0; nop_until = 0;
       ev_wait = false; ev_queued = false; at_fence = false; claim_wait = false; ev_wait_start_t = 0;
+      bar_wait_start_t = 0; launch_t = 0;
       cur_phase = -1; pending_phase = -1; pending_fetch_phase = -1;
       ev_wake_t = 0; ev_deadline = 0; ev_pc = 0; ev_tgt = 0;
       ev_addr = 0; ev_val = 0; ev_op = WAIT_GE; ev_poll = 0;
@@ -2762,6 +2782,7 @@ class Sim {
     uint64_t sig_addr = 0;
     uint64_t sig_val = 0;
   };
+  struct EvWaitSpan { int k = -1; uint32_t s = 0, e = 0; };
   // P0-2: one cache line per XCD context. Each context is advanced by exactly one OpenMP thread
   // at a time and updates its own Stats counters every cycle; padding removes cross-XCD false sharing.
   struct alignas(64) XCtx {
@@ -2783,6 +2804,9 @@ class Sim {
     // P0-1: waves that entered an event wait inside this XCD's parallel window. Drained into the
     // shared `waiters_` list from the single-threaded section, so no cross-thread vector mutation.
     std::vector<int> new_waiters;
+    // Per-XCD wave lifetime & barrier wait spans (lock-free; drained serially per kernel at completion).
+    std::vector<EvWaitSpan> wave_life_spans;
+    std::vector<EvWaitSpan> bar_wait_spans;
     size_t cta_next = 0;
     uint32_t cur_k_max_finish = 0;
     uint16_t cur_io_scale_x16 = 16;
@@ -2888,13 +2912,15 @@ class Sim {
           const int n = (int)src.num_waves();
           wg.size = n; wg.alive = n; wg.arrived = 0; wg.kernel_idx = mc.k_idx; wg.occ_cost = cost;
           cu_occ_used_[cu] += cost;
+          const uint32_t spmd_cta = spmd_cta_seed(mc.k_idx, mc.cta_id);
           for (int k = 0; k < n; ++k) {
             Wave& W = waves_[wg.base_w + k];
             const std::vector<uint64_t>* addrs =
                 (k < (int)src.wave_addrs.size() && !src.wave_addrs[k].empty()) ? &src.wave_addrs[k] : nullptr;
-            W.reset(&src.wave_insts((size_t)k), wg_idx, (uint32_t)(mc.cta_id * 64 + k), addrs,
+            W.reset(&src.wave_insts((size_t)k), wg_idx, (uint32_t)(spmd_cta * 64u + (uint32_t)k), addrs,
                     src.wave_grps((size_t)k), src.wave_binding((size_t)k), src.wave_ext((size_t)k),
-                    src.wave_addr_table((size_t)k), (uint32_t)mc.cta_id, io_s);
+                    src.wave_addr_table((size_t)k), spmd_cta, io_s);
+            W.launch_t = t;
             W.barrier_ready = t;
           }
           cu_alive_[cu] += n;
@@ -2916,7 +2942,8 @@ class Sim {
     const int g_id = x / c_.xcd_per_gpu;
     const int wgs_per_cu = lockstep_mode_ ? gpu_wgs_per_cu_[g_id] : wgs_per_cu_;
     const int stride = lockstep_mode_ ? wgs_stride_ : wgs_per_cu_;
-    const std::vector<Workgroup>& gvec = lockstep_mode_ ? (*lockstep_grids_[gpu_cur_k_[g_id]]) : grid_storage_;
+    const int cur_k = lockstep_mode_ ? gpu_cur_k_[g_id] : -1;
+    const std::vector<Workgroup>& gvec = lockstep_mode_ ? (*lockstep_grids_[cur_k]) : grid_storage_;
     const int cu0 = x * c_.cu_per_xcd, cu1 = cu0 + c_.cu_per_xcd;
     auto try_slot = [&](int cu, int g) {
       int wg_idx = cu * stride + g;
@@ -2927,14 +2954,16 @@ class Sim {
         const uint16_t io_s = (uint16_t)std::max(16, std::min(65535, (int)std::llround(src.io_scale * 16.0)));
         X.cur_io_scale_x16 = io_s;
         const int n = (int)src.num_waves();
-        wg.size = n; wg.alive = n; wg.arrived = 0;
+        wg.size = n; wg.alive = n; wg.arrived = 0; wg.kernel_idx = cur_k;
+        const uint32_t spmd_cta = spmd_cta_seed(cur_k, cta_id);
         for (int k = 0; k < n; ++k) {
           Wave& W = waves_[wg.base_w + k];
           const std::vector<uint64_t>* addrs =
               (k < (int)src.wave_addrs.size() && !src.wave_addrs[k].empty()) ? &src.wave_addrs[k] : nullptr;
-          W.reset(&src.wave_insts((size_t)k), wg_idx, (uint32_t)(cta_id * 64 + k), addrs,
+          W.reset(&src.wave_insts((size_t)k), wg_idx, (uint32_t)(spmd_cta * 64u + (uint32_t)k), addrs,
                   src.wave_grps((size_t)k), src.wave_binding((size_t)k), src.wave_ext((size_t)k),
-                  src.wave_addr_table((size_t)k), (uint32_t)cta_id, io_s);
+                  src.wave_addr_table((size_t)k), spmd_cta, io_s);
+          W.launch_t = t;
           W.barrier_ready = t;
         }
         cu_alive_[cu] += n;
@@ -3227,6 +3256,9 @@ default: return STALL_NONE;
     if (waves_[w].finish > finish_[w]) finish_[w] = waves_[w].finish;
     if (waves_[w].finish > X.cur_k_max_finish) X.cur_k_max_finish = waves_[w].finish;
     WgState& wg = wgs_[waves_[w].wg_idx];
+    if (lockstep_mode_ && t > waves_[w].launch_t) {
+      X.wave_life_spans.push_back(EvWaitSpan{wg.kernel_idx, waves_[w].launch_t, t});
+    }
     if (multi_stream_mode_ && wg.kernel_idx >= 0 && (size_t)wg.kernel_idx < X.k_max_finish.size()) {
       if (waves_[w].finish > X.k_max_finish[wg.kernel_idx]) X.k_max_finish[wg.kernel_idx] = waves_[w].finish;
     }
@@ -3254,13 +3286,15 @@ default: return STALL_NONE;
           const int n = (int)src.num_waves();
           swg.size = n; swg.alive = n; swg.arrived = 0; swg.kernel_idx = mc.k_idx; swg.occ_cost = cost;
           cu_occ_used_[cu] += cost;
+          const uint32_t spmd_cta = spmd_cta_seed(mc.k_idx, mc.cta_id);
           for (int k = 0; k < n; ++k) {
             Wave& W = waves_[swg.base_w + k];
             const std::vector<uint64_t>* addrs =
                 (k < (int)src.wave_addrs.size() && !src.wave_addrs[k].empty()) ? &src.wave_addrs[k] : nullptr;
-            W.reset(&src.wave_insts((size_t)k), s_idx, (uint32_t)(mc.cta_id * 64 + k), addrs,
+            W.reset(&src.wave_insts((size_t)k), s_idx, (uint32_t)(spmd_cta * 64u + (uint32_t)k), addrs,
                     src.wave_grps((size_t)k), src.wave_binding((size_t)k), src.wave_ext((size_t)k),
-                    src.wave_addr_table((size_t)k), (uint32_t)mc.cta_id, io_s);
+                    src.wave_addr_table((size_t)k), spmd_cta, io_s);
+            W.launch_t = t;
             W.barrier_ready = t + 1;
           }
           cu_alive_[cu] += n;
@@ -3269,17 +3303,20 @@ default: return STALL_NONE;
       } else if (grid_mode_ && X.cta_next < X.cta_queue.size()) {
         const int cta_id = X.cta_queue[X.cta_next++];
         const int g_id = cu / c_.cus_per_gpu();
-        const Workgroup& src = lockstep_mode_ ? (*lockstep_grids_[gpu_cur_k_[g_id]])[cta_id] : grid_storage_[cta_id];
+        const int cur_k = lockstep_mode_ ? gpu_cur_k_[g_id] : -1;
+        const Workgroup& src = lockstep_mode_ ? (*lockstep_grids_[cur_k])[cta_id] : grid_storage_[cta_id];
         const uint16_t io_s = (uint16_t)std::max(16, std::min(65535, (int)std::llround(src.io_scale * 16.0)));
         const int n = (int)src.num_waves();
-        wg.size = n; wg.alive = n; wg.arrived = 0;
+        wg.size = n; wg.alive = n; wg.arrived = 0; wg.kernel_idx = cur_k;
+        const uint32_t spmd_cta = spmd_cta_seed(cur_k, cta_id);
         for (int k = 0; k < n; ++k) {
           Wave& W = waves_[wg.base_w + k];
           const std::vector<uint64_t>* addrs =
               (k < (int)src.wave_addrs.size() && !src.wave_addrs[k].empty()) ? &src.wave_addrs[k] : nullptr;
-          W.reset(&src.wave_insts((size_t)k), waves_[w].wg_idx, (uint32_t)(cta_id * 64 + k), addrs,
+          W.reset(&src.wave_insts((size_t)k), waves_[w].wg_idx, (uint32_t)(spmd_cta * 64u + (uint32_t)k), addrs,
                   src.wave_grps((size_t)k), src.wave_binding((size_t)k), src.wave_ext((size_t)k),
-                  src.wave_addr_table((size_t)k), (uint32_t)cta_id, io_s);
+                  src.wave_addr_table((size_t)k), spmd_cta, io_s);
+          W.launch_t = t;
           W.barrier_ready = t + 1;
         }
         cu_alive_[cu] += n;
@@ -3289,7 +3326,13 @@ default: return STALL_NONE;
       // Release peer waves waiting at s_barrier if a divergent wave took an early OP_EXIT
       for (int k = 0; k < wg.size; ++k) {
         Wave& peer = waves_[wg.base_w + k];
-        if (!peer.done) { peer.at_barrier = false; peer.barrier_ready = t + 1; }
+        if (!peer.done) {
+          if (lockstep_mode_ && peer.at_barrier && t > peer.bar_wait_start_t) {
+            X.bar_wait_spans.push_back(EvWaitSpan{wg.kernel_idx, peer.bar_wait_start_t, t});
+          }
+          peer.at_barrier = false;
+          peer.barrier_ready = t + 1;
+        }
       }
       wg.arrived = 0;
     }
@@ -4047,10 +4090,17 @@ default: return STALL_NONE;
         ++X.S.barrier_insts;
         WgState& wg = wgs_[W.wg_idx];
         W.at_barrier = true;
+        W.bar_wait_start_t = t;
         if (++wg.arrived >= wg.alive) {
           for (int k = 0; k < wg.size; ++k) {
             Wave& peer = waves_[wg.base_w + k];
-            if (!peer.done) { peer.at_barrier = false; peer.barrier_ready = t + 1; }
+            if (!peer.done) {
+              if (lockstep_mode_ && peer.at_barrier && t > peer.bar_wait_start_t) {
+                X.bar_wait_spans.push_back(EvWaitSpan{wg.kernel_idx, peer.bar_wait_start_t, t});
+              }
+              peer.at_barrier = false;
+              peer.barrier_ready = t + 1;
+            }
           }
           wg.arrived = 0;
         }
@@ -5210,10 +5260,17 @@ default: return STALL_NONE;
         ++X.S.barrier_insts;
         WgState& wg = wgs_[W.wg_idx];
         W.at_barrier = true;
+        W.bar_wait_start_t = t;
         if (++wg.arrived >= wg.alive) {
           for (int k = 0; k < wg.size; ++k) {
             Wave& peer = waves_[wg.base_w + k];
-            if (!peer.done) { peer.at_barrier = false; peer.barrier_ready = t + 1; }
+            if (!peer.done) {
+              if (lockstep_mode_ && peer.at_barrier && t > peer.bar_wait_start_t) {
+                X.bar_wait_spans.push_back(EvWaitSpan{wg.kernel_idx, peer.bar_wait_start_t, t});
+              }
+              peer.at_barrier = false;
+              peer.barrier_ready = t + 1;
+            }
           }
           wg.arrived = 0;
         }
@@ -5862,10 +5919,10 @@ default: return STALL_NONE;
       const uint32_t waited = (now > W.ev_wait_start_t) ? (now - W.ev_wait_start_t) : 1u;
       const int wx = (w / c_.waves_per_cu) / c_.cu_per_xcd;
       const int dst_gpu = wx / std::max(1, c_.xcd_per_gpu);
+      const int k_id = wave_kernel_idx(W, dst_gpu);
       if (wx >= 0 && wx < (int)ctx_.size()) {
         ctx_[wx].S.stall_event += (uint64_t)waited;
-        record_gpu_ev_wait_span(dst_gpu, (lockstep_mode_ && dst_gpu < (int)gpu_cur_k_.size()) ? gpu_cur_k_[dst_gpu] : -1,
-                                W.ev_wait_start_t, now);
+        record_gpu_ev_wait_span(dst_gpu, k_id, W.ev_wait_start_t, now);
         if (W.cur_phase >= 0) {
           PhaseSpan& ps = touch_phase(ctx_[wx], dst_gpu, W.cur_phase, now);
           ps.ev_wait_cyc += (uint64_t)waited;
@@ -5874,8 +5931,7 @@ default: return STALL_NONE;
       if (sat) {
         auto wit = signal_last_writer_.find(W.ev_addr);
         if (wit != signal_last_writer_.end() && wit->second.first >= 0) {
-          record_wake_flow(wit->second.first, dst_gpu, W.cur_phase,
-                           (lockstep_mode_ && dst_gpu < (int)gpu_cur_k_.size()) ? gpu_cur_k_[dst_gpu] : -1,
+          record_wake_flow(wit->second.first, dst_gpu, W.cur_phase, k_id,
                            W.ev_wait_start_t, wit->second.second, now, W.ev_addr);
         }
         ++ev_stats_.ev_wakes;
@@ -5958,10 +6014,10 @@ default: return STALL_NONE;
       const uint32_t waited = (now > W.ev_wait_start_t) ? (now - W.ev_wait_start_t) : 1u;
       const int wx = (w / c_.waves_per_cu) / c_.cu_per_xcd;
       const int dst_gpu = wx / std::max(1, c_.xcd_per_gpu);
+      const int k_id = wave_kernel_idx(W, dst_gpu);
       if (wx >= 0 && wx < (int)ctx_.size()) {
         ctx_[wx].S.stall_event += (uint64_t)waited;
-        record_gpu_ev_wait_span(dst_gpu, (lockstep_mode_ && dst_gpu < (int)gpu_cur_k_.size()) ? gpu_cur_k_[dst_gpu] : -1,
-                                W.ev_wait_start_t, now);
+        record_gpu_ev_wait_span(dst_gpu, k_id, W.ev_wait_start_t, now);
         if (W.cur_phase >= 0) {
           PhaseSpan& ps = touch_phase(ctx_[wx], dst_gpu, W.cur_phase, now);
           ps.ev_wait_cyc += (uint64_t)waited;
@@ -6377,43 +6433,150 @@ default: return STALL_NONE;
   int wgs_stride_ = 1;
   uint64_t inflight_cnt_ = 0;
   std::vector<const std::vector<Workgroup>*> lockstep_grids_;
-  struct EvWaitSpan { int k = -1; uint32_t s = 0, e = 0; };
+  std::vector<uint32_t> grid_local_cta_ids_;
+  std::vector<std::vector<uint32_t>> lockstep_local_cta_ids_;
+  uint32_t spmd_cta_seed(int k_idx, int cta_id) const {
+    if (cta_id < 0) return 0u;
+    if (lockstep_mode_ && k_idx >= 0 && (size_t)k_idx < lockstep_local_cta_ids_.size()) {
+      const auto& v = lockstep_local_cta_ids_[(size_t)k_idx];
+      if ((size_t)cta_id < v.size()) return v[(size_t)cta_id];
+    } else if (!lockstep_mode_ && (size_t)cta_id < grid_local_cta_ids_.size()) {
+      return grid_local_cta_ids_[(size_t)cta_id];
+    }
+    return (uint32_t)cta_id;
+  }
+  int wave_kernel_idx(const Wave& W, int dst_gpu) const {
+    if (!lockstep_mode_) return -1;
+    if (W.wg_idx >= 0 && W.wg_idx < (int)wgs_.size() && wgs_[W.wg_idx].kernel_idx >= 0) {
+      return wgs_[W.wg_idx].kernel_idx;
+    }
+    return (dst_gpu >= 0 && dst_gpu < (int)gpu_cur_k_.size()) ? gpu_cur_k_[dst_gpu] : -1;
+  }
   std::vector<std::vector<EvWaitSpan>> gpu_ev_wait_spans_;
   void record_gpu_ev_wait_span(int dst_gpu, int k, uint32_t s, uint32_t e) {
     if (!lockstep_mode_ || dst_gpu < 0 || dst_gpu >= (int)gpu_ev_wait_spans_.size() || e <= s) return;
     gpu_ev_wait_spans_[(size_t)dst_gpu].push_back(EvWaitSpan{k, s, e});
   }
-  uint64_t sum_gpu_ev_wait_wall(int g, int k, uint32_t k_start, uint32_t k_end) {
+  uint64_t sum_gpu_ev_wait_wall(int g, int k, uint32_t k_start, uint32_t k_end,
+                                uint32_t* out_first_s = nullptr, uint32_t* out_last_e = nullptr) {
+    if (out_first_s) *out_first_s = 0u;
+    if (out_last_e) *out_last_e = 0u;
     if (g < 0 || g >= (int)gpu_ev_wait_spans_.size() || k_end <= k_start) return 0ull;
+    // Always drain consumed per-XCD lifetime and barrier spans for kernel `k` on GPU `g` so
+    // memory stays bounded across long multi-layer runs.
+    std::vector<std::pair<uint32_t, uint32_t>> life_ivs;
+    std::vector<std::pair<uint32_t, uint32_t>> bar_ivs;
+    const int x0 = g * c_.xcd_per_gpu;
+    const int x1 = std::min((int)ctx_.size(), x0 + c_.xcd_per_gpu);
+    for (int x = x0; x < x1; ++x) {
+      auto drain_vec = [&](std::vector<EvWaitSpan>& vec, std::vector<std::pair<uint32_t, uint32_t>>& dst) {
+        size_t keep = 0;
+        for (size_t i = 0; i < vec.size(); ++i) {
+          if (vec[i].k == k || vec[i].k < 0) {
+            const uint32_t a = std::max(k_start, vec[i].s);
+            const uint32_t b = std::min(k_end, vec[i].e);
+            if (b > a) dst.emplace_back(a, b);
+          } else {
+            vec[keep++] = vec[i];
+          }
+        }
+        vec.resize(keep);
+      };
+      drain_vec(ctx_[x].wave_life_spans, life_ivs);
+      drain_vec(ctx_[x].bar_wait_spans, bar_ivs);
+    }
     auto& raw = gpu_ev_wait_spans_[(size_t)g];
     if (raw.empty()) return 0ull;
-    std::vector<std::pair<uint32_t, uint32_t>> ivs;
-    ivs.reserve(raw.size());
+    std::vector<std::pair<uint32_t, uint32_t>> ev_ivs;
+    ev_ivs.reserve(raw.size());
     size_t keep = 0;
     for (size_t i = 0; i < raw.size(); ++i) {
       if (raw[i].k == k || raw[i].k < 0) {
         const uint32_t a = std::max(k_start, raw[i].s);
         const uint32_t b = std::min(k_end, raw[i].e);
-        if (b > a) ivs.emplace_back(a, b);
+        if (b > a) ev_ivs.emplace_back(a, b);
       } else {
         raw[keep++] = raw[i];
       }
     }
     raw.resize(keep);
-    if (ivs.empty()) return 0ull;
-    std::sort(ivs.begin(), ivs.end());
+    if (ev_ivs.empty()) return 0ull;
+    // Measure true GPU-level wall-clock sync stall: cycles where at least one wave of (g, k) is
+    // blocked on BR_EVENT AND 100% of remaining live waves of (g, k) are blocked on BR_EVENT or
+    // intra-WG OP_BARRIER (zero waves executing compute/xGMI/HBM). Early-finishing CTAs whose wait
+    // is overlapped with active xGMI transfers by sibling CTAs on the same GPU are NOT counted as
+    // full-GPU wall-clock stall.
+    if (!life_ivs.empty()) {
+      struct SweepEv {
+        uint32_t t;
+        int8_t d_alive;
+        int8_t d_ev;
+        int8_t d_bar;
+      };
+      std::vector<SweepEv> evs;
+      evs.reserve((life_ivs.size() + ev_ivs.size() + bar_ivs.size()) * 2u);
+      for (const auto& iv : life_ivs) {
+        evs.push_back(SweepEv{iv.first, 1, 0, 0});
+        evs.push_back(SweepEv{iv.second, -1, 0, 0});
+      }
+      for (const auto& iv : ev_ivs) {
+        evs.push_back(SweepEv{iv.first, 0, 1, 0});
+        evs.push_back(SweepEv{iv.second, 0, -1, 0});
+      }
+      for (const auto& iv : bar_ivs) {
+        evs.push_back(SweepEv{iv.first, 0, 0, 1});
+        evs.push_back(SweepEv{iv.second, 0, 0, -1});
+      }
+      std::sort(evs.begin(), evs.end(), [](const SweepEv& a, const SweepEv& b) { return a.t < b.t; });
+      int alive = 0, ev_cnt = 0, bar_cnt = 0;
+      uint32_t prev_t = evs[0].t;
+      uint64_t total = 0;
+      bool has_stall = false;
+      uint32_t first_s = 0u, last_e = 0u;
+      size_t idx = 0;
+      while (idx < evs.size()) {
+        const uint32_t cur_t = evs[idx].t;
+        if (cur_t > prev_t && alive > 0 && ev_cnt > 0 && (ev_cnt + bar_cnt) >= alive) {
+          total += (uint64_t)(cur_t - prev_t);
+          if (!has_stall) {
+            first_s = prev_t;
+            has_stall = true;
+          }
+          last_e = cur_t;
+        }
+        while (idx < evs.size() && evs[idx].t == cur_t) {
+          alive += (int)evs[idx].d_alive;
+          ev_cnt += (int)evs[idx].d_ev;
+          bar_cnt += (int)evs[idx].d_bar;
+          ++idx;
+        }
+        prev_t = cur_t;
+      }
+      if (has_stall) {
+        if (out_first_s) *out_first_s = first_s;
+        if (out_last_e) *out_last_e = last_e;
+      }
+      return std::min<uint64_t>(total, (uint64_t)(k_end - k_start));
+    }
+    // Defensive fallback if no wave lifetime spans were captured: interval union of ev_ivs.
+    std::sort(ev_ivs.begin(), ev_ivs.end());
     uint64_t total = 0;
-    uint32_t cur_s = ivs[0].first, cur_e = ivs[0].second;
-    for (size_t i = 1; i < ivs.size(); ++i) {
-      if (ivs[i].first <= cur_e) {
-        if (ivs[i].second > cur_e) cur_e = ivs[i].second;
+    uint32_t cur_s = ev_ivs[0].first, cur_e = ev_ivs[0].second;
+    const uint32_t first_s = cur_s;
+    uint32_t last_e = cur_e;
+    for (size_t i = 1; i < ev_ivs.size(); ++i) {
+      if (ev_ivs[i].first <= cur_e) {
+        if (ev_ivs[i].second > cur_e) cur_e = ev_ivs[i].second;
       } else {
         total += (uint64_t)(cur_e - cur_s);
-        cur_s = ivs[i].first;
-        cur_e = ivs[i].second;
+        cur_s = ev_ivs[i].first;
+        cur_e = ev_ivs[i].second;
       }
+      if (cur_e > last_e) last_e = cur_e;
     }
     total += (uint64_t)(cur_e - cur_s);
+    if (out_first_s) *out_first_s = first_s;
+    if (out_last_e) *out_last_e = last_e;
     return std::min<uint64_t>(total, (uint64_t)(k_end - k_start));
   }
   std::vector<int> gpu_cur_k_, gpu_wg_size_, gpu_wgs_per_cu_, k_wgs_per_cu_ms_;

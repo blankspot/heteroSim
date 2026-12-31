@@ -214,3 +214,40 @@ test('summarizeLockstepMetrics computes scale label and average sync wait', () =
   assert.ok(kpi.totalEventWaitUs > 0);
   assert.match(kpi.scaleLabelEn, /16 GPUs · 2 Nodes/);
 });
+
+test('buildGanttLayout positions waitLeftPct at ev_wait_start_us and falls back to wake_flows', () => {
+  const rep = makeSampleReport(2, 8);
+  // GPU 0 comm record: [20.5 .. 31.5] (dur 11us), wait = 2.2us occurring near the tail [28.5 .. 30.7]
+  const g0CommRec = rep.records.find((r) => r.gpu_id === 0 && r.kernel_idx === 1)!;
+  g0CommRec.stall_event_wall = Math.round(2.2 * 2100);
+  g0CommRec.ev_wait_start_us = 28.5;
+  g0CommRec.ev_wait_end_us = 30.7;
+
+  // GPU 1 comm record: [22.0 .. 31.5] (dur 9.5us), no ev_wait_start_us, but wake_flows places wait at 26.75us
+  const g1CommRec = rep.records.find((r) => r.gpu_id === 1 && r.kernel_idx === 1)!;
+  g1CommRec.stall_event_wall = Math.round(1.9 * 2100);
+  rep.wake_flows = [
+    {
+      src_gpu: 0,
+      dst_gpu: 1,
+      kernel_idx: 1,
+      wait_start_us: 26.75,
+      wake_us: 28.65,
+    },
+  ];
+
+  const layout = buildGanttLayout(rep);
+  const seg0 = layout.rows[0].segments[1];
+  const seg1 = layout.rows[1].segments[1];
+
+  // GPU 0: (28.5 - 20.5) / 11.0 * 100 = 72.73%
+  assert.ok(Math.abs(seg0.waitLeftPct - ((28.5 - 20.5) / 11.0) * 100) < 0.2);
+  assert.ok(Math.abs(seg0.waitWidthPct - (2.2 / 11.0) * 100) < 0.2);
+  assert.equal(seg0.waitStartUs, 28.5);
+
+  // GPU 1 fallback from wake_flows: (26.75 - 22.0) / 9.5 * 100 = 50%
+  assert.ok(Math.abs(seg1.waitLeftPct - 50) < 0.2);
+  assert.ok(Math.abs(seg1.waitWidthPct - 20) < 0.2);
+  assert.equal(seg1.waitStartUs, 26.75);
+});
+

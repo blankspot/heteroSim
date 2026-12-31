@@ -746,22 +746,23 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                                     left: `${seg.leftPct}%`,
                                     width: `${seg.widthPct}%`,
                                   }}
-                                  title={`${seg.kernelName} (GPU ${seg.gpuId}) · ${seg.startUs.toFixed(2)}–${seg.endUs.toFixed(2)} µs (${seg.durUs.toFixed(2)} µs${seg.waitUs > 0 ? `, wait ${seg.waitUs.toFixed(2)} µs` : ''})`}
+                                  title={`${seg.kernelName} (GPU ${seg.gpuId}) · ${seg.startUs.toFixed(2)}–${seg.endUs.toFixed(2)} µs (${seg.durUs.toFixed(2)} µs${seg.waitUs > 0 ? `, wait ${seg.waitUs.toFixed(2)} µs${seg.waitStartUs !== undefined && seg.waitEndUs !== undefined ? ` @ ${seg.waitStartUs.toFixed(2)}–${seg.waitEndUs.toFixed(2)} µs` : ''}` : ''})`}
                                   className={`absolute top-1 bottom-1 rounded-[2px] text-left overflow-hidden transition-opacity focus:outline-none focus:ring-2 focus:ring-slate-900 ${
                                     isComm
                                       ? 'bg-rose-700 hover:bg-rose-800 text-white'
                                       : 'bg-slate-800 hover:bg-slate-900 text-white'
                                   } ${isSelected ? 'ring-2 ring-amber-400 z-10' : ''}`}
                                 >
-                                  {/* Overlaid hardware sync spin-wait hatch */}
+                                  {/* Overlaid hardware sync spin-wait hatch positioned at true temporal wait window */}
                                   {seg.waitWidthPct > 0.5 && (
                                     <span
                                       style={{
+                                        left: `${seg.waitLeftPct}%`,
                                         width: `${seg.waitWidthPct}%`,
                                         backgroundImage:
                                           'repeating-linear-gradient(135deg, rgba(245,158,11,0.92) 0, rgba(245,158,11,0.92) 3px, rgba(254,243,199,0.85) 3px, rgba(254,243,199,0.85) 6px)',
                                       }}
-                                      className="absolute left-0 top-0 bottom-0 pointer-events-none border-r border-amber-500/80"
+                                      className={`absolute top-0 bottom-0 pointer-events-none ${seg.waitLeftPct > 0.5 ? 'border-l border-amber-500/80' : ''} ${seg.waitLeftPct + seg.waitWidthPct < 99.5 ? 'border-r border-amber-500/80' : ''}`}
                                     />
                                   )}
                                   {seg.widthPct >= 7 && (
@@ -839,6 +840,13 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                         {Math.max(0, selectedSegment.durUs - selectedSegment.waitUs).toFixed(2)} µs
                       </span>
                     </div>
+                    {selectedSegment.waitUs > 0.01 &&
+                      selectedSegment.waitStartUs !== undefined &&
+                      selectedSegment.waitEndUs !== undefined && (
+                        <div className="text-[10px] text-amber-700/80 mt-0.5">
+                          {selectedSegment.waitStartUs.toFixed(2)} → {selectedSegment.waitEndUs.toFixed(2)} µs
+                        </div>
+                      )}
                   </div>
                   <div className="p-2 bg-white border border-slate-200 rounded">
                     <div className="font-sans text-[10px] text-slate-500">

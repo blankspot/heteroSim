@@ -1333,6 +1333,10 @@ export interface LockstepKernelGpuRecord {
   remote: number;
   stall_event: number;
   stall_event_wall?: number;
+  ev_wait_start_cycle?: number;
+  ev_wait_end_cycle?: number;
+  ev_wait_start_us?: number;
+  ev_wait_end_us?: number;
   stall_fence?: number;
   stall_vmcnt?: number;
   mfma_busy_cycles?: number;
@@ -1423,6 +1427,18 @@ export interface LockstepLayerReport {
   perfetto_path?: string;
   kernels: LockstepKernelSummary[];
   records: LockstepKernelGpuRecord[];
+  wake_flows?: Array<{
+    src_gpu: number;
+    dst_gpu: number;
+    kernel_idx: number;
+    phase?: string;
+    wait_start_cycle?: number;
+    signal_cycle?: number;
+    wake_cycle?: number;
+    wait_start_us?: number;
+    signal_us?: number;
+    wake_us?: number;
+  }>;
   phases?: Record<string, LockstepLayerReport>;
   buckets?: LockstepLayerReport[];
   comm_blocking_timeline?: CommBlockingTimelinePayload | null;
