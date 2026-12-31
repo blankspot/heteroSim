@@ -21,7 +21,7 @@ import type {
 import { SimulatorView } from './components/SimulatorView';
 import { ResultsHistoryView } from './components/ResultsHistoryView';
 import { DEFAULT_CUSTOM_PROFILE } from './components/SimulatorConfigPanel';
-import { cancelBackendJob, runAsyncJob, useElapsedSeconds } from './utils/asyncJobs';
+import { cancelBackendJob, fetchActiveJobs, pollAsyncJob, runAsyncJob, useElapsedSeconds } from './utils/asyncJobs';
 import {
   buildIoConfigForGpu,
   getGpuPresetSpec,
@@ -329,9 +329,57 @@ export function App() {
       }
     })();
 
+    // Reattach to any still-running background simulation (e.g. after git pull / server restart)
+    (async () => {
+      try {
+        const activeJobs = await fetchActiveJobs<SimulationRunPayload>('simulate');
+        if (!active || activeJobs.length === 0) return;
+        const job = activeJobs[0];
+        if (!job?.job_id) return;
+        const ctrl = new AbortController();
+        simAbortRef.current = ctrl;
+        simJobIdRef.current = job.job_id;
+        const seq = ++simSeqRef.current;
+        setSimLoading(true);
+        setSimError(null);
+        setSimProgress(
+          job.progress ?? { stage: '已重连后台仿真，正在获取进度...', sim_calls: 0, cache_hits: 0 }
+        );
+        const outcome = await pollAsyncJob<SimulationRunPayload>({
+          jobId: job.job_id,
+          kind: 'simulate',
+          initialProgress: job.progress ?? null,
+          signal: ctrl.signal,
+          onJobReattached: (newId) => {
+            if (seq === simSeqRef.current) simJobIdRef.current = newId;
+          },
+          onProgress: (p) => {
+            if (seq === simSeqRef.current) setSimProgress(p);
+          },
+        });
+        if (!active || seq !== simSeqRef.current) return;
+        if (!outcome.ok) {
+          if (!outcome.cancelled) setSimError(outcome.error);
+          return;
+        }
+        setSimRunPayload(outcome.data);
+        setFocusResultRunId(outcome.data.run_id);
+        setRunsRefreshSignal((n) => n + 1);
+        setActiveTab('results');
+      } catch {
+        // non-fatal
+      } finally {
+        if (active) {
+          setSimLoading(false);
+          setSimProgress(null);
+          simAbortRef.current = null;
+          simJobIdRef.current = null;
+        }
+      }
+    })();
+
     return () => {
       active = false;
-      cancelBackendJob(simJobIdRef.current);
       simAbortRef.current?.abort();
     };
   }, []);

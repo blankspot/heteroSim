@@ -1459,6 +1459,9 @@ def estimate_dynamic_peer_bytes_per_wave(
     kinds: List[int] = [OP_OTHER] * n
     arg0: List[int] = [0] * n
     arg1: List[int] = [0] * n
+    cbr_pc_key: List[int] = [0] * n
+    has_any_barrier = any(ins.get("op") == "BARRIER" for ins in ops)
+    has_wg_uniform = False
 
     static_ops = 0
     static_bytes = 0
@@ -1519,6 +1522,13 @@ def estimate_dynamic_peer_bytes_per_wave(
                 kinds[idx] = OP_CBR_PROB
                 arg0[idx] = tgt
                 arg1[idx] = thresh
+                wg_uni = bool(ins.get("uniform")) or (has_any_barrier and thresh > 0)
+                byte_pc = int(ins.get("pc") or 0)
+                if wg_uni and byte_pc != 0:
+                    cbr_pc_key[idx] = byte_pc
+                    has_wg_uniform = True
+                else:
+                    cbr_pc_key[idx] = idx
                 has_cfg_branch = True
         elif op == "LOOP":
             kinds[idx] = OP_LOOP
@@ -1540,13 +1550,16 @@ def estimate_dynamic_peer_bytes_per_wave(
             "cfg_samples": 0,
         }
 
-    # Exact deterministic CFG walk mirroring hsim_core.h across `eff_samples` wave seeds.
+    # Exact deterministic CFG walk mirroring hsim_core.h across `eff_samples` seeds.
+    # For WG-uniform binaries (`uniform=1`), hsim_core.h hashes `(cta_id << 32) ^ (byte_pc << 16) ^ execs`
+    # over `cta_id = 0..n_wgs-1`; mirroring that exact hash eliminates wire-conservation drift.
     eff_samples = 1 if (not has_cfg_branch) else max(1, int(num_samples))
     max_dyn_branches = 100000
     max_steps = max(200000, n * 64)
     total_bytes_acc = 0.0
 
-    for seed in range(1, eff_samples + 1):
+    seed_iter = range(0, eff_samples) if has_wg_uniform else range(1, eff_samples + 1)
+    for seed in seed_iter:
         pc = 0
         steps = 0
         total_br = 0
@@ -1590,7 +1603,7 @@ def estimate_dynamic_peer_bytes_per_wave(
                     total_br += 1
                     pc = arg0[pc]
                 else:
-                    h = _splitmix64_py(seed_hi ^ (pc << 16) ^ ex)
+                    h = _splitmix64_py(seed_hi ^ (cbr_pc_key[pc] << 16) ^ ex)
                     if (h % 10000) < thresh:
                         total_br += 1
                         pc = arg0[pc]

@@ -1102,9 +1102,165 @@ interface InternalJob {
   result?: unknown;
   error?: { status: number; error: string; details?: string };
   abortCtrl: AbortController;
+  adoptedRunId?: string;
+  adoptedPid?: number;
 }
 
 const jobStore = new Map<string, InternalJob>();
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isFinite(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === 'EPERM';
+  }
+}
+
+async function discoverRunningOrchestratorProcesses(): Promise<
+  Array<{ pid: number; elapsedS: number; runId: string; outDir: string; args: string }>
+> {
+  try {
+    const { stdout } = await execFileAsync('ps', ['-eo', 'pid=,etimes=,args='], {
+      maxBuffer: 4 * 1024 * 1024,
+      timeout: 3000,
+    });
+    const out: Array<{ pid: number; elapsedS: number; runId: string; outDir: string; args: string }> = [];
+    for (const rawLine of stdout.split('\n')) {
+      const line = rawLine.trim();
+      if (!line || !line.includes('orchestrator') || !line.includes('--out-dir')) continue;
+      const m = line.match(/^(\d+)\s+(\d+)\s+(.+)$/);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const elapsedS = Number(m[2]);
+      const args = m[3];
+      if (!/python3?\s+-m\s+orchestrator\s+run\b/.test(args)) continue;
+      const outMatch = args.match(/--out-dir\s+(\S+)/);
+      if (!outMatch) continue;
+      const outDir = outMatch[1];
+      const runId = path.basename(outDir);
+      if (!/^e2e-[a-zA-Z0-9._-]{4,80}$/.test(runId)) continue;
+      out.push({ pid, elapsedS, runId, outDir, args });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function inspectAdoptedRunProgress(
+  orchestratorPid: number,
+  runId: string,
+  absDir: string
+): Promise<Partial<JobProgress>> {
+  const lsRoot = path.join(absDir, 'microscope', '4e_lockstep_layer');
+  let completedBuckets = 0;
+  let totalBucketsSeen = 0;
+  let activeBucket = '';
+  let activeKernelEst = 0;
+  let activeKernelTotal = 60;
+  const recentKernels: string[] = [];
+
+  try {
+    const dirs = await fs.readdir(lsRoot, { withFileTypes: true });
+    const bucketDirs = dirs.filter((d) => d.isDirectory()).map((d) => d.name).sort();
+    totalBucketsSeen = bucketDirs.length;
+    for (const b of bucketDirs) {
+      const bPath = path.join(lsRoot, b);
+      const hasRep = await fs.access(path.join(bPath, 'lockstep_layer_report.json')).then(() => true).catch(() => false);
+      if (hasRep) {
+        completedBuckets += 1;
+        recentKernels.push(`✓ ${b}`);
+      } else {
+        activeBucket = b;
+        try {
+          const mfRaw = await fs.readFile(path.join(bPath, 'lockstep_manifest.json'), 'utf-8');
+          const mf = JSON.parse(mfRaw);
+          if (Array.isArray(mf?.kernels) && mf.kernels.length > 0) {
+            activeKernelTotal = mf.kernels.length;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // lockstep dir not created yet
+  }
+
+  // Check child heterosim_cpu process progress via /proc/<pid>/io syscw (~1 line per completed kernel)
+  try {
+    const { stdout } = await execFileAsync('ps', ['-eo', 'pid=,ppid=,args='], {
+      maxBuffer: 2 * 1024 * 1024,
+      timeout: 2000,
+    });
+    for (const rawLine of stdout.split('\n')) {
+      const m = rawLine.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+      if (!m) continue;
+      const childPid = Number(m[1]);
+      const ppid = Number(m[2]);
+      const cmd = m[3];
+      if (ppid !== orchestratorPid || !cmd.includes('heterosim_cpu')) continue;
+      const mBucket = cmd.match(/4e_lockstep_layer\/([^/\s]+)\/lockstep_manifest\.json/);
+      if (mBucket) activeBucket = mBucket[1];
+      const ioRaw = await fs.readFile(`/proc/${childPid}/io`, 'utf-8').catch(() => '');
+      const syscwM = ioRaw.match(/syscw:\s*(\d+)/);
+      if (syscwM) {
+        activeKernelEst = Math.min(activeKernelTotal, Math.max(0, Number(syscwM[1])));
+      }
+      break;
+    }
+  } catch {
+    // non-fatal
+  }
+
+  const hasServing = await fs.access(path.join(absDir, '02_serving_report.json')).then(() => true).catch(() => false);
+  const hasLayerProbe = await fs.access(path.join(absDir, '02_layer_probe.json')).then(() => true).catch(() => false);
+  const hasE2e = await fs.access(path.join(absDir, 'e2e_report.json')).then(() => true).catch(() => false);
+
+  const estTotalBuckets = Math.max(6, totalBucketsSeen + (activeBucket ? 0 : 1));
+  let stage = `后台仿真重连中 (${runId})`;
+  let overallPct = 10;
+  let lastKernel = activeBucket || undefined;
+  let graphRegion = '后台仿真已重连 · 实时追踪中';
+
+  if (hasE2e) {
+    stage = '正在汇总最终仿真报告与产物';
+    overallPct = 98;
+    graphRegion = '仿真完成 · 正在装载结果';
+  } else if (hasServing) {
+    stage = 'Stage 3/4: 服务闭环仿真收尾中';
+    overallPct = 92;
+    graphRegion = 'L4 服务闭环仿真收尾';
+  } else if (hasLayerProbe) {
+    stage = 'Stage 2/3: 算子核对与 L4 服务闭环仿真';
+    overallPct = 86;
+    graphRegion = 'L4 服务闭环与指标聚合';
+  } else if (activeBucket) {
+    const kFrac = activeKernelTotal > 0 ? activeKernelEst / activeKernelTotal : 0;
+    overallPct = Math.min(82, Math.round(12 + ((completedBuckets + kFrac) / estTotalBuckets) * 70));
+    stage = `Stage 4e 锁步仿真 · ${activeBucket} (${activeKernelEst}/${activeKernelTotal} kernels, 已完成 ${completedBuckets} 桶)`;
+    lastKernel = `${activeBucket} [${activeKernelEst}/${activeKernelTotal}]`;
+    graphRegion = `多卡锁步执行中（已完成 ${completedBuckets} 桶）`;
+  } else if (completedBuckets > 0) {
+    overallPct = Math.min(84, Math.round(14 + (completedBuckets / estTotalBuckets) * 70));
+    stage = `Stage 4e 锁步仿真已完成 ${completedBuckets} 桶，准备下一阶段`;
+    graphRegion = `已完成 ${completedBuckets} 桶，进入下一阶段`;
+  } else {
+    stage = `后台仿真运行中 (${runId})`;
+    overallPct = 12;
+  }
+
+  return {
+    stage,
+    overall_pct: overallPct,
+    sim_calls: completedBuckets * 60 + activeKernelEst,
+    last_kernel: lastKernel,
+    graph_region: graphRegion,
+    recent_kernels: recentKernels.slice(-8),
+  };
+}
 
 function pruneJobs(): void {
   const now = Date.now();
@@ -1500,6 +1656,17 @@ async function createServer() {
     }
   });
 
+  app.get('/api/jobs/active', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    await adoptOrphanOrchestratorJobs();
+    const kindFilter = typeof req.query.kind === 'string' ? req.query.kind.trim() : '';
+    const activeJobs = Array.from(jobStore.values())
+      .filter((j) => (j.status === 'running' || j.status === 'queued') && (!kindFilter || j.kind === kindFilter))
+      .sort((a, b) => b.startedAt - a.startedAt)
+      .map(serializeJob);
+    res.json({ jobs: activeJobs });
+  });
+
   app.get('/api/jobs/:id', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const job = jobStore.get(String(req.params.id));
@@ -1520,6 +1687,13 @@ async function createServer() {
       job.status = 'cancelled';
       job.finishedAt = Date.now();
       job.abortCtrl.abort();
+      if (job.adoptedPid && isPidAlive(job.adoptedPid)) {
+        try {
+          process.kill(job.adoptedPid, 'SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
     }
     res.json(serializeJob(job));
   };
@@ -2851,71 +3025,176 @@ async function createServer() {
       // Fallback: reconstruct payload for legacy run directories
     }
     try {
-      const report = JSON.parse(await fs.readFile(path.join(absDir, 'e2e_report.json'), 'utf-8'));
-      const markdown = await fs.readFile(path.join(absDir, 'e2e_report.md'), 'utf-8').catch(() => '');
-      const frameworkBundle = await extractFrameworkBundlePreview(path.join(absDir, '01_framework_bundle.json'));
-      const kernelLockTable = await fs
-        .readFile(path.join(absDir, '01b_kernel_lock.json'), 'utf-8')
-        .then((t) => JSON.parse(t) as SimulationRunPayload['kernel_lock'])
-        .catch(() => null);
-      const layerComputeProbe = await fs
-        .readFile(path.join(absDir, '02_layer_probe.json'), 'utf-8')
-        .then((t) => JSON.parse(t) as LayerComputeProbeResult)
-        .catch(() => null);
-      const layerIoProbe = await fs
-        .readFile(path.join(absDir, '02_io_probe.json'), 'utf-8')
-        .then((t) => JSON.parse(t) as LayerIoProbeResult)
-        .catch(() => null);
-      const relDir = path.relative(REPO_ROOT, absDir).split(path.sep).join('/');
-      const legacyArtifactSpecs: Array<{ absPath: string; layer: ArtifactEntry['layer']; description: string }> = [
-        { absPath: path.join(absDir, '01_framework_bundle.json'), layer: 'l3', description: 'L3 Framework Bundle JSON' },
-        { absPath: path.join(absDir, '01b_kernel_lock.json'), layer: 'l2', description: 'Stage 1b Kernel Lock Table JSON' },
-        { absPath: path.join(absDir, '02_layer_probe.json'), layer: 'l2', description: 'L2/L1 Layer Probe JSON' },
-        { absPath: path.join(absDir, '02_io_probe.json'), layer: 'l2', description: 'L2-IO Collective Fabric Probe JSON' },
-        { absPath: path.join(absDir, '02_serving_report.json'), layer: 'l4', description: 'L4 Serving Report JSON' },
-        { absPath: path.join(absDir, 'e2e_report.json'), layer: 'overall', description: 'Unified E2E Report JSON' },
-        { absPath: path.join(absDir, 'e2e_report.md'), layer: 'overall', description: 'Rendered Markdown Report' },
-      ];
-      let microscopeReport = await fs
-        .readFile(path.join(absDir, 'microscope', 'microscope_report.json'), 'utf-8')
-        .then((t) => JSON.parse(t) as SimulationRunPayload['microscope_report'])
-        .catch(() => null);
-      microscopeReport = await hydrateLockstepBucketsFromDisk(absDir, microscopeReport, legacyArtifactSpecs);
-      if (microscopeReport?.lockstep_layer?.report_path) {
-        legacyArtifactSpecs.push({
-          absPath: microscopeReport.lockstep_layer.report_path,
-          layer: 'l1',
-          description: `Stage 4e Lockstep Report (${microscopeReport.lockstep_layer.phase})`,
-        });
-      }
-      if (microscopeReport?.lockstep_layer?.perfetto_path) {
-        legacyArtifactSpecs.push({
-          absPath: microscopeReport.lockstep_layer.perfetto_path,
-          layer: 'l1',
-          description: `Stage 4e Lockstep Perfetto Timeline (${microscopeReport.lockstep_layer.phase})`,
-        });
-      }
-      const artifacts = await collectArtifacts(legacyArtifactSpecs);
-      const st = await fs.stat(path.join(absDir, 'e2e_report.json')).catch(() => null);
-      const reconstructed: SimulationRunPayload = {
-        report,
-        markdown,
-        run_id: runId,
-        created_at: st ? new Date(st.mtimeMs).toISOString() : undefined,
-        artifact_dir: relDir,
-        artifacts,
-        framework_bundle: frameworkBundle,
-        kernel_lock: kernelLockTable,
-        layer_io_probe: layerIoProbe,
-        layer_compute_probe: layerComputeProbe,
-        microscope_report: microscopeReport,
-        input_source: 'public',
-      };
+      const reconstructed = await reconstructRunPayloadFromDisk(runId, absDir);
+      void (async () => {
+        try {
+          await fs.writeFile(path.join(absDir, 'run_payload.json'), JSON.stringify(reconstructed, null, 2), 'utf-8');
+          const summary = await buildSummaryFromLegacyRunDir(runId, absDir);
+          if (summary) {
+            summary.has_payload = true;
+            await fs.writeFile(path.join(absDir, 'run_summary.json'), JSON.stringify(summary, null, 2), 'utf-8');
+          }
+        } catch {
+          // non-fatal cache backfill
+        }
+      })();
       res.json(reconstructed);
     } catch {
       res.status(404).json({ error: `Saved simulation run '${runId}' not found` });
     }
   });
+
+  async function reconstructRunPayloadFromDisk(runId: string, absDir: string): Promise<SimulationRunPayload> {
+    const report = JSON.parse(await fs.readFile(path.join(absDir, 'e2e_report.json'), 'utf-8'));
+    const markdown = await fs.readFile(path.join(absDir, 'e2e_report.md'), 'utf-8').catch(() => '');
+    const frameworkBundle = await extractFrameworkBundlePreview(path.join(absDir, '01_framework_bundle.json'));
+    const kernelLockTable = await fs
+      .readFile(path.join(absDir, '01b_kernel_lock.json'), 'utf-8')
+      .then((t) => JSON.parse(t) as SimulationRunPayload['kernel_lock'])
+      .catch(() => null);
+    const layerComputeProbe = await fs
+      .readFile(path.join(absDir, '02_layer_probe.json'), 'utf-8')
+      .then((t) => JSON.parse(t) as LayerComputeProbeResult)
+      .catch(() => null);
+    const layerIoProbe = await fs
+      .readFile(path.join(absDir, '02_io_probe.json'), 'utf-8')
+      .then((t) => JSON.parse(t) as LayerIoProbeResult)
+      .catch(() => null);
+    const relDir = path.relative(REPO_ROOT, absDir).split(path.sep).join('/');
+    const legacyArtifactSpecs: Array<{ absPath: string; layer: ArtifactEntry['layer']; description: string }> = [
+      { absPath: path.join(absDir, '01_framework_bundle.json'), layer: 'l3', description: 'L3 Framework Bundle JSON' },
+      { absPath: path.join(absDir, '01b_kernel_lock.json'), layer: 'l2', description: 'Stage 1b Kernel Lock Table JSON' },
+      { absPath: path.join(absDir, '02_layer_probe.json'), layer: 'l2', description: 'L2/L1 Layer Probe JSON' },
+      { absPath: path.join(absDir, '02_io_probe.json'), layer: 'l2', description: 'L2-IO Collective Fabric Probe JSON' },
+      { absPath: path.join(absDir, '02_serving_report.json'), layer: 'l4', description: 'L4 Serving Report JSON' },
+      { absPath: path.join(absDir, 'e2e_report.json'), layer: 'overall', description: 'Unified E2E Report JSON' },
+      { absPath: path.join(absDir, 'e2e_report.md'), layer: 'overall', description: 'Rendered Markdown Report' },
+    ];
+    let microscopeReport = await fs
+      .readFile(path.join(absDir, 'microscope', 'microscope_report.json'), 'utf-8')
+      .then((t) => JSON.parse(t) as SimulationRunPayload['microscope_report'])
+      .catch(() => null);
+    microscopeReport = await hydrateLockstepBucketsFromDisk(absDir, microscopeReport, legacyArtifactSpecs);
+    if (microscopeReport?.lockstep_layer?.report_path) {
+      legacyArtifactSpecs.push({
+        absPath: microscopeReport.lockstep_layer.report_path,
+        layer: 'l1',
+        description: `Stage 4e Lockstep Report (${microscopeReport.lockstep_layer.phase})`,
+      });
+    }
+    if (microscopeReport?.lockstep_layer?.perfetto_path) {
+      legacyArtifactSpecs.push({
+        absPath: microscopeReport.lockstep_layer.perfetto_path,
+        layer: 'l1',
+        description: `Stage 4e Lockstep Perfetto Timeline (${microscopeReport.lockstep_layer.phase})`,
+      });
+    }
+    const artifacts = await collectArtifacts(legacyArtifactSpecs);
+    const st = await fs.stat(path.join(absDir, 'e2e_report.json')).catch(() => null);
+    return {
+      report,
+      markdown,
+      run_id: runId,
+      created_at: st ? new Date(st.mtimeMs).toISOString() : new Date().toISOString(),
+      artifact_dir: relDir,
+      artifacts,
+      framework_bundle: frameworkBundle,
+      kernel_lock: kernelLockTable,
+      layer_io_probe: layerIoProbe,
+      layer_compute_probe: layerComputeProbe,
+      microscope_report: microscopeReport,
+      input_source: 'public',
+    };
+  }
+
+  async function adoptOrphanOrchestratorJobs(): Promise<void> {
+    const procs = await discoverRunningOrchestratorProcesses();
+    for (const proc of procs) {
+      const existing = Array.from(jobStore.values()).find(
+        (j) =>
+          (j.adoptedPid === proc.pid || j.adoptedRunId === proc.runId) &&
+          (j.status === 'running' || j.status === 'queued')
+      );
+      if (existing) continue;
+      // Skip if this server itself already has a non-adopted running simulate job
+      const hasManagedSim = Array.from(jobStore.values()).some(
+        (j) => j.kind === 'simulate' && j.status === 'running' && !j.adoptedPid
+      );
+      if (hasManagedSim) continue;
+
+      const jobId = `adopted-${proc.runId}`;
+      const startedAt = Date.now() - Math.max(0, proc.elapsedS) * 1000;
+      const initialPatch = await inspectAdoptedRunProgress(proc.pid, proc.runId, proc.outDir);
+      const job: InternalJob = {
+        id: jobId,
+        kind: 'simulate',
+        status: 'running',
+        startedAt,
+        pointStartedAt: startedAt,
+        completedPointDurationsS: [],
+        adoptedRunId: proc.runId,
+        adoptedPid: proc.pid,
+        progress: {
+          stage: initialPatch.stage ?? `后台仿真运行中 (${proc.runId})`,
+          sim_calls: initialPatch.sim_calls ?? 0,
+          cache_hits: 0,
+          overall_pct: initialPatch.overall_pct ?? 15,
+          point_index: 1,
+          total_points: 1,
+          completed_points: 0,
+          point_pct: initialPatch.overall_pct ?? 15,
+          graph_region: initialPatch.graph_region ?? '后台仿真已重连',
+          last_kernel: initialPatch.last_kernel,
+          stage_history: [{ stage: initialPatch.stage ?? '后台仿真已重连', at_s: proc.elapsedS, sim_calls: 0, cache_hits: 0 }],
+          recent_kernels: initialPatch.recent_kernels ?? [],
+        },
+        abortCtrl: new AbortController(),
+      };
+      jobStore.set(jobId, job);
+
+      const monitor = async () => {
+        while (job.status === 'running' && !job.abortCtrl.signal.aborted) {
+          await new Promise((r) => setTimeout(r, 2000));
+          if (job.status !== 'running' || job.abortCtrl.signal.aborted) break;
+          const alive = isPidAlive(proc.pid);
+          const patch = await inspectAdoptedRunProgress(proc.pid, proc.runId, proc.outDir);
+          job.progress = {
+            ...job.progress,
+            ...patch,
+            overall_pct: Math.max(job.progress.overall_pct ?? 0, patch.overall_pct ?? 0),
+            point_pct: Math.max(job.progress.point_pct ?? 0, patch.overall_pct ?? 0),
+          };
+          if (!alive) {
+            try {
+              const payload = await reconstructRunPayloadFromDisk(proc.runId, proc.outDir);
+              await fs.writeFile(path.join(proc.outDir, 'run_payload.json'), JSON.stringify(payload, null, 2), 'utf-8').catch(() => {});
+              const summary = await buildSummaryFromLegacyRunDir(proc.runId, proc.outDir);
+              if (summary) {
+                summary.has_payload = true;
+                await fs.writeFile(path.join(proc.outDir, 'run_summary.json'), JSON.stringify(summary, null, 2), 'utf-8').catch(() => {});
+              }
+              job.result = payload;
+              job.progress = { ...job.progress, stage: '仿真已完成', overall_pct: 100, point_pct: 100, completed_points: 1 };
+              job.status = 'completed';
+              job.finishedAt = Date.now();
+            } catch (err) {
+              job.error = {
+                status: 500,
+                error: `后台仿真进程 (${proc.runId}) 已退出，未生成最终报告 e2e_report.json。`,
+                details: err instanceof Error ? err.message : String(err),
+              };
+              job.status = 'failed';
+              job.finishedAt = Date.now();
+            }
+            break;
+          }
+        }
+      };
+      void monitor();
+    }
+  }
+
+  void adoptOrphanOrchestratorJobs();
 
   // Standalone Stage 4e Cross-Layer Real .co Lockstep Runner (POST /api/lockstep-layer)
   app.post('/api/lockstep-layer', async (req, res) => {

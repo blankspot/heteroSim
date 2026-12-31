@@ -133,13 +133,20 @@ class TopologyFabric {
     return true;
   }
 
+  static bool is_intranode_credit_link(const std::string& kind) {
+    return kind == "xgmi" || kind == "nvlink" || kind == "pcie" ||
+           kind == "infinity_fabric" || kind == "intra_node" || kind == "if";
+  }
+
   void set_route(int src, int dst, const std::vector<FabricHopSpec>& hops) {
     Route R;
     R.mtu = UINT64_MAX;
+    R.has_scaleout = false;
     for (const auto& s : hops) {
       R.links.push_back(add_link(s));
       R.mtu = std::min<uint64_t>(R.mtu, (uint64_t)std::max(1, s.mtu_bytes));
       R.prop_total += us_to_cycles(s.latency_us);
+      if (!is_intranode_credit_link(s.kind)) R.has_scaleout = true;
     }
     if (R.mtu == UINT64_MAX) R.mtu = 4096;
     routes_[std::make_pair(src, dst)] = std::move(R);
@@ -188,7 +195,8 @@ class TopologyFabric {
     Route& R = it->second;
     Sender& S = senders_[rk];
     ++requests_;
-    if (params_.dcqcn) update_sender(S, now);
+    const bool route_dcqcn = params_.dcqcn && R.has_scaleout;
+    if (route_dcqcn) update_sender(S, now);
     const uint64_t mtu = std::max<uint64_t>(1, R.mtu);
     const uint64_t pkt_count = (bytes + mtu - 1) / mtu;
     uint64_t remain = bytes;
@@ -199,12 +207,13 @@ class TopologyFabric {
       uint64_t arrive = now;
       for (size_t h = 0; h < R.links.size(); ++h) {
         Link& L = links_[(size_t)R.links[h]];
+        const bool link_scaleout = !is_intranode_credit_link(L.spec.kind);
         const uint64_t link_avail = params_.qos_vc_isolation ? L.free_at_vc[vc_idx] : L.free_at;
         const uint64_t earliest = std::max(arrive, link_avail);
         prune_credits(L, earliest);
         uint64_t start = std::max(earliest, L.paused_until);
         if (L.spec.credit_bytes > 0) {
-          if (params_.pfc) {
+          if (params_.pfc && link_scaleout) {
             const double hwm_frac = std::max(0.0, std::min(1.0, 1.0 - params_.pfc_headroom_frac));
             const long long pfc_thresh = (long long)((double)L.spec.credit_bytes * hwm_frac);
             if (L.outstanding + (long long)psz > pfc_thresh) {
@@ -248,7 +257,7 @@ class TopologyFabric {
           vc_queue_cycles_[vc_idx] += qd;
           if (qd > L.max_queue_cycles) L.max_queue_cycles = qd;
         }
-        const double rate = (h == 0 && params_.dcqcn) ? std::max(1e-3, S.rate) : 1.0;
+        const double rate = (h == 0 && route_dcqcn) ? std::max(1e-3, S.rate) : 1.0;
         const uint64_t tx = (uint64_t)std::max(1.0, std::ceil((double)psz / (L.bpc * rate)));
         // When QoS VC isolation is on, each VC tracks its own queue while preserving link wire occupancy
         // only against same-VC traffic (plus negligible 1-packet serialization arbitration overhead for VC0).
@@ -263,7 +272,7 @@ class TopologyFabric {
           L.outstanding += (long long)psz;
           if ((uint64_t)L.outstanding > L.peak_outstanding) L.peak_outstanding = (uint64_t)L.outstanding;
         }
-        if (params_.dcqcn) {
+        if (route_dcqcn && link_scaleout) {
           const double q_us = (double)(start - arrive) / (freq_ * 1000.0);
           if (q_us > params_.ecn_min_us) {
             const double span = std::max(1e-9, params_.ecn_max_us - params_.ecn_min_us);
@@ -387,6 +396,7 @@ class TopologyFabric {
     uint64_t mtu = 4096;
     uint64_t prop_total = 0;
     uint64_t pkt_seq = 0;
+    bool has_scaleout = false;
   };
   struct Sender {
     double rate = 1.0;

@@ -605,7 +605,17 @@ class FabricFeedbackBackend : public IMemBackend {
   TopologyFabric* topology_fabric() const { return topo_; }
   const char* name() const override { return topo_ ? "cpu-reference+fabric-topology" : "cpu-reference+fabric-feedback"; }
   size_t pending() const override { return inner_ ? inner_->pending() : 0; }
-  const MemClassTelemetry* mem_class_telemetry() const override { return inner_ ? inner_->mem_class_telemetry() : nullptr; }
+  const MemClassTelemetry* mem_class_telemetry() const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    merged_mc_tel_.reset();
+    if (inner_) {
+      if (const MemClassTelemetry* in_mc = inner_->mem_class_telemetry()) {
+        merged_mc_tel_ = *in_mc;
+      }
+    }
+    merged_mc_tel_.merge(fab_mc_tel_);
+    return &merged_mc_tel_;
+  }
   void reset_clocks_preserve_tags(uint64_t prev_end_cycle = 0ull) override {
     std::lock_guard<std::mutex> lk(mu_);
     if (inner_) inner_->reset_clocks_preserve_tags(prev_end_cycle);
@@ -616,6 +626,7 @@ class FabricFeedbackBackend : public IMemBackend {
     fabric_requests_ = fabric_stalled_ = fabric_extra_lat_cycles_ = 0;
     nuna_cross_iod_reqs_ = nuna_local_iod_reqs_ = nuna_hop_cycles_ = nuna_iod_queue_cycles_ = 0;
     remote_lats_.clear();
+    remote_lat_seen_ = 0;
     nuna_min_lat_ = UINT64_MAX;
     nuna_max_lat_ = 0;
     gpu_fab_.assign((size_t)std::max(1, c_.sim_gpus()), GpuFabricCounters{});
@@ -630,6 +641,8 @@ class FabricFeedbackBackend : public IMemBackend {
     }
     xcd_io_.clear();
     fab_samples_.clear();
+    fab_sample_seen_ = 0;
+    fab_mc_tel_.reset();
   }
   void reset_gpu_io_window(int gpu) override {
     std::lock_guard<std::mutex> lk(mu_);
@@ -703,6 +716,7 @@ class FabricFeedbackBackend : public IMemBackend {
       info.is_atomic = is_at;
       info.vc = req_vc(r);
       info.domain = r.domain;
+      info.mclass = req_mclass(r);
       info.io_scale_x16 = r.io_scale_x16;
       if (is_at && !atomic_meta_.empty()) {
         auto am = atomic_meta_.find(r.gseq);
@@ -771,6 +785,10 @@ class FabricFeedbackBackend : public IMemBackend {
       const uint64_t decn = (topo_ ? topo_->ecn_marks() : 0ull) - prev_ecn;
       const uint64_t dpfc = (topo_ ? topo_->pfc_pause_cycles() : 0ull) - prev_pfc;
       record_gpu_fab(info.src, info.dst, submit_t, fd, dtx, info.vc, dq, dvc0, dvc1, dcred, decn, dpfc);
+      const uint8_t mc_idx = (info.mclass < MC_COUNT) ? info.mclass : (uint8_t)MC_ACT;
+      if (dtx > 0ull) {
+        fab_mc_tel_.xgmi_tx_bytes[mc_idx] += dtx;
+      }
       uint64_t nuna_total_pen = 0ull;
       if (c_.nuna_iods > 1 && !c_.zero_io_limit) {
         const int xpg = std::max(1, c_.xcd_per_gpu);
@@ -798,6 +816,7 @@ class FabricFeedbackBackend : public IMemBackend {
         const uint64_t cu_skew = (uint64_t)(info.cu % (uint32_t)cpx) * (uint64_t)(c_.nuna_port_hash == 0 ? 4u : 1u);
         const uint64_t nuna_pen = (uint64_t)hops * (uint64_t)std::max(0, c_.nuna_hop_cyc) + cu_skew;
         uint64_t iod_q = 0ull;
+        uint64_t in_end = submit_t + nuna_pen;
         if (c_.nuna_iod_queue_en) {
           ensure_iod_state();
           // Use exact per-IOD physical link counts from xgmi_port_iod_n (e.g. MI300X 2/2/2/1)
@@ -824,10 +843,12 @@ class FabricFeedbackBackend : public IMemBackend {
           const double in_bw_bpc = std::max(16.0, (c_.xgmi_raw_gbs * (double)in_links) / std::max(0.5, c_.freq_ghz));
           const uint64_t in_svc = std::max<uint64_t>(1ull, (uint64_t)std::ceil((double)info.bytes / in_bw_bpc));
           const size_t in_slot = (size_t)std::max(0, info.dst) * (size_t)c_.nuna_iods + (size_t)ingress_iod;
+          in_end = eg_end + (uint64_t)std::max(0, c_.xgmi_prop_lat) + in_svc;
           if (in_slot < iod_ingress_free_.size()) {
             const uint64_t t_in_arr = eg_end + (uint64_t)std::max(0, c_.xgmi_prop_lat);
             const uint64_t t_in_start = std::max(t_in_arr, iod_ingress_free_[in_slot]);
-            iod_ingress_free_[in_slot] = t_in_start + in_svc;
+            in_end = t_in_start + in_svc;
+            iod_ingress_free_[in_slot] = in_end;
             iod_q += (t_in_start - t_in_arr);
           }
           const size_t xslot = (size_t)std::max(0, info.src) * (size_t)xpg + (size_t)src_xcd;
@@ -842,15 +863,32 @@ class FabricFeedbackBackend : public IMemBackend {
           }
           nuna_iod_queue_cycles_ += iod_q;
         }
-        nuna_total_pen = nuna_pen + iod_q;
-        fd += nuna_total_pen;
-        if (hops > 0) ++nuna_cross_iod_reqs_;
-        else ++nuna_local_iod_reqs_;
+        // Pipeline cross-IOD NoC hop + IOD egress/ingress port serialization with TopologyFabric
+        // wire transit rather than additively double-counting link serialization onto fd.
+        const uint64_t base_fd = fd + nuna_pen;
+        const uint64_t pipe_fd = c_.nuna_iod_queue_en ? std::max(base_fd, in_end) : base_fd;
+        nuna_total_pen = nuna_pen + (pipe_fd > base_fd ? (pipe_fd - base_fd) : 0ull);
+        fd = pipe_fd;
+        if (hops > 0) {
+          ++nuna_cross_iod_reqs_;
+          ++fab_mc_tel_.noc_cross_iod_reqs[mc_idx];
+        } else {
+          ++nuna_local_iod_reqs_;
+        }
+        if (nuna_total_pen > 0ull) {
+          fab_mc_tel_.noc_queue_cycles[mc_idx] += nuna_total_pen;
+        }
         nuna_hop_cycles_ += nuna_pen;
       }
       if (c_.remote_lat_stats && fd >= submit_t) {
         const uint64_t lat = fd - submit_t;
-        if (remote_lats_.size() < kMaxRemoteLatSamples) remote_lats_.push_back(lat);
+        ++remote_lat_seen_;
+        if (remote_lats_.size() < kMaxRemoteLatSamples) {
+          remote_lats_.push_back(lat);
+        } else {
+          const uint64_t slot = det_reservoir_hash(remote_lat_seen_) % remote_lat_seen_;
+          if (slot < kMaxRemoteLatSamples) remote_lats_[(size_t)slot] = lat;
+        }
         if (lat < nuna_min_lat_) nuna_min_lat_ = lat;
         if (lat > nuna_max_lat_) nuna_max_lat_ = lat;
       }
@@ -997,13 +1035,24 @@ class FabricFeedbackBackend : public IMemBackend {
       gpu_fab_[(size_t)dst].rx_bytes += bytes;
     }
     ++fab_sample_seen_;
+    const FabricSample sample{
+        st32, ft32,
+        (uint32_t)std::min<uint64_t>(bytes, 0xFFFFFFFFull),
+        (uint32_t)std::min<uint64_t>(dq, 0xFFFFFFFFull),
+        vc, (int16_t)src, (int16_t)dst};
     if (fab_samples_.size() < kMaxFabSamples) {
-      fab_samples_.push_back(FabricSample{
-          st32, ft32,
-          (uint32_t)std::min<uint64_t>(bytes, 0xFFFFFFFFull),
-          (uint32_t)std::min<uint64_t>(dq, 0xFFFFFFFFull),
-          vc, (int16_t)src, (int16_t)dst});
+      fab_samples_.push_back(sample);
+    } else {
+      // Deterministic Algorithm R reservoir sampling so counter_buckets cover the entire lockstep timeline
+      const uint64_t slot = det_reservoir_hash(fab_sample_seen_) % fab_sample_seen_;
+      if (slot < kMaxFabSamples) fab_samples_[(size_t)slot] = sample;
     }
+  }
+  static uint64_t det_reservoir_hash(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
   }
   struct AtomicMeta {
     uint8_t op = 0, dtype = 0, scope = 0;
@@ -1021,6 +1070,7 @@ class FabricFeedbackBackend : public IMemBackend {
     bool if_unit = false;
     uint8_t vc = 0;
     uint8_t domain = DOM_AUTO;
+    uint8_t mclass = MC_ACT;
     uint16_t io_scale_x16 = 16;
   };
   Config c_;
@@ -1039,6 +1089,7 @@ class FabricFeedbackBackend : public IMemBackend {
   uint64_t fabric_requests_ = 0, fabric_stalled_ = 0, fabric_extra_lat_cycles_ = 0;
   uint64_t nuna_cross_iod_reqs_ = 0, nuna_local_iod_reqs_ = 0, nuna_hop_cycles_ = 0, nuna_iod_queue_cycles_ = 0;
   std::vector<uint64_t> remote_lats_;
+  uint64_t remote_lat_seen_ = 0;
   uint64_t nuna_min_lat_ = UINT64_MAX, nuna_max_lat_ = 0;
   std::vector<GpuFabricCounters> gpu_fab_;
   std::vector<uint64_t> iod_egress_free_;
@@ -1046,6 +1097,8 @@ class FabricFeedbackBackend : public IMemBackend {
   std::vector<XcdIoCounters> xcd_io_;
   std::vector<FabricSample> fab_samples_;
   uint64_t fab_sample_seen_ = 0;
+  MemClassTelemetry fab_mc_tel_;
+  mutable MemClassTelemetry merged_mc_tel_;
 };
 
 std::unique_ptr<IMemBackend> make_cpu_backend(const Config& c);

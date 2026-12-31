@@ -6452,6 +6452,7 @@ def extract_lockstep_layer_feedback(report: Dict[str, Any]) -> Dict[str, Any]:
         layer_buckets.setdefault((l_idx, l_kind), []).append(ke)
 
     by_kind_raw: Dict[str, List[Dict[str, Any]]] = {}
+    prev_comm_finish_skew = 0.0
     for (l_idx, l_kind), klist in sorted(layer_buckets.items()):
         comm_arr_skew = 0.0
         comm_fin_tail = 0.0
@@ -6466,12 +6467,14 @@ def extract_lockstep_layer_feedback(report: Dict[str, Any]) -> Dict[str, Any]:
         comp_l2_h = 0
         comp_ic_h = 0
         comp_hbm_c = 0
-        last_compute_cta_scale = 1.0
+        asym_compute_cta_scale = 1.0
         for ke in klist:
             role = str(ke.get("role", "compute")).lower()
             max_d = max(0.0, float(ke.get("max_dur_us", 0.0) or 0.0))
             med_d = max(0.0, float(ke.get("median_dur_us", max_d) or 0.0))
+            min_d = max(0.0, float(ke.get("min_dur_us", med_d) or 0.0))
             arr_s = max(0.0, float(ke.get("arrival_skew_us", 0.0) or 0.0))
+            fin_s = max(0.0, float(ke.get("finish_skew_us", 0.0) or 0.0))
             k_sc = max(1.0, float(ke.get("k_tile_scale", 1.0) or 1.0))
             c_sc = max(1.0, float(ke.get("cta_scale", 1.0) or 1.0))
             k_l2 = int(ke.get("l2_hit", 0) or 0)
@@ -6480,21 +6483,30 @@ def extract_lockstep_layer_feedback(report: Dict[str, Any]) -> Dict[str, Any]:
             if bool(ke.get("megamoe_fused", False)) or role == "megamoe_fused":
                 has_fused_mm = True
                 fused_ffn_comm_us += max_d * k_sc
-                comm_arr_skew += arr_s * last_compute_cta_scale
+                inherited_s = min(arr_s, prev_comm_finish_skew)
+                compute_induced_s = max(0.0, arr_s - inherited_s)
+                comm_arr_skew += inherited_s + compute_induced_s * asym_compute_cta_scale
                 comm_fin_tail += max(0.0, max_d - med_d)
                 comm_max_dur += max_d
                 comm_med_dur += med_d
-                last_compute_cta_scale = 1.0
+                prev_comm_finish_skew = fin_s
+                asym_compute_cta_scale = 1.0
             elif role == "comm":
-                comm_arr_skew += arr_s * last_compute_cta_scale
+                # Only scale skew genuinely introduced by asymmetric compute (e.g. skewed MoE CTAs),
+                # never multiply inherited upstream comm finish skew by symmetric compute cta_scale.
+                inherited_s = min(arr_s, prev_comm_finish_skew)
+                compute_induced_s = max(0.0, arr_s - inherited_s)
+                comm_arr_skew += inherited_s + compute_induced_s * asym_compute_cta_scale
                 comm_fin_tail += max(0.0, max_d - med_d)
                 comm_max_dur += max_d
                 comm_med_dur += med_d
-                last_compute_cta_scale = 1.0
+                prev_comm_finish_skew = fin_s
+                asym_compute_cta_scale = 1.0
             else:
                 comp_max_dur += max_d
-                if c_sc > last_compute_cta_scale:
-                    last_compute_cta_scale = c_sc
+                comp_asym = ((max_d - med_d) > 0.25) or ((max_d - min_d) > 0.5) or (fin_s > arr_s + 0.5)
+                if comp_asym and c_sc > asym_compute_cta_scale:
+                    asym_compute_cta_scale = c_sc
                 comp_l2_h += k_l2
                 comp_ic_h += k_ic
                 comp_hbm_c += k_hbm

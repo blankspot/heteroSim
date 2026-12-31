@@ -321,6 +321,116 @@ class TestPhysicsAndQualityFixes(unittest.TestCase):
             self.assertEqual(counts["nc_sc0"], (28, 4), f"Expected sc0+NC to bypass L1 and hit remote MALL, got {counts}")
             self.assertEqual(counts["uc_plain"], (0, 32), f"Expected plain+UC to bypass L1 AND remote MALL, got {counts}")
 
+    def test_feedback_skew_does_not_multiply_inherited_comm_skew_by_symmetric_compute_cta_scale(self) -> None:
+        from modules.kernel_isa.src.lockstep_layer import extract_lockstep_layer_feedback
+
+        # Layer 0 ends with an asymmetric comm kernel (finish skew = 120 us), followed by
+        # a symmetric compute kernel with cta_scale = 256 (max_dur == median_dur == 10 us),
+        # followed by a comm kernel inheriting arrival_skew_us = 120 us.
+        report = {
+            "layer_plan": [{"layer_idx": 0, "kind": "dense"}],
+            "kernels": [
+                {
+                    "name": "L0_comm_a",
+                    "role": "comm",
+                    "layer_idx": 0,
+                    "layer_kind": "dense",
+                    "arrival_skew_us": 10.0,
+                    "finish_skew_us": 120.0,
+                    "max_dur_us": 300.0,
+                    "median_dur_us": 200.0,
+                    "cta_scale": 1.0,
+                    "comm_payload_scale": 1.0,
+                    "wall_us": 300.0,
+                },
+                {
+                    "name": "L0_gemm_sym",
+                    "role": "compute",
+                    "layer_idx": 0,
+                    "layer_kind": "dense",
+                    "arrival_skew_us": 120.0,
+                    "finish_skew_us": 120.0,
+                    "max_dur_us": 10.0,
+                    "median_dur_us": 10.0,
+                    "cta_scale": 256.0,
+                    "wall_us": 10.0,
+                },
+                {
+                    "name": "L0_comm_b",
+                    "role": "comm",
+                    "layer_idx": 0,
+                    "layer_kind": "dense",
+                    "arrival_skew_us": 120.0,
+                    "finish_skew_us": 120.0,
+                    "max_dur_us": 250.0,
+                    "median_dur_us": 240.0,
+                    "cta_scale": 1.0,
+                    "comm_payload_scale": 1.0,
+                    "wall_us": 250.0,
+                },
+            ],
+        }
+        fb = extract_lockstep_layer_feedback(report)
+        dense_skew = float(((fb.get("by_kind") or {}).get("dense") or {}).get("mean_comm_arrival_skew_us") or 0.0)
+        # Must stay at 10 + 120 = 130 us, NOT blow up to 120 * 256 = 30,720 us!
+        self.assertLess(dense_skew, 200.0, f"Inherited comm skew blown up by symmetric compute cta_scale: {fb}")
+        self.assertGreater(dense_skew, 100.0, f"Expected preserved inherited comm skew (~130 us), got {fb}")
+
+    def test_intranode_xgmi_no_roce_ecn_pfc_and_mem_class_xgmi_tx_populated(self) -> None:
+        import json as _json
+        import subprocess
+        import tempfile
+        from contracts import build_system_topology
+        from modules.microarch.python.fabric_topology import write_fabric_topology
+
+        sim_bin = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "microarch", "heterosim_cpu")
+        )
+        if not os.path.isfile(sim_bin):
+            self.skipTest("heterosim_cpu binary not built")
+        topo = build_system_topology("mi300x", gpus=2, gpus_per_node=2, include_scale_out=False)
+        with tempfile.TemporaryDirectory() as td:
+            routes = os.path.join(td, "routes.json")
+            write_fabric_topology(routes, topo)
+            htr = os.path.join(td, "xgmi_burst.htr")
+            mf = os.path.join(td, "mf.json")
+            eo = os.path.join(td, "eo.json")
+            with open(htr, "w", encoding="utf-8") as f:
+                f.write("HEADER version=2 arch=gfx942 gpus=2 grid=4 block=64\n")
+                f.write("REGION 0x800000000 0x100000000 domain=xgmi mtype=uc role=symm_data\n")
+                f.write("TEMPLATE w_tx\n")
+                f.write("LOOP 16 4096\n")
+                f.write("ST 0x800000000 32 -1 -1 sc0 peer=1 vc=bulk domain=xgmi mtype=uc mclass=symm_data grp=2\n")
+                f.write("ENDLOOP\n")
+                f.write("WAITCNT 0 -1\n")
+                f.write("EXIT\n")
+                f.write("ENDTEMPLATE\n")
+                for g in range(2):
+                    f.write(f"WG gpu={g} xcd=0 vgprs=32 sgprs=32 lds=0\n")
+                    f.write("  WAVE_FROM w_tx\n")
+                    f.write("ENDWG\n")
+            with open(mf, "w", encoding="utf-8") as f:
+                _json.dump({"gpus": 2, "kernels": [{"name": "xgmi_burst", "role": "comm", "trace": htr}]}, f)
+            subprocess.run(
+                [
+                    sim_bin, "--backend", "cpu", "--arch", "mi300x-8g", "--gpus", "2",
+                    "--fidelity", "cycle", "--fabric-topology", routes,
+                    "--nuna-iods", "4", "--nuna-port-hash", "2", "--nuna-iod-queue", "1",
+                    "--lockstep-manifest", mf, "--lockstep-out", eo, "--no-cal",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            with open(eo, "r", encoding="utf-8") as ef:
+                d = _json.load(ef)
+            fab = d.get("fabric") or {}
+            self.assertGreater(int(fab.get("tx_bytes", 0)), 0)
+            self.assertEqual(int(fab.get("ecn_marks", -1)), 0, f"Intranode XGMI must not trigger RoCE ECN: {fab}")
+            self.assertEqual(int(fab.get("pfc_frames", -1)), 0, f"Intranode XGMI must not trigger RoCE PFC: {fab}")
+            mct = d.get("mem_class_telemetry") or {}
+            symm = (mct.get("per_class") or {}).get("symm_data") or {}
+            self.assertEqual(int(symm.get("xgmi_tx_bytes", 0)), int(fab.get("tx_bytes", 0)), f"Expected symm_data xgmi_tx_bytes == fabric.tx_bytes, got {mct}")
+
 
 if __name__ == "__main__":
     unittest.main()
+
