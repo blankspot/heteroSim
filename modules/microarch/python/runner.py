@@ -18,9 +18,10 @@ import os
 import re
 import select
 import subprocess
+import sys
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from contracts import MicroarchMetrics, TraceJob, validate_mode
 
@@ -114,8 +115,69 @@ def _ensure_executable(path: str) -> bool:
         return False
 
 
+_STALE_BIN_WARNED: set = set()
+
+
+def check_binary_freshness(
+    bin_path: str,
+    *,
+    src_paths: Optional[Sequence[str]] = None,
+    warn: bool = True,
+    tolerance_s: float = 2.0,
+) -> Optional[str]:
+    """Return a warning message if `bin_path` is older than C++ simulator sources, else None.
+
+    When `warn=True`, logs once per `(bin_path, bin_mtime)` to stderr; if
+    `HSIM_STRICT_BINARY_FRESHNESS=1` is set, raises `RuntimeError` to prevent stale runs.
+    """
+    if not bin_path or not os.path.isfile(bin_path):
+        return None
+    try:
+        bin_mt = os.path.getmtime(bin_path)
+    except OSError:
+        return None
+    sources = (
+        list(src_paths)
+        if src_paths is not None
+        else [
+            os.path.join(MODULE_DIR, "src", "hsim_core.h"),
+            os.path.join(MODULE_DIR, "src", "main.cpp"),
+        ]
+    )
+    newer_src = ""
+    newer_delta = 0.0
+    for sp in sources:
+        if not sp or not os.path.isfile(sp):
+            continue
+        try:
+            smt = os.path.getmtime(sp)
+        except OSError:
+            continue
+        delta = smt - bin_mt
+        if delta > float(tolerance_s) and delta > newer_delta:
+            newer_delta = delta
+            newer_src = sp
+    if not newer_src:
+        return None
+    msg = (
+        f"[heterosim] WARNING: binary {bin_path} is older than C++ source {newer_src} "
+        f"(by {newer_delta:.0f}s); rebuild with "
+        "'make -C modules/microarch heterosim_cpu && cp modules/microarch/heterosim_cpu ./heterosim_cpu' "
+        "to avoid stale microarch results."
+    )
+    if str(os.environ.get("HSIM_STRICT_BINARY_FRESHNESS", "")).strip().lower() in ("1", "true", "yes"):
+        raise RuntimeError(msg)
+    if warn:
+        wkey = (os.path.abspath(bin_path), int(bin_mt))
+        if wkey not in _STALE_BIN_WARNED:
+            _STALE_BIN_WARNED.add(wkey)
+            print(msg, file=sys.stderr, flush=True)
+    return msg
+
+
 def find_binary(backend: str = "cpu", explicit_bin: str = "") -> str:
     if explicit_bin and _ensure_executable(explicit_bin):
+        check_binary_freshness(explicit_bin)
         return explicit_bin
     name = "heterosim_cpu"
     candidates = [
@@ -124,6 +186,7 @@ def find_binary(backend: str = "cpu", explicit_bin: str = "") -> str:
     ]
     for p in candidates:
         if _ensure_executable(p):
+            check_binary_freshness(p)
             return p
     return candidates[0]
 

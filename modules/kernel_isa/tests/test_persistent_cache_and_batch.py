@@ -409,6 +409,55 @@ class TestOraclePersistentCacheAndBatch(unittest.TestCase):
                 oracle_batch.close()
                 oracle_fallback.close()
 
+    def test_modeling_code_sig_invalidates_oracle_cache_and_binary_freshness(self) -> None:
+        from modules.kernel_isa.src.persistent_cache import build_oracle_key_parts, modeling_code_sig
+        from modules.microarch.python.runner import check_binary_freshness
+
+        with tempfile.TemporaryDirectory(prefix="hsim_code_sig_") as td:
+            py_a = os.path.join(td, "lockstep_layer.py")
+            with open(py_a, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            sig1 = modeling_code_sig([py_a])
+            self.assertTrue(sig1.startswith("py:"))
+
+            with open(py_a, "w", encoding="utf-8") as f:
+                f.write("x = 2  # updated formula\n")
+            sig2 = modeling_code_sig([py_a])
+            self.assertNotEqual(sig1, sig2)
+
+            # build_oracle_key_parts auto-embeds modeling_code_sig() and invalidates cache when code_sig changes
+            cache = PersistentSimCache(cache_dir=os.path.join(td, "db"))
+            try:
+                kp_auto = build_oracle_key_parts(job_key=("k", 1))
+                self.assertIn("code_sig", kp_auto)
+                self.assertTrue(kp_auto["code_sig"].startswith("py:"))
+                kp1 = build_oracle_key_parts(job_key=("k", 1), code_sig=sig1)
+                kp2 = build_oracle_key_parts(job_key=("k", 1), code_sig=sig2)
+                cache.put("lockstep", kp1, {"us": 100.0})
+                self.assertEqual(cache.get("lockstep", kp1), {"us": 100.0})
+                self.assertIsNone(cache.get("lockstep", kp2))
+            finally:
+                cache.close()
+
+            # Stale binary freshness check: older binary vs newer C++ header
+            fake_bin = os.path.join(td, "heterosim_cpu")
+            fake_src = os.path.join(td, "hsim_core.h")
+            with open(fake_bin, "wb") as f:
+                f.write(b"bin")
+            with open(fake_src, "w", encoding="utf-8") as f:
+                f.write("// src\n")
+            os.utime(fake_bin, (1000.0, 1000.0))
+            os.utime(fake_src, (1100.0, 1100.0))
+            msg = check_binary_freshness(fake_bin, src_paths=[fake_src], warn=False)
+            self.assertIsNotNone(msg)
+            self.assertIn("older than C++ source", msg or "")
+            with mock.patch.dict(os.environ, {"HSIM_STRICT_BINARY_FRESHNESS": "1"}):
+                with self.assertRaises(RuntimeError):
+                    check_binary_freshness(fake_bin, src_paths=[fake_src], warn=False)
+            # Fresh binary returns None
+            os.utime(fake_bin, (1200.0, 1200.0))
+            self.assertIsNone(check_binary_freshness(fake_bin, src_paths=[fake_src], warn=False))
+
 
 if __name__ == "__main__":
     unittest.main()

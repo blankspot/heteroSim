@@ -36,6 +36,34 @@ _FILE_SIG_CACHE_MAX = 1024
 _DEFAULT_CACHE_LOCK = threading.Lock()
 _DEFAULT_CACHE_BY_DIR: Dict[str, "PersistentSimCache"] = {}
 
+_KERNEL_ISA_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+_DEFAULT_MODELING_CODE_FILES: Tuple[str, ...] = (
+    os.path.join(_KERNEL_ISA_SRC_DIR, "lockstep_layer.py"),
+    os.path.join(_KERNEL_ISA_SRC_DIR, "io_oracle_mixin.py"),
+    os.path.join(_KERNEL_ISA_SRC_DIR, "execution_binding.py"),
+    os.path.join(_KERNEL_ISA_SRC_DIR, "isa_extractor.py"),
+    os.path.join(_KERNEL_ISA_SRC_DIR, "cycle_oracle.py"),
+)
+
+
+def modeling_code_sig(paths: Optional[Sequence[str]] = None) -> str:
+    """Compute a fast stat-cached composite signature over core L2/L1 Python modeling files.
+
+    Ensures Python-side modeling fixes (e.g., VA stride, occupancy formula, skew accounting)
+    automatically invalidate stale SQLite cache entries even if `heterosim_cpu` was not rebuilt.
+    """
+    target_paths = list(paths) if paths is not None else list(_DEFAULT_MODELING_CODE_FILES)
+    h = hashlib.sha256()
+    parts = 0
+    for p in target_paths:
+        sig = file_content_sig(p)
+        if sig:
+            h.update(f"{os.path.basename(p)}={sig}\n".encode("utf-8"))
+            parts += 1
+    if parts == 0:
+        return ""
+    return f"py:{h.hexdigest()[:20]}"
+
 
 def file_content_sig(path: str, *, max_bytes: int = 0) -> str:
     """Return a cached content SHA-256 signature for `path`, or '' if missing."""
@@ -104,9 +132,10 @@ def build_key_parts(
     cal_sig: str = "",
     topo_sig: str = "",
     job_key: Any = None,
+    code_sig: str = "",
 ) -> Dict[str, Any]:
     """Build canonical composite key parts dict."""
-    return {
+    out: Dict[str, Any] = {
         "schema_ver": str(schema_ver or CACHE_SCHEMA_VER),
         "binary_sig": str(binary_sig or ""),
         "catalog_sig": str(catalog_sig or ""),
@@ -114,6 +143,9 @@ def build_key_parts(
         "topo_sig": str(topo_sig or ""),
         "job_key": job_key,
     }
+    if code_sig:
+        out["code_sig"] = str(code_sig)
+    return out
 
 
 def _canonical_json(obj: Any) -> str:
@@ -187,10 +219,12 @@ def build_oracle_key_parts(
     topo_sig: str = "",
     job_key: Any = None,
     schema_ver: str = CACHE_SCHEMA_VER,
+    code_sig: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compute content-addressed key parts for oracle cache lookups."""
     bin_sig = file_content_sig(bin_path) if bin_path else ""
     cat_sig = catalog_content_sig(catalog_dir)
+    eff_code_sig = modeling_code_sig() if code_sig is None else str(code_sig or "")
 
     cal_bits: List[str] = []
     if no_cal:
@@ -216,6 +250,7 @@ def build_oracle_key_parts(
         cal_sig="|".join(cal_bits),
         topo_sig=str(topo_sig or ""),
         job_key=job_key,
+        code_sig=eff_code_sig,
     )
 
 
