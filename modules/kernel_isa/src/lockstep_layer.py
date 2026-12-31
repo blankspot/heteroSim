@@ -3919,6 +3919,10 @@ def _classify_op_step_category(op_type: str, name: str, role: str) -> str:
         return "sample"
     if ot in ("mla_attn", "mla_absorb") or any(t in nm for t in ("mla_core", "mla_attn", "mla_kv_b", "fmha", "flash_attn", "paged_attn")):
         return "attn"
+    if ot in ("glue", "norm", "rope", "topk", "quant", "act") or any(
+        t in nm for t in ("_quant", "fp8_quant", "rmsnorm", "rotary_emb", "swiglu", "silu")
+    ):
+        return "glue"
     if ot in ("fmoe", "fmoe_s2") or any(t in nm for t in ("fmoe", "moe_grouped", "dense_gate_up", "dense_down", "shared_expert", "ffn")):
         return "ffn"
     if ot in ("gemm", "bmm") or any(t in nm for t in ("_proj", "qkv_gemm", "router_gemm", "eh_proj")):
@@ -6594,6 +6598,7 @@ def _extract_full_step_profile_from_report(report: Dict[str, Any]) -> Dict[str, 
         raw_alt_sum = 0.0
         eff_alt_sum = 0.0
         eff_cats = {"proj": 0.0, "attn": 0.0, "ffn": 0.0, "glue": 0.0, "comm": 0.0, "lm_head": 0.0, "sample": 0.0}
+        eff_alt_by_cat = {k: 0.0 for k in eff_cats}
         min_s = min(float(k.get("min_start_us", 0.0) or 0.0) for k in klist)
         max_e = max(float(k.get("max_end_us", 0.0) or 0.0) for k in klist)
         raw_makespan = max(0.0, max_e - min_s)
@@ -6663,22 +6668,27 @@ def _extract_full_step_profile_from_report(report: Dict[str, Any]) -> Dict[str, 
             if stream_s not in ("main", "default", "comm"):
                 raw_alt_sum += max_d
                 eff_alt_sum += eff_d
+                eff_alt_by_cat[cat] += eff_d
 
         # Scope multi-stream overlap credit strictly to the concurrent non-main compute stream (e.g., alt_shared
         # running in parallel with MoE comm + routed FFN), using the exact C++ overlap fraction of that stream.
         raw_overlap_us = max(0.0, raw_sum - raw_makespan) if (raw_makespan > 0.0 and raw_makespan < raw_sum) else 0.0
         if raw_alt_sum > 1e-9 and raw_overlap_us > 1e-9:
             alt_ov_ratio = max(0.0, min(1.0, raw_overlap_us / raw_alt_sum))
-            overlap_saved = min(eff_alt_sum * alt_ov_ratio, eff_cats["comm"] + max(0.0, eff_cats["ffn"] - eff_alt_sum))
+            overlap_saved = min(eff_alt_sum * alt_ov_ratio, eff_cats["comm"] + max(0.0, eff_cats["ffn"] - eff_alt_by_cat["ffn"]))
         else:
             overlap_saved = 0.0
-        if overlap_saved > 0.0:
-            # Credit hidden alt_shared time out of ffn (shared expert is hidden behind comm+routed FFN)
-            take_ffn = min(eff_cats["ffn"] * 0.90, overlap_saved)
-            take_comm = min(eff_cats["comm"] * 0.25, max(0.0, overlap_saved - take_ffn))
-            eff_cats["ffn"] -= take_ffn
-            eff_cats["comm"] -= take_comm
-            overlap_saved = take_ffn + take_comm
+        if overlap_saved > 0.0 and eff_alt_sum > 1e-9:
+            # Credit hidden alt_shared time proportionally back to the exact categories that ran on alt_shared
+            # (never subtracting alt_shared glue/quant wait time out of routed FFN!).
+            actual_taken = 0.0
+            for c_k, alt_v in eff_alt_by_cat.items():
+                if alt_v <= 0.0:
+                    continue
+                share = min(eff_cats[c_k], alt_v, overlap_saved * (alt_v / eff_alt_sum))
+                eff_cats[c_k] -= share
+                actual_taken += share
+            overlap_saved = actual_taken
 
         kind_layers.setdefault(l_kind, []).append({
             **eff_cats,

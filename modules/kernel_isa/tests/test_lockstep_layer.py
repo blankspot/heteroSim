@@ -1869,6 +1869,33 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
         # hbm_frac=0 => intra_wave_mult=1.0 => eff_d = 100.0 * wave_ratio(2.0) = 200.0 us!
         self.assertAlmostEqual(prof_occ["by_kind"]["moe"]["proj"], 200.0, places=2)
 
+        # Verify fp8_quant ops classify as glue (not proj) and alt_shared overlap credit is attributed
+        # proportionally per category rather than draining glue wait time out of routed FFN.
+        from modules.kernel_isa.src.lockstep_layer import _classify_op_step_category
+        self.assertEqual(_classify_op_step_category("glue", "L3_down_proj_fp8_quant", "compute"), "glue")
+        self.assertEqual(_classify_op_step_category("glue", "L3_shared_expert_act_swiglu", "compute"), "glue")
+        self.assertEqual(_classify_op_step_category("gemm", "L3_o_proj", "compute"), "proj")
+
+        rep_ov = {
+            "gpu_arch": "mi300x",
+            "kv_len": 2048,
+            "batch_tokens": 128,
+            "kernels": [
+                {"name": "L3_fmoe", "role": "compute", "stream": "main", "layer_idx": 3, "layer_kind": "moe", "op_type": "fmoe",
+                 "min_start_us": 0.0, "max_end_us": 400.0, "max_dur_us": 400.0, "cta_scale": 1.0, "k_tile_scale": 1.0},
+                {"name": "L3_shared_expert_down_proj", "role": "compute", "stream": "alt_shared", "layer_idx": 3, "layer_kind": "moe", "op_type": "gemm",
+                 "min_start_us": 0.0, "max_end_us": 100.0, "max_dur_us": 100.0, "cta_scale": 1.0, "k_tile_scale": 1.0},
+                {"name": "L3_down_proj_fp8_quant", "role": "compute", "stream": "alt_shared", "layer_idx": 3, "layer_kind": "moe", "op_type": "glue",
+                 "min_start_us": 100.0, "max_end_us": 300.0, "max_dur_us": 200.0, "cta_scale": 1.0, "k_tile_scale": 1.0},
+            ],
+        }
+        prof_ov = _extract_full_step_profile_from_report(rep_ov)["by_kind"]["moe"]
+        # Both alt_shared ops (100 us ffn + 200 us glue = 300 us) are 100% hidden inside L3_fmoe (400 us makespan).
+        # Routed ffn MUST stay 400 us (NOT 400 - 200 = 200 us!) and glue must be credited back to 0 us.
+        self.assertAlmostEqual(prof_ov["ffn"], 400.0, places=2)
+        self.assertAlmostEqual(prof_ov["glue"], 0.0, places=2)
+        self.assertAlmostEqual(prof_ov["layer_total_us"], 400.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
