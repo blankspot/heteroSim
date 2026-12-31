@@ -1755,6 +1755,120 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
         ok_audit = audit_comm_htr_contract(htr_disjoint, strict=False)
         self.assertTrue(ok_audit.checks["causal_flag_disjoint"])
 
+    def test_decode_mtp_qseqlen2_tok256_not_misclassified_as_prefill_attn(self) -> None:
+        from modules.kernel_isa.src.lockstep_layer import _resolve_image_op_geometry
+
+        op = {
+            "name": "mla_core_attn",
+            "op_type": "mla_attn",
+            "params": {"heads_local": 128, "kv_lora": 512, "qk_rope": 64, "kv_bpe": 1.03125},
+        }
+        co_fake = "/tmp/mla_a8w8_qh16_qseqlen2_gqaratio16_ps.co"
+        c128, _, _, _ = _resolve_image_op_geometry(
+            op, co_path=co_fake, batch_tokens=128, hidden_dim=7168, top_k=8,
+            kv_len=16384, elem_b=2, waves_per_cta=4, full_grid=True,
+            fallback_loop_iters=1, phase="decode",
+        )
+        c256, _, _, _ = _resolve_image_op_geometry(
+            op, co_path=co_fake, batch_tokens=256, hidden_dim=7168, top_k=8,
+            kv_len=16384, elem_b=2, waves_per_cta=4, full_grid=True,
+            fallback_loop_iters=1, phase="decode",
+        )
+        c256_pre, _, _, _ = _resolve_image_op_geometry(
+            op, co_path=co_fake, batch_tokens=256, hidden_dim=7168, top_k=8,
+            kv_len=16384, elem_b=2, waves_per_cta=4, full_grid=True,
+            fallback_loop_iters=1, phase="prefill",
+        )
+        # Decode MTP qseqlen2 at M=256 must scale 2x M=128 (2048 vs 1024 CTAs), NOT collapse to prefill (32 CTAs)
+        self.assertEqual(c128, 1024)
+        self.assertEqual(c256, 2048)
+        self.assertEqual(c256_pre, 32)
+
+    def test_comm_critical_dur_avoids_arrival_skew_double_counting_and_overscaling(self) -> None:
+        from modules.kernel_isa.src.lockstep_layer import (
+            _extract_full_step_profile_from_report,
+            summarize_lockstep_engine_output,
+        )
+
+        # 2 ranks, 1000 MHz => 1000 cycles = 1 us
+        # Rank 0 finishes FMoE at 300 us (enters combine early, waits 100 us for Rank 1, then transfers 125 us -> dur=225 us)
+        # Rank 1 finishes FMoE at 400 us (enters combine late, waits 0 us, then transfers 125 us -> dur=125 us)
+        # With comm_payload_scale=4.0:
+        #   r_xfer = 125 us -> flr=25 + (125-25)*4 = 425 us (arrival wait 100 us MUST NOT be multiplied by 4x!)
+        #   max_dur_us = 100 + 425 = 525 us (NOT 25 + 200*4 = 825 us!)
+        #   critical_dur_us = 425 us (non-overlapping post-arrival collective time!)
+        raw_json = {
+            "effective_freq_ghz": 1.0,
+            "num_gpus": 2,
+            "total_cycles": 525000,
+            "kernels": [
+                {"name": "L3_fmoe", "role": "compute"},
+                {"name": "L3_mori_combine", "role": "comm"},
+            ],
+            "records": [
+                {"kernel_idx": 0, "gpu_id": 0, "start_us": 0.0, "end_us": 300.0, "dur_us": 300.0, "l2_hit": 100, "ic_hit": 0, "hbm": 10},
+                {"kernel_idx": 0, "gpu_id": 1, "start_us": 0.0, "end_us": 400.0, "dur_us": 400.0, "l2_hit": 100, "ic_hit": 0, "hbm": 10},
+                {"kernel_idx": 1, "gpu_id": 0, "start_us": 300.0, "end_us": 525.0, "dur_us": 225.0, "l2_hit": 10, "ic_hit": 0, "hbm": 10, "tx_bytes": 1000},
+                {"kernel_idx": 1, "gpu_id": 1, "start_us": 400.0, "end_us": 525.0, "dur_us": 125.0, "l2_hit": 10, "ic_hit": 0, "hbm": 10, "tx_bytes": 1000},
+            ],
+        }
+        lifted = [
+            {"layer_idx": 3, "layer_kind": "moe", "op_type": "fmoe", "cta_scale": 1.0, "k_tile_scale": 1.0},
+            {"layer_idx": 3, "layer_kind": "moe", "op_type": "mori_ep_combine", "comm_payload_scale": 4.0, "payload_bytes_per_rank": 4000},
+        ]
+        rep = summarize_lockstep_engine_output(
+            raw_json, lifted, {}, gpu_arch="mi300x", phase="prefill", batch_tokens=8192,
+        )
+        k_comb = rep["kernels"][1]
+        self.assertAlmostEqual(k_comb["arrival_skew_us"], 100.0, places=2)
+        self.assertAlmostEqual(k_comb["max_dur_us"], 525.0, places=2)
+        self.assertAlmostEqual(k_comb["critical_dur_us"], 425.0, places=2)
+
+        prof = _extract_full_step_profile_from_report(rep)
+        moe = prof["by_kind"]["moe"]
+        # FMoE (400 us) + combine critical_dur_us (425 us) = 825 us (no +100 us double-count of rank-0 wait!)
+        self.assertAlmostEqual(moe["ffn"], 400.0, places=2)
+        self.assertAlmostEqual(moe["comm"], 425.0, places=2)
+        self.assertAlmostEqual(moe["layer_total_us"], 825.0, places=2)
+
+        # Verify CDNA3 occupancy formula in standard CTA reconstruction matches C++ compute_grid_occupancy():
+        # vgprs=512, lds=0, waves_per_cta=2 => max_w_simd=1, vg_cap=(4*1)//2=2 WGs/CU => conc_ctas=608 on MI300X.
+        # For sim_ctas=64 -> tgt_ctas=1216 (exactly 2 waves at 608 conc_ctas), wave_ratio=2.0 (NOT 4.0!).
+        rep_occ = {
+            "gpu_arch": "mi300x",
+            "kv_len": 2048,
+            "batch_tokens": 512,
+            "kernels": [
+                {
+                    "name": "L3_q_b_proj",
+                    "role": "compute",
+                    "layer_idx": 3,
+                    "layer_kind": "moe",
+                    "op_type": "gemm",
+                    "op_category": "proj",
+                    "min_start_us": 0.0,
+                    "max_end_us": 100.0,
+                    "max_dur_us": 100.0,
+                    "median_dur_us": 100.0,
+                    "launch_overhead_us": 0.0,
+                    "loop_body_frac": 0.8,
+                    "cta_scale": 19.0,
+                    "k_tile_scale": 1.0,
+                    "sim_ctas_per_rank": 64,
+                    "target_ctas_per_rank": 1216,
+                    "vgprs": 512,
+                    "lds_bytes": 0,
+                    "waves_per_cta": 2,
+                    "l2_hit": 1000,
+                    "ic_hit": 0,
+                    "hbm": 0,
+                },
+            ],
+        }
+        prof_occ = _extract_full_step_profile_from_report(rep_occ)
+        # hbm_frac=0 => intra_wave_mult=1.0 => eff_d = 100.0 * wave_ratio(2.0) = 200.0 us!
+        self.assertAlmostEqual(prof_occ["by_kind"]["moe"]["proj"], 200.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

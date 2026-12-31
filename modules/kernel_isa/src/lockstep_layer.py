@@ -2159,9 +2159,11 @@ def lift_real_co_for_lockstep(
                         )
                         + "\n"
                     )
-                    virt_cta = int(round(cta * eff_cta_scale))
+                    # Use contiguous CTA indices in both `standard` and `exhaustive` modes so
+                    # representative CTAs preserve exact intra-wave L2/MALL spatial locality
+                    # instead of striding by `cta_scale` and inducing synthetic cold-HBM misses.
                     for w in range(eff_waves):
-                        wv_idx = virt_cta * eff_waves + w
+                        wv_idx = cta * eff_waves + w
                         act_off = (wv_idx * 4) * LINE_BYTES
                         wt_off = (wv_idx * wt_stride_lines) * LINE_BYTES
                         kv_off = (wv_idx * kv_stride_bytes) % max(kv_page_bytes, eff_kv_ws_bytes)
@@ -4047,7 +4049,11 @@ def _resolve_image_op_geometry(
         # Core MLA / FMHA attention:
         # - Decode: 1 query token per CTA (grouped across qh heads), full kv_len scan.
         # - Prefill (FlashMLA/FMHA): BLOCK_M=128 query tokens per CTA, causal 0.5*kv_len mean scan.
-        is_prefill_attn = (str(phase or "").lower() == "prefill") or (M >= 256 and "qseqlen1" not in bn and "decode" not in bn)
+        # Respect explicit `phase` so Decode with MTP (`qseqlen2`, M>=256) is never misclassified as Prefill.
+        _ph_attn = str(phase or "").strip().lower()
+        is_prefill_attn = (_ph_attn == "prefill") or (
+            _ph_attn == "" and M >= 256 and "qseqlen1" not in bn and "qseqlen2" not in bn and "decode" not in bn
+        )
         eff_kv_len = max(64.0, 0.5 * float(max(64, int(kv_len)))) if is_prefill_attn else float(max(64, int(kv_len)))
         kv_ws_bytes = int(round(float(M) * float(max(64, int(kv_len))) * float(kv_lora + qk_rope) * kv_bpe))
         if is_prefill_attn:
@@ -5789,11 +5795,27 @@ def summarize_lockstep_engine_output(
             flr = min(raw_d, 25.0)
             return flr + max(0.0, raw_d - flr) * comm_sc
 
-        scaled_durs = [_scale_comm_dur(d) for d in durs]
+        # Separate upstream arrival wait (starts[i] -> max_start) from post-arrival collective execution
+        # so comm_payload_scale only scales payload transfer (never multiplying upstream arrival skew!)
+        # and full-step reconstruction can add only the non-overlapping critical-path collective time.
+        max_start_v = max(starts) if starts else 0.0
+        scaled_durs: List[float] = []
+        crit_durs: List[float] = []
+        for s_i, d_i in zip(starts, durs):
+            if role_s == "comm":
+                r_wait = max(0.0, max_start_v - s_i)
+                r_xfer = max(0.0, d_i - r_wait)
+                s_xfer = _scale_comm_dur(r_xfer)
+                scaled_durs.append(r_wait + s_xfer)
+                crit_durs.append(s_xfer)
+            else:
+                scaled_durs.append(d_i)
+                crit_durs.append(d_i)
         raw_max_dur = max(durs) if durs else 0.0
         max_dur_v = max(scaled_durs) if scaled_durs else 0.0
         min_dur_v = min(scaled_durs) if scaled_durs else 0.0
         med_dur_v = sorted(scaled_durs)[len(scaled_durs) // 2] if scaled_durs else 0.0
+        crit_dur_v = max(crit_durs) if crit_durs else max_dur_v
         if comm_sc > 1.001:
             scaled_comm_added_us += max(0.0, max_dur_v - raw_max_dur)
         tx_b_eff = int(round(tx_b * comm_sc)) if comm_sc > 1.001 else tx_b
@@ -5827,6 +5849,7 @@ def summarize_lockstep_engine_output(
             "min_dur_us": round(min_dur_v, 4),
             "median_dur_us": round(med_dur_v, 4),
             "max_dur_us": round(max_dur_v, 4),
+            "critical_dur_us": round(crit_dur_v, 4),
             "l2_hit": l2_h,
             "ic_hit": ic_h,
             "hbm": hbm_c,
@@ -6559,7 +6582,11 @@ def _extract_full_step_profile_from_report(report: Dict[str, Any]) -> Dict[str, 
         groups.setdefault((l_idx, l_kind), []).append(ke)
 
     arch_s = str(report.get("gpu_arch", "mi300x") or "mi300x").lower()
-    gpu_cus = 256 if ("355" in arch_s or "350" in arch_s or "gfx950" in arch_s) else 304
+    is_cdna4_arch = ("355" in arch_s or "350" in arch_s or "gfx950" in arch_s)
+    gpu_cus = 256 if is_cdna4_arch else 304
+    v_gran = 8 if is_cdna4_arch else 4
+    global_max_wv = max((int(k.get("waves_per_cta", 2) or 2) for k in kernels), default=4)
+    uni_wgs_cap = max(1, min(16, 32 // max(1, min(32, global_max_wv))))
 
     kind_layers: Dict[str, List[Dict[str, float]]] = {}
     for (l_idx, l_kind), klist in sorted(groups.items()):
@@ -6580,12 +6607,16 @@ def _extract_full_step_profile_from_report(report: Dict[str, Any]) -> Dict[str, 
                 cat = "glue"
             max_d = max(0.0, float(ke.get("max_dur_us", 0.0) or 0.0))
             med_d = max(0.0, float(ke.get("median_dur_us", max_d) or 0.0))
-            raw_sum += max_d
             if role == "comm":
-                eff_d = max_d  # comm_payload_scale already folded into max_dur_us
+                # Use critical_dur_us (post-arrival transfer time after slowest upstream straggler enters)
+                # when available so upstream compute skew already counted in `max_dur_us` is never double-counted.
+                crit_raw = ke.get("critical_dur_us")
+                eff_d = max(0.0, float(crit_raw)) if crit_raw is not None else max_d
+                raw_sum += eff_d
                 comm_arr_skew += max(0.0, float(ke.get("arrival_skew_us", 0.0) or 0.0))
                 comm_fin_tail += max(0.0, max_d - med_d)
             else:
+                raw_sum += max_d
                 c_sc = max(1.0, float(ke.get("cta_scale", 1.0) or 1.0))
                 k_sc = max(1.0, float(ke.get("k_tile_scale", 1.0) or 1.0))
                 if c_sc <= 1.001 and k_sc <= 1.001:
@@ -6598,7 +6629,7 @@ def _extract_full_step_profile_from_report(report: Dict[str, Any]) -> Dict[str, 
                     active_us = max(0.0, max_d - launch_us)
                     f_loop = max(0.05, min(0.98, float(ke.get("loop_body_frac", 0.75) or 0.75)))
                     k_eff_us = active_us * ((1.0 - f_loop) + f_loop * k_sc) if k_sc > 1.001 else active_us
-                    # 2. Hardware CU wave-quantized CTA reconstruction (respects 304/256-CU parallelism + HBM fill pressure)
+                    # 2. Hardware CU wave-quantized CTA reconstruction matching C++ `compute_grid_occupancy()`
                     if c_sc > 1.001:
                         sim_ctas = int(ke.get("sim_ctas_per_rank", 0) or 0)
                         tgt_ctas = int(ke.get("target_ctas_per_rank", 0) or 0)
@@ -6608,17 +6639,22 @@ def _extract_full_step_profile_from_report(report: Dict[str, Any]) -> Dict[str, 
                         vg = int(ke.get("vgprs", 0) or 0)
                         lds_b = int(ke.get("lds_bytes", 0) or 0)
                         wv_cta = max(1, int(ke.get("waves_per_cta", 2) or 2))
-                        vg_cap = max(1, 512 // max(32, vg)) if vg > 0 else 2
-                        lds_cap = max(1, 65536 // max(1, lds_b)) if lds_b > 0 else 4
+                        max_w_simd = 8  # 32 waves/CU / 4 SIMDs
+                        if vg > 0:
+                            v_alloc = ((vg + v_gran - 1) // v_gran) * v_gran
+                            max_w_simd = min(max_w_simd, 512 // max(v_gran, v_alloc))
+                        vg_cap = max(1, (4 * max(1, max_w_simd)) // wv_cta)
+                        lds_cap = max(1, 65536 // (((lds_b + 255) // 256) * 256)) if lds_b > 0 else 16
                         wv_cap = max(1, 32 // wv_cta)
-                        conc_ctas = max(1, gpu_cus * max(1, min(4, vg_cap, lds_cap, wv_cap)))
+                        wgs_cu = max(1, min(uni_wgs_cap, vg_cap, lds_cap, wv_cap))
+                        conc_ctas = max(1, gpu_cus * wgs_cu)
                         sim_waves = max(1, int(math.ceil(float(sim_ctas) / float(conc_ctas))))
                         tgt_waves = max(1, int(math.ceil(float(tgt_ctas) / float(conc_ctas))))
                         wave_ratio = float(tgt_waves) / float(sim_waves)
                         fill_ratio = max(1.0, float(min(tgt_ctas, conc_ctas)) / float(max(1, sim_ctas)))
                         mem_tot_k = max(1, int(ke.get("l2_hit", 0)) + int(ke.get("ic_hit", 0)) + int(ke.get("hbm", 0)))
                         hbm_frac = float(int(ke.get("hbm", 0))) / float(mem_tot_k)
-                        intra_wave_mult = 1.0 + 0.50 * hbm_frac * math.log2(fill_ratio)
+                        intra_wave_mult = 1.0 + 0.20 * hbm_frac * math.log2(fill_ratio)
                         eff_cta_mult = min(c_sc, wave_ratio * intra_wave_mult)
                     else:
                         eff_cta_mult = 1.0

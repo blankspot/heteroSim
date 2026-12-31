@@ -573,6 +573,105 @@ class TestMemClassContention(unittest.TestCase):
                 doc = json.loads(out_j.read_text(encoding="utf-8"))
                 self.assertEqual(int(doc.get("deadlock_guard_wakes", 0)), 0)
 
+    def test_multistream_enforces_per_kernel_vgpr_lds_occupancy(self) -> None:
+        """Multi-stream lockstep must enforce per-kernel VGPR/LDS CU occupancy
+        (not flat uni_wgs_per_cu=8), while avoiding head-of-line blocking when a
+        heavy 1-WG/CU compute kernel co-runs with a lightweight comm kernel."""
+        if not SIM_BIN.is_file():
+            self.skipTest(f"missing simulator binary: {SIM_BIN}")
+
+        with tempfile.TemporaryDirectory(prefix="hsim_occ_test_") as td:
+            def _make_htr(path: Path, ctas_per_gpu: int, vgprs: int, lds: int) -> None:
+                lines = [
+                    f"HEADER schema_ver=2 arch=gfx942 gpus=2 grid={ctas_per_gpu * 2} block=128 waves_per_wg=2",
+                ]
+                for g in range(2):
+                    for _ in range(ctas_per_gpu):
+                        lines.append(f"WG gpu={g} xcd=0 vgprs={vgprs} sgprs=64 lds={lds}")
+                        for _ in range(2):
+                            lines.extend(["  WAVE", "    NOP 1000", "    EXIT", "  ENDWAVE"])
+                        lines.append("ENDWG")
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            k1 = Path(td) / "heavy_1cta.htr"
+            k4_heavy = Path(td) / "heavy_4cta.htr"
+            k4_light = Path(td) / "light_4cta.htr"
+            kcomm = Path(td) / "light_comm.htr"
+            # vgprs=512 + lds=65536 => strictly 1 WG/CU on MI300X (64KB LDS / CU)
+            _make_htr(k1, 1, vgprs=512, lds=65536)
+            _make_htr(k4_heavy, 4, vgprs=512, lds=65536)
+            # vgprs=32 + lds=0 => >= 4 WGs/CU, so all 4 CTAs execute concurrently in 1 wave
+            _make_htr(k4_light, 4, vgprs=32, lds=0)
+
+            c_lines = [
+                "HEADER schema_ver=2 arch=gfx942 gpus=2 grid=2 block=64 waves_per_wg=1",
+                "REGION 0xfc0000000 0x10000000 domain=xgmi",
+            ]
+            for g in range(2):
+                peer = 1 - g
+                wait_va = (g << 40) | 0xfc0430000
+                c_lines.extend([
+                    f"WG gpu={g} xcd=0 vgprs=32 sgprs=16 lds=0",
+                    "  WAVE",
+                    f"    ATOMIC 0xfc0430000 1 sc1 op=add dtype=i32 scope=system peer={peer} signal=1 vc=lat domain=xgmi mtype=uc mclass=symm_flag",
+                    "    WAITCNT 0 -1",
+                    "    LABEL w_peer",
+                    f"    CBR w_peer wait=0x{wait_va:x} until=1 op=ge",
+                    "    EXIT",
+                    "  ENDWAVE",
+                    "ENDWG",
+                ])
+            kcomm.write_text("\n".join(c_lines) + "\n", encoding="utf-8")
+
+            p1 = Path(td) / "p1.htr"
+            p4h = Path(td) / "p4h.htr"
+            p4l = Path(td) / "p4l.htr"
+            p4_conc = Path(td) / "p4_conc.htr"
+            p1.write_text(
+                f"HEADER schema_ver=2 arch=gfx942 gpus=2 name=occ_1\n"
+                f"STREAM main\nKERNEL k_heavy stream=main role=compute launch_cyc=0 flush_l1=0 trace={k1}\n",
+                encoding="utf-8",
+            )
+            p4h.write_text(
+                f"HEADER schema_ver=2 arch=gfx942 gpus=2 name=occ_4h\n"
+                f"STREAM main\nKERNEL k_heavy stream=main role=compute launch_cyc=0 flush_l1=0 trace={k4_heavy}\n",
+                encoding="utf-8",
+            )
+            p4l.write_text(
+                f"HEADER schema_ver=2 arch=gfx942 gpus=2 name=occ_4l\n"
+                f"STREAM main\nKERNEL k_light stream=main role=compute launch_cyc=0 flush_l1=0 trace={k4_light}\n",
+                encoding="utf-8",
+            )
+            p4_conc.write_text(
+                f"HEADER schema_ver=2 arch=gfx942 gpus=2 name=occ_4_conc\n"
+                f"STREAM main\nKERNEL k_heavy stream=main role=compute launch_cyc=0 flush_l1=0 trace={k4_heavy}\n"
+                f"STREAM comm\nKERNEL k_comm stream=comm role=comm launch_cyc=0 flush_l1=0 trace={kcomm}\n",
+                encoding="utf-8",
+            )
+
+            base = [
+                str(SIM_BIN), "--backend", "cpu", "--arch", "mi300x-8g", "--gpus", "2",
+                "--xcds", "1", "--cus", "1", "--sym", "0", "--fidelity", "cycle", "--threads", "2",
+            ]
+            o1, o4h, o4l, oc = Path(td) / "o1.json", Path(td) / "o4h.json", Path(td) / "o4l.json", Path(td) / "oc.json"
+            for prog, outp in ((p1, o1), (p4h, o4h), (p4l, o4l), (p4_conc, oc)):
+                subprocess.run(
+                    base + ["--trace", str(prog), "--lockstep-out", str(outp)],
+                    capture_output=True, text=True, timeout=10, check=True,
+                )
+            j1 = json.loads(o1.read_text(encoding="utf-8"))
+            j4h = json.loads(o4h.read_text(encoding="utf-8"))
+            j4l = json.loads(o4l.read_text(encoding="utf-8"))
+            jc = json.loads(oc.read_text(encoding="utf-8"))
+
+            d1 = max(r["end_cycle"] - r["start_cycle"] for r in j1["records"])
+            d4h = max(r["end_cycle"] - r["start_cycle"] for r in j4h["records"])
+            d4l = max(r["end_cycle"] - r["start_cycle"] for r in j4l["records"])
+            # Light 4 CTAs run concurrently in 1 wave (~d1), while heavy 4 CTAs serialize into 4 waves (+3000 cyc!)
+            self.assertLess(abs(d4l - d1), 100, f"expected light 4 CTAs in 1 wave (~d1={d1}), got d4l={d4l}")
+            self.assertGreaterEqual(d4h - d1, 2900, f"expected heavy 4 CTAs in 4 waves (+3000 cyc), got d1={d1}, d4h={d4h}")
+            self.assertEqual(int(jc.get("deadlock_guard_wakes", 0)), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

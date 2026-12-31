@@ -1940,14 +1940,16 @@ class Sim {
     grid_mode_ = true;
     nw_ = c_.n_waves();
     init_hw_state();
+    k_wgs_per_cu_ms_ = k_wgs_per_cu;
     coarse_granularity_ = any_coarse;
     wgs_stride_ = uni_wgs_per_cu;
     wgs_.assign((size_t)c_.n_cu() * (size_t)wgs_stride_, WgState{});
     for (int cu = 0; cu < c_.n_cu(); ++cu) {
       cu_alive_[cu] = 0;
+      cu_occ_used_[cu] = 0u;
       for (int slot = 0; slot < wgs_stride_; ++slot) {
         WgState& wg = wgs_[(size_t)cu * (size_t)wgs_stride_ + (size_t)slot];
-        wg.size = 0; wg.alive = 0; wg.arrived = 0; wg.kernel_idx = -1;
+        wg.size = 0; wg.alive = 0; wg.arrived = 0; wg.kernel_idx = -1; wg.occ_cost = 0u;
         wg.base_w = cu * c_.waves_per_cu + slot * max_wg_size;
       }
     }
@@ -2660,7 +2662,7 @@ class Sim {
       lgkm.clear(); lgkm_head = 0;
     }
   };
-  struct WgState { int size = 0, alive = 0, arrived = 0, base_w = 0, kernel_idx = -1; };
+  struct WgState { int size = 0, alive = 0, arrived = 0, base_w = 0, kernel_idx = -1; uint32_t occ_cost = 0u; };
   struct Waiter { int wave; int16_t dst; int grp; uint8_t dst_w = 1; bool is_store = false; bool is_lgkm = false; uint32_t req_t = 0; bool is_l1_sec = false; };
   struct CollectorUnit {
     bool active = false;
@@ -2820,6 +2822,7 @@ class Sim {
     vmem_q_rel_.assign(ncu, std::vector<uint32_t>());
     last_.assign((size_t)ncu * S, 0);
     cu_alive_.assign(ncu, 0);
+    cu_occ_used_.assign(ncu, 0u);
     finish_.assign(nw_, 0);
     cu_pipe_.assign(ncu, CuPipeState{});
     const int n_sqc = std::max(1, c_.n_xcd() * sqc_per_xcd());
@@ -2835,21 +2838,34 @@ class Sim {
     reset_event_state();
   }
 
-  bool pop_next_ms_cta(XCtx& X, XCtx::MsCta& out) {
+  static constexpr uint32_t kCuOccCap = 720720u;  // LCM(1..16) for exact integer per-CU VGPR/LDS occupancy shares
+
+  uint32_t ms_kernel_occ_cost(int k_idx) const {
+    if (!c_.occ_en) return 0u;
+    int wpc = (k_idx >= 0 && (size_t)k_idx < k_wgs_per_cu_ms_.size())
+                  ? k_wgs_per_cu_ms_[(size_t)k_idx]
+                  : 1;
+    wpc = std::max(1, std::min(16, wpc));
+    return kCuOccCap / (uint32_t)wpc;
+  }
+
+  bool pop_next_ms_cta(XCtx& X, int cu, XCtx::MsCta& out) {
     if (X.ms_queued_total == 0 || X.ms_stream_queues.empty()) return false;
     const size_t ns = X.ms_stream_queues.size();
     for (size_t i = 0; i < ns; ++i) {
       const size_t s = (X.ms_rr_cursor + i) % ns;
       auto& q = X.ms_stream_queues[s];
       if (!q.empty()) {
-        out = q.front();
+        const XCtx::MsCta& cand = q.front();
+        const uint32_t cost = ms_kernel_occ_cost(cand.k_idx);
+        if (c_.occ_en && (cu_occ_used_[cu] + cost > kCuOccCap)) continue;
+        out = cand;
         q.pop_front();
         --X.ms_queued_total;
         X.ms_rr_cursor = (s + 1) % ns;
         return true;
       }
     }
-    X.ms_queued_total = 0;
     return false;
   }
 
@@ -2865,11 +2881,13 @@ class Sim {
         int wg_idx = cu * stride + g;
         WgState& wg = wgs_[wg_idx];
         XCtx::MsCta mc;
-        if (wg.alive == 0 && pop_next_ms_cta(X, mc)) {
+        if (wg.alive == 0 && pop_next_ms_cta(X, cu, mc)) {
           const Workgroup& src = (*lockstep_grids_[mc.k_idx])[mc.cta_id];
           const uint16_t io_s = (uint16_t)std::max(16, std::min(65535, (int)std::llround(src.io_scale * 16.0)));
+          const uint32_t cost = ms_kernel_occ_cost(mc.k_idx);
           const int n = (int)src.num_waves();
-          wg.size = n; wg.alive = n; wg.arrived = 0; wg.kernel_idx = mc.k_idx;
+          wg.size = n; wg.alive = n; wg.arrived = 0; wg.kernel_idx = mc.k_idx; wg.occ_cost = cost;
+          cu_occ_used_[cu] += cost;
           for (int k = 0; k < n; ++k) {
             Wave& W = waves_[wg.base_w + k];
             const std::vector<uint64_t>* addrs =
@@ -3217,25 +3235,36 @@ default: return STALL_NONE;
       if (multi_stream_mode_) {
         if (wg.kernel_idx >= 0 && (size_t)wg.kernel_idx < X.k_alive_ctas.size() && X.k_alive_ctas[wg.kernel_idx] > 0)
           --X.k_alive_ctas[wg.kernel_idx];
-        XCtx::MsCta mc;
-        if (pop_next_ms_cta(X, mc)) {
+        if (cu_occ_used_[cu] >= wg.occ_cost) cu_occ_used_[cu] -= wg.occ_cost;
+        else cu_occ_used_[cu] = 0u;
+        wg.occ_cost = 0u;
+        wg.kernel_idx = -1;
+        // Refill all eligible free WG slots on this CU (e.g. a freed 1-WG/CU compute slot unlocks
+        // multiple concurrent comm/lightweight WG slots on the same CU without stranding capacity).
+        const int stride = wgs_stride_;
+        for (int slot = 0; slot < stride && X.ms_queued_total > 0; ++slot) {
+          const int s_idx = cu * stride + slot;
+          WgState& swg = wgs_[s_idx];
+          if (swg.alive != 0) continue;
+          XCtx::MsCta mc;
+          if (!pop_next_ms_cta(X, cu, mc)) break;
           const Workgroup& src = (*lockstep_grids_[mc.k_idx])[mc.cta_id];
           const uint16_t io_s = (uint16_t)std::max(16, std::min(65535, (int)std::llround(src.io_scale * 16.0)));
+          const uint32_t cost = ms_kernel_occ_cost(mc.k_idx);
           const int n = (int)src.num_waves();
-          wg.size = n; wg.alive = n; wg.arrived = 0; wg.kernel_idx = mc.k_idx;
+          swg.size = n; swg.alive = n; swg.arrived = 0; swg.kernel_idx = mc.k_idx; swg.occ_cost = cost;
+          cu_occ_used_[cu] += cost;
           for (int k = 0; k < n; ++k) {
-            Wave& W = waves_[wg.base_w + k];
+            Wave& W = waves_[swg.base_w + k];
             const std::vector<uint64_t>* addrs =
                 (k < (int)src.wave_addrs.size() && !src.wave_addrs[k].empty()) ? &src.wave_addrs[k] : nullptr;
-            W.reset(&src.wave_insts((size_t)k), waves_[w].wg_idx, (uint32_t)(mc.cta_id * 64 + k), addrs,
+            W.reset(&src.wave_insts((size_t)k), s_idx, (uint32_t)(mc.cta_id * 64 + k), addrs,
                     src.wave_grps((size_t)k), src.wave_binding((size_t)k), src.wave_ext((size_t)k),
                     src.wave_addr_table((size_t)k), (uint32_t)mc.cta_id, io_s);
             W.barrier_ready = t + 1;
           }
           cu_alive_[cu] += n;
           X.alive += n;
-        } else {
-          wg.kernel_idx = -1;
         }
       } else if (grid_mode_ && X.cta_next < X.cta_queue.size()) {
         const int cta_id = X.cta_queue[X.cta_next++];
@@ -6387,7 +6416,7 @@ default: return STALL_NONE;
     total += (uint64_t)(cur_e - cur_s);
     return std::min<uint64_t>(total, (uint64_t)(k_end - k_start));
   }
-  std::vector<int> gpu_cur_k_, gpu_wg_size_, gpu_wgs_per_cu_;
+  std::vector<int> gpu_cur_k_, gpu_wg_size_, gpu_wgs_per_cu_, k_wgs_per_cu_ms_;
   std::vector<uint8_t> lockstep_pending_launches_;
   std::vector<uint64_t> gpu_inflight_, gpu_l2_hit_, gpu_ic_hit_, gpu_hbm_, gpu_remote_;
   std::vector<Wave> waves_;
@@ -6398,6 +6427,7 @@ default: return STALL_NONE;
   std::vector<CacheLine> utcl1_;
   std::vector<uint32_t> mma_free_, sfu_free_, valu_port_free_, smem_free_, vmem_free_, vgpr_wb_free_, finish_;
   std::vector<int> mshr_busy_, cu_alive_;
+  std::vector<uint32_t> cu_occ_used_;
   std::vector<std::vector<uint32_t>> mshr_rel_, vmem_q_rel_;
   std::vector<int> last_;
   std::vector<CuPipeState> cu_pipe_;
