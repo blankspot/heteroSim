@@ -15,6 +15,10 @@ import {
   summarizeLockstepMetrics,
   type GanttBarSegment,
 } from '../utils/lockstepTimeline';
+import {
+  collectLockstepOptions,
+  type LockstepBucketOption,
+} from '../utils/lockstepAlignment';
 import { formatFixed } from '../utils/simFormat';
 import { downloadArtifactViaFetch } from '../utils/download';
 import { CommBlockingSwimlane } from './CommBlockingSwimlane';
@@ -22,6 +26,9 @@ import { CommWindowV3Panel } from './CommWindowV3Panel';
 
 interface LockstepTimelinePanelProps {
   report: LockstepLayerReport | null;
+  lockstepOptions?: LockstepBucketOption[];
+  selectedLockstepKey?: string;
+  onSelectLockstepKey?: (key: string) => void;
   commWindowReport?: CommWindowV3Report | null;
   defaultModelId?: string;
   defaultGpuArch?: string;
@@ -57,6 +64,35 @@ function findArtifact(
   );
 }
 
+function findArtifactForPath(
+  artifacts: ArtifactEntry[] | undefined,
+  pathHint: string | undefined,
+  fallbackSuffix: string
+): ArtifactEntry | undefined {
+  if (!artifacts || artifacts.length === 0) return undefined;
+  if (pathHint) {
+    const normHint = pathHint.replace(/\\/g, '/');
+    const parts = normHint.split('/').filter(Boolean);
+    const tailTwo = parts.length >= 2 ? parts.slice(-2).join('/') : normHint;
+    const exact = artifacts.find(
+      (a) =>
+        a.abs_path === pathHint ||
+        a.rel_path === pathHint ||
+        a.rel_path.replace(/\\/g, '/').endsWith(tailTwo)
+    );
+    if (exact) return exact;
+  }
+  return findArtifact(artifacts, fallbackSuffix);
+}
+
+function formatLayerKindLabel(kind: string | undefined): string {
+  const k = String(kind || '').toLowerCase().trim();
+  if (k === 'dense') return 'Dense';
+  if (k === 'tail') return 'Tail';
+  if (k === 'mtp') return 'MTP';
+  return 'MoE';
+}
+
 function formatBytesCompact(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '—';
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
@@ -66,6 +102,9 @@ function formatBytesCompact(bytes: number): string {
 
 export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
   report,
+  lockstepOptions,
+  selectedLockstepKey,
+  onSelectLockstepKey,
   commWindowReport,
   defaultModelId = 'deepseek-r1-671b',
   defaultGpuArch = 'mi300x',
@@ -90,7 +129,7 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
   const [launchTokens, setLaunchTokens] = useState<number>(32);
 
   // Interactive Gantt controls
-  const [selectedPhaseKey, setSelectedPhaseKey] = useState<string>('');
+  const [localSelectedKey, setLocalSelectedKey] = useState<string>('');
   const [nodeFilter, setNodeFilter] = useState<number | 'all'>('all');
   const [gpuQuery, setGpuQuery] = useState<string>('');
   const [zoom, setZoom] = useState<number>(1);
@@ -107,27 +146,42 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
     });
   }, [standaloneArtifacts, artifacts]);
 
-  const phaseKeys = useMemo(() => {
-    if (!rootReport?.phases) return [];
-    return Object.keys(rootReport.phases);
-  }, [rootReport]);
+  const useControlledSelection = Boolean(
+    !standaloneReport && lockstepOptions && lockstepOptions.length > 0 && onSelectLockstepKey
+  );
+  const bucketOptions = useMemo(
+    () => (useControlledSelection ? lockstepOptions! : collectLockstepOptions(rootReport)),
+    [useControlledSelection, lockstepOptions, rootReport]
+  );
+  const activeKey = useControlledSelection ? (selectedLockstepKey ?? '') : localSelectedKey;
 
   useEffect(() => {
     setNodeFilter('all');
     setGpuQuery('');
     setSelectedSegKey(null);
-    if (phaseKeys.length > 0 && !phaseKeys.includes(selectedPhaseKey)) {
-      setSelectedPhaseKey(phaseKeys[0]);
+    if (!useControlledSelection) {
+      if (bucketOptions.length > 0 && !bucketOptions.some((o) => o.key === localSelectedKey)) {
+        setLocalSelectedKey(bucketOptions[0].key);
+      }
     }
-  }, [rootReport, phaseKeys, selectedPhaseKey]);
+  }, [rootReport, useControlledSelection, bucketOptions, localSelectedKey]);
+
+  const handleSelectBucket = (key: string) => {
+    setSelectedSegKey(null);
+    if (useControlledSelection && onSelectLockstepKey) {
+      onSelectLockstepKey(key);
+    } else {
+      setLocalSelectedKey(key);
+    }
+  };
 
   const activeReport: LockstepLayerReport | null = useMemo(() => {
-    if (!rootReport) return null;
-    if (rootReport.phases && selectedPhaseKey && rootReport.phases[selectedPhaseKey]) {
-      return rootReport.phases[selectedPhaseKey];
+    if (bucketOptions.length > 0) {
+      const hit = bucketOptions.find((o) => o.key === activeKey);
+      return (hit ?? bucketOptions[0]).report;
     }
     return rootReport;
-  }, [rootReport, selectedPhaseKey]);
+  }, [bucketOptions, activeKey, rootReport]);
 
   const activeCommWindow: CommWindowV3Report | null = commWindowReport ?? null;
 
@@ -154,12 +208,13 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
   }, [layout, selectedSegKey]);
 
   const reportArtifact = useMemo(
-    () => findArtifact(mergedArtifacts, 'lockstep_layer_report.json'),
-    [mergedArtifacts]
+    () => findArtifactForPath(mergedArtifacts, activeReport?.report_path, 'lockstep_layer_report.json'),
+    [mergedArtifacts, activeReport?.report_path]
   );
   const perfettoArtifact = useMemo(
-    () => findArtifact(mergedArtifacts, 'perfetto_lockstep_timeline.json'),
-    [mergedArtifacts]
+    () =>
+      findArtifactForPath(mergedArtifacts, activeReport?.perfetto_path, 'perfetto_lockstep_timeline.json'),
+    [mergedArtifacts, activeReport?.perfetto_path]
   );
 
   const handleRunStandalone = async () => {
@@ -408,22 +463,30 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {phaseKeys.length > 1 && (
-                  <div className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-md">
-                    {phaseKeys.map((pk) => (
-                      <button
-                        key={pk}
-                        type="button"
-                        onClick={() => setSelectedPhaseKey(pk)}
-                        className={`h-7 px-2.5 text-xs font-mono rounded transition-colors ${
-                          selectedPhaseKey === pk
-                            ? 'bg-slate-900 text-white'
-                            : 'text-slate-700 hover:text-slate-900'
-                        }`}
-                      >
-                        {pk}
-                      </button>
-                    ))}
+                {bucketOptions.length > 1 && (
+                  <div
+                    role="group"
+                    aria-label="锁步阶段与负载桶切换"
+                    className="inline-flex flex-wrap items-center p-0.5 bg-slate-100 border border-slate-200 rounded-md"
+                  >
+                    {bucketOptions.map((opt) => {
+                      const isSelected =
+                        opt.key === (activeKey || bucketOptions[0]?.key);
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => handleSelectBucket(opt.key)}
+                          className={`h-7 px-2.5 text-xs font-mono rounded whitespace-nowrap transition-colors ${
+                            isSelected
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-700 hover:text-slate-900'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -1057,9 +1120,11 @@ export const LockstepTimelinePanel: React.FC<LockstepTimelinePanelProps> = ({
                         <div className="font-semibold text-slate-900">{k.name}</div>
                         <div className="text-[10px] text-slate-500">
                           #{k.index}
-                          {k.layer_idx !== undefined
-                            ? ` · L${k.layer_idx} (${k.layer_kind === 'dense' ? 'Dense' : 'MoE'})`
-                            : ''}{' '}
+                          {k.layer_idx !== undefined && k.layer_idx >= 0
+                            ? ` · L${k.layer_idx} (${formatLayerKindLabel(k.layer_kind)})`
+                            : k.layer_kind
+                              ? ` · ${formatLayerKindLabel(k.layer_kind)}`
+                              : ''}{' '}
                           · {k.role}
                         </div>
                       </td>

@@ -47,6 +47,7 @@ import { KernelStoreAuditCard } from './KernelStoreAuditCard';
 import { LockstepTimelinePanel } from './LockstepTimelinePanel';
 import { ModelOperatorGraphPanel } from './ModelOperatorGraphPanel';
 import { SortableTh } from './SortableTh';
+import { collectLockstepOptions } from '../utils/lockstepAlignment';
 
 export type ResultSubmenuTab = 'overview' | 'analysis' | 'artifacts';
 
@@ -490,6 +491,25 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
   const kernelStoreAudit = runPayload.layer_compute_probe?.l2_summary?.kernel_store_audit ?? null;
   const assetCoverage = ks?.asset_coverage ?? null;
   const lockstepReport = runPayload.microscope_report?.lockstep_layer ?? null;
+  const lockstepOptions = useMemo(
+    () => collectLockstepOptions(lockstepReport),
+    [lockstepReport]
+  );
+  const [selectedLockstepKey, setSelectedLockstepKey] = useState<string>('');
+  useEffect(() => {
+    if (lockstepOptions.length === 0) {
+      setSelectedLockstepKey('');
+      return;
+    }
+    setSelectedLockstepKey((prev) =>
+      lockstepOptions.some((o) => o.key === prev) ? prev : lockstepOptions[0].key
+    );
+  }, [runPayload.run_id, lockstepOptions]);
+  const activeLockstepOption = useMemo(
+    () => lockstepOptions.find((o) => o.key === selectedLockstepKey) ?? lockstepOptions[0] ?? null,
+    [lockstepOptions, selectedLockstepKey]
+  );
+  const activeLockstepReport = activeLockstepOption?.report ?? lockstepReport;
   const fallbackStage4d = runPayload.microscope_report?.points?.[0]?.stage_4d ?? null;
   const missingOps =
     runPayload.microscope_report?.missing_operators ?? ks?.missing_operators ?? [];
@@ -1353,7 +1373,10 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
             layerComputeProbe={runPayload.layer_compute_probe}
             layerIoProbe={runPayload.layer_io_probe}
             microscopeReport={runPayload.microscope_report}
-            lockstepReport={lockstepReport}
+            lockstepReport={activeLockstepReport}
+            lockstepOptions={lockstepOptions}
+            selectedLockstepKey={activeLockstepOption?.key ?? ''}
+            onSelectLockstepKey={setSelectedLockstepKey}
             perRoleSource={assetCoverage?.per_role_source}
             isCycleRun={isCycleRun}
           />
@@ -1401,6 +1424,9 @@ export const SimulationResultViewer: React.FC<SimulationResultViewerProps> = ({
           {/* Multi-GPU Cross-Layer Lockstep Gantt & Comm Blocking Swimlane */}
           <LockstepTimelinePanel
             report={lockstepReport}
+            lockstepOptions={lockstepOptions}
+            selectedLockstepKey={activeLockstepOption?.key ?? ''}
+            onSelectLockstepKey={setSelectedLockstepKey}
             defaultModelId={report.serving_report?.model || 'deepseek-r1-671b'}
             defaultGpuArch={report.framework_summary?.gpu ?? 'mi300x'}
             defaultNumGpus={ks.effective_gpus ?? 8}

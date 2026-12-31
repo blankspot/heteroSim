@@ -1061,6 +1061,8 @@ export interface FrameworkBundlePreview {
   provenance: Record<string, unknown>;
   dense_layer_ops: FrameworkBundleOpPreview[];
   moe_layer_ops: FrameworkBundleOpPreview[];
+  prefill_dense_layer_ops?: FrameworkBundleOpPreview[];
+  prefill_moe_layer_ops?: FrameworkBundleOpPreview[];
   tail_ops?: FrameworkBundleOpPreview[];
   mtp_draft_ops?: FrameworkBundleOpPreview[];
   total_dense_ops: number;
@@ -1287,8 +1289,9 @@ export interface LockstepKernelSummary {
   index: number;
   name: string;
   role: 'compute' | 'comm' | string;
+  op_type?: string;
   layer_idx?: number;
-  layer_kind?: 'dense' | 'moe' | string;
+  layer_kind?: 'dense' | 'moe' | 'tail' | 'mtp' | string;
   co_source: string;
   binding_mode: string;
   min_start_us: number;
@@ -1318,6 +1321,7 @@ export interface LockstepKernelGpuRecord {
   gpu_id: number;
   start_cycle: number;
   end_cycle: number;
+  dur_cycles?: number;
   start_us: number;
   end_us: number;
   launch_overhead_cycles: number;
@@ -1420,6 +1424,7 @@ export interface LockstepLayerReport {
   kernels: LockstepKernelSummary[];
   records: LockstepKernelGpuRecord[];
   phases?: Record<string, LockstepLayerReport>;
+  buckets?: LockstepLayerReport[];
   comm_blocking_timeline?: CommBlockingTimelinePayload | null;
   closed_loop?: boolean;
   closed_loop_l4?: {

@@ -22,6 +22,7 @@ import type {
   LayerIoDieMetric,
   LayerIoProbeResult,
   LayerMode,
+  LockstepLayerReport,
   ModuleModes,
   ProfileEntry,
   SavedRunSummary,
@@ -637,6 +638,12 @@ async function extractFrameworkBundlePreview(bundlePath: string): Promise<Framew
       : {}) as Record<string, unknown>;
     const denseAll = Array.isArray(execGraph.dense_layer_ops) ? execGraph.dense_layer_ops : [];
     const moeAll = Array.isArray(execGraph.moe_layer_ops) ? execGraph.moe_layer_ops : [];
+    const prefillDenseAll = Array.isArray(execGraph.prefill_dense_layer_ops)
+      ? execGraph.prefill_dense_layer_ops
+      : [];
+    const prefillMoeAll = Array.isArray(execGraph.prefill_moe_layer_ops)
+      ? execGraph.prefill_moe_layer_ops
+      : [];
     const tailAll = Array.isArray(execGraph.tail_ops) ? execGraph.tail_ops : [];
     const mtpAll = Array.isArray(execGraph.mtp_draft_ops) ? execGraph.mtp_draft_ops : [];
     return {
@@ -662,6 +669,12 @@ async function extractFrameworkBundlePreview(bundlePath: string): Promise<Framew
       provenance: (raw.provenance as Record<string, unknown>) ?? {},
       dense_layer_ops: denseAll.slice(0, 60).map(summarizeOpRecord),
       moe_layer_ops: moeAll.slice(0, 60).map(summarizeOpRecord),
+      ...(prefillDenseAll.length > 0
+        ? { prefill_dense_layer_ops: prefillDenseAll.slice(0, 60).map(summarizeOpRecord) }
+        : {}),
+      ...(prefillMoeAll.length > 0
+        ? { prefill_moe_layer_ops: prefillMoeAll.slice(0, 60).map(summarizeOpRecord) }
+        : {}),
       tail_ops: tailAll.slice(0, 30).map(summarizeOpRecord),
       mtp_draft_ops: mtpAll.slice(0, 30).map(summarizeOpRecord),
       total_dense_ops: denseAll.length,
@@ -672,6 +685,120 @@ async function extractFrameworkBundlePreview(bundlePath: string): Promise<Framew
   } catch {
     return null;
   }
+}
+
+async function hydrateLockstepBucketsFromDisk(
+  absDir: string,
+  microscopeReport: SimulationRunPayload['microscope_report'] | null,
+  artifactSpecs?: Array<{ absPath: string; layer: ArtifactEntry['layer']; description: string }>
+): Promise<SimulationRunPayload['microscope_report'] | null> {
+  if (!microscopeReport || typeof microscopeReport !== 'object') return microscopeReport;
+  const lsDir = path.join(absDir, 'microscope', '4e_lockstep_layer');
+  const existingLs = microscopeReport.lockstep_layer;
+  let subEntries: string[] = [];
+  try {
+    subEntries = await fs.readdir(lsDir);
+  } catch {
+    return microscopeReport;
+  }
+
+  const stripNested = (rep: LockstepLayerReport): LockstepLayerReport => {
+    const copy: LockstepLayerReport = { ...rep };
+    delete copy.phases;
+    delete copy.buckets;
+    return copy;
+  };
+
+  const bucketMap = new Map<string, LockstepLayerReport>();
+  const addBucket = (rep: LockstepLayerReport | null | undefined) => {
+    if (!rep || !Array.isArray(rep.kernels) || rep.kernels.length === 0) return;
+    const ph = String(rep.phase || 'decode').toLowerCase().trim();
+    const bt = Number(rep.batch_tokens || 0);
+    const kv = Number(rep.kv_len || 0);
+    const key = `${ph}:${bt}:${kv}`;
+    if (!bucketMap.has(key)) {
+      bucketMap.set(key, stripNested(rep));
+    }
+  };
+
+  for (const entry of [...subEntries].sort()) {
+    const rpPath = path.join(lsDir, entry, 'lockstep_layer_report.json');
+    try {
+      const raw = await fs.readFile(rpPath, 'utf-8');
+      const parsed = JSON.parse(raw) as LockstepLayerReport;
+      if (parsed && Array.isArray(parsed.kernels) && parsed.kernels.length > 0) {
+        const clean = stripNested(parsed);
+        clean.report_path = rpPath;
+        const localPerf = path.join(lsDir, entry, 'perfetto_lockstep_timeline.json');
+        const hasLocalPerf = await fs
+          .stat(localPerf)
+          .then((s) => s.isFile())
+          .catch(() => false);
+        if (hasLocalPerf) {
+          clean.perfetto_path = localPerf;
+        }
+        addBucket(clean);
+        if (artifactSpecs) {
+          artifactSpecs.push({
+            absPath: rpPath,
+            layer: 'l1',
+            description: `Stage 4e Lockstep Bucket Report (${clean.phase}, ${clean.batch_tokens} tok/rank)`,
+          });
+          if (hasLocalPerf) {
+            artifactSpecs.push({
+              absPath: localPerf,
+              layer: 'l1',
+              description: `Stage 4e Lockstep Perfetto Timeline (${clean.phase}, ${clean.batch_tokens} tok/rank)`,
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore non-directory or unreadable entries
+    }
+  }
+
+  if (existingLs) {
+    addBucket(existingLs);
+    if (existingLs.phases) {
+      for (const phRep of Object.values(existingLs.phases)) addBucket(phRep);
+    }
+    if (Array.isArray(existingLs.buckets)) {
+      for (const bRep of existingLs.buckets) addBucket(bRep);
+    }
+  }
+
+  if (bucketMap.size === 0) return microscopeReport;
+
+  const sortedBuckets = Array.from(bucketMap.values())
+    .sort((a, b) => {
+      const pa = String(a.phase || '').toLowerCase() === 'decode' ? 0 : 1;
+      const pb = String(b.phase || '').toLowerCase() === 'decode' ? 0 : 1;
+      if (pa !== pb) return pa - pb;
+      if ((b.batch_tokens || 0) !== (a.batch_tokens || 0)) {
+        return (b.batch_tokens || 0) - (a.batch_tokens || 0);
+      }
+      return (b.kv_len || 0) - (a.kv_len || 0);
+    })
+    .slice(0, 12);
+
+  const primaryBase = existingLs ? stripNested(existingLs) : sortedBuckets[0];
+  const byPhase: Record<string, LockstepLayerReport> = {};
+  for (const b of sortedBuckets) {
+    const ph = String(b.phase || 'decode').toLowerCase().trim();
+    if (!byPhase[ph]) byPhase[ph] = b;
+  }
+
+  const hydratedPrimary: LockstepLayerReport = {
+    ...primaryBase,
+    ...(Object.keys(byPhase).length > 1 ? { phases: byPhase } : {}),
+    ...(sortedBuckets.length > 1 ? { buckets: sortedBuckets } : {}),
+  };
+
+  return {
+    ...microscopeReport,
+    lockstep_layer: hydratedPrimary,
+  };
 }
 
 async function runPython(
@@ -2500,6 +2627,7 @@ async function createServer() {
             });
           }
         }
+        microscopeReport = await hydrateLockstepBucketsFromDisk(absDir, microscopeReport, artifactSpecs);
         const lsRep = microscopeReport?.lockstep_layer;
         if (lsRep?.report_path) {
           artifactSpecs.push({
@@ -2688,7 +2816,36 @@ async function createServer() {
     const absDir = path.join(RUNS_UI_ROOT, runId);
     try {
       const payloadRaw = await fs.readFile(path.join(absDir, 'run_payload.json'), 'utf-8');
-      res.json(JSON.parse(payloadRaw));
+      const savedPayload = JSON.parse(payloadRaw) as SimulationRunPayload;
+      if (savedPayload.microscope_report) {
+        const extraSpecs: Array<{ absPath: string; layer: ArtifactEntry['layer']; description: string }> = [];
+        savedPayload.microscope_report = await hydrateLockstepBucketsFromDisk(
+          absDir,
+          savedPayload.microscope_report,
+          extraSpecs
+        );
+        if (extraSpecs.length > 0) {
+          const extraArts = await collectArtifacts(extraSpecs);
+          const existingPaths = new Set((savedPayload.artifacts ?? []).map((a) => a.rel_path));
+          savedPayload.artifacts = [
+            ...(savedPayload.artifacts ?? []),
+            ...extraArts.filter((a) => !existingPaths.has(a.rel_path)),
+          ];
+        }
+      }
+      if (
+        savedPayload.framework_bundle &&
+        (!savedPayload.framework_bundle.prefill_moe_layer_ops ||
+          !savedPayload.framework_bundle.prefill_dense_layer_ops)
+      ) {
+        const refreshedBundle = await extractFrameworkBundlePreview(
+          path.join(absDir, '01_framework_bundle.json')
+        );
+        if (refreshedBundle) {
+          savedPayload.framework_bundle = refreshedBundle;
+        }
+      }
+      res.json(savedPayload);
       return;
     } catch {
       // Fallback: reconstruct payload for legacy run directories
@@ -2710,7 +2867,7 @@ async function createServer() {
         .then((t) => JSON.parse(t) as LayerIoProbeResult)
         .catch(() => null);
       const relDir = path.relative(REPO_ROOT, absDir).split(path.sep).join('/');
-      const artifacts = await collectArtifacts([
+      const legacyArtifactSpecs: Array<{ absPath: string; layer: ArtifactEntry['layer']; description: string }> = [
         { absPath: path.join(absDir, '01_framework_bundle.json'), layer: 'l3', description: 'L3 Framework Bundle JSON' },
         { absPath: path.join(absDir, '01b_kernel_lock.json'), layer: 'l2', description: 'Stage 1b Kernel Lock Table JSON' },
         { absPath: path.join(absDir, '02_layer_probe.json'), layer: 'l2', description: 'L2/L1 Layer Probe JSON' },
@@ -2718,11 +2875,27 @@ async function createServer() {
         { absPath: path.join(absDir, '02_serving_report.json'), layer: 'l4', description: 'L4 Serving Report JSON' },
         { absPath: path.join(absDir, 'e2e_report.json'), layer: 'overall', description: 'Unified E2E Report JSON' },
         { absPath: path.join(absDir, 'e2e_report.md'), layer: 'overall', description: 'Rendered Markdown Report' },
-      ]);
-      const microscopeReport = await fs
+      ];
+      let microscopeReport = await fs
         .readFile(path.join(absDir, 'microscope', 'microscope_report.json'), 'utf-8')
         .then((t) => JSON.parse(t) as SimulationRunPayload['microscope_report'])
         .catch(() => null);
+      microscopeReport = await hydrateLockstepBucketsFromDisk(absDir, microscopeReport, legacyArtifactSpecs);
+      if (microscopeReport?.lockstep_layer?.report_path) {
+        legacyArtifactSpecs.push({
+          absPath: microscopeReport.lockstep_layer.report_path,
+          layer: 'l1',
+          description: `Stage 4e Lockstep Report (${microscopeReport.lockstep_layer.phase})`,
+        });
+      }
+      if (microscopeReport?.lockstep_layer?.perfetto_path) {
+        legacyArtifactSpecs.push({
+          absPath: microscopeReport.lockstep_layer.perfetto_path,
+          layer: 'l1',
+          description: `Stage 4e Lockstep Perfetto Timeline (${microscopeReport.lockstep_layer.phase})`,
+        });
+      }
+      const artifacts = await collectArtifacts(legacyArtifactSpecs);
       const st = await fs.stat(path.join(absDir, 'e2e_report.json')).catch(() => null);
       const reconstructed: SimulationRunPayload = {
         report,

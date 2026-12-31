@@ -15,6 +15,13 @@ import {
   computePyTorchDagLayout,
   type PyTorchDagNode,
 } from '../utils/frameworkGraphLayout';
+import {
+  computeLockstepSectionSummary,
+  matchLockstepForDagOps,
+  type LockstepBucketOption,
+  type LockstepDagNodeMatch,
+  type LockstepLayerSectionKey,
+} from '../utils/lockstepAlignment';
 
 interface ModelOperatorGraphPanelProps {
   frameworkBundle: FrameworkBundlePreview | null | undefined;
@@ -23,11 +30,14 @@ interface ModelOperatorGraphPanelProps {
   layerIoProbe: LayerIoProbeResult | null | undefined;
   microscopeReport: MicroscopeReport | null | undefined;
   lockstepReport: LockstepLayerReport | null | undefined;
+  lockstepOptions?: LockstepBucketOption[];
+  selectedLockstepKey?: string;
+  onSelectLockstepKey?: (key: string) => void;
   perRoleSource?: Record<string, { source: string; file: string; exists: boolean }>;
   isCycleRun: boolean;
 }
 
-type LayerSectionKey = 'moe' | 'dense' | 'tail' | 'mtp';
+type LayerSectionKey = LockstepLayerSectionKey;
 
 const CATEGORY_STYLE: Record<
   PyTorchDagNode['category'],
@@ -161,47 +171,12 @@ function matchStage4bForNode(
   );
 }
 
-function matchLockstepKernelForNode(
-  node: PyTorchDagNode,
-  rawOp: FrameworkBundleOpPreview | undefined,
-  lockstepReport: LockstepLayerReport | null | undefined,
-  layerKind: LayerSectionKey
-) {
-  const kernels = lockstepReport?.kernels ?? [];
-  if (!kernels.length) return null;
-  const nLow = node.name.toLowerCase();
-  const co = shortCoName(node.refs.cfgCoFile).toLowerCase();
-  const wantKind = layerKind === 'dense' ? 'dense' : 'moe';
-  const sameKind = kernels.filter((k) => !k.layer_kind || k.layer_kind === wantKind);
-  const pool = sameKind.length > 0 ? sameKind : kernels;
-  const role = (rawOp?.co_role || node.refs.l2Role || '').toLowerCase();
-  return (
-    pool.find((k) => {
-      const kl = k.name.toLowerCase();
-      return kl === nLow || kl.endsWith(`_${nLow}`);
-    }) ??
-    pool.find(
-      (k) =>
-        co !== '—' &&
-        shortCoName(k.co_source).toLowerCase() === co &&
-        !hasDispatchCombineConflict(nLow, `${k.name} ${k.co_source || ''}`)
-    ) ??
-    pool.find(
-      (k) =>
-        role &&
-        k.name.toLowerCase().includes(role) &&
-        !hasDispatchCombineConflict(nLow, `${k.name} ${k.co_source || ''}`)
-    ) ??
-    (node.category === 'comm'
-      ? pool.find(
-          (k) =>
-            k.role === 'comm' &&
-            !hasDispatchCombineConflict(nLow, `${k.name} ${k.co_source || ''}`)
-        )
-      : undefined) ??
-    null
-  );
-}
+const SECTION_SHORT_LABEL: Record<LayerSectionKey, string> = {
+  moe: 'MoE 层',
+  dense: 'Dense 层',
+  tail: '尾阶段',
+  mtp: 'MTP 草稿层',
+};
 
 export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = ({
   frameworkBundle,
@@ -210,27 +185,56 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
   layerIoProbe,
   microscopeReport,
   lockstepReport,
+  lockstepOptions,
+  selectedLockstepKey,
+  onSelectLockstepKey,
   perRoleSource,
   isCycleRun,
 }) => {
   const l2OpsAll = layerComputeProbe?.l2_summary?.operators ?? [];
-  const hasPrefillOps = useMemo(() => l2OpsAll.some((o) => o.phase === 'prefill'), [l2OpsAll]);
-  const [phase, setPhase] = useState<'decode' | 'prefill'>('decode');
+  const activeLockstepOption = useMemo(() => {
+    if (!lockstepOptions || lockstepOptions.length === 0) return null;
+    return lockstepOptions.find((o) => o.key === selectedLockstepKey) ?? lockstepOptions[0];
+  }, [lockstepOptions, selectedLockstepKey]);
+
+  const activeLockstepReport = activeLockstepOption?.report ?? lockstepReport ?? null;
+  const [internalPhase, setInternalPhase] = useState<'decode' | 'prefill'>('decode');
+  const phase: 'decode' | 'prefill' = activeLockstepOption
+    ? activeLockstepOption.phase
+    : activeLockstepReport?.phase === 'prefill'
+      ? 'prefill'
+      : internalPhase;
+
+  const hasPrefillOps = useMemo(
+    () =>
+      l2OpsAll.some((o) => o.phase === 'prefill') ||
+      Boolean(frameworkBundle?.prefill_moe_layer_ops?.length || frameworkBundle?.prefill_dense_layer_ops?.length),
+    [l2OpsAll, frameworkBundle]
+  );
 
   const sections = useMemo(() => {
     const list: Array<{ key: LayerSectionKey; label: string; ops: FrameworkBundleOpPreview[] }> = [];
-    if (frameworkBundle?.moe_layer_ops?.length) {
+    const moeOps =
+      phase === 'prefill' && frameworkBundle?.prefill_moe_layer_ops?.length
+        ? frameworkBundle.prefill_moe_layer_ops
+        : frameworkBundle?.moe_layer_ops;
+    const denseOps =
+      phase === 'prefill' && frameworkBundle?.prefill_dense_layer_ops?.length
+        ? frameworkBundle.prefill_dense_layer_ops
+        : frameworkBundle?.dense_layer_ops;
+
+    if (moeOps?.length) {
       list.push({
         key: 'moe',
-        label: `MoE 层 (${frameworkBundle.moe_layer_ops.length})`,
-        ops: frameworkBundle.moe_layer_ops,
+        label: `MoE 层 (${moeOps.length})`,
+        ops: moeOps,
       });
     }
-    if (frameworkBundle?.dense_layer_ops?.length) {
+    if (denseOps?.length) {
       list.push({
         key: 'dense',
-        label: `Dense 层 (${frameworkBundle.dense_layer_ops.length})`,
-        ops: frameworkBundle.dense_layer_ops,
+        label: `Dense 层 (${denseOps.length})`,
+        ops: denseOps,
       });
     }
     if (frameworkBundle?.tail_ops?.length) {
@@ -240,7 +244,13 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
         ops: frameworkBundle.tail_ops,
       });
     }
-    if (frameworkBundle?.mtp_draft_ops?.length) {
+    const lockstepHasMtp = Boolean(
+      activeLockstepReport?.kernels?.some((k) => String(k.layer_kind || '').toLowerCase() === 'mtp')
+    );
+    const showMtpSection =
+      Boolean(frameworkBundle?.mtp_draft_ops?.length) &&
+      (phase !== 'prefill' || !activeLockstepReport || lockstepHasMtp);
+    if (showMtpSection && frameworkBundle?.mtp_draft_ops?.length) {
       list.push({
         key: 'mtp',
         label: `MTP 草稿层 (${frameworkBundle.mtp_draft_ops.length})`,
@@ -267,7 +277,7 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
       });
     }
     return list;
-  }, [frameworkBundle, l2OpsAll, phase]);
+  }, [frameworkBundle, l2OpsAll, phase, activeLockstepReport]);
 
   const [activeSection, setActiveSection] = useState<LayerSectionKey>('moe');
   useEffect(() => {
@@ -282,7 +292,7 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
   const hasL1 = Boolean(
     layerComputeProbe?.l1_summary ||
       microscopeReport?.points?.[0]?.stage_4c?.length ||
-      lockstepReport?.kernels?.length
+      activeLockstepReport?.kernels?.length
   );
 
   const kernelStoreMatches = layerComputeProbe?.l2_summary?.kernel_store_audit?.matches;
@@ -306,6 +316,16 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
     [activeOps, l2OpsAll, layerIoProbe, hasL1, effectiveLockPhase, kernelStoreMatches, kernelLock]
   );
 
+  const lockstepMatches = useMemo(() => {
+    if (!currentSection) return new Map<number, LockstepDagNodeMatch>();
+    return matchLockstepForDagOps(activeOps, activeLockstepReport, currentSection.key);
+  }, [activeOps, activeLockstepReport, currentSection]);
+
+  const lockstepSectionSummary = useMemo(() => {
+    if (!currentSection) return null;
+    return computeLockstepSectionSummary(activeLockstepReport, currentSection.key);
+  }, [activeLockstepReport, currentSection]);
+
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   useEffect(() => {
     if (!dagLayout.nodes.length) {
@@ -313,16 +333,60 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
       return;
     }
     if (selectedNodeId && dagLayout.nodes.some((n) => n.id === selectedNodeId)) return;
-    // Default select highest-latency operator so L2/L1 detail inspector is immediately informative
-    const hottest = [...dagLayout.nodes].sort(
-      (a, b) => (b.refs.l2LatencyUs ?? 0) - (a.refs.l2LatencyUs ?? 0)
-    )[0];
+    // Default select highest-latency operator (preferring lockstep-matched kernels as single source of truth)
+    const hottest = [...dagLayout.nodes].sort((a, b) => {
+      const aMatch = lockstepMatches.get(a.index);
+      const bMatch = lockstepMatches.get(b.index);
+      if (lockstepSectionSummary && Boolean(aMatch) !== Boolean(bMatch)) {
+        return bMatch ? 1 : -1;
+      }
+      const aDur = aMatch ? aMatch.medianDurUs : lockstepSectionSummary ? -1 : a.refs.l2LatencyUs ?? 0;
+      const bDur = bMatch ? bMatch.medianDurUs : lockstepSectionSummary ? -1 : b.refs.l2LatencyUs ?? 0;
+      return bDur - aDur;
+    })[0];
     setSelectedNodeId((hottest ?? dagLayout.nodes[0]).id);
-  }, [dagLayout.nodes, selectedNodeId]);
+  }, [dagLayout.nodes, selectedNodeId, lockstepMatches, lockstepSectionSummary]);
 
   if (!currentSection || dagLayout.nodes.length === 0) {
     return null;
   }
+
+  const getNodeMetrics = (node: PyTorchDagNode) => {
+    const lsMatch = lockstepMatches.get(node.index) ?? null;
+    const isFused = Boolean(lsMatch?.isFusedInto);
+    const isAbsorbedByCompactLockstep = Boolean(lockstepSectionSummary && !lsMatch);
+    const durUs = lsMatch
+      ? lsMatch.medianDurUs
+      : isAbsorbedByCompactLockstep
+        ? null
+        : node.refs.l2LatencyUs ?? node.refs.ioMakespanUs ?? null;
+    const maxDurUs = lsMatch ? lsMatch.maxDurUs : null;
+    const cycles = lsMatch
+      ? lsMatch.cycles
+      : isAbsorbedByCompactLockstep
+        ? null
+        : node.refs.l1Cycles ?? null;
+    const coFile =
+      (lsMatch?.coSource && lsMatch.coSource !== 'synthetic' ? lsMatch.coSource : '') ||
+      node.refs.cfgCoFile ||
+      '';
+    const cacheHitPct = lsMatch?.l2MallHitRatePct ?? null;
+    return {
+      lsMatch,
+      isFused,
+      isAbsorbedByCompactLockstep,
+      durUs,
+      maxDurUs,
+      cycles,
+      coFile,
+      cacheHitPct,
+    };
+  };
+
+  const effectiveBoundCoCount = dagLayout.nodes.reduce(
+    (acc, n) => acc + (getNodeMetrics(n).coFile ? 1 : 0),
+    0
+  );
 
   const stage4bList = microscopeReport?.points?.[0]?.stage_4b ?? [];
   const stage4cList = microscopeReport?.points?.[0]?.stage_4c ?? [];
@@ -336,36 +400,41 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
   const selectedNode =
     dagLayout.nodes.find((n) => n.id === selectedNodeId) ?? dagLayout.nodes[0];
   const selectedRawOp = activeOps[selectedNode.index];
+  const selectedMetrics = getNodeMetrics(selectedNode);
+  const selectedLsMatch = selectedMetrics.lsMatch;
+  const selectedLockstepKernel = selectedLsMatch?.primaryKernel ?? null;
   const selectedS4c = matchStage4cForNode(selectedNode, selectedRawOp, stage4cList);
   const selectedS4b = matchStage4bForNode(selectedNode, selectedRawOp, stage4bList);
-  const selectedLockstepKernel = matchLockstepKernelForNode(
-    selectedNode,
-    selectedRawOp,
-    lockstepReport,
-    currentSection.key
-  );
 
   const roleKey = selectedRawOp?.co_role || selectedNode.refs.l2Role || '';
   const boundAssetInfo = roleKey && perRoleSource ? perRoleSource[roleKey] : undefined;
   const effectiveCoFile =
-    selectedNode.refs.cfgCoFile ||
-    selectedLockstepKernel?.co_source ||
+    selectedMetrics.coFile ||
     selectedS4b?.co_file ||
     boundAssetInfo?.file ||
     '';
 
-  const effectiveCycles =
-    selectedS4c?.baseline?.cycles ??
-    selectedS4b?.l1_metrics?.cycles ??
-    selectedNode.refs.l1Cycles;
+  const effectiveCycles = selectedLsMatch
+    ? selectedLsMatch.cycles
+    : selectedMetrics.isAbsorbedByCompactLockstep
+      ? null
+      : selectedS4c?.baseline?.cycles ??
+        selectedS4b?.l1_metrics?.cycles ??
+        selectedNode.refs.l1Cycles;
   const effectiveIpc = selectedS4c?.baseline?.ipc ?? selectedS4b?.l1_metrics?.ipc;
   const effectiveStalls = selectedS4c?.baseline?.stalls ?? selectedS4b?.l1_metrics?.stalls ?? null;
   const effectiveBottleneck = selectedNode.refs.l2Bottleneck;
 
-  const telemetrySourceLabel =
-    l1Summary?.telemetry_source === 'heterosim_cpu' || isCycleRun
+  const telemetrySourceLabel = lockstepSectionSummary
+    ? `多卡跨层锁步 (${activeLockstepOption ? activeLockstepOption.label : `${phase} · ${activeLockstepReport?.batch_tokens ?? ''} tok`})`
+    : l1Summary?.telemetry_source === 'heterosim_cpu' || isCycleRun
       ? 'heterosim_cpu 周期级精仿'
       : '解析 Roofline + MemIO';
+
+  const maxLockstepSkewUs = activeLockstepReport?.kernels?.reduce(
+    (mx, k) => Math.max(mx, Number(k.arrival_skew_us || 0)),
+    0
+  ) ?? 0;
 
   return (
     <section
@@ -382,7 +451,7 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
           <p className="text-xs text-slate-500 mt-0.5 font-mono">
             {frameworkBundle?.framework?.toUpperCase() || 'LLM'} ·{' '}
             {frameworkBundle?.parallel || '—'} ·{' '}
-            {dagLayout.totalOps} 个算子 · {dagLayout.cfgBoundCount} 个锁定 .co ·{' '}
+            {dagLayout.totalOps} 个算子 · {effectiveBoundCoCount} 个锁定 .co ·{' '}
             {kernelLock?.golden_verification?.present
               ? `Golden ${kernelLock.golden_verification.passed}/${kernelLock.golden_verification.checked} · `
               : ''}
@@ -411,32 +480,58 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
             </div>
           )}
 
-          {/* Decode / Prefill phase switch */}
-          {hasPrefillOps && (
-            <div className="inline-flex p-0.5 bg-slate-100 rounded-md">
-              <button
-                type="button"
-                onClick={() => setPhase('decode')}
-                className={`px-2.5 py-1 text-xs font-medium rounded whitespace-nowrap transition-colors ${
-                  phase === 'decode'
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Decode 阶段
-              </button>
-              <button
-                type="button"
-                onClick={() => setPhase('prefill')}
-                className={`px-2.5 py-1 text-xs font-medium rounded whitespace-nowrap transition-colors ${
-                  phase === 'prefill'
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Prefill 阶段
-              </button>
+          {/* Synchronized Lockstep Bucket Switcher (Decode + Prefill) or Fallback Phase Switch */}
+          {lockstepOptions && lockstepOptions.length > 1 && onSelectLockstepKey ? (
+            <div
+              role="group"
+              aria-label="锁步阶段与负载桶切换"
+              className="inline-flex flex-wrap items-center p-0.5 bg-slate-100 border border-slate-200 rounded-md"
+            >
+              {lockstepOptions.map((opt) => {
+                const active = opt.key === activeLockstepOption?.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => onSelectLockstepKey(opt.key)}
+                    className={`px-2.5 py-1 text-xs font-mono rounded whitespace-nowrap transition-colors ${
+                      active
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
             </div>
+          ) : (
+            hasPrefillOps && (
+              <div className="inline-flex p-0.5 bg-slate-100 rounded-md">
+                <button
+                  type="button"
+                  onClick={() => setInternalPhase('decode')}
+                  className={`px-2.5 py-1 text-xs font-medium rounded whitespace-nowrap transition-colors ${
+                    phase === 'decode'
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Decode 阶段
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInternalPhase('prefill')}
+                  className={`px-2.5 py-1 text-xs font-medium rounded whitespace-nowrap transition-colors ${
+                    phase === 'prefill'
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Prefill 阶段
+                </button>
+              </div>
+            )
           )}
         </div>
       </div>
@@ -453,57 +548,86 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
         </div>
       )}
 
-      {/* Compact L2 + L1 Layer Summary Strip */}
-      {(phaseBreakdown || l1Summary) && (
+      {/* Compact L2 + L1 Layer Summary Strip (aligned to active Lockstep bucket when present) */}
+      {(lockstepSectionSummary || phaseBreakdown || l1Summary) && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-slate-200 border-b border-slate-200 text-xs">
           <div className="bg-slate-50/70 px-4 py-2.5">
-            <div className="text-[11px] text-slate-500">单层总耗时 ({phase === 'decode' ? 'Decode' : 'Prefill'})</div>
+            <div className="text-[11px] text-slate-500">
+              {SECTION_SHORT_LABEL[currentSection.key]}总耗时 (
+              {activeLockstepOption ? activeLockstepOption.label : phase === 'decode' ? 'Decode' : 'Prefill'})
+            </div>
             <div className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
-              {phaseBreakdown ? `${fmtNum(phaseBreakdown.per_layer_us.total, 1)} μs` : '—'}
+              {lockstepSectionSummary
+                ? `${fmtNum(lockstepSectionSummary.sumMedianUs, 1)} μs`
+                : phaseBreakdown
+                  ? `${fmtNum(phaseBreakdown.per_layer_us.total, 1)} μs`
+                  : '—'}
             </div>
             <div className="text-[10px] text-slate-500 font-mono mt-0.5">
-              {layerComputeProbe?.l2_summary?.dominant_decode_bottleneck
-                ? `主瓶颈: ${layerComputeProbe.l2_summary.dominant_decode_bottleneck} (${fmtNum(layerComputeProbe.l2_summary.dominant_decode_bottleneck_pct, 1)}%)`
-                : `捕获 ${dagLayout.capturedCount} / 通信 ${dagLayout.commCount}`}
+              {lockstepSectionSummary
+                ? `${lockstepSectionSummary.kernelCount} kernels · ${lockstepSectionSummary.dominantCategory === 'comm' ? '通信' : '计算'} ${fmtNum(lockstepSectionSummary.dominantCategoryPct, 1)}% · Max ${fmtNum(lockstepSectionSummary.sumMaxUs, 1)} μs`
+                : layerComputeProbe?.l2_summary?.dominant_decode_bottleneck
+                  ? `主瓶颈: ${layerComputeProbe.l2_summary.dominant_decode_bottleneck} (${fmtNum(layerComputeProbe.l2_summary.dominant_decode_bottleneck_pct, 1)}%)`
+                  : `捕获 ${dagLayout.capturedCount} / 通信 ${dagLayout.commCount}`}
             </div>
           </div>
           <div className="bg-slate-50/70 px-4 py-2.5">
-            <div className="text-[11px] text-slate-500">L1 算力 / HBM 均值利用率</div>
+            <div className="text-[11px] text-slate-500">
+              {l1Summary ? 'L1 算力 / HBM 均值利用率' : '单层计算 / 通信耗时拆分'}
+            </div>
             <div className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
               {l1Summary
                 ? `${fmtNum(phase === 'decode' ? l1Summary.avg_decode_compute_util_pct : l1Summary.avg_prefill_compute_util_pct, 1)}% / ${fmtNum(phase === 'decode' ? l1Summary.avg_decode_hbm_util_pct : l1Summary.avg_prefill_hbm_util_pct, 1)}%`
-                : '—'}
+                : lockstepSectionSummary
+                  ? `${fmtNum(lockstepSectionSummary.computeMedianUs, 1)} μs / ${fmtNum(lockstepSectionSummary.commMedianUs, 1)} μs`
+                  : '—'}
             </div>
             <div className="text-[10px] text-slate-500 font-mono mt-0.5">
               {l1Summary
                 ? `峰值 ${fmtNum(l1Summary.peak_achieved_tflops, 0)} TFLOPS · ${fmtNum(l1Summary.peak_achieved_hbm_gbs, 0)} GB/s`
-                : '—'}
+                : lockstepSectionSummary
+                  ? `累计周期 ${fmtCycles(lockstepSectionSummary.totalCycles)} · 锁步单一真相源`
+                  : '—'}
             </div>
           </div>
           <div className="bg-slate-50/70 px-4 py-2.5">
-            <div className="text-[11px] text-slate-500">L1 缓存命中 (L2 / MALL)</div>
+            <div className="text-[11px] text-slate-500">
+              {lockstepSectionSummary?.weightedCacheHitPct != null
+                ? '跨算子 L2/MALL 缓存命中'
+                : 'L1 缓存命中 (L2 / MALL)'}
+            </div>
             <div className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
-              {l1Summary
-                ? `${fmtNum(l1Summary.avg_l2_hit_pct, 1)}% / ${fmtNum(l1Summary.avg_mall_hit_pct, 1)}%`
-                : '—'}
+              {lockstepSectionSummary?.weightedCacheHitPct != null
+                ? `${fmtNum(lockstepSectionSummary.weightedCacheHitPct, 1)}%`
+                : l1Summary
+                  ? `${fmtNum(l1Summary.avg_l2_hit_pct, 1)}% / ${fmtNum(l1Summary.avg_mall_hit_pct, 1)}%`
+                  : '—'}
             </div>
             <div className="text-[10px] text-slate-500 font-mono mt-0.5">
-              {l1Summary
-                ? `活跃 Wave/CU: ${fmtNum(l1Summary.avg_active_waves_per_cu, 1)} / ${l1Summary.max_waves_per_cu}`
-                : '—'}
+              {lockstepSectionSummary
+                ? `真实 .co 发射 ${lockstepSectionSummary.realCoCount} / ${lockstepSectionSummary.kernelCount}`
+                : l1Summary
+                  ? `活跃 Wave/CU: ${fmtNum(l1Summary.avg_active_waves_per_cu, 1)} / ${l1Summary.max_waves_per_cu}`
+                  : '—'}
             </div>
           </div>
           <div className="bg-slate-50/70 px-4 py-2.5">
-            <div className="text-[11px] text-slate-500">阶段 L1 停顿分布</div>
+            <div className="text-[11px] text-slate-500">
+              {phaseStalls ? '阶段 L1 停顿分布' : '多卡跨层锁步窗口'}
+            </div>
             <div className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
               {phaseStalls
                 ? `算力 ${fmtNum(phaseStalls.compute_pipe_pct, 0)}% · 显存 ${fmtNum(phaseStalls.hbm_memory_pct, 0)}%`
-                : '—'}
+                : activeLockstepReport
+                  ? `${activeLockstepReport.num_gpus}G · 整窗口 ${fmtNum(activeLockstepReport.total_us, 1)} μs`
+                  : '—'}
             </div>
             <div className="text-[10px] text-slate-500 font-mono mt-0.5">
               {phaseStalls
                 ? `通信 ${fmtNum(phaseStalls.fabric_comm_pct, 0)}% · 启动 ${fmtNum(phaseStalls.launch_sync_pct, 0)}%`
-                : '点击下方算子查看 L2/L1 明细'}
+                : activeLockstepReport
+                  ? `最大到达偏斜 ${fmtNum(maxLockstepSkewUs, 2)} μs · 与下方甘特图同源`
+                  : '点击下方算子查看 L2/L1 明细'}
             </div>
           </div>
         </div>
@@ -581,15 +705,38 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
             {dagLayout.nodes.map((node) => {
               const style = CATEGORY_STYLE[node.category];
               const isSelected = node.id === selectedNode.id;
-              const latText =
-                node.refs.l2LatencyUs != null
-                  ? `${fmtNum(node.refs.l2LatencyUs, 1)} μs`
-                  : node.refs.ioMakespanUs != null
-                    ? `${fmtNum(node.refs.ioMakespanUs, 1)} μs`
+              const m = getNodeMetrics(node);
+              const latText = m.isFused
+                ? '已融合'
+                : m.isAbsorbedByCompactLockstep
+                  ? '宏核合并'
+                  : m.durUs != null
+                    ? `${fmtNum(m.durUs, 1)} μs`
                     : '—';
-              const cycText = fmtCycles(node.refs.l1Cycles);
+              const cycText = m.isFused ? '0' : fmtCycles(m.cycles);
               const bn = node.refs.l2Bottleneck ? BOTTLENECK_META[node.refs.l2Bottleneck] : null;
-              const hasCo = Boolean(node.refs.cfgCoFile);
+              const hasCo = Boolean(m.coFile);
+              const subLineText = m.isFused
+                ? `融合于 ${m.lsMatch?.isFusedInto ?? 'stage1'}`
+                : m.isAbsorbedByCompactLockstep
+                  ? '由锁步代表核合并建模'
+                  : m.lsMatch
+                    ? node.category === 'comm'
+                      ? `偏斜 ${fmtNum(m.lsMatch.arrivalSkewUs, 1)} μs · 等 ${fmtNum(m.lsMatch.stallEventUsAvg, 1)} μs`
+                      : m.cacheHitPct != null
+                        ? `缓存命中 ${fmtNum(m.cacheHitPct, 0)}%${m.lsMatch.kernels.length > 1 ? ` · ${m.lsMatch.kernels.length}核` : ''}`
+                        : m.lsMatch.kernels.length > 1
+                          ? `${m.lsMatch.kernels.length} 子核聚合`
+                          : style.label
+                    : bn
+                      ? `${bn.label}${
+                          node.refs.l2ComputeUtilPct != null
+                            ? ` · 算力${Math.round(node.refs.l2ComputeUtilPct)}%`
+                            : ''
+                        }`
+                      : node.category === 'comm' && node.refs.ioEffBwGbs
+                        ? `带宽 ${fmtNum(node.refs.ioEffBwGbs, 0)} GB/s`
+                        : node.shapeSummary.slice(0, 26) || style.label;
 
               return (
                 <g
@@ -644,33 +791,29 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
                   >
                     {node.name.length > 20 ? `${node.name.slice(0, 19)}…` : node.name}
                   </text>
-                  {/* L2 latency & L1 cycles */}
+                  {/* Latency & cycles (single source of truth from active Lockstep report when matched) */}
                   <text
                     x={11}
                     y={33}
                     fontSize={10}
-                    fill="#334155"
+                    fill={m.isAbsorbedByCompactLockstep ? '#94a3b8' : '#334155'}
                     fontFamily="IBM Plex Mono, monospace"
                   >
-                    L2 {latText} · L1 {cycText}
+                    {m.lsMatch
+                      ? `${latText} · ${cycText} cyc`
+                      : m.isAbsorbedByCompactLockstep
+                        ? latText
+                        : `L2 ${latText} · L1 ${cycText}`}
                   </text>
-                  {/* Bottleneck / util summary */}
+                  {/* Lockstep telemetry / Bottleneck summary */}
                   <text
                     x={11}
                     y={46}
                     fontSize={9.5}
-                    fill={bn ? bn.color : '#64748b'}
+                    fill={m.lsMatch ? (node.category === 'comm' ? '#d97706' : '#475569') : bn ? bn.color : '#64748b'}
                     fontFamily="Plus Jakarta Sans, sans-serif"
                   >
-                    {bn
-                      ? `${bn.label}${
-                          node.refs.l2ComputeUtilPct != null
-                            ? ` · 算力${Math.round(node.refs.l2ComputeUtilPct)}%`
-                            : ''
-                        }`
-                      : node.category === 'comm' && node.refs.ioEffBwGbs
-                        ? `带宽 ${fmtNum(node.refs.ioEffBwGbs, 0)} GB/s`
-                        : node.shapeSummary.slice(0, 26) || style.label}
+                    {subLineText}
                   </text>
                 </g>
               );
@@ -717,13 +860,17 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
 
             <div className="grid grid-cols-2 gap-2 text-xs font-mono tabular-nums">
               <div className="bg-white border border-slate-200 rounded p-2">
-                <div className="text-[10px] font-sans text-slate-500">单次执行耗时</div>
+                <div className="text-[10px] font-sans text-slate-500">
+                  {selectedLsMatch ? '锁步执行耗时 (中位 / 最大)' : '单次执行耗时'}
+                </div>
                 <div className="text-sm font-bold text-slate-900 mt-0.5">
-                  {selectedNode.refs.l2LatencyUs != null
-                    ? `${fmtNum(selectedNode.refs.l2LatencyUs, 2)} μs`
-                    : selectedNode.refs.ioMakespanUs != null
-                      ? `${fmtNum(selectedNode.refs.ioMakespanUs, 2)} μs`
-                      : '—'}
+                  {selectedMetrics.isFused
+                    ? `0.00 μs (已融合)`
+                    : selectedLsMatch
+                      ? `${fmtNum(selectedLsMatch.medianDurUs, 2)} / ${fmtNum(selectedLsMatch.maxDurUs, 2)} μs`
+                      : selectedMetrics.durUs != null
+                        ? `${fmtNum(selectedMetrics.durUs, 2)} μs`
+                        : '—'}
                 </div>
               </div>
               <div className="bg-white border border-slate-200 rounded p-2">
@@ -826,8 +973,9 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
                   </span>
                   <span className="font-mono text-amber-900">
                     {selectedNode.refs.ioCollective || selectedNode.opType} ·{' '}
-                    {fmtNum(selectedNode.refs.ioMakespanUs, 1)} μs ·{' '}
-                    {fmtNum(selectedNode.refs.ioEffBwGbs, 0)} GB/s
+                    {selectedLsMatch
+                      ? `中位 ${fmtNum(selectedLsMatch.medianDurUs, 2)} μs · 最大 ${fmtNum(selectedLsMatch.maxDurUs, 2)} μs · 等待 ${fmtNum(selectedLsMatch.stallEventUsAvg, 2)} μs`
+                      : `${fmtNum(selectedNode.refs.ioMakespanUs, 1)} μs · ${fmtNum(selectedNode.refs.ioEffBwGbs, 0)} GB/s`}
                   </span>
                 </div>
               )}
@@ -842,10 +990,10 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
                 L1 微架构层执行情况
               </div>
               <span className="text-[11px] font-mono text-slate-500">
-                {selectedS4c
-                  ? `微架构停顿剖析 (${selectedS4c.fidelity})`
-                  : selectedLockstepKernel
-                    ? '多卡跨层锁步'
+                {selectedLsMatch
+                  ? `多卡跨层锁步 (${activeLockstepOption?.shortLabel || phase})`
+                  : selectedS4c
+                    ? `微架构停顿剖析 (${selectedS4c.fidelity})`
                     : telemetrySourceLabel}
               </span>
             </div>
@@ -854,7 +1002,7 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
               <div className="bg-white border border-slate-200 rounded p-2">
                 <div className="text-[10px] font-sans text-slate-500">执行周期</div>
                 <div className="text-sm font-bold text-slate-900 mt-0.5">
-                  {fmtCycles(effectiveCycles)}
+                  {selectedMetrics.isFused ? '0' : fmtCycles(effectiveCycles)}
                 </div>
               </div>
               <div className="bg-white border border-slate-200 rounded p-2">
@@ -870,11 +1018,13 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
               <div className="bg-white border border-slate-200 rounded p-2">
                 <div className="text-[10px] font-sans text-slate-500">L2 / MALL 命中</div>
                 <div className="text-xs font-bold text-slate-900 mt-1">
-                  {selectedNode.refs.l1L2HitPct != null
-                    ? `${fmtNum(selectedNode.refs.l1L2HitPct, 0)}% / ${fmtNum(selectedNode.refs.l1MallHitPct, 0)}%`
-                    : selectedLockstepKernel?.l2_mall_hit_rate_pct != null
-                      ? `${fmtNum(selectedLockstepKernel.l2_mall_hit_rate_pct, 1)}%`
-                      : '—'}
+                  {selectedLsMatch?.l2MallHitRatePct != null
+                    ? `${fmtNum(selectedLsMatch.l2MallHitRatePct, 1)}%`
+                    : selectedNode.refs.l1L2HitPct != null
+                      ? `${fmtNum(selectedNode.refs.l1L2HitPct, 0)}% / ${fmtNum(selectedNode.refs.l1MallHitPct, 0)}%`
+                      : selectedLockstepKernel?.l2_mall_hit_rate_pct != null
+                        ? `${fmtNum(selectedLockstepKernel.l2_mall_hit_rate_pct, 1)}%`
+                        : '—'}
                 </div>
               </div>
             </div>
@@ -911,7 +1061,23 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
               </div>
             </div>
 
-            {/* Per-operator L1 Stall Breakdown (Stage 4c/4b) or Lockstep Cross-GPU Telemetry */}
+            {/* Per-operator Lockstep Cross-GPU Telemetry or L1 Stall Breakdown */}
+            {selectedLsMatch && (
+              <div className="pt-1 border-t border-slate-200/80 space-y-1 text-[11px] font-mono text-slate-600">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    {selectedLsMatch.isFusedInto
+                      ? `已融合至 ${selectedLsMatch.isFusedInto}`
+                      : `对应锁步核: ${selectedLsMatch.kernels.map((k) => `#${k.index} ${k.name}`).slice(0, 3).join(' + ')}${selectedLsMatch.kernels.length > 3 ? ` 等 ${selectedLsMatch.kernels.length} 核` : ''}`}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>中位 / 最大: {fmtNum(selectedLsMatch.medianDurUs, 2)} / {fmtNum(selectedLsMatch.maxDurUs, 2)} μs</span>
+                  <span>到达偏斜: {fmtNum(selectedLsMatch.arrivalSkewUs, 2)} μs</span>
+                  <span>同步等待: {fmtNum(selectedLsMatch.stallEventUsAvg, 2)} μs</span>
+                </div>
+              </div>
+            )}
             {effectiveStalls && Object.keys(effectiveStalls).length > 0 ? (
               <div className="pt-1 border-t border-slate-200/80 space-y-1">
                 <div className="text-[11px] font-medium text-slate-600 flex items-center gap-1">
@@ -933,19 +1099,13 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
                     ))}
                 </div>
               </div>
-            ) : selectedLockstepKernel ? (
-              <div className="pt-1 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-600">
-                <span>锁步时长: {fmtNum(selectedLockstepKernel.max_dur_us, 1)} μs</span>
-                <span>到达偏斜: {fmtNum(selectedLockstepKernel.arrival_skew_us, 2)} μs</span>
-                <span>跨算子缓存命中: {fmtNum(selectedLockstepKernel.l2_mall_hit_rate_pct, 1)}%</span>
-              </div>
-            ) : (
+            ) : !selectedLsMatch ? (
               <div className="pt-1 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-500">
                 <span>活跃 Wave/CU: {fmtNum(selectedNode.refs.l1WavesPerCu, 1)}</span>
                 <span>捕获模式: {selectedNode.graphCapture}</span>
                 {selectedNode.overlapGroup && <span>重叠组: {selectedNode.overlapGroup}</span>}
               </div>
-            )}
+            ) : null}
           </div>
         </div>
       </div>
@@ -957,8 +1117,10 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
             <tr>
               <th className="py-2 px-3 font-medium">算子名称</th>
               <th className="py-2 px-2 font-medium">类别</th>
-              <th className="py-2 px-2 font-medium">L2 绑定 .co</th>
-              <th className="py-2 px-2 font-medium text-right">L2 耗时 (μs)</th>
+              <th className="py-2 px-2 font-medium">锁定 .co</th>
+              <th className="py-2 px-2 font-medium text-right">
+                {lockstepSectionSummary ? '锁步耗时 (μs)' : 'L2 耗时 (μs)'}
+              </th>
               <th className="py-2 px-2 font-medium text-right">L1 周期</th>
               <th className="py-2 px-2 font-medium text-right">算力%</th>
               <th className="py-2 px-2 font-medium text-right">HBM%</th>
@@ -972,6 +1134,7 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
               const isSelected = node.id === selectedNode.id;
               const style = CATEGORY_STYLE[node.category];
               const bn = node.refs.l2Bottleneck ? BOTTLENECK_META[node.refs.l2Bottleneck] : null;
+              const m = getNodeMetrics(node);
               return (
                 <tr
                   key={node.id}
@@ -990,19 +1153,21 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
                   </td>
                   <td
                     className="py-1.5 px-2 text-slate-600 truncate max-w-[180px]"
-                    title={node.refs.cfgCoFile || '—'}
+                    title={m.coFile || '—'}
                   >
-                    {node.refs.cfgCoFile ? shortCoName(node.refs.cfgCoFile) : '—'}
+                    {m.coFile ? shortCoName(m.coFile) : '—'}
                   </td>
                   <td className="py-1.5 px-2 text-right text-slate-900 whitespace-nowrap">
-                    {node.refs.l2LatencyUs != null
-                      ? fmtNum(node.refs.l2LatencyUs, 2)
-                      : node.refs.ioMakespanUs != null
-                        ? fmtNum(node.refs.ioMakespanUs, 2)
-                        : '—'}
+                    {m.isFused
+                      ? '已融合 (0.00)'
+                      : m.isAbsorbedByCompactLockstep
+                        ? '宏核合并'
+                        : m.durUs != null
+                          ? fmtNum(m.durUs, 2)
+                          : '—'}
                   </td>
                   <td className="py-1.5 px-2 text-right text-slate-700 whitespace-nowrap">
-                    {fmtCycles(node.refs.l1Cycles)}
+                    {m.isFused ? '0' : m.isAbsorbedByCompactLockstep ? '—' : fmtCycles(m.cycles)}
                   </td>
                   <td className="py-1.5 px-2 text-right whitespace-nowrap">
                     {node.refs.l2ComputeUtilPct != null ? `${fmtNum(node.refs.l2ComputeUtilPct, 0)}%` : '—'}
@@ -1011,9 +1176,11 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
                     {node.refs.l2HbmUtilPct != null ? `${fmtNum(node.refs.l2HbmUtilPct, 0)}%` : '—'}
                   </td>
                   <td className="py-1.5 px-2 text-right whitespace-nowrap">
-                    {node.refs.l1L2HitPct != null
-                      ? `${fmtNum(node.refs.l1L2HitPct, 0)}%/${fmtNum(node.refs.l1MallHitPct, 0)}%`
-                      : '—'}
+                    {m.cacheHitPct != null
+                      ? `${fmtNum(m.cacheHitPct, 1)}%`
+                      : node.refs.l1L2HitPct != null
+                        ? `${fmtNum(node.refs.l1L2HitPct, 0)}%/${fmtNum(node.refs.l1MallHitPct, 0)}%`
+                        : '—'}
                   </td>
                   <td className="py-1.5 px-2 text-right whitespace-nowrap">
                     {fmtNum(node.refs.l1WavesPerCu, 1)}

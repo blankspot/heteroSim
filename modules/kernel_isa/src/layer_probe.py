@@ -294,11 +294,22 @@ def _load_lockstep_phase_report(
     if not lockstep_dir or not os.path.isdir(lockstep_dir):
         return None
     ph = str(phase or "decode").lower().strip()
-    candidates: List[tuple[int, int, Dict[str, Any], str]] = []
+    candidate_paths: List[tuple[int, str]] = []
     for entry in sorted(os.listdir(lockstep_dir)):
         rp = os.path.join(lockstep_dir, entry, "lockstep_layer_report.json")
-        if not os.path.isfile(rp):
+        if os.path.isfile(rp):
+            candidate_paths.append((0, rp))
+    top_rp = os.path.join(lockstep_dir, "lockstep_layer_report.json")
+    if os.path.isfile(top_rp):
+        candidate_paths.append((1, top_rp))
+
+    candidates: List[tuple[int, int, int, Dict[str, Any], str]] = []
+    seen: set[str] = set()
+    for is_top, rp in candidate_paths:
+        abs_rp = os.path.abspath(rp)
+        if abs_rp in seen:
             continue
+        seen.add(abs_rp)
         try:
             with open(rp, "r", encoding="utf-8") as f:
                 rep = json.load(f)
@@ -310,12 +321,12 @@ def _load_lockstep_phase_report(
             continue
         btok = int(rep.get("batch_tokens", 0) or 0)
         dist = abs(btok - max(1, int(target_tokens)))
-        # Prefer exact/closest batch_tokens, tie-break by larger batch_tokens
-        candidates.append((dist, -btok, rep, rp))
+        # Prefer exact/closest batch_tokens, then bucket subdir over top-level canonical, then larger batch_tokens
+        candidates.append((dist, is_top, -btok, rep, rp))
     if not candidates:
         return None
-    candidates.sort(key=lambda item: (item[0], item[1]))
-    _, _, best_rep, best_path = candidates[0]
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    _, _, _, best_rep, best_path = candidates[0]
     best_rep = dict(best_rep)
     best_rep["_source_report_path"] = best_path
     return best_rep

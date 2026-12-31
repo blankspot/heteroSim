@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -1543,13 +1544,62 @@ class L2IoCoSimMixin:
             megamoe_fused, cal_file, no_cal, qr_q, qr_thresh,
         )
 
+        def _materialize_cached_report(rep_obj: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+            if not isinstance(rep_obj, dict) or not rep_obj.get("kernels"):
+                return rep_obj
+            base_out_m = str(getattr(self, "lockstep_out_dir", "") or "").strip()
+            if not base_out_m:
+                return rep_obj
+            key_sig_m = hashlib.sha1(repr(cache_key).encode("utf-8")).hexdigest()[:8]
+            run_sub_m = os.path.join(base_out_m, f"l4_{ph}_g{eff_gpus}_n{eff_gpn}_tok{tok_bucket}_{key_sig_m}")
+            rp_path_m = os.path.join(run_sub_m, "lockstep_layer_report.json")
+            new_perf_m = os.path.join(run_sub_m, "perfetto_lockstep_timeline.json")
+            old_perf_m = str(rep_obj.get("perfetto_path") or "").strip()
+
+            rep_mat = dict(rep_obj)
+            rep_mat["report_path"] = rp_path_m
+            if os.path.isfile(rp_path_m):
+                if os.path.isfile(new_perf_m):
+                    rep_mat["perfetto_path"] = new_perf_m
+                return rep_mat
+
+            try:
+                os.makedirs(run_sub_m, exist_ok=True)
+                tid = threading.get_ident()
+                if old_perf_m and os.path.isfile(old_perf_m):
+                    if os.path.abspath(old_perf_m) != os.path.abspath(new_perf_m) and not os.path.isfile(new_perf_m):
+                        tmp_perf = f"{new_perf_m}.{tid}.tmp"
+                        shutil.copyfile(old_perf_m, tmp_perf)
+                        os.replace(tmp_perf, new_perf_m)
+                    if os.path.isfile(new_perf_m):
+                        rep_mat["perfetto_path"] = new_perf_m
+                tmp_rp = f"{rp_path_m}.{tid}.tmp"
+                with open(tmp_rp, "w", encoding="utf-8") as _f:
+                    json.dump(rep_mat, _f, indent=2, ensure_ascii=False)
+                    _f.write("\n")
+                os.replace(tmp_rp, rp_path_m)
+            except OSError:
+                pass
+            return rep_mat
+
         now_mono = time.monotonic()
         with self._io_lock:
             cached = self._lockstep_cache.get(cache_key)
             if cached is not None:
                 self._lockstep_cache.move_to_end(cache_key)
                 self.lockstep_hits += 1
-                return _finalize_fb(cached)
+                mem_rep = self._lockstep_reports.get(cache_key)
+            else:
+                mem_rep = None
+        if cached is not None:
+            if mem_rep is not None:
+                mat_mem = _materialize_cached_report(mem_rep)
+                if mat_mem is not None and mat_mem is not mem_rep:
+                    with self._io_lock:
+                        self._lockstep_reports[cache_key] = mat_mem
+            return _finalize_fb(cached)
+
+        with self._io_lock:
             neg = self._lockstep_neg_cache.get(cache_key)
             if neg is not None:
                 neg_ts, neg_err = neg
@@ -1600,26 +1650,29 @@ class L2IoCoSimMixin:
                     else:
                         fb_hit = pc_hit
                         rep_hit = None
-                    max_cap = max(8, int(getattr(self, "_lockstep_cache_max", 128)))
-                    with self._io_lock:
-                        self.lockstep_hits += 1
-                        self._lockstep_neg_cache.pop(cache_key, None)
-                        self._lockstep_cache[cache_key] = fb_hit
-                        self._lockstep_cache.move_to_end(cache_key)
-                        if rep_hit is not None:
-                            self._lockstep_reports[cache_key] = rep_hit
-                            self._lockstep_reports.move_to_end(cache_key)
-                            cur_primary = self._primary_lockstep_report
-                            if (
-                                cur_primary is None
-                                or (ph == "decode" and cur_primary.get("phase") != "decode")
-                                or (ph == cur_primary.get("phase") and tok_bucket >= int(cur_primary.get("batch_tokens", 0) or 0))
-                            ):
-                                self._primary_lockstep_report = rep_hit
-                        while len(self._lockstep_cache) > max_cap:
-                            evicted_k, _ = self._lockstep_cache.popitem(last=False)
-                            self._lockstep_reports.pop(evicted_k, None)
-                    return _finalize_fb(fb_hit)
+                    need_rep_artifact = bool(str(getattr(self, "lockstep_out_dir", "") or "").strip())
+                    if (not need_rep_artifact) or (isinstance(rep_hit, dict) and bool(rep_hit.get("kernels"))):
+                        rep_hit = _materialize_cached_report(rep_hit)
+                        max_cap = max(8, int(getattr(self, "_lockstep_cache_max", 128)))
+                        with self._io_lock:
+                            self.lockstep_hits += 1
+                            self._lockstep_neg_cache.pop(cache_key, None)
+                            self._lockstep_cache[cache_key] = fb_hit
+                            self._lockstep_cache.move_to_end(cache_key)
+                            if rep_hit is not None:
+                                self._lockstep_reports[cache_key] = rep_hit
+                                self._lockstep_reports.move_to_end(cache_key)
+                                cur_primary = self._primary_lockstep_report
+                                if (
+                                    cur_primary is None
+                                    or (ph == "decode" and cur_primary.get("phase") != "decode")
+                                    or (ph == cur_primary.get("phase") and tok_bucket >= int(cur_primary.get("batch_tokens", 0) or 0))
+                                ):
+                                    self._primary_lockstep_report = rep_hit
+                            while len(self._lockstep_cache) > max_cap:
+                                evicted_k, _ = self._lockstep_cache.popitem(last=False)
+                                self._lockstep_reports.pop(evicted_k, None)
+                        return _finalize_fb(fb_hit)
 
             import sys as _sys
             import json as _json
@@ -1711,22 +1764,27 @@ class L2IoCoSimMixin:
                                 pass
                         if os.environ.get("HETEROSIM_PROGRESS") == "1":
                             try:
-                                _cur_ctx = str(getattr(self, "_progress_context", "") or _prev_ctx).strip()
-                                _k_region = (
-                                    f"{_cur_ctx} · 锁步 {ph} tok={tok_bucket} [{k_done}/{k_tot}] {k_nm}"
-                                    if _cur_ctx
-                                    else f"{eff_gpus}卡锁步 ({ph} · {tok_bucket} tok/卡 · {k_done}/{k_tot} {k_nm})"
-                                )
-                                _sys.stderr.write(
-                                    "__HSIM_PROGRESS__ "
-                                    + _json.dumps({
+                                _k_badge = f"[{k_done}/{k_tot}] {k_nm} (cyc={k_cyc})"
+                                if progress_cb is not None:
+                                    _payload = {"kernel": _k_badge}
+                                else:
+                                    _cur_ctx = str(getattr(self, "_progress_context", "") or _prev_ctx).strip()
+                                    _k_region = (
+                                        f"{_cur_ctx} · 锁步 {ph} tok={tok_bucket} [{k_done}/{k_tot}] {k_nm}"
+                                        if _cur_ctx
+                                        else f"{eff_gpus}卡锁步 ({ph} · {tok_bucket} tok/卡 · {k_done}/{k_tot} {k_nm})"
+                                    )
+                                    _payload = {
                                         "stage": (
                                             f"L4 Serving · 多卡跨层锁步 "
                                             f"({eff_gpus}G {ph} tok={tok_bucket} · {k_done}/{k_tot})"
                                         ),
                                         "graph_region": _k_region,
-                                        "kernel": f"[{k_done}/{k_tot}] {k_nm} (cyc={k_cyc})",
-                                    }, ensure_ascii=False)
+                                        "kernel": _k_badge,
+                                    }
+                                _sys.stderr.write(
+                                    "__HSIM_PROGRESS__ "
+                                    + _json.dumps(_payload, ensure_ascii=False)
                                     + "\n"
                                 )
                                 _sys.stderr.flush()
@@ -1945,6 +2003,66 @@ class L2IoCoSimMixin:
     def get_primary_lockstep_report(self) -> Optional[Dict[str, Any]]:
         with self._io_lock:
             rep = dict(self._primary_lockstep_report) if isinstance(self._primary_lockstep_report, dict) else None
+            all_reps = [
+                dict(r)
+                for r in self._lockstep_reports.values()
+                if isinstance(r, dict) and r.get("kernels")
+            ]
+        if rep is None:
+            return None
+
+        def _strip_nested(r: Dict[str, Any]) -> Dict[str, Any]:
+            out = dict(r)
+            out.pop("phases", None)
+            out.pop("buckets", None)
+            return out
+
+        rep = _strip_nested(rep)
+        if not all_reps:
+            return rep
+
+        # Deduplicate distinct (phase, batch_tokens, kv_len) buckets
+        dedup: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+        for r in all_reps:
+            ph = str(r.get("phase") or "decode").lower().strip()
+            bt = int(r.get("batch_tokens", 0) or 0)
+            kv = int(r.get("kv_len", 0) or 0)
+            dedup[(ph, bt, kv)] = _strip_nested(r)
+        # Ensure primary itself is present
+        p_key = (
+            str(rep.get("phase") or "decode").lower().strip(),
+            int(rep.get("batch_tokens", 0) or 0),
+            int(rep.get("kv_len", 0) or 0),
+        )
+        dedup.setdefault(p_key, dict(rep))
+
+        # Canonical per-phase map (decode + prefill), picking the largest batch_tokens per phase
+        by_phase: Dict[str, Dict[str, Any]] = {}
+        for (ph, bt, _kv), r in dedup.items():
+            cur = by_phase.get(ph)
+            if cur is None or bt >= int(cur.get("batch_tokens", 0) or 0):
+                by_phase[ph] = r
+        if len(by_phase) > 1:
+            ordered_phases: Dict[str, Dict[str, Any]] = {}
+            for ph_name in ("decode", "prefill"):
+                if ph_name in by_phase:
+                    ordered_phases[ph_name] = by_phase[ph_name]
+            for ph_name, r in by_phase.items():
+                if ph_name not in ordered_phases:
+                    ordered_phases[ph_name] = r
+            rep["phases"] = ordered_phases
+
+        # Ordered bucket list (decode desc by tokens, then prefill desc by tokens), capped at 12
+        if len(dedup) > 1:
+            sorted_buckets = sorted(
+                dedup.values(),
+                key=lambda r: (
+                    0 if str(r.get("phase") or "").lower() == "decode" else 1,
+                    -int(r.get("batch_tokens", 0) or 0),
+                    -int(r.get("kv_len", 0) or 0),
+                ),
+            )[:12]
+            rep["buckets"] = sorted_buckets
         return rep
 
     def lockstep_telemetry_summary(self) -> Dict[str, Any]:
