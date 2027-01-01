@@ -894,12 +894,23 @@ class FabricFeedbackBackend : public IMemBackend {
       }
       fabric_requests_++;
       if (topo_ && c_.fabric_topo_en && !c_.xgmi_en) {
-        // CpuBackend skipped legacy ST_LINK/xGMI delay; combine authoritative TopologyFabric
-        // transit (fd - submit_t) with local/remote memory hierarchy latency cleanly (zero double counting).
+        // CpuBackend skipped legacy ST_LINK/xGMI delay and ran remote IC/HBM queueing in parallel
+        // with TopologyFabric xGMI wire queueing. Pipeline the two streaming stages (instead of
+        // adding cumulative HBM queue on top of cumulative xGMI queue) while preserving full
+        // single-request RTT (local NoC + remote IC/HBM + return fabric/NoC) for isolated requests.
         const uint64_t mem_ovh = (d.t > submit_t) ? ((uint64_t)d.t - submit_t) : 0ull;
         const uint64_t arr_ovh = (d.arrive_t > submit_t) ? ((uint64_t)d.arrive_t - submit_t) : 0ull;
-        const uint64_t target_arr = fd + arr_ovh;
-        const uint64_t target_t = fd + mem_ovh;
+        const uint64_t base_arr_lat = (uint64_t)std::max(0, c_.l1_lat + c_.noc_lat + c_.l2_lat + c_.fabric_lat + c_.ic_lat);
+        const uint64_t base_mem_lat =
+            base_arr_lat + (uint64_t)std::max(0, c_.fabric_lat + c_.noc_lat) +
+            ((d.level >= 4) ? (uint64_t)c_.hbm_min() : 0ull);
+        const uint64_t single_arr_svc = std::min<uint64_t>(arr_ovh, base_arr_lat);
+        const uint64_t single_mem_svc = std::min<uint64_t>(mem_ovh, base_mem_lat);
+        const uint64_t fab_lat = (fd > submit_t) ? (fd - submit_t) : 0ull;
+        const uint64_t min_prop = std::min<uint64_t>(
+            fab_lat, (uint64_t)std::max(0, c_.xgmi_prop_lat) + nuna_total_pen);
+        const uint64_t target_arr = std::max<uint64_t>(fd + single_arr_svc, (uint64_t)d.arrive_t + min_prop);
+        const uint64_t target_t = std::max<uint64_t>(fd + single_mem_svc, (uint64_t)d.t + min_prop);
         if (target_arr > 0ull) {
           d.arrive_t = (uint32_t)std::min<uint64_t>(target_arr, (uint64_t)INF32 - 1u);
         }

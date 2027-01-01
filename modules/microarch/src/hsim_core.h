@@ -5577,7 +5577,7 @@ default: return STALL_NONE;
     r.wb = 0; r.flags = flags; r.iod_rem = 0;
     r.vc_class = pack_vc_mclass(vc_class, mem_class);
     r.domain = domain;
-    r.io_scale_x16 = X.cur_io_scale_x16;
+    r.io_scale_x16 = (mem_class == MC_SYMM_FLAG) ? 16u : X.cur_io_scale_x16;
     r.arrive_t = 0;
     X.out.push_back(r);
     if (k == REQ_ST && !defer_signal) {
@@ -6501,11 +6501,16 @@ default: return STALL_NONE;
     }
     raw.resize(keep);
     if (ev_ivs.empty()) return 0ull;
-    // Measure true GPU-level wall-clock sync stall: cycles where at least one wave of (g, k) is
-    // blocked on BR_EVENT AND 100% of remaining live waves of (g, k) are blocked on BR_EVENT or
-    // intra-WG OP_BARRIER (zero waves executing compute/xGMI/HBM). Early-finishing CTAs whose wait
-    // is overlapped with active xGMI transfers by sibling CTAs on the same GPU are NOT counted as
-    // full-GPU wall-clock stall.
+    // Measure GPU-level wall-clock sync stall across intervals where the GPU is genuinely stalled
+    // on cross-GPU BR_EVENT synchronization: `ev_cnt > 0` AND super-majority of active waves
+    // (`(ev_cnt + bar_cnt) >= 75% of alive`) are simultaneously blocked.
+    // Properties:
+    //   - Exactly 0 when no wave waits on BR_EVENT (compute kernels, last-arriving GPU).
+    //   - Exactly 0 when only a minority of waves wait while other CTAs/waves actively execute
+    //     overlapped compute/comm work (prevents false sync stalls on symmetric SPMD kernels).
+    //   - Captures genuine 75%-100% GPU-stalled arrival-skew waits (instead of collapsing to 0
+    //     if 1-2 straggler waves out of 64 finish slightly late).
+    //   - Strictly bounded by (k_end - k_start).
     if (!life_ivs.empty()) {
       struct SweepEv {
         uint32_t t;
@@ -6530,19 +6535,23 @@ default: return STALL_NONE;
       std::sort(evs.begin(), evs.end(), [](const SweepEv& a, const SweepEv& b) { return a.t < b.t; });
       int alive = 0, ev_cnt = 0, bar_cnt = 0;
       uint32_t prev_t = evs[0].t;
-      uint64_t total = 0;
+      double total_weighted = 0.0;
       bool has_stall = false;
       uint32_t first_s = 0u, last_e = 0u;
       size_t idx = 0;
       while (idx < evs.size()) {
         const uint32_t cur_t = evs[idx].t;
-        if (cur_t > prev_t && alive > 0 && ev_cnt > 0 && (ev_cnt + bar_cnt) >= alive) {
-          total += (uint64_t)(cur_t - prev_t);
-          if (!has_stall) {
-            first_s = prev_t;
-            has_stall = true;
+        if (cur_t > prev_t && alive > 0 && ev_cnt > 0) {
+          const int blocked = std::min(alive, ev_cnt + bar_cnt);
+          if (blocked * 4 >= alive * 3) {
+            const double dt = (double)(cur_t - prev_t);
+            total_weighted += dt * ((double)blocked / (double)alive);
+            if (!has_stall) {
+              first_s = prev_t;
+              has_stall = true;
+            }
+            last_e = cur_t;
           }
-          last_e = cur_t;
         }
         while (idx < evs.size() && evs[idx].t == cur_t) {
           alive += (int)evs[idx].d_alive;
@@ -6552,7 +6561,8 @@ default: return STALL_NONE;
         }
         prev_t = cur_t;
       }
-      if (has_stall) {
+      const uint64_t total = (uint64_t)std::llround(total_weighted);
+      if (total > 0ull && has_stall) {
         if (out_first_s) *out_first_s = first_s;
         if (out_last_e) *out_last_e = last_e;
       }

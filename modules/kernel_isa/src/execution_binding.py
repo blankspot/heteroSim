@@ -1408,6 +1408,7 @@ def estimate_dynamic_peer_bytes_per_wave(
     wait_op_indices: Optional[Iterable[int]] = None,
     num_samples: int = 64,
     mem_attribution: Optional[Dict[int, Any]] = None,
+    peer_scale_quant: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Estimate static and CFG-branch-aware dynamic peer data bytes per wave.
 
@@ -1486,7 +1487,17 @@ def estimate_dynamic_peer_bytes_per_wave(
                     mods_set = {str(m).lower() for m in (ins.get("mods") or ())}
                     is_peer_data = bool(mods_set & {"sc0", "sc1"})
             if is_peer_data:
-                b = max(1, int(ins.get("nlines", 1) or 1)) * line
+                nl_raw = max(1, int(ins.get("nlines", 1) or 1))
+                if peer_scale_quant is not None and float(peer_scale_quant) > 0.0:
+                    scaled_l = max(1, int(round(float(nl_raw) * float(peer_scale_quant))))
+                    if scaled_l > 32:
+                        rep = int(math.ceil(scaled_l / 32.0))
+                        eff_l = max(1, min(32, int(round(scaled_l / float(rep))))) * rep
+                    else:
+                        eff_l = scaled_l
+                    b = eff_l * line
+                else:
+                    b = nl_raw * line
                 kinds[idx] = OP_PEER
                 arg0[idx] = b
                 static_ops += 1
@@ -2228,6 +2239,7 @@ def resolve_template_payload_policy(
     payload_bytes_per_rank: int = 65536,
     num_peers: int = 7,
     grid_ctas_per_rank: int = 1,
+    sample_ctas_per_rank: int = 0,
     waves_per_cta: int = 1,
     legacy_inst_lines: int = 1,
     legacy_repeat: int = 1,
@@ -2252,6 +2264,7 @@ def resolve_template_payload_policy(
     payload = max(line, int(payload_bytes_per_rank))
     peers = max(1, int(num_peers))
     ctas = max(1, int(grid_ctas_per_rank))
+    sample_ctas = max(1, int(sample_ctas_per_rank)) if int(sample_ctas_per_rank or 0) > 0 else ctas
     waves = max(1, int(waves_per_cta))
     req = str(policy or "comm_ir_gap").lower().strip()
 
@@ -2277,6 +2290,7 @@ def resolve_template_payload_policy(
                 line_bytes=line,
                 uniformized_barrier_cbrs=uniformized_barrier_cbrs,
                 wait_op_indices=wait_op_indices,
+                num_samples=sample_ctas,
                 mem_attribution=mem_attribution,
             )
             dyn_ops = int(dyn["static_peer_data_ops"])
@@ -2297,6 +2311,33 @@ def resolve_template_payload_policy(
         real_dynamic_per_rank = int(dyn_bytes_per_wave) * ctas * waves
         if dyn_ops > 0 and real_dynamic_per_rank > 0:
             peer_scale_factor = float(payload) / float(real_dynamic_per_rank)
+            # One-step integer cache-line quantization refinement: accounts for `max(1, round(nlines * scale))`
+            # and `LOOP` cap-32 chunking across the exact simulated `sample_ctas` seeds so wire conservation stays near 1.00.
+            if ops is not None and peer_scale_factor > 0.0:
+                q_dyn = estimate_dynamic_peer_bytes_per_wave(
+                    ops,
+                    line_bytes=line,
+                    uniformized_barrier_cbrs=uniformized_barrier_cbrs,
+                    wait_op_indices=wait_op_indices,
+                    num_samples=sample_ctas,
+                    mem_attribution=mem_attribution,
+                    peer_scale_quant=peer_scale_factor,
+                )
+                q_per_rank = int(q_dyn.get("dynamic_peer_data_bytes_per_wave") or 0) * ctas * waves
+                if q_per_rank > 0 and abs(float(q_per_rank) / float(payload) - 1.0) > 0.02:
+                    cand_scale = peer_scale_factor * (float(payload) / float(q_per_rank))
+                    q2_dyn = estimate_dynamic_peer_bytes_per_wave(
+                        ops,
+                        line_bytes=line,
+                        uniformized_barrier_cbrs=uniformized_barrier_cbrs,
+                        wait_op_indices=wait_op_indices,
+                        num_samples=sample_ctas,
+                        mem_attribution=mem_attribution,
+                        peer_scale_quant=cand_scale,
+                    )
+                    q2_per_rank = int(q2_dyn.get("dynamic_peer_data_bytes_per_wave") or 0) * ctas * waves
+                    if q2_per_rank > 0 and abs(float(q2_per_rank) - float(payload)) < abs(float(q_per_rank) - float(payload)):
+                        peer_scale_factor = cand_scale
             unit_note = (
                 f"UNIT CONSISTENT (CFG branch-aware={cfg_branch_aware}, reach={cfg_reach_ratio:.3f}): "
                 f"real_dynamic_peer_bytes_per_rank={real_dynamic_per_rank}B "

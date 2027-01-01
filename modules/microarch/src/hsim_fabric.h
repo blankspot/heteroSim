@@ -208,7 +208,8 @@ class TopologyFabric {
       for (size_t h = 0; h < R.links.size(); ++h) {
         Link& L = links_[(size_t)R.links[h]];
         const bool link_scaleout = !is_intranode_credit_link(L.spec.kind);
-        const uint64_t link_avail = params_.qos_vc_isolation ? L.free_at_vc[vc_idx] : L.free_at;
+        const double avail_f = params_.qos_vc_isolation ? L.free_at_vc_f[vc_idx] : L.free_at_f;
+        const uint64_t link_avail = (uint64_t)std::floor(avail_f);
         const uint64_t earliest = std::max(arrive, link_avail);
         prune_credits(L, earliest);
         uint64_t start = std::max(earliest, L.paused_until);
@@ -258,12 +259,16 @@ class TopologyFabric {
           if (qd > L.max_queue_cycles) L.max_queue_cycles = qd;
         }
         const double rate = (h == 0 && route_dcqcn) ? std::max(1e-3, S.rate) : 1.0;
-        const uint64_t tx = (uint64_t)std::max(1.0, std::ceil((double)psz / (L.bpc * rate)));
-        // When QoS VC isolation is on, each VC tracks its own queue while preserving link wire occupancy
-        // only against same-VC traffic (plus negligible 1-packet serialization arbitration overhead for VC0).
-        L.free_at_vc[vc_idx] = start + tx;
-        L.free_at = std::max(L.free_at, start + tx);
-        const uint64_t done = start + tx + L.prop;
+        const double tx_f = (double)psz / (L.bpc * rate);
+        // Fractional sub-cycle wire clock prevents permanent integer ceil() tax on 128B xGMI packets.
+        const double start_f = std::max((double)start, avail_f);
+        const double end_f = start_f + tx_f;
+        L.free_at_vc_f[vc_idx] = end_f;
+        if (end_f > L.free_at_f) L.free_at_f = end_f;
+        const uint64_t end_cyc = std::max<uint64_t>(start + 1ull, (uint64_t)std::ceil(end_f));
+        L.free_at_vc[vc_idx] = end_cyc;
+        L.free_at = std::max(L.free_at, end_cyc);
+        const uint64_t done = end_cyc + L.prop;
         L.tx_bytes += psz;
         ++L.packets;
         if (h == 0) tx_bytes_ += psz;
@@ -383,6 +388,8 @@ class TopologyFabric {
     uint64_t prop = 0;  // one-way propagation cycles
     uint64_t free_at = 0;
     uint64_t free_at_vc[2] = {0, 0};
+    double free_at_f = 0.0;
+    double free_at_vc_f[2] = {0.0, 0.0};
     uint64_t vc_queue_cycles[2] = {0, 0};
     uint64_t paused_until = 0;
     long long outstanding = 0;

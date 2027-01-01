@@ -1829,11 +1829,46 @@ def inspect_co_primary_loop(co_path):
         1 for ins in prim_ops[:-1]
         if ins["op"] == "CBR" and ins.get("mode") == "prob" and float(ins.get("prob", 1.0)) == 0.0
     )
+    # Also inspect the normalized full-CFG loop structure (used by lockstep_layer compute lifting),
+    # where `normalize_nested_loop_cbrs` collapses inner loops to trip=1 and preserves the enclosing
+    # persistent loop. For kernels like `mla_a8w8_qh16_qseqlen2_gqaratio16_ps.co`, the single active
+    # outer loop executes 3x as many MFMAs per simulated iteration as the inner primary loop.
+    norm_outer_mfma_count = len(mfmas)
+    norm_outer_k_per_dst = (float(k_sum) / float(len(dsts))) if dsts else 0.0
+    if int(summ.get("CFG_LOOPS", 0)) >= 2:
+        try:
+            from .execution_binding import normalize_nested_loop_cbrs
+            _, full_ops, _ = parse_co_file(ap, loop_iters=8, cfg_mode=True, primary_loop_only=False)
+            norm_trips = normalize_nested_loop_cbrs(full_ops, max_effective_iters=8)
+            full_lbl_idx = {ins["name"]: idx for idx, ins in enumerate(full_ops) if ins["op"] == "LABEL"}
+            active_mfma_loops = []
+            for c_idx, c_trip in norm_trips.items():
+                if int(c_trip) <= 1:
+                    continue
+                s_i = full_lbl_idx.get(full_ops[c_idx].get("target", ""), 0)
+                loop_mfmas = [ins for ins in full_ops[s_i:c_idx + 1] if ins["op"] == "MFMA"]
+                if not loop_mfmas:
+                    continue
+                l_dsts = set()
+                l_ksum = 0
+                for m in loop_mfmas:
+                    _, _, sk = MFMA_SHAPES.get(int(m.get("aux", 5)) % 16, (16, 16, 32))
+                    l_ksum += sk
+                    l_dsts.add(int(m.get("dst", -1)))
+                l_kpd = (float(l_ksum) / float(len(l_dsts))) if l_dsts else 0.0
+                active_mfma_loops.append((len(loop_mfmas), l_kpd))
+            if len(active_mfma_loops) == 1 and active_mfma_loops[0][0] > len(mfmas):
+                norm_outer_mfma_count = int(active_mfma_loops[0][0])
+                norm_outer_k_per_dst = float(active_mfma_loops[0][1])
+        except Exception:
+            pass
     info = {
         "cfg_loops": int(summ.get("CFG_LOOPS", 0)),
         "prim_mfma_count": len(mfmas),
         "prim_mfma_flops_per_wave": flops_wave,
         "prim_k_per_dst": (float(k_sum) / float(len(dsts))) if dsts else 0.0,
+        "norm_outer_mfma_count": norm_outer_mfma_count,
+        "norm_outer_k_per_dst": norm_outer_k_per_dst,
         "prim_unique_dsts": len(dsts),
         "prim_exit_guards": exit_guards,
         "vgprs": int(meta.get("vgprs", 64)),

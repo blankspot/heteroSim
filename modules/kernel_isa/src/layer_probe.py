@@ -171,6 +171,8 @@ def _classify_operator(
     is_comm: bool = False,
     launch_geometry: Optional[Dict[str, Any]] = None,
     l3_op_id: str = "",
+    l2_hit_override: Optional[float] = None,
+    mall_hit_override: Optional[float] = None,
 ) -> Dict[str, Any]:
     lat = max(0.01, float(latency_us))
     flops_g = flops / 1e9
@@ -192,6 +194,7 @@ def _classify_operator(
 
     est_cycles = int(cycles) if cycles > 0 else int(round(lat * hw["clock_ghz"] * 1000.0))
     # Cache & wave occupancy modeling from working-set size vs L2/MALL capacity and op type
+    # (overridden by real lockstep hardware counters whenever lockstep reports are active).
     ws_mb = hbm_mb
     if is_comm:
         l2_hit_pct = 0.0
@@ -209,6 +212,12 @@ def _classify_operator(
         l2_hit_pct = round(max(30.0, min(90.0, 78.0 * (hw["l2_mb"] / max(hw["l2_mb"], ws_mb)))), 1)
         mall_hit_pct = round(max(35.0, min(94.0, 84.0 * (hw["mall_mb"] / max(hw["mall_mb"], ws_mb)))), 1)
         occ_waves = round(min(hw["max_waves_cu"], max(8.0, hw["max_waves_cu"] * 0.65)), 1)
+
+    if not is_comm:
+        if l2_hit_override is not None:
+            l2_hit_pct = round(max(0.0, min(100.0, float(l2_hit_override))), 1)
+        if mall_hit_override is not None:
+            mall_hit_pct = round(max(0.0, min(100.0, float(mall_hit_override))), 1)
 
     rec = {
         "name": name,
@@ -341,7 +350,14 @@ def _summarize_lockstep_phase_for_probe(
     profile: Dict[str, Any],
 ) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, float]]:
     """Project real multi-GPU lockstep kernel timings directly into layer_probe breakdowns (zero re-sim)."""
+    from .lockstep_layer import reconstruct_kernel_dur_us
+
     kernels = rep.get("kernels") or []
+    gpu_arch = str(rep.get("gpu_arch", "mi300x") or "mi300x")
+    phase_s = str(rep.get("phase", "decode") or "decode").lower()
+    global_max_wv = max((int(k.get("waves_per_cta", 2) or 2) for k in kernels), default=4)
+    uni_wgs_cap = max(1, min(16, 32 // max(1, min(32, global_max_wv))))
+
     by_kind: Dict[str, List[Dict[str, Any]]] = {"dense": [], "moe": []}
     for k in kernels:
         lk = str(k.get("layer_kind") or "moe").lower()
@@ -352,11 +368,25 @@ def _summarize_lockstep_phase_for_probe(
     def _bucket_layer(klist: List[Dict[str, Any]]) -> Dict[str, Any]:
         proj = attn = ffn = fmoe_s1 = fmoe_s2 = glue = comm = disp = comb = 0.0
         l2_hits: List[tuple[float, float]] = []
+        cat_mem: Dict[str, List[int]] = {
+            c: [0, 0, 0] for c in ("proj", "attn", "ffn", "fmoe_s1", "fmoe_s2", "glue")
+        }
+        layer_ids: set[int] = set()
         for k in klist:
-            dur = float(k.get("median_dur_us", k.get("max_dur_us", 0.0)) or 0.0)
+            layer_ids.add(int(k.get("layer_idx", 0) or 0))
+            dur = reconstruct_kernel_dur_us(
+                k,
+                gpu_arch=gpu_arch,
+                uni_wgs_cap=uni_wgs_cap,
+                phase=phase_s,
+                use_median=False,
+            )
             nm = str(k.get("name") or "").lower()
             ot = str(k.get("op_type") or "").lower()
             role = str(k.get("role") or "").lower()
+            k_l2 = int(k.get("l2_hit", 0) or 0)
+            k_ic = int(k.get("ic_hit", 0) or 0)
+            k_hbm = int(k.get("hbm", 0) or 0)
             hit_p = float(k.get("l2_mall_hit_rate_pct", 0.0) or 0.0)
             if role != "comm" and dur > 0:
                 l2_hits.append((dur, hit_p))
@@ -366,20 +396,59 @@ def _summarize_lockstep_phase_for_probe(
                     disp += dur
                 elif "combine" in nm or ot == "comm_ep_combine":
                     comb += dur
-            elif "mla_core_attention" in nm or "fmha" in nm or "paged_attn" in nm or ot in ("mla_attn", "gqa_attn"):
+            elif any(t in nm for t in ("mla_core_attention", "mla_attention", "fmha", "paged_attn")) or ot in ("mla_attn", "mla_absorb", "gqa_attn"):
                 attn += dur
-            elif "fmoe" in nm and "stage2" in nm or ot == "fmoe_s2":
+                cat_mem["attn"][0] += k_l2
+                cat_mem["attn"][1] += k_ic
+                cat_mem["attn"][2] += k_hbm
+            elif ("fmoe" in nm and "stage2" in nm) or ot == "fmoe_s2":
                 fmoe_s2 += dur
                 ffn += dur
-            elif "fmoe" in nm or ot == "fmoe":
+                for ck in ("fmoe_s2", "ffn"):
+                    cat_mem[ck][0] += k_l2
+                    cat_mem[ck][1] += k_ic
+                    cat_mem[ck][2] += k_hbm
+            elif any(t in nm for t in ("fmoe", "moe_grouped", "moe_ffn")) or ot == "fmoe":
                 fmoe_s1 += dur
                 ffn += dur
+                for ck in ("fmoe_s1", "ffn"):
+                    cat_mem[ck][0] += k_l2
+                    cat_mem[ck][1] += k_ic
+                    cat_mem[ck][2] += k_hbm
             elif any(t in nm for t in ("shared_expert", "dense_gate_up", "dense_down", "moe_gate", "topk", "router")):
                 ffn += dur
+                cat_mem["ffn"][0] += k_l2
+                cat_mem["ffn"][1] += k_ic
+                cat_mem["ffn"][2] += k_hbm
             elif any(t in nm for t in ("qkv", "q_b_proj", "kv_b_proj", "o_proj", "w_kc_bmm", "w_vc_bmm")) or ot in ("gemm", "bmm"):
                 proj += dur
+                cat_mem["proj"][0] += k_l2
+                cat_mem["proj"][1] += k_ic
+                cat_mem["proj"][2] += k_hbm
             else:
                 glue += dur
+                cat_mem["glue"][0] += k_l2
+                cat_mem["glue"][1] += k_ic
+                cat_mem["glue"][2] += k_hbm
+        n_layers_in_kind = max(1, len(layer_ids))
+        inv = 1.0 / float(n_layers_in_kind)
+        proj *= inv
+        attn *= inv
+        ffn *= inv
+        fmoe_s1 *= inv
+        fmoe_s2 *= inv
+        glue *= inv
+        comm *= inv
+        disp *= inv
+        comb *= inv
+        cat_cache: Dict[str, Dict[str, float]] = {}
+        for ck, (c_l2, c_ic, c_hbm) in cat_mem.items():
+            tot_m = c_l2 + c_ic + c_hbm
+            if tot_m > 0:
+                cat_cache[ck] = {
+                    "l2_hit_pct": round(100.0 * float(c_l2) / float(tot_m), 1),
+                    "mall_hit_pct": round(100.0 * float(c_ic) / float(max(1, c_ic + c_hbm)), 1),
+                }
         avg_hit = (
             sum(d * h for d, h in l2_hits) / sum(d for d, _ in l2_hits)
             if l2_hits
@@ -397,6 +466,7 @@ def _summarize_lockstep_phase_for_probe(
             "comb_us": comb,
             "total": proj + attn + ffn + glue + comm,
             "l2_hit_pct": round(avg_hit, 1),
+            "cat_cache": cat_cache,
         }
 
     dense_b = _bucket_layer(by_kind.get("dense") or [])
@@ -431,6 +501,8 @@ def _summarize_lockstep_phase_for_probe(
         "timing_source": "lockstep_multi_gpu_co",
         "lockstep_report_path": str(rep.get("_source_report_path") or ""),
         "lockstep_batch_tokens": int(rep.get("batch_tokens", 0) or 0),
+        "lockstep_kv_len": int(rep.get("kv_len", 0) or 0),
+        "cat_cache": rep_b.get("cat_cache") or {},
     }
     step_d = {
         "step_ms": step_ms,
@@ -439,7 +511,7 @@ def _summarize_lockstep_phase_for_probe(
         "dispatch_ms": 0.0,
         "comm_ms": comm_us / 1000.0,
         "dp_sync_ms": 0.0,
-        "graph_mode": "full_graph" if str(rep.get("phase", "")).lower() == "decode" else "eager",
+        "graph_mode": "full_graph" if phase_s == "decode" else "eager",
         "host_bound": bool(host_prep_ms > gpu_ms),
     }
     l1_meta = {
@@ -672,6 +744,18 @@ def run_layer_probe(
     act_bpe = 1.0 if prec in ("fp8", "int8") else 2.0
     M_dec = max(1, dec_seqs_rank * (1 + max(0, int(mtp_k))))
     M_pf = max(1, pf_tok_rank)
+    if "decode" in lockstep_reports_used:
+        ls_dec_tok = int(dec_layer.get("lockstep_batch_tokens", 0) or 0)
+        ls_dec_kv = int(dec_layer.get("lockstep_kv_len", 0) or 0)
+        if ls_dec_tok > 0:
+            M_dec = ls_dec_tok
+            dec_seqs_rank = max(1, int(math.ceil(M_dec / float(max(1, dec_q_len)))))
+        if ls_dec_kv > 0:
+            dec_kv = ls_dec_kv
+    if "prefill" in lockstep_reports_used:
+        ls_pf_tok = int(pf_layer.get("lockstep_batch_tokens", 0) or 0)
+        if ls_pf_tok > 0:
+            M_pf = ls_pf_tok
     heads_local = max(1, n_heads // attn_tp)
     kv_heads_local = max(1, n_kv_heads // attn_tp)
     q_lora = int(m.get("q_lora", 0))
@@ -718,12 +802,22 @@ def run_layer_probe(
         co_symbol: str = "",
         co_catalog_id: str = "",
         co_source: str = "",
+        cache_cat: str = "",
     ) -> None:
         geom, l3_oid = _l3_geom_for(name, op_type, phase)
+        l2_ov: Optional[float] = None
+        mall_ov: Optional[float] = None
+        if not is_comm and cache_cat and phase in lockstep_reports_used:
+            _ld = dec_layer if phase == "decode" else pf_layer
+            _cc = (_ld.get("cat_cache") or {}).get(cache_cat)
+            if isinstance(_cc, dict):
+                l2_ov = _cc.get("l2_hit_pct")
+                mall_ov = _cc.get("mall_hit_pct")
         rec = _classify_operator(
             name, phase, op_type, role, latency_us, flops, hbm_bytes, hw,
             co_kernel=co_kernel, cycles=cycles, is_comm=is_comm,
             launch_geometry=geom, l3_op_id=l3_oid,
+            l2_hit_override=l2_ov, mall_hit_override=mall_ov,
         )
         if co_symbol:
             rec["co_symbol"] = co_symbol
@@ -806,6 +900,7 @@ def run_layer_probe(
         "qkv_o_proj_decode", "decode", "gemm", _gemm_co_key(prec),
         dec_layer["proj"], proj_flops_dec, proj_bytes_dec,
         co_kernel=gemm_co_name, co_symbol=gemm_sym, co_catalog_id=gemm_cat, co_source=gemm_src,
+        cache_cat="proj",
     )
 
     proj_flops_pf = 2.0 * M_pf * proj_N_eff * H
@@ -814,14 +909,16 @@ def run_layer_probe(
         "qkv_o_proj_prefill", "prefill", "gemm", _gemm_co_key(prec),
         pf_layer["proj"], proj_flops_pf, proj_bytes_pf,
         co_kernel=gemm_pf_co, co_symbol=gemm_pf_sym, co_catalog_id=gemm_pf_cat, co_source=gemm_pf_src,
+        cache_cat="proj",
     )
 
-    # Attention (Decode & Prefill)
+    # Attention (Decode & Prefill — causal 0.5 triangle factor for self-chunk prefill)
+    eff_pf_kv = max(1, int(round(max(M_pf * 0.5, isl * 0.5))))
     if is_mla:
         attn_flops_dec = 2.0 * M_dec * heads_local * dec_kv * (kv_lora + qk_rope + kv_lora)
         attn_bytes_dec = dec_seqs_rank * dec_kv * (kv_lora + qk_rope) * kv_bpe + M_dec * heads_local * (kv_lora + qk_rope) * 2.0
-        attn_flops_pf = 2.0 * M_pf * heads_local * max(M_pf, int(isl // 2)) * (2 * head_dim + qk_rope)
-        attn_bytes_pf = M_pf * heads_local * (2 * head_dim + qk_rope) * 2.0 + max(M_pf, int(isl // 2)) * (kv_lora + qk_rope) * kv_bpe
+        attn_flops_pf = 2.0 * M_pf * heads_local * eff_pf_kv * (2 * head_dim + qk_rope)
+        attn_bytes_pf = M_pf * heads_local * (2 * head_dim + qk_rope) * 2.0 + eff_pf_kv * (kv_lora + qk_rope) * kv_bpe
         attn_role = "mla_decode_mtp" if dec_q_len > 1 else "mla_decode"
         attn_co, attn_sym, attn_cat, attn_src = _pick_locked_detail(
             ("mla_core_attention",), "decode", str(gpu_cfg.get("mla_decode", "mla_decode")), m_val=M_dec,
@@ -829,8 +926,8 @@ def run_layer_probe(
     else:
         attn_flops_dec = 4.0 * M_dec * heads_local * dec_kv * head_dim
         attn_bytes_dec = 2.0 * dec_seqs_rank * dec_kv * kv_heads_local * head_dim * kv_bpe + M_dec * heads_local * head_dim * 2.0
-        attn_flops_pf = 4.0 * M_pf * heads_local * max(M_pf, int(isl // 2)) * head_dim
-        attn_bytes_pf = 2.0 * max(M_pf, int(isl // 2)) * kv_heads_local * head_dim * kv_bpe + M_pf * heads_local * head_dim * 4.0
+        attn_flops_pf = 4.0 * M_pf * heads_local * eff_pf_kv * head_dim
+        attn_bytes_pf = 2.0 * eff_pf_kv * kv_heads_local * head_dim * kv_bpe + M_pf * heads_local * head_dim * 4.0
         attn_role = "paged_attn"
         attn_co, attn_sym, attn_cat, attn_src = _pick_locked_detail(
             ("gqa_core_attention", "paged_attn"), "decode", str(gpu_cfg.get("paged_attn", "paged_attn")), m_val=M_dec,
@@ -844,11 +941,13 @@ def run_layer_probe(
         "mla_decode" if is_mla else "paged_attn_decode", "decode", "attn", attn_role,
         dec_layer["attn"], attn_flops_dec, attn_bytes_dec,
         co_kernel=attn_co, co_symbol=attn_sym, co_catalog_id=attn_cat, co_source=attn_src,
+        cache_cat="attn",
     )
     _add_op(
         f"{'mla' if is_mla else 'fmha'}_prefill", "prefill", "attn", "fmha_prefill",
         pf_layer["attn"], attn_flops_pf, attn_bytes_pf,
         co_kernel=fmha_co, co_symbol=fmha_sym, co_catalog_id=fmha_cat, co_source=fmha_src,
+        cache_cat="attn",
     )
 
     # FFN / MoE (Decode & Prefill)
@@ -879,12 +978,14 @@ def run_layer_probe(
             "fmoe_stage1_decode", "decode", "fmoe", "fmoe_s1",
             s1_us_dec, s1_flops_dec, s1_bytes_dec,
             co_kernel=fmoe_s1_co, co_symbol=fmoe_s1_sym, co_catalog_id=fmoe_s1_cat, co_source=fmoe_s1_src,
+            cache_cat="fmoe_s1",
         )
         if s2_us_dec > 0.0:
             _add_op(
                 "fmoe_stage2_decode", "decode", "fmoe", "fmoe_s2",
                 s2_us_dec, s2_flops_dec, s2_bytes_dec,
                 co_kernel=fmoe_s2_co, co_symbol=fmoe_s2_sym, co_catalog_id=fmoe_s2_cat, co_source=fmoe_s2_src,
+                cache_cat="fmoe_s2",
             )
         pf_moe_flops = 2.0 * toks_routed_pf * (3 * moe_inter) * H
         pf_moe_bytes = act_exp_pf * (3 * moe_inter) * H * w_bpe + toks_routed_pf * (H + 2 * moe_inter) * act_bpe
@@ -892,6 +993,7 @@ def run_layer_probe(
             "fmoe_fused_prefill", "prefill", "fmoe", "fmoe_prefill",
             pf_layer["ffn"], pf_moe_flops, pf_moe_bytes,
             co_kernel=fmoe_pf_co, co_symbol=fmoe_pf_sym, co_catalog_id=fmoe_pf_cat, co_source=fmoe_pf_src,
+            cache_cat="ffn",
         )
     else:
         ffn_flops_dec = 2.0 * M_dec * (3 * dense_inter) * H
@@ -902,11 +1004,13 @@ def run_layer_probe(
             "dense_mlp_decode", "decode", "gemm", "dense_ffn",
             dec_layer["ffn"], ffn_flops_dec, ffn_bytes_dec,
             co_kernel=gemm_co_name, co_symbol=gemm_sym, co_catalog_id=gemm_cat, co_source=gemm_src,
+            cache_cat="ffn",
         )
         _add_op(
             "dense_mlp_prefill", "prefill", "gemm", "dense_ffn",
             pf_layer["ffn"], ffn_flops_pf, ffn_bytes_pf,
             co_kernel=gemm_pf_co, co_symbol=gemm_pf_sym, co_catalog_id=gemm_pf_cat, co_source=gemm_pf_src,
+            cache_cat="ffn",
         )
 
     # Glue / Norm / RoPE / Quant (Decode & Prefill) — read directly from Kernel Lock
@@ -919,11 +1023,13 @@ def run_layer_probe(
         "rmsnorm_rope_quant_decode", "decode", "glue", "glue_fused",
         dec_layer["glue"], glue_bytes_dec * 3.0, glue_bytes_dec,
         co_kernel=glue_co, co_symbol=glue_sym, co_catalog_id=glue_cat, co_source=glue_src,
+        cache_cat="glue",
     )
     _add_op(
         "rmsnorm_rope_quant_prefill", "prefill", "glue", "glue_fused",
         pf_layer["glue"], glue_bytes_pf * 3.0, glue_bytes_pf,
         co_kernel=glue_co, co_symbol=glue_sym, co_catalog_id=glue_cat, co_source=glue_src,
+        cache_cat="glue",
     )
 
     # Collective Communication (Decode & Prefill) — read directly from Kernel Lock

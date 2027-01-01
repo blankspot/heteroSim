@@ -1308,7 +1308,7 @@ class L2IoCoSimMixin:
     @staticmethod
     def _bucket_lockstep_kv_len(kv_len: float) -> int:
         kv = max(64, int(round(float(kv_len or 0.0))))
-        for b in (512, 2048, 4096, 8192, 16384, 32768, 65536, 131072):
+        for b in (512, 2048, 4096, 6144, 8192, 10240, 12288, 16384, 24576, 32768, 65536, 131072):
             if kv <= b:
                 return b
         return ((kv + 65535) // 65536) * 65536

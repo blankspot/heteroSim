@@ -1779,9 +1779,10 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
             kv_len=16384, elem_b=2, waves_per_cta=4, full_grid=True,
             fallback_loop_iters=1, phase="prefill",
         )
-        # Decode MTP qseqlen2 at M=256 must scale 2x M=128 (2048 vs 1024 CTAs), NOT collapse to prefill (32 CTAs)
-        self.assertEqual(c128, 1024)
-        self.assertEqual(c256, 2048)
+        # Decode MTP qseqlen2 packs 2 query tokens per sequence CTA: M=128 -> 64 seqs -> 512 CTAs,
+        # M=256 -> 128 seqs -> 1024 CTAs (2x scaling), NOT collapsing to prefill (32 CTAs).
+        self.assertEqual(c128, 512)
+        self.assertEqual(c256, 1024)
         self.assertEqual(c256_pre, 32)
 
     def test_comm_critical_dur_avoids_arrival_skew_double_counting_and_overscaling(self) -> None:
