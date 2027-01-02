@@ -81,7 +81,7 @@ modules/microarch/
 - **7 类 `mem_class` 耦合遥测与共享争用**：L2 / MALL / HBM FR-FCFS 均透传 `mem_class` 并统计每类命中率、HBM 行命中与读写切换 (`hbm_wr_drain_turns`)、8×8 跨类别驱逐矩阵 (`l2_evict_matrix` / `ic_evict_matrix`)；跨 IOD 的本地流量与 xGMI 出入流量共享同一 IOD SDF Ring 队列，真实耦合计算访存与集合通信带宽/排队时延。
 - **因果同步安全**：`signal_write()` 采用 64 位饱和加且普通无 `signal=` 存储不再覆写 `signal_val_` 为 `UINT64_MAX`，彻底杜绝 `UINT64_MAX + 1 == 0` 溢出死锁；`force_wake_deadlock()` 同时覆盖 `ev_wait + at_barrier` 混合阻塞。
 - **4 传输域**：`local` / `xgmi` / `rdma` / `host`（无网内归约专用域）。
-- **`TopologyFabric`**：通过 `--fabric-topology <routes.json>` 接入逐跳 FIFO、MTU store-and-forward、credit 流控、ECN/DCQCN/PFC、`--qos-vc-isolation`（`[FabricQoS]`）；给出路由表时同步关闭核内聚合 xGMI（`c_sim.fabric_topo_en=1, c_sim.xgmi_en=0`）避免重复计费（`--xgmi 1` 可强制保留）。
+- **`TopologyFabric`**：通过 `--fabric-topology <routes.json>` 接入逐跳 FIFO、MTU store-and-forward、credit 流控、ECN/DCQCN/PFC、`--qos-vc-isolation`（`[FabricQoS]`）；给出路由表时强制关闭核内聚合 xGMI（`c_sim.fabric_topo_en=1, c_sim.xgmi_en=0`）杜绝双计费。
 - **NUNA 多 IOD 与延迟分位数**：`FabricFeedbackBackend` 支持 `--nuna-iods 2|4`、`--nuna-port-hash 0|1`、`--nuna-nps 1|2|4`、`--nuna-hop-cyc`、`--remote-lat-stats 1`，输出 `[NunaStats]` 与 `[RemoteLatency]`（min/p50/p99/max/dispersion）。
 - **极端自检开关**：`--zero-io-limit 1` 与 `--force-peer-local 1`（所有新增开关默认 `0`，保证 7/7 golden 与不变性零偏移）。
 
@@ -750,10 +750,10 @@ function CpuBackend.advance(new_reqs, B):
 
 ---
 
-### 8.3 `FabricFeedbackBackend`、`TopologyFabric` 与多卡 NUNA 双模型累加
+### 8.3 `FabricFeedbackBackend`、`TopologyFabric` 与多卡 NUNA 流水建模
 
 - **输入（Input）**：控制面提交的远端 `MemReq`（`is_remote()==true`）、可选 `annotate_atomic()` 元数据、离线路由表 JSON（`--fabric-topology`），以及 SDMA 提交通道 `fabric_submit(now, src, dst, bytes, vc)`。
-- **内部实现（Internal Implementation）**：`FabricFeedbackBackend`（`modules/microarch/src/hsim_backend.h`）以装饰器模式包裹 `CpuBackend` 并持有一把互斥锁 `mu_`，管理远端请求表 `req_info_`、`atomic_meta_`、全局 `TopologyFabric* topo_`（`modules/microarch/src/hsim_fabric.h`）或标量回退 `CycleFabric`，以及逐 `(GPU, IOD)` 的出/入站端口空闲时刻数组 `iod_egress_free_` / `iod_ingress_free_`。
+- **内部实现（Internal Implementation）**：`FabricFeedbackBackend`（`modules/microarch/src/hsim_backend.h`）以装饰器模式包裹 `CpuBackend` 并持有一把互斥锁 `mu_`，管理远端请求表 `req_info_`、`atomic_meta_`、全局 `TopologyFabric* topo_`（`modules/microarch/src/hsim_fabric.h`），以及逐 `(GPU, IOD)` 的出/入站端口空闲时刻数组 `iod_egress_free_` / `iod_ingress_free_`。加载 `--fabric-topology` 时强制关闭旧核内 `xgmi_en=0`，不再保留旧标量 `CycleFabric` 或双模型路径。
 - **输出（Output）**：修正后的 `Done::t` 与 `Done::arrive_t`（直接反压控制面 Wave 记分牌）、逐 GPU 计数 `GpuFabricCounters`、逐 XCD 计数 `XcdIoCounters`、时间桶 `FabricTimeBucket` 与远端延迟 P50/P99/Min/Max。
 
 ```mermaid
@@ -766,7 +766,7 @@ flowchart TD
   TOPO -->|"IF 原子: submit_atomic()"| AT["对端 (dst, line) 串行 RMW + 回程"]
   TOPO -->|"普通数据: micro-burst <=8 切片"| HOP["多跳 FIFO + 信用窗口 + VC0/VC1 隔离 + ECN/DCQCN/PFC"]
   FB -->|"3. nuna_iods > 1"| NUNA["NUNA 计算: nuna_pen + iod_q (egress + ingress)"]
-  HOP --> MERGE["4. 反馈合并 (topo 无 xGMI 累加 / 双模型取 max)"]
+  HOP --> MERGE["4. 单模型流水反馈合并 (TopologyFabric + 远端 HBM 流水)"]
   AT --> MERGE
   NUNA --> MERGE
   MERGE -->|"更新 Done::t 与 Done::arrive_t"| SIM
@@ -786,33 +786,26 @@ flowchart TD
 - **目的端 Ingress 排队**：对端入站 IOD 为 `ingress_iod = xgmi_port_iod_n(nuna_iods, dst, src)`，到达时刻取 `t_in_arr = eg_end + xgmi_prop_lat`，在 `iod_ingress_free_[dst * nuna_iods + ingress_iod]` 上建模多卡 incast 汇入争用，累加至 `iod_q`。
 - **跨 Kernel 持续性**：`reset_clocks_preserve_tags(prev_end_cycle)` 在 `prev_end_cycle > 0` 时将 `iod_egress_free_` 与 `iod_ingress_free_` 减去 `prev_end_cycle` 并截断于 `0`，使背靠背 Persistent Multi-Grid Kernel 保留真实的端口占用延续性。
 
-#### Round 8 修复：`nuna_total_pen` 双模型累加传播（防漏算且无双计费）
+#### 单模型 `TopologyFabric` 流水反馈（零双计费且保留 NUNA 跳数与排队）
 
-在 Round 8 之前，双模型（`xgmi_en == 1` 与 `nuna_iods > 1` 同时开启）路径下，`fd += nuna_pen + iod_q` 仅作用于 `fd`，而在 `d.t > fd` 时 `max(fd, d.t)` 会**静默吞掉**片上 XCD→IOD 跳数与 IOD 端口排队开销（导致 `nuna_4iod_vs_2iod_dispersion` 回归断言 `188134 not less than 188134` 失败）。Round 8 在 `FabricFeedbackBackend::advance()` 中引入 `nuna_total_pen = nuna_pen + iod_q`，严格区分两种模式：
+加载 `--fabric-topology` 时，`main.cpp` 强制关闭核内 `xgmi_en = 0` 并启用 `fabric_topo_en = 1`，`FabricFeedbackBackend::advance()` 统一采用单模型流水反馈路径：
 
 ```text
-nuna_total_pen = nuna_pen + iod_q
-fd += nuna_total_pen
+base_fd        = fd + nuna_pen
+pipe_fd        = max(base_fd, in_end) if nuna_iod_queue_en else base_fd
+nuna_total_pen = nuna_pen + max(0, pipe_fd - base_fd)
+fd             = pipe_fd
 
-if (topo_ && c_.fabric_topo_en && !c_.xgmi_en):
-  # 模式 A：TopologyFabric 权威接管链路延迟，CpuBackend 已跳过旧 ST_LINK/xGMI 延迟
-  mem_ovh = (d.t > submit_t) ? (d.t - submit_t) : 0
-  arr_ovh = (d.arrive_t > submit_t) ? (d.arrive_t - submit_t) : 0
-  target_arr = fd + arr_ovh          # 零双计费：纯互联耗时 + 远端内存层次耗时
-  target_t   = fd + mem_ovh
-  d.arrive_t = min(target_arr, INF32 - 1) if target_arr > 0
-  if target_t > d.t:
-    fabric_extra_lat_cycles_ += target_t - d.t
-    d.t = min(target_t, INF32 - 1)
-else:
-  # 模式 B：Legacy / 双模型（CpuBackend 含 xGMI+远端 HBM，但不含片上 XCD->IOD NUNA 跳/排队）
-  target_arr = max(fd, d.arrive_t + nuna_total_pen)   # 累加保留 NUNA，不丢不重
-  target_t   = max(fd, d.t + nuna_total_pen)
-  if target_arr > 0 && (d.arrive_t == 0 || target_arr > d.arrive_t):
-    d.arrive_t = min(target_arr, INF32 - 1)
-  if target_t > d.t:
-    fabric_extra_lat_cycles_ += target_t - d.t
-    d.t = min(target_t, INF32 - 1)
+# TopologyFabric 权威接管链路排队与片上 NUNA，CpuBackend 已跳过旧 ST_LINK/xGMI 延迟
+single_arr_svc = min(arr_ovh, base_arr_lat)
+single_mem_svc = min(mem_ovh, base_mem_lat)
+min_prop       = min(fd - submit_t, xgmi_prop_lat + nuna_total_pen)
+target_arr     = max(fd + single_arr_svc, d.arrive_t + min_prop)
+target_t       = max(fd + single_mem_svc, d.t + min_prop)
+d.arrive_t     = min(target_arr, INF32 - 1) if target_arr > 0
+if target_t > d.t:
+  fabric_extra_lat_cycles_ += target_t - d.t
+  d.t = min(target_t, INF32 - 1)
 ```
 
 此外，当代表性 CTA 启用 `io_scale_x16 > 16` 时，非原子远端传输会被拆分为 `n_bursts = clamp((io_scale_x16 + 8) >> 4, 1, 8)` 个错开 `kCuBurstStride = 2` 周期的微突发提交给 `TopologyFabric`，防止单个超大虚拟包人为制造 `vc=lat` 队头阻塞（HOL blocking）。

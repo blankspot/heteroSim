@@ -253,7 +253,7 @@ def test_layer1_cpp_engine():
         print("SKIP [layer1_cpp_engine]: binary not found")
         return
     p = subprocess.run([bin_path, "--help"], capture_output=True, text=True, timeout=60)
-    assert p.returncode == 0 and "--fabric-feedback" in p.stdout and "--cosim-stream" in p.stdout
+    assert p.returncode == 0 and "--fabric-topology" in p.stdout and "--fabric-feedback" not in p.stdout and "--cosim-stream" in p.stdout
     p = subprocess.run([bin_path, "--io-fidelity", "bogus", "--io-stream", "nope.json"],
                        capture_output=True, text=True, timeout=60)
     assert p.returncode != 0 and "io-fidelity" in (p.stderr + p.stdout)

@@ -483,14 +483,15 @@ class CpuBackend : public IMemBackend {
 };
 
 // ---------------------------------------------------------------------------
-// Shared cycle clock + cycle-exact packet/credit fabric feedback
+// Shared cycle clock + topology-routed packet/credit fabric feedback
 //
 // `SharedCycleClock` is the single cycle-domain clock shared by the kernel
 // issue/scoreboard model (`Sim`) and the memory data-plane backend.  Requests for
-// remote GPUs can additionally be routed through `CycleFabric` (packetized
-// store-and-forward with credit flow control in integer cycles); the resulting
-// packet/credit completion cycle is fed back into the kernel memory scoreboard by
-// extending `Done::t` (so dependent waves stall until the fabric delivers data).
+// remote GPUs are routed through `TopologyFabric` (per-(src,dst) xGMI /
+// PCIe-NIC-Leaf-Spine multi-hop store-and-forward with credit/ECN/DCQCN/PFC and
+// NUNA multi-IOD queueing); completion cycles are fed back into the kernel
+// memory scoreboard by extending `Done::t` (so dependent waves stall until the
+// fabric delivers data).
 // ---------------------------------------------------------------------------
 struct SharedCycleClock {
   uint64_t cycle = 0;
@@ -505,105 +506,16 @@ struct SharedCycleClock {
   }
 };
 
-struct CycleFabricConfig {
-  double bw_gbps = 5.0;
-  double latency_us = 1.2;
-  long long credit_bytes = 1048576;
-  int mtu_bytes = 4096;
-};
-
-class CycleFabric {
- public:
-  CycleFabric(const CycleFabricConfig& cfg, double freq_ghz) : cfg_(cfg), freq_(freq_ghz > 0.0 ? freq_ghz : 2.1) {
-    bytes_per_cycle_ = std::max(1e-9, cfg_.bw_gbps / freq_);  // GB/s / GHz = B/cycle
-    prop_cycles_ = (uint64_t)std::max<long long>(0, std::llround(cfg_.latency_us * freq_ * 1000.0));
-  }
-  void reset() {
-    link_free_ = 0; last_completion_ = 0; last_completion_ever_ = 0;
-    requests_ = 0; packets_ = 0; tx_bytes_ = 0; credit_stall_cycles_ = 0; queue_cycles_ = 0;
-    last_reported_ = 0;
-    credit_returns_.clear();
-  }
-  uint64_t submit(uint64_t now_cycle, uint64_t bytes) {
-    if (bytes == 0) return now_cycle;
-    requests_++;
-    tx_bytes_ += bytes;
-    const uint64_t mtu = (uint64_t)std::max(1, cfg_.mtu_bytes);
-    const uint64_t pkt_count = (bytes + mtu - 1) / mtu;
-    uint64_t remain = bytes;
-    uint64_t last_done = now_cycle;
-    for (uint64_t i = 0; i < pkt_count; ++i) {
-      const uint64_t psz = std::min<uint64_t>(mtu, remain);
-      remain -= psz;
-      const uint64_t tx_cycles = (uint64_t)std::max(1.0, std::ceil((double)psz / bytes_per_cycle_));
-      const uint64_t base_start = std::max(link_free_, now_cycle);
-      uint64_t start = base_start;
-      if (cfg_.credit_bytes > 0) {
-        long long outst = 0;
-        for (const auto& cr : credit_returns_) if (cr.first > start) outst += cr.second;
-        if (outst > 0 && outst + (long long)psz > cfg_.credit_bytes) {
-          long long need = outst + (long long)psz - cfg_.credit_bytes;
-          long long freed = 0;
-          uint64_t wait_until = start;
-          for (const auto& cr : credit_returns_) {
-            if (cr.first <= start) continue;
-            freed += cr.second;
-            if (cr.first > wait_until) wait_until = cr.first;
-            if (freed >= need) break;
-          }
-          if (wait_until > start) {
-            credit_stall_cycles_ += wait_until - start;
-            start = wait_until;
-          }
-        }
-      }
-      if (start > base_start) queue_cycles_ += start - base_start;
-      link_free_ = start + tx_cycles;
-      const uint64_t done = link_free_ + prop_cycles_;
-      if (done > last_done) last_done = done;
-      if (cfg_.credit_bytes > 0) {
-        const uint64_t credit_back = done + prop_cycles_;
-        credit_returns_.push_back({credit_back, (long long)psz});
-        // prune credits already returned before now_cycle
-        while (!credit_returns_.empty() && credit_returns_.front().first <= now_cycle) credit_returns_.pop_front();
-      }
-    }
-    packets_ += pkt_count;
-    last_completion_ = last_done;
-    if (last_done > last_completion_ever_) last_completion_ever_ = last_done;
-    last_reported_ = last_done;
-    return last_done;
-  }
-  uint64_t metadata() const { return last_reported_; }
-  uint64_t requests() const { return requests_; }
-  uint64_t packets() const { return packets_; }
-  uint64_t tx_bytes() const { return tx_bytes_; }
-  uint64_t credit_stall_cycles() const { return credit_stall_cycles_; }
-  uint64_t queue_cycles() const { return queue_cycles_; }
-  uint64_t last_completion_cycle() const { return last_completion_ever_; }
-
- private:
-  CycleFabricConfig cfg_;
-  double freq_ = 2.1, bytes_per_cycle_ = 1.0;
-  uint64_t prop_cycles_ = 0;
-  uint64_t link_free_ = 0, last_completion_ = 0, last_completion_ever_ = 0, last_reported_ = 0;
-  uint64_t requests_ = 0, packets_ = 0, tx_bytes_ = 0, credit_stall_cycles_ = 0, queue_cycles_ = 0;
-  std::deque<std::pair<uint64_t, long long>> credit_returns_;
-};
-
 class FabricFeedbackBackend : public IMemBackend {
  public:
   FabricFeedbackBackend(const Config& c, std::unique_ptr<IMemBackend> inner, SharedCycleClock* clock,
-                        const CycleFabricConfig& fcfg)
-      : c_(c), inner_(std::move(inner)), clock_(clock), fabric_(fcfg, c.freq_ghz) {
+                        TopologyFabric* topo)
+      : c_(c), inner_(std::move(inner)), clock_(clock), topo_(topo) {
     req_info_.reserve(1024);
     atomic_meta_.reserve(64);
   }
-  // Route remote requests through a SystemTopology-derived route table instead of the scalar
-  // `CycleFabric` approximation (per (src_gpu, dst_gpu) xGMI / PCIe-NIC-Leaf-Spine path).
-  void set_topology_fabric(TopologyFabric* topo) { topo_ = topo; }
   TopologyFabric* topology_fabric() const { return topo_; }
-  const char* name() const override { return topo_ ? "cpu-reference+fabric-topology" : "cpu-reference+fabric-feedback"; }
+  const char* name() const override { return "cpu-reference+fabric-topology"; }
   size_t pending() const override { return inner_ ? inner_->pending() : 0; }
   const MemClassTelemetry* mem_class_telemetry() const override {
     std::lock_guard<std::mutex> lk(mu_);
@@ -619,7 +531,6 @@ class FabricFeedbackBackend : public IMemBackend {
   void reset_clocks_preserve_tags(uint64_t prev_end_cycle = 0ull) override {
     std::lock_guard<std::mutex> lk(mu_);
     if (inner_) inner_->reset_clocks_preserve_tags(prev_end_cycle);
-    fabric_.reset();
     if (topo_) topo_->reset();
     req_info_.clear();
     atomic_meta_.clear();
@@ -660,23 +571,23 @@ class FabricFeedbackBackend : public IMemBackend {
   }
   uint64_t fabric_submit(uint64_t now, int src, int dst, uint64_t bytes, int vc = 0) override {
     std::lock_guard<std::mutex> lk(mu_);
-    if (c_.zero_io_limit) return now;
+    if (c_.zero_io_limit || !topo_) return now;
     ensure_gpu_fab();
-    const uint64_t prev_tx = topo_ ? topo_->tx_bytes() : fabric_.tx_bytes();
-    const uint64_t prev_q = topo_ ? topo_->queue_cycles() : fabric_.queue_cycles();
-    const uint64_t prev_vc0 = topo_ ? topo_->vc0_queue_cycles() : 0ull;
-    const uint64_t prev_vc1 = topo_ ? topo_->vc1_queue_cycles() : 0ull;
-    const uint64_t prev_cred = topo_ ? topo_->credit_stall_cycles() : fabric_.credit_stall_cycles();
-    const uint64_t prev_ecn = topo_ ? topo_->ecn_marks() : 0ull;
-    const uint64_t prev_pfc = topo_ ? topo_->pfc_pause_cycles() : 0ull;
-    const uint64_t fd = topo_ ? topo_->submit(now, src, dst, bytes, vc) : fabric_.submit(now, bytes);
-    const uint64_t dtx = (topo_ ? topo_->tx_bytes() : fabric_.tx_bytes()) - prev_tx;
-    const uint64_t dq = (topo_ ? topo_->queue_cycles() : fabric_.queue_cycles()) - prev_q;
-    const uint64_t dvc0 = (topo_ ? topo_->vc0_queue_cycles() : 0ull) - prev_vc0;
-    const uint64_t dvc1 = (topo_ ? topo_->vc1_queue_cycles() : 0ull) - prev_vc1;
-    const uint64_t dcred = (topo_ ? topo_->credit_stall_cycles() : fabric_.credit_stall_cycles()) - prev_cred;
-    const uint64_t decn = (topo_ ? topo_->ecn_marks() : 0ull) - prev_ecn;
-    const uint64_t dpfc = (topo_ ? topo_->pfc_pause_cycles() : 0ull) - prev_pfc;
+    const uint64_t prev_tx = topo_->tx_bytes();
+    const uint64_t prev_q = topo_->queue_cycles();
+    const uint64_t prev_vc0 = topo_->vc0_queue_cycles();
+    const uint64_t prev_vc1 = topo_->vc1_queue_cycles();
+    const uint64_t prev_cred = topo_->credit_stall_cycles();
+    const uint64_t prev_ecn = topo_->ecn_marks();
+    const uint64_t prev_pfc = topo_->pfc_pause_cycles();
+    const uint64_t fd = topo_->submit(now, src, dst, bytes, vc);
+    const uint64_t dtx = topo_->tx_bytes() - prev_tx;
+    const uint64_t dq = topo_->queue_cycles() - prev_q;
+    const uint64_t dvc0 = topo_->vc0_queue_cycles() - prev_vc0;
+    const uint64_t dvc1 = topo_->vc1_queue_cycles() - prev_vc1;
+    const uint64_t dcred = topo_->credit_stall_cycles() - prev_cred;
+    const uint64_t decn = topo_->ecn_marks() - prev_ecn;
+    const uint64_t dpfc = topo_->pfc_pause_cycles() - prev_pfc;
     record_gpu_fab(src, dst, now, fd, dtx, (uint8_t)(vc ? 1 : 0), dq, dvc0, dvc1, dcred, decn, dpfc);
     return fd;
   }
@@ -728,7 +639,7 @@ class FabricFeedbackBackend : public IMemBackend {
       req_info_[r.gseq] = info;
     }
     inner_->advance(nr, B, done);
-    if (c_.zero_io_limit || req_info_.empty()) return;
+    if (c_.zero_io_limit || !topo_ || req_info_.empty()) return;
     ensure_gpu_fab();
     for (Done& d : done) {
       if (!d.remote) continue;
@@ -741,49 +652,45 @@ class FabricFeedbackBackend : public IMemBackend {
       if (info.domain == DOM_HOST || info.src == info.dst) continue;
       uint64_t fd = 0ull;
       const uint64_t submit_t = info.issue_t > 0 ? info.issue_t : (clock_ ? clock_->now() : (uint64_t)B);
-      const uint64_t prev_tx = topo_ ? topo_->tx_bytes() : fabric_.tx_bytes();
-      const uint64_t prev_q = topo_ ? topo_->queue_cycles() : fabric_.queue_cycles();
-      const uint64_t prev_vc0 = topo_ ? topo_->vc0_queue_cycles() : 0ull;
-      const uint64_t prev_vc1 = topo_ ? topo_->vc1_queue_cycles() : 0ull;
-      const uint64_t prev_cred = topo_ ? topo_->credit_stall_cycles() : fabric_.credit_stall_cycles();
-      const uint64_t prev_ecn = topo_ ? topo_->ecn_marks() : 0ull;
-      const uint64_t prev_pfc = topo_ ? topo_->pfc_pause_cycles() : 0ull;
+      const uint64_t prev_tx = topo_->tx_bytes();
+      const uint64_t prev_q = topo_->queue_cycles();
+      const uint64_t prev_vc0 = topo_->vc0_queue_cycles();
+      const uint64_t prev_vc1 = topo_->vc1_queue_cycles();
+      const uint64_t prev_cred = topo_->credit_stall_cycles();
+      const uint64_t prev_ecn = topo_->ecn_marks();
+      const uint64_t prev_pfc = topo_->pfc_pause_cycles();
       // Split scaled representative-CTA data-plane transfers into staggered CU micro-bursts so
       // concurrent CUs saturate link bandwidth without artificial jumbo-packet HOL blocking on vc=lat flags.
       int n_bursts = 1;
       if (!info.is_atomic && info.io_scale_x16 > 16u) {
         n_bursts = std::max(1, std::min(8, (int)((info.io_scale_x16 + 8u) >> 4)));
       }
-      if (topo_ && info.is_atomic && info.if_unit) {
+      if (info.is_atomic && info.if_unit) {
         // MI300/MI350: remote atomicRMW executes in Infinity Fabric, serialized per (dst, line).
         fd = topo_->submit_atomic(submit_t, info.src, info.dst,
                                   (uint64_t)(info.addr / (uint64_t)c_.line_bytes), info.bytes,
                                   (uint64_t)std::max(0, c_.atomic_if_exec_cyc));
-      } else if (topo_) {
-        if (n_bursts <= 1) {
-          fd = topo_->submit(submit_t, info.src, info.dst, info.bytes, info.vc);
-        } else {
-          const uint64_t base_b = std::max<uint64_t>(1ull, info.bytes / (uint64_t)n_bursts);
-          uint64_t rem_b = info.bytes;
-          constexpr uint64_t kCuBurstStride = 2ull;
-          for (int bi = 0; bi < n_bursts && rem_b > 0ull; ++bi) {
-            const uint64_t psz = (bi == n_bursts - 1) ? rem_b : std::min(base_b, rem_b);
-            rem_b -= psz;
-            const uint64_t bi_fd = topo_->submit(submit_t + (uint64_t)bi * kCuBurstStride,
-                                                 info.src, info.dst, psz, info.vc);
-            if (bi_fd > fd) fd = bi_fd;
-          }
-        }
+      } else if (n_bursts <= 1) {
+        fd = topo_->submit(submit_t, info.src, info.dst, info.bytes, info.vc);
       } else {
-        fd = fabric_.submit(submit_t, info.bytes);
+        const uint64_t base_b = std::max<uint64_t>(1ull, info.bytes / (uint64_t)n_bursts);
+        uint64_t rem_b = info.bytes;
+        constexpr uint64_t kCuBurstStride = 2ull;
+        for (int bi = 0; bi < n_bursts && rem_b > 0ull; ++bi) {
+          const uint64_t psz = (bi == n_bursts - 1) ? rem_b : std::min(base_b, rem_b);
+          rem_b -= psz;
+          const uint64_t bi_fd = topo_->submit(submit_t + (uint64_t)bi * kCuBurstStride,
+                                               info.src, info.dst, psz, info.vc);
+          if (bi_fd > fd) fd = bi_fd;
+        }
       }
-      const uint64_t dtx = (topo_ ? topo_->tx_bytes() : fabric_.tx_bytes()) - prev_tx;
-      const uint64_t dq = (topo_ ? topo_->queue_cycles() : fabric_.queue_cycles()) - prev_q;
-      const uint64_t dvc0 = (topo_ ? topo_->vc0_queue_cycles() : 0ull) - prev_vc0;
-      const uint64_t dvc1 = (topo_ ? topo_->vc1_queue_cycles() : 0ull) - prev_vc1;
-      const uint64_t dcred = (topo_ ? topo_->credit_stall_cycles() : fabric_.credit_stall_cycles()) - prev_cred;
-      const uint64_t decn = (topo_ ? topo_->ecn_marks() : 0ull) - prev_ecn;
-      const uint64_t dpfc = (topo_ ? topo_->pfc_pause_cycles() : 0ull) - prev_pfc;
+      const uint64_t dtx = topo_->tx_bytes() - prev_tx;
+      const uint64_t dq = topo_->queue_cycles() - prev_q;
+      const uint64_t dvc0 = topo_->vc0_queue_cycles() - prev_vc0;
+      const uint64_t dvc1 = topo_->vc1_queue_cycles() - prev_vc1;
+      const uint64_t dcred = topo_->credit_stall_cycles() - prev_cred;
+      const uint64_t decn = topo_->ecn_marks() - prev_ecn;
+      const uint64_t dpfc = topo_->pfc_pause_cycles() - prev_pfc;
       record_gpu_fab(info.src, info.dst, submit_t, fd, dtx, info.vc, dq, dvc0, dvc1, dcred, decn, dpfc);
       const uint8_t mc_idx = (info.mclass < MC_COUNT) ? info.mclass : (uint8_t)MC_ACT;
       if (dtx > 0ull) {
@@ -893,45 +800,30 @@ class FabricFeedbackBackend : public IMemBackend {
         if (lat > nuna_max_lat_) nuna_max_lat_ = lat;
       }
       fabric_requests_++;
-      if (topo_ && c_.fabric_topo_en && !c_.xgmi_en) {
-        // CpuBackend skipped legacy ST_LINK/xGMI delay and ran remote IC/HBM queueing in parallel
-        // with TopologyFabric xGMI wire queueing. Pipeline the two streaming stages (instead of
-        // adding cumulative HBM queue on top of cumulative xGMI queue) while preserving full
-        // single-request RTT (local NoC + remote IC/HBM + return fabric/NoC) for isolated requests.
-        const uint64_t mem_ovh = (d.t > submit_t) ? ((uint64_t)d.t - submit_t) : 0ull;
-        const uint64_t arr_ovh = (d.arrive_t > submit_t) ? ((uint64_t)d.arrive_t - submit_t) : 0ull;
-        const uint64_t base_arr_lat = (uint64_t)std::max(0, c_.l1_lat + c_.noc_lat + c_.l2_lat + c_.fabric_lat + c_.ic_lat);
-        const uint64_t base_mem_lat =
-            base_arr_lat + (uint64_t)std::max(0, c_.fabric_lat + c_.noc_lat) +
-            ((d.level >= 4) ? (uint64_t)c_.hbm_min() : 0ull);
-        const uint64_t single_arr_svc = std::min<uint64_t>(arr_ovh, base_arr_lat);
-        const uint64_t single_mem_svc = std::min<uint64_t>(mem_ovh, base_mem_lat);
-        const uint64_t fab_lat = (fd > submit_t) ? (fd - submit_t) : 0ull;
-        const uint64_t min_prop = std::min<uint64_t>(
-            fab_lat, (uint64_t)std::max(0, c_.xgmi_prop_lat) + nuna_total_pen);
-        const uint64_t target_arr = std::max<uint64_t>(fd + single_arr_svc, (uint64_t)d.arrive_t + min_prop);
-        const uint64_t target_t = std::max<uint64_t>(fd + single_mem_svc, (uint64_t)d.t + min_prop);
-        if (target_arr > 0ull) {
-          d.arrive_t = (uint32_t)std::min<uint64_t>(target_arr, (uint64_t)INF32 - 1u);
-        }
-        if (target_t > d.t) {
-          fabric_extra_lat_cycles_ += (target_t - (uint64_t)d.t);
-          d.t = (uint32_t)std::min<uint64_t>(target_t, (uint64_t)INF32 - 1u);
-          fabric_stalled_++;
-        }
-      } else {
-        // Legacy / dual-model mode: CpuBackend models inter-GPU xGMI + remote HBM but NOT
-        // intra-GPU XCD->IOD NUNA hops/queueing, so preserve nuna_total_pen additively.
-        const uint64_t target_arr = std::max<uint64_t>(fd, (uint64_t)d.arrive_t + nuna_total_pen);
-        const uint64_t target_t = std::max<uint64_t>(fd, (uint64_t)d.t + nuna_total_pen);
-        if (target_arr > 0ull && (d.arrive_t == 0u || target_arr > (uint64_t)d.arrive_t)) {
-          d.arrive_t = (uint32_t)std::min<uint64_t>(target_arr, (uint64_t)INF32 - 1u);
-        }
-        if (target_t > d.t) {
-          fabric_extra_lat_cycles_ += (target_t - (uint64_t)d.t);
-          d.t = (uint32_t)std::min<uint64_t>(target_t, (uint64_t)INF32 - 1u);
-          fabric_stalled_++;
-        }
+      // Single-model TopologyFabric path (in-core xGMI is unconditionally disabled):
+      // CpuBackend skips ST_LINK/xGMI delay and runs remote IC/HBM queueing in parallel with
+      // TopologyFabric wire queueing. Pipeline the two streaming stages while preserving full
+      // single-request RTT (local NoC + remote IC/HBM + return fabric/NoC) and NUNA hops/queueing.
+      const uint64_t mem_ovh = (d.t > submit_t) ? ((uint64_t)d.t - submit_t) : 0ull;
+      const uint64_t arr_ovh = (d.arrive_t > submit_t) ? ((uint64_t)d.arrive_t - submit_t) : 0ull;
+      const uint64_t base_arr_lat = (uint64_t)std::max(0, c_.l1_lat + c_.noc_lat + c_.l2_lat + c_.fabric_lat + c_.ic_lat);
+      const uint64_t base_mem_lat =
+          base_arr_lat + (uint64_t)std::max(0, c_.fabric_lat + c_.noc_lat) +
+          ((d.level >= 4) ? (uint64_t)c_.hbm_min() : 0ull);
+      const uint64_t single_arr_svc = std::min<uint64_t>(arr_ovh, base_arr_lat);
+      const uint64_t single_mem_svc = std::min<uint64_t>(mem_ovh, base_mem_lat);
+      const uint64_t fab_lat = (fd > submit_t) ? (fd - submit_t) : 0ull;
+      const uint64_t min_prop = std::min<uint64_t>(
+          fab_lat, (uint64_t)std::max(0, c_.xgmi_prop_lat) + nuna_total_pen);
+      const uint64_t target_arr = std::max<uint64_t>(fd + single_arr_svc, (uint64_t)d.arrive_t + min_prop);
+      const uint64_t target_t = std::max<uint64_t>(fd + single_mem_svc, (uint64_t)d.t + min_prop);
+      if (target_arr > 0ull) {
+        d.arrive_t = (uint32_t)std::min<uint64_t>(target_arr, (uint64_t)INF32 - 1u);
+      }
+      if (target_t > d.t) {
+        fabric_extra_lat_cycles_ += (target_t - (uint64_t)d.t);
+        d.t = (uint32_t)std::min<uint64_t>(target_t, (uint64_t)INF32 - 1u);
+        fabric_stalled_++;
       }
     }
   }
@@ -957,7 +849,6 @@ class FabricFeedbackBackend : public IMemBackend {
     const size_t i99 = std::min(tmp.size() - 1, (size_t)((double)tmp.size() * 0.99));
     p99 = tmp[i99];
   }
-  const CycleFabric& fabric() const { return fabric_; }
   const std::vector<GpuFabricCounters>* gpu_fabric_counters() const override { return &gpu_fab_; }
   std::vector<FabricTimeBucket> build_time_buckets(uint32_t total_cycles, int n_buckets = 24) const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -1087,7 +978,6 @@ class FabricFeedbackBackend : public IMemBackend {
   Config c_;
   std::unique_ptr<IMemBackend> inner_;
   SharedCycleClock* clock_;
-  CycleFabric fabric_;
   TopologyFabric* topo_ = nullptr;
   mutable std::mutex mu_;  // guards req_info_ / atomic_meta_ / fabric state across parallel windows
   std::unordered_map<uint64_t, ReqInfo> req_info_;       // gseq -> remote request info

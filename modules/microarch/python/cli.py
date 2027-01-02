@@ -43,6 +43,7 @@ def main(argv=None) -> int:
     ap.add_argument("--fabric-topology-arch", default="", help="Auto-build SystemTopology fabric_routes.json for this GPU arch (e.g. mi355x)")
     ap.add_argument("--fabric-topology-gpus", type=int, default=8, help="GPU count for auto-built fabric_routes.json")
     ap.add_argument("--fabric-gpus-per-node", type=int, default=8, help="GPUs per node for auto-built fabric_routes.json")
+    ap.add_argument("--no-fabric-topology", action="store_true", help="Disable automatic --fabric-topology routing for multi-GPU runs")
     ap.add_argument("--htr-memio-out", default="", help="Optional JSON path to write htr_memio_bridge coherence/atomic analysis")
     ap.add_argument("--extra", nargs=argparse.REMAINDER, default=[], help="Extra flags forwarded to C++ binary")
     ap.add_argument("--out", default="", help="Write MicroarchMetrics JSON to this path")
@@ -55,21 +56,40 @@ def main(argv=None) -> int:
     if extra_args and extra_args[0] == "--":
         extra_args = extra_args[1:]
 
+    extra_gpus = 0
+    for idx, tok in enumerate(extra_args):
+        if tok == "--gpus" and idx + 1 < len(extra_args):
+            try:
+                extra_gpus = int(extra_args[idx + 1])
+            except ValueError:
+                pass
+    is_multi_gpu_arch = "-8g" in str(args.arch).lower()
+    auto_topo = (not args.no_fabric_topology) and (
+        bool(args.fabric_topology_arch) or is_multi_gpu_arch or extra_gpus > 1
+    )
+
     topo = None
-    if args.fabric_topology_arch:
+    if auto_topo and "--fabric-topology" not in extra_args:
         from contracts import build_system_topology
         from modules.microarch.python.fabric_topology import write_fabric_topology
+        topo_arch = str(args.fabric_topology_arch or "").strip().lower()
+        if not topo_arch:
+            inferred_arch = str(args.arch).split("-")[0].lower()
+            topo_arch = inferred_arch if inferred_arch in ("mi300x", "mi325x", "mi350x", "mi355x", "h100", "h200", "b200") else "mi300x"
+        topo_gpus = int(args.fabric_topology_gpus) if args.fabric_topology_arch else (
+            extra_gpus if extra_gpus > 1 else (8 if is_multi_gpu_arch else max(1, int(args.fabric_topology_gpus)))
+        )
+        topo_gpus = max(2, topo_gpus)
         topo = build_system_topology(
-            args.fabric_topology_arch,
-            gpus=max(1, int(args.fabric_topology_gpus)),
-            gpus_per_node=max(1, int(args.fabric_gpus_per_node)),
+            topo_arch,
+            gpus=topo_gpus,
+            gpus_per_node=min(topo_gpus, max(1, int(args.fabric_gpus_per_node))),
         )
         out_dir = os.path.dirname(os.path.abspath(args.out)) if args.out else os.getcwd()
         os.makedirs(out_dir, exist_ok=True)
         routes_path = os.path.join(out_dir, "fabric_routes.json")
         write_fabric_topology(routes_path, topo)
-        if "--fabric-topology" not in extra_args:
-            extra_args = ["--fabric-topology", routes_path] + extra_args
+        extra_args = ["--fabric-topology", routes_path] + extra_args
 
     runner = MicroarchRunner(
         bin_path=args.bin,

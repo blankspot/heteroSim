@@ -1119,14 +1119,31 @@ def test_io_followup_round3_cycle_scoreboard_coherence_queue_model_autotune_dcqc
         base_args = [cpp_bin, "--arch", "mi300x", "--gpus", "2", "--xcds", "1", "--cus", "2",
                      "--waves", "1", "--backend", "cpu", "--workload", "gemm", "--remote", "5",
                      "--window", "5000"]
-        p0 = subprocess.run(base_args + ["--fabric-feedback", "5,2.0,512,128"],
-                            capture_output=True, text=True, timeout=180)
-        p1 = subprocess.run(base_args, capture_output=True, text=True, timeout=180)
+        with tempfile.TemporaryDirectory() as td_fb:
+            routes_fb = os.path.join(td_fb, "constrained_routes.json")
+            with open(routes_fb, "w", encoding="utf-8") as rf:
+                json.dump({
+                    "schema_version": "hsim.fabric_topology.v1",
+                    "params": {"dcqcn": False, "pfc": False, "qos_vc_isolation": True},
+                    "links": [
+                        {"id": "xgmi:0-1", "kind": "xgmi", "bw_gbps": 5.0, "latency_us": 2.0,
+                         "credit_bytes": 512, "mtu_bytes": 128},
+                        {"id": "xgmi:1-0", "kind": "xgmi", "bw_gbps": 5.0, "latency_us": 2.0,
+                         "credit_bytes": 512, "mtu_bytes": 128},
+                    ],
+                    "routes": [
+                        {"src_gpu": 0, "dst_gpu": 1, "hops": ["xgmi:0-1"]},
+                        {"src_gpu": 1, "dst_gpu": 0, "hops": ["xgmi:1-0"]},
+                    ],
+                }, rf)
+            p0 = subprocess.run(base_args + ["--fabric-topology", routes_fb],
+                                capture_output=True, text=True, timeout=180)
+            p1 = subprocess.run(base_args, capture_output=True, text=True, timeout=180)
         assert p0.returncode == 0 and p1.returncode == 0
         out0, out1 = p0.stdout, p1.stdout
-        assert "[FabricFeedback]" in out0 and "stalled 16" in out0
+        assert "[FabricTopology]" in out0 and "stalled 16" in out0
         assert "credit_stall_cycles=0" not in out0
-        assert "scoreboard_stall_cycles=0" not in out0
+        assert "fabric_extra_lat_cycles=0" not in out0
         cyc_fb = int(out0.split("sim cycles ")[1].split(" ")[0])
         cyc_base = int(out1.split("sim cycles ")[1].split(" ")[0])
         assert cyc_fb > cyc_base

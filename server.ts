@@ -1960,7 +1960,7 @@ async function createServer() {
     ]);
     const ioAlgo = ALLOWED_IO_ALGOS.has(String(body.io_algo)) ? String(body.io_algo) : 'auto';
     const enableCosim = Boolean(body.enable_cosim);
-    const fabricTopology = Boolean(body.fabric_topology);
+    const fabricTopology = body.fabric_topology !== false;
     const l2WarmResidency = body.l2_warm_residency !== false;
     const multiStreamOverlap = body.multi_stream_overlap !== false;
     const addrstreamPath = sanitizeSafeText(body.addrstream_path, 256);
@@ -3381,7 +3381,10 @@ async function createServer() {
     const calFile = sanitizeSafeText(body.cal_file, 256);
     const noCal = Boolean(body.no_cal);
     const compareModes = Boolean(body.compare_modes);
-    const fabricTopoEnabled = Boolean(body.fabric_topology_enabled);
+    const fabricTopoEnabled =
+      body.fabric_topology_enabled !== undefined
+        ? Boolean(body.fabric_topology_enabled)
+        : arch.endsWith('-8g') || tracePreset !== 'none';
     const fabricTopoArch = ALLOWED_GPUS.has(String(body.fabric_topology_arch))
       ? String(body.fabric_topology_arch)
       : 'mi355x';

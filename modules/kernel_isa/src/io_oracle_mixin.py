@@ -234,7 +234,7 @@ class L2IoCoSimMixin:
         io_mode: str = "scalar",
         io_algo: str = "auto",
         enable_cosim: bool = False,
-        fabric_topology: bool = False,
+        fabric_topology: bool = True,
         system_topology: Any = None,
         arch_override_json: str = "",
         addrstream_path: str = "",

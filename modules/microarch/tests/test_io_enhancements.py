@@ -577,6 +577,11 @@ class TestCppIoEnhancements(unittest.TestCase):
                     "  WAITCNT 0 -1\n  EXIT\nENDWAVE\nENDWG\n"
                 )
 
+            routes_2g = os.path.join(td, "routes_2g.json")
+            write_fabric_topology(routes_2g, build_system_topology("mi300x", gpus=2, gpus_per_node=2))
+            routes_8g = os.path.join(td, "routes_8g.json")
+            write_fabric_topology(routes_8g, build_system_topology("mi300x", gpus=8, gpus_per_node=8))
+
             k0_p = os.path.join(td, "k0.htr")
             k1_p = os.path.join(td, "k1.htr")
             with open(k0_p, "w", encoding="utf-8") as f:
@@ -596,7 +601,7 @@ class TestCppIoEnhancements(unittest.TestCase):
             proc = subprocess.run([
                 BIN, "--arch", "mi300x-hf", "--fidelity", "cycle",
                 "--gpus", "2", "--xcds", "2", "--cus", "4",
-                "--fabric-feedback", "64,0.1,16384,4096",
+                "--fabric-topology", routes_2g,
                 "--nuna-iods", "4", "--nuna-port-hash", "2", "--nuna-iod-queue", "1",
                 "--remote-lat-stats", "1",
                 "--lockstep-manifest", man_p, "--lockstep-out", out_p,
@@ -611,16 +616,26 @@ class TestCppIoEnhancements(unittest.TestCase):
             self.assertGreaterEqual(k1_g0["first_io_cycle"], k1_g0["start_cycle"])
             self.assertGreater(k1_g0["first_io_cycle"], k0_g0["first_io_cycle"])
 
-            # 2) Single-run stdout prints renamed fabric_extra_lat_cycles (not legacy scoreboard_stall_cycles)
+            # 2) Single-run stdout prints [FabricTopology] and fabric_extra_lat_cycles;
+            #    passing --xgmi 1 alongside --fabric-topology warns and disables legacy in-core xGMI;
+            #    removed legacy --fabric-feedback flag is rejected.
             proc_single = subprocess.run([
                 BIN, "--arch", "mi300x-hf", "--fidelity", "cycle",
                 "--gpus", "2", "--xcds", "2", "--cus", "4",
-                "--fabric-feedback", "64,0.1,16384,4096",
+                "--fabric-topology", routes_2g, "--xgmi", "1",
                 "--nuna-iods", "4", "--nuna-port-hash", "2", "--nuna-iod-queue", "1",
                 "--remote-lat-stats", "1", "--trace", k0_p,
             ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
             self.assertEqual(proc_single.returncode, 0, proc_single.stderr)
+            self.assertIn("[FabricTopology]", proc_single.stdout)
             self.assertIn("fabric_extra_lat_cycles", proc_single.stdout)
+            self.assertIn("overrides --xgmi 1", proc_single.stderr)
+
+            proc_legacy = subprocess.run([
+                BIN, "--arch", "mi300x-hf", "--gpus", "2",
+                "--fabric-feedback", "64,0.1,16384,4096", "--trace", k0_p,
+            ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            self.assertNotEqual(proc_legacy.returncode, 0)
 
             # 3) 8-GPU 4-IOD MI300X physical link asymmetry (IOD0..2=2 links, IOD3=1 link):
             #    burst traffic to peer 7 (mapped to IOD 3, 1 link) queues longer than to peer 1 (IOD 0, 2 links).
@@ -640,7 +655,7 @@ class TestCppIoEnhancements(unittest.TestCase):
                 pr = subprocess.run([
                     BIN, "--arch", "mi300x-hf", "--fidelity", "cycle",
                     "--gpus", "8", "--xcds", "2", "--cus", "4",
-                    "--fabric-feedback", "64,0.1,16384,4096",
+                    "--fabric-topology", routes_8g,
                     "--nuna-iods", "4", "--nuna-port-hash", "2", "--nuna-iod-queue", "1",
                     "--remote-lat-stats", "1",
                     "--lockstep-manifest", mp, "--lockstep-out", op,

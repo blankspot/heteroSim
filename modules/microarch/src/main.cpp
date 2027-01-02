@@ -499,28 +499,6 @@ static void print_trace_header(const TraceHeader& hdr) {
               hdr.grid, hdr.block, hdr.k_tile_scale, hdr.regions.size());
 }
 
-// Parse `--fabric-feedback <bw_gbps>,<latency_us>,<credit_bytes>,<mtu_bytes>` with validation
-// (review M-6: the previous code ignored sscanf failures and parsed the spec twice).
-static bool parse_fabric_spec(const std::string& spec, CycleFabricConfig& fc, std::string& err) {
-  double bw = 0.0, lat = 0.0;
-  long long credit = 0;
-  int mtu = 0;
-  const int n = std::sscanf(spec.c_str(), "%lf,%lf,%lld,%d", &bw, &lat, &credit, &mtu);
-  if (n != 4) {
-    err = "expected <bw_gbps>,<latency_us>,<credit_bytes>,<mtu_bytes>";
-    return false;
-  }
-  if (!(bw > 0.0) || !(lat >= 0.0) || credit < 0 || mtu <= 0) {
-    err = "require bw_gbps > 0, latency_us >= 0, credit_bytes >= 0, mtu_bytes > 0";
-    return false;
-  }
-  fc.bw_gbps = bw;
-  fc.latency_us = lat;
-  fc.credit_bytes = credit;
-  fc.mtu_bytes = mtu;
-  return true;
-}
-
 static std::vector<Sim::TilePlan> g_routing_plan;
 static bool load_routing_plan(const std::string& path, std::string& err) {
   std::ifstream ifs(path);
@@ -1814,10 +1792,10 @@ static int run_cli(int argc, char** argv) {
   std::string backend = "cpu", bench, workload = "attn", trace_path, addr_trace_path, cal_file, arch_override_json;
   std::string io_stream_path, io_out_path, io_fidelity = "flow";
   long long io_max_packets = -1;
-  std::string cosim_stream_path, cosim_out_path, fabric_spec, fabric_topology_path, signal_events_path, routing_plan_path;
+  std::string cosim_stream_path, cosim_out_path, fabric_topology_path, signal_events_path, routing_plan_path;
   std::string lockstep_manifest_path, lockstep_out_path, timeline_out_path, compile_htrb_path;
   int fabric_dcqcn = -1, fabric_pfc = -1, fabric_qos = -1;
-  bool xgmi_explicit = false, gpus_explicit = false;
+  bool xgmi_explicit_on = false, gpus_explicit = false;
   bool est_4060 = false, no_cal = false;
   SchedPolicy pol = SchedPolicy::GTO;
   MoeParams mp;
@@ -1856,10 +1834,9 @@ static int run_cli(int argc, char** argv) {
       "  --lockstep-manifest <j>   Run arbitrary N-GPU cross-layer continuous lockstep manifest\n"
       "  --lockstep-out <json>     Output path for lockstep multi-kernel per-GPU JSON report\n"
       "  --timeline-out <json>     Output path for real hardware-timer timeline JSON (hsim.hw_timeline.v1)\n"
-      "  --fabric-feedback <bw_gbps>,<lat_us>,<credit_bytes>,<mtu>  Feed cycle-exact packet/credit\n"
-      "                            fabric completion cycles into the kernel memory scoreboard\n"
       "  --fabric-topology <json>  Route remote LD/ST/ATOMIC through a SystemTopology-derived route table\n"
-      "                            (per (src,dst) xGMI / PCIe-NIC-Leaf-Spine hops, credit/ECN/DCQCN/PFC)\n"
+      "                            (per (src,dst) xGMI / PCIe-NIC-Leaf-Spine hops, credit/ECN/DCQCN/PFC;\n"
+      "                             automatically disables legacy in-core xGMI link model)\n"
       "  --fabric-dcqcn <0|1>      Override DCQCN in --fabric-topology params\n"
       "  --fabric-pfc <0|1>        Override PFC in --fabric-topology params\n"
       "  --qos-vc-isolation <0|1>  Override QoS VC isolation (VC0=lat, VC1=bulk) in --fabric-topology\n"
@@ -2025,7 +2002,7 @@ static int run_cli(int argc, char** argv) {
     else if (k == "--icxiod") c.ic_xiod_cycles = v;
     else if (k == "--tdp") c.tdp_watts = std::atof(vs.c_str());
     else if (k == "--launch-cyc") c.launch_cyc = v;
-    else if (k == "--xgmi") { c.xgmi_en = v; xgmi_explicit = true; }
+    else if (k == "--xgmi") { c.xgmi_en = v; xgmi_explicit_on = (v != 0); }
     else if (k == "--xgmi-gbs") c.xgmi_raw_gbs = std::atof(vs.c_str());
     else if (k == "--xgmi-lat") c.xgmi_prop_lat = v;
     else if (k == "--xgmi-credits") c.xgmi_credits = v;
@@ -2074,7 +2051,6 @@ static int run_cli(int argc, char** argv) {
     else if (k == "--lockstep-manifest") lockstep_manifest_path = vs;
     else if (k == "--lockstep-out") lockstep_out_path = vs;
     else if (k == "--timeline-out") timeline_out_path = vs;
-    else if (k == "--fabric-feedback") fabric_spec = vs;
     else if (k == "--fabric-topology") fabric_topology_path = vs;
     else if (k == "--fabric-dcqcn") fabric_dcqcn = v;
     else if (k == "--fabric-pfc") fabric_pfc = v;
@@ -2464,16 +2440,8 @@ static int run_cli(int argc, char** argv) {
 
   Stats cpu_s;
   bool have_cpu = false;
-  CycleFabricConfig fc;
-  const bool fabric_on = !fabric_spec.empty() || !fabric_topology_path.empty();
+  const bool fabric_on = !fabric_topology_path.empty();
   std::unique_ptr<TopologyFabric> topo_fabric;
-  if (!fabric_spec.empty()) {
-    std::string ferr;
-    if (!parse_fabric_spec(fabric_spec, fc, ferr)) {
-      std::fprintf(stderr, "ERROR: invalid --fabric-feedback %s: %s\n", fabric_spec.c_str(), ferr.c_str());
-      return 1;
-    }
-  }
   SharedCycleClock sclk;
   if (fabric_on) {
     sclk.freq_ghz = c.freq_ghz;
@@ -2497,14 +2465,16 @@ static int run_cli(int argc, char** argv) {
                 fabric_topology_path.c_str(), (int)topo_fabric->params().dcqcn,
                 (int)topo_fabric->params().pfc);
     c.fabric_topo_en = 1;
-    // The route table already evaluates the per-(src,dst) xGMI / PCIe-NIC-Leaf-Spine hops, so the
-    // in-core aggregate xGMI link model would double count them.  Keep both only on explicit request.
-    if (!xgmi_explicit && c.xgmi_en) {
-      c.xgmi_en = 0;
-      std::printf("note: --fabric-topology disabled the in-core xGMI link model (pass --xgmi 1 to keep both)\n");
+    // TopologyFabric evaluates per-(src,dst) xGMI / PCIe-NIC-Leaf-Spine hops and NUNA IOD queueing;
+    // unconditionally disable legacy in-core aggregate xGMI link model to prevent double-counting.
+    if (xgmi_explicit_on) {
+      std::fprintf(stderr, "warning: --fabric-topology overrides --xgmi 1 (disabling legacy in-core xGMI to avoid double-counting)\n");
+    } else if (c.xgmi_en) {
+      std::printf("note: --fabric-topology disabled the legacy in-core xGMI link model\n");
     }
+    c.xgmi_en = 0;
     c_sim.fabric_topo_en = c.fabric_topo_en;
-    c_sim.xgmi_en = c.xgmi_en;
+    c_sim.xgmi_en = 0;
   }
   if (!signal_events_path.empty()) {
     std::string serr;
@@ -2526,87 +2496,72 @@ static int run_cli(int argc, char** argv) {
     std::unique_ptr<IMemBackend> be;
     if (fabric_on) {
       auto fb = std::unique_ptr<FabricFeedbackBackend>(new FabricFeedbackBackend(
-          c_sim, make_cpu_backend(c_sim), g_shared_clock, fc));
-      if (topo_fabric) fb->set_topology_fabric(topo_fabric.get());
+          c_sim, make_cpu_backend(c_sim), g_shared_clock, topo_fabric.get()));
       g_fabric_backend = fb.get();
       be = std::move(fb);
     } else {
       be = make_cpu_backend(c_sim);
     }
     cpu_s = run_backend(be.get());
-    if (g_fabric_backend) {
-      if (topo_fabric) {
-        std::printf("  [FabricTopology] routes=%zu remote reqs=%llu (stalled %llu) | packets=%llu tx_bytes=%llu | "
-                    "credit_stall_cycles=%llu queue_cycles=%llu | ecn_marks=%llu cnp=%llu pfc_frames=%llu pfc_pause_cycles=%llu | "
-                    "unrouted=%llu | fabric_extra_lat_cycles=%llu | fabric_makespan_cycle=%llu (shared clock cycle=%llu)\n",
-                    topo_fabric->route_count(),
-                    (unsigned long long)g_fabric_backend->fabric_requests(),
-                    (unsigned long long)g_fabric_backend->fabric_stalled(),
-                    (unsigned long long)topo_fabric->packets(), (unsigned long long)topo_fabric->tx_bytes(),
-                    (unsigned long long)topo_fabric->credit_stall_cycles(),
-                    (unsigned long long)topo_fabric->queue_cycles(),
-                    (unsigned long long)topo_fabric->ecn_marks(), (unsigned long long)topo_fabric->cnp_sent(),
-                    (unsigned long long)topo_fabric->pfc_frames(),
-                    (unsigned long long)topo_fabric->pfc_pause_cycles(),
-                    (unsigned long long)topo_fabric->unrouted(),
-                    (unsigned long long)g_fabric_backend->fabric_extra_lat_cycles(),
-                    (unsigned long long)topo_fabric->last_completion_cycle(),
-                    (unsigned long long)(g_shared_clock ? g_shared_clock->now() : 0));
-        if (topo_fabric->atomic_reqs() > 0)
-          std::printf("  [FabricAtomic] if_atomic_reqs=%llu serialize_cycles=%llu exec_cycles=%llu\n",
-                      (unsigned long long)topo_fabric->atomic_reqs(),
-                      (unsigned long long)topo_fabric->atomic_serialize_cycles(),
-                      (unsigned long long)topo_fabric->atomic_exec_cycles());
-        if (topo_fabric->vc0_queue_cycles() > 0 || topo_fabric->vc1_queue_cycles() > 0)
-          std::printf("  [FabricQoS] isolation=%d vc0_queue_cycles=%llu vc1_queue_cycles=%llu\n",
-                      (int)topo_fabric->params().qos_vc_isolation,
-                      (unsigned long long)topo_fabric->vc0_queue_cycles(),
-                      (unsigned long long)topo_fabric->vc1_queue_cycles());
-        if (c.nuna_iods > 1)
-          std::printf("  [NunaStats] iods=%d hash=%d nps=%d local=%llu cross=%llu hop_cycles=%llu\n",
-                      c.nuna_iods, c.nuna_port_hash, c.nuna_nps,
-                      (unsigned long long)g_fabric_backend->nuna_local_iod_reqs(),
-                      (unsigned long long)g_fabric_backend->nuna_cross_iod_reqs(),
-                      (unsigned long long)g_fabric_backend->nuna_hop_cycles());
-        if (c.remote_lat_stats) {
-          uint64_t rc = 0, rp50 = 0, rp99 = 0, rmin = 0, rmax = 0;
-          g_fabric_backend->compute_remote_lat_summary(rc, rp50, rp99, rmin, rmax);
-          if (rc > 0) {
-            const double disp = (double)rmax / (double)std::max<uint64_t>(1ull, rmin);
-            std::printf("  [RemoteLatency] count=%llu min=%llu p50=%llu p99=%llu max=%llu dispersion=%.3f\n",
-                        (unsigned long long)rc, (unsigned long long)rmin, (unsigned long long)rp50,
-                        (unsigned long long)rp99, (unsigned long long)rmax, disp);
-          }
+    if (g_fabric_backend && topo_fabric) {
+      std::printf("  [FabricTopology] routes=%zu remote reqs=%llu (stalled %llu) | packets=%llu tx_bytes=%llu | "
+                  "credit_stall_cycles=%llu queue_cycles=%llu | ecn_marks=%llu cnp=%llu pfc_frames=%llu pfc_pause_cycles=%llu | "
+                  "unrouted=%llu | fabric_extra_lat_cycles=%llu | fabric_makespan_cycle=%llu (shared clock cycle=%llu)\n",
+                  topo_fabric->route_count(),
+                  (unsigned long long)g_fabric_backend->fabric_requests(),
+                  (unsigned long long)g_fabric_backend->fabric_stalled(),
+                  (unsigned long long)topo_fabric->packets(), (unsigned long long)topo_fabric->tx_bytes(),
+                  (unsigned long long)topo_fabric->credit_stall_cycles(),
+                  (unsigned long long)topo_fabric->queue_cycles(),
+                  (unsigned long long)topo_fabric->ecn_marks(), (unsigned long long)topo_fabric->cnp_sent(),
+                  (unsigned long long)topo_fabric->pfc_frames(),
+                  (unsigned long long)topo_fabric->pfc_pause_cycles(),
+                  (unsigned long long)topo_fabric->unrouted(),
+                  (unsigned long long)g_fabric_backend->fabric_extra_lat_cycles(),
+                  (unsigned long long)topo_fabric->last_completion_cycle(),
+                  (unsigned long long)(g_shared_clock ? g_shared_clock->now() : 0));
+      if (topo_fabric->atomic_reqs() > 0)
+        std::printf("  [FabricAtomic] if_atomic_reqs=%llu serialize_cycles=%llu exec_cycles=%llu\n",
+                    (unsigned long long)topo_fabric->atomic_reqs(),
+                    (unsigned long long)topo_fabric->atomic_serialize_cycles(),
+                    (unsigned long long)topo_fabric->atomic_exec_cycles());
+      if (topo_fabric->vc0_queue_cycles() > 0 || topo_fabric->vc1_queue_cycles() > 0)
+        std::printf("  [FabricQoS] isolation=%d vc0_queue_cycles=%llu vc1_queue_cycles=%llu\n",
+                    (int)topo_fabric->params().qos_vc_isolation,
+                    (unsigned long long)topo_fabric->vc0_queue_cycles(),
+                    (unsigned long long)topo_fabric->vc1_queue_cycles());
+      if (c.nuna_iods > 1)
+        std::printf("  [NunaStats] iods=%d hash=%d nps=%d local=%llu cross=%llu hop_cycles=%llu\n",
+                    c.nuna_iods, c.nuna_port_hash, c.nuna_nps,
+                    (unsigned long long)g_fabric_backend->nuna_local_iod_reqs(),
+                    (unsigned long long)g_fabric_backend->nuna_cross_iod_reqs(),
+                    (unsigned long long)g_fabric_backend->nuna_hop_cycles());
+      if (c.remote_lat_stats) {
+        uint64_t rc = 0, rp50 = 0, rp99 = 0, rmin = 0, rmax = 0;
+        g_fabric_backend->compute_remote_lat_summary(rc, rp50, rp99, rmin, rmax);
+        if (rc > 0) {
+          const double disp = (double)rmax / (double)std::max<uint64_t>(1ull, rmin);
+          std::printf("  [RemoteLatency] count=%llu min=%llu p50=%llu p99=%llu max=%llu dispersion=%.3f\n",
+                      (unsigned long long)rc, (unsigned long long)rmin, (unsigned long long)rp50,
+                      (unsigned long long)rp99, (unsigned long long)rmax, disp);
         }
-        std::vector<TopologyFabric::LinkView> views = topo_fabric->link_views();
-        std::sort(views.begin(), views.end(),
-                  [](const TopologyFabric::LinkView& a, const TopologyFabric::LinkView& b) {
-                    return a.tx_bytes != b.tx_bytes ? a.tx_bytes > b.tx_bytes : a.id < b.id;
-                  });
-        const size_t top_n = std::min<size_t>(8, views.size());
-        for (size_t i = 0; i < top_n; ++i) {
-          const TopologyFabric::LinkView& v = views[i];
-          if (v.tx_bytes == 0) break;
-          std::printf("  [FabricLink] %s kind=%s bw=%.2fGB/s lat=%.3fus credit=%lld mtu=%d | tx_bytes=%llu pkts=%llu "
-                      "queue_cycles=%llu max_queue=%llu credit_stall=%llu ecn=%llu pfc_frames=%llu pfc_pause=%llu\n",
-                      v.id.c_str(), v.kind.c_str(), v.bw_gbps, v.latency_us, v.credit_bytes, v.mtu_bytes,
-                      (unsigned long long)v.tx_bytes, (unsigned long long)v.packets,
-                      (unsigned long long)v.queue_cycles, (unsigned long long)v.max_queue_cycles,
-                      (unsigned long long)v.credit_stall_cycles, (unsigned long long)v.ecn_marks,
-                      (unsigned long long)v.pfc_frames, (unsigned long long)v.pfc_pause_cycles);
-        }
-      } else {
-        const CycleFabric& f = g_fabric_backend->fabric();
-        std::printf("  [FabricFeedback] remote reqs=%llu (stalled %llu) | packets=%llu tx_bytes=%llu | "
-                    "credit_stall_cycles=%llu queue_cycles=%llu | fabric_extra_lat_cycles=%llu | "
-                    "fabric_makespan_cycle=%llu (shared clock cycle=%llu)\n",
-                    (unsigned long long)g_fabric_backend->fabric_requests(),
-                    (unsigned long long)g_fabric_backend->fabric_stalled(),
-                    (unsigned long long)f.packets(), (unsigned long long)f.tx_bytes(),
-                    (unsigned long long)f.credit_stall_cycles(), (unsigned long long)f.queue_cycles(),
-                    (unsigned long long)g_fabric_backend->fabric_extra_lat_cycles(),
-                    (unsigned long long)f.last_completion_cycle(),
-                    (unsigned long long)(g_shared_clock ? g_shared_clock->now() : 0));
+      }
+      std::vector<TopologyFabric::LinkView> views = topo_fabric->link_views();
+      std::sort(views.begin(), views.end(),
+                [](const TopologyFabric::LinkView& a, const TopologyFabric::LinkView& b) {
+                  return a.tx_bytes != b.tx_bytes ? a.tx_bytes > b.tx_bytes : a.id < b.id;
+                });
+      const size_t top_n = std::min<size_t>(8, views.size());
+      for (size_t i = 0; i < top_n; ++i) {
+        const TopologyFabric::LinkView& v = views[i];
+        if (v.tx_bytes == 0) break;
+        std::printf("  [FabricLink] %s kind=%s bw=%.2fGB/s lat=%.3fus credit=%lld mtu=%d | tx_bytes=%llu pkts=%llu "
+                    "queue_cycles=%llu max_queue=%llu credit_stall=%llu ecn=%llu pfc_frames=%llu pfc_pause=%llu\n",
+                    v.id.c_str(), v.kind.c_str(), v.bw_gbps, v.latency_us, v.credit_bytes, v.mtu_bytes,
+                    (unsigned long long)v.tx_bytes, (unsigned long long)v.packets,
+                    (unsigned long long)v.queue_cycles, (unsigned long long)v.max_queue_cycles,
+                    (unsigned long long)v.credit_stall_cycles, (unsigned long long)v.ecn_marks,
+                    (unsigned long long)v.pfc_frames, (unsigned long long)v.pfc_pause_cycles);
       }
     }
     if (!lockstep_out_path.empty() && !lockstep_kernels.empty()) {

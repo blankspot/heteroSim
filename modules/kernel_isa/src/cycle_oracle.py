@@ -186,7 +186,7 @@ class KernelSimCache(L2IoCoSimMixin):
         all_loops: bool = False,
         strict_monotonic: bool = False,
         unrolled_iters_override=None,
-        fabric_topology: bool = False,
+        fabric_topology: bool = True,
         io_mode: str = "scalar",
         io_algo: str = "auto",
         enable_cosim: bool = False,
