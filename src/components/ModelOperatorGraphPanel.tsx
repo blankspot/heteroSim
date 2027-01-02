@@ -13,6 +13,8 @@ import type {
 } from '../types';
 import {
   computePyTorchDagLayout,
+  enrichOpsWithMultiStreamDag,
+  type MultiStreamOpHint,
   type PyTorchDagNode,
 } from '../utils/frameworkGraphLayout';
 import {
@@ -302,10 +304,40 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
       : currentSection?.key === 'mtp'
         ? 'mtp'
         : phase;
+  const lockstepMatches = useMemo(() => {
+    if (!currentSection) return new Map<number, LockstepDagNodeMatch>();
+    return matchLockstepForDagOps(activeOps, activeLockstepReport, currentSection.key);
+  }, [activeOps, activeLockstepReport, currentSection]);
+
+  const streamEventGraph = useMemo(() => {
+    const seg =
+      frameworkBundle?.stream_event_graph ??
+      (frameworkBundle?.framework_profile?.stream_event_graph as Record<string, unknown> | undefined) ??
+      (frameworkBundle?.framework_features?.stream_event_graph as Record<string, unknown> | undefined) ??
+      null;
+    return seg && typeof seg === 'object' ? seg : null;
+  }, [frameworkBundle]);
+
+  const enrichedOps = useMemo(() => {
+    const hints = new Map<number, MultiStreamOpHint>();
+    lockstepMatches.forEach((m, idx) => {
+      const pk = m.primaryKernel;
+      if (pk) {
+        hints.set(idx, {
+          stream: pk.stream,
+          waitEvents: pk.wait_events,
+          recordEvents: pk.record_events,
+          isFusedInto: m.isFusedInto,
+        });
+      }
+    });
+    return enrichOpsWithMultiStreamDag(activeOps, hints, streamEventGraph);
+  }, [activeOps, lockstepMatches, streamEventGraph]);
+
   const dagLayout = useMemo(
     () =>
       computePyTorchDagLayout(
-        activeOps,
+        enrichedOps,
         l2OpsAll,
         layerIoProbe,
         hasL1,
@@ -313,13 +345,17 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
         kernelStoreMatches,
         kernelLock
       ),
-    [activeOps, l2OpsAll, layerIoProbe, hasL1, effectiveLockPhase, kernelStoreMatches, kernelLock]
+    [enrichedOps, l2OpsAll, layerIoProbe, hasL1, effectiveLockPhase, kernelStoreMatches, kernelLock]
   );
 
-  const lockstepMatches = useMemo(() => {
-    if (!currentSection) return new Map<number, LockstepDagNodeMatch>();
-    return matchLockstepForDagOps(activeOps, activeLockstepReport, currentSection.key);
-  }, [activeOps, activeLockstepReport, currentSection]);
+  const hasAltStreamBranch = useMemo(
+    () =>
+      dagLayout.nodes.some((n) => {
+        const s = (n.stream || '').toLowerCase();
+        return Boolean(s) && s !== 'main' && s !== 'compute_main' && s !== 'default' && s !== 'comm';
+      }),
+    [dagLayout.nodes]
+  );
 
   const lockstepSectionSummary = useMemo(() => {
     if (!currentSection) return null;
@@ -646,6 +682,16 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
                 <span>{CATEGORY_STYLE[cat].label}</span>
               </span>
             ))}
+            {hasAltStreamBranch && (
+              <span className="inline-flex items-center gap-1.5 text-indigo-700 font-mono">
+                <span className="w-3 h-0.5 border-t-2 border-dashed border-indigo-500" />
+                alt_shared 并行流
+                {activeLockstepReport?.concurrent_overlap_us != null &&
+                activeLockstepReport.concurrent_overlap_us > 0.1
+                  ? ` (掩盖 ${fmtNum(activeLockstepReport.concurrent_overlap_us, 1)} μs)`
+                  : ''}
+              </span>
+            )}
             <span className="inline-flex items-center gap-1 text-emerald-700 font-mono">
               <span className="w-2 h-2 rounded-full bg-emerald-500" />
               已绑定 .co
@@ -686,6 +732,17 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
               >
                 <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#d97706" />
               </marker>
+              <marker
+                id="op-dag-arrow-alt"
+                viewBox="0 0 10 10"
+                refX="8.5"
+                refY="5"
+                markerWidth="6"
+                markerHeight="6"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#6366f1" />
+              </marker>
             </defs>
 
             {/* Edges */}
@@ -694,10 +751,22 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
                 key={`${edge.fromId}-${edge.toId}-${idx}`}
                 d={edge.path}
                 fill="none"
-                stroke={edge.isCommEdge ? '#d97706' : '#cbd5e1'}
-                strokeWidth={edge.isCommEdge ? 1.8 : 1.5}
+                stroke={
+                  edge.isAltStreamEdge
+                    ? '#6366f1'
+                    : edge.isCommEdge
+                      ? '#d97706'
+                      : '#cbd5e1'
+                }
+                strokeWidth={edge.isCommEdge || edge.isAltStreamEdge ? 1.8 : 1.5}
                 strokeDasharray={edge.isParallelFork ? '4 3' : undefined}
-                markerEnd={edge.isCommEdge ? 'url(#op-dag-arrow-comm)' : 'url(#op-dag-arrow)'}
+                markerEnd={
+                  edge.isAltStreamEdge
+                    ? 'url(#op-dag-arrow-alt)'
+                    : edge.isCommEdge
+                      ? 'url(#op-dag-arrow-comm)'
+                      : 'url(#op-dag-arrow)'
+                }
               />
             ))}
 
@@ -780,6 +849,33 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
                       fill="#10b981"
                     />
                   )}
+                  {/* Non-main stream badge (`alt_shared` / `comm`) */}
+                  {node.stream &&
+                    node.stream !== 'main' &&
+                    node.stream !== 'compute_main' &&
+                    node.stream !== 'default' && (
+                      <g transform={`translate(${node.width - (hasCo ? 70 : 58)}, 4)`}>
+                        <rect
+                          width={52}
+                          height={13}
+                          rx={3}
+                          fill={node.stream === 'comm' ? '#fef3c7' : '#e0e7ff'}
+                          stroke={node.stream === 'comm' ? '#f59e0b' : '#6366f1'}
+                          strokeWidth={0.7}
+                        />
+                        <text
+                          x={26}
+                          y={9.5}
+                          textAnchor="middle"
+                          fontSize={7.8}
+                          fontWeight={600}
+                          fill={node.stream === 'comm' ? '#92400e' : '#3730a3'}
+                          fontFamily="IBM Plex Mono, monospace"
+                        >
+                          {node.stream.length > 10 ? `${node.stream.slice(0, 9)}…` : node.stream}
+                        </text>
+                      </g>
+                    )}
                   {/* Operator name */}
                   <text
                     x={11}
@@ -789,7 +885,18 @@ export const ModelOperatorGraphPanel: React.FC<ModelOperatorGraphPanelProps> = (
                     fill="#0f172a"
                     fontFamily="IBM Plex Mono, monospace"
                   >
-                    {node.name.length > 20 ? `${node.name.slice(0, 19)}…` : node.name}
+                    {(() => {
+                      const maxChars =
+                        node.stream &&
+                        node.stream !== 'main' &&
+                        node.stream !== 'compute_main' &&
+                        node.stream !== 'default'
+                          ? 13
+                          : 20;
+                      return node.name.length > maxChars
+                        ? `${node.name.slice(0, maxChars - 1)}…`
+                        : node.name;
+                    })()}
                   </text>
                   {/* Latency & cycles (single source of truth from active Lockstep report when matched) */}
                   <text

@@ -655,6 +655,9 @@ async function extractFrameworkBundlePreview(bundlePath: string): Promise<Framew
       model_spec: (raw.model_spec as Record<string, unknown>) ?? {},
       framework_profile: (raw.framework_profile as Record<string, unknown>) ?? {},
       framework_features: (execGraph.framework_features as Record<string, unknown>) ?? {},
+      ...(execGraph.stream_event_graph && typeof execGraph.stream_event_graph === 'object'
+        ? { stream_event_graph: execGraph.stream_event_graph as Record<string, unknown> }
+        : {}),
       hbm_budget: (raw.hbm_budget as FrameworkBundlePreview['hbm_budget']) ?? {
         hbm_usable_gb: 0,
         weights_per_gpu_gb: 0,

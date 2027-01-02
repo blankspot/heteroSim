@@ -5,6 +5,8 @@ import {
   buildCudaHipGraphDiagram,
   buildModelArchitectureDiagram,
   computePyTorchDagLayout,
+  enrichOpsWithMultiStreamDag,
+  type MultiStreamOpHint,
 } from './frameworkGraphLayout';
 
 const SAMPLE_OPS: FrameworkBundleOpPreview[] = [
@@ -406,3 +408,84 @@ test('computePyTorchDagLayout reads KernelLockTable directly including ordered m
   assert.equal(pfMla.refs.cfgCoFile, 'fwd_hd192x128_bf16_rtz.co');
   assert.equal(pfMla.refs.lockedKernels?.length, 1);
 });
+
+test('enrichOpsWithMultiStreamDag forks shared_expert onto alt_shared lane in parallel with routed MoE and joins at torch_add_', () => {
+  // Exact symbolic-trace flat order from SGLang DeepSeek-R1 moe_layer_ops (no deps, no stream)
+  const flatOps: FrameworkBundleOpPreview[] = [
+    { name: 'post_attn_rmsnorm', op_type: 'rmsnorm' },
+    { name: 'moe_router_gemm', op_type: 'gemm' },
+    { name: 'gate_up_proj_fp8_quant', op_type: 'fp8_quant' },
+    { name: 'shared_expert_gate_up_proj', op_type: 'gemm' },
+    { name: 'shared_expert_act_swiglu', op_type: 'swiglu' },
+    { name: 'down_proj_fp8_quant', op_type: 'fp8_quant' },
+    { name: 'shared_expert_down_proj', op_type: 'gemm' },
+    { name: 'aiter_biased_grouped_topk', op_type: 'topk' },
+    { name: 'experts_fp8_quant', op_type: 'fp8_quant' },
+    { name: 'mori_ep_dispatch_a2a', op_type: 'comm_ep_dispatch' },
+    { name: 'aiter_fmoe_fp8_stage1', op_type: 'fmoe' },
+    { name: 'aiter_fmoe_fp8_stage2', op_type: 'fmoe_s2' },
+    { name: 'mori_ep_combine_a2a', op_type: 'comm_ep_combine' },
+    { name: 'torch_add_', op_type: 'elemwise_add' },
+  ];
+
+  // Case 1: Enrichment via stream_event_graph alone (no lockstep report yet)
+  const seg = {
+    streams: [{ name: 'main' }, { name: 'comm' }, { name: 'alt_shared' }],
+    overlap_summary: { shared_expert_alt_stream: true },
+  };
+  const enriched = enrichOpsWithMultiStreamDag(flatOps, null, seg);
+  const layout = computePyTorchDagLayout(enriched, [], null, true);
+
+  const byName = new Map(layout.nodes.map((n) => [n.name, n]));
+  const fork = byName.get('post_attn_rmsnorm')!;
+  const router = byName.get('moe_router_gemm')!;
+  const shQuant = byName.get('gate_up_proj_fp8_quant')!;
+  const shGu = byName.get('shared_expert_gate_up_proj')!;
+  const topk = byName.get('aiter_biased_grouped_topk')!;
+  const shDown = byName.get('shared_expert_down_proj')!;
+  const combine = byName.get('mori_ep_combine_a2a')!;
+  const join = byName.get('torch_add_')!;
+
+  // Both branches start at depth = fork.layer + 1 on distinct, non-crossing lanes
+  assert.equal(router.layer, fork.layer + 1);
+  assert.equal(shQuant.layer, fork.layer + 1);
+  assert.equal(router.lane, 0);
+  assert.equal(shQuant.lane, 1);
+  assert.equal(topk.layer, router.layer + 1);
+  assert.equal(shGu.layer, shQuant.layer + 1);
+  // Lane stability: routed branch stays on lane 0, alt_shared stays on lane 1 (no wire crossings!)
+  assert.equal(topk.lane, 0);
+  assert.equal(shGu.lane, 1);
+  assert.equal(shDown.stream, 'alt_shared');
+  assert.equal(combine.stream, 'comm');
+  // Join node waits on BOTH combine and shared_expert_down_proj
+  assert.deepEqual(join.deps, [combine.id, shDown.id]);
+  assert.equal(join.layer, combine.layer + 1);
+
+  // Case 2: Enrichment via lockstep stream hints (matches completed runs on disk)
+  const hints = new Map<number, MultiStreamOpHint>([
+    [0, { stream: 'main' }],
+    [1, { stream: 'main' }],
+    [2, { stream: 'alt_shared' }],
+    [3, { stream: 'alt_shared' }],
+    [4, { stream: 'alt_shared' }],
+    [5, { stream: 'alt_shared' }],
+    [6, { stream: 'alt_shared' }],
+    [7, { stream: 'main' }],
+    [8, { stream: 'main' }],
+    [9, { stream: 'comm' }],
+    [10, { stream: 'main' }],
+    [11, { stream: 'main', isFusedInto: 'aiter_fmoe_fp8_stage1' }],
+    [12, { stream: 'comm' }],
+    [13, { stream: 'main' }],
+  ]);
+  const enrichedFromLs = enrichOpsWithMultiStreamDag(flatOps, hints, null);
+  const layoutLs = computePyTorchDagLayout(enrichedFromLs, [], null, true);
+  const shGuLs = layoutLs.nodes.find((n) => n.name === 'shared_expert_gate_up_proj')!;
+  const topkLs = layoutLs.nodes.find((n) => n.name === 'aiter_biased_grouped_topk')!;
+  assert.equal(shGuLs.stream, 'alt_shared');
+  assert.equal(shGuLs.layer, topkLs.layer);
+  assert.equal(shGuLs.lane, 1);
+  assert.equal(topkLs.lane, 0);
+});
+

@@ -1056,6 +1056,7 @@ export interface FrameworkBundlePreview {
   model_spec: Record<string, unknown>;
   framework_profile: Record<string, unknown>;
   framework_features?: Record<string, unknown>;
+  stream_event_graph?: Record<string, unknown>;
   hbm_budget: HbmBudget;
   topology: Record<string, unknown>;
   provenance: Record<string, unknown>;
@@ -1289,6 +1290,9 @@ export interface LockstepKernelSummary {
   index: number;
   name: string;
   role: 'compute' | 'comm' | string;
+  stream?: string;
+  wait_events?: string[];
+  record_events?: string[];
   op_type?: string;
   layer_idx?: number;
   layer_kind?: 'dense' | 'moe' | 'tail' | 'mtp' | string;

@@ -768,6 +768,55 @@ class TestPhysicsAndQualityFixes(unittest.TestCase):
                 self.assertLessEqual(wr, 1.12, f"{nm} wireR drifted high: {wr}")
                 self.assertGreaterEqual(bw, 130.0, f"{nm} implied per-rank BW too low: {bw} GB/s")
 
+    def test_prefill_fmoe_and_mla_physics_scaling(self) -> None:
+        from modules.kernel_isa.src.lockstep_layer import _resolve_image_op_geometry
+
+        fmoe_op = {
+            "name": "aiter_fmoe_fp8_stage1",
+            "op_type": "fmoe",
+            "params": {"experts_per_gpu": 32, "n_routed": 256, "moe_inter_local": 2048, "H": 7168},
+        }
+        fmoe_co = "/tmp/fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_64x256.co"
+        c512, _, _, wt512 = _resolve_image_op_geometry(
+            fmoe_op, co_path=fmoe_co, batch_tokens=512, hidden_dim=7168, top_k=8,
+            kv_len=10240, elem_b=1, waves_per_cta=2, full_grid=False, fallback_loop_iters=8, phase="prefill",
+        )
+        c2048, _, _, _ = _resolve_image_op_geometry(
+            fmoe_op, co_path=fmoe_co, batch_tokens=2048, hidden_dim=7168, top_k=8,
+            kv_len=10240, elem_b=1, waves_per_cta=2, full_grid=False, fallback_loop_iters=8, phase="prefill",
+        )
+        c8192, _, _, _ = _resolve_image_op_geometry(
+            fmoe_op, co_path=fmoe_co, batch_tokens=8192, hidden_dim=7168, top_k=8,
+            kv_len=8192, elem_b=1, waves_per_cta=2, full_grid=False, fallback_loop_iters=8, phase="prefill",
+        )
+        # EP conservation: M=512->128 tok/exp (2 m_tiles), M=2048->512 (8 m_tiles), M=8192->2048 (32 m_tiles)
+        # Fused g1u1 tiles inter=2048 by 256 -> 8 N-tiles; 32 experts -> 512 / 2048 / 8192 CTAs (exact 4x steps!)
+        self.assertEqual(c512, 512)
+        self.assertEqual(c2048, 2048)
+        self.assertEqual(c8192, 8192)
+        # Fused 1-stage g1u1 loads gate+up+down = 32 * 3 * 2048 * 7168 = 1.409 GB
+        self.assertGreater(wt512, 1300 * 1024 * 1024)
+
+        mla_op = {
+            "name": "mla_core_attention",
+            "op_type": "mla_attn",
+            "params": {"heads_local": 128, "kv_lora": 512, "qk_rope": 64, "kv_bpe": 1.03125},
+        }
+        mla_co = os.path.join(
+            REPO_ROOT, "runs", "image_catalogs",
+            "sglang-rocm_v0.5.19-rocm700-mi30x-20260915_gfx942_2ff42d", "co",
+            "fwd_hd192x128_bf16_rtz.co",
+        )
+        m8192, sim_it, k_sc, _ = _resolve_image_op_geometry(
+            mla_op, co_path=mla_co if os.path.isfile(mla_co) else "/tmp/fwd_hd192x128_bf16_rtz.co",
+            batch_tokens=8192, hidden_dim=7168, top_k=8, kv_len=8192, elem_b=2,
+            waves_per_cta=2, full_grid=False, fallback_loop_iters=8, phase="prefill",
+        )
+        # Full MHA Prefill FMHA: ceil(8192/128) * 128 = 8192 CTAs (NOT 1024), BLOCK_N=128 -> eff_iters=32 -> k_sc=4.0
+        self.assertEqual(m8192, 8192)
+        self.assertEqual(sim_it, 8)
+        self.assertAlmostEqual(k_sc, 4.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

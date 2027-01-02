@@ -1780,10 +1780,10 @@ class TestBackendPolicyAndWholeBinaryPlan(unittest.TestCase):
             fallback_loop_iters=1, phase="prefill",
         )
         # Decode MTP qseqlen2 packs 2 query tokens per sequence CTA: M=128 -> 64 seqs -> 512 CTAs,
-        # M=256 -> 128 seqs -> 1024 CTAs (2x scaling), NOT collapsing to prefill (32 CTAs).
+        # M=256 -> 128 seqs -> 1024 CTAs (2x scaling), distinct from Prefill MHA (ceil(256/128)*128 = 256 CTAs).
         self.assertEqual(c128, 512)
         self.assertEqual(c256, 1024)
-        self.assertEqual(c256_pre, 32)
+        self.assertEqual(c256_pre, 256)
 
     def test_comm_critical_dur_avoids_arrival_skew_double_counting_and_overscaling(self) -> None:
         from modules.kernel_isa.src.lockstep_layer import (

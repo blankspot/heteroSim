@@ -4121,19 +4121,25 @@ def _resolve_image_op_geometry(
         N_dim = H_op if is_s2 else (2 * inter)
         K_dim = inter if is_s2 else H_op
         tok_exp_pairs = max(1, M * max(1, int(top_k)))
-        # Expected active local experts via occupancy approximation
+        # Expected active local experts via occupancy approximation across the EP group:
+        # `EP = n_routed / exp_local` GPUs each dispatch `M * top_k` pairs across `n_routed` experts,
+        # so by conservation this GPU's `exp_local` experts receive `tok_exp_pairs = M * top_k` local pairs.
         n_routed = max(exp_local, int(pr.get("n_routed") or 256))
-        p_miss = (1.0 - 1.0 / float(n_routed)) ** float(tok_exp_pairs)
+        ep_factor = max(1.0, float(n_routed) / float(exp_local))
+        p_miss = (1.0 - 1.0 / float(n_routed)) ** (float(tok_exp_pairs) * ep_factor)
         active_exp = max(1.0, float(exp_local) * (1.0 - p_miss))
-        wt_bytes = int(round(active_exp * float(N_dim) * float(K_dim) * wbpe))
-        # Include M-tiling per active expert (==1 for decode bs<=64, >=2 for prefill chunks M=512..8192)
-        toks_per_active_exp = max(1.0, float(tok_exp_pairs) / max(1.0, active_exp * (float(n_routed) / float(exp_local))))
+        is_fused_gu = ("g1u1" in bn or "subgu" in bn) and (not is_s2)
+        # 1-stage fused `g1u1` streams gate+up+down (`3 * inter * H`) per active expert inside one kernel
+        wt_bytes = int(round(active_exp * float((3 * inter * H_op) if is_fused_gu else (N_dim * K_dim)) * wbpe))
+        # Incoming local token-expert pairs on this GPU divide across `active_exp` local experts (no double EP divide)
+        toks_per_active_exp = max(1.0, float(tok_exp_pairs) / max(1.0, active_exp))
         m_tiles_per_exp = max(1, int(math.ceil(toks_per_active_exp / float(tile_bm))))
+        # Fused `g1u1` computes BOTH gate and up for `tile_bn` intermediate channels inside the same CTA (`inter / tile_bn`)
+        n_tiles_per_exp = max(1, int(math.ceil(float(inter if is_fused_gu else N_dim) / float(tile_bn))))
         raw_ctas = max(
             2,
-            int(math.ceil(active_exp)) * m_tiles_per_exp * max(1, int(math.ceil(N_dim / float(tile_bn)))),
+            int(math.ceil(active_exp)) * m_tiles_per_exp * n_tiles_per_exp,
         )
-        is_fused_gu = ("g1u1" in bn or "subgu" in bn) and (not is_s2)
         if prim_k_per_dst > 0.0:
             # Fused gate+up (`g1u1`) computes 2x MFMA per K element (gate and up projections share K)
             k_per_iter = max(float(tile_bk), prim_k_per_dst / (2.0 if is_fused_gu else 1.0))
@@ -4178,12 +4184,16 @@ def _resolve_image_op_geometry(
         else:
             kv_ws_bytes = int(round(float(n_decode_seqs) * float(max(64, int(kv_len))) * float(kv_lora + qk_rope) * kv_bpe))
         if is_prefill_attn:
-            raw_ctas = max(2, int(math.ceil(float(M) / 128.0)) * max(1, heads // 8))
+            # Decompressed Prefill FMHA (`fwd_hd192x128_bf16_rtz.co`) is full MHA: 1 head × BLOCK_M=128 per CTA
+            raw_ctas = max(2, int(math.ceil(float(M) / 128.0)) * heads)
         else:
             raw_ctas = max(2, n_decode_seqs * max(1, heads // 16))
         norm_outer_k_per_dst = float(geom.get("norm_outer_k_per_dst") or 0.0)
         eff_k_per_dst = max(prim_k_per_dst, norm_outer_k_per_dst)
-        kv_per_iter = max(64.0, eff_k_per_dst) if eff_k_per_dst > 0.0 else 128.0
+        if is_prefill_attn:
+            kv_per_iter = max(128.0, eff_k_per_dst) if eff_k_per_dst > 0.0 else 128.0
+        else:
+            kv_per_iter = max(64.0, eff_k_per_dst) if eff_k_per_dst > 0.0 else 128.0
         eff_kv_iters = max(1.0, eff_kv_len / kv_per_iter)
         if full_grid:
             sim_iters = max(1, min(exh_k_cap, int(round(eff_kv_iters))))
@@ -6046,6 +6056,8 @@ def summarize_lockstep_engine_output(
             "name": str(kmeta.get("name", f"kernel_{k_idx}")),
             "role": role_s,
             "stream": str(k_recs[0].get("stream") if k_recs and k_recs[0].get("stream") else lm.get("stream", "main")),
+            "wait_events": [str(ev) for ev in (lm.get("wait_events") or kmeta.get("wait_events") or []) if str(ev)],
+            "record_events": [str(ev) for ev in (lm.get("record_events") or kmeta.get("record_events") or []) if str(ev)],
             "layer_idx": int(lm.get("layer_idx", 0)) if lm.get("layer_idx") is not None else 0,
             "layer_kind": str(lm.get("layer_kind", "moe")),
             "op_category": str(lm.get("op_category") or _classify_op_step_category(str(lm.get("op_type") or ""), str(kmeta.get("name") or ""), role_s)),
@@ -6415,6 +6427,10 @@ def run_lockstep_layer_simulation(
         meta["layer_idx"] = int(sp.get("layer_idx", 0))
         meta["layer_kind"] = str(sp.get("layer_kind", "moe"))
         meta["stream"] = str(sp.get("stream") or "main")
+        if sp.get("wait_events"):
+            meta["wait_events"] = [str(x) for x in sp["wait_events"]]
+        if sp.get("record_events"):
+            meta["record_events"] = [str(x) for x in sp["record_events"]]
         meta["op_category"] = str(sp.get("op_category") or _classify_op_step_category(str(sp.get("op_type") or ""), str(meta.get("name") or ""), str(meta.get("role") or "compute")))
         meta["co_source_spec"] = str(sp.get("co_source") or meta.get("co_source") or "")
         meta["op_type"] = str(sp.get("op_type") or "")

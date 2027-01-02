@@ -104,6 +104,7 @@ export interface PyTorchDagEdge {
   toId: string;
   isParallelFork: boolean;
   isCommEdge: boolean;
+  isAltStreamEdge?: boolean;
   path: string;
 }
 
@@ -368,6 +369,290 @@ function summarizeParams(op: FrameworkBundleOpPreview): string {
   return parts.slice(0, 3).join(' · ');
 }
 
+export interface MultiStreamOpHint {
+  stream?: string;
+  waitEvents?: readonly string[];
+  recordEvents?: readonly string[];
+  isFusedInto?: string;
+}
+
+function isAltStreamName(stream: string | undefined): boolean {
+  const s = String(stream || '').trim().toLowerCase();
+  return Boolean(s) && s !== 'main' && s !== 'compute_main' && s !== 'default' && s !== 'comm';
+}
+
+function isStreamEventGraphAltSharedEnabled(seg: Record<string, unknown> | null | undefined): boolean {
+  if (!seg || typeof seg !== 'object') return false;
+  const ov = seg.overlap_summary;
+  if (ov && typeof ov === 'object' && Boolean((ov as Record<string, unknown>).shared_expert_alt_stream)) {
+    return true;
+  }
+  if (Boolean(seg.shared_expert_alt_stream)) return true;
+  const streams = seg.streams;
+  if (Array.isArray(streams)) {
+    return streams.some((st) => {
+      const nm = typeof st === 'string' ? st : String((st as Record<string, unknown>)?.name ?? '');
+      return nm.toLowerCase().includes('alt_shared');
+    });
+  }
+  return false;
+}
+
+/**
+ * Enrich flat `image_source_symbolic_exec` operator arrays (which lack `deps`/`stream`)
+ * with true multi-stream fork-join dependencies and stream assignments derived from:
+ *   1. Real C++ lockstep execution (`stream`, `wait_events`, `record_events`), and/or
+ *   2. L4 `stream_event_graph` (`shared_expert_alt_stream: true`).
+ *
+ * Operators that already carry explicit branching `deps` are preserved verbatim.
+ */
+export function enrichOpsWithMultiStreamDag(
+  ops: readonly FrameworkBundleOpPreview[],
+  lockstepHints?: ReadonlyMap<number, MultiStreamOpHint> | null,
+  streamEventGraph?: Record<string, unknown> | null
+): FrameworkBundleOpPreview[] {
+  if (!ops.length) return [];
+
+  const idList = ops.map((op, idx) => op.op_id || `op_${idx}_${op.name}`);
+  const idToIdx = new Map<string, number>();
+  idList.forEach((id, idx) => idToIdx.set(id, idx));
+
+  const hasExplicitBranching = ops.some((op, idx) => {
+    const validDeps = (op.deps ?? []).filter((d) => idToIdx.has(d));
+    if (validDeps.length > 1) return true;
+    if (validDeps.length === 1 && idx > 0 && validDeps[0] !== idList[idx - 1]) return true;
+    return false;
+  });
+
+  // 1. Resolve per-op stream from explicit op.stream -> lockstep kernel stream -> stream_event_graph
+  const resolvedStreams: string[] = ops.map((op, idx) => {
+    if (op.stream && op.stream.trim()) return op.stream.trim();
+    const lsStream = lockstepHints?.get(idx)?.stream;
+    if (lsStream && lsStream.trim()) return lsStream.trim();
+    return '';
+  });
+
+  const hasLockstepAltStream = resolvedStreams.some((s) => isAltStreamName(s));
+  const segAltShared = isStreamEventGraphAltSharedEnabled(streamEventGraph);
+
+  if (!hasLockstepAltStream && segAltShared) {
+    const hasShared = ops.some((o) => String(o.name || '').toLowerCase().includes('shared_expert'));
+    const hasEpComm = ops.some((o) => {
+      const ot = String(o.op_type || '').toLowerCase();
+      const nm = String(o.name || '').toLowerCase();
+      return ot.startsWith('comm_ep_') || nm.includes('mori_ep') || nm.includes('ep_dispatch') || nm.includes('ep_combine');
+    });
+    if (hasShared && hasEpComm) {
+      const sharedIndices: number[] = [];
+      ops.forEach((o, i) => {
+        if (String(o.name || '').toLowerCase().includes('shared_expert')) {
+          sharedIndices.push(i);
+        }
+      });
+      if (sharedIndices.length > 0) {
+        const lo = Math.min(...sharedIndices);
+        const hi = Math.max(...sharedIndices);
+        const sharedSet = new Set<number>(sharedIndices);
+        for (let i = lo; i <= hi; i++) {
+          if (!String(ops[i].op_type || '').toLowerCase().startsWith('comm_')) {
+            sharedSet.add(i);
+          }
+        }
+        if (lo > 0) {
+          const prevNm = String(ops[lo - 1].name || '').toLowerCase();
+          if (prevNm.includes('gate_up') && prevNm.includes('quant')) {
+            sharedSet.add(lo - 1);
+          }
+        }
+        ops.forEach((o, i) => {
+          if (resolvedStreams[i]) return;
+          if (sharedSet.has(i)) {
+            resolvedStreams[i] = 'alt_shared';
+          } else if (String(o.op_type || '').toLowerCase().startsWith('comm_')) {
+            resolvedStreams[i] = 'comm';
+          } else {
+            resolvedStreams[i] = 'main';
+          }
+        });
+      }
+    }
+  }
+
+  // Fill any remaining empty streams when at least one non-main stream was discovered
+  const anyExplicitStream = resolvedStreams.some((s) => Boolean(s));
+  if (anyExplicitStream) {
+    ops.forEach((o, i) => {
+      if (!resolvedStreams[i]) {
+        resolvedStreams[i] = String(o.op_type || '').toLowerCase().startsWith('comm_') ? 'comm' : 'main';
+      }
+    });
+  }
+
+  if (hasExplicitBranching) {
+    return ops.map((op, i) =>
+      resolvedStreams[i] && !op.stream ? { ...op, op_id: idList[i], stream: resolvedStreams[i] } : op
+    );
+  }
+
+  // 2. If lockstep provided explicit wait_events/record_events across streams, reconstruct exact event DAG
+  const eventRecorderIdx = new Map<string, number>();
+  let hasRealEvents = false;
+  if (lockstepHints) {
+    ops.forEach((_op, idx) => {
+      const h = lockstepHints.get(idx);
+      if (!h || h.isFusedInto) return;
+      for (const ev of h.recordEvents ?? []) {
+        if (ev) {
+          eventRecorderIdx.set(ev, idx);
+          hasRealEvents = true;
+        }
+      }
+    });
+  }
+  const hasRealWait =
+    hasRealEvents &&
+    ops.some((_op, idx) => {
+      const h = lockstepHints?.get(idx);
+      if (!h || h.isFusedInto) return false;
+      return (h.waitEvents ?? []).some((ev) => eventRecorderIdx.has(ev));
+    });
+
+  if (hasRealWait && lockstepHints) {
+    const lastOnStream = new Map<string, number>();
+    const newDeps: string[][] = ops.map(() => []);
+    for (let i = 0; i < ops.length; i++) {
+      const st = resolvedStreams[i] || 'main';
+      const h = lockstepHints.get(i);
+      const depSet = new Set<number>();
+      if (h && !h.isFusedInto) {
+        for (const ev of h.waitEvents ?? []) {
+          const recIdx = eventRecorderIdx.get(ev);
+          if (recIdx !== undefined && recIdx < i) {
+            depSet.add(recIdx);
+          }
+        }
+      }
+      const prevSame = lastOnStream.get(st);
+      if (prevSame !== undefined) {
+        // Avoid redundant intra-stream edge if an explicit cross-stream event already connects the fork/join
+        const isFreshAltStart = isAltStreamName(st) && depSet.size > 0;
+        const isPostCombineJoin =
+          st === 'main' &&
+          depSet.size >= 2 &&
+          Array.from(depSet).some((d) => isAltStreamName(resolvedStreams[d]));
+        if (!isFreshAltStart && !isPostCombineJoin) {
+          depSet.add(prevSame);
+        }
+      } else if (depSet.size === 0 && i > 0) {
+        // First op on a secondary stream with no explicit wait falls back to previous op
+        depSet.add(i - 1);
+      }
+      newDeps[i] = Array.from(depSet)
+        .sort((a, b) => a - b)
+        .map((d) => idList[d]);
+      lastOnStream.set(st, i);
+    }
+    return ops.map((op, i) => ({
+      ...op,
+      op_id: idList[i],
+      stream: resolvedStreams[i] || op.stream,
+      deps: newDeps[i],
+    }));
+  }
+
+  // 3. Structural multi-stream fork-join reconstruction when `alt_shared` ops exist alongside routed MoE ops
+  //    (handles completed runs on disk whose lockstep_layer_report has `stream` without `wait_events`).
+  const altSharedIndices: number[] = [];
+  resolvedStreams.forEach((s, i) => {
+    if (isAltStreamName(s)) altSharedIndices.push(i);
+  });
+  if (altSharedIndices.length === 0) {
+    return ops.map((op, i) =>
+      resolvedStreams[i] && !op.stream ? { ...op, op_id: idList[i], stream: resolvedStreams[i] } : op
+    );
+  }
+
+  const altSet = new Set<number>(altSharedIndices);
+  const isRoutedMoEOp = (op: FrameworkBundleOpPreview, idx: number): boolean => {
+    if (altSet.has(idx)) return false;
+    const nm = String(op.name || '').toLowerCase();
+    const ot = String(op.op_type || '').toLowerCase();
+    return (
+      ot.startsWith('comm_ep_') ||
+      ot === 'fmoe' ||
+      ot === 'fmoe_s2' ||
+      ot === 'topk' ||
+      nm.includes('moe_router') ||
+      nm.includes('topk') ||
+      nm.includes('experts_fp8') ||
+      nm.includes('mori_ep') ||
+      nm.includes('ep_dispatch') ||
+      nm.includes('ep_combine') ||
+      nm.includes('fmoe') ||
+      nm.includes('moe_grouped_gemm')
+    );
+  };
+
+  const routedCandidates: number[] = [];
+  ops.forEach((op, i) => {
+    if (isRoutedMoEOp(op, i)) routedCandidates.push(i);
+  });
+  if (routedCandidates.length === 0) {
+    return ops.map((op, i) =>
+      resolvedStreams[i] && !op.stream ? { ...op, op_id: idList[i], stream: resolvedStreams[i] } : op
+    );
+  }
+
+  const routedMin = Math.min(...routedCandidates);
+  const routedMax = Math.max(...routedCandidates);
+  const routedIndices: number[] = [];
+  for (let i = routedMin; i <= routedMax; i++) {
+    if (!altSet.has(i)) routedIndices.push(i);
+  }
+  const routedSet = new Set<number>(routedIndices);
+
+  const moeStart = Math.min(altSharedIndices[0], routedIndices[0]);
+  const moeEnd = Math.max(altSharedIndices[altSharedIndices.length - 1], routedIndices[routedIndices.length - 1]);
+  const forkIdx = moeStart - 1;
+  const joinIdx = moeEnd + 1 < ops.length ? moeEnd + 1 : -1;
+
+  const altPos = new Map<number, number>();
+  altSharedIndices.forEach((opIdx, k) => altPos.set(opIdx, k));
+  const routedPos = new Map<number, number>();
+  routedIndices.forEach((opIdx, k) => routedPos.set(opIdx, k));
+
+  return ops.map((op, i) => {
+    let deps: string[] = [];
+    if (altSet.has(i)) {
+      const k = altPos.get(i)!;
+      if (k === 0) {
+        deps = forkIdx >= 0 ? [idList[forkIdx]] : [];
+      } else {
+        deps = [idList[altSharedIndices[k - 1]]];
+      }
+    } else if (routedSet.has(i)) {
+      const k = routedPos.get(i)!;
+      if (k === 0) {
+        deps = forkIdx >= 0 ? [idList[forkIdx]] : [];
+      } else {
+        deps = [idList[routedIndices[k - 1]]];
+      }
+    } else if (i === joinIdx) {
+      const lastRouted = routedIndices[routedIndices.length - 1];
+      const lastAlt = altSharedIndices[altSharedIndices.length - 1];
+      deps = [idList[lastRouted], idList[lastAlt]];
+    } else if (i > 0) {
+      deps = [idList[i - 1]];
+    }
+    return {
+      ...op,
+      op_id: idList[i],
+      stream: resolvedStreams[i] || op.stream,
+      deps,
+    };
+  });
+}
+
 export function computePyTorchDagLayout(
   ops: readonly FrameworkBundleOpPreview[],
   l2Ops: readonly LayerOperatorTelemetry[] = [],
@@ -422,12 +707,29 @@ export function computePyTorchDagLayout(
     depths[i] = d;
   }
 
-  // Group into layers by depth, keeping parallel branches (e.g. shared_expert_gate_up) on separate rows
+  // Group into layers by depth, keeping parallel branches (e.g. shared_expert on `alt_shared`)
+  // consistently on stable lanes (`main`/`comm` on lane 0, `alt_shared`/secondary streams on lane 1+)
+  // so parallel wires never cross when symbolic trace order interleaves branches.
   const byLayer = new Map<number, number[]>();
   depths.forEach((d, i) => {
     const list = byLayer.get(d) ?? [];
     list.push(i);
     byLayer.set(d, list);
+  });
+  const streamLanePriority = (idx: number): number => {
+    const st = String(ops[idx].stream || '').trim().toLowerCase();
+    if (!st || st === 'main' || st === 'compute_main' || st === 'default' || st === 'comm') return 0;
+    if (st === 'alt_shared') return 1;
+    return 2;
+  };
+  byLayer.forEach((list) => {
+    if (list.length > 1) {
+      list.sort((a, b) => {
+        const pa = streamLanePriority(a);
+        const pb = streamLanePriority(b);
+        return pa !== pb ? pa - pb : a - b;
+      });
+    }
   });
 
   // Wrap long DAG chains cleanly into 5-column horizontal bands for a sleek node-and-arrow diagram
@@ -501,6 +803,15 @@ export function computePyTorchDagLayout(
         const ty = n.y + n.height / 2;
         const dx = Math.max(18, (tx - sx) * 0.5);
         path = `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`;
+      } else if (n.lane > 0 && dstBand > srcBand) {
+        // Route cross-band secondary-lane edges cleanly via gutter + left margin so they never cut through lane-0 cards
+        const sx = src.x + src.width / 2;
+        const sy = src.y + src.height;
+        const tx = n.x;
+        const ty = n.y + n.height / 2;
+        const gutterY = bandBottomY[srcBand] + BAND_GAP * 0.5;
+        const marginX = Math.max(8, n.x - 12);
+        path = `M ${sx} ${sy} L ${sx} ${gutterY} L ${marginX} ${gutterY} L ${marginX} ${ty} L ${tx} ${ty}`;
       } else {
         // Clean orthogonal wrap connector through the inter-band gutter
         const sx = src.x + src.width / 2;
@@ -513,11 +824,13 @@ export function computePyTorchDagLayout(
             : Math.max(sy, ty) + 18;
         path = `M ${sx} ${sy} L ${sx} ${gutterY} L ${tx} ${gutterY} L ${tx} ${ty}`;
       }
+      const isAltStreamEdge = isAltStreamName(src.stream) || isAltStreamName(n.stream);
       edges.push({
         fromId: src.id,
         toId: n.id,
         isParallelFork: src.lane !== n.lane || Math.abs(n.layer - src.layer) > 1,
         isCommEdge: src.category === 'comm' || n.category === 'comm',
+        isAltStreamEdge,
         path,
       });
     }
